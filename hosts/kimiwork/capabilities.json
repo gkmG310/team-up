@@ -1,0 +1,18 @@
+{
+  "claim": {
+    "state": "synthetic-pass"
+  },
+  "messages": {
+    "state": "synthetic-pass"
+  },
+  "host": "kimiwork",
+  "wake": {
+    "source": "四端核查 evidence-kimi-work",
+    "reason": "旧协调器合成端点授权边界反例；共享端点不能证明目标宿主身份；本轮不自动唤醒",
+    "state": "blocked"
+  },
+  "identity": {
+    "trusted": false,
+    "source": "endpoint registration; host/session/workspace binding"
+  }
+}

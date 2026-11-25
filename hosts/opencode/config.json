@@ -1,0 +1,12 @@
+{
+  "scope": "user/workspace project MCP config",
+  "metadata": "ai.opencode/sessionID is correlation-only; not trusted identity",
+  "wake": "blocked",
+  "sessionKey": "opencode",
+  "sessionId": "sess-opencode-A",
+  "endpointId": "opencode",
+  "reason": "OpenCode official stdio MCP supported, but no target Desktop version/isolate entry; session metadata is not identity; programmatic turn start not proven",
+  "source": "https://opencode.ai/docs/mcp-servers/; https://opencode.ai/docs/api",
+  "host": "host-opencode",
+  "workspace": "pilot-workspace"
+}

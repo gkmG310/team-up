@@ -1,0 +1,19 @@
+{
+  "host": "opencode",
+  "claim": {
+    "state": "synthetic-pass",
+    "source": "OpenCode 2.3.2 native guard against the unified MCP coordinator"
+  },
+  "messages": {
+    "state": "synthetic-pass"
+  },
+  "identity": {
+    "trusted": false,
+    "note": "Same-version native context.sessionID and matching coordinator registration verified in a private synthetic setup. Desktop admission not yet verified."
+  },
+  "wake": {
+    "state": "blocked",
+    "reason": "Same-version delivery and execution verified against a local synthetic model. An authenticated Desktop bridge and independent old-session readback remain pending.",
+    "source": "https://opencode.ai/docs/build/plugins/server/"
+  }
+}

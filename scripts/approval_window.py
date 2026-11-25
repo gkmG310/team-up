@@ -1,0 +1,204 @@
+"""Local approval UI. Run from a protected install as the registered confirmation user."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import sys
+
+INSTALL_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(INSTALL_ROOT / "src"))
+from trisession.admin_auth import (  # noqa: E402
+    call_admin_pipe, get_current_windows_token_identity, load_coordinator_client,
+)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config-dir", type=Path, required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+    window = commands.add_parser("window")
+    window.add_argument("--same-desktop-high", action="store_true")
+    register = commands.add_parser("register")
+    register.add_argument("--connection-id", required=True)
+    register.add_argument("--credential-sha", required=True)
+    args = parser.parse_args()
+    descriptor = load_coordinator_client(args.config_dir)
+    if descriptor is None:
+        print("缺少受保护的协调器连接描述", file=sys.stderr)
+        return 2
+
+    def call(op: str, **values: str):
+        return call_admin_pipe(
+            descriptor["coordinator_pipe"], {"op": op, **values},
+            timeout_sec=min(3.0, descriptor["pipe_io_timeout_sec"]),
+            expected_server_sid=descriptor["service_sid"],
+            expected_server_mode=descriptor["service_sid_mode"],
+            require_server_identity=True,
+        )
+
+    if args.command == "register":
+        result = call("approval_register", endpoint_id="dsh", connection_id=args.connection_id,
+                      credential_sha=args.credential_sha)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 2
+
+    token = get_current_windows_token_identity() if os.name == "nt" else None
+    if args.same_desktop_high or (token and (token.elevated or token.integrity_level == "High")):
+        from trisession.windows_approval import protect_high_window
+
+        try:
+            protect_high_window(INSTALL_ROOT)
+        except OSError:
+            print("无法验证 High IL 审批进程及受保护安装", file=sys.stderr)
+            return 2
+    return run_window(call)
+
+
+class MouseApproval:
+    def __init__(self):
+        self.pressed = None
+
+    def press(self, card_key):
+        self.pressed = card_key
+
+    def cancel(self):
+        self.pressed = None
+
+    def release(self, card_key):
+        pressed = self.pressed
+        self.cancel()
+        return pressed is not None and pressed == card_key
+
+
+def run_window(call) -> int:
+    import tkinter as tk
+    from tkinter import ttk
+
+    app = tk.Tk()
+    app.title("Team up · 人工确认")
+    app.geometry("700x470")
+    frame = ttk.Frame(app, padding=16)
+    frame.pack(expand=True, fill=tk.BOTH)
+    status = tk.StringVar(value="等待读取")
+    ttk.Label(frame, textvariable=status).pack(anchor=tk.W)
+    feedback = tk.StringVar()
+    ttk.Label(frame, textvariable=feedback).pack(anchor=tk.W)
+    entries = tk.Listbox(frame, height=5, exportselection=False)
+    entries.pack(fill=tk.X, pady=(8, 8))
+    body = tk.Text(frame, height=11, wrap=tk.CHAR, state=tk.DISABLED)
+    body.pack(expand=True, fill=tk.BOTH)
+    cards: list[dict] = []
+    actions = ttk.Frame(frame)
+    actions.pack(fill=tk.X, pady=(8, 0))
+    mouse = MouseApproval()
+    displayed_key = None
+
+    def selected():
+        indices = entries.curselection()
+        return cards[indices[0]] if indices else None
+
+    def show(_event=None):
+        nonlocal displayed_key
+        card = selected()
+        displayed_key = (card["requestId"], card["displayedDigest"]) if card else None
+        body.configure(state=tk.NORMAL)
+        body.delete("1.0", tk.END)
+        if card:
+            fields = [
+                ("宿主", card["host"]), ("会话摘要", card["sessionDigest"]),
+                ("操作", card["tool"]), ("任务", card["taskId"]), ("尝试", card["attempt"]),
+                ("绑定代次", card["bindingGeneration"]), ("参数摘要", card["argsSha"]),
+                ("到期", datetime.fromtimestamp(card["expiresAt"]).strftime("%H:%M:%S")),
+            ]
+            if card.get("runNo") is not None:
+                fields += [("交回批次", card["runNo"]), ("领取回执", card["claimReceiptId"])]
+            body.insert(tk.END, "\n".join(f"{label}  {value}" for label, value in fields))
+            for item in card.get("artifacts", []):
+                body.insert(tk.END, f"\n工件  {item['name']}  {item['sha256']}")
+        body.configure(state=tk.DISABLED)
+        reject.configure(state=tk.NORMAL if card else tk.DISABLED)
+        approve.configure(relief="raised" if card else "flat",
+                          foreground="#15252b" if card else "#6b7377")
+
+    def refresh():
+        cards.clear()
+        entries.delete(0, tk.END)
+        try:
+            result = call("approval_pending")
+            if result.get("ok"):
+                cards.extend(result["requests"])
+                for card in cards:
+                    entries.insert(tk.END, f"{card['taskId']}  ·  {card['tool']}  ·  a{card['attempt']}")
+                status.set(f"待确认 {len(cards)} 项")
+            else:
+                status.set("无法读取待审卡")
+        except (OSError, ValueError):
+            status.set("无法验证或连接协调器")
+        show()
+
+    def decide(decision: str):
+        card = selected()
+        if card is None:
+            return
+        binding = {"request_id": card["requestId"], "displayed_digest": card["displayedDigest"]}
+        try:
+            result = call("approval_decide", **binding, decision=decision)
+        except (OSError, ValueError):
+            try:
+                result = call("approval_decide", **binding, decision="status")
+            except (OSError, ValueError):
+                feedback.set("审批结果未知")
+                return
+        refresh()
+        feedback.set({"approved": "已批准，等待该次调用领取凭证",
+                      "issued": "该次调用已领取凭证", "rejected": "本次已拒绝"}.get(
+            result.get("state"), "审批未生效，请核对最新待审卡"))
+
+    ttk.Button(actions, text="刷新", command=refresh).pack(side=tk.LEFT)
+    reject = ttk.Button(actions, text="拒绝", command=lambda: decide("reject"))
+    reject.pack(side=tk.RIGHT, padx=(8, 0))
+    # A label has no built-in keyboard approval or button command.
+    approve = tk.Label(actions, text="批准本次", padx=16, pady=6,
+                       borderwidth=1, takefocus=False, highlightthickness=0)
+    approve.pack(side=tk.RIGHT)
+
+    def card_key():
+        card = selected()
+        if card and (card["requestId"], card["displayedDigest"]) == displayed_key:
+            return displayed_key
+        return None
+
+    def on_release(event):
+        inside = 0 <= event.x < approve.winfo_width() and 0 <= event.y < approve.winfo_height()
+        if mouse.release(card_key() if inside else None):
+            decide("approve")
+
+    approve.bind("<ButtonPress-1>", lambda _event: mouse.press(card_key()))
+    approve.bind("<ButtonRelease-1>", on_release)
+    approve.bind("<Leave>", lambda _event: mouse.cancel())
+    approve.bind("<KeyPress>", lambda _event: "break")
+    app.bind("<FocusOut>", lambda _event: mouse.cancel())
+    app.bind("<Unmap>", lambda _event: mouse.cancel())
+    entries.bind("<<ListboxSelect>>", show)
+    def poll():
+        previous = selected()
+        previous_id = previous["requestId"] if previous else None
+        refresh()
+        for index, item in enumerate(cards):
+            if item["requestId"] == previous_id:
+                entries.selection_set(index)
+                break
+        show()
+        app.after(1500, poll)
+
+    entries.focus_set()
+    poll()
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,7441 @@
+"""三原会话协作试点：本地任务 / 上下文消息 / 回执 / 状态投影核心。
+
+只依赖 Python 标准库（sqlite3 / json / hashlib / uuid / datetime）。
+所有状态变更都是「追加一条事件 + 事务内更新投影」；投影可随时由事件重建。
+"""
+from __future__ import annotations
+
+import functools
+import hashlib
+import json
+import os
+import re
+import ctypes
+import sqlite3
+import tempfile
+import threading
+import unicodedata
+import time
+import uuid
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any, Iterable
+
+ROLES = ("codex", "dsh", "kimi")
+DEFAULT_ROLES = ROLES
+DEFAULT_PLAN: tuple[dict[str, str], ...] = (
+    {"participant": "codex", "harness": "codex", "session": "codex",
+     "task_role": "派工与合并", "write_scope": "scope:merge"},
+    {"participant": "dsh", "harness": "dsh", "session": "dsh",
+     "task_role": "原会话并行执行、提问、交回", "write_scope": "scope:branch"},
+    {"participant": "kimi", "harness": "kimi", "session": "kimi",
+     "task_role": "原会话并行执行、回复问题、交回证据", "write_scope": "scope:branch"},
+)
+ROLE_TITLES = {
+    "codex": "调研官 | 新能力",
+    "dsh": "调研 | SampleApp",
+    "kimi": "你是谁",
+}
+ROLE_HOSTS = {"codex": "codex-desktop", "dsh": "dsh-desktop", "kimi": "kimi-desktop"}
+
+TASK_STATUS = ("open", "dispatched", "collecting", "accepted", "blocked", "cancel_requested", "cancelled", "paused")
+BRANCH_STATUS = ("pending", "delivering", "queued", "running", "handed_back", "rework", "reviewed", "blocked", "cancelled")
+ATTEMPT_STATE = ("delivering", "queued", "delivered", "unknown", "failed", "timed_out", "stopped", "handed_back", "cancelled")
+ATTEMPT_TERMINAL = ("failed", "stopped", "handed_back", "cancelled")
+WRITE_STATE = ("unknown", "writing", "stopped", "not_delivered")
+HAND_BACK_STATE = ("final", "draft", "failed")
+REVIEW_STATE = ("pending", "accepted", "rejected", "superseded")
+ACCEPTANCE_STATE = ("pending", "accepted")
+DELIVERY_STATE = ("delivered", "queued", "unknown", "blocked", "failed", "not_delivered")
+MESSAGE_KINDS = ("question", "answer", "evidence", "summary", "note")
+MESSAGE_STATE = ("queued", "delivering", "delivered", "unknown", "blocked", "failed", "archived", "needs_verification")
+WAKE_STATES = ("not_required", "pending", "started", "unknown", "blocked")
+RECEIPT_STATE = ("accepted", "rejected", "needs_verification", "superseded")
+SOURCES = ("real", "synthetic")
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_REJECTED = 3
+EXIT_BLOCKED = 4
+
+MAX_ATTEMPTS_PER_BRANCH = 12
+CANDIDATE_KEYS = ("commit", "exe_sha256", "asar_sha256")
+
+
+class DomainError(Exception):
+    """可预期的领域拒绝：调用方应据此返回非零退出码并保留原因。"""
+
+    def __init__(self, code: str, message: str, *, exit_code: int = EXIT_REJECTED, gaps: Iterable[str] = ()):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.exit_code = exit_code
+        self.gaps = list(gaps)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"ok": False, "code": self.code, "error": self.message, "gaps": self.gaps}
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def parse_time(value: str) -> datetime | None:
+    """严格解析时间：不可解析或明显未来时间都返回 None（门控必须 fail-closed）。"""
+    text = str(value or "").strip().replace("Z", "+00:00")
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    if parsed > datetime.now(timezone.utc) + timedelta(minutes=5):
+        return None
+    return parsed
+
+
+def parse_timestamp(value: str) -> datetime | None:
+    """Parse an absolute UTC timestamp for validity checks; future values are legal."""
+    text = str(value or "").strip().replace("Z", "+00:00")
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def canonical(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+
+def digest_text(text: str) -> str:
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
+
+
+def digest_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+_ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff"), None)
+
+
+def canonical_identity(host: Any, session_id: Any) -> tuple[str, str]:
+    """宿主/会话身份规范化：NFKC、去零宽、去首尾空白；宿主大小写不敏感。"""
+    host_text = unicodedata.normalize("NFKC", str(host or "")).translate(_ZERO_WIDTH)
+    session_text = unicodedata.normalize("NFKC", str(session_id or "")).translate(_ZERO_WIDTH)
+    return host_text.strip().casefold(), session_text.strip()
+
+
+def safe_file_digest(path: Path) -> tuple[str, str]:
+    """只对普通文件实算摘要；目录/不可读返回 (空, 原因)，不抛异常。"""
+    try:
+        if not path.is_file():
+            return "", "不是可读普通文件"
+        return digest_file(path), ""
+    except OSError as exc:
+        return "", f"不可读（{exc.__class__.__name__}）"
+
+
+def valid_sha256(text: Any) -> bool:
+    value = str(text or "").strip()
+    return len(value) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in value)
+
+
+def validate_candidate(candidate: dict[str, Any]) -> None:
+    """冻结候选必须同时登记 commit / EXE / ASAR，缺一项即拒绝，避免只冻结 commit 绕过核对。"""
+    missing = [key for key in CANDIDATE_KEYS if not str(candidate.get(key) or "").strip()]
+    if missing:
+        raise DomainError("incomplete_candidate",
+                          f"冻结候选缺少字段：{','.join(missing)}（需 commit/exe_sha256/asar_sha256）",
+                          exit_code=EXIT_USAGE)
+    for key in ("exe_sha256", "asar_sha256"):
+        if not valid_sha256(candidate.get(key)):
+            raise DomainError("bad_candidate", f"{key} 不是合法 SHA-256", exit_code=EXIT_USAGE)
+
+
+def candidate_mismatches(expected: dict[str, str], observed: dict[str, str]) -> list[str]:
+    """返回期望值与实际值不一致的字段说明；空列表表示一致。"""
+    problems: list[str] = []
+    for key in CANDIDATE_KEYS:
+        want = str(expected.get(key) or "").strip().lower()
+        got = str(observed.get(key) or "").strip().lower()
+        if not want:
+            continue
+        if not got:
+            problems.append(f"{key} 缺失")
+        elif got != want:
+            problems.append(f"{key} 期望 {want[:12]}… 实际 {got[:12]}…")
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# 存储：事件日志 + 投影
+# ---------------------------------------------------------------------------
+
+TABLES: dict[str, tuple[str, ...]] = {
+    "tasks": ("task_id", "title", "created_at", "status", "scope", "candidate_json",
+              "acceptance_state", "accepted_at", "blocker", "source", "cancel_state",
+              "cancel_reason", "plan_json", "updated_at"),
+    "branches": ("task_id", "role", "branch_id", "title", "status", "handback_state",
+                 "review_state", "current_attempt", "blocker", "harness", "session_key",
+                 "task_role", "write_scope", "pause_state", "pause_reason",
+                 "pause_attempt", "pause_at", "wake_state", "wake_detail",
+                 "wake_attempts", "updated_at"),
+    "attempts": ("task_id", "role", "attempt_no", "dispatch_id", "state", "detail",
+                 "target_host", "target_session_id", "target_workspace", "binding_generation",
+                 "target_workspace_real", "target_workspace_dev", "target_workspace_ino",
+                 "stop_state", "children_stop_state",
+                 "host_stop_evidence", "children_evidence", "stop_evidence_json",
+                 "last_confirmed_at", "timeout_after_seconds",
+                 "write_state", "delivery_id",
+                 "receipt_id", "run_no", "created_at", "updated_at"),
+    "messages": ("msg_id", "task_id", "from_role", "to_role", "kind", "body", "refs",
+                 "target_host", "target_session_id", "attempt_no", "delivery_id", "receipt_id",
+                 "state", "queued_reason", "detail", "source", "created_at", "updated_at",
+                 "from_scope", "to_scope"),
+    "message_receipts": ("receipt_id", "message_id", "task_id", "role", "attempt_no", "host",
+                         "session_id", "delivery_id", "observed_at", "evidence_json", "source"),
+    "receipts": ("receipt_id", "task_id", "role", "attempt_no", "kind", "payload_sha256",
+                 "state", "detail", "refs", "assertions_json", "evidence_json", "artifacts_json",
+                 "content_sha256", "run_no", "handback_id", "source", "created_at"),
+    "bindings": ("role", "harness", "host", "session_id", "title", "account", "workspace",
+                 "host_version", "transport", "evidence_json", "evidence_path",
+                 "capabilities_json", "manifest_hash", "verified", "verified_at",
+                 "valid_until", "revoked_at", "affected_json", "blocked_reason", "updated_at", "generation"),
+}
+
+
+def mask_session(session_id: str) -> str:
+    """看板只展示脱敏会话 ID（保留可人工比对的头尾）。"""
+    text = str(session_id or "")
+    if len(text) <= 8:
+        return "…" if text else ""
+    return f"{text[:4]}…{text[-4:]}"
+
+
+_STATE_LOCK_REGISTRY: dict[str, threading.RLock] = {}
+_STATE_LOCK_GUARD = threading.Lock()
+
+
+def _state_lock(key: str) -> threading.RLock:
+    with _STATE_LOCK_GUARD:
+        return _STATE_LOCK_REGISTRY.setdefault(key, threading.RLock())
+
+
+def _serialized(method: Any) -> Any:
+    """同一状态库的公开变更入口在同一进程内按进入顺序串行化，退出/回滚时清理单次授权作用域。"""
+    @functools.wraps(method)
+    def wrapper(self: "Service", *args: Any, **kwargs: Any) -> Any:
+        with self.op_lock:
+            depth = int(getattr(self, "_serialized_depth", 0))
+            self._serialized_depth = depth + 1
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self._serialized_depth = depth
+                if depth == 0:
+                    self._active_grant_scope_nonce = ""
+                    self._active_call_action = ""
+                    self._active_operation_grant = None
+                    self._pending_proof_consumer = None
+                    self._pending_op_state_guard = None
+    return wrapper
+
+
+class Store:
+    """SQLite 存储。写操作用 BEGIN IMMEDIATE；跨进程串行化由 hub.lock 负责。
+
+    只支持 CLI 作为唯一写入口：直接调用 Service/Store 的脚本必须自行持有
+    `Service.store.lock()`，否则并发读-改-写会重复投递。
+    """
+
+    def __init__(self, root: Path, source: str = "synthetic", create: bool = True,
+                 read_only: bool = False):
+        if source not in SOURCES:
+            raise DomainError("bad_source", f"来源只能是 {SOURCES}", exit_code=EXIT_USAGE)
+        self.source = source
+        self.root = Path(root) / source
+        self.read_only = read_only
+        self._lock_owner = threading.local()
+        if create and not read_only:
+            self.root.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.root / "hub.sqlite3"
+        if create and not read_only:
+            with self.lock():
+                self._init_db()
+
+    @contextmanager
+    def lock(self):
+        """跨进程写锁：CLI 的读-改-写必须在同一把锁内完成，否则并发派发会重复投递。
+
+        Windows 用 msvcrt 字节锁，其余平台用 flock；等待上限 30 秒。
+        """
+        if getattr(self._lock_owner, "active", False):
+            yield
+            return
+        lock_path = self.root.parent / "hub.global.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        acquired = False
+        deadline = time.monotonic() + 30.0
+        try:
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    if os.name == "nt":
+                        import msvcrt
+
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise DomainError("lock_timeout", "等待其它进程释放状态锁超时", exit_code=EXIT_BLOCKED)
+                    time.sleep(0.05)
+            self._lock_owner.active = True
+            yield
+        finally:
+            self._lock_owner.active = False
+            if acquired:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    if os.name == "nt":
+                        import msvcrt
+
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+
+    def _open(self) -> sqlite3.Connection:
+        if self.read_only:
+            uri = f"file:{self.db_path.as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000")
+            return conn
+        conn = sqlite3.connect(self.db_path.resolve().as_uri(), uri=True, isolation_level=None, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        # 用 DELETE 日志而非 WAL：只读看板打开已有库时不会创建 -wal/-shm 或更新其 mtime。
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=FULL")
+        return conn
+
+    @contextmanager
+    def connect(self):
+        """每次操作独立连接，用完即关（Windows 上避免文件句柄滞留）。"""
+        conn = self._open()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,"
+                " type TEXT NOT NULL, task_id TEXT, role TEXT, actor TEXT, payload TEXT NOT NULL)"
+            )
+            for table, columns in TABLES.items():
+                conn.execute(f"CREATE TABLE IF NOT EXISTS {table}({self._columns_sql(table, columns, primary=True)})")
+                existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for column in columns:
+                    if column not in existing:
+                        # 旧库升级：事件日志是权威事实源，补列后可用 rebuild 重放。
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, seq)")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS opencode_wakes("
+                "delivery_id TEXT PRIMARY KEY, host TEXT NOT NULL, session_id TEXT NOT NULL,"
+                "state TEXT NOT NULL, record_json TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_opencode_pending ON opencode_wakes(host, session_id)"
+                " WHERE state = 'unknown'"
+            )
+
+    @staticmethod
+    def _columns_sql(table: str, columns: tuple[str, ...], *, primary: bool) -> str:
+        pk = {
+            "tasks": "task_id",
+            "branches": "task_id, role",
+            "attempts": "task_id, role, attempt_no",
+            "messages": "msg_id",
+            "message_receipts": "receipt_id",
+            "receipts": "receipt_id",
+            "bindings": "role",
+        }[table]
+        return ", ".join(f"{c} TEXT" for c in columns) + (f", PRIMARY KEY({pk})" if primary else "")
+
+    def apply_rows(self, conn: sqlite3.Connection, rows: dict[str, Any]) -> None:
+        for table, row in rows.items():
+            if table not in TABLES:
+                raise DomainError("bad_table", f"未知投影表：{table}", exit_code=EXIT_ERROR)
+            columns = TABLES[table]
+            placeholders = ", ".join("?" for _ in columns)
+            # 同一表可传一行（dict）或多行（list），多行用于任务创建等原子写入。
+            items = row if isinstance(row, list) else [row]
+            for item in items:
+                values = [None if item.get(c) is None else str(item.get(c)) for c in columns]
+                conn.execute(f"INSERT OR REPLACE INTO {table}({', '.join(columns)}) VALUES({placeholders})",
+                             values)
+
+    def record(self, etype: str, *, rows: dict[str, Any], task_id: str | None = None,
+               role: str | None = None, actor: str | None = None,
+               before_commit: Any = None, after_apply: Any = None) -> int:
+        payload = canonical(rows)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if before_commit is not None:
+                    before_commit(conn)
+                cur = conn.execute(
+                    "INSERT INTO events(ts, type, task_id, role, actor, payload) VALUES(?,?,?,?,?,?)",
+                    (utcnow(), etype, task_id, role, actor, payload),
+                )
+                self.apply_rows(conn, rows)
+                if after_apply is not None:
+                    after_apply(conn)
+                conn.execute("COMMIT")
+                return int(cur.lastrowid)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    # ---- 读取 ----
+    def row(self, table: str, **where: Any) -> dict[str, Any] | None:
+        columns = TABLES[table]
+        clause = " AND ".join(f"{k}=?" for k in where)
+        with self.connect() as conn:
+            got = conn.execute(f"SELECT * FROM {table} WHERE {clause}", list(where.values())).fetchone()
+        return dict(got) if got else None
+
+    def rows(self, table: str, **where: Any) -> list[dict[str, Any]]:
+        clause = " AND ".join(f"{k}=?" for k in where)
+        sql = f"SELECT * FROM {table}" + (f" WHERE {clause}" if clause else "")
+        with self.connect() as conn:
+            got = conn.execute(sql, list(where.values())).fetchall()
+        return [dict(item) for item in got]
+
+    def events(self, *, task_id: str | None = None, since: int = 0) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM events WHERE seq>?"
+        params: list[Any] = [int(since)]
+        if task_id:
+            sql += " AND task_id=?"
+            params.append(task_id)
+        with self.connect() as conn:
+            got = conn.execute(sql + " ORDER BY seq", params).fetchall()
+        return [dict(item) for item in got]
+
+    def last_seq(self) -> int:
+        with self.connect() as conn:
+            got = conn.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()
+        return int(got[0] if got else 0)
+
+    def rebuild(self) -> int:
+        """按事件日志重建全部投影；返回重放的事件数。"""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for table in TABLES:
+                    conn.execute(f"DELETE FROM {table}")
+                rows = conn.execute("SELECT payload FROM events ORDER BY seq").fetchall()
+                for item in rows:
+                    self.apply_rows(conn, json.loads(item[0]))
+                conn.execute("COMMIT")
+                return len(rows)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+
+def _state_locked(method: Any) -> Any:
+    @functools.wraps(method)
+    def wrapper(self: "Service", *args: Any, **kwargs: Any) -> Any:
+        with self.store.lock():
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
+# ---------------------------------------------------------------------------
+# 服务：状态机
+# ---------------------------------------------------------------------------
+
+class Service:
+    def __init__(self, root: Path, adapters: Any | None = None, create: bool = True,
+                 source: str = "synthetic", read_only: bool = False,
+                 control_role: str = "", deployment_config: Path | str | None = None,
+                 service_token: Any = None, coordinator_service: bool = False,
+                 trusted_config_owners: Iterable[str] | None = None):
+        self.root = Path(root)
+        self.source = source
+        self.read_only = read_only
+        self._coordinator_service = bool(coordinator_service)
+        self._service_token = service_token
+        self._trusted_config_owners: tuple[str, ...] | None = (
+            tuple(str(s).strip() for s in trusted_config_owners if str(s).strip())
+            if trusted_config_owners is not None else None
+        )
+        self._deployment_config_path: Path | None = None
+        if deployment_config:
+            self._deployment_config_path = Path(deployment_config)
+        elif self.source != "real" and os.environ.get("TRISESSION_DEPLOYMENT_CONFIG", "").strip():
+            self._deployment_config_path = Path(os.environ["TRISESSION_DEPLOYMENT_CONFIG"].strip())
+        elif adapters is not None and hasattr(adapters, "config_dir") and getattr(adapters, "config_dir"):
+            cand = Path(getattr(adapters, "config_dir")) / "deployment.json"
+            if cand.is_file():
+                self._deployment_config_path = cand
+        elif adapters is None:
+            cand = self.root / "config" / "deployment.json"
+            if cand.is_file():
+                self._deployment_config_path = cand
+        # 真实模式写操作前无条件 fail-closed 核验受保护部署源、state_root 硬绑定与唯一服务 SID（未通过前绝不建目录、绝不建 SQLite、绝不写 control_state）
+        if self.source == "real" and not self.read_only:
+            from .admin_auth import verify_deployment_source, verify_service_identity
+
+            dep_pre, dep_err = self._load_deployment()
+            if dep_pre is None:
+                raise DomainError(
+                    "deployment_config_missing",
+                    f"真实模式打开可写账本必须具备可验证受控部署配置（{dep_err}）",
+                    exit_code=EXIT_BLOCKED,
+                )
+            ok_svc, svc_code, svc_msg = verify_service_identity(dep_pre, service_token)
+            if not ok_svc:
+                raise DomainError(svc_code, svc_msg, exit_code=EXIT_BLOCKED)
+            ok_src, src_code, src_msg = verify_deployment_source(
+                self._deployment_config_path,
+                self.root,
+                dep_pre,
+                enforce_owner_check=(
+                    self._trusted_config_owners is not None
+                    or bool(dep_pre.get("protected_config_owner_sids"))
+                    or service_token is None
+                ),
+                trusted_config_owners=self._trusted_config_owners,
+            )
+            if not ok_src:
+                raise DomainError(src_code, src_msg, exit_code=EXIT_BLOCKED)
+        self.store = Store(self.root, source=source, create=create, read_only=read_only)
+        if adapters is None:
+            from .adapters import build_registry
+
+            adapters = build_registry(self.store.root)
+        self.adapters = adapters
+        if self._deployment_config_path is None and hasattr(self.adapters, "config_dir") and getattr(self.adapters, "config_dir"):
+            cand = Path(getattr(self.adapters, "config_dir")) / "deployment.json"
+            if cand.is_file():
+                self._deployment_config_path = cand
+        self._active_operation_grant: dict[str, Any] | None = None
+        self._active_grant_scope_nonce: str = ""
+        self._active_call_action: str = ""
+        self._pending_proof_consumer: Any = None
+        self._pending_op_state_guard: Any = None
+        self._serialized_depth: int = 0
+        self.op_lock = _state_lock(str(self.root.resolve()))
+        self._approval_sid = ""
+        self._approval_desktop_mode = "separate_session"
+        self._medium_dsh_sid = ""
+        self._medium_dsh_session = None
+        self._approval_queue = None
+        if self.source == "real" and not self.read_only:
+            self._approval_sid = str(dep_pre.get("approval_client_sid") or "")
+            self._approval_desktop_mode = dep_pre["approval_desktop_mode"]
+            self._medium_dsh_sid = str(dep_pre.get("dsh_medium_client_sid") or "")
+            self._medium_dsh_session = dep_pre.get("dsh_windows_session_id")
+            if self._approval_sid:
+                from .approval import ApprovalQueue
+
+                self._approval_queue = ApprovalQueue()
+        self.control_role, self._bound_control_gen = self._init_control_state(control_role)
+        self._bound_control_role = self.control_role
+
+    ALLOWED_CONTROLLERS = ("codex", "antigravity")
+
+    @staticmethod
+    def codex_session_digest(host: str, session_id: str) -> str:
+        """计算 Codex 原会话稳定摘要（供终验单次授权绑定原会话身份）。"""
+        h, s = canonical_identity(host, session_id)
+        return hashlib.sha256(f"{h}|{s}".encode("utf-8")).hexdigest()[:16]
+
+    @contextmanager
+    def _with_proof_consumer(self, consumer: Any, *, state_guard: Any = None):
+        prev_c = self._pending_proof_consumer
+        prev_g = self._pending_op_state_guard
+        self._pending_proof_consumer = consumer
+        if state_guard is not None:
+            self._pending_op_state_guard = state_guard
+        try:
+            yield
+        finally:
+            self._pending_proof_consumer = prev_c
+            self._pending_op_state_guard = prev_g
+
+    def _check_pending_op_guard_now(self) -> None:
+        """在进入任何适配器副作用前复核当前进行中协调器操作的代次与绑定活性。"""
+        guard = getattr(self, "_pending_op_state_guard", None)
+        if guard is None:
+            return
+        with self.store.connect() as conn:
+            guard(conn)
+
+    def set_operation_grant(self, grant: dict[str, Any] | None) -> None:
+        """设置本次主控写操作的可信授权凭证（不持久化，仅用于当次受控调用）。"""
+        self._active_operation_grant = dict(grant) if isinstance(grant, dict) else None
+
+    def _load_deployment(self) -> tuple[dict[str, Any] | None, str]:
+        from .admin_auth import load_deployment_config
+        return load_deployment_config(self._deployment_config_path)
+
+    def _ensure_control_tables(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS control_state ("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), "
+            "control_role TEXT NOT NULL, "
+            "generation INTEGER NOT NULL DEFAULT 1, "
+            "updated_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ledger_meta ("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), "
+            "ledger_instance_id TEXT NOT NULL, "
+            "deployment_id TEXT NOT NULL DEFAULT '', "
+            "initialized_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS consumed_grants ("
+            "nonce TEXT PRIMARY KEY, "
+            "action TEXT NOT NULL, "
+            "role TEXT NOT NULL, "
+            "consumed_at TEXT NOT NULL)"
+        )
+        grant_cols = {r[1] for r in conn.execute("PRAGMA table_info(consumed_grants)").fetchall()}
+        if "proof_json" not in grant_cols:
+            conn.execute("ALTER TABLE consumed_grants ADD COLUMN proof_json TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS revoked_acceptor_materials ("
+            "token_sha256 TEXT PRIMARY KEY, "
+            "revoked_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS plan_confirmations ("
+            "task_id TEXT PRIMARY KEY, "
+            "confirmed INTEGER NOT NULL DEFAULT 0, "
+            "confirmed_by TEXT NOT NULL DEFAULT '', "
+            "confirmed_at TEXT NOT NULL DEFAULT '', "
+            "plan_version INTEGER NOT NULL DEFAULT 1, "
+            "plan_digest TEXT NOT NULL DEFAULT '')"
+        )
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(plan_confirmations)").fetchall()}
+        if "plan_version" not in cols:
+            conn.execute("ALTER TABLE plan_confirmations ADD COLUMN plan_version INTEGER NOT NULL DEFAULT 1")
+        if "plan_digest" not in cols:
+            conn.execute("ALTER TABLE plan_confirmations ADD COLUMN plan_digest TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS acceptor_trust_root ("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), "
+            "subject TEXT NOT NULL DEFAULT 'codex', "
+            "token_sha256 TEXT NOT NULL, "
+            "valid_until TEXT NOT NULL DEFAULT '', "
+            "revoked_at TEXT NOT NULL DEFAULT '', "
+            "generation INTEGER NOT NULL DEFAULT 1, "
+            "updated_at TEXT NOT NULL, "
+            "issuer_id TEXT NOT NULL DEFAULT '', "
+            "deployment_id TEXT NOT NULL DEFAULT '', "
+            "ledger_instance_id TEXT NOT NULL DEFAULT '', "
+            "request_id TEXT NOT NULL DEFAULT '', "
+            "enrolled_by_sid_digest TEXT NOT NULL DEFAULT '')"
+        )
+        ar_cols = {r[1] for r in conn.execute("PRAGMA table_info(acceptor_trust_root)").fetchall()}
+        for col_name in ("issuer_id", "deployment_id", "ledger_instance_id", "request_id",
+                         "enrolled_by_sid_digest", "public_session_sha256"):
+            if col_name not in ar_cols:
+                conn.execute(f"ALTER TABLE acceptor_trust_root ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
+
+    def ledger_instance_id(self, *, create_if_missing: bool = False) -> str:
+        """只读返回当前账本已持久化的唯一实例标识；认证通过前绝不自动写入 ledger_meta。"""
+        if not self.store.db_path.exists():
+            return ""
+        with self.store.connect() as conn:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='ledger_meta'"
+            ).fetchone()
+            if tbl:
+                row = conn.execute("SELECT ledger_instance_id FROM ledger_meta WHERE id = 1").fetchone()
+                if row and str(row[0] or "").strip():
+                    return str(row[0]).strip()
+            if not create_if_missing or self.read_only:
+                return ""
+            self._ensure_control_tables(conn)
+            dep, _ = self._load_deployment()
+            lid = str((dep or {}).get("ledger_instance_id") or "").strip() or f"LED-{uuid.uuid4().hex[:16]}"
+            conn.execute(
+                "INSERT OR IGNORE INTO ledger_meta(id, ledger_instance_id, deployment_id, initialized_at) "
+                "VALUES (1, ?, ?, ?)",
+                (lid, str((dep or {}).get("deployment_id") or ""), utcnow()),
+            )
+            return lid
+
+    def _legacy_control_role(self) -> str:
+        """若存在旧版 control_role.json，严格迁移其主控角色；损坏或非法时拒绝启动。"""
+        for candidate in (self.store.root / "control_role.json", self.root / "control_role.json"):
+            if candidate.is_file():
+                try:
+                    data = json.loads(candidate.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise DomainError("control_migration_failed",
+                                      f"旧版主控配置文件损坏，拒绝静默初始化：{exc}",
+                                      exit_code=EXIT_BLOCKED)
+                if not isinstance(data, dict):
+                    raise DomainError("control_migration_failed",
+                                      "旧版主控配置顶层必须为对象，拒绝静默初始化",
+                                      exit_code=EXIT_BLOCKED)
+                legacy = str(data.get("control_role") or "").strip().lower()
+                if legacy not in self.ALLOWED_CONTROLLERS:
+                    raise DomainError("control_migration_failed",
+                                      f"旧版主控配置角色非法：{legacy}，拒绝静默初始化",
+                                      exit_code=EXIT_BLOCKED)
+                return legacy
+        return ""
+
+    def _read_live_control_state(self) -> tuple[str, int]:
+        if not self.store.db_path.exists():
+            legacy = self._legacy_control_role()
+            return (legacy or "codex"), 1
+        with self.store.connect() as conn:
+            row = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='control_state'"
+            ).fetchone()
+            if not row:
+                legacy = self._legacy_control_role()
+                return (legacy or "codex"), 1
+            got = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
+            if not got:
+                legacy = self._legacy_control_role()
+                return (legacy or "codex"), 1
+            return str(got[0]).strip().lower(), int(got[1])
+
+    def _controller_binding_problem(self, role: str, conn: sqlite3.Connection | None = None) -> tuple[str, str]:
+        """按统一合格绑定规则校验主控角色（存在、未撤销、未过期；真实来源下非 self 须已核验）。"""
+        row: dict[str, Any] | None = None
+        if conn is not None:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='bindings'"
+            ).fetchone()
+            if tbl:
+                got = conn.execute("SELECT * FROM bindings WHERE role = ?", (role,)).fetchone()
+                row = dict(got) if got else None
+        elif self.store.db_path.exists():
+            row = self.binding(role)
+        if not row or str(row.get("revoked_at") or "").strip():
+            return "target_binding_required", f"主控 {role} 尚未登记有效会话绑定（或已撤销）"
+        exp = parse_timestamp(str(row.get("valid_until") or ""))
+        if exp is not None and datetime.now(timezone.utc) > exp:
+            return "target_binding_expired", f"主控 {role} 会话绑定已过期"
+        if self.source == "real":
+            if role == "codex" and row.get("transport") != "self":
+                return "target_binding_unverified", "真实来源下 Codex 主控要求 transport=self 绑定"
+            if row.get("transport") != "self" and str(row.get("verified") or "") != "1":
+                return "target_binding_unverified", f"真实来源下主控 {role} 绑定未核验"
+        return "", ""
+
+    def _init_control_state(self, explicit: str = "") -> tuple[str, int]:
+        req = str(explicit or "").strip().lower()
+        if req == "auto":
+            raise DomainError("bad_role", "运行态主控端不能设为字面值 auto；请显式指定角色名", exit_code=EXIT_USAGE)
+        if req and req not in self.ALLOWED_CONTROLLERS:
+            raise DomainError("bad_role", f"主控端仅允许：{', '.join(self.ALLOWED_CONTROLLERS)}", exit_code=EXIT_USAGE)
+        if self.read_only or not self.store.db_path.exists():
+            live_role, live_gen = self._read_live_control_state()
+            if req and req != live_role:
+                raise DomainError("controller_mismatch",
+                                  f"显式主控端 {req} 与账本持久主控端 {live_role}（代次 {live_gen}）不一致",
+                                  exit_code=EXIT_BLOCKED)
+            return live_role, live_gen
+        with self.store.connect() as conn:
+            self._ensure_control_tables(conn)
+            got = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
+            if got:
+                live_role, live_gen = str(got[0]).strip().lower(), int(got[1])
+                if req and req != live_role:
+                    raise DomainError("controller_mismatch",
+                                      f"显式主控端 {req} 不能覆盖账本持久主控端 {live_role}（代次 {live_gen}）",
+                                      exit_code=EXIT_BLOCKED)
+                return live_role, live_gen
+            legacy = self._legacy_control_role()
+            if legacy and req and req != legacy:
+                raise DomainError("controller_mismatch",
+                                  f"显式主控端 {req} 与迁移中的旧主控端 {legacy} 不一致",
+                                  exit_code=EXIT_BLOCKED)
+            initial = legacy or req or "codex"
+            # 显式指定或旧配置迁移为非默认主控（或在真实模式下显式指定任意主控）时，
+            # 初始化前必须满足与普通换权一致的合格绑定规则；未就绪时拒绝写入 control_state。
+            if req or legacy:
+                code, msg = self._controller_binding_problem(initial, conn)
+                if code:
+                    if legacy:
+                        raise DomainError("control_migration_failed",
+                                          f"旧版主控配置指向未就绪绑定，拒绝迁移：{msg}",
+                                          exit_code=EXIT_BLOCKED)
+                    raise DomainError(code, f"初始化主控 {initial} 失败：{msg}", exit_code=EXIT_BLOCKED)
+            conn.execute(
+                "INSERT INTO control_state(id, control_role, generation, updated_at) VALUES (1, ?, 1, ?)",
+                (initial, utcnow()),
+            )
+            return initial, 1
+
+    @staticmethod
+    def _workspaces_overlap(ws_a: str, ws_b: str) -> bool:
+        if not ws_a or not ws_b:
+            return True
+        try:
+            pa = Path(os.path.realpath(ws_a).casefold())
+            pb = Path(os.path.realpath(ws_b).casefold())
+            return pa == pb or pa in pb.parents or pb in pa.parents
+        except OSError:
+            return True
+
+    @staticmethod
+    def _physical_ids_overlap(
+        id_a: dict[str, Any],
+        id_b: dict[str, Any],
+        raw_a: str = "",
+        raw_b: str = "",
+    ) -> bool:
+        """比较两个目录的冻结物理身份与当前真实路径，发现任何重叠、同设备节点或无法核实时 fail-closed。"""
+        if not id_a.get("ok") or not id_b.get("ok"):
+            return True
+        dev_a, ino_a = int(id_a.get("device") or 0), int(id_a.get("inode") or 0)
+        dev_b, ino_b = int(id_b.get("device") or 0), int(id_b.get("inode") or 0)
+        if dev_a and ino_a and dev_a == dev_b and ino_a == ino_b:
+            return True
+        real_a = str(id_a.get("realPath") or raw_a).strip()
+        real_b = str(id_b.get("realPath") or raw_b).strip()
+        if Service._workspaces_overlap(real_a, real_b):
+            return True
+        if raw_a and raw_b and Service._workspaces_overlap(raw_a, raw_b):
+            return True
+        return False
+
+    def _require_workspace_physical_identity(self, ws_path: str) -> dict[str, Any]:
+        """采集工作区物理目录身份（realPath + dev/ino）；真实模式或含重解析点/可验证父目录时采集失败立即拒绝。"""
+        from .admin_auth import directory_physical_identity
+
+        raw = str(ws_path or "").strip()
+        if not raw:
+            if self.source == "real":
+                raise DomainError(
+                    "workspace_physical_identity_unverified",
+                    "真实模式下工作区路径为空，无法冻结物理目录身份，拒绝授予写权",
+                    exit_code=EXIT_BLOCKED,
+                )
+            return {"ok": False, "realPath": "", "device": 0, "inode": 0, "hasReparseAncestor": False}
+        info = directory_physical_identity(raw)
+        if not info.get("ok") or not info.get("device") or not info.get("inode"):
+            p = Path(raw)
+            is_broken_link = bool(info.get("hasReparseAncestor")) or self._is_reparse_or_link(p)
+            if self.source == "real" or is_broken_link:
+                raise DomainError(
+                    "workspace_physical_identity_unverified",
+                    f"无法核验工作区物理目录身份（dev/ino 不可采集或目录/联接已失效）：{raw}，拒绝授予写权",
+                    exit_code=EXIT_BLOCKED,
+                )
+        return info
+
+    def _assert_frozen_workspace_identity(self, attempt: dict[str, Any], workspace: str) -> None:
+        current = self._require_workspace_physical_identity(workspace)
+        frozen_path = str(attempt.get("target_workspace_real") or "").strip()
+        frozen_dev = str(attempt.get("target_workspace_dev") or "").strip()
+        frozen_ino = str(attempt.get("target_workspace_ino") or "").strip()
+        if not frozen_path and self.source != "real":
+            return  # 兼容原先未分配物理目录的纯合成尝试。
+        if (not current.get("ok")
+                or os.path.normcase(str(current.get("realPath") or "")) != os.path.normcase(frozen_path)
+                or str(current.get("device") or "") != frozen_dev
+                or str(current.get("inode") or "") != frozen_ino):
+            raise DomainError(
+                "workspace_physical_identity_unverified",
+                "当前工作区与尝试冻结的物理目录不一致，保持原写锁",
+                exit_code=EXIT_BLOCKED,
+            )
+
+    def _unconfirmed_write_locks(
+        self,
+        workspace: str | None = None,
+        *,
+        workspaces: Iterable[str] | None = None,
+        exclude_task_id: str | None = None,
+        same_task_role: str = "",
+        conn_override: sqlite3.Connection | None = None,
+        binding_session_key: str | None = None,
+    ) -> list[str]:
+        """扫描当前账本及同 root 下其它 source 账本中未确认停写的 writing 尝试。
+
+        同账本与跨命名空间采用完全同一判断（不按 accepted/cancelled 排除；旧版终态仍留 writing 同样纳入）。
+        同一任务内的其他分支同样纳入物理目录写锁核验（仅允许未改向且同逻辑工作区根的计划内合法并行分支，
+        凡冻结物理目录发生祖先联接改向/换主、不同逻辑路径指向同一物理目录、或目标物理身份不明一律阻断）。
+        """
+        from .admin_auth import directory_physical_identity
+
+        target_ws_list: list[str] = []
+        if workspace:
+            target_ws_list.append(str(workspace).strip())
+        if workspaces:
+            for item in workspaces:
+                s = str(item or "").strip()
+                if s and s not in target_ws_list:
+                    target_ws_list.append(s)
+        target_ids: list[tuple[str, dict[str, Any]]] = [
+            (tw, directory_physical_identity(tw)) for tw in target_ws_list
+        ]
+
+        locks: list[str] = []
+        dbs: list[tuple[str, Path]] = []
+        for src in SOURCES:
+            p = self.root / src / "hub.sqlite3"
+            if p.is_file():
+                dbs.append((src, p))
+        for src, dbp in dbs:
+            try:
+                use_existing = conn_override is not None and src == self.source
+                if use_existing:
+                    conn_ctx = None
+                    conn = conn_override
+                else:
+                    uri = f"file:{dbp.resolve().as_posix()}?mode=ro"
+                    conn_ctx = closing(sqlite3.connect(uri, uri=True, timeout=5.0))
+                    conn = conn_ctx.__enter__()
+                    conn.row_factory = sqlite3.Row
+                try:
+                    tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    if "attempts" not in tbls:
+                        continue
+                    att_cols = {r[1] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
+                    tws_expr = "COALESCE(target_workspace, '')" if "target_workspace" in att_cols else "''"
+                    real_expr = "COALESCE(target_workspace_real, '')" if "target_workspace_real" in att_cols else "''"
+                    dev_expr = "COALESCE(target_workspace_dev, '')" if "target_workspace_dev" in att_cols else "''"
+                    ino_expr = "COALESCE(target_workspace_ino, '')" if "target_workspace_ino" in att_cols else "''"
+                    rows = conn.execute(
+                        f"SELECT task_id, role, attempt_no, state, write_state, stop_state, "
+                        f"{tws_expr} AS target_workspace, {real_expr} AS target_workspace_real, "
+                        f"{dev_expr} AS target_workspace_dev, {ino_expr} AS target_workspace_ino "
+                        "FROM attempts "
+                        "WHERE (COALESCE(stop_state, '') != 'confirmed' OR COALESCE(children_stop_state, '') != 'confirmed') "
+                        "AND (write_state IN ('writing', 'unknown') "
+                        "     OR state IN ('timed_out', 'unknown', 'needs_verification', 'queued', 'delivering')) "
+                        "AND NOT (state = 'failed' AND write_state = 'not_delivered')"
+                    ).fetchall()
+                    ws_by_session: dict[str, str] = {}
+                    if "bindings" in tbls:
+                        for b in conn.execute("SELECT role, workspace FROM bindings").fetchall():
+                            if b["workspace"]:
+                                ws_by_session[b["role"]] = str(b["workspace"])
+                    session_by_branch: dict[tuple[str, str], str] = {}
+                    if "branches" in tbls:
+                        for br in conn.execute("SELECT task_id, role, session_key FROM branches").fetchall():
+                            session_by_branch[(br["task_id"], br["role"])] = str(br["session_key"] or br["role"])
+                    for r in rows:
+                        is_same_task = bool(exclude_task_id and src == self.source and r["task_id"] == exclude_task_id)
+                        if is_same_task:
+                            if not same_task_role or str(r["role"] or "") == same_task_role:
+                                continue
+                        session_key = session_by_branch.get((r["task_id"], r["role"]))
+                        if binding_session_key and session_key and session_key != binding_session_key:
+                            continue
+                        if target_ids:
+                            frozen_ws = str(r["target_workspace"] or "").strip()
+                            if not frozen_ws:
+                                frozen_ws = ws_by_session.get(session_key or r["role"], "")
+                            frozen_real = str(r["target_workspace_real"] or "").strip()
+                            frozen_dev = int(r["target_workspace_dev"] or 0) if str(r["target_workspace_dev"] or "").isdigit() else 0
+                            frozen_ino = int(r["target_workspace_ino"] or 0) if str(r["target_workspace_ino"] or "").isdigit() else 0
+                            if not frozen_ws and not frozen_real:
+                                # 归属工作区不明时按 fail-closed 视为重叠阻塞
+                                locks.append(f"{src}:{r['task_id']}/{r['role']}/a{r['attempt_no']}")
+                                continue
+                            cur_id = directory_physical_identity(frozen_ws) if frozen_ws else {"ok": False}
+                            frozen_id = {
+                                "ok": bool(frozen_real or frozen_ws),
+                                "realPath": frozen_real or frozen_ws,
+                                "device": frozen_dev,
+                                "inode": frozen_ino,
+                            }
+                            redirected = False
+                            if frozen_real and cur_id.get("ok"):
+                                if str(cur_id.get("realPath") or "").casefold() != frozen_real.casefold():
+                                    redirected = True
+                                elif frozen_dev and frozen_ino and (
+                                    int(cur_id.get("device") or 0) != frozen_dev
+                                    or int(cur_id.get("inode") or 0) != frozen_ino
+                                ):
+                                    redirected = True
+                            elif frozen_real and not cur_id.get("ok"):
+                                redirected = True
+                            # 同任务内计划允许共享同一逻辑工作区根且未发生物理目录改向/失效时，交由独占路径规则细粒度裁决；
+                            # 一旦发生改向/失效、或不同逻辑路径指向同一物理目录、或目录归属不明，则同任务跨分支同样保锁！
+                            same_logical_ws = all(
+                                str(tw).strip().casefold() == frozen_ws.casefold()
+                                for tw, _ in target_ids
+                            )
+                            same_task_virtual_ok = (
+                                self.source != "real"
+                                and same_logical_ws
+                                and not any(tid.get("hasReparseAncestor") for _, tid in target_ids)
+                                and not cur_id.get("hasReparseAncestor")
+                                and not Path(frozen_ws).exists()
+                            )
+                            if is_same_task and not redirected and (
+                                (cur_id.get("ok") and all(tid.get("ok") for _, tid in target_ids) and same_logical_ws)
+                                or same_task_virtual_ok
+                            ):
+                                continue
+                            overlaps_any = False
+                            for tw, tid in target_ids:
+                                # 目标工作区本身无法解析物理身份，或经祖先重解析点无法证明独立
+                                if not tid.get("ok"):
+                                    # 兼容纯字符串虚拟工作区（仅限 synthetic 模式且双方均无重解析点/损坏联接的未落盘路径）
+                                    if (self.source != "real"
+                                            and not tid.get("hasReparseAncestor")
+                                            and not cur_id.get("hasReparseAncestor")
+                                            and not Path(tw).exists() and not Path(tw).is_symlink()
+                                            and (not frozen_ws or (not Path(frozen_ws).exists() and not Path(frozen_ws).is_symlink()))):
+                                        if self._workspaces_overlap(frozen_ws or frozen_real, tw):
+                                            overlaps_any = True
+                                            break
+                                        continue
+                                    overlaps_any = True
+                                    break
+                                # 1. 检查是否与原冻结物理目录重叠（保留原物理范围锁定）
+                                if frozen_real:
+                                    if self._physical_ids_overlap(frozen_id, tid, frozen_real, tw):
+                                        overlaps_any = True
+                                        break
+                                # 2. 检查是否与当前路径（含联接改向后的新目标目录）重叠
+                                if cur_id.get("ok"):
+                                    if self._physical_ids_overlap(cur_id, tid, frozen_ws, tw):
+                                        overlaps_any = True
+                                        break
+                                elif frozen_ws and self._workspaces_overlap(frozen_ws, tw):
+                                    overlaps_any = True
+                                    break
+                                # 3. 若发生祖先联接改向且当前路径已失效/归属不明，仅对物理上确定独立且无重解析点歧义的目录放行
+                                if redirected and tid.get("hasReparseAncestor"):
+                                    overlaps_any = True
+                                    break
+                            if not overlaps_any:
+                                continue
+                        locks.append(f"{src}:{r['task_id']}/{r['role']}/a{r['attempt_no']}")
+                finally:
+                    if conn_ctx is not None:
+                        conn_ctx.__exit__(None, None, None)
+            except (sqlite3.Error, OSError) as exc:
+                raise DomainError("write_lock_unreadable",
+                                  f"写锁扫描失败（fail-closed）：{src}（{exc}）",
+                                  exit_code=EXIT_BLOCKED)
+        return locks
+
+    _CANONICAL_CONTROLLER_ACTIONS: dict[str, str] = {
+        "变更主控端": "switch_controller",
+        "确认执行计划": "confirm_plan",
+        "登记/变更绑定": "bind",
+        "撤销绑定": "revoke_binding",
+        "新增任务": "create_task",
+        "调整范围": "update_scope",
+        "调整候选": "update_candidate",
+        "取消任务": "cancel_request",
+        "确认取消停写": "cancel_stop",
+        "确认取消": "cancel_confirm",
+        "派发": "dispatch",
+        "标记超时": "timeout",
+        "确认恢复/停写": "stop_confirm",
+        "评审/验收": "review",
+        "记录唤醒状态": "record_wake",
+    }
+    _EVENT_ALLOWED_ACTIONS: dict[str, tuple[str, ...]] = {
+        "task.created": ("create_task",),
+        "task.scope_updated": ("update_scope",),
+        "task.candidate_updated": ("update_candidate",),
+        "acceptance.invalidated": ("update_scope", "update_candidate"),
+        "task.cancel_requested": ("cancel_request",),
+        "cancel.stopped": ("cancel_stop",),
+        "task.cancelled": ("cancel_confirm",),
+        "attempt.created": ("dispatch",),
+        "task.dispatched": ("dispatch",),
+        "attempt.stop_confirmed": ("stop_confirm", "cancel_stop"),
+        "attempt.stopped": ("stop_confirm", "cancel_stop"),
+        "review.recorded": ("review",),
+        "review.artifact_drift": ("review",),
+        "binding.updated": ("bind",),
+        "binding.revoked": ("revoke_binding",),
+        "control.role_switched": ("switch_controller",),
+        "plan.confirmed": ("confirm_plan",),
+        "attempt.timed_out": ("timeout",),
+        "wake.recorded": ("record_wake",),
+        "wake.state": ("record_wake",),
+    }
+
+    _TASK_SCOPED_ACTIONS: frozenset[str] = frozenset({
+        "confirm_plan", "update_scope", "update_candidate",
+        "cancel_request", "cancel_stop", "cancel_confirm",
+        "dispatch", "timeout", "stop_confirm", "review", "record_wake",
+    })
+    _GLOBAL_ACTIONS: frozenset[str] = frozenset({
+        "create_task", "bind", "revoke_binding", "switch_controller",
+    })
+
+    def _verify_controller_operation_grant(
+        self,
+        conn: sqlite3.Connection | None,
+        live_role: str,
+        live_gen: int,
+        action: str,
+        *,
+        consume_nonce: bool = False,
+        task_id: str = "",
+        allow_unready_bind: bool = False,
+    ) -> None:
+        """真实模式或受控部署启用（或账本已绑定受控部署）时，主控写操作必须持有动作与目标任务严格匹配的可信授权。"""
+        dep, dep_err = self._load_deployment()
+        persisted_dep_id = ""
+        if conn is not None:
+            tbl = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='ledger_meta'").fetchone()
+            if tbl:
+                mrow = conn.execute("SELECT deployment_id FROM ledger_meta WHERE id = 1").fetchone()
+                persisted_dep_id = str(mrow[0] or "").strip() if mrow else ""
+        elif self.store.db_path.exists():
+            with self.store.connect() as c_meta:
+                tbl = c_meta.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='ledger_meta'").fetchone()
+                if tbl:
+                    mrow = c_meta.execute("SELECT deployment_id FROM ledger_meta WHERE id = 1").fetchone()
+                    persisted_dep_id = str(mrow[0] or "").strip() if mrow else ""
+        if dep is None:
+            if self.source == "real" or persisted_dep_id:
+                raise DomainError(
+                    "deployment_config_missing",
+                    f"真实模式或受控账本缺少可验证部署配置（{dep_err}），拒绝未就绪主控写入（{action}）",
+                    exit_code=EXIT_BLOCKED,
+                )
+            return
+        if persisted_dep_id and dep["deployment_id"] != persisted_dep_id:
+            raise DomainError(
+                "deployment_scope_mismatch",
+                f"受控部署 ID 不匹配（账本 {persisted_dep_id}，配置 {dep['deployment_id']}），拒绝{action}",
+                exit_code=EXIT_BLOCKED,
+            )
+        from .admin_auth import verify_operation_grant
+
+        grant = self._active_operation_grant
+        if not isinstance(grant, dict):
+            raise DomainError(
+                "controller_grant_required",
+                f"受控部署下主控 {live_role} 执行{action}必须提供可信签发的操作授权，禁止凭角色标签或默认身份写入",
+                exit_code=EXIT_BLOCKED,
+            )
+        binding_row = None
+        if conn is not None:
+            got_b = conn.execute("SELECT generation FROM bindings WHERE role = ?", (live_role,)).fetchone()
+            binding_gen = str(got_b[0] or "0") if got_b else "0"
+        else:
+            binding_row = self.binding(live_role) or {}
+            binding_gen = str(binding_row.get("generation") or "0") if binding_row else "0"
+        issuers_map = dep.get("trusted_issuers") or {}
+        if action in self._CANONICAL_CONTROLLER_ACTIONS:
+            expected_act = self._CANONICAL_CONTROLLER_ACTIONS[action]
+        elif action in self._EVENT_ALLOWED_ACTIONS:
+            allowed_acts = self._EVENT_ALLOWED_ACTIONS[action]
+            call_act = str(getattr(self, "_active_call_action", "") or "").strip()
+            expected_act = call_act if call_act in allowed_acts else allowed_acts[0]
+        else:
+            raise DomainError(
+                "operation_grant_action_mismatch",
+                f"未识别的主控写操作动作：{action}",
+                exit_code=EXIT_BLOCKED,
+            )
+        eff_task_id = str(task_id or "").strip()
+        is_task_scoped = expected_act in self._TASK_SCOPED_ACTIONS
+        if is_task_scoped and not eff_task_id:
+            raise DomainError(
+                "operation_grant_task_mismatch",
+                f"任务级主控操作 {expected_act} 缺少目标 task_id，拒绝放行",
+                exit_code=EXIT_BLOCKED,
+            )
+        ok, code, msg = verify_operation_grant(
+            grant,
+            secret_lookup=lambda iid: str((issuers_map.get(iid) or {}).get("key_material") or ""),
+            allowed_roles_lookup=lambda iid: list((issuers_map.get(iid) or {}).get("allowed_roles") or []),
+            expected_role=live_role,
+            expected_action=expected_act,
+            expected_ledger_id=dep["ledger_instance_id"],
+            expected_control_gen=live_gen,
+            expected_binding_gen=None if (allow_unready_bind and expected_act == "bind") else binding_gen,
+            expected_task_id=eff_task_id if is_task_scoped else "",
+            forbid_task_id=(expected_act in self._GLOBAL_ACTIONS),
+        )
+        if not ok:
+            raise DomainError(code, f"主控操作授权校验失败（{action}）：{msg}", exit_code=EXIT_BLOCKED)
+        nonce = str(grant.get("nonce") or "").strip()
+        cur_scope_nonce = getattr(self, "_active_grant_scope_nonce", "")
+        if conn is not None and nonce:
+            self._ensure_control_tables(conn)
+            seen = conn.execute("SELECT 1 FROM consumed_grants WHERE nonce = ?", (nonce,)).fetchone()
+            if seen and nonce != cur_scope_nonce:
+                raise DomainError("grant_replayed", f"主控操作授权 nonce 已被消费，拒绝重放（{action}）", exit_code=EXIT_BLOCKED)
+            if consume_nonce and not seen:
+                conn.execute(
+                    "INSERT INTO consumed_grants(nonce, action, role, consumed_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (nonce, expected_act, live_role, utcnow()),
+                )
+                self._active_grant_scope_nonce = nonce
+        elif nonce and self.store.db_path.exists():
+            with self.store.connect() as c_ng:
+                tbl = c_ng.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='consumed_grants'"
+                ).fetchone()
+                if tbl:
+                    seen = c_ng.execute("SELECT 1 FROM consumed_grants WHERE nonce = ?", (nonce,)).fetchone()
+                    if seen and nonce != cur_scope_nonce:
+                        raise DomainError("grant_replayed", f"主控操作授权 nonce 已被消费，拒绝重放（{action}）", exit_code=EXIT_BLOCKED)
+
+    def _assert_live_controller_in_tx(self, conn: sqlite3.Connection, action: str = "主控写操作",
+                                      *, allow_unready_bind: bool = False,
+                                      task_id: str = "") -> None:
+        """在 BEGIN IMMEDIATE 同事务内原子核对持久主控代次、主控绑定就绪状态及受控操作授权。"""
+        self._ensure_control_tables(conn)
+        got = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
+        if not got:
+            live_role, live_gen = "codex", 1
+        else:
+            live_role, live_gen = str(got[0]).strip().lower(), int(got[1])
+        if live_gen != self._bound_control_gen or live_role != self._bound_control_role:
+            raise DomainError(
+                "controller_stale",
+                f"事务提交前检测到主控已移交（本地 {self._bound_control_role}#g{self._bound_control_gen}，"
+                f"账本 {live_role}#g{live_gen}），原子拒绝{action}",
+                exit_code=EXIT_BLOCKED,
+            )
+        if self.source == "real" and not allow_unready_bind:
+            code, msg = self._controller_binding_problem(live_role, conn)
+            if code:
+                raise DomainError(
+                    "controller_binding_required",
+                    f"主控 {live_role} 尚未具备合格可信绑定（{msg}），拒绝{action}",
+                    exit_code=EXIT_BLOCKED,
+                )
+        # 无论是否冷启动首次绑定，均执行受控部署操作授权核验（冷启动仅允许绑定行尚未存在）
+        self._verify_controller_operation_grant(
+            conn, live_role, live_gen, action,
+            consume_nonce=True, task_id=task_id, allow_unready_bind=allow_unready_bind,
+        )
+
+    def _is_controller(self, role: str | None) -> bool:
+        live_role, _ = self._read_live_control_state()
+        return str(role or "").strip().lower() == live_role
+
+    def _resolve_controller_actor(self, actor: str | None, action: str,
+                                  *, allow_unready_bind: bool = False,
+                                  task_id: str = "") -> str:
+        live_role, live_gen = self._read_live_control_state()
+        if live_gen != self._bound_control_gen or live_role != self._bound_control_role:
+            raise DomainError(
+                "controller_stale",
+                f"当前实例持有的主控状态已过期（本地 {self._bound_control_role}#g{self._bound_control_gen}，"
+                f"账本已移交至 {live_role}#g{live_gen}），拒绝执行{action}",
+                exit_code=EXIT_BLOCKED,
+            )
+        effective = live_role if actor is None else str(actor).strip().lower()
+        if effective != live_role:
+            raise DomainError("only_codex", f"只有主控端（{live_role}）可以{action}")
+        if self.source == "real" and not allow_unready_bind:
+            code, msg = self._controller_binding_problem(live_role)
+            if code:
+                raise DomainError(
+                    "controller_binding_required",
+                    f"主控 {live_role} 尚未具备合格可信绑定（{msg}），拒绝{action}",
+                    exit_code=EXIT_BLOCKED,
+                )
+        self._active_grant_scope_nonce = ""
+        self._active_call_action = self._CANONICAL_CONTROLLER_ACTIONS.get(action, "")
+        self._verify_controller_operation_grant(
+            None, live_role, live_gen, action,
+            consume_nonce=False, task_id=task_id, allow_unready_bind=allow_unready_bind,
+        )
+        return effective
+
+    def acceptor_trust_root(self) -> dict[str, Any] | None:
+        if not self.store.db_path.exists():
+            return None
+        with self.store.connect() as conn:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='acceptor_trust_root'"
+            ).fetchone()
+            if not tbl:
+                return None
+            existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(acceptor_trust_root)").fetchall()}
+            want_cols = [
+                "subject", "token_sha256", "valid_until", "revoked_at", "generation", "updated_at",
+                "issuer_id", "deployment_id", "ledger_instance_id", "request_id", "enrolled_by_sid_digest",
+            ]
+            select_exprs = [c if c in existing_cols else f"'' AS {c}" for c in want_cols]
+            row = conn.execute(
+                f"SELECT {', '.join(select_exprs)} FROM acceptor_trust_root WHERE id = 1"
+            ).fetchone()
+            return dict(row) if row else None
+
+    def _require_admin_and_deployment(
+        self,
+        caller_token: Any,
+        *,
+        deployment_id: str = "",
+        ledger_instance_id: str = "",
+    ) -> tuple[dict[str, Any], Any]:
+        from .admin_auth import AdminTokenContext, get_current_windows_token_identity, verify_admin_caller
+
+        dep, dep_err = self._load_deployment()
+        if dep is None:
+            raise DomainError("deployment_config_missing", dep_err, exit_code=EXIT_BLOCKED)
+        eff_caller = caller_token if isinstance(caller_token, AdminTokenContext) else get_current_windows_token_identity()
+        live_lid = self.ledger_instance_id()
+        ok, code, msg = verify_admin_caller(
+            eff_caller,
+            dep,
+            expected_state_root=self.root,
+            expected_ledger_id=live_lid,
+            requested_deployment_id=deployment_id,
+            requested_ledger_id=ledger_instance_id,
+        )
+        if not ok:
+            raise DomainError(code, msg, exit_code=EXIT_BLOCKED)
+        return dep, eff_caller
+
+    @staticmethod
+    def _validate_material_against_deployment(
+        dep: dict[str, Any],
+        *,
+        issuer_id: str,
+        material_sha256: str,
+    ) -> str:
+        iid = str(issuer_id or "").strip()
+        issuers = dep.get("trusted_issuers") or {}
+        if not iid or iid not in issuers:
+            raise DomainError(
+                "untrusted_issuer",
+                f"签发者 {iid or '<empty>'} 不在受控部署认可名单内",
+                exit_code=EXIT_BLOCKED,
+            )
+        allowed_roles = issuers[iid].get("allowed_roles") or []
+        if not allowed_roles or "codex" not in allowed_roles:
+            raise DomainError(
+                "untrusted_issuer",
+                f"签发者 {iid} 无权签发 Codex 终验验证材料",
+                exit_code=EXIT_BLOCKED,
+            )
+        allowed_fps = dep.get("allowed_material_fingerprints") or []
+        if not allowed_fps or material_sha256.lower() not in allowed_fps:
+            raise DomainError(
+                "material_fingerprint_mismatch",
+                "验证材料指纹与受控部署白名单不匹配，拒绝登记",
+                exit_code=EXIT_BLOCKED,
+            )
+        public_key = issuers[iid].get("acceptor_p256")
+        if public_key and hashlib.sha256(bytes.fromhex(public_key)).hexdigest() != material_sha256.lower():
+            raise DomainError("material_fingerprint_mismatch", "终验材料指纹与登记公钥不匹配", exit_code=EXIT_BLOCKED)
+        return iid
+
+    @staticmethod
+    def _acceptor_session_pin(dep: dict[str, Any], issuer_id: str, current_pin: str = "") -> str:
+        issuers = dep["trusted_issuers"]
+        pin = issuers[issuer_id].get("acceptor_session_sha256") or ""
+        if not pin and (current_pin or any(record.get("acceptor_p256") for record in issuers.values())):
+            raise DomainError("acceptor_p256_required", "终验信任根已要求指定原会话的独立公钥", exit_code=EXIT_BLOCKED)
+        return pin
+
+    @_state_locked
+    @_serialized
+    def enroll_acceptor_trust_root(
+        self,
+        *,
+        token_sha256: str = "",
+        token: str = "",
+        issuer_id: str = "",
+        deployment_id: str = "",
+        ledger_instance_id: str = "",
+        request_id: str = "",
+        valid_until: str = "",
+        caller_token: Any = None,
+    ) -> dict[str, Any]:
+        """显式首次登记独立 Codex 终验信任根（仅经 Windows 令牌核验的授权管理员可执行）。"""
+        dep, eff_caller = self._require_admin_and_deployment(
+            caller_token, deployment_id=deployment_id, ledger_instance_id=ledger_instance_id
+        )
+        new_hash = str(token_sha256 or "").strip().lower()
+        if token.strip():
+            new_hash = hashlib.sha256(token.strip().encode("utf-8")).hexdigest().lower()
+        if not valid_sha256(new_hash):
+            raise DomainError("bad_acceptor_root", "必须提供合法 64 位验证材料 SHA-256 指纹", exit_code=EXIT_USAGE)
+        vu = str(valid_until or "").strip()
+        if vu and parse_timestamp(vu) is None:
+            raise DomainError("bad_acceptor_root", "valid_until 必须是可解析时间", exit_code=EXIT_USAGE)
+        iid = self._validate_material_against_deployment(dep, issuer_id=issuer_id, material_sha256=new_hash)
+        req_id = str(request_id or "").strip()
+        now = utcnow()
+        sid_digest = eff_caller.redacted().get("sidDigest", "")
+        live_lid = dep["ledger_instance_id"]
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._ensure_control_tables(conn)
+                existing = conn.execute(
+                    "SELECT token_sha256, revoked_at, generation, issuer_id, request_id, "
+                    "deployment_id, ledger_instance_id, valid_until, public_session_sha256 "
+                    "FROM acceptor_trust_root WHERE id = 1"
+                ).fetchone()
+                if existing:
+                    ex_hash = str(existing[0] or "").strip().lower()
+                    ex_rev = str(existing[1] or "").strip()
+                    ex_gen = int(existing[2] or 1)
+                    ex_iid = str(existing[3] or "").strip()
+                    ex_req = str(existing[4] or "").strip()
+                    if req_id and ex_req and req_id == ex_req and not ex_rev:
+                        pin = self._acceptor_session_pin(dep, iid, existing[8])
+                        if ex_hash == new_hash and ex_iid == iid and pin == existing[8]:
+                            conn.execute("COMMIT")
+                            return {
+                                "ok": True, "applied": False, "duplicate": True,
+                                "subject": "codex", "generation": ex_gen,
+                                "fingerprint_prefix": ex_hash[:12],
+                                "issuer_id": ex_iid, "deployment_id": dep["deployment_id"],
+                                "ledger_instance_id": live_lid,
+                            }
+                        raise DomainError(
+                            "acceptor_root_conflict",
+                            "首次登记重放请求 ID 相同但验证材料不一致，拒绝覆盖",
+                            exit_code=EXIT_BLOCKED,
+                        )
+                    raise DomainError(
+                        "acceptor_root_already_enrolled",
+                        "终验信任根已完成首次登记（或已撤销），禁止重复首次登记",
+                        exit_code=EXIT_BLOCKED,
+                    )
+                pin = self._acceptor_session_pin(dep, iid)
+                conn.execute(
+                    "INSERT OR REPLACE INTO ledger_meta(id, ledger_instance_id, deployment_id, initialized_at) "
+                    "VALUES (1, ?, ?, ?)",
+                    (live_lid, dep["deployment_id"], now),
+                )
+                conn.execute(
+                    "INSERT INTO acceptor_trust_root("
+                    "id, subject, token_sha256, valid_until, revoked_at, generation, updated_at, "
+                    "issuer_id, deployment_id, ledger_instance_id, request_id, enrolled_by_sid_digest, public_session_sha256"
+                    ") VALUES (1, 'codex', ?, ?, '', 1, ?, ?, ?, ?, ?, ?, ?)",
+                    (new_hash, vu, now, iid, dep["deployment_id"], live_lid, req_id, sid_digest, pin),
+                )
+                conn.execute(
+                    "INSERT INTO events(ts, type, task_id, role, actor, payload) VALUES (?, ?, '', 'codex', ?, ?)",
+                    (now, "acceptor_root.enrolled", f"win-admin:{sid_digest}", canonical({
+                        "generation": 1, "issuer_id": iid, "fingerprint_prefix": new_hash[:12],
+                        "deployment_id": dep["deployment_id"], "ledger_instance_id": live_lid,
+                        "request_id": req_id, "admin": eff_caller.redacted(),
+                    })),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return {
+            "ok": True, "applied": True, "duplicate": False,
+            "subject": "codex", "generation": 1, "fingerprint_prefix": new_hash[:12],
+            "issuer_id": iid, "deployment_id": dep["deployment_id"],
+            "ledger_instance_id": live_lid, "updated_at": now,
+        }
+
+    @_state_locked
+    @_serialized
+    def rotate_acceptor_trust_root(
+        self,
+        *,
+        token_sha256: str = "",
+        token: str = "",
+        issuer_id: str = "",
+        deployment_id: str = "",
+        ledger_instance_id: str = "",
+        valid_until: str = "",
+        caller_token: Any = None,
+    ) -> dict[str, Any]:
+        """授权管理员显式轮换当前活跃终验信任根（推进代次并写审计事件）。"""
+        dep, eff_caller = self._require_admin_and_deployment(
+            caller_token, deployment_id=deployment_id, ledger_instance_id=ledger_instance_id
+        )
+        new_hash = str(token_sha256 or "").strip().lower()
+        if token.strip():
+            new_hash = hashlib.sha256(token.strip().encode("utf-8")).hexdigest().lower()
+        if not valid_sha256(new_hash):
+            raise DomainError("bad_acceptor_root", "必须提供合法 64 位验证材料 SHA-256 指纹", exit_code=EXIT_USAGE)
+        vu = str(valid_until or "").strip()
+        if vu and parse_timestamp(vu) is None:
+            raise DomainError("bad_acceptor_root", "valid_until 必须是可解析时间", exit_code=EXIT_USAGE)
+        iid = self._validate_material_against_deployment(dep, issuer_id=issuer_id, material_sha256=new_hash)
+        now = utcnow()
+        sid_digest = eff_caller.redacted().get("sidDigest", "")
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._ensure_control_tables(conn)
+                existing = conn.execute(
+                    "SELECT token_sha256, revoked_at, generation, valid_until, public_session_sha256 "
+                    "FROM acceptor_trust_root WHERE id = 1"
+                ).fetchone()
+                if not existing:
+                    raise DomainError("acceptor_root_missing", "终验信任根尚未首次登记，不能轮换", exit_code=EXIT_BLOCKED)
+                if str(existing[1] or "").strip():
+                    raise DomainError("acceptor_root_revoked", "终验信任根已撤销，必须走显式恢复流程", exit_code=EXIT_BLOCKED)
+                cur_hash = str(existing[0] or "").strip().lower()
+                if cur_hash == new_hash:
+                    raise DomainError("rotate_must_change_material", "轮换必须更换新的验证材料，禁止复用当前材料", exit_code=EXIT_BLOCKED)
+                if conn.execute("SELECT 1 FROM revoked_acceptor_materials WHERE token_sha256 = ?", (new_hash,)).fetchone():
+                    raise DomainError("acceptor_material_revoked", "该验证材料曾被撤销，禁止通过轮换复活", exit_code=EXIT_BLOCKED)
+                cur_vu = str(existing[3] or "").strip()
+                if cur_vu:
+                    exp_vu = parse_timestamp(cur_vu)
+                    if exp_vu is None or datetime.now(timezone.utc) > exp_vu:
+                        raise DomainError("acceptor_root_expired", "当前终验信任根已过期，必须走显式恢复流程", exit_code=EXIT_BLOCKED)
+                next_gen = int(existing[2] or 1) + 1
+                pin = self._acceptor_session_pin(dep, iid, existing[4])
+                conn.execute(
+                    "UPDATE acceptor_trust_root SET token_sha256=?, valid_until=?, generation=?, "
+                    "issuer_id=?, updated_at=?, enrolled_by_sid_digest=?, public_session_sha256=? WHERE id=1",
+                    (new_hash, vu, next_gen, iid, now, sid_digest, pin),
+                )
+                conn.execute(
+                    "INSERT INTO events(ts, type, task_id, role, actor, payload) VALUES (?, ?, '', 'codex', ?, ?)",
+                    (now, "acceptor_root.rotated", f"win-admin:{sid_digest}", canonical({
+                        "generation": next_gen, "issuer_id": iid, "fingerprint_prefix": new_hash[:12],
+                        "deployment_id": dep["deployment_id"], "ledger_instance_id": dep["ledger_instance_id"],
+                    })),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return {
+            "ok": True, "applied": True, "subject": "codex", "generation": next_gen,
+            "fingerprint_prefix": new_hash[:12], "issuer_id": iid, "updated_at": now,
+        }
+
+    @_state_locked
+    @_serialized
+    def recover_acceptor_trust_root(
+        self,
+        *,
+        token_sha256: str = "",
+        token: str = "",
+        issuer_id: str = "",
+        reason: str = "",
+        deployment_id: str = "",
+        ledger_instance_id: str = "",
+        valid_until: str = "",
+        caller_token: Any = None,
+    ) -> dict[str, Any]:
+        """授权管理员显式恢复已撤销/已过期终验信任根（推进新代次并生成独立审计事件与回执）。"""
+        if not str(reason or "").strip():
+            raise DomainError("recovery_reason_required", "显式恢复终验信任根必须填写审计原因", exit_code=EXIT_USAGE)
+        dep, eff_caller = self._require_admin_and_deployment(
+            caller_token, deployment_id=deployment_id, ledger_instance_id=ledger_instance_id
+        )
+        new_hash = str(token_sha256 or "").strip().lower()
+        if token.strip():
+            new_hash = hashlib.sha256(token.strip().encode("utf-8")).hexdigest().lower()
+        if not valid_sha256(new_hash):
+            raise DomainError("bad_acceptor_root", "必须提供合法 64 位验证材料 SHA-256 指纹", exit_code=EXIT_USAGE)
+        vu = str(valid_until or "").strip()
+        if vu and parse_timestamp(vu) is None:
+            raise DomainError("bad_acceptor_root", "valid_until 必须是可解析时间", exit_code=EXIT_USAGE)
+        iid = self._validate_material_against_deployment(dep, issuer_id=issuer_id, material_sha256=new_hash)
+        now = utcnow()
+        sid_digest = eff_caller.redacted().get("sidDigest", "")
+        recovery_receipt_id = f"RECOVER-{digest({'ts': now, 'fp': new_hash, 'reason': reason})[:16]}"
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._ensure_control_tables(conn)
+                existing = conn.execute(
+                    "SELECT token_sha256, revoked_at, generation, valid_until, public_session_sha256 "
+                    "FROM acceptor_trust_root WHERE id = 1"
+                ).fetchone()
+                if not existing:
+                    raise DomainError("acceptor_root_missing", "空库未首次登记，禁止通过恢复绕过首次登记", exit_code=EXIT_BLOCKED)
+                old_hash = str(existing[0] or "").strip().lower()
+                is_revoked = bool(str(existing[1] or "").strip())
+                vu_cur = str(existing[3] or "").strip()
+                is_expired = False
+                if vu_cur:
+                    exp_cur = parse_timestamp(vu_cur)
+                    is_expired = (exp_cur is None) or (datetime.now(timezone.utc) > exp_cur)
+                if not is_revoked and not is_expired:
+                    raise DomainError("recovery_not_applicable", "当前终验信任根仍处于活跃状态，请使用轮换而非恢复", exit_code=EXIT_BLOCKED)
+                if old_hash == new_hash or conn.execute(
+                    "SELECT 1 FROM revoked_acceptor_materials WHERE token_sha256 = ?", (new_hash,)
+                ).fetchone():
+                    raise DomainError("recovery_must_rotate_material", "显式恢复必须更换全新的未撤销验证材料，禁止复活已撤销旧凭证", exit_code=EXIT_BLOCKED)
+                next_gen = int(existing[2] or 1) + 1
+                pin = self._acceptor_session_pin(dep, iid, existing[4])
+                conn.execute(
+                    "UPDATE acceptor_trust_root SET token_sha256=?, valid_until=?, revoked_at='', "
+                    "generation=?, issuer_id=?, updated_at=?, enrolled_by_sid_digest=?, public_session_sha256=? WHERE id=1",
+                    (new_hash, vu, next_gen, iid, now, sid_digest, pin),
+                )
+                conn.execute(
+                    "INSERT INTO events(ts, type, task_id, role, actor, payload) VALUES (?, ?, '', 'codex', ?, ?)",
+                    (now, "acceptor_root.recovered", f"win-admin:{sid_digest}", canonical({
+                        "generation": next_gen, "issuer_id": iid, "fingerprint_prefix": new_hash[:12],
+                        "reason": reason.strip(), "receipt_id": recovery_receipt_id,
+                        "deployment_id": dep["deployment_id"], "ledger_instance_id": dep["ledger_instance_id"],
+                    })),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return {
+            "ok": True, "applied": True, "subject": "codex", "generation": next_gen,
+            "receipt_id": recovery_receipt_id, "fingerprint_prefix": new_hash[:12],
+            "issuer_id": iid, "reason": reason.strip(), "updated_at": now,
+        }
+
+    def handle_admin_pipe_request(self, req: dict[str, Any], caller_token: Any) -> dict[str, Any]:
+        """Windows 受保护本地命名管道管理入口请求分发（强制使用 OS 模拟令牌）。"""
+        op = str(req.get("op") or "").strip().lower()
+        try:
+            if op == "enroll":
+                return self.enroll_acceptor_trust_root(
+                    token_sha256=str(req.get("token_sha256") or ""),
+                    issuer_id=str(req.get("issuer_id") or ""),
+                    deployment_id=str(req.get("deployment_id") or ""),
+                    ledger_instance_id=str(req.get("ledger_instance_id") or ""),
+                    request_id=str(req.get("request_id") or ""),
+                    valid_until=str(req.get("valid_until") or ""),
+                    caller_token=caller_token,
+                )
+            if op == "rotate":
+                return self.rotate_acceptor_trust_root(
+                    token_sha256=str(req.get("token_sha256") or ""),
+                    issuer_id=str(req.get("issuer_id") or ""),
+                    deployment_id=str(req.get("deployment_id") or ""),
+                    ledger_instance_id=str(req.get("ledger_instance_id") or ""),
+                    valid_until=str(req.get("valid_until") or ""),
+                    caller_token=caller_token,
+                )
+            if op == "revoke":
+                return self.revoke_acceptor_trust_root(
+                    reason=str(req.get("reason") or "admin-pipe-revoke"),
+                    deployment_id=str(req.get("deployment_id") or ""),
+                    ledger_instance_id=str(req.get("ledger_instance_id") or ""),
+                    caller_token=caller_token,
+                )
+            if op == "recover":
+                return self.recover_acceptor_trust_root(
+                    token_sha256=str(req.get("token_sha256") or ""),
+                    issuer_id=str(req.get("issuer_id") or ""),
+                    reason=str(req.get("reason") or ""),
+                    deployment_id=str(req.get("deployment_id") or ""),
+                    ledger_instance_id=str(req.get("ledger_instance_id") or ""),
+                    valid_until=str(req.get("valid_until") or ""),
+                    caller_token=caller_token,
+                )
+            return {"ok": False, "code": "unknown_admin_op", "error": f"不支持的管理操作：{op}"}
+        except DomainError as exc:
+            return exc.as_dict()
+
+    _ALLOWED_MCP_PIPE_KEYS: frozenset[str] = frozenset({
+        "op", "endpoint_id", "tool_name", "tool_args", "connection_id", "connection_proof",
+        "proof_nonce", "approval_request_id",
+    })
+
+    COORDINATOR_AUTH_MATRIX: dict[str, dict[str, Any]] = {
+        # 提权管理员维护（4 类）：Windows OS 模拟令牌高完整性 + allowed_admin_sids
+        "enroll": {"category": "admin", "enabled": True, "auth": "windows_elevated_admin_token", "task_scoped": False},
+        "rotate": {"category": "admin", "enabled": True, "auth": "windows_elevated_admin_token", "task_scoped": False},
+        "revoke": {"category": "admin", "enabled": True, "auth": "windows_elevated_admin_token", "task_scoped": False},
+        "recover": {"category": "admin", "enabled": True, "auth": "windows_elevated_admin_token", "task_scoped": False},
+        # MCP 工具（5 类）：服务端受保护本地注册 + Windows 客户端 SID + 受信连接 + 服务端权威证明库
+        "list_mcp_tasks": {"category": "mcp", "enabled": True, "auth": "server_endpoint_and_per_call_proof", "task_scoped": "optional"},
+        "claim_mcp_task": {"category": "mcp", "enabled": True, "auth": "server_endpoint_and_per_call_proof", "task_scoped": True},
+        "submit_mcp_result": {"category": "mcp", "enabled": True, "auth": "server_endpoint_and_per_call_proof", "task_scoped": True},
+        "send_mcp_message": {"category": "mcp", "enabled": True, "auth": "server_endpoint_and_per_call_proof", "task_scoped": True},
+        "read_mcp_inbox": {"category": "mcp", "enabled": True, "auth": "server_endpoint_and_per_call_proof", "task_scoped": "optional"},
+        "approval_request": {"category": "approval", "enabled": True, "auth": "pilot_endpoint", "task_scoped": True},
+        "approval_status": {"category": "approval", "enabled": True, "auth": "pilot_endpoint", "task_scoped": True},
+        "approval_pending": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
+        "approval_decide": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
+        "approval_register": {"category": "approval", "enabled": True, "auth": "windows_elevated_admin_token", "task_scoped": False},
+        # 主控写操作（15 类）：单次签名主控授权 + 主控代次/绑定代次/任务作用域
+        "bind": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": False},
+        "revoke_binding": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": False},
+        "switch_controller": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": False},
+        "create_task": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": False},
+        "confirm_plan": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": True},
+        "update_scope": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": True},
+        "update_candidate": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": True},
+        "dispatch": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": True},
+        "timeout": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": True},
+        "stop_confirm": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": True},
+        "cancel_request": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": True},
+        "cancel_stop": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": True},
+        "cancel_confirm": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": True},
+        "review": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": True},
+        "set_wake_state": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": True},
+        # 独立终验（1 类）：单次可撤销 Codex 终验授权（含任务/原会话/Codex 绑定代次/主控代次/根代次/材料指纹）
+        "accept_task": {"category": "acceptor", "enabled": True, "auth": "single_use_codex_acceptor_grant", "task_scoped": True},
+        "accept_intent": {"category": "readonly", "enabled": True, "auth": "windows_acceptor_signer_sid", "task_scoped": True},
+        # 保留的受控协调器运行操作（4 类）：单次签名操作授权 + 角色/动作/任务作用域 + 提交前代次复核
+        "poll": {"category": "coordinator_ops", "enabled": True, "auth": "single_use_coordinator_op_grant", "allowed_roles": ("live_controller", "scheduler"), "task_scoped": "optional"},
+        "verify_delivery": {"category": "coordinator_ops", "enabled": True, "auth": "single_use_coordinator_op_grant", "allowed_roles": ("live_controller", "scheduler"), "task_scoped": True},
+        "answer_message": {"category": "coordinator_ops", "enabled": True, "auth": "single_use_coordinator_op_grant", "allowed_roles": ("live_controller",), "task_scoped": True},
+        "verify_message": {"category": "coordinator_ops", "enabled": True, "auth": "single_use_coordinator_op_grant", "allowed_roles": ("live_controller", "scheduler"), "task_scoped": True},
+        # 关闭的原始共享管道操作（2 类）：无独立授权需求，执行端必须经受控 MCP 工具通道提交
+        "handback": {"category": "disabled", "enabled": False, "auth": "disabled", "disabled_code": "raw_pipe_op_disabled", "reason": "执行端交回必须经受控 MCP submit_mcp_result 通道执行，禁止原始管道 handback"},
+        "send_message": {"category": "disabled", "enabled": False, "auth": "disabled", "disabled_code": "raw_pipe_op_disabled", "reason": "跨端消息必须经受控 MCP send_mcp_message 通道执行，禁止原始管道 send_message"},
+        # 只读状态查询（1 类，仅限管理员/服务 SID，脱敏输出不含跨端消息明文正文）
+        "status": {"category": "readonly", "enabled": True, "auth": "admin_or_service_sid_redacted", "task_scoped": "optional"},
+    }
+
+    @classmethod
+    def coordinator_auth_matrix(cls) -> dict[str, dict[str, Any]]:
+        """返回协调器完整授权矩阵的深拷贝快照（用于审计与验收证据）。"""
+        return json.loads(json.dumps(cls.COORDINATOR_AUTH_MATRIX, ensure_ascii=False))
+
+    def _verify_coordinator_op_grant(
+        self,
+        op: str,
+        args: dict[str, Any],
+        grant: Any,
+    ) -> tuple[str, Any]:
+        """对保留协调器运行操作（poll/verify_delivery/answer_message/verify_message）在任何副作用前鉴权，并返回事务内代次复核与 nonce 消费回调。"""
+        from .admin_auth import verify_operation_grant
+
+        dep, dep_err = self._load_deployment()
+        if dep is None:
+            raise DomainError(
+                "deployment_config_missing",
+                f"协调器运行操作 {op} 缺少可验证受控部署配置（{dep_err}），拒绝执行",
+                exit_code=EXIT_BLOCKED,
+            )
+        if not isinstance(grant, dict):
+            raise DomainError(
+                "operation_grant_required",
+                f"协调器操作 {op} 必须提供受控签发的单次操作授权",
+                exit_code=EXIT_BLOCKED,
+            )
+        live_role, live_gen = self._read_live_control_state()
+        if live_role != self._bound_control_role or live_gen != self._bound_control_gen:
+            # 协调器守护进程同步到实时控制代次，防止移交后自身僵死；仍按最新 live_gen 严格校对 grant
+            self.control_role = live_role
+            self._bound_control_role = live_role
+            self._bound_control_gen = live_gen
+        entry = self.COORDINATOR_AUTH_MATRIX[op]
+        allowed_roles: set[str] = set()
+        for r in entry.get("allowed_roles") or ():
+            allowed_roles.add(live_role if r == "live_controller" else str(r))
+        grant_role = str(grant.get("role") or "").strip().lower()
+        if not grant_role or grant_role not in allowed_roles:
+            raise DomainError(
+                "operation_grant_role_mismatch",
+                f"操作 {op} 仅允许角色 {sorted(allowed_roles)}，拒绝角色 {grant_role or '<empty>'}",
+                exit_code=EXIT_BLOCKED,
+            )
+        if op == "answer_message":
+            req_from = str(args.get("from_role") or "").strip().lower()
+            if req_from and req_from != live_role:
+                raise DomainError(
+                    "operation_grant_role_mismatch",
+                    f"协调器管道 answer_message 仅允许当前主控 {live_role} 以自身身份答复，拒绝 from_role={req_from}",
+                    exit_code=EXIT_BLOCKED,
+                )
+            req_actor = str(args.get("actor") or "").strip().lower()
+            if req_actor and req_actor != live_role:
+                raise DomainError(
+                    "operation_grant_role_mismatch",
+                    f"协调器管道 answer_message 拒绝非当前主控 actor={req_actor}",
+                    exit_code=EXIT_BLOCKED,
+                )
+        task_scope_mode = entry.get("task_scoped")
+        eff_task_id = str(args.get("task_id") or "").strip()
+        if task_scope_mode is True:
+            if not eff_task_id:
+                raise DomainError(
+                    "operation_grant_task_mismatch",
+                    f"任务级协调器操作 {op} 必须显式指定目标 task_id",
+                    exit_code=EXIT_BLOCKED,
+                )
+        if op in ("answer_message", "verify_message"):
+            msg_id = str(args.get("msg_id") or args.get("message_id") or "").strip()
+            if not msg_id:
+                raise DomainError("message_not_found", f"操作 {op} 缺少 msg_id", exit_code=EXIT_USAGE)
+            msg_row = self.store.row("messages", msg_id=msg_id) if self.store.db_path.exists() else None
+            if msg_row and str(msg_row.get("task_id") or "") != eff_task_id:
+                raise DomainError(
+                    "operation_grant_task_mismatch",
+                    f"消息 {msg_id} 属于任务 {msg_row.get('task_id')}，与请求任务 {eff_task_id} 不符",
+                    exit_code=EXIT_BLOCKED,
+                )
+        expected_bgen: str | None = None
+        if grant_role == live_role:
+            b_row = self.binding(live_role) or {}
+            if self.source == "real":
+                code_b, msg_b = self._controller_binding_problem(live_role)
+                if code_b:
+                    raise DomainError("controller_binding_required", msg_b, exit_code=EXIT_BLOCKED)
+            expected_bgen = str(b_row.get("generation") or "0")
+        issuers_map = dep.get("trusted_issuers") or {}
+        ok, code, msg = verify_operation_grant(
+            grant,
+            secret_lookup=lambda iid: str((issuers_map.get(iid) or {}).get("key_material") or ""),
+            allowed_roles_lookup=lambda iid: list((issuers_map.get(iid) or {}).get("allowed_roles") or []),
+            expected_role=grant_role,
+            expected_action=op,
+            expected_ledger_id=dep["ledger_instance_id"],
+            expected_control_gen=live_gen,
+            expected_binding_gen=expected_bgen,
+            expected_task_id=eff_task_id if eff_task_id else "",
+            forbid_task_id=(task_scope_mode == "optional" and not eff_task_id),
+        )
+        if not ok:
+            raise DomainError(code, f"协调器操作授权校验失败（{op}）：{msg}", exit_code=EXIT_BLOCKED)
+        nonce = str(grant.get("nonce") or "").strip()
+        if nonce and self.store.db_path.exists():
+            with self.store.connect() as c_ng:
+                tbl = c_ng.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='consumed_grants'"
+                ).fetchone()
+                if tbl and c_ng.execute("SELECT 1 FROM consumed_grants WHERE nonce = ?", (nonce,)).fetchone():
+                    raise DomainError("grant_replayed", f"协调器操作授权 nonce 已被消费，拒绝重放（{op}）", exit_code=EXIT_BLOCKED)
+        state = {"consumed": False}
+
+        def _check_state_in_tx(conn: sqlite3.Connection) -> None:
+            self._ensure_control_tables(conn)
+            got = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
+            tx_role = str(got[0]).strip().lower() if got else "codex"
+            tx_gen = int(got[1]) if got else 1
+            if tx_role != live_role or tx_gen != live_gen:
+                raise DomainError(
+                    "controller_stale",
+                    f"执行或提交前检测到主控代次已变更（请求 {live_role}#g{live_gen}，账本 {tx_role}#g{tx_gen}），拒绝继续 {op}",
+                    exit_code=EXIT_BLOCKED,
+                )
+            if grant_role == live_role and expected_bgen is not None:
+                self._assert_binding_active_in_tx(conn, live_role, expected_bgen)
+
+        def _consume_in_tx(conn: sqlite3.Connection) -> None:
+            _check_state_in_tx(conn)
+            if state["consumed"]:
+                return
+            if nonce:
+                seen = conn.execute("SELECT 1 FROM consumed_grants WHERE nonce = ?", (nonce,)).fetchone()
+                if seen:
+                    raise DomainError("grant_replayed", f"协调器操作授权 nonce 已被消费（{op}）", exit_code=EXIT_BLOCKED)
+                conn.execute(
+                    "INSERT INTO consumed_grants(nonce, action, role, consumed_at) VALUES (?, ?, ?, ?)",
+                    (nonce, op, grant_role, utcnow()),
+                )
+            state["consumed"] = True
+
+        return grant_role, (_check_state_in_tx, _consume_in_tx, state)
+
+    def _load_coordinator_mcp_tool(self, op: str, req: dict[str, Any], caller_token: Any,
+                                   *, approval_setup: bool = False) -> tuple[Any, str, dict[str, Any], str]:
+        """在受保护协调器服务端权威加载本地 MCP 注册、分层核验 Windows 进程 SID/受信连接/逐调用 proof 与 roots 边界后执行 MCP 业务。"""
+        from .admin_auth import PROTECTED_CONFIG_ANCHOR_SIDS, read_path_security_info, verify_protected_path
+        from .mcp_server import EndpointError, ToolServer, load_endpoint
+
+        # 严格顶层键白名单：严禁客户端在管道请求中夹带任何额外字段（包括任意大小写/驼峰变体覆盖证明源、会话、工作区或授权根）
+        extra_keys = sorted(set(req.keys()) - self._ALLOWED_MCP_PIPE_KEYS)
+        if extra_keys:
+            raise DomainError(
+                "untrusted_proof_source",
+                f"禁止客户端通过管道传递非白名单字段覆盖受保护服务端配置：{','.join(extra_keys)}",
+                exit_code=EXIT_BLOCKED,
+            )
+        endpoint_id = str(req.get("endpoint_id") or "").strip()
+        if self._approval_queue is not None and endpoint_id != "dsh":
+            raise DomainError("approval_endpoint_disabled", "审批试点仅开放 DSH", exit_code=EXIT_BLOCKED)
+        if not endpoint_id or "/" in endpoint_id or "\\" in endpoint_id or ".." in endpoint_id:
+            raise DomainError(
+                "endpoint_id_required",
+                "协调器 MCP 管道请求必须提供合法的受保护本地注册 endpoint_id",
+                exit_code=EXIT_BLOCKED,
+            )
+        tool_name = str(req.get("tool_name") or "").strip()
+        tool_args = req.get("tool_args")
+        if not isinstance(tool_args, dict):
+            raise DomainError("bad_mcp_args", "协调器 MCP 请求缺少合法 tool_args", exit_code=EXIT_USAGE)
+        connection_id = str(req.get("connection_id") or "").strip()
+        cfg_dir = getattr(self.adapters, "config_dir", None)
+        if not cfg_dir:
+            raise DomainError("config_dir_missing", "协调器缺少受保护 config_dir，无法权威加载 MCP 注册", exit_code=EXIT_BLOCKED)
+        cfg_path = Path(cfg_dir)
+        ep_file = cfg_path / "mcp" / f"{endpoint_id}.json"
+        for check_p in (cfg_path, cfg_path / "mcp", ep_file):
+            if os.path.lexists(str(check_p)):
+                pinfo = read_path_security_info(check_p)
+                if pinfo["isReparse"] or pinfo["reparseAncestors"]:
+                    raise DomainError(
+                        "untrusted_proof_source",
+                        f"受保护 MCP 注册路径含联接/重解析点，拒绝信任：{check_p.name}",
+                        exit_code=EXIT_BLOCKED,
+                    )
+        dep, dep_err = self._load_deployment()
+        if self.source == "real" and not self._approval_deployment_matches(dep):
+            raise DomainError("approval_unavailable", "审批部署变更后须重新审核启动", exit_code=EXIT_BLOCKED)
+        if self._medium_dsh_sid:
+            from .admin_auth import verify_medium_dsh_layout
+            if not verify_medium_dsh_layout(dep, self._deployment_config_path, self.root):
+                raise DomainError("approval_private_acl_unverified", "DSH 私有部署 ACL 已变化", exit_code=EXIT_BLOCKED)
+        if self.source == "real" and dep is None:
+            raise DomainError(
+                "deployment_config_missing",
+                f"真实模式协调器 MCP 入口缺少可验证部署配置（{dep_err}），拒绝执行",
+                exit_code=EXIT_BLOCKED,
+            )
+
+        def _assert_protected_file_owner(target_p: Path, label: str) -> None:
+            if os.name != "nt" or not target_p.exists():
+                return
+            anchor = (
+                set(self._trusted_config_owners)
+                if self._trusted_config_owners is not None
+                else set(PROTECTED_CONFIG_ANCHOR_SIDS)
+            )
+            explicit_dep = set((dep or {}).get("protected_config_owner_sids") or [])
+            must_check = (
+                self._trusted_config_owners is not None
+                or bool(explicit_dep)
+                or self._service_token is None
+            )
+            if not must_check:
+                return
+            allowed_owners = (anchor & explicit_dep) if explicit_dep else anchor
+            sec = read_path_security_info(target_p)
+            if not allowed_owners or not sec.get("ownerSid") or sec["ownerSid"] not in allowed_owners:
+                raise DomainError(
+                    "untrusted_proof_source",
+                    f"{label}所有者不在受保护系统归属锚点内，拒绝信任",
+                    exit_code=EXIT_BLOCKED,
+                )
+
+        if dep is not None and ep_file.exists():
+            _assert_protected_file_owner(ep_file, "MCP 注册文件")
+            if self.source == "real" and (
+                self._approval_queue is not None
+                or (self._trusted_config_owners is None and self._service_token is None)
+            ):
+                registered = (ep_file,) if not self._medium_dsh_sid else (ep_file.parent, ep_file)
+                if not all(verify_protected_path(
+                    path, service_sid=dep["service_sid"], private=bool(self._medium_dsh_sid),
+                    exact_trust=bool(self._medium_dsh_sid),
+                ) for path in registered):
+                    raise DomainError("untrusted_proof_source", "MCP 注册未通过 Windows ACL 验证", exit_code=EXIT_BLOCKED)
+        op_to_tool = {
+            "list_mcp_tasks": "trisession_list_tasks",
+            "claim_mcp_task": "trisession_claim_task",
+            "submit_mcp_result": "trisession_submit_result",
+            "send_mcp_message": "trisession_send_message",
+            "read_mcp_inbox": "trisession_read_inbox",
+        }
+        expected_tool = op_to_tool.get(op, "")
+        if not expected_tool or (tool_name and tool_name != expected_tool):
+            raise DomainError("unknown_coordinator_op", f"非法的 MCP 协调器工具映射：{op}/{tool_name}", exit_code=EXIT_BLOCKED)
+        try:
+            endpoint_cfg = load_endpoint(cfg_path, endpoint_id, require_session_id=(self.source == "real"))
+        except EndpointError as exc:
+            raise DomainError(exc.code, str(exc), exit_code=EXIT_BLOCKED) from exc
+        # 分层核验 1：Windows 进程身份层（校验管道模拟令牌 SID 是否在受保护允许列表内）
+        caller_sid = str(getattr(caller_token, "user_sid", "") or "").strip() if caller_token is not None else ""
+        ep_allowed_sids = [str(s).strip() for s in (endpoint_cfg.get("allowedClientSids") or []) if str(s).strip()]
+        if self._approval_queue is not None:
+            from .approval import require_client_token, require_medium_dsh
+
+            ordinary = set((dep or {}).get("allowed_mcp_client_sids") or [])
+            reserved = {(dep or {}).get("service_sid"), (dep or {}).get("acceptor_client_sid")}
+            if self._approval_desktop_mode != "same_desktop_high":
+                reserved.add(self._approval_sid)
+            if not self._medium_dsh_sid:
+                reserved.update((dep or {}).get("allowed_admin_sids") or [])
+            if (len(ep_allowed_sids) != 1 or ep_allowed_sids[0] not in ordinary
+                    or ep_allowed_sids[0] in reserved or endpoint_cfg.get("hostType") != "dsh"
+                    or (self._medium_dsh_sid and ep_allowed_sids[0] != self._medium_dsh_sid)):
+                raise DomainError("approval_endpoint_untrusted", "试点须固定 DSH 和一个专用端点 SID",
+                                  exit_code=EXIT_BLOCKED)
+            if not approval_setup:
+                if self._medium_dsh_sid:
+                    require_medium_dsh(caller_token, self._medium_dsh_sid, self._medium_dsh_session,
+                                       no_ui_access=self._approval_desktop_mode == "same_desktop_high")
+                else:
+                    require_client_token(caller_token, ep_allowed_sids[0])
+        if not ep_allowed_sids and dep is not None:
+            cand_sids: list[str] = []
+            for s in list(dep.get("allowed_mcp_client_sids") or []) + list(dep.get("allowed_admin_sids") or []):
+                st = str(s).strip()
+                if st and st not in cand_sids:
+                    cand_sids.append(st)
+            svc_s = str(dep.get("service_sid") or "").strip()
+            if svc_s and svc_s not in cand_sids:
+                cand_sids.append(svc_s)
+            ep_allowed_sids = cand_sids
+        if not approval_setup and ep_allowed_sids and caller_token is not None:
+            if not caller_sid or caller_sid not in ep_allowed_sids:
+                raise DomainError(
+                    "mcp_client_sid_denied",
+                    f"管道调用进程 Windows SID 不在端点 {endpoint_id} 授权客户端白名单内",
+                    exit_code=EXIT_BLOCKED,
+                )
+        elif self.source == "real" and caller_token is None and ep_allowed_sids:
+            raise DomainError(
+                "mcp_client_sid_denied",
+                "真实模式协调器 MCP 入口缺少经过 OS 管道模拟的客户端进程身份",
+                exit_code=EXIT_BLOCKED,
+            )
+        # 服务端权威决定 proof_db 与 expected_conv_digest（只信任受保护本地注册，绝不信任客户端传参）
+        raw_proof_db = str(endpoint_cfg.get("proofDb") or "").strip()
+        server_proof_db: Path | None = None
+        if raw_proof_db:
+            p_cand = Path(raw_proof_db)
+            if not p_cand.is_absolute():
+                p_cand = cfg_path / p_cand
+            if self._medium_dsh_sid:
+                trusted_roots = (self.root.absolute(), Path(dep["protected_config_root_raw"]))
+                candidates = [root for root in trusted_roots if p_cand != root and p_cand.is_relative_to(root)]
+                if not candidates or ".." in p_cand.parts:
+                    raise DomainError("untrusted_proof_source", "审批证明库必须在受控私有根内", exit_code=EXIT_BLOCKED)
+                proof_root = max(candidates, key=lambda root: len(root.parts))
+                cursor = p_cand.parent
+                while cursor != proof_root:
+                    if not verify_protected_path(cursor, service_sid=dep["service_sid"], private=True,
+                                                 exact_trust=True):
+                        raise DomainError("untrusted_proof_source", "证明库祖先 ACL 不符合私有主体白名单",
+                                          exit_code=EXIT_BLOCKED)
+                    cursor = cursor.parent
+            for cp in (p_cand.parent, p_cand):
+                if os.path.lexists(str(cp)):
+                    pinfo = read_path_security_info(cp)
+                    if pinfo["isReparse"] or pinfo["reparseAncestors"]:
+                        raise DomainError(
+                            "untrusted_proof_source",
+                            "服务端登记的证明库路径含联接/重解析点，拒绝信任",
+                            exit_code=EXIT_BLOCKED,
+                        )
+            if dep is not None and p_cand.exists():
+                _assert_protected_file_owner(p_cand, "受保护服务端证明库")
+                if self.source == "real" and (
+                    self._approval_queue is not None
+                    or (self._trusted_config_owners is None and self._service_token is None)
+                ):
+                    for item in (p_cand.parent, p_cand, *(Path(str(p_cand) + suffix) for suffix in ("-journal", "-wal", "-shm"))):
+                        if os.path.lexists(str(item)) and not verify_protected_path(
+                            item, service_sid=dep["service_sid"], private=True, exact_trust=bool(self._medium_dsh_sid),
+                        ):
+                            raise DomainError("untrusted_proof_source", "证明存储未通过 Windows ACL 验证", exit_code=EXIT_BLOCKED)
+            server_proof_db = p_cand
+        if self.source == "real" and (server_proof_db is None or not server_proof_db.is_file()):
+            raise DomainError(
+                "untrusted_proof_source",
+                f"受保护端点注册 {endpoint_id} 未配置有效的服务端 proofDb，拒绝使用客户端自报证明源",
+                exit_code=EXIT_BLOCKED,
+            )
+        server_conv_digest = str(endpoint_cfg.get("expectedConvDigest") or "").strip().lower()
+        if server_proof_db is not None and not server_conv_digest:
+            sid_cfg = str(endpoint_cfg.get("sessionId") or "").strip()
+            if sid_cfg:
+                server_conv_digest = hashlib.sha256(sid_cfg.encode("utf-8")).hexdigest()[:12]
+        if server_proof_db is not None and not server_conv_digest:
+            raise DomainError(
+                "untrusted_proof_source",
+                f"受保护端点注册 {endpoint_id} 缺少可核验的原会话摘要（expectedConvDigest/sessionId）",
+                exit_code=EXIT_BLOCKED,
+            )
+        try:
+            srv = ToolServer(
+                self.root,
+                cfg_path,
+                endpoint_id,
+                source=self.source,
+                mode="native" if self.source == "real" else "synthetic",
+                expected_session_id=str(endpoint_cfg.get("sessionId") or "") if self.source == "real" else "",
+                expected_workspace=str(endpoint_cfg.get("workspace") or "") if self.source == "real" else "",
+                proof_db=server_proof_db,
+                expected_conv_digest=server_conv_digest,
+                _coordinator_service=self,
+                _caller_token=caller_token,
+            )
+        except EndpointError as exc:
+            raise DomainError(exc.code, str(exc), exit_code=EXIT_BLOCKED) from exc
+        return srv, expected_tool, tool_args, connection_id
+
+    def _handle_coordinator_mcp_tool(self, op: str, req: dict[str, Any], caller_token: Any = None) -> dict[str, Any]:
+        srv, expected_tool, tool_args, connection_id = self._load_coordinator_mcp_tool(op, req, caller_token)
+        result = srv.call(
+            expected_tool, tool_args, connection_id=connection_id,
+            connection_proof=req.get("connection_proof", ""),
+            proof_nonce=req.get("proof_nonce", ""), approval_request_id=req.get("approval_request_id", ""),
+        )
+        if result.get("isError"):
+            meta = result.get("_meta") or {}
+            text_err = ""
+            content = result.get("content") or []
+            if content and isinstance(content[0], dict):
+                text_err = str(content[0].get("text") or "")
+            return {
+                "ok": False,
+                "code": str(meta.get("errorCode") or "mcp_tool_error"),
+                "error": text_err or str(meta.get("errorCode") or "mcp_tool_error"),
+                "mcp_result": result,
+            }
+        return {"ok": True, "mcp_result": result, **(result.get("structuredContent") or {})}
+
+    def _approval_deployment_matches(self, deployment: dict[str, Any] | None) -> bool:
+        deployment = deployment or {}
+        return (str(deployment.get("approval_client_sid") or "") == self._approval_sid
+                and deployment.get("approval_desktop_mode", "separate_session") == self._approval_desktop_mode
+                and str(deployment.get("dsh_medium_client_sid") or "") == self._medium_dsh_sid
+                and deployment.get("dsh_windows_session_id") == self._medium_dsh_session)
+
+    def _handle_approval(self, op: str, req: dict[str, Any], caller: Any) -> dict[str, Any]:
+        from .admin_auth import AdminTokenContext
+        from .approval import denied, register_connection, require_approver
+        from .mcp_server import EndpointError
+
+        try:
+            with self.op_lock:
+                queue = self._approval_queue
+                deployment, _ = self._load_deployment()
+                if (queue is None or deployment is None
+                        or not self._approval_deployment_matches(deployment)):
+                    raise denied("approval_unavailable", "本机尚未启用该审批试点")
+                allowed = {
+                    "approval_pending": set(),
+                    "approval_decide": {"request_id", "displayed_digest", "decision"},
+                    "approval_register": {"endpoint_id", "connection_id", "credential_sha"},
+                    "approval_request": {"endpoint_id", "connection_id", "connection_proof",
+                                         "tool_name", "tool_args", "host_call_id"},
+                    "approval_status": {"endpoint_id", "connection_id", "connection_proof", "request_id", "cancel"},
+                }[op]
+                if set(req) != {"op", *allowed}:
+                    raise denied("approval_bad_request", "审批请求字段不符")
+                for field in allowed - {"tool_args", "cancel"}:
+                    if not isinstance(req[field], str) or len(req[field]) > 256:
+                        raise denied("approval_bad_request", "审批标识字段无效")
+                if op in ("approval_pending", "approval_decide"):
+                    require_approver(caller, self._approval_sid, self._medium_dsh_session,
+                                     desktop_mode=self._approval_desktop_mode)
+                    if op == "approval_pending":
+                        return queue.pending()
+                    intent = queue.intents.get(req["request_id"])
+                    server = None
+                    if intent is not None and intent.state == "pending" and req["decision"] == "approve":
+                        server, _, _, _ = self._load_coordinator_mcp_tool(
+                            "list_mcp_tasks", {"op": "list_mcp_tasks", "endpoint_id": intent.server.endpoint_id,
+                                               "tool_args": {}}, intent.server._caller_token,
+                        )
+                    return queue.decide(req["request_id"], req["displayed_digest"], req["decision"], server=server)
+                if op == "approval_register":
+                    if not isinstance(caller, AdminTokenContext) or caller.source != "windows_named_pipe_client_token":
+                        raise denied("approval_identity_denied", "连接登记需要本机 Windows 管道管理员身份")
+                    self._require_admin_and_deployment(caller)
+                mapped = {
+                    "trisession_claim_task": "claim_mcp_task", "trisession_submit_result": "submit_mcp_result",
+                    "trisession_list_tasks": "list_mcp_tasks", "trisession_read_inbox": "read_mcp_inbox",
+                }
+                registration = op == "approval_register"
+                tool = req["tool_name"] if op == "approval_request" else "trisession_list_tasks"
+                args = req["tool_args"] if op == "approval_request" else {}
+                if tool not in mapped:
+                    raise denied("approval_tool_disabled", "试点只开放指定任务的查单、收件、领取和交回")
+                fields = {"op": mapped[tool], "endpoint_id": req["endpoint_id"],
+                          "tool_name": tool, "tool_args": args, "connection_id": req["connection_id"]}
+                server, _, _, connection_id = self._load_coordinator_mcp_tool(
+                    mapped[tool], fields, caller, approval_setup=registration,
+                )
+                if registration:
+                    return register_connection(server, connection_id=connection_id,
+                                               credential_sha=req["credential_sha"])
+                if op == "approval_status":
+                    if type(req["cancel"]) is not bool:
+                        raise denied("approval_bad_request", "取消字段无效")
+                    return queue.status(server, request_id=req["request_id"], connection_id=connection_id,
+                                        connection_proof=req["connection_proof"], cancel=req["cancel"])
+                return queue.request(server, tool=tool, args=args, call_id=req["host_call_id"],
+                                     connection_id=connection_id, connection_proof=req["connection_proof"])
+        except DomainError as exc:
+            return exc.as_dict()
+        except EndpointError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.message}
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            return {"ok": False, "code": "approval_storage_unavailable", "error": "审批材料或受保护存储不可用"}
+
+    def handle_coordinator_pipe_request(self, req: dict[str, Any], caller_token: Any) -> dict[str, Any]:
+        """受保护协调器唯一写入进程命名管道分发：按完整授权矩阵默认拒绝未登记操作，统一承载受控业务、权威 MCP 与提权管理操作。"""
+        op = str(req.get("op") or "").strip().lower()
+        matrix_entry = self.COORDINATOR_AUTH_MATRIX.get(op)
+        if matrix_entry is None:
+            return {"ok": False, "code": "unknown_coordinator_op", "error": f"未列入协调器授权矩阵的操作，默认拒绝：{op}"}
+        if not matrix_entry.get("enabled", False):
+            return {
+                "ok": False,
+                "code": str(matrix_entry.get("disabled_code") or "raw_pipe_op_disabled"),
+                "error": str(matrix_entry.get("reason") or f"协调器已关闭原始管道操作：{op}"),
+            }
+        if self._medium_dsh_sid:
+            from .admin_auth import AdminTokenContext
+            if (not isinstance(caller_token, AdminTokenContext) or not caller_token.identity_complete
+                    or not caller_token.user_sid or caller_token.source != "windows_named_pipe_client_token"):
+                return {"ok": False, "code": "approval_os_identity_required", "error": "需要已核验的管道 Windows 令牌"}
+            if caller_token.user_sid == self._medium_dsh_sid:
+                allowed = ("list_mcp_tasks", "read_mcp_inbox", "claim_mcp_task", "submit_mcp_result",
+                           "approval_request", "approval_status")
+                high_decision_path = (
+                    getattr(self, "_approval_desktop_mode", "separate_session") == "same_desktop_high"
+                    and op in ("approval_pending", "approval_decide")
+                )
+                if op not in allowed and not high_decision_path:
+                    return {"ok": False, "code": "approval_dsh_scope_denied", "error": "指定 DSH SID 只允许专用调用"}
+        if matrix_entry["category"] == "approval":
+            return self._handle_approval(op, req, caller_token)
+        if self.source == "real" and op in ("accept_intent", "accept_task"):
+            approval_dep, _ = self._load_deployment()
+            if self._approval_sid or (approval_dep or {}).get("approval_client_sid"):
+                return {"ok": False, "code": "approval_accept_disabled", "error": "第①项试点不开放终验"}
+        if self._approval_sid:
+            if (getattr(caller_token, "user_sid", None) == self._approval_sid
+                    and self._approval_desktop_mode != "same_desktop_high"):
+                return {"ok": False, "code": "approval_identity_denied", "error": "确认账号仅限本机审批"}
+        if caller_token is not None and op not in ("accept_intent", "accept_task"):
+            dep, _ = self._load_deployment()
+            signer_sid = (dep or {}).get("acceptor_client_sid")
+            if signer_sid and signer_sid == getattr(caller_token, "user_sid", None):
+                return {"ok": False, "code": "acceptor_signer_scope", "error": "独立签发账号只允许读签发材料和提交终验"}
+        category = matrix_entry["category"]
+        if category == "admin":
+            return self.handle_admin_pipe_request(req, caller_token)
+        if category == "mcp":
+            try:
+                with self.op_lock:
+                    return self._handle_coordinator_mcp_tool(op, req, caller_token=caller_token)
+            except DomainError as exc:
+                return exc.as_dict()
+        grant = req.get("grant")
+        args = req.get("args") if isinstance(req.get("args"), dict) else {}
+        if category == "readonly":
+            try:
+                if op == "accept_intent":
+                    if set(args) != {"task_id"} or not isinstance(args["task_id"], str):
+                        raise DomainError("bad_accept_intent", "终验签发材料只接受指定任务 ID", exit_code=EXIT_USAGE)
+                    return self._public_acceptor_intent(args["task_id"], caller_token)
+                if op == "status":
+                    dep_st, _ = self._load_deployment()
+                    if self.source == "real" and dep_st is None:
+                        return {
+                            "ok": False,
+                            "code": "deployment_config_missing",
+                            "error": "无法读取可验证部署配置，拒绝返回协调器状态",
+                        }
+                    caller_sid = str(getattr(caller_token, "user_sid", "") or "").strip() if caller_token is not None else ""
+                    if dep_st is not None:
+                        privileged_sids = set(dep_st.get("allowed_admin_sids") or [])
+                        if dep_st.get("service_sid"):
+                            privileged_sids.add(str(dep_st["service_sid"]))
+                        if not caller_sid or caller_sid not in privileged_sids:
+                            return {
+                                "ok": False,
+                                "code": "status_unauthorized",
+                                "error": "普通客户端禁止通过共享管道读取全任务状态（请使用受控 MCP 自身作用域视图）",
+                            }
+                    raw_st = self.status(task_id=args.get("task_id"))
+                    # 管道状态视图脱敏：绝不跨端泄露明文消息正文与完整原会话 ID
+                    safe_branches = []
+                    for br in raw_st.get("branches") or []:
+                        b_copy = dict(br)
+                        if isinstance(b_copy.get("target"), dict):
+                            b_copy["target"] = {
+                                "host": b_copy["target"].get("host") or "",
+                                "session_id": mask_session(str(b_copy["target"].get("session_id") or "")),
+                            }
+                        safe_branches.append(b_copy)
+                    safe_msgs = [
+                        {
+                            "msg_id": m.get("msg_id"), "task_id": m.get("task_id"),
+                            "from_role": m.get("from_role"), "to_role": m.get("to_role"),
+                            "kind": m.get("kind"), "state": m.get("state"),
+                            "attempt_no": m.get("attempt_no"), "created_at": m.get("created_at"),
+                        }
+                        for m in (raw_st.get("messages") or [])
+                    ]
+                    return {
+                        "ok": True,
+                        "task": raw_st.get("task"),
+                        "branches": safe_branches,
+                        "messages": safe_msgs,
+                        "receipts": [{"receipt_id": r.get("receipt_id"), "role": r.get("role"),
+                                      "kind": r.get("kind"), "state": r.get("state")}
+                                     for r in (raw_st.get("receipts") or [])],
+                        "candidate": raw_st.get("candidate") or {},
+                    }
+                return {"ok": False, "code": "unknown_coordinator_op", "error": f"不支持的只读操作：{op}"}
+            except DomainError as exc:
+                return exc.as_dict()
+        if category == "coordinator_ops":
+            try:
+                grant_role, (check_state_cb, consume_cb, consume_state) = self._verify_coordinator_op_grant(op, args, grant)
+                # 对 answer_message 前置核验目标任务/分支可投递性，避免不可投递目标提前写 message.created 或消费合法 nonce
+                if op == "answer_message":
+                    tid_ans = str(args.get("task_id") or "").strip()
+                    mid_ans = str(args.get("msg_id") or args.get("message_id") or "").strip()
+                    orig_m = self.store.row("messages", msg_id=mid_ans)
+                    if not orig_m:
+                        raise DomainError("message_not_found", f"消息不存在：{mid_ans}")
+                    task_ans = self.task(tid_ans)
+                    if self._cancel_locked(task_ans):
+                        raise DomainError("cancel_locked", "任务处于取消流程，拒绝答复投递", exit_code=EXIT_BLOCKED)
+                    recv_branch = self.branch(tid_ans, str(orig_m["from_role"]))
+                    recv_att_no = int(recv_branch.get("current_attempt") or 0)
+                    if recv_att_no <= 0 or recv_branch["status"] not in ("running", "queued", "claimed"):
+                        raise DomainError("target_not_ready", f"接收端当前不可投递：{recv_branch['status']}", exit_code=EXIT_BLOCKED)
+                    recv_att = self.attempt(tid_ans, str(orig_m["from_role"]), recv_att_no)
+                    recv_bind = self.binding(recv_branch.get("session_key") or str(orig_m["from_role"])) or {}
+                    if not self._same_attempt_target(recv_att, recv_bind):
+                        raise DomainError("rebound_requires_new_attempt", "接收端会话已换绑，拒绝答复投递", exit_code=EXIT_BLOCKED)
+                with self._with_proof_consumer(consume_cb, state_guard=check_state_cb):
+                    if op == "poll":
+                        tid = str(args.get("task_id") or "").strip() or None
+                        res = self.poll(task_id=tid)
+                    elif op == "verify_delivery":
+                        res = self.verify_delivery(
+                            task_id=str(args.get("task_id") or "").strip(),
+                            role=str(args.get("role") or "").strip(),
+                            actor=args.get("actor") or grant_role,
+                        )
+                    elif op == "answer_message":
+                        res = self.answer_message(
+                            task_id=str(args.get("task_id") or "").strip(),
+                            msg_id=str(args.get("msg_id") or args.get("message_id") or "").strip(),
+                            from_role=str(args.get("from_role") or grant_role).strip(),
+                            body=str(args.get("body") or ""),
+                            refs=args.get("refs") if isinstance(args.get("refs"), list) else (),
+                            msg_id_new=str(args.get("msg_id_new") or ""),
+                            actor=args.get("actor") or grant_role,
+                        )
+                    elif op == "verify_message":
+                        res = self.verify_message(
+                            task_id=str(args.get("task_id") or "").strip(),
+                            msg_id=str(args.get("msg_id") or args.get("message_id") or "").strip(),
+                            actor=args.get("actor") or grant_role,
+                        )
+                    else:
+                        return {"ok": False, "code": "unknown_coordinator_op", "error": f"不支持的协调器运行操作：{op}"}
+                # 仅当业务成功（res.get("ok")）且未触发写库（例如 poll 无排队项）时，在独立 BEGIN IMMEDIATE 事务中复核代次并消费 nonce
+                if res.get("ok") and not consume_state["consumed"]:
+                    with self.store.connect() as conn_fin:
+                        conn_fin.execute("BEGIN IMMEDIATE")
+                        try:
+                            consume_cb(conn_fin)
+                            conn_fin.execute("COMMIT")
+                        except Exception:
+                            conn_fin.execute("ROLLBACK")
+                            raise
+                return res
+            except DomainError as exc:
+                return exc.as_dict()
+        self.set_operation_grant(grant if isinstance(grant, dict) else None)
+        try:
+            if op == "bind":
+                return self.bind(
+                    role=str(args.get("role") or ""),
+                    host=str(args.get("host") or ""),
+                    session_id=str(args.get("session_id") or ""),
+                    title=str(args.get("title") or ""),
+                    evidence=args.get("evidence") if isinstance(args.get("evidence"), dict) else None,
+                    verified=bool(args.get("verified", False)),
+                    affected=args.get("affected") if isinstance(args.get("affected"), (list, tuple)) else ([str(args.get("affected"))] if str(args.get("affected") or "").strip() else ()),
+                    blocked_reason=str(args.get("blocked_reason") or ""),
+                    account=str(args.get("account") or ""),
+                    workspace=str(args.get("workspace") or ""),
+                    host_version=str(args.get("host_version") or ""),
+                    transport=str(args.get("transport") or "synthetic"),
+                    evidence_path=str(args.get("evidence_path") or ""),
+                    capabilities=args.get("capabilities") if isinstance(args.get("capabilities"), list) else (),
+                    manifest_hash=str(args.get("manifest_hash") or ""),
+                    harness=str(args.get("harness") or ""),
+                    actor=args.get("actor"),
+                )
+            if op == "revoke_binding":
+                return self.revoke_binding(
+                    role=str(args.get("role") or ""),
+                    reason=str(args.get("reason") or "revoked"),
+                    actor=args.get("actor"),
+                )
+            if op == "switch_controller":
+                res = self.set_control_role(str(args.get("new_role") or ""), actor=args.get("actor"))
+                # 常驻唯一协调器进程在合法移交主控后同步自身控制态，避免后续合法请求永久 controller_stale
+                self.control_role, self._bound_control_gen = self._read_live_control_state()
+                self._bound_control_role = self.control_role
+                return res
+            if op == "create_task":
+                return self.create_task(
+                    title=str(args.get("title") or ""),
+                    scope=str(args.get("scope") or ""),
+                    candidate=args.get("candidate") if isinstance(args.get("candidate"), dict) else None,
+                    plan=args.get("plan") if isinstance(args.get("plan"), list) else None,
+                    actor=args.get("actor"),
+                    allow_multiple=bool(args.get("allow_multiple", False)),
+                    require_plan_confirm=bool(args.get("require_plan_confirm", False)),
+                )
+            if op == "confirm_plan":
+                exp_v = args.get("expected_version")
+                return self.confirm_plan(
+                    task_id=str(args.get("task_id") or ""),
+                    actor=args.get("actor"),
+                    expected_version=int(exp_v) if exp_v is not None else None,
+                    expected_digest=str(args.get("expected_digest") or ""),
+                )
+            if op == "update_scope":
+                return self.update_scope(
+                    task_id=str(args.get("task_id") or ""),
+                    scope=str(args.get("scope") or ""),
+                    actor=args.get("actor"),
+                )
+            if op == "update_candidate":
+                return self.update_candidate(
+                    task_id=str(args.get("task_id") or ""),
+                    candidate=args.get("candidate") if isinstance(args.get("candidate"), dict) else {},
+                    observed=args.get("observed") if isinstance(args.get("observed"), dict) else None,
+                    actor=args.get("actor"),
+                )
+            if op == "dispatch":
+                return self.dispatch(
+                    task_id=str(args.get("task_id") or ""),
+                    roles=args.get("roles") if isinstance(args.get("roles"), list) else None,
+                    actor=args.get("actor"),
+                    observed_candidate=args.get("observed_candidate") if isinstance(args.get("observed_candidate"), dict) else None,
+                )
+            if op == "timeout":
+                att_no = args.get("attempt_no")
+                return self.timeout(
+                    task_id=str(args.get("task_id") or ""),
+                    role=str(args.get("role") or ""),
+                    attempt_no=int(att_no) if att_no is not None else None,
+                    note=str(args.get("note") or ""),
+                    actor=args.get("actor"),
+                )
+            if op == "stop_confirm":
+                att_no = args.get("attempt_no")
+                return self.stop_confirm(
+                    task_id=str(args.get("task_id") or ""),
+                    role=str(args.get("role") or ""),
+                    attempt_no=int(att_no) if att_no is not None else None,
+                    evidence=str(args.get("evidence") or ""),
+                    children_stopped=bool(args.get("children_stopped", False)),
+                    children_evidence=str(args.get("children_evidence") or ""),
+                    actor=args.get("actor"),
+                )
+            if op == "cancel_request":
+                return self.cancel_request(
+                    task_id=str(args.get("task_id") or ""),
+                    reason=str(args.get("reason") or ""),
+                    actor=args.get("actor"),
+                )
+            if op == "cancel_stop":
+                att_no = args.get("attempt_no")
+                return self.cancel_stop(
+                    task_id=str(args.get("task_id") or ""),
+                    role=str(args.get("role") or ""),
+                    attempt_no=int(att_no) if att_no is not None else None,
+                    evidence=str(args.get("evidence") or ""),
+                    children_stopped=bool(args.get("children_stopped", False)),
+                    children_evidence=str(args.get("children_evidence") or ""),
+                    actor=args.get("actor"),
+                )
+            if op == "cancel_confirm":
+                return self.cancel_confirm(
+                    task_id=str(args.get("task_id") or ""),
+                    reason=str(args.get("reason") or ""),
+                    actor=args.get("actor"),
+                )
+            if op == "review":
+                att_no = args.get("attempt_no")
+                return self.review(
+                    task_id=str(args.get("task_id") or ""),
+                    role=str(args.get("role") or ""),
+                    decision=str(args.get("decision") or ""),
+                    note=str(args.get("note") or ""),
+                    attempt_no=int(att_no) if att_no is not None else None,
+                    handback_id=str(args.get("handback_id") or ""),
+                    receipt_id=str(args.get("receipt_id") or ""),
+                    actor=args.get("actor"),
+                )
+            if op == "set_wake_state":
+                return self.set_wake_state(
+                    task_id=str(args.get("task_id") or ""),
+                    role=str(args.get("role") or ""),
+                    state=str(args.get("state") or ""),
+                    detail=str(args.get("detail") or ""),
+                    count_attempt=bool(args.get("count_attempt", False)),
+                    actor=args.get("actor"),
+                )
+            if op == "accept_task":
+                signed = args.get("acceptor_grant") if isinstance(args.get("acceptor_grant"), dict) else None
+                result = self.accept_task(
+                    task_id=str(args.get("task_id") or ""),
+                    note=str(args.get("note") or ""),
+                    actor=args.get("actor"),
+                    acceptor_token=str(args.get("acceptor_token") or ""),
+                    acceptor_grant=signed,
+                    pipe_caller_token=caller_token,
+                )
+                if signed and "evidence_sha256" in signed:
+                    applied = bool(result.get("applied"))
+                    return {"ok": True, "applied": applied, "duplicate": not applied,
+                            "task_id": result["task"]["task_id"],
+                            "grant_sha256": digest(signed) if applied else None}
+                return result
+            return {"ok": False, "code": "unknown_coordinator_op", "error": f"不支持的协调器操作：{op}"}
+        except DomainError as exc:
+            return exc.as_dict()
+        finally:
+            self.set_operation_grant(None)
+
+    @_state_locked
+    @_serialized
+    def configure_acceptor_trust_root(
+        self,
+        *,
+        token: str = "",
+        token_sha256: str = "",
+        valid_until: str = "",
+        admin_token: str = "",
+        subject: str = "codex",
+        issuer_id: str = "",
+        request_id: str = "",
+        caller_token: Any = None,
+    ) -> dict[str, Any]:
+        """独立配置或轮换 Codex 终验信任根。
+
+        - 若存在受控部署配置（deployment.json），强制走经 Windows 访问令牌核验的显式首次登记/轮换；
+        - 真实模式（source='real'）下缺失受控部署配置时，拒绝未核验的首次登记（保持未就绪）；
+        - 仅纯合成无部署夹具保留向下兼容状态机测试路径。
+        """
+        dep, _ = self._load_deployment()
+        if dep is not None:
+            cur = self.acceptor_trust_root()
+            if cur is None:
+                return self.enroll_acceptor_trust_root(
+                    token=token, token_sha256=token_sha256, issuer_id=issuer_id,
+                    request_id=request_id, valid_until=valid_until, caller_token=caller_token,
+                )
+            return self.rotate_acceptor_trust_root(
+                token=token, token_sha256=token_sha256, issuer_id=issuer_id,
+                valid_until=valid_until, caller_token=caller_token,
+            )
+        if self.source == "real" or self._deployment_config_path is not None:
+            raise DomainError(
+                "deployment_config_missing",
+                "真实模式下首次登记或维护终验信任根必须通过受控部署配置与 Windows 提权管理员入口（禁止无配置自动/TOFU 登记）",
+                exit_code=EXIT_BLOCKED,
+            )
+        import hmac
+
+        subj = str(subject or "codex").strip().lower()
+        if subj != "codex":
+            raise DomainError("bad_subject", "终验信任根主体仅允许 codex", exit_code=EXIT_USAGE)
+        new_hash = str(token_sha256 or "").strip().lower()
+        if token.strip():
+            new_hash = hashlib.sha256(token.strip().encode("utf-8")).hexdigest().lower()
+        if not valid_sha256(new_hash):
+            raise DomainError("bad_acceptor_root", "必须提供有效终验令牌或其 64 位 SHA-256 摘要", exit_code=EXIT_USAGE)
+        vu = str(valid_until or "").strip()
+        if vu and parse_timestamp(vu) is None:
+            raise DomainError("bad_acceptor_root", "valid_until 必须是可解析时间", exit_code=EXIT_USAGE)
+        now = utcnow()
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._ensure_control_tables(conn)
+                self._require_unbound_acceptor_fixture(conn)
+                existing = conn.execute(
+                    "SELECT token_sha256, revoked_at, generation, valid_until FROM acceptor_trust_root WHERE id = 1"
+                ).fetchone()
+                if existing:
+                    cur_hash = str(existing[0] or "").strip().lower()
+                    cur_revoked = str(existing[1] or "").strip()
+                    cur_gen = int(existing[2] or 1)
+                    cur_vu = str(existing[3] or "").strip()
+                    if cur_revoked:
+                        raise DomainError(
+                            "acceptor_root_revoked",
+                            "当前终验信任根已撤销，禁止凭已撤销旧凭证原地复活或覆盖",
+                            exit_code=EXIT_BLOCKED,
+                        )
+                    if cur_vu:
+                        exp_vu = parse_timestamp(cur_vu)
+                        if exp_vu is None or datetime.now(timezone.utc) > exp_vu:
+                            raise DomainError(
+                                "acceptor_root_expired",
+                                "当前终验信任根已过期，禁止凭过期旧凭证轮换续期",
+                                exit_code=EXIT_BLOCKED,
+                            )
+                    supplied_admin = (admin_token or os.environ.get("TRISESSION_CODEX_ACCEPT_TOKEN", "")).strip()
+                    if not supplied_admin:
+                        raise DomainError("acceptor_root_unauthorized",
+                                          "轮换或重设终验信任根必须提供当前可信终验凭证",
+                                          exit_code=EXIT_BLOCKED)
+                    supplied_hash = hashlib.sha256(supplied_admin.encode("utf-8")).hexdigest().lower()
+                    if not hmac.compare_digest(supplied_hash, cur_hash):
+                        raise DomainError("acceptor_root_unauthorized",
+                                          "当前终验凭证校验失败，拒绝修改终验信任根",
+                                          exit_code=EXIT_BLOCKED)
+                    next_gen = cur_gen + 1
+                else:
+                    ctrl_row = conn.execute("SELECT control_role FROM control_state WHERE id = 1").fetchone()
+                    live_ctrl_tx = str(ctrl_row[0]).strip().lower() if ctrl_row else "codex"
+                    if live_ctrl_tx != "codex" or self._bound_control_role != "codex":
+                        raise DomainError(
+                            "acceptor_root_unauthorized",
+                            f"当前主控 {live_ctrl_tx} 无权首次初始化独立 Codex 终验信任根（防止 TOFU 抢注）",
+                            exit_code=EXIT_BLOCKED,
+                        )
+                    next_gen = 1
+                conn.execute(
+                    "INSERT INTO acceptor_trust_root(id, subject, token_sha256, valid_until, revoked_at, generation, updated_at) "
+                    "VALUES (1, ?, ?, ?, '', ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET subject=excluded.subject, token_sha256=excluded.token_sha256, "
+                    "valid_until=excluded.valid_until, revoked_at='', generation=excluded.generation, "
+                    "updated_at=excluded.updated_at",
+                    (subj, new_hash, vu, next_gen, now),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return {
+            "ok": True, "subject": subj, "generation": next_gen,
+            "valid_until": vu, "revoked_at": "", "updated_at": now,
+        }
+
+    @staticmethod
+    def _require_unbound_acceptor_fixture(conn: sqlite3.Connection) -> None:
+        ledger = conn.execute("SELECT deployment_id FROM ledger_meta WHERE id = 1").fetchone()
+        root = conn.execute(
+            "SELECT deployment_id, public_session_sha256 FROM acceptor_trust_root WHERE id = 1"
+        ).fetchone()
+        if (ledger and ledger[0]) or (root and (root[0] or root[1])):
+            raise DomainError("deployment_config_missing", "受控账本的终验信任根维护要求有效部署配置",
+                              exit_code=EXIT_BLOCKED)
+
+    @_state_locked
+    @_serialized
+    def revoke_acceptor_trust_root(
+        self,
+        *,
+        reason: str = "revoked",
+        admin_token: str = "",
+        deployment_id: str = "",
+        ledger_instance_id: str = "",
+        caller_token: Any = None,
+    ) -> dict[str, Any]:
+        """独立撤销终验信任根；有受控部署配置或真实模式下强制核验 Windows 管理员令牌，撤销后旧凭证永久拉黑。"""
+        import hmac
+
+        dep, _ = self._load_deployment()
+        eff_caller = None
+        if dep is not None:
+            dep, eff_caller = self._require_admin_and_deployment(
+                caller_token, deployment_id=deployment_id, ledger_instance_id=ledger_instance_id
+            )
+        elif self.source == "real" or self._deployment_config_path is not None:
+            raise DomainError(
+                "deployment_config_missing",
+                "真实模式下撤销终验信任根必须通过受控部署配置与 Windows 提权管理员入口",
+                exit_code=EXIT_BLOCKED,
+            )
+        now = utcnow()
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._ensure_control_tables(conn)
+                if dep is None:
+                    self._require_unbound_acceptor_fixture(conn)
+                existing = conn.execute(
+                    "SELECT token_sha256, revoked_at, generation FROM acceptor_trust_root WHERE id = 1"
+                ).fetchone()
+                if not existing:
+                    raise DomainError("acceptor_root_missing", "终验信任根尚未配置", exit_code=EXIT_BLOCKED)
+                cur_hash = str(existing[0] or "").strip().lower()
+                cur_gen = int(existing[2] or 1)
+                if dep is None:
+                    supplied_admin = (admin_token or os.environ.get("TRISESSION_CODEX_ACCEPT_TOKEN", "")).strip()
+                    if not supplied_admin:
+                        raise DomainError("acceptor_root_unauthorized",
+                                          "撤销终验信任根必须提供当前可信终验凭证",
+                                          exit_code=EXIT_BLOCKED)
+                    supplied_hash = hashlib.sha256(supplied_admin.encode("utf-8")).hexdigest().lower()
+                    if not hmac.compare_digest(supplied_hash, cur_hash):
+                        raise DomainError("acceptor_root_unauthorized",
+                                          "当前终验凭证校验失败，拒绝撤销终验信任根",
+                                          exit_code=EXIT_BLOCKED)
+                next_gen = cur_gen + 1
+                conn.execute(
+                    "UPDATE acceptor_trust_root SET revoked_at=?, generation=?, updated_at=? WHERE id=1",
+                    (now, next_gen, now),
+                )
+                if cur_hash:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO revoked_acceptor_materials(token_sha256, revoked_at) VALUES (?, ?)",
+                        (cur_hash, now),
+                    )
+                actor_label = (
+                    f"win-admin:{eff_caller.redacted().get('sidDigest', '')}"
+                    if eff_caller is not None else "acceptor-admin"
+                )
+                conn.execute(
+                    "INSERT INTO events(ts, type, task_id, role, actor, payload) VALUES (?, ?, '', 'codex', ?, ?)",
+                    (now, "acceptor_root.revoked", actor_label, canonical({
+                        "generation": next_gen, "reason": reason,
+                    })),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return {"ok": True, "revoked_at": now, "generation": next_gen, "reason": reason}
+
+    @staticmethod
+    def _acceptance_evidence_digest(conn: sqlite3.Connection, task_id: str) -> str:
+        """Freeze task scope, current branches, and accepted evidence for an independent signature."""
+        task = conn.execute(
+            "SELECT scope, candidate_json, plan_json FROM tasks WHERE task_id = ?", (task_id,),
+        ).fetchone()
+        if task is None:
+            raise DomainError("task_not_found", "终验授权的任务不存在", exit_code=EXIT_BLOCKED)
+        plan = conn.execute(
+            "SELECT plan_version, plan_digest FROM plan_confirmations WHERE task_id = ?", (task_id,),
+        ).fetchone()
+        branches = conn.execute(
+            "SELECT b.role, b.session_key, b.current_attempt, a.binding_generation, a.receipt_id "
+            "FROM branches AS b LEFT JOIN attempts AS a ON a.task_id = b.task_id AND a.role = b.role "
+            "AND a.attempt_no = b.current_attempt WHERE b.task_id = ? ORDER BY b.role", (task_id,),
+        )
+        receipts = conn.execute(
+            "SELECT role, attempt_no, kind, receipt_id, handback_id, payload_sha256, content_sha256 "
+            "FROM receipts WHERE task_id = ? AND state = 'accepted' AND kind IN ('handback', 'review') "
+            "ORDER BY role, attempt_no, kind, receipt_id", (task_id,),
+        )
+        return digest({
+            "task": list(task),
+            "plan": list(plan) if plan else [],
+            "branches": [list(row) for row in branches],
+            "receipts": [list(row) for row in receipts],
+        })
+
+    @staticmethod
+    def _require_acceptor_signer(dep: dict[str, Any], caller_token: Any) -> None:
+        from .admin_auth import AdminTokenContext
+
+        expected_sid = dep.get("acceptor_client_sid")
+        if (not expected_sid or not isinstance(caller_token, AdminTokenContext)
+                or caller_token.source != "windows_named_pipe_client_token"
+                or caller_token.user_sid != expected_sid or not caller_token.identity_complete
+                or caller_token.admin_group_present or caller_token.is_admin or caller_token.elevated):
+            raise DomainError("acceptor_signer_unauthorized", "终验签发只允许登记的独立 Windows 签发账号",
+                              exit_code=EXIT_BLOCKED)
+
+    def _public_acceptor_intent(self, task_id: str, caller_token: Any) -> dict[str, Any]:
+        """Read one task's signing statement; final live checks remain in accept_task."""
+        import base64
+
+        dep, why = self._load_deployment()
+        if dep is None:
+            raise DomainError("deployment_config_missing", why, exit_code=EXIT_BLOCKED)
+        self._require_acceptor_signer(dep, caller_token)
+        if not task_id or len(task_id) > 128:
+            raise DomainError("bad_accept_intent", "任务 ID 为空或过长", exit_code=EXIT_USAGE)
+        with self.store.connect() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            root = conn.execute(
+                "SELECT token_sha256, generation, issuer_id, deployment_id, ledger_instance_id, "
+                "public_session_sha256, revoked_at, valid_until FROM acceptor_trust_root WHERE id = 1"
+            ).fetchone()
+            if not root or not root[5] or root[6] or tuple(root[3:5]) != (dep["deployment_id"], dep["ledger_instance_id"]):
+                raise DomainError("acceptor_p256_required", "缺少当前部署有效的独立终验信任根", exit_code=EXIT_BLOCKED)
+            expires = parse_timestamp(root[7]) if root[7] else None
+            if root[7] and (expires is None or expires <= datetime.now(timezone.utc)):
+                raise DomainError("codex_identity_unverified", "终验信任根已过期", exit_code=EXIT_BLOCKED)
+            issuer = dep["trusted_issuers"].get(root[2], {})
+            public_key = issuer.get("acceptor_p256")
+            if (not public_key or issuer.get("acceptor_session_sha256") != root[5]
+                    or hashlib.sha256(bytes.fromhex(public_key)).hexdigest() != root[0]):
+                raise DomainError("codex_identity_unverified", "终验公钥或原会话与已登记信任根不符",
+                                  exit_code=EXIT_BLOCKED)
+            binding = conn.execute(
+                "SELECT host, session_id, generation, transport FROM bindings WHERE role = 'codex'"
+            ).fetchone()
+            if not binding or not all(binding[:3]) or binding[2] == "0" or binding[3] != "self":
+                raise DomainError("codex_identity_unverified", "当前 Codex 原会话绑定不可用", exit_code=EXIT_BLOCKED)
+            host, session = canonical_identity(binding[0], binding[1])
+            if digest({"host": host, "session_id": session}) != root[5]:
+                raise DomainError("codex_identity_unverified", "当前 Codex 绑定不是签发材料指定的原会话",
+                                  exit_code=EXIT_BLOCKED)
+            self._assert_binding_active_in_tx(conn, "codex", str(binding[2]))
+            control = conn.execute("SELECT generation FROM control_state WHERE id = 1").fetchone()
+            task = conn.execute(
+                "SELECT source, cancel_state, acceptance_state FROM tasks WHERE task_id = ?", (task_id,),
+            ).fetchone()
+            plan = conn.execute("SELECT confirmed FROM plan_confirmations WHERE task_id = ?", (task_id,)).fetchone()
+            branches = conn.execute(
+                "SELECT b.status, b.review_state, b.handback_state, a.state FROM branches AS b "
+                "LEFT JOIN attempts AS a ON a.task_id = b.task_id AND a.role = b.role "
+                "AND a.attempt_no = b.current_attempt WHERE b.task_id = ?", (task_id,),
+            ).fetchall()
+            unresolved = conn.execute(
+                "SELECT 1 FROM messages WHERE task_id = ? AND state IN ('queued', 'delivering', 'unknown') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if (not control or not task or task[0] != self.source or (task[1] or "none") != "none"
+                    or task[2] == "accepted" or (plan is not None and not plan[0]) or unresolved
+                    or not branches or any(tuple(row) != ("reviewed", "accepted", "final", "handed_back")
+                                           for row in branches)):
+                raise DomainError("accept_intent_not_ready", "任务或现行评审尚未达到终验签发条件",
+                                  exit_code=EXIT_BLOCKED)
+            now = time.time()
+            statement = {
+                "issuer_id": root[2], "role": "codex", "action": "accept_task",
+                "ledger_id": dep["ledger_instance_id"], "deployment_id": dep["deployment_id"],
+                "control_generation": int(control[0]), "binding_generation": str(binding[2]),
+                "task_id": task_id, "root_generation": int(root[1]), "nonce": uuid.uuid4().hex,
+                "issued_at": now, "expires_at": now + 60,
+                "material_sha256": root[0], "session_digest": root[5],
+                "evidence_sha256": self._acceptance_evidence_digest(conn, task_id),
+            }
+        return {"ok": True, "statement": statement,
+                "canonical_b64": base64.b64encode(canonical(statement).encode("utf-8")).decode("ascii")}
+
+    def _verify_acceptor_trust_root_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        live_role: str,
+        live_gen: int = 0,
+        acceptor_token: str,
+        acceptor_grant: dict[str, Any] | None = None,
+        pipe_caller_token: Any = None,
+        task_id: str = "",
+        consume_nonce: bool = False,
+    ) -> None:
+        """在提交事务边界内核验独立 Codex 终验信任根及本次任务全代次授权（不信任通用 bindings.manifest_hash）。"""
+        import hmac
+
+        self._ensure_control_tables(conn)
+        ctrl_row = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
+        tx_live_role = str(ctrl_row[0]).strip().lower() if ctrl_row else str(live_role or "codex").strip().lower()
+        tx_live_gen = int(ctrl_row[1]) if ctrl_row else (int(live_gen) if int(live_gen or 0) > 0 else 1)
+        root_row = conn.execute(
+            "SELECT subject, token_sha256, valid_until, revoked_at, generation, issuer_id, "
+            "ledger_instance_id, deployment_id, public_session_sha256 "
+            "FROM acceptor_trust_root WHERE id = 1"
+        ).fetchone()
+        ledger_row = conn.execute("SELECT deployment_id, ledger_instance_id FROM ledger_meta WHERE id = 1").fetchone()
+        persisted_dep = str(ledger_row[0] or "").strip() if ledger_row else ""
+        persisted_lid = str(ledger_row[1] or "").strip() if ledger_row else ""
+        root_dep = str(root_row[7] or "").strip() if root_row else ""
+        require_single_use_grant = (
+            self.source == "real" or self._deployment_config_path is not None or bool(persisted_dep or root_dep)
+        )
+        must_verify = require_single_use_grant or tx_live_role != "codex" or root_row is not None
+        if not must_verify:
+            return
+        if root_row is None:
+            raise DomainError(
+                "codex_identity_unverified",
+                "未配置独立 Codex 终验信任根（受控部署、真实模式或轮换主控下禁止仅凭角色标签/通用绑定完成终验）",
+                exit_code=EXIT_BLOCKED,
+            )
+        subj, expected_hash, valid_until, revoked_at, root_gen, root_issuer, root_lid = (
+            str(root_row[0] or "").strip().lower(),
+            str(root_row[1] or "").strip().lower(),
+            str(root_row[2] or "").strip(),
+            str(root_row[3] or "").strip(),
+            int(root_row[4] or 1),
+            str(root_row[5] or "").strip(),
+            str(root_row[6] or "").strip(),
+        )
+        if subj != "codex":
+            raise DomainError("codex_identity_unverified", "终验信任根主体异常", exit_code=EXIT_BLOCKED)
+        if revoked_at:
+            raise DomainError("codex_identity_unverified", "Codex 终验信任根已撤销，拒绝终验", exit_code=EXIT_BLOCKED)
+        if valid_until:
+            exp = parse_timestamp(valid_until)
+            if exp is None or datetime.now(timezone.utc) > exp:
+                raise DomainError("codex_identity_unverified", "Codex 终验信任根已过期，拒绝终验", exit_code=EXIT_BLOCKED)
+        # 真实模式或受控部署启用（含账本曾绑定受控 deployment_id）时，终验统一强制单次、可撤销签名授权（禁止静态凭证直通）
+        dep_acc, dep_acc_err = self._load_deployment()
+        if require_single_use_grant and dep_acc is None:
+            raise DomainError(
+                "deployment_config_missing",
+                f"受控账本或真实模式缺少可验证部署配置（{dep_acc_err}），拒绝终验且禁止降级为静态凭证",
+                exit_code=EXIT_BLOCKED,
+            )
+        if dep_acc is not None:
+            if persisted_dep and persisted_dep != dep_acc["deployment_id"]:
+                raise DomainError(
+                    "deployment_scope_mismatch",
+                    f"受控部署 ID 不匹配（账本 {persisted_dep}，配置 {dep_acc['deployment_id']}），拒绝终验",
+                    exit_code=EXIT_BLOCKED,
+                )
+            if root_dep and root_dep != dep_acc["deployment_id"]:
+                raise DomainError(
+                    "deployment_scope_mismatch",
+                    f"终验信任根部署 ID 不匹配（根 {root_dep}，配置 {dep_acc['deployment_id']}），拒绝终验",
+                    exit_code=EXIT_BLOCKED,
+                )
+            cfg_lid = str(dep_acc.get("ledger_instance_id") or "").strip()
+            if root_lid and cfg_lid and root_lid != cfg_lid:
+                raise DomainError(
+                    "ledger_scope_mismatch",
+                    f"终验信任根账本 ID（{root_lid}）与部署配置（{cfg_lid}）不一致，拒绝终验",
+                    exit_code=EXIT_BLOCKED,
+                )
+            if persisted_lid and cfg_lid and persisted_lid != cfg_lid:
+                raise DomainError(
+                    "ledger_scope_mismatch",
+                    f"持久化账本 ID（{persisted_lid}）与部署配置（{cfg_lid}）不一致，拒绝终验",
+                    exit_code=EXIT_BLOCKED,
+                )
+        if require_single_use_grant and acceptor_grant is None:
+            raise DomainError(
+                "acceptor_grant_required",
+                "真实模式或受控部署下终验必须提供绑定本次任务、部署、主控代次、Codex 绑定代次、原会话摘要、根代次与一次性 nonce 的单次 Codex 终验授权（禁止静态凭证直通）",
+                exit_code=EXIT_BLOCKED,
+            )
+        if acceptor_grant is not None:
+            from .admin_auth import verify_operation_grant
+
+            # 在同事务内实时重读 Codex 绑定、原会话摘要与绑定代次，防止换绑/撤销与终验提交竞争
+            cb_row = conn.execute(
+                "SELECT host, session_id, generation, revoked_at, valid_until, transport "
+                "FROM bindings WHERE role = 'codex'"
+            ).fetchone()
+            if not cb_row:
+                raise DomainError("codex_identity_unverified", "事务内未找到有效 Codex 绑定，拒绝终验", exit_code=EXIT_BLOCKED)
+            cb_host, cb_sid, cb_gen_raw, cb_rev, cb_vu, cb_tr = (
+                str(cb_row[0] or "").strip(),
+                str(cb_row[1] or "").strip(),
+                str(cb_row[2] or "").strip(),
+                str(cb_row[3] or "").strip(),
+                str(cb_row[4] or "").strip(),
+                str(cb_row[5] or "").strip(),
+            )
+            if cb_rev or cb_tr != "self" or not cb_host or not cb_sid:
+                raise DomainError("codex_identity_unverified", "事务内 Codex self 绑定已撤销或无效，拒绝终验", exit_code=EXIT_BLOCKED)
+            if cb_vu:
+                cb_exp = parse_timestamp(cb_vu)
+                if cb_exp is not None and datetime.now(timezone.utc) > cb_exp:
+                    raise DomainError("codex_identity_unverified", "事务内 Codex 绑定已过期，拒绝终验", exit_code=EXIT_BLOCKED)
+            if not cb_gen_raw or cb_gen_raw == "0":
+                raise DomainError("codex_identity_unverified", "Codex 绑定代次缺失，拒绝终验", exit_code=EXIT_BLOCKED)
+            codex_sess_digest = self.codex_session_digest(cb_host, cb_sid)
+
+            issuers = (dep_acc or {}).get("trusted_issuers") or {}
+            public_key = issuers.get(root_issuer, {}).get("acceptor_p256")
+            evidence_sha256 = ""
+            public_key_lookup = None
+            session_pin = str(root_row[8] or "")
+            use_public_key = (session_pin or (dep_acc or {}).get("acceptor_client_sid")
+                              or any(record.get("acceptor_p256") for record in issuers.values()))
+            if use_public_key:
+                if self.source == "real" or (dep_acc or {}).get("acceptor_client_sid"):
+                    self._require_acceptor_signer(dep_acc or {}, pipe_caller_token)
+                if not public_key or hashlib.sha256(bytes.fromhex(public_key)).hexdigest() != expected_hash:
+                    raise DomainError("codex_identity_unverified", "终验根未绑定当前登记公钥", exit_code=EXIT_BLOCKED)
+                host, session = canonical_identity(cb_host, cb_sid)
+                codex_sess_digest = digest({"host": host, "session_id": session})
+                if session_pin != codex_sess_digest or issuers[root_issuer].get("acceptor_session_sha256") != session_pin:
+                    raise DomainError("codex_identity_unverified", "当前 Codex 绑定与终验公钥登记的原会话不符",
+                                      exit_code=EXIT_BLOCKED)
+                evidence_sha256 = self._acceptance_evidence_digest(conn, task_id)
+                public_key_lookup = lambda iid: public_key if iid == root_issuer else ""
+            live_lid = root_lid or str((dep_acc or {}).get("ledger_instance_id") or "")
+            expected_dep_id = str((dep_acc or {}).get("deployment_id") or "").strip() if require_single_use_grant else ""
+            ok, gcode, gmsg = verify_operation_grant(
+                acceptor_grant,
+                secret_lookup=lambda iid: (
+                    str(issuers.get(iid, {}).get("key_material") or "")
+                    if (not root_issuer or iid == root_issuer) else ""
+                ),
+                allowed_roles_lookup=lambda iid: list(issuers.get(iid, {}).get("allowed_roles") or []),
+                expected_role="codex",
+                expected_action="accept_task",
+                expected_ledger_id=live_lid,
+                expected_deployment_id=expected_dep_id,
+                expected_control_gen=tx_live_gen,
+                expected_binding_gen=cb_gen_raw,
+                expected_task_id=task_id,
+                expected_root_gen=root_gen,
+                expected_material_sha256=expected_hash,
+                expected_session_digest=codex_sess_digest,
+                expected_evidence_sha256=evidence_sha256,
+                public_key_lookup=public_key_lookup,
+            )
+            if not ok:
+                raise DomainError("codex_identity_unverified", gmsg, exit_code=EXIT_BLOCKED)
+            if acceptor_token.strip() and expected_hash:
+                tok_h = hashlib.sha256(acceptor_token.strip().encode("utf-8")).hexdigest().lower()
+                if not hmac.compare_digest(tok_h, expected_hash):
+                    raise DomainError("codex_identity_unverified", "终验令牌与当前终验信任根不匹配", exit_code=EXIT_BLOCKED)
+            nonce = str(acceptor_grant.get("nonce") or "").strip()
+            if nonce:
+                seen = conn.execute("SELECT 1 FROM consumed_grants WHERE nonce = ?", (nonce,)).fetchone()
+                if seen:
+                    raise DomainError("codex_identity_unverified", "终验授权 nonce 已被消费，拒绝重放", exit_code=EXIT_BLOCKED)
+                if consume_nonce:
+                    proof_json = canonical({"public_key": public_key, "grant": acceptor_grant}) if use_public_key else ""
+                    conn.execute(
+                        "INSERT INTO consumed_grants(nonce, action, role, consumed_at, proof_json) "
+                        "VALUES (?, 'accept_task', 'codex', ?, ?)",
+                        (nonce, utcnow(), proof_json),
+                    )
+            return
+        # 若使用令牌凭证模式：仅纯合成无部署夹具允许静态凭证路径
+        supplied_tok = (acceptor_token or os.environ.get("TRISESSION_CODEX_ACCEPT_TOKEN", "")).strip()
+        if not expected_hash or not supplied_tok:
+            raise DomainError(
+                "codex_identity_unverified",
+                "缺少独立可信终验凭证，拒绝仅凭角色标签或默认值完成终验",
+                exit_code=EXIT_BLOCKED,
+            )
+        supplied_hash = hashlib.sha256(supplied_tok.encode("utf-8")).hexdigest().lower()
+        if not hmac.compare_digest(supplied_hash, expected_hash):
+            raise DomainError("codex_identity_unverified", "Codex 独立终验凭证校验失败", exit_code=EXIT_BLOCKED)
+
+    @staticmethod
+    def _task_plan_digest(task_row: dict[str, Any]) -> str:
+        return digest({
+            "scope": str(task_row.get("scope") or ""),
+            "plan_json": str(task_row.get("plan_json") or ""),
+            "candidate_json": str(task_row.get("candidate_json") or ""),
+        })
+
+    @_state_locked
+    @_serialized
+    def set_control_role(self, new_role: str, *, actor: str | None = None) -> dict[str, Any]:
+        self._resolve_controller_actor(actor, "变更主控端")
+        target = str(new_role or "").strip().lower()
+        if target not in self.ALLOWED_CONTROLLERS:
+            raise DomainError("bad_role", f"主控端仅允许切换为：{', '.join(self.ALLOWED_CONTROLLERS)}", exit_code=EXIT_USAGE)
+        code, msg = self._controller_binding_problem(target)
+        if code:
+            raise DomainError(code, f"拒绝切换主控：{msg}", exit_code=EXIT_BLOCKED)
+        active = [t["task_id"] for t in self.store.rows("tasks")
+                  if t.get("status") not in ("accepted", "cancelled")]
+        if active:
+            raise DomainError("active_task_exists",
+                              f"存在未结束主任务（{active[-1]}），禁止中途切换主控端",
+                              exit_code=EXIT_BLOCKED)
+        unconfirmed_writes = self._unconfirmed_write_locks()
+        if unconfirmed_writes:
+            raise DomainError(
+                "unconfirmed_write_lock",
+                f"存在未确认停写的写锁（{', '.join(unconfirmed_writes[:3])}），禁止切换主控端",
+                exit_code=EXIT_BLOCKED,
+            )
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._assert_live_controller_in_tx(conn, "变更主控端")
+                code_tx, msg_tx = self._controller_binding_problem(target, conn)
+                if code_tx:
+                    raise DomainError(code_tx, f"事务内复核拒绝切换主控：{msg_tx}", exit_code=EXIT_BLOCKED)
+                got = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
+                prev = str(got[0]) if got else self.control_role
+                next_gen = (int(got[1]) if got else self._bound_control_gen) + 1
+                now_sw = utcnow()
+                conn.execute(
+                    "INSERT INTO control_state(id, control_role, generation, updated_at) VALUES (1, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET control_role=excluded.control_role, "
+                    "generation=excluded.generation, updated_at=excluded.updated_at",
+                    (target, next_gen, now_sw),
+                )
+                conn.execute(
+                    "INSERT INTO events(ts, type, task_id, role, actor, payload) VALUES (?, ?, '', ?, ?, ?)",
+                    (now_sw, "control.role_switched", target, str(actor or prev),
+                     canonical({"previous": prev, "control_role": target, "generation": next_gen})),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        self.control_role = target
+        return {"ok": True, "previous": prev, "control_role": target, "generation": next_gen}
+
+    @_state_locked
+    @_serialized
+    def confirm_plan(self, *, task_id: str, actor: str | None = None,
+                     expected_version: int | None = None,
+                     expected_digest: str = "") -> dict[str, Any]:
+        eff = self._resolve_controller_actor(actor, "确认执行计划", task_id=task_id)
+        task_row = self.task(task_id)
+        exp_digest = str(expected_digest or "").strip().lower()
+        if expected_version is None and not exp_digest:
+            raise DomainError(
+                "plan_version_required",
+                "确认计划必须显式指定已审阅的 expected_version 或 expected_digest，防止迟到确认放行新版计划",
+                exit_code=EXIT_USAGE,
+            )
+        live_digest = self._task_plan_digest(task_row)
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._assert_live_controller_in_tx(conn, "确认执行计划", task_id=task_id)
+                row = conn.execute(
+                    "SELECT plan_version, plan_digest FROM plan_confirmations WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                cur_ver = int(row[0]) if row else 1
+                cur_dig = str(row[1] or live_digest).strip().lower() if row else live_digest
+                if expected_version is not None and int(expected_version) != cur_ver:
+                    raise DomainError(
+                        "plan_version_mismatch",
+                        f"计划版本已变更（审阅版本 v{expected_version}，当前版本 v{cur_ver}），拒绝迟到确认",
+                        exit_code=EXIT_BLOCKED,
+                    )
+                if exp_digest and exp_digest != cur_dig:
+                    raise DomainError(
+                        "plan_digest_mismatch",
+                        "计划摘要与当前任务版本不匹配，拒绝迟到确认",
+                        exit_code=EXIT_BLOCKED,
+                    )
+                conn.execute(
+                    "INSERT INTO plan_confirmations(task_id, confirmed, confirmed_by, confirmed_at, plan_version, plan_digest) "
+                    "VALUES (?, 1, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET "
+                    "confirmed=1, confirmed_by=excluded.confirmed_by, confirmed_at=excluded.confirmed_at, "
+                    "plan_digest=excluded.plan_digest",
+                    (task_id, eff, utcnow(), cur_ver, cur_dig),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return {
+            "ok": True, "task_id": task_id, "confirmed": True,
+            "confirmed_by": eff, "plan_version": cur_ver, "plan_digest": cur_dig,
+        }
+
+    def _plan_confirmed(self, task_id: str) -> bool:
+        if not self.store.db_path.exists():
+            return True
+        with self.store.connect() as conn:
+            row = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='plan_confirmations'"
+            ).fetchone()
+            if not row:
+                return True
+            got = conn.execute(
+                "SELECT confirmed FROM plan_confirmations WHERE task_id = ?", (task_id,),
+            ).fetchone()
+            return True if got is None else bool(got[0])
+
+    # ---- 基础 ----
+    def task(self, task_id: str) -> dict[str, Any]:
+        got = self.store.row("tasks", task_id=task_id)
+        if not got:
+            raise DomainError("task_not_found", f"任务不存在：{task_id}")
+        return got
+
+    def branch(self, task_id: str, role: str) -> dict[str, Any]:
+        got = self.store.row("branches", task_id=task_id, role=role)
+        if not got:
+            raise DomainError("branch_not_found", f"分支不存在：{task_id}/{role}")
+        return got
+
+    def attempt(self, task_id: str, role: str, attempt_no: int) -> dict[str, Any]:
+        got = self.store.row("attempts", task_id=task_id, role=role, attempt_no=str(attempt_no))
+        if not got:
+            raise DomainError("attempt_not_found", f"尝试不存在：{task_id}/{role}/a{attempt_no}")
+        return got
+
+    def binding(self, role: str) -> dict[str, Any] | None:
+        return self.store.row("bindings", role=role)
+
+    def _record(self, etype: str, *, rows: dict[str, Any], task_id: str | None = None,
+                role: str | None = None, actor: str | None = None,
+                check_controller: bool = False, extra_tx: Any = None,
+                allow_unready_bind: bool = False,
+                consume_proof: bool = True) -> int:
+        state_guard = getattr(self, "_pending_op_state_guard", None)
+        proof_cb = self._pending_proof_consumer if consume_proof else None
+
+        def _before_commit(conn: sqlite3.Connection) -> None:
+            if check_controller:
+                self._assert_live_controller_in_tx(
+                    conn, etype, allow_unready_bind=allow_unready_bind,
+                    task_id=str(task_id or ""),
+                )
+            if state_guard is not None:
+                state_guard(conn)
+            if extra_tx is not None:
+                extra_tx(conn)
+
+        cb_before = _before_commit if (check_controller or state_guard is not None or extra_tx is not None) else None
+        return self.store.record(etype, rows=rows, task_id=task_id, role=role,
+                                 actor=actor or self.control_role,
+                                 before_commit=cb_before, after_apply=proof_cb)
+
+    def _branch_put(self, task_id: str, role: str, **changes: Any) -> dict[str, Any]:
+        row = dict(self.branch(task_id, role))
+        row.update(changes)
+        row["updated_at"] = utcnow()
+        return row
+
+    def _task_put(self, task_id: str, **changes: Any) -> dict[str, Any]:
+        row = dict(self.task(task_id))
+        row.update(changes)
+        row["updated_at"] = utcnow()
+        return row
+
+    # ---- 绑定 ----
+    @_state_locked
+    @_serialized
+    def bind(self, *, role: str, host: str, session_id: str, title: str = "",
+             evidence: dict[str, Any] | None = None, verified: bool = False,
+             affected: Iterable[str] = (), blocked_reason: str = "",
+             account: str = "", workspace: str = "", host_version: str = "",
+             transport: str = "synthetic", evidence_path: str = "",
+             capabilities: Iterable[str] = (), manifest_hash: str = "",
+             valid_until: str = "",
+             harness: str = "", actor: str | None = None) -> dict[str, Any]:
+        if not role.strip():
+            raise DomainError("bad_role", "会话绑定键必填", exit_code=EXIT_USAGE)
+        live_ctrl, _ = self._read_live_control_state()
+        # 仅冷启动主控尚未登记自身绑定行且本次绑定目标正是该主控时允许初始化准备；严禁无授权篡改其他角色绑定
+        cur_ctrl_binding = self.binding(live_ctrl)
+        allow_bootstrap = (cur_ctrl_binding is None and role.strip().lower() == live_ctrl)
+        actor = self._resolve_controller_actor(actor, "登记/变更绑定", allow_unready_bind=allow_bootstrap)
+        if role.strip().lower() == "codex" and live_ctrl != "codex":
+            raise DomainError(
+                "codex_binding_protected",
+                f"当前主控 {live_ctrl} 无权修改受保护的 Codex 绑定（终验主体身份独立受控）",
+                exit_code=EXIT_BLOCKED,
+            )
+        if not host.strip() or not session_id.strip():
+            raise DomainError("bad_binding", "host 与 session_id 均为必填", exit_code=EXIT_USAGE)
+        if transport not in ("self", "synthetic", "bridge", "mcp-claim", "antigravity-wake"):
+            raise DomainError("bad_transport",
+                              "transport 只能是 self/synthetic/bridge/mcp-claim/antigravity-wake",
+                              exit_code=EXIT_USAGE)
+        valid_until_text = str(valid_until or "").strip()
+        if valid_until_text and parse_timestamp(valid_until_text) is None:
+            raise DomainError("bad_binding", "valid_until 必须是可解析时间", exit_code=EXIT_USAGE)
+        evidence = dict(evidence or {})
+        affected_items = [str(item).strip() for item in affected if str(item).strip()]
+        capabilities_list = [str(item).strip() for item in capabilities if str(item).strip()]
+        gaps: list[str] = []
+        if verified:
+            for key in ("method", "checked_at", "host_version", "host"):
+                if not str(evidence.get(key) or "").strip():
+                    gaps.append(f"缺少 {key}")
+            if str(evidence.get("session_id") or "").strip() != session_id:
+                gaps.append("evidence.session_id 与绑定不一致")
+            if str(evidence.get("host") or "").strip() != host:
+                gaps.append("evidence.host 与绑定不一致")
+            for label, value in (("account", account), ("workspace", workspace),
+                                 ("host_version", host_version)):
+                if not str(value).strip():
+                    gaps.append(f"缺少 {label}")
+            if transport == "bridge":
+                missing = [cap for cap in ("deliver", "readback", "stop") if cap not in capabilities_list]
+                if missing:
+                    gaps.append("桥接缺少能力：" + "、".join(missing))
+                if not evidence_path.strip():
+                    gaps.append("桥接缺少证据路径")
+            checked = parse_time(str(evidence.get("checked_at") or ""))
+            if checked is None:
+                gaps.append("checked_at 不可解析或为未来时间")
+            elif checked < datetime.now(timezone.utc) - timedelta(hours=24):
+                gaps.append("证据超过 24 小时")
+        if affected_items:
+            gaps.append("入口要求改变：" + "、".join(affected_items))
+            blocked_reason = blocked_reason.strip() or "入口要求改变规则/权限/审批/会话归属，需 Codex 评估"
+        if gaps:
+            verified = False
+        row = {
+            "role": role,
+            "harness": harness.strip(),
+            "host": host.strip(),
+            "session_id": session_id.strip(),
+            "title": title.strip() or ROLE_TITLES.get(role, role),
+            "account": account.strip(),
+            "workspace": workspace.strip(),
+            "host_version": host_version.strip(),
+            "transport": transport,
+            "evidence_json": canonical(evidence),
+            "evidence_path": evidence_path.strip(),
+            "capabilities_json": canonical(capabilities_list),
+            "manifest_hash": manifest_hash.strip(),
+            "verified": "1" if verified else "0",
+            "verified_at": utcnow() if verified else "",
+            "valid_until": valid_until_text,
+            "revoked_at": "",
+            "affected_json": canonical(affected_items),
+            "blocked_reason": blocked_reason.strip() if (not verified and blocked_reason.strip()) else "",
+            "updated_at": utcnow(),
+        }
+        own_identity = canonical_identity(row.get("host"), row.get("session_id"))
+        for other in self.store.rows("bindings"):
+            if other["role"] == role:
+                continue
+            if canonical_identity(other.get("host"), other.get("session_id")) == own_identity:
+                raise DomainError("duplicate_binding_identity",
+                                  f"绑定 {role} 与已有绑定 {other['role']} 指向同一宿主/会话身份",
+                                  exit_code=EXIT_USAGE)
+        for active in self.store.rows("tasks"):
+            if active["status"] in ("accepted", "cancelled"):
+                continue
+            seen: set[tuple[str, str]] = set()
+            for entry in self.normalize_plan(
+                    json.loads(active["plan_json"]) if active.get("plan_json") else None):
+                bound = row if entry["session"] == role else (self.binding(entry["session"]) or {})
+                if not bound.get("host") or not bound.get("session_id"):
+                    continue
+                ident = canonical_identity(bound["host"], bound["session_id"])
+                if ident in seen:
+                    raise DomainError(
+                        "duplicate_identity_in_plan",
+                        f"换绑会使任务 {active['task_id']} 的两条分支指向同一宿主/会话身份",
+                        exit_code=EXIT_USAGE)
+                seen.add(ident)
+        old = self.binding(role)
+        identity_fields = ("host", "session_id", "account", "workspace", "transport", "harness")
+        moved = bool(old and any(old.get(field) != row.get(field) for field in identity_fields))
+        workspace_changed = bool(old and str(old.get("workspace") or "").strip() != str(row.get("workspace") or "").strip())
+        was_revoked = bool(old and str(old.get("revoked_at") or "").strip())
+        generation = int((old or {}).get("generation") or 0)
+        # 首次绑定、关键身份迁移或撤销后重新注册同一会话，均强制推进绑定代次，令旧代次证明彻底失效
+        row["generation"] = str(generation + int(moved or old is None or was_revoked))
+        # 重绑必须重新校验所有受影响未终态任务的物理独占目录（含冻结尝试工作区）
+        affected_plan_task_ids: list[str] = []
+        for active in self.store.rows("tasks"):
+            if active["status"] in ("accepted", "cancelled"):
+                continue
+            plan_entries = self.normalize_plan(
+                json.loads(active["plan_json"]) if active.get("plan_json") else None
+            )
+            touches_role = any(entry.get("session") == role for entry in plan_entries)
+            if not touches_role:
+                continue
+            self._validate_physical_exclusive_overlaps(
+                plan_entries, task_id=active["task_id"], override_bindings={role: row}
+            )
+            if workspace_changed:
+                affected_plan_task_ids.append(active["task_id"])
+        updates: dict[str, Any] = {"bindings": row}
+        archived_messages = []
+        changed_branches = []
+        if moved:
+            # 换绑前统一核验本角色在所有命名空间与终态任务中是否遗留未确认写锁
+            old_ws = str((old or {}).get("workspace") or "").strip()
+            own_locks = self._unconfirmed_write_locks(
+                workspace=old_ws or None, binding_session_key=role,
+            )
+            if own_locks:
+                raise DomainError("claim_active_owner",
+                                  f"本角色仍存在未确认停写的写锁（{', '.join(own_locks[:3])}），禁止换绑",
+                                  exit_code=EXIT_BLOCKED)
+            for branch in self.store.rows("branches", session_key=role):
+                task = self.task(branch["task_id"])
+                if task["status"] in ("accepted", "cancelled"):
+                    continue
+                branch_attempts = self.store.rows("attempts", task_id=task["task_id"], role=branch["role"])
+                if not branch_attempts:
+                    continue
+                for attempt in branch_attempts:
+                    safely_stopped = (attempt["state"] == "stopped"
+                                      and attempt["stop_state"] == "confirmed"
+                                      and attempt["children_stop_state"] == "confirmed"
+                                      and attempt["write_state"] == "stopped")
+                    not_delivered = (attempt["state"] == "failed"
+                                     and attempt["write_state"] == "not_delivered")
+                    writing_locked = (
+                        attempt.get("write_state") == "writing"
+                        and attempt.get("stop_state") != "confirmed"
+                    )
+                    handed_back = (
+                        attempt["state"] == "handed_back"
+                        and not writing_locked
+                        and bool(self._attempt_receipt(task["task_id"], branch["role"], int(attempt["attempt_no"]),
+                                                       "handback", "accepted"))
+                    )
+                    if (branch.get("pause_state") == "pending" or self._cancel_locked(task)
+                            or not (safely_stopped or not_delivered or handed_back)):
+                        raise DomainError("claim_active_owner",
+                                          "旧尝试仍持写权或停写待核，保留当前会话绑定",
+                                          exit_code=EXIT_BLOCKED)
+                changed_branches.append(dict(branch, status="rework", review_state="pending",
+                                             handback_state="", blocker="换绑后需重新交回",
+                                             updated_at=utcnow()))
+                for message in self.store.rows("messages", task_id=task["task_id"],
+                                               to_role=branch["role"]):
+                    if message["state"] in ("queued", "delivering", "unknown", "delivered"):
+                        archived_messages.append(dict(message, state="archived",
+                                                      detail="会话换绑，旧消息留档",
+                                                      updated_at=utcnow()))
+        if changed_branches:
+            updates["branches"] = changed_branches
+        if archived_messages:
+            updates["messages"] = archived_messages
+
+        def _invalidate_rebound_plans(conn: sqlite3.Connection) -> None:
+            if not affected_plan_task_ids:
+                return
+            self._ensure_control_tables(conn)
+            for tid in affected_plan_task_ids:
+                got = conn.execute(
+                    "SELECT plan_version FROM plan_confirmations WHERE task_id = ?", (tid,)
+                ).fetchone()
+                new_ver = (int(got[0] or 1) + 1) if got is not None else 2
+                t_row = conn.execute(
+                    "SELECT scope, plan_json, candidate_json FROM tasks WHERE task_id = ?", (tid,)
+                ).fetchone()
+                t_dig = self._task_plan_digest(dict(t_row)) if t_row else ""
+                if got is not None:
+                    conn.execute(
+                        "UPDATE plan_confirmations SET confirmed = 0, confirmed_by = '', confirmed_at = '', "
+                        "plan_version = ?, plan_digest = ? WHERE task_id = ?",
+                        (new_ver, t_dig, tid),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO plan_confirmations(task_id, confirmed, confirmed_by, confirmed_at, "
+                        "plan_version, plan_digest) VALUES (?, 0, '', '', ?, ?)",
+                        (tid, new_ver, t_dig),
+                    )
+
+        self._record("binding.updated", rows=updates, role=role, actor=actor or self.control_role,
+                     check_controller=True, allow_unready_bind=allow_bootstrap,
+                     extra_tx=_invalidate_rebound_plans if affected_plan_task_ids else None)
+        archived = len(archived_messages)
+        return {"ok": verified or (self._is_controller(role) and not affected_items and not blocked_reason),
+                "binding": row, "verified": verified, "gaps": gaps,
+                "affected": affected_items, "blocked_reason": row["blocked_reason"] or None,
+                "archived_messages": archived}
+
+    @_state_locked
+    @_serialized
+    def revoke_binding(self, *, role: str, reason: str = "revoked", actor: str | None = None) -> dict[str, Any]:
+        actor = self._resolve_controller_actor(actor, "撤销绑定")
+        live_ctrl, _ = self._read_live_control_state()
+        if role.strip().lower() == "codex" and live_ctrl != "codex":
+            raise DomainError("codex_binding_protected",
+                              f"当前主控 {live_ctrl} 无权撤销受保护的 Codex 绑定",
+                              exit_code=EXIT_BLOCKED)
+        binding = self.binding(role)
+        if not binding:
+            raise DomainError("binding_missing", f"绑定不存在：{role}", exit_code=EXIT_BLOCKED)
+        row = dict(binding)
+        # 撤销提交即推进绑定代次，确保旧代次证明在撤销后及后续同会话重注册后均永久失效
+        next_gen = int(row.get("generation") or 0) + 1
+        row.update(verified="0", revoked_at=utcnow(), blocked_reason=reason,
+                   generation=str(next_gen), updated_at=utcnow())
+        self._record("binding.revoked", rows={"bindings": row}, role=role, actor=actor or self.control_role,
+                     check_controller=True)
+        return {"ok": True, "binding": row}
+
+    @staticmethod
+    def normalize_plan(plan: Iterable[Any] | None) -> list[dict[str, str]]:
+        """派工单：参与者、Harness、会话绑定引用、任务职责、准写范围。"""
+        if not plan:
+            return [dict(item) for item in DEFAULT_PLAN]
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for raw in plan:
+            if isinstance(raw, str):
+                entry = {"participant": raw}
+            elif isinstance(raw, dict):
+                entry = dict(raw)
+            else:
+                raise DomainError("bad_plan", "派工单条目必须是对象或参与者 ID", exit_code=EXIT_USAGE)
+            participant = str(entry.get("participant") or entry.get("id") or "").strip()
+            if not participant or participant in seen:
+                raise DomainError("bad_plan", f"参与者缺失或重复：{participant}", exit_code=EXIT_USAGE)
+            write_scope = str(entry.get("write_scope") or "scope:branch").strip()
+            if write_scope not in ("scope:merge", "scope:branch", "scope:readonly",
+                                   "scope:evidence", "scope:demo"):
+                raise DomainError("bad_plan", f"未知 write_scope：{write_scope}",
+                                  exit_code=EXIT_USAGE)
+            seen.add(participant)
+            item: dict[str, Any] = {
+                "participant": participant,
+                "harness": str(entry.get("harness") or participant).strip(),
+                "session": str(entry.get("session") or participant).strip(),
+                "task_role": str(entry.get("task_role") or entry.get("role") or "").strip(),
+                "write_scope": write_scope,
+            }
+            raw_paths = entry.get("exclusive_paths")
+            if raw_paths:
+                if isinstance(raw_paths, str):
+                    raw_paths = [raw_paths]
+                if not isinstance(raw_paths, (list, tuple)):
+                    raise DomainError("bad_plan", "exclusive_paths 必须是路径列表", exit_code=EXIT_USAGE)
+                cleaned: list[str] = []
+                for p in raw_paths:
+                    s = str(p).strip().replace("\\", "/")
+                    if not s:
+                        continue
+                    if s.startswith("/") or re.match(r"^[A-Za-z]:", s):
+                        raise DomainError("bad_plan", f"exclusive_paths 必须是相对工作区路径：{s}", exit_code=EXIT_USAGE)
+                    parts = [part for part in PurePosixPath(s).parts if part not in ("", ".")]
+                    if not parts or any(part == ".." for part in parts):
+                        raise DomainError("bad_plan", f"exclusive_paths 非法或含越界上级目录：{s}", exit_code=EXIT_USAGE)
+                    cleaned.append("/".join(parts))
+                if cleaned:
+                    item["exclusive_paths"] = list(dict.fromkeys(cleaned))
+            out.append(item)
+        # 检测同一计划内不同分支的 exclusive_paths 是否存在交叠（大小写不敏感，兼容 Windows 文件系统）
+        claimed_paths: list[tuple[str, PurePosixPath]] = []
+        for entry in out:
+            owner = entry["participant"]
+            for p_str in entry.get("exclusive_paths") or ():
+                p_obj = PurePosixPath(p_str.casefold())
+                for prev_owner, prev_obj in claimed_paths:
+                    if prev_owner == owner:
+                        continue
+                    if p_obj == prev_obj or prev_obj in p_obj.parents or p_obj in prev_obj.parents:
+                        raise DomainError(
+                            "exclusive_path_overlap",
+                            f"分支 {owner}({p_str}) 与 {prev_owner}({prev_obj.as_posix()}) 的独占路径重叠",
+                            exit_code=EXIT_USAGE,
+                        )
+                claimed_paths.append((owner, p_obj))
+        return out
+
+    @staticmethod
+    def _is_reparse_or_link(path: Path) -> bool:
+        try:
+            if path.is_symlink():
+                return True
+        except OSError:
+            return True
+        is_junction = getattr(os.path, "isjunction", None)
+        if callable(is_junction):
+            try:
+                if is_junction(str(path)):
+                    return True
+            except OSError:
+                return True
+        if os.name == "nt":
+            try:
+                st = os.lstat(str(path))
+                if getattr(st, "st_file_attributes", 0) & 0x0400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                    return True
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return True
+        return False
+
+    def _resolve_owner_exclusive_root(self, ws_raw: str, rule: str) -> Path:
+        raw_ws = str(ws_raw or "").strip()
+        if not raw_ws:
+            raise DomainError("exclusive_path_unverified", "缺少工作区路径，无法确定独占物理目录归属", exit_code=EXIT_BLOCKED)
+        try:
+            ws_path = Path(raw_ws)
+            ws_real = Path(os.path.realpath(ws_path))
+        except OSError as exc:
+            raise DomainError("exclusive_path_unverified", f"工作区路径无法解析：{exc}", exit_code=EXIT_BLOCKED)
+        ws_cf = Path(str(ws_real).casefold())
+        # 逐段检查 rule 是否经过符号链接 / Windows 目录联接 / 重解析点
+        cur = ws_real
+        for part in PurePosixPath(rule).parts:
+            cur = cur / part
+            if self._is_reparse_or_link(cur):
+                try:
+                    link_real = Path(os.path.realpath(cur))
+                    link_cf = Path(str(link_real).casefold())
+                except OSError:
+                    raise DomainError("exclusive_path_unverified",
+                                      f"独占路径重解析点目标不可判定，保守拒绝：{rule}",
+                                      exit_code=EXIT_BLOCKED)
+                if not link_real.exists():
+                    raise DomainError("exclusive_path_unverified",
+                                      f"独占路径重解析点目标不存在，保守拒绝：{rule}",
+                                      exit_code=EXIT_BLOCKED)
+                # 指向工作区外部的重解析点 / 联接一律按越界/归属不明阻断
+                if link_cf != ws_cf and ws_cf not in link_cf.parents:
+                    raise DomainError("exclusive_path_unverified",
+                                      f"独占路径含逃逸出工作区的目录联接或符号链接，拒绝校验绕过：{rule}",
+                                      exit_code=EXIT_BLOCKED)
+                raise DomainError("exclusive_path_unverified",
+                                  f"独占路径含符号链接或目录联接，拒绝校验绕过：{rule}",
+                                  exit_code=EXIT_BLOCKED)
+        norm_parts = [p.rstrip(" .") for p in PurePosixPath(rule).parts if p not in ("", ".")]
+        if any(not p for p in norm_parts):
+            raise DomainError("exclusive_path_unverified", f"独占路径包含非法空段或仅尾随点/空格：{rule}", exit_code=EXIT_BLOCKED)
+        norm_rule = "/".join(norm_parts)
+        try:
+            resolved = Path(os.path.realpath(ws_real / norm_rule))
+        except OSError as exc:
+            raise DomainError("exclusive_path_unverified", f"独占路径无法解析：{exc}", exit_code=EXIT_BLOCKED)
+        res_parts = [p.rstrip(" .") if i > 0 else p for i, p in enumerate(resolved.parts)]
+        res_cf = Path(*res_parts)
+        res_cf = Path(str(res_cf).casefold())
+        if res_cf != ws_cf and ws_cf not in res_cf.parents:
+            raise DomainError("exclusive_path_unverified",
+                              f"独占路径解析后越出工作区根目录：{rule}",
+                              exit_code=EXIT_BLOCKED)
+        return res_cf
+
+    def _frozen_branch_workspace_roots(
+        self, task_id: str, role: str, conn: sqlite3.Connection | None = None
+    ) -> list[str]:
+        """若该分支存在活跃或未确认停写的冻结尝试，同时返回其冻结原物理目录（target_workspace_real）与原始路径。"""
+        if not task_id:
+            return []
+        roots: list[str] = []
+        if conn is not None:
+            att_cols = {r[1] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
+            if "target_workspace" not in att_cols:
+                return []
+            real_expr = "COALESCE(target_workspace_real, '')" if "target_workspace_real" in att_cols else "''"
+            rows = conn.execute(
+                f"SELECT target_workspace, {real_expr} AS target_workspace_real, state, write_state, stop_state "
+                "FROM attempts WHERE task_id = ? AND role = ? ORDER BY CAST(attempt_no AS INTEGER) DESC",
+                (task_id, role),
+            ).fetchall()
+            for r in rows:
+                if (r["write_state"] in ("writing", "unknown")
+                        or r["state"] in ("claimed", "delivered", "delivering", "running",
+                                          "queued", "unknown", "needs_verification", "timed_out")):
+                    for cand in (str(r["target_workspace_real"] or "").strip(),
+                                 str(r["target_workspace"] or "").strip()):
+                        if cand and cand not in roots:
+                            roots.append(cand)
+                    if roots:
+                        return roots
+            return []
+        attempts = self.store.rows("attempts", task_id=task_id, role=role)
+        attempts.sort(key=lambda a: int(a.get("attempt_no") or 0), reverse=True)
+        for a in attempts:
+            if (a.get("write_state") in ("writing", "unknown")
+                    or a.get("state") in ("claimed", "delivered", "delivering", "running",
+                                          "queued", "unknown", "needs_verification", "timed_out")):
+                for cand in (str(a.get("target_workspace_real") or "").strip(),
+                             str(a.get("target_workspace") or "").strip()):
+                    if cand and cand not in roots:
+                        roots.append(cand)
+                if roots:
+                    return roots
+        return []
+
+    def _frozen_branch_workspace(self, task_id: str, role: str,
+                                 conn: sqlite3.Connection | None = None) -> str:
+        roots = self._frozen_branch_workspace_roots(task_id, role, conn=conn)
+        return roots[0] if roots else ""
+
+    def _validate_physical_exclusive_overlaps(
+        self,
+        plan_entries: list[dict[str, Any]],
+        *,
+        task_id: str = "",
+        override_bindings: dict[str, dict[str, Any]] | None = None,
+        require_verified_workspace: bool = False,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        """按各分支冻结原物理根/当前根或已核验绑定工作区解析物理绝对目录，阻断等价/父子/大小写/联接改向冲突。"""
+        claimed: list[tuple[str, Path, str]] = []
+        overrides = override_bindings or {}
+        for entry in plan_entries:
+            paths = list(entry.get("exclusive_paths") or [])
+            if not paths:
+                continue
+            owner = entry["participant"]
+            skey = entry["session"]
+            frozen_roots = self._frozen_branch_workspace_roots(task_id, owner, conn=conn)
+            ws_candidates: list[str] = list(frozen_roots)
+            if not ws_candidates:
+                if skey in overrides:
+                    binding_row = overrides[skey]
+                elif conn is not None:
+                    got = conn.execute("SELECT * FROM bindings WHERE role = ?", (skey,)).fetchone()
+                    binding_row = dict(got) if got else {}
+                else:
+                    binding_row = self.binding(skey) or {}
+                ws_raw = str(binding_row.get("workspace") or "").strip()
+                if require_verified_workspace:
+                    if not binding_row or str(binding_row.get("revoked_at") or "").strip() or not ws_raw:
+                        raise DomainError(
+                            "exclusive_path_unverified",
+                            f"分支 {owner} 声明了独占路径但缺少有效工作区绑定，拒绝授予写权",
+                            exit_code=EXIT_BLOCKED,
+                        )
+                if ws_raw:
+                    ws_candidates.append(ws_raw)
+            if not ws_candidates:
+                continue
+            for ws_raw in ws_candidates:
+                for rule in paths:
+                    abs_cf = self._resolve_owner_exclusive_root(ws_raw, rule)
+                    for prev_owner, prev_cf, prev_rule in claimed:
+                        if prev_owner == owner:
+                            continue
+                        if abs_cf == prev_cf or prev_cf in abs_cf.parents or abs_cf in prev_cf.parents:
+                            raise DomainError(
+                                "exclusive_path_overlap",
+                                f"分支 {owner}({rule}) 与 {prev_owner}({prev_rule}) 在物理绝对目录上重叠",
+                                exit_code=EXIT_BLOCKED,
+                            )
+                    claimed.append((owner, abs_cf, rule))
+
+    def _check_exclusive_paths(self, task_id: str, role: str, artifacts: Iterable[Any],
+                               workspace: str) -> None:
+        """双向校验独占路径：按各自所有者绑定工作区解析物理绝对路径，禁写他人独占物理目录。"""
+        plan_entries = self.plan(task_id)
+        own_rules: list[str] = []
+        other_rules: list[tuple[str, str, str]] = []
+        for p in plan_entries:
+            paths = list(p.get("exclusive_paths") or [])
+            if p.get("participant") == role:
+                own_rules = paths
+            else:
+                owner_ws = self._frozen_branch_workspace(task_id, str(p.get("participant") or ""))
+                if not owner_ws:
+                    owner_binding = self.binding(p["session"]) or {}
+                    owner_ws = str(owner_binding.get("workspace") or "").strip()
+                for rule in paths:
+                    other_rules.append((p["participant"], rule, owner_ws))
+        if not own_rules and not other_rules:
+            return
+        art_list = list(artifacts)
+        if not art_list:
+            return
+        ws_raw = str(workspace or "").strip()
+        if not ws_raw:
+            raise DomainError("exclusive_path_violation", "缺少工作区根路径，无法校验独占路径", exit_code=EXIT_BLOCKED)
+        ws_root = Path(ws_raw).resolve()
+
+        own_roots = [self._resolve_owner_exclusive_root(ws_raw, r) for r in own_rules]
+        other_roots = [
+            (owner, self._resolve_owner_exclusive_root(o_ws or ws_raw, r))
+            for owner, r, o_ws in other_rules
+        ]
+
+        for art in art_list:
+            raw_path = str(art.get("path") or "") if isinstance(art, dict) else str(art or "")
+            if not raw_path.strip():
+                continue
+            art_path = Path(raw_path)
+            if not art_path.is_absolute():
+                art_path = ws_root / art_path
+            art_resolved = art_path.resolve()
+            try:
+                art_resolved.relative_to(ws_root)
+            except ValueError:
+                raise DomainError("exclusive_path_violation",
+                                  f"分支 {role} 提交工件越出工作区根目录",
+                                  exit_code=EXIT_BLOCKED)
+            art_cf = Path(str(art_resolved).casefold())
+            if own_roots and not any(art_cf == r or r in art_cf.parents for r in own_roots):
+                raise DomainError("exclusive_path_violation",
+                                  f"分支 {role} 提交工件不在自身独占路径白名单内",
+                                  exit_code=EXIT_BLOCKED)
+            for owner, o_root in other_roots:
+                if art_cf == o_root or o_root in art_cf.parents:
+                    raise DomainError("exclusive_path_violation",
+                                      f"分支 {role} 越权提交了 {owner} 独占路径下的工件",
+                                      exit_code=EXIT_BLOCKED)
+
+
+    # ---- MCP 领单接入（Kimi Work 等拉取式宿主） ----
+    def _mcp_branch(self, task_id: str, endpoint: dict[str, Any]) -> dict[str, Any]:
+        session_key = str(endpoint.get("sessionKey") or "")
+        for branch in self.store.rows("branches", task_id=task_id):
+            if branch.get("session_key") == session_key:
+                return branch
+        raise DomainError("mcp_branch_missing",
+                          f"任务没有 {endpoint.get('endpointId')} 的参与分支",
+                          exit_code=EXIT_USAGE)
+
+    def _mcp_binding(self, endpoint: dict[str, Any]) -> dict[str, Any]:
+        binding = self.binding(str(endpoint.get("sessionKey") or "")) or {}
+        if not binding:
+            raise DomainError("mcp_binding_missing", "接入端未在试点登记会话绑定",
+                              exit_code=EXIT_BLOCKED)
+        if self.source == "real" and "opencode" in (binding.get("harness"), endpoint.get("hostType")):
+            raise DomainError("host_dispatch_unavailable",
+                              "OpenCode native dispatch and readback are not connected",
+                              exit_code=EXIT_BLOCKED)
+        if str(binding.get("revoked_at") or "").strip():
+            raise DomainError("mcp_binding_revoked", "接入端绑定已撤销", exit_code=EXIT_BLOCKED)
+        if str(binding.get("verified") or "") != "1":
+            raise DomainError("mcp_binding_unverified",
+                              "接入端绑定未通过宿主核验", exit_code=EXIT_BLOCKED)
+        expires = parse_timestamp(str(binding.get("valid_until") or ""))
+        if expires is not None and datetime.now(timezone.utc) > expires:
+            raise DomainError("mcp_binding_expired", "接入端绑定已过期", exit_code=EXIT_BLOCKED)
+        verified_at = parse_timestamp(str(binding.get("verified_at") or ""))
+        if verified_at is None or datetime.now(timezone.utc) - verified_at > timedelta(hours=24):
+            raise DomainError("mcp_binding_unverified",
+                              "接入端绑定核验时间无效或超过 24 小时", exit_code=EXIT_BLOCKED)
+        if str(binding.get("workspace") or "") != str(endpoint.get("workspace") or ""):
+            raise DomainError("mcp_workspace_mismatch",
+                              "接入端工作区与会话绑定工作区不一致", exit_code=EXIT_BLOCKED)
+        if str(binding.get("host") or "") != str(endpoint.get("host") or ""):
+            raise DomainError("mcp_host_mismatch",
+                              "接入端宿主与会话绑定宿主不一致", exit_code=EXIT_BLOCKED)
+        expected_session = str(endpoint.get("sessionId") or "").strip()
+        if expected_session and expected_session != str(binding.get("session_id") or ""):
+            raise DomainError("mcp_session_mismatch",
+                              "接入端原会话与会话绑定不一致", exit_code=EXIT_BLOCKED)
+        return binding
+
+    def _claim_receipt_id(self, task_id: str, endpoint_id: str, attempt_no: int) -> str:
+        return "CLM-" + digest({"task": task_id, "endpoint": endpoint_id,
+                                "attempt": attempt_no})[:20]
+
+    @staticmethod
+    def _same_attempt_target(attempt: dict[str, Any], binding: dict[str, Any]) -> bool:
+        return ((attempt.get("target_host"), attempt.get("target_session_id")) ==
+                (binding.get("host"), binding.get("session_id"))
+                and (attempt.get("binding_generation") or "0") == (binding.get("generation") or "0"))
+
+    def _uses_mcp_dispatch(self, binding: dict[str, Any]) -> bool:
+        if binding.get("transport") != "mcp-claim":
+            return False
+        harness = binding.get("harness")
+        return ((self.source == "real" and harness == "dsh")
+                or (self.source == "synthetic" and harness == "opencode"
+                    and (self.adapters.config_dir / "opencode.bridge.json").is_file()))
+
+    def _native_mcp_dispatch(self, attempt: dict[str, Any], binding: dict[str, Any]) -> bool:
+        if self.source == "synthetic" and binding.get("harness") == "opencode":
+            if binding.get("transport") != "mcp-claim":
+                return False
+            with self.store.connect() as conn:
+                proof = conn.execute(
+                    "SELECT 1 FROM opencode_wakes WHERE delivery_id = ? AND state = 'submitted'",
+                    (attempt["delivery_id"],),
+                ).fetchone()
+            if not proof:
+                return False
+        elif not self._uses_mcp_dispatch(binding):
+            return False
+        dispatch_id = f"{attempt['task_id']}/{attempt['role']}/a{attempt['attempt_no']}"
+        return (attempt["dispatch_id"] == dispatch_id
+                and attempt["delivery_id"] == f"DEL-{digest({'dispatch': dispatch_id})[:24]}"
+                and self._same_attempt_target(attempt, binding))
+
+    def _claim_matches(self, row: dict[str, Any] | None, task_id: str,
+                       attempt: dict[str, Any] | None, endpoint: dict[str, Any],
+                       binding: dict[str, Any]) -> bool:
+        if not row or not attempt or row.get("kind") != "claim" or row.get("state") != "accepted":
+            return False
+        claim_id = attempt["delivery_id"]
+        if self._native_mcp_dispatch(attempt, binding):
+            claim_id = self._claim_receipt_id(task_id, str(endpoint["endpointId"]),
+                                              int(attempt["attempt_no"]))
+        if row["receipt_id"] != claim_id or row["role"] != attempt["role"]:
+            return False
+        frozen = json.loads(row.get("refs") or "{}")
+        current = {"endpointId": endpoint["endpointId"], "sessionKey": endpoint["sessionKey"],
+                   "host": endpoint["host"], "workspace": endpoint["workspace"],
+                   "taskId": task_id, "attempt": attempt["attempt_no"],
+                   "targetHost": binding.get("host"), "targetSession": binding.get("session_id")}
+        return (all(str(frozen.get(key)) == str(value) for key, value in current.items())
+                and str(frozen.get("bindingGeneration") or "0") == str(binding.get("generation") or "0")
+                and self._same_attempt_target(attempt, binding))
+
+    def list_mcp_tasks(self, *, endpoint: dict[str, Any],
+                       task_id: str | None = None) -> list[dict[str, Any]]:
+        """列出该接入端有权领取/已领取的任务；不返回其他工作区或未授权任务。"""
+        binding = self._mcp_binding(endpoint)
+        out: list[dict[str, Any]] = []
+        tasks = [self.task(task_id)] if task_id else self.store.rows("tasks")
+        for task in tasks:
+            if task["status"] in ("accepted", "cancelled"):
+                continue
+            try:
+                branch = self._mcp_branch(task["task_id"], endpoint)
+            except DomainError:
+                continue
+            attempt_no = int(branch["current_attempt"] or 0)
+            attempt = (self.attempt(task["task_id"], branch["role"], attempt_no)
+                       if attempt_no > 0 else None)
+            state = "claimable" if branch["status"] == "pending" and attempt is None else (
+                "claimed" if attempt and attempt["state"] == "claimed" else (
+                    "handed_back" if attempt and attempt["state"] == "handed_back" else
+                    branch["status"]))
+            handback = self._attempt_receipt(task["task_id"], branch["role"], attempt_no,
+                                             "handback", "accepted") if attempt_no else None
+            claim_id = (attempt or {}).get("delivery_id", "")
+            claim = self.store.row("receipts", receipt_id=claim_id) if claim_id else None
+            if attempt and self._native_mcp_dispatch(attempt, binding):
+                claim = self._attempt_receipt(task["task_id"], branch["role"], attempt_no,
+                                               "claim", "accepted")
+                claim_id = (claim or {}).get("receipt_id", "")
+                if attempt["state"] == "delivered":
+                    state = "claimed" if claim else "claimable"
+            owns_claim = self._claim_matches(claim, task["task_id"], attempt, endpoint, binding)
+            if claim_id and not owns_claim:
+                state = "stale_claim"
+            if self._uses_mcp_dispatch(binding):
+                if self._cancel_locked(task):
+                    state = task["status"]
+                elif not attempt:
+                    state = "awaiting_host_delivery"
+            out.append({"taskId": task["task_id"], "title": task["title"],
+                        "scope": task["scope"], "state": state,
+                        "taskStatus": task["status"], "attempt": attempt_no,
+                        "claimReceiptId": claim_id if owns_claim else "",
+                        "handbackReceiptId": ((handback or {}).get("receipt_id", "")
+                                              if owns_claim else "")})
+        return out
+
+    def _mcp_claim_receipt(self, task_id: str, branch: dict[str, Any],
+                           endpoint: dict[str, Any], binding: dict[str, Any],
+                           attempt_no: int, claim_id: str) -> dict[str, Any]:
+        frozen = {"endpointId": str(endpoint["endpointId"]),
+                  "sessionKey": str(endpoint["sessionKey"]),
+                  "host": str(endpoint["host"]),
+                  "workspace": str(endpoint["workspace"]),
+                  "taskId": task_id, "attempt": attempt_no,
+                  "targetHost": str(binding.get("host") or ""),
+                  "targetSession": str(binding.get("session_id") or ""),
+                  "bindingGeneration": str(binding.get("generation") or "0")}
+        return {"receipt_id": claim_id, "task_id": task_id, "role": branch["role"],
+                "attempt_no": str(attempt_no), "kind": "claim",
+                "payload_sha256": digest(frozen), "state": "accepted",
+                "detail": "MCP 领单绑定", "refs": canonical(frozen),
+                "assertions_json": "[]", "evidence_json": "[]", "artifacts_json": "[]",
+                "content_sha256": "", "run_no": "0", "handback_id": "",
+                "source": self.source, "created_at": utcnow()}
+
+    def _assert_binding_active_in_tx(self, conn: sqlite3.Connection, session_key: str,
+                                     expected_generation: str) -> None:
+        got = conn.execute(
+            "SELECT revoked_at, verified, valid_until, generation, transport FROM bindings WHERE role = ?",
+            (session_key,),
+        ).fetchone()
+        if not got:
+            raise DomainError("mcp_binding_missing", f"事务内未找到绑定：{session_key}", exit_code=EXIT_BLOCKED)
+        if str(got[0] or "").strip():
+            raise DomainError("mcp_binding_revoked", f"事务提交前检测到绑定 {session_key} 已撤销", exit_code=EXIT_BLOCKED)
+        if self.source == "real" and str(got[4] or "").strip() != "self" and str(got[1] or "") != "1":
+            raise DomainError("mcp_binding_unverified", f"事务提交前检测到绑定 {session_key} 未通过核验", exit_code=EXIT_BLOCKED)
+        if expected_generation and str(got[3] or "0") != str(expected_generation):
+            raise DomainError("mcp_binding_stale",
+                              f"事务提交前检测到绑定代次已变更（期望 {expected_generation}，当前 {got[3]}）",
+                              exit_code=EXIT_BLOCKED)
+        exp = parse_timestamp(str(got[2] or ""))
+        if exp is not None and datetime.now(timezone.utc) > exp:
+            raise DomainError("mcp_binding_expired", f"事务提交前检测到绑定 {session_key} 已过期", exit_code=EXIT_BLOCKED)
+
+    def _delivery_destination_guard(
+        self, task_id: str, role: str, number: int, binding: dict[str, Any],
+        host: str, session_id: str, *, frozen_scope: str = "", allow_controller: bool = False,
+    ) -> Any:
+        if self.source != "real":
+            return None
+        generation = str(binding.get("generation") or "")
+        expected = (host, session_id, generation)
+
+        def guard(conn: sqlite3.Connection) -> None:
+            branch = conn.execute(
+                "SELECT current_attempt, session_key, pause_state FROM branches WHERE task_id=? AND role=?",
+                (task_id, role),
+            ).fetchone()
+            if (not branch or int(branch[0] or 0) != number or not all(expected)
+                    or frozen_scope and branch[2] == "pending"):
+                raise DomainError("stale_delivery_target", "目标尝试已失效，保留原交付记录", exit_code=EXIT_BLOCKED)
+            key = str(branch[1] or role)
+            self._assert_binding_active_in_tx(conn, key, generation)
+            actual = conn.execute(
+                "SELECT host, session_id, generation, account, workspace FROM bindings WHERE role=?",
+                (key,),
+            ).fetchone()
+            identity = (*expected, binding.get("account"), binding.get("workspace"))
+            if tuple(actual) != identity:
+                raise DomainError("stale_delivery_target", "目标绑定已变化，保留原交付记录", exit_code=EXIT_BLOCKED)
+            attempt = conn.execute(
+                "SELECT target_host, target_session_id, binding_generation "
+                "FROM attempts WHERE task_id=? AND role=? AND attempt_no=?",
+                (task_id, role, number),
+            ).fetchone()
+            controller_inbox = (
+                allow_controller and number == 0 and frozen_scope
+                and binding.get("transport") == "self" and self._is_controller(role)
+            )
+            if not controller_inbox and (not attempt or tuple(attempt) != expected):
+                raise DomainError("stale_delivery_target", "当前尝试与冻结目标不符", exit_code=EXIT_BLOCKED)
+            if frozen_scope:
+                try:
+                    scope = json.loads(frozen_scope)
+                except ValueError:
+                    scope = None
+                if not isinstance(scope, dict) or (
+                    scope.get("attempt"), scope.get("host"), scope.get("sessionId"),
+                    str(scope.get("generation") or ""), scope.get("account"), scope.get("workspace"),
+                ) != (number, *identity):
+                    raise DomainError("stale_delivery_target", "消息超出冻结尝试作用域", exit_code=EXIT_BLOCKED)
+
+        return guard
+
+    def _check_delivery_destination_now(self, guard: Any) -> None:
+        self._check_pending_op_guard_now()
+        if guard is not None:
+            with self.store.connect() as conn:
+                guard(conn)
+
+    def _claim_native_mcp_dispatch(self, task_id: str, branch: dict[str, Any],
+                                endpoint: dict[str, Any], binding: dict[str, Any],
+                                *, expected_binding_generation: str = "") -> dict[str, Any]:
+        no = int(branch["current_attempt"] or 0)
+        attempt = self.attempt(task_id, branch["role"], no) if no else None
+        blocked_code = f"{binding['harness']}_dispatch_not_ready"
+        if (not attempt or not self._native_mcp_dispatch(attempt, binding)
+                or attempt["state"] not in ("delivered", "handed_back")):
+            raise DomainError(blocked_code, "等待 Codex 派工和原会话的宿主送达读回",
+                              exit_code=EXIT_BLOCKED)
+        existing = self._attempt_receipt(task_id, branch["role"], no, "claim", "accepted")
+        if existing:
+            if not self._claim_matches(existing, task_id, attempt, endpoint, binding):
+                raise DomainError("claim_active_owner", "此尝试已归属另一登记端点",
+                                  exit_code=EXIT_BLOCKED)
+            handback = self._attempt_receipt(task_id, branch["role"], no, "handback", "accepted")
+            return {"ok": True, "duplicate": True, "taskId": task_id, "attempt": no,
+                    "claimReceiptId": existing["receipt_id"],
+                    "handbackReceiptId": (handback or {}).get("receipt_id", ""),
+                    "state": "handed_back" if handback else "claimed"}
+        if attempt["state"] != "delivered":
+            raise DomainError(blocked_code, "已交回尝试缺少领取凭证", exit_code=EXIT_BLOCKED)
+        # 签发新 claim 前核对同分支历史尝试写锁、同账本/跨账本写锁以及物理独占目录
+        prior_writing = [
+            a for a in self.store.rows("attempts", task_id=task_id, role=branch["role"])
+            if int(a["attempt_no"]) != no and a.get("write_state") == "writing" and a.get("stop_state") != "confirmed"
+        ]
+        if prior_writing:
+            raise DomainError("stop_unconfirmed",
+                              f"历史尝试 a{prior_writing[-1]['attempt_no']} 仍持 writing 写锁未确认停写，拒绝签发新 claim",
+                              exit_code=EXIT_BLOCKED)
+        ws_cur = str(binding.get("workspace") or endpoint.get("workspace") or "")
+        ws_phys = self._require_workspace_physical_identity(ws_cur)
+        frozen_real = str(attempt.get("target_workspace_real") or "").strip()
+        frozen_dev = str(attempt.get("target_workspace_dev") or "").strip()
+        frozen_ino = str(attempt.get("target_workspace_ino") or "").strip()
+        if frozen_real and ws_phys.get("ok"):
+            if (os.path.normcase(str(ws_phys.get("realPath") or "")) != os.path.normcase(frozen_real)
+                    or (frozen_dev and str(ws_phys.get("device") or "") != frozen_dev)
+                    or (frozen_ino and str(ws_phys.get("inode") or "") != frozen_ino)):
+                raise DomainError(
+                    "workspace_physical_identity_unverified",
+                    "领单时目标工作区物理身份已偏离派工时冻结目录，拒绝签发 claim",
+                    exit_code=EXIT_BLOCKED,
+                )
+        all_locks = self._unconfirmed_write_locks(
+            workspace=ws_cur, exclude_task_id=task_id, same_task_role=branch["role"]
+        )
+        if all_locks:
+            raise DomainError("stop_unconfirmed",
+                              f"存在未确认停写写锁（{', '.join(all_locks[:3])}），拒绝签发新 claim",
+                              exit_code=EXIT_BLOCKED)
+        plan_entries = self.plan(task_id)
+        self._validate_physical_exclusive_overlaps(
+            plan_entries, task_id=task_id, require_verified_workspace=True
+        )
+        claim_id = self._claim_receipt_id(task_id, str(endpoint["endpointId"]), no)
+        receipt = self._mcp_claim_receipt(task_id, branch, endpoint, binding, no, claim_id)
+        skey = str(endpoint["sessionKey"])
+        exp_gen = expected_binding_generation or str(binding.get("generation") or "0")
+
+        def _tx_guard(conn: sqlite3.Connection) -> None:
+            self._assert_binding_active_in_tx(conn, skey, exp_gen)
+            ws_phys_tx = self._require_workspace_physical_identity(ws_cur)
+            if frozen_real and ws_phys_tx.get("ok"):
+                if (os.path.normcase(str(ws_phys_tx.get("realPath") or "")) != os.path.normcase(frozen_real)
+                        or (frozen_dev and str(ws_phys_tx.get("device") or "") != frozen_dev)
+                        or (frozen_ino and str(ws_phys_tx.get("inode") or "") != frozen_ino)):
+                    raise DomainError(
+                        "workspace_physical_identity_unverified",
+                        "事务提交前检测到目标工作区物理身份发生漂移，拒绝签发 claim",
+                        exit_code=EXIT_BLOCKED,
+                    )
+            locks_tx = self._unconfirmed_write_locks(
+                workspace=ws_cur, exclude_task_id=task_id, same_task_role=branch["role"], conn_override=conn
+            )
+            if locks_tx:
+                raise DomainError("stop_unconfirmed",
+                                  f"事务提交前检测到未确认停写写锁（{', '.join(locks_tx[:3])}），拒绝签发 claim",
+                                  exit_code=EXIT_BLOCKED)
+            self._validate_physical_exclusive_overlaps(
+                plan_entries, task_id=task_id, require_verified_workspace=True, conn=conn
+            )
+
+        self._record("task.claimed", rows={"receipts": receipt}, task_id=task_id,
+                     role=branch["role"], actor=str(endpoint["endpointId"]), extra_tx=_tx_guard)
+        return {"ok": True, "duplicate": False, "taskId": task_id, "attempt": no,
+                "claimReceiptId": claim_id, "state": "claimed", "workspace": binding.get("workspace", "")}
+
+    @_state_locked
+    @_serialized
+    def claim_mcp_task(self, *, endpoint: dict[str, Any], task_id: str,
+                       expected_binding_generation: str = "") -> dict[str, Any]:
+        """锁内重新读取并核验当前绑定、代次、独占路径与停写保锁；换绑后旧 claim 不作为当前领取。"""
+        binding = self._mcp_binding(endpoint)
+        skey = str(endpoint["sessionKey"])
+        exp_gen = expected_binding_generation or str(binding.get("generation") or "0")
+        if expected_binding_generation and str(binding.get("generation") or "0") != str(expected_binding_generation):
+            raise DomainError("mcp_binding_stale",
+                              f"绑定代次已变更（请求 {expected_binding_generation}，当前 {binding.get('generation')}）",
+                              exit_code=EXIT_BLOCKED)
+        task = self.task(task_id)
+        if self._cancel_locked(task) or task["status"] in ("accepted", "cancelled"):
+            raise DomainError("claim_closed", "任务已取消/关闭，不能再领单",
+                              exit_code=EXIT_BLOCKED)
+        if not self._plan_confirmed(task_id):
+            raise DomainError("plan_unconfirmed", "任务计划尚未确认，禁止 MCP 领单",
+                              exit_code=EXIT_BLOCKED)
+        branch = self._mcp_branch(task_id, endpoint)
+        no = int(branch["current_attempt"] or 0)
+        existing = self.attempt(task_id, branch["role"], no) if no else None
+        if self._uses_mcp_dispatch(binding) or (existing and self._native_mcp_dispatch(existing, binding)):
+            return self._claim_native_mcp_dispatch(
+                task_id, branch, endpoint, binding, expected_binding_generation=exp_gen
+            )
+        if no > 0:
+            attempt = self.attempt(task_id, branch["role"], no)
+            claim_id = self._claim_receipt_id(task_id, str(endpoint["endpointId"]), no)
+            claim = self.store.row("receipts", receipt_id=claim_id)
+            same_frozen = self._claim_matches(claim, task_id, attempt, endpoint, binding)
+            # 同冻结身份/同尝试的幂等重放放行只读返回；其余凡上一轮仍持 writing 未确认停写一律阻断
+            if same_frozen and attempt["state"] in ("claimed", "delivered", "handed_back"):
+                handback = self._attempt_receipt(task_id, branch["role"], no,
+                                                 "handback", "accepted")
+                return {"ok": True, "duplicate": True, "taskId": task_id,
+                        "attempt": no, "claimReceiptId": claim_id,
+                        "handbackReceiptId": (handback or {}).get("receipt_id", ""),
+                        "state": attempt["state"]}
+            writing_locked = (
+                attempt.get("write_state") == "writing"
+                and attempt.get("stop_state") != "confirmed"
+            )
+            if attempt["state"] != "claimed" and writing_locked:
+                raise DomainError("stop_unconfirmed",
+                                  f"上一轮 a{no} 仍标记 writing 且未确认停写，拒绝 MCP 新领单",
+                                  exit_code=EXIT_BLOCKED)
+            if attempt["state"] == "timed_out" and (
+                    attempt["stop_state"] != "confirmed"
+                    or attempt["children_stop_state"] != "confirmed"):
+                raise DomainError("stop_unconfirmed",
+                                  f"上一轮 a{no} 超时停写/子任务未确认，拒绝 MCP 新领单",
+                                  exit_code=EXIT_BLOCKED)
+            if attempt["state"] == "stopped" and attempt["children_stop_state"] != "confirmed":
+                raise DomainError("stop_unconfirmed",
+                                  f"上一轮 a{no} 子任务停写未确认，拒绝 MCP 新领单",
+                                  exit_code=EXIT_BLOCKED)
+            if attempt["state"] in ("delivering", "queued", "delivered",
+                                         "unknown", "needs_verification"):
+                raise DomainError("previous_active",
+                                  f"上一轮 a{no} 状态 {attempt['state']}，不可 MCP 新领单",
+                                  exit_code=EXIT_BLOCKED)
+            if attempt["state"] == "failed" and attempt["write_state"] != "not_delivered":
+                raise DomainError("stop_unconfirmed",
+                                  f"上一轮 a{no} 未确认未送达，拒绝 MCP 新领单",
+                                  exit_code=EXIT_BLOCKED)
+            if (attempt["state"] in ("claimed", "delivered", "running", "unknown")
+                    and not same_frozen):
+                raise DomainError(
+                    "claim_active_owner",
+                    "当前尝试仍绑定原端点/会话/工作区，活跃或停写未知时禁止换绑后覆盖领取",
+                    exit_code=EXIT_BLOCKED)
+            if (attempt["state"] == "handed_back" and not same_frozen
+                    and not self._attempt_receipt(task_id, branch["role"], no,
+                                                  "handback", "accepted")):
+                raise DomainError(
+                    "claim_active_owner",
+                    "交回尚未安全终验，旧尝试仍持有原归属，禁止换绑后覆盖领取",
+                    exit_code=EXIT_BLOCKED)
+            new_no = no + 1
+        else:
+            new_no = 1
+        ws_cur = str(binding.get("workspace") or endpoint.get("workspace") or "")
+        ws_phys = self._require_workspace_physical_identity(ws_cur)
+        # 签发全新写权前：统一检查同任务其他分支、同账本/跨命名空间重叠物理目录未确认写锁 + 物理独占目录冲突
+        all_locks = self._unconfirmed_write_locks(
+            workspace=ws_cur, exclude_task_id=task_id, same_task_role=branch["role"]
+        )
+        if all_locks:
+            raise DomainError("stop_unconfirmed",
+                              f"存在未确认停写的写锁（{', '.join(all_locks[:3])}），拒绝开启新尝试",
+                              exit_code=EXIT_BLOCKED)
+        plan_entries = self.plan(task_id)
+        self._validate_physical_exclusive_overlaps(
+            plan_entries, task_id=task_id, require_verified_workspace=True
+        )
+        claim_id = self._claim_receipt_id(task_id, str(endpoint["endpointId"]), new_no)
+        attempt = {
+            "task_id": task_id, "role": branch["role"], "attempt_no": str(new_no),
+            "dispatch_id": f"{task_id}/{branch['role']}/mcp-claim/{new_no}",
+            "state": "claimed", "detail": f"MCP 领单：{endpoint['endpointId']}",
+            "target_host": binding.get("host", ""),
+            "target_session_id": binding.get("session_id", ""),
+            "target_workspace": ws_cur,
+            "target_workspace_real": str(ws_phys.get("realPath") or "") if ws_phys.get("ok") else "",
+            "target_workspace_dev": str(ws_phys.get("device") or "") if ws_phys.get("ok") else "",
+            "target_workspace_ino": str(ws_phys.get("inode") or "") if ws_phys.get("ok") else "",
+            "binding_generation": binding.get("generation") or "0",
+            "stop_state": "", "children_stop_state": "",
+            "host_stop_evidence": "", "children_evidence": "",
+            "write_state": "writing", "delivery_id": claim_id, "receipt_id": "",
+            "run_no": "0", "created_at": utcnow(), "updated_at": utcnow(),
+        }
+        branch_row = self._branch_put(task_id, branch["role"], status="running",
+                                      current_attempt=str(new_no), blocker="")
+        task_row = self._task_status_after(task_id, "dispatched")
+        claim_receipt = self._mcp_claim_receipt(task_id, branch, endpoint, binding,
+                                                new_no, claim_id)
+
+        def _claim_tx_guard(conn: sqlite3.Connection) -> None:
+            self._assert_binding_active_in_tx(conn, skey, exp_gen)
+            ws_phys_tx = self._require_workspace_physical_identity(ws_cur)
+            if attempt["target_workspace_real"] and ws_phys_tx.get("ok"):
+                if (os.path.normcase(str(ws_phys_tx.get("realPath") or "")) != os.path.normcase(attempt["target_workspace_real"])
+                        or (attempt["target_workspace_dev"] and str(ws_phys_tx.get("device") or "") != attempt["target_workspace_dev"])
+                        or (attempt["target_workspace_ino"] and str(ws_phys_tx.get("inode") or "") != attempt["target_workspace_ino"])):
+                    raise DomainError(
+                        "workspace_physical_identity_unverified",
+                        "事务提交前检测到目标工作区物理身份发生漂移，拒绝 MCP 领单",
+                        exit_code=EXIT_BLOCKED,
+                    )
+            self._ensure_control_tables(conn)
+            prow = conn.execute("SELECT confirmed FROM plan_confirmations WHERE task_id = ?", (task_id,)).fetchone()
+            if prow is not None and not bool(prow[0]):
+                raise DomainError("plan_unconfirmed", "事务提交前检测到计划尚未确认，禁止 MCP 领单", exit_code=EXIT_BLOCKED)
+            locks_tx = self._unconfirmed_write_locks(
+                workspace=ws_cur, exclude_task_id=task_id, same_task_role=branch["role"], conn_override=conn
+            )
+            if locks_tx:
+                raise DomainError("stop_unconfirmed",
+                                  f"事务提交前检测到未确认停写写锁（{', '.join(locks_tx[:3])}），拒绝开启新尝试",
+                                  exit_code=EXIT_BLOCKED)
+            self._validate_physical_exclusive_overlaps(
+                plan_entries, task_id=task_id, require_verified_workspace=True, conn=conn
+            )
+
+        self._record("task.claimed",
+                     rows={"attempts": attempt, "branches": branch_row, "tasks": task_row,
+                           "receipts": claim_receipt},
+                     task_id=task_id, role=branch["role"], actor=str(endpoint["endpointId"]),
+                     extra_tx=_claim_tx_guard)
+        return {"ok": True, "duplicate": False, "taskId": task_id, "attempt": new_no,
+                "claimReceiptId": claim_id, "state": "claimed",
+                "workspace": binding.get("workspace", "")}
+
+    def submit_mcp_result(self, *, endpoint: dict[str, Any], task_id: str,
+                          claim_receipt_id: str, summary: str,
+                          assertions: Iterable[Any] = (), evidence: Iterable[Any] = (),
+                          artifacts: Iterable[Any] = (), run_no: int = 1,
+                          message_refs: Iterable[str] = (),
+                          expected_binding_generation: str = "") -> dict[str, Any]:
+        with self.store.lock():
+            return self._submit_mcp_result_locked(
+                endpoint=endpoint, task_id=task_id, claim_receipt_id=claim_receipt_id,
+                summary=summary, assertions=assertions, evidence=evidence,
+                artifacts=artifacts, run_no=run_no, message_refs=message_refs,
+                expected_binding_generation=expected_binding_generation)
+
+    def _submit_mcp_result_locked(self, *, endpoint: dict[str, Any], task_id: str,
+                          claim_receipt_id: str, summary: str,
+                          assertions: Iterable[Any] = (), evidence: Iterable[Any] = (),
+                          artifacts: Iterable[Any] = (), run_no: int = 1,
+                          message_refs: Iterable[str] = (),
+                          expected_binding_generation: str = "") -> dict[str, Any]:
+        """校验接入端/工作区/认领回执/当前尝试/绑定代次后，复用现有 handback 记录交回。"""
+        binding = self._mcp_binding(endpoint)
+        if expected_binding_generation and str(binding.get("generation") or "0") != str(expected_binding_generation):
+            raise DomainError("mcp_binding_stale",
+                              f"绑定代次已变更（请求 {expected_binding_generation}，当前 {binding.get('generation')}）",
+                              exit_code=EXIT_BLOCKED)
+        task = self.task(task_id)
+        branch = self._mcp_branch(task_id, endpoint)
+        no = int(branch["current_attempt"] or 0)
+        attempt = self.attempt(task_id, branch["role"], no) if no > 0 else None
+        claim = self.store.row("receipts", receipt_id=str(claim_receipt_id)) \
+            if claim_receipt_id else None
+        if not self._claim_matches(claim, task_id, attempt, endpoint, binding):
+            raise DomainError("claim_mismatch",
+                              "认领回执/认证接入端/冻结目标与当前请求不一致",
+                              exit_code=EXIT_BLOCKED)
+        if self._cancel_locked(task):
+            existing = self._latest_receipt(task_id, branch["role"], "handback", "accepted")
+            if existing and str(existing.get("attempt_no")) == str(no):
+                expected = self._handback_payload_sha(
+                    task_id=task_id, role=branch["role"], attempt_no=no,
+                    handback_state="final", summary=summary, refs=[],
+                    observed={}, assertions=list(assertions), evidence=list(evidence),
+                    artifacts=list(artifacts), run_no=int(run_no),
+                    message_refs=list(message_refs))
+                if existing.get("payload_sha256") == expected:
+                    return {"ok": True, "applied": False, "duplicate": True,
+                            "receipt": existing,
+                            "readback": {"taskId": task_id, "attempt": no,
+                                         "claimReceiptId": claim_receipt_id,
+                                         "receiptId": existing["receipt_id"],
+                                         "state": existing["state"],
+                                         "workspace": binding.get("workspace", "")}}
+            raise DomainError("claim_closed", "任务处于取消流程，拒绝 MCP 交回",
+                              exit_code=EXIT_BLOCKED)
+        if no <= 0:
+            raise DomainError("not_claimed", "任务尚未被领取", exit_code=EXIT_BLOCKED)
+        if attempt is None or attempt["state"] not in ("claimed", "delivered", "handed_back"):
+            raise DomainError("submit_state_invalid",
+                              "任务当前状态不允许交回", exit_code=EXIT_BLOCKED)
+        if not self._plan_confirmed(task_id):
+            raise DomainError("plan_unconfirmed", "任务计划尚未确认（或范围已变更待重审），禁止交回",
+                              exit_code=EXIT_BLOCKED)
+        self._check_exclusive_paths(
+            task_id, branch["role"], artifacts,
+            str(binding.get("workspace") or endpoint.get("workspace") or ""),
+        )
+        result = self.handback(
+            task_id=task_id, role=branch["role"], attempt_no=no, handback_state="final",
+            summary=summary, assertions=list(assertions), evidence=list(evidence),
+            artifacts=list(artifacts), run_no=run_no, message_refs=list(message_refs),
+            actor=branch["role"], authorized_roots=endpoint.get("roots") or [],
+            expected_binding_generation=expected_binding_generation or str(binding.get("generation") or "0"))
+        receipt = result["receipt"]
+        readback = {"taskId": task_id, "attempt": no,
+                    "claimReceiptId": claim_receipt_id,
+                    "receiptId": receipt["receipt_id"], "state": receipt["state"],
+                    "workspace": binding.get("workspace", "")}
+        return {"ok": receipt["state"] == "accepted", "applied": result.get("applied", False),
+                "duplicate": bool(result.get("duplicate", False)),
+                "receipt": receipt, "readback": readback}
+
+    # ---- 任务 ----
+    # ---- MCP 消息/收件箱（发送身份由 endpoint 绑定推导） ----
+    def _message_scope(self, task_id: str, branch: dict[str, Any]) -> dict[str, Any] | None:
+        role = str(branch["role"])
+        session_key = str(branch.get("session_key") or role)
+        binding = self.binding(session_key) or {}
+        no = int(branch.get("current_attempt") or 0)
+        if not binding or str(binding.get("revoked_at") or "").strip():
+            return None
+        if no == 0 and self._is_controller(role) and binding.get("transport") == "self":
+            return {"role": role, "attempt": no, "endpointId": "",
+                    "host": binding.get("host"), "sessionId": binding.get("session_id"),
+                    "workspace": binding.get("workspace"), "account": binding.get("account"),
+                    "generation": binding.get("generation") or "0"}
+        if no == 0:
+            return None
+        attempt = self.attempt(task_id, role, no)
+        if not self._same_attempt_target(attempt, binding):
+            return None
+        endpoint = ""
+        claim = self.store.row("receipts", receipt_id=str(attempt.get("delivery_id") or ""))
+        if self._native_mcp_dispatch(attempt, binding):
+            claim = self._attempt_receipt(task_id, role, no, "claim", "accepted")
+        if claim and claim.get("kind") == "claim" and claim.get("state") == "accepted":
+            frozen = json.loads(claim.get("refs") or "{}")
+            checks = {"taskId": task_id, "attempt": no, "sessionKey": session_key,
+                      "host": binding.get("host"), "targetHost": binding.get("host"),
+                      "targetSession": binding.get("session_id"),
+                      "workspace": binding.get("workspace")}
+            if (any(str(frozen.get(key)) != str(value) for key, value in checks.items())
+                    or str(frozen.get("bindingGeneration") or "0") != str(binding.get("generation") or "0")):
+                return None
+            endpoint = str(frozen.get("endpointId") or "")
+        if binding.get("transport") == "mcp-claim" and not endpoint:
+            return None
+        return {"role": role, "attempt": no, "endpointId": endpoint,
+                "host": binding.get("host"), "sessionId": binding.get("session_id"),
+                "workspace": binding.get("workspace"), "account": binding.get("account"),
+                    "generation": binding.get("generation") or "0"}
+
+    @staticmethod
+    def _visible_mcp_message(message: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not message:
+            return None
+        return {key: value for key, value in message.items()
+                if key not in ("from_scope", "to_scope", "target_host", "target_session_id")}
+
+    @_state_locked
+    def send_mcp_message(self, *, endpoint: dict[str, Any], task_id: str, to_role: str,
+                         kind: str, body: str, reply_to: str = "",
+                         refs: Iterable[str] = (),
+                         expected_binding_generation: str = "") -> dict[str, Any]:
+        binding = self._mcp_binding(endpoint)
+        skey = str(endpoint["sessionKey"])
+        exp_gen = expected_binding_generation or str(binding.get("generation") or "0")
+        if expected_binding_generation and str(binding.get("generation") or "0") != str(expected_binding_generation):
+            raise DomainError("mcp_binding_stale",
+                              f"绑定代次已变更（请求 {expected_binding_generation}，当前 {binding.get('generation')}）",
+                              exit_code=EXIT_BLOCKED)
+        task = self.task(task_id)
+        if self._cancel_locked(task) or task["status"] in ("accepted", "cancelled"):
+            raise DomainError("task_closed", "任务已关闭或正取消，消息不再投递",
+                              exit_code=EXIT_BLOCKED)
+        branch = self._mcp_branch(task_id, endpoint)
+        target = self.branch(task_id, to_role)
+        sender = self._message_scope(task_id, branch)
+        recipient = self._message_scope(task_id, target)
+        if (not sender or sender["endpointId"] != endpoint.get("endpointId") or not recipient
+                or branch.get("pause_state") == "pending" or target.get("pause_state") == "pending"):
+            raise DomainError("message_scope_denied", "消息双方需持有当前冻结尝试",
+                              exit_code=EXIT_BLOCKED)
+        if bool(reply_to) != (kind == "answer"):
+            raise DomainError("answer_binding_required", "答复须绑定一条原消息",
+                              exit_code=EXIT_USAGE)
+        scopes = (canonical(sender), canonical(recipient))
+        from_role = str(branch["role"])
+        target_binding = self.binding(str(target.get("session_key") or to_role)) or {}
+        sender_guard = self._delivery_destination_guard(
+            task_id, from_role, sender["attempt"], binding, sender["host"], sender["sessionId"],
+            frozen_scope=scopes[0],
+        )
+        recipient_guard = self._delivery_destination_guard(
+            task_id, to_role, recipient["attempt"], target_binding,
+            recipient["host"], recipient["sessionId"], frozen_scope=scopes[1], allow_controller=True,
+        )
+
+        def tx_guard(conn: sqlite3.Connection) -> None:
+            self._assert_binding_active_in_tx(conn, skey, exp_gen)
+            for check in (sender_guard, recipient_guard):
+                if check is not None:
+                    check(conn)
+
+        self._check_delivery_destination_now(tx_guard)
+        if reply_to:
+            result = self.answer_message(task_id=task_id, msg_id=reply_to, from_role=from_role,
+                                         body=body, refs=refs, pull_scopes=scopes,
+                                         extra_tx=tx_guard)
+            message = result.get("reply")
+        else:
+            result = self.send_message(task_id=task_id, from_role=from_role,
+                                       to_role=to_role, kind=kind, body=body, refs=refs,
+                                       pull_scopes=scopes, extra_tx=tx_guard)
+            message = result.get("message")
+        return {"ok": result.get("ok", False), "fromRole": from_role, "toRole": to_role,
+                "duplicate": bool(result.get("duplicate")), "code": result.get("code"),
+                "message": self._visible_mcp_message(message)}
+
+    @_state_locked
+    def read_mcp_inbox(self, *, endpoint: dict[str, Any], task_id: str | None = None,
+                       include_archived: bool = False) -> list[dict[str, Any]]:
+        self._mcp_binding(endpoint)
+        allowed: dict[str, tuple[dict[str, Any], str]] = {}
+        for task in ([self.task(task_id)] if task_id is not None else self.store.rows("tasks")):
+            try:
+                branch = self._mcp_branch(task["task_id"], endpoint)
+            except DomainError:
+                if task_id is not None:
+                    raise
+                continue
+            scope = self._message_scope(task["task_id"], branch)
+            if scope and scope["endpointId"] == endpoint.get("endpointId"):
+                allowed[task["task_id"]] = branch, canonical(scope)
+        if task_id is not None and task_id not in allowed:
+            raise DomainError("message_scope_denied", "收件箱限当前冻结端点和尝试",
+                              exit_code=EXIT_BLOCKED)
+        rows = []
+        for message in self.store.rows("messages"):
+            if message["task_id"] not in allowed:
+                continue
+            branch, scope = allowed[message["task_id"]]
+            if message["to_role"] != branch["role"] or message.get("to_scope") != scope:
+                continue
+            sender = self.branch(message["task_id"], message["from_role"])
+            sender_scope = self._message_scope(message["task_id"], sender)
+            if not sender_scope or message.get("from_scope") != canonical(sender_scope):
+                continue
+            if message["state"] != "delivered" and not (
+                    include_archived and message["state"] == "archived"):
+                continue
+            rows.append({
+                "msgId": message["msg_id"], "taskId": message["task_id"],
+                "fromRole": message["from_role"], "toRole": message["to_role"],
+                "kind": message["kind"], "body": message["body"],
+                "refs": json.loads(message.get("refs") or "[]"),
+                "state": message["state"], "attempt": int(message.get("attempt_no") or 0),
+                "createdAt": message.get("created_at") or "",
+            })
+        return rows
+
+    @_state_locked
+    @_serialized
+    def create_task(self, *, title: str, scope: str = "", candidate: dict[str, Any] | None = None,
+                    plan: Iterable[Any] | None = None,
+                    actor: str | None = None, allow_multiple: bool = False,
+                    require_plan_confirm: bool = False) -> dict[str, Any]:
+        actor = self._resolve_controller_actor(actor, "新增任务")
+        if not title.strip():
+            raise DomainError("bad_task", "任务标题必填", exit_code=EXIT_USAGE)
+        if any(self.branch_pause_reason(branch) for branch in self.store.rows("branches")):
+            raise DomainError("task_paused", "已有任务暂停待核对，禁止新建任务", exit_code=EXIT_BLOCKED)
+        if not allow_multiple:
+            active = [t for t in self.store.rows("tasks") if t["status"] not in ("accepted", "cancelled")]
+            if active:
+                raise DomainError("active_task_exists",
+                                  f"首版只支持一条主任务，当前活动任务：{active[0]['task_id']}")
+        plan_entries = self.normalize_plan(plan)
+        plan_workspaces: list[str] = []
+        for entry in plan_entries:
+            b_ws = str((self.binding(entry["session"]) or {}).get("workspace") or "").strip()
+            if b_ws and b_ws not in plan_workspaces:
+                plan_workspaces.append(b_ws)
+        unconfirmed_locks = self._unconfirmed_write_locks(workspaces=plan_workspaces or None)
+        if unconfirmed_locks:
+            raise DomainError("unconfirmed_write_lock",
+                              f"存在未确认停写的写锁（{', '.join(unconfirmed_locks[:3])}），禁止新建任务",
+                              exit_code=EXIT_BLOCKED)
+        task_id = f"T-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        now = utcnow()
+        candidate = dict(candidate or {})
+        if candidate:
+            validate_candidate(candidate)
+        task_row = {
+            "task_id": task_id, "title": title.strip(), "created_at": now, "status": "open",
+            "scope": scope.strip(), "candidate_json": canonical(candidate) if candidate else "",
+            "acceptance_state": "pending", "accepted_at": "", "blocker": "",
+            "source": self.source, "cancel_state": "none", "cancel_reason": "", "updated_at": now,
+        }
+        sessions = [entry["session"] for entry in plan_entries]
+        if len(sessions) != len(set(sessions)):
+            raise DomainError("bad_plan", "同一派工单不能有两条分支引用同一会话",
+                              exit_code=EXIT_USAGE)
+        identities: list[tuple[str, str]] = []
+        for entry in plan_entries:
+            binding_row = self.binding(entry["session"]) or {}
+            if binding_row.get("host") and binding_row.get("session_id"):
+                identities.append(canonical_identity(binding_row["host"],
+                                                     binding_row["session_id"]))
+        if len(identities) != len(set(identities)):
+            raise DomainError("bad_plan", "同一派工单不能有两条分支指向同一宿主/会话身份",
+                              exit_code=EXIT_USAGE)
+        for entry in plan_entries:
+            binding_row = self.binding(entry["session"]) or {}
+            bound_harness = str(binding_row.get("harness") or "")
+            if bound_harness and bound_harness != entry["harness"]:
+                raise DomainError(
+                    "bad_plan",
+                    f"{entry['participant']} 的 Harness {entry['harness']} 与会话绑定 "
+                    f"{entry['session']} 的 Harness {bound_harness} 不一致",
+                    exit_code=EXIT_USAGE)
+        task_row["plan_json"] = canonical(plan_entries)
+        self._validate_physical_exclusive_overlaps(plan_entries)
+        plan_digest = self._task_plan_digest(task_row)
+        branch_rows = {}
+        for entry in plan_entries:
+            binding = self.binding(entry["session"]) or {}
+            branch_rows[entry["participant"]] = {
+                "task_id": task_id, "role": entry["participant"],
+                "branch_id": f"{task_id}/{entry['participant']}",
+                "title": binding.get("title") or ROLE_TITLES.get(entry["participant"],
+                                                                 entry["participant"]),
+                "status": "pending", "handback_state": "", "review_state": "pending",
+                "current_attempt": "0",
+                "blocker": "" if binding else f"未绑定会话：{entry['session']}",
+                "harness": entry["harness"], "session_key": entry["session"],
+                "task_role": entry["task_role"], "write_scope": entry["write_scope"],
+                "wake_state": "not_required" if self._is_controller(entry["participant"]) else "blocked",
+                "wake_detail": "" if self._is_controller(entry["participant"]) else "宿主唤醒入口未获授权/未验证",
+                "wake_attempts": "0",
+                "updated_at": now,
+            }
+        rows: dict[str, Any] = {"tasks": task_row, "branches": list(branch_rows.values())}
+
+        def _seed_plan_confirm(conn: sqlite3.Connection) -> None:
+            locks_tx = self._unconfirmed_write_locks(
+                workspaces=plan_workspaces or None, conn_override=conn
+            )
+            if locks_tx:
+                raise DomainError("unconfirmed_write_lock",
+                                  f"事务提交前检测到未确认停写写锁（{', '.join(locks_tx[:3])}），禁止新建任务",
+                                  exit_code=EXIT_BLOCKED)
+            self._validate_physical_exclusive_overlaps(plan_entries, conn=conn)
+            if require_plan_confirm:
+                self._ensure_control_tables(conn)
+                conn.execute(
+                    "INSERT OR REPLACE INTO plan_confirmations "
+                    "(task_id, confirmed, confirmed_by, confirmed_at, plan_version, plan_digest) "
+                    "VALUES (?, 0, '', '', 1, ?)",
+                    (task_id, plan_digest),
+                )
+
+        self._record("task.created", rows=rows, task_id=task_id, actor=actor or self.control_role,
+                     check_controller=True, extra_tx=_seed_plan_confirm)
+        return {"ok": True, "task": task_row, "branches": list(branch_rows.values()),
+                "require_plan_confirm": bool(require_plan_confirm),
+                "plan_version": 1, "plan_digest": plan_digest}
+
+    def _invalidate_acceptance(self, task_id: str, reason: str, actor: str) -> None:
+        """范围或工件变更后，旧评审/验收结论一律失效，需重新核对。"""
+        task = self.task(task_id)
+        changes: dict[str, Any] = {"acceptance_state": "pending", "accepted_at": ""}
+        if task["status"] in ("accepted", "collecting"):
+            changes["status"] = "collecting"
+        task_row = self._task_put(task_id, **changes)
+        branch_rows = []
+        for branch in self.store.rows("branches", task_id=task_id):
+            if branch["review_state"] in ("accepted", "rejected") or branch["status"] in ("reviewed", "handed_back"):
+                branch_rows.append(self._branch_put(task_id, branch["role"], status="rework",
+                                                    review_state="pending",
+                                                    blocker=f"范围/工件变更需重新核对：{reason}"))
+        rows: dict[str, Any] = {"tasks": task_row}
+        if branch_rows:
+            rows["branches"] = branch_rows
+        self._record("acceptance.invalidated", rows=rows, task_id=task_id, actor=actor or self.control_role,
+                     check_controller=True)
+
+    def _reset_plan_confirm_in_tx(self, conn: sqlite3.Connection, task_id: str,
+                                  new_task_row: dict[str, Any]) -> None:
+        self._ensure_control_tables(conn)
+        got = conn.execute("SELECT plan_version FROM plan_confirmations WHERE task_id = ?", (task_id,)).fetchone()
+        if got is not None:
+            next_ver = int(got[0] or 1) + 1
+            new_digest = self._task_plan_digest(new_task_row)
+            conn.execute(
+                "UPDATE plan_confirmations SET confirmed=0, confirmed_by='', confirmed_at=?, "
+                "plan_version=?, plan_digest=? WHERE task_id=?",
+                ("", next_ver, new_digest, task_id),
+            )
+
+    @_state_locked
+    @_serialized
+    def update_scope(self, *, task_id: str, scope: str, actor: str | None = None) -> dict[str, Any]:
+        actor = self._resolve_controller_actor(actor, "调整范围", task_id=task_id)
+        row = self._task_put(task_id, scope=scope.strip())
+        self._record("task.scope_updated", rows={"tasks": row}, task_id=task_id, actor=actor or self.control_role,
+                     check_controller=True, extra_tx=lambda conn: self._reset_plan_confirm_in_tx(conn, task_id, row))
+        self._invalidate_acceptance(task_id, "范围变更", actor)
+        return {"ok": True, "task": self.task(task_id)}
+
+    @_state_locked
+    @_serialized
+    def update_candidate(self, *, task_id: str, candidate: dict[str, Any],
+                         observed: dict[str, str] | None = None,
+                         actor: str | None = None) -> dict[str, Any]:
+        """冻结候选更新：先核对实际工件哈希，再替换并失效旧审批。"""
+        actor = self._resolve_controller_actor(actor, "调整候选", task_id=task_id)
+        candidate = dict(candidate or {})
+        validate_candidate(candidate)
+        mismatches = candidate_mismatches(candidate, observed or {})
+        if mismatches:
+            raise DomainError("candidate_mismatch", "候选核对失败", exit_code=EXIT_BLOCKED,
+                              gaps=mismatches or ["缺少实际工件核对证据"])
+        row = self._task_put(task_id, candidate_json=canonical(candidate))
+        self._record("task.candidate_updated", rows={"tasks": row}, task_id=task_id, actor=actor or self.control_role,
+                     check_controller=True, extra_tx=lambda conn: self._reset_plan_confirm_in_tx(conn, task_id, row))
+        self._invalidate_acceptance(task_id, "工件变更", actor)
+        return {"ok": True, "task": self.task(task_id)}
+
+    def _pause_for_stop(self, task_id: str, role: str, no: int, reason: str,
+                        actor: str | None = None) -> dict[str, Any]:
+        """缺原生停写证据时持久化暂停：保留尝试、绑定和写锁，停止后续派工。"""
+        task = self.task(task_id)
+        if task.get("status") in ("accepted", "cancelled"):
+            return task
+        attempt = dict(self.attempt(task_id, role, no))
+        branch = self.branch(task_id, role)
+        if branch.get("pause_state") == "pending" and str(branch.get("pause_attempt")) == str(no):
+            paused_at = branch.get("pause_at") or utcnow()
+        elif attempt["state"] == "timed_out":
+            paused_at = attempt["updated_at"]
+        else:
+            paused_at = utcnow()
+        attempt.update(
+            state=("timed_out" if attempt.get("state") not in ("stopped",) else "stopped"),
+            stop_state="unconfirmed",
+            detail=f"已暂停派工，等待核对：{reason}",
+            updated_at=utcnow(),
+        )
+        # 写入状态必须显式保留（尤其 writing），不得因暂停释放旧轮写锁。
+        branch_row = self._branch_put(task_id, role, status="blocked",
+                                      blocker=f"已暂停派工：{reason}",
+                                      pause_state="pending", pause_reason=reason,
+                                      pause_attempt=str(no), pause_at=paused_at)
+        task_row = self._task_put(task_id, blocker=f"已暂停派工：{reason}")
+        rows = {"attempts": attempt, "branches": branch_row, "tasks": task_row}
+        self._record("attempt.paused", rows=rows, task_id=task_id, role=role, actor=actor or self.control_role)
+        return {"ok": False, "paused": True, "attempt": attempt, "task": task_row,
+                "reason": reason}
+
+    @_serialized
+    def cancel_request(self, *, task_id: str, reason: str = "", actor: str | None = None) -> dict[str, Any]:
+        """取消第一步：只登记请求；不释放单主任务名额。"""
+        actor = self._resolve_controller_actor(actor, "取消任务", task_id=task_id)
+        task = self.task(task_id)
+        if task["acceptance_state"] == "accepted":
+            raise DomainError("task_closed", "已验收的任务不能取消")
+        if task["status"] == "cancelled":
+            return {"ok": True, "applied": False, "duplicate": True, "task": task}
+        pending: list[dict[str, Any]] = []
+        for branch in self.store.rows("branches", task_id=task_id):
+            if int(branch["current_attempt"] or 0) <= 0:
+                continue
+            attempt = self.attempt(task_id, branch["role"], int(branch["current_attempt"]))
+            stopped = (attempt["state"] == "stopped"
+                       and attempt["stop_state"] == "confirmed"
+                       and attempt["children_stop_state"] == "confirmed"
+                       and bool(attempt.get("host_stop_evidence"))
+                       and bool(attempt.get("children_evidence")))
+            not_delivered = (attempt["state"] == "failed"
+                             and attempt["write_state"] == "not_delivered")
+            if not stopped and not not_delivered:
+                pending.append({"role": branch["role"], "attempt": int(attempt["attempt_no"]),
+                                "state": attempt["state"]})
+        row = self._task_put(task_id, status="cancel_requested", cancel_state="requested",
+                             cancel_reason=reason.strip() or "人工取消")
+        self._record("task.cancel_requested", rows={"tasks": row}, task_id=task_id, actor=actor or self.control_role,
+                     check_controller=True)
+        return {"ok": True, "applied": True, "task": row, "needs_stop": pending}
+
+    @_state_locked
+    @_serialized
+    def cancel_stop(self, *, task_id: str, role: str, attempt_no: int | None = None,
+                    evidence: str = "", children_stopped: bool = False,
+                    children_evidence: str = "", actor: str | None = None) -> dict[str, Any]:
+        """取消第二步：与超时停写共用同一完整证据判定（保持 cancel_stop 独立授权隔离，不触发 stop_confirm 二次鉴权）；失败即暂停保锁。"""
+        actor = self._resolve_controller_actor(actor, "确认取消停写", task_id=task_id)
+        task = self.task(task_id)
+        if task["status"] in ("accepted", "cancelled"):
+            raise DomainError("task_closed", "任务已终态，迟到的停止回调不能改写",
+                              exit_code=EXIT_BLOCKED)
+        if task["status"] != "cancel_requested" and not self._cancel_locked(task):
+            raise DomainError("cancel_not_requested", "任务未处于取消请求状态")
+        branch = self.branch(task_id, role)
+        no = int(attempt_no or branch["current_attempt"])
+        if no != int(branch["current_attempt"] or 0):
+            raise DomainError("stale_attempt", f"a{no} 不是当前轮次")
+        attempt = self.attempt(task_id, role, no)
+        if (attempt["state"] == "stopped" and attempt["stop_state"] == "confirmed"
+                and attempt["children_stop_state"] == "confirmed"
+                and branch.get("blocker") == "取消待收尾"):
+            return {"ok": True, "attempt": attempt, "applied": False, "duplicate": True}
+        never_delivered = (attempt["state"] == "failed"
+                           and attempt["write_state"] == "not_delivered")
+        if never_delivered:
+            updated = dict(attempt)
+            updated.update(state="stopped", write_state="stopped", stop_state="confirmed",
+                           children_stop_state="confirmed",
+                           host_stop_evidence="not-applicable: 未送达",
+                           children_evidence="not-applicable: 未送达",
+                           detail="取消：适配器已确证未送达，无需停写",
+                           updated_at=utcnow())
+            row = self._branch_put(task_id, role, blocker="取消待收尾")
+            self._record("cancel.stopped", rows={"attempts": updated, "branches": row},
+                         task_id=task_id, role=role, actor=actor or self.control_role, check_controller=True)
+            return {"ok": True, "attempt": updated}
+        if attempt["state"] in ("unknown", "delivering"):
+            raise DomainError("verify_first", "投递结果未知：先 verify-delivery 读回，再确认取消停写",
+                              exit_code=EXIT_BLOCKED)
+        # 在已通过 cancel_stop 授权的上下文内直接复用私有停写证据判定与暂停保锁逻辑，不二次校验 stop_confirm 动作
+        result = self._stop_confirm_with_pause(
+            task_id=task_id, role=role, attempt_no=no, evidence=evidence,
+            children_stopped=children_stopped, children_evidence=children_evidence,
+            actor=actor, verified_actor=actor,
+            allow_states=("queued", "delivered", "timed_out", "failed", "stopped",
+                          "handed_back", "claimed"))
+        updated = result["attempt"]
+        row = self._branch_put(task_id, role, status="blocked", blocker="取消待收尾")
+        self._record("cancel.stopped", rows={"attempts": updated, "branches": row},
+                     task_id=task_id, role=role, actor=actor or self.control_role, check_controller=True)
+        return {"ok": True, "attempt": updated}
+
+    @_state_locked
+    @_serialized
+    def cancel_confirm(self, *, task_id: str, reason: str = "", actor: str | None = None) -> dict[str, Any]:
+        """取消第三步：核对所有尝试已停止后才释放名额并归档消息。"""
+        actor = self._resolve_controller_actor(actor, "确认取消", task_id=task_id)
+        task = self.task(task_id)
+        if task["status"] == "cancelled":
+            return {"ok": True, "applied": False, "duplicate": True, "task": task}
+        if task["status"] != "cancel_requested":
+            raise DomainError("cancel_not_requested", "任务未处于取消请求状态")
+        gaps: list[str] = []
+        for branch in self.store.rows("branches", task_id=task_id):
+            no = int(branch["current_attempt"] or 0)
+            if no <= 0:
+                continue
+            attempt = self.attempt(task_id, branch["role"], no)
+            never_delivered = (attempt["state"] == "failed"
+                               and attempt["write_state"] == "not_delivered")
+            if never_delivered:
+                continue
+            confirmed = (attempt["state"] in ("stopped", "handed_back")
+                         and attempt["stop_state"] == "confirmed"
+                         and attempt["children_stop_state"] == "confirmed"
+                         and attempt["write_state"] == "stopped"
+                         and bool(attempt.get("host_stop_evidence"))
+                         and bool(attempt.get("children_evidence")))
+            if not confirmed:
+                gaps.append(f"{branch['role']} a{no} 状态 {attempt['state']}，停写/子任务证据未确认")
+        if gaps:
+            raise DomainError("cancel_stop_unconfirmed", "仍有尝试未确认停止", gaps=gaps,
+                              exit_code=EXIT_BLOCKED)
+        rows: dict[str, Any] = {}
+        task_row = self._task_put(task_id, status="cancelled", cancel_state="confirmed",
+                                  blocker=reason.strip() or task["cancel_reason"] or "人工取消")
+        rows["tasks"] = task_row
+        rows["branches"] = [self._branch_put(task_id, branch["role"], status="cancelled",
+                                             blocker="已取消")
+                            for branch in self.store.rows("branches", task_id=task_id)]
+        archived = []
+        for message in self.store.rows("messages", task_id=task_id):
+            if message["state"] in ("queued", "delivering", "unknown"):
+                updated = dict(message)
+                updated.update(state="archived", detail="任务取消归档", updated_at=utcnow())
+                archived.append(updated)
+        if archived:
+            rows["messages"] = archived
+        self._record("task.cancelled", rows=rows, task_id=task_id, actor=actor or self.control_role,
+                     check_controller=True)
+        return {"ok": True, "applied": True, "task": task_row,
+                "archived_messages": len(archived)}
+
+    # ---- 派发 ----
+    def plan(self, task_id: str) -> list[dict[str, str]]:
+        task = self.task(task_id)
+        return self.normalize_plan(json.loads(task["plan_json"]) if task.get("plan_json") else None)
+
+    def participants(self, task_id: str) -> list[str]:
+        return [entry["participant"] for entry in self.plan(task_id)]
+
+    def _binding_problem(self, task_id: str, participant: str) -> tuple[dict[str, Any] | None,
+                                                                        list[str], str, str]:
+        branch = self.branch(task_id, participant)
+        session_key = branch.get("session_key") or participant
+        harness = branch.get("harness") or participant
+        binding = self.binding(session_key)
+        if not binding:
+            return None, [f"{participant} 未绑定会话：{session_key}"], session_key, harness
+        if self.source == "real" and "opencode" in (harness, binding.get("harness")):
+            return binding, ["OpenCode native dispatch and readback are not connected"], session_key, harness
+        if binding.get("transport") == "self":
+            return binding, [], session_key, harness
+        if self.source == "real" and self.adapters.transport(harness) not in ("bridge", "antigravity-wake"):
+            return binding, [f"{harness} 在真实来源下必须使用 bridge 或 antigravity-wake 适配器"], session_key, harness
+        if binding["verified"] != "1":
+            return binding, [f"{session_key} 宿主证据未核验"], session_key, harness
+        checked = parse_time(str(binding.get("verified_at") or ""))
+        if not checked or (datetime.now(timezone.utc) - checked).total_seconds() > 86400:
+            return binding, [f"{session_key} 宿主证据已过期（>24h），需重新核验"], session_key, harness
+        gaps = self.adapters.probe(harness, session_key, binding)
+        return binding, gaps, session_key, harness
+
+    @_state_locked
+    @_serialized
+    def dispatch(self, *, task_id: str, roles: Iterable[str] | None = None,
+                 observed_candidate: dict[str, str] | None = None,
+                 actor: str | None = None) -> dict[str, Any]:
+        actor = self._resolve_controller_actor(actor, "派发", task_id=task_id)
+        task = self.task(task_id)
+        participants = self.participants(task_id)
+        role_list = list(roles) if roles is not None else participants
+        if not role_list:
+            raise DomainError("bad_roles", "roles 不能为空", exit_code=EXIT_USAGE)
+        if len(set(role_list)) != len(role_list):
+            raise DomainError("bad_roles", "roles 不能重复", exit_code=EXIT_USAGE)
+        unknown_roles = [role for role in role_list if role not in participants]
+        if unknown_roles:
+            raise DomainError("bad_role", f"未知参与者：{','.join(unknown_roles)}", exit_code=EXIT_USAGE)
+        if self._cancel_locked(task) or task["status"] in ("accepted", "cancelled"):
+            raise DomainError("task_closed", "任务处于暂停/取消/结束状态，拒绝派工",
+                              exit_code=EXIT_BLOCKED)
+        if not self._plan_confirmed(task_id):
+            raise DomainError("plan_unconfirmed", "任务计划尚未确认，禁止派工（请先执行 confirm-plan）",
+                              exit_code=EXIT_BLOCKED)
+        seen_identities: set[tuple[str, str]] = set()
+        for entry in self.plan(task_id):
+            bound = self.binding(entry["session"]) or {}
+            if not bound.get("host") or not bound.get("session_id"):
+                continue
+            ident = canonical_identity(bound["host"], bound["session_id"])
+            if ident in seen_identities:
+                raise DomainError("bad_plan", "派工单两条分支指向同一宿主/会话身份",
+                                  exit_code=EXIT_USAGE)
+            seen_identities.add(ident)
+        candidate = json.loads(task["candidate_json"]) if task["candidate_json"] else {}
+        outcomes: list[dict[str, Any]] = []
+        blocked: list[str] = []
+        for role in role_list:
+            branch = self.branch(task_id, role)
+            current = int(branch["current_attempt"] or 0)
+            if branch["status"] in ("delivering", "queued", "running"):
+                outcomes.append({"role": role, "ok": False, "code": "already_dispatched",
+                                 "error": f"当前尝试 a{current} 仍在进行"})
+                blocked.append(role)
+                continue
+            if branch["status"] in ("handed_back", "reviewed", "cancelled"):
+                outcomes.append({"role": role, "ok": False, "code": "branch_state_not_dispatchable",
+                                 "error": f"分支状态 {branch['status']}，需先评审/取消后才能重开"})
+                blocked.append(role)
+                continue
+            if current >= MAX_ATTEMPTS_PER_BRANCH:
+                outcomes.append({"role": role, "ok": False, "code": "attempts_exhausted",
+                                 "error": f"已达最大尝试次数 {MAX_ATTEMPTS_PER_BRANCH}"})
+                blocked.append(role)
+                continue
+            if current > 0:
+                prev = self.attempt(task_id, role, current)
+                if prev["state"] == "timed_out" and (prev["stop_state"] != "confirmed"
+                                                     or prev["children_stop_state"] != "confirmed"):
+                    outcomes.append({"role": role, "ok": False, "code": "stop_unconfirmed",
+                                     "error": f"上一轮 a{current} 超时停写/子任务未确认，拒绝开新尝试"})
+                    blocked.append(role)
+                    continue
+                if prev["state"] == "stopped" and prev["children_stop_state"] != "confirmed":
+                    outcomes.append({"role": role, "ok": False, "code": "stop_unconfirmed",
+                                     "error": f"上一轮 a{current} 子任务停写未确认，拒绝开新尝试"})
+                    blocked.append(role)
+                    continue
+                if prev["state"] in ("delivering", "queued", "delivered",
+                                         "unknown", "needs_verification"):
+                    outcomes.append({"role": role, "ok": False, "code": "previous_active",
+                                     "error": f"上一轮 a{current} 状态 {prev['state']}，不可重派"})
+                    blocked.append(role)
+                    continue
+                if prev["state"] == "failed" and prev["write_state"] != "not_delivered":
+                    outcomes.append({"role": role, "ok": False, "code": "stop_unconfirmed",
+                                     "error": f"上一轮 a{current} 未确认停写，拒绝开新尝试"})
+                    blocked.append(role)
+                    continue
+                if prev["state"] == "claimed":
+                    outcomes.append({"role": role, "ok": False, "code": "stop_unconfirmed",
+                                     "error": f"上一轮 a{current} 仍处于 claimed 活跃写权状态，拒绝开新尝试"})
+                    blocked.append(role)
+                    continue
+                if (prev.get("write_state") == "writing"
+                        and (prev.get("stop_state") != "confirmed"
+                             or prev.get("children_stop_state") != "confirmed")):
+                    outcomes.append({"role": role, "ok": False, "code": "stop_unconfirmed",
+                                     "error": f"上一轮 a{current} 仍持 writing 写锁且未确认停写，拒绝开新尝试"})
+                    blocked.append(role)
+                    continue
+            # 检查本分支全部历史尝试：禁止在任何历史尝试仍持未确认 writing 写锁时开新尝试
+            unclosed_hist = [
+                a for a in self.store.rows("attempts", task_id=task_id, role=role)
+                if a.get("write_state") == "writing"
+                and (a.get("stop_state") != "confirmed" or a.get("children_stop_state") != "confirmed")
+            ]
+            if unclosed_hist:
+                outcomes.append({"role": role, "ok": False, "code": "stop_unconfirmed",
+                                 "error": f"历史尝试 a{unclosed_hist[-1]['attempt_no']} 仍持 writing 写锁，拒绝开新尝试"})
+                blocked.append(role)
+                continue
+            # 新尝试前归档旧消息：旧消息/旧回执只能留档，不能用于新轮次。
+            for message in self.store.rows("messages", task_id=task_id):
+                if message["to_role"] != role:
+                    continue
+                if message["state"] in ("queued", "delivering", "unknown", "delivered"):
+                    archived = dict(message)
+                    archived.update(state="archived", detail=f"新尝试 a{current + 1} 前归档",
+                                    updated_at=utcnow())
+                    self._record("message.archived", rows={"messages": archived},
+                                 task_id=task_id, role=role, actor=actor or self.control_role)
+            binding, gaps, session_key, harness = self._binding_problem(task_id, role)
+            if gaps:
+                row = self._branch_put(task_id, role, status="blocked", blocker="；".join(gaps))
+                self._record("branch.blocked", rows={"branches": row}, task_id=task_id, role=role, actor=actor or self.control_role)
+                outcomes.append({"role": role, "ok": False, "code": "binding_blocked",
+                                 "error": "宿主入口证据不足", "gaps": gaps})
+                blocked.append(role)
+                continue
+            if candidate:
+                mismatches = candidate_mismatches(candidate, observed_candidate or {})
+                if not observed_candidate:
+                    mismatches = ["缺少开工候选核对证据（commit/exe_sha256/asar_sha256）"]
+                if mismatches:
+                    row = self._branch_put(task_id, role, status="blocked",
+                                           blocker="候选核对失败：" + "；".join(mismatches))
+                    self._record("branch.blocked", rows={"branches": row}, task_id=task_id, role=role, actor=actor or self.control_role)
+                    outcomes.append({"role": role, "ok": False, "code": "candidate_mismatch",
+                                     "error": "冻结候选核对失败", "gaps": mismatches})
+                    blocked.append(role)
+                    continue
+            attempt_no = current + 1
+            dispatch_id = f"{task_id}/{role}/a{attempt_no}"
+            formal_delivery_id = f"DEL-{digest({'dispatch': dispatch_id})[:24]}"
+            now = utcnow()
+            target_ws = str(binding.get("workspace") or "")
+            try:
+                ws_phys = self._require_workspace_physical_identity(target_ws)
+            except DomainError as exc:
+                outcomes.append({"role": role, "ok": False, "code": exc.code, "error": str(exc)})
+                blocked.append(role)
+                continue
+            plan_entries_live = self.plan(task_id)
+            try:
+                self._validate_physical_exclusive_overlaps(
+                    plan_entries_live, task_id=task_id, require_verified_workspace=True
+                )
+            except DomainError as exc:
+                outcomes.append({"role": role, "ok": False, "code": exc.code, "error": str(exc)})
+                blocked.append(role)
+                continue
+            ws_locks = self._unconfirmed_write_locks(
+                workspace=target_ws, exclude_task_id=task_id, same_task_role=role
+            )
+            if ws_locks:
+                outcomes.append({"role": role, "ok": False, "code": "stop_unconfirmed",
+                                 "error": f"存在未确认停写写锁（{', '.join(ws_locks[:3])}），拒绝派工"})
+                blocked.append(role)
+                continue
+            attempt_row = {
+                "task_id": task_id, "role": role, "attempt_no": str(attempt_no),
+                "dispatch_id": dispatch_id, "state": "delivering", "detail": "",
+                "target_host": binding["host"], "target_session_id": binding["session_id"],
+                "target_workspace": target_ws,
+                "target_workspace_real": str(ws_phys.get("realPath") or "") if ws_phys.get("ok") else "",
+                "target_workspace_dev": str(ws_phys.get("device") or "") if ws_phys.get("ok") else "",
+                "target_workspace_ino": str(ws_phys.get("inode") or "") if ws_phys.get("ok") else "",
+                "binding_generation": binding.get("generation") or "0",
+                "stop_state": "", "children_stop_state": "", "write_state": "unknown",
+                "delivery_id": formal_delivery_id, "receipt_id": "", "run_no": "",
+                "created_at": now, "updated_at": now,
+            }
+            branch_row = self._branch_put(task_id, role, status="delivering",
+                                          current_attempt=str(attempt_no), blocker="")
+            expected_gen = str(binding.get("generation") or "0")
+
+            def _assert_dispatch_tx(conn: sqlite3.Connection) -> None:
+                self._ensure_control_tables(conn)
+                got = conn.execute(
+                    "SELECT confirmed FROM plan_confirmations WHERE task_id = ?", (task_id,),
+                ).fetchone()
+                if got is not None and not bool(got[0]):
+                    raise DomainError("plan_unconfirmed", "事务提交前检测到任务计划尚未确认，禁止派工",
+                                      exit_code=EXIT_BLOCKED)
+                self._assert_binding_active_in_tx(conn, session_key, expected_gen)
+                ws_phys_tx = self._require_workspace_physical_identity(target_ws)
+                if attempt_row["target_workspace_real"] and ws_phys_tx.get("ok"):
+                    if (os.path.normcase(str(ws_phys_tx.get("realPath") or "")) != os.path.normcase(attempt_row["target_workspace_real"])
+                            or (attempt_row["target_workspace_dev"] and str(ws_phys_tx.get("device") or "") != attempt_row["target_workspace_dev"])
+                            or (attempt_row["target_workspace_ino"] and str(ws_phys_tx.get("inode") or "") != attempt_row["target_workspace_ino"])):
+                        raise DomainError(
+                            "workspace_physical_identity_unverified",
+                            "事务提交前检测到目标工作区物理身份发生漂移，禁止派工",
+                            exit_code=EXIT_BLOCKED,
+                        )
+                self._validate_physical_exclusive_overlaps(
+                    plan_entries_live, task_id=task_id, require_verified_workspace=True, conn=conn
+                )
+                locks_tx = self._unconfirmed_write_locks(
+                    workspace=target_ws, exclude_task_id=task_id, same_task_role=role, conn_override=conn
+                )
+                if locks_tx:
+                    raise DomainError("stop_unconfirmed",
+                                      f"事务提交前检测到未确认停写写锁（{', '.join(locks_tx[:3])}），禁止派工",
+                                      exit_code=EXIT_BLOCKED)
+
+            try:
+                self._record("attempt.created", rows={"attempts": attempt_row, "branches": branch_row},
+                             task_id=task_id, role=role, actor=actor or self.control_role,
+                             check_controller=True, extra_tx=_assert_dispatch_tx)
+            except DomainError as exc:
+                if exc.code in ("exclusive_path_overlap", "exclusive_path_unverified",
+                                "workspace_physical_identity_unverified",
+                                "stop_unconfirmed", "mcp_binding_revoked", "mcp_binding_stale",
+                                "mcp_binding_expired", "mcp_binding_missing"):
+                    outcomes.append({"role": role, "ok": False, "code": exc.code, "error": str(exc)})
+                    blocked.append(role)
+                    continue
+                raise
+            envelope = {
+                "task_id": task_id, "role": role, "attempt_no": attempt_no,
+                "dispatch_id": dispatch_id, "delivery_id": formal_delivery_id,
+                "title": branch["title"],
+                "harness": harness, "session_key": session_key,
+                "host": binding["host"], "session_id": binding["session_id"],
+                "account": binding.get("account", ""), "workspace": binding.get("workspace", ""),
+                "host_version": binding.get("host_version", ""),
+                "transport": binding.get("transport", "synthetic"),
+                "capabilities": json.loads(binding.get("capabilities_json") or "[]"),
+                "kind": "dispatch", "task_title": task["title"], "scope": task["scope"],
+                "task_role": branch.get("task_role", ""),
+                "write_scope": branch.get("write_scope", ""),
+                "candidate": candidate, "binding_verified": binding["verified"],
+                "source": self.source,
+            }
+            self._check_pending_op_guard_now()
+            result = self.adapters.deliver(harness, session_key, envelope)
+            attempt_row, branch_row = self._apply_delivery(task_id, role, attempt_no, result, actor)
+            outcome_ok = (attempt_row["state"] in ("delivered", "queued")
+                          and branch_row["status"] in ("running", "queued"))
+            result_state = str(result.get("state") or "")
+            code = result_state if result_state in ("blocked", "failed") else attempt_row["state"]
+            outcomes.append({"role": role, "ok": outcome_ok,
+                             "code": code if not outcome_ok else result.get("state"),
+                             "attempt": attempt_no,
+                             "detail": attempt_row.get("detail") or result.get("detail", ""),
+                             "branch_status": branch_row["status"]})
+        any_attempted = any("attempt" in o for o in outcomes)
+        any_branch_blocked = any(b["status"] == "blocked" for b in self.store.rows("branches", task_id=task_id))
+        if any_attempted or any_branch_blocked:
+            next_status = "blocked" if any_branch_blocked else "dispatched"
+            if task["status"] == "cancel_requested":
+                next_status = "cancel_requested"  # 取消请求是冻结点，不被派工覆盖
+            task_row = self._task_put(task_id, status=next_status)
+            self._record("task.dispatched", rows={"tasks": task_row}, task_id=task_id, actor=actor or self.control_role,
+                         check_controller=True)
+        ok = bool(outcomes) and all(bool(o.get("ok")) for o in outcomes)
+        failed_roles = [o["role"] for o in outcomes if not o.get("ok")]
+        return {"ok": ok, "task_id": task_id, "outcomes": outcomes, "blocked": failed_roles}
+
+    def _apply_delivery(self, task_id: str, role: str, attempt_no: int,
+                        result: dict[str, Any], actor: str,
+                        from_poll: bool = False, extra_tx: Any = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        state = str(result.get("state") or "failed")
+        reported_delivery_id = str(result.get("delivery_id") or "")
+        attempt = self.attempt(task_id, role, attempt_no)
+        frozen_delivery_id = str(attempt.get("delivery_id") or "")
+        delivery_id = reported_delivery_id or frozen_delivery_id
+        branch = self.branch(task_id, role)
+        if state == "delivered":
+            receipt_ok = self._receipt_matches(attempt, result.get("receipt"), delivery_id)
+            if not reported_delivery_id or reported_delivery_id != frozen_delivery_id:
+                attempt.update(state="needs_verification",
+                               delivery_id=frozen_delivery_id,
+                               detail="适配器未回显正式 delivery_id，保持待核可只读核验",
+                               write_state="unknown", updated_at=utcnow())
+                branch.update(status="blocked", blocker="送达回执待核：缺少正式 delivery_id",
+                              updated_at=utcnow())
+            elif not receipt_ok:
+                attempt.update(state="needs_verification", delivery_id=frozen_delivery_id,
+                               detail="送达回执与冻结宿主/会话或 delivery_id 不匹配，需只读核验",
+                               write_state="unknown", updated_at=utcnow())
+                branch.update(status="blocked", blocker="送达回执待核：归属不匹配",
+                              updated_at=utcnow())
+            else:
+                attempt.update(state="delivered", detail=str(result.get("detail") or ""),
+                               delivery_id=delivery_id, write_state="writing", updated_at=utcnow())
+                branch.update(status="running", blocker="", updated_at=utcnow())
+        elif state in ("queued", "unsure"):
+            attempt.update(state="queued", detail=str(result.get("detail") or "宿主忙，已排队"),
+                           delivery_id=frozen_delivery_id, updated_at=utcnow())
+            branch.update(status="queued", updated_at=utcnow())
+        elif state == "unknown":
+            attempt.update(state="unknown", detail=str(result.get("detail") or "投递结果未知"),
+                           delivery_id=frozen_delivery_id, write_state="unknown", updated_at=utcnow())
+            branch.update(status="blocked", blocker="投递结果未知，需读回原会话核实", updated_at=utcnow())
+        else:
+            detail = str(result.get("detail") or result.get("state") or "投递结果未知")
+            if from_poll:
+                attempt.update(state="unknown", detail=f"排队后状态未知：{detail}",
+                               delivery_id=frozen_delivery_id, write_state="unknown",
+                               updated_at=utcnow())
+                branch.update(status="blocked",
+                              blocker="排队后状态未知，必须读回核实", updated_at=utcnow())
+            elif str(result.get("state") or "") in ("failed", "blocked"):
+                attempt.update(state="failed", detail=detail, delivery_id=delivery_id,
+                               write_state="not_delivered", updated_at=utcnow())
+                branch.update(status="blocked", blocker=f"投递失败：{detail}", updated_at=utcnow())
+            else:
+                attempt.update(state="unknown", detail=f"投递结果未知：{detail}",
+                               delivery_id=frozen_delivery_id, write_state="unknown",
+                               updated_at=utcnow())
+                branch.update(status="blocked",
+                              blocker="投递结果未知，必须读回核实", updated_at=utcnow())
+        self._record("attempt.delivery", rows={"attempts": attempt, "branches": branch},
+                     task_id=task_id, role=role, actor=actor or self.control_role, extra_tx=extra_tx)
+        return attempt, branch
+
+    @_state_locked
+    @_serialized
+    def poll(self, task_id: str | None = None) -> dict[str, Any]:
+        tasks = [self.task(task_id)] if task_id else self.store.rows("tasks")
+        advanced: list[dict[str, Any]] = []
+        for task in tasks:
+            if self._cancel_locked(task):
+                continue
+            for branch in self.store.rows("branches", task_id=task["task_id"]):
+                if branch["status"] != "queued":
+                    continue
+                attempt = self.attempt(task["task_id"], branch["role"], int(branch["current_attempt"]))
+                ws_poll = str(attempt.get("target_workspace") or (self.binding(branch.get("session_key") or branch["role"]) or {}).get("workspace") or "")
+                # 轮询推进 queued 尝试为 writing 前，同样须遵守物理身份、同/跨任务未确认写锁与物理独占目录约束
+                try:
+                    self._assert_frozen_workspace_identity(attempt, ws_poll)
+                except DomainError:
+                    continue
+                if self._unconfirmed_write_locks(
+                    workspace=ws_poll, exclude_task_id=task["task_id"], same_task_role=branch["role"]
+                ):
+                    continue
+                try:
+                    self._validate_physical_exclusive_overlaps(
+                        self.plan(task["task_id"]), task_id=task["task_id"],
+                    )
+                except DomainError:
+                    continue
+                candidate = json.loads(task["candidate_json"]) if task["candidate_json"] else {}
+                harness = branch.get("harness") or branch["role"]
+                session_key = branch.get("session_key") or branch["role"]
+                binding = self.binding(session_key) or {}
+                envelope = {
+                    "task_id": task["task_id"], "role": branch["role"],
+                    "attempt_no": int(attempt["attempt_no"]),
+                    "dispatch_id": attempt["dispatch_id"],
+                    "delivery_id": str(attempt.get("delivery_id") or ""),
+                    "host": attempt["target_host"], "session_id": attempt["target_session_id"],
+                    "account": binding.get("account", ""), "workspace": ws_poll,
+                    "harness": harness, "session_key": session_key,
+                    "kind": "dispatch", "task_title": task["title"], "scope": task["scope"],
+                    "candidate": candidate, "source": self.source,
+                }
+                guard = self._delivery_destination_guard(
+                    task["task_id"], branch["role"], int(attempt["attempt_no"]), binding,
+                    attempt["target_host"], attempt["target_session_id"],
+                )
+                self._check_delivery_destination_now(guard)
+                result = self.adapters.poll(harness, session_key, envelope)
+                if result.get("state") == "delivered":
+                    try:
+                        self._assert_frozen_workspace_identity(attempt, ws_poll)
+                    except DomainError:
+                        continue
+                if result.get("state") in ("delivered", "queued", "unknown", "blocked", "failed"):
+                    final_attempt, _ = self._apply_delivery(
+                        task["task_id"], branch["role"], int(attempt["attempt_no"]),
+                        result, "system", from_poll=True, extra_tx=guard)
+                    advanced.append({"task_id": task["task_id"], "role": branch["role"],
+                                     "state": final_attempt["state"]})
+            # 排队中的消息同样需要推进，否则会永久停在 queued。
+            for message in self.store.rows("messages", task_id=task["task_id"]):
+                if message["state"] != "queued":
+                    continue
+                if self._cancel_locked(task):
+                    continue
+                to_role = message["to_role"]
+                branch = self.branch(task["task_id"], to_role)
+                if branch["status"] not in ("running", "queued"):
+                    continue
+                binding = self.binding(branch.get("session_key") or to_role) or {}
+                harness = branch.get("harness") or to_role
+                session_key = branch.get("session_key") or to_role
+                envelope = {"task_id": task["task_id"], "role": to_role,
+                            "attempt_no": int(message["attempt_no"]),
+                            "dispatch_id": f"{task['task_id']}/{to_role}/a{message['attempt_no']}",
+                            "kind": "message", "msg_id": message["msg_id"],
+                            "delivery_id": message["delivery_id"],
+                            "from_role": message["from_role"], "body": message["body"],
+                            "refs": json.loads(message["refs"] or "[]"),
+                            "host": message["target_host"],
+                            "session_id": message["target_session_id"],
+                            "harness": harness, "session_key": session_key,
+                            "account": binding.get("account", ""),
+                            "workspace": binding.get("workspace", ""),
+                            "binding_verified": binding.get("verified", "0"),
+                            "source": self.source}
+                guard = self._delivery_destination_guard(
+                    task["task_id"], to_role, int(message["attempt_no"]), binding,
+                    message["target_host"], message["target_session_id"],
+                    frozen_scope=message.get("to_scope") or "",
+                )
+                self._check_delivery_destination_now(guard)
+                result = self.adapters.poll(harness, session_key, envelope)
+                if result.get("state") in ("delivered", "blocked", "failed", "unknown"):
+                    updated = self._apply_message_delivery(task_id=task["task_id"], message=message,
+                                                           result=result, actor="system", extra_tx=guard)
+                    advanced.append({"task_id": task["task_id"], "role": to_role,
+                                     "kind": "message", "msg_id": message["msg_id"],
+                                     "state": updated["state"]})
+        return {"ok": True, "advanced": advanced}
+
+    def _cancel_locked(self, task: dict[str, Any]) -> bool:
+        if (task.get("status") in ("cancel_requested", "cancelled", "paused")
+                or task.get("cancel_state") in ("requested", "confirmed")):
+            return True
+        try:
+            branches = self.store.rows("branches", task_id=task["task_id"])
+        except (KeyError, TypeError):
+            return False
+        return any(self.branch_pause_reason(branch) for branch in branches)
+
+    def branch_pause_reason(self, branch: dict[str, Any]) -> str:
+        blocker = str(branch.get("blocker") or "")
+        if branch.get("pause_state") == "pending":
+            return str(branch.get("pause_reason") or blocker or "缺少原生停写证据")
+        if branch.get("status") != "blocked":
+            return ""
+        if "已暂停派工" in blocker:
+            return blocker
+        # Before durable pause markers existed, a timeout only blocked its own branch.
+        attempt = self.store.row("attempts", task_id=branch["task_id"], role=branch["role"],
+                                 attempt_no=str(branch.get("current_attempt") or "0"))
+        if attempt and attempt["state"] == "timed_out" and attempt["stop_state"] != "confirmed":
+            return blocker or "旧轮次已超时，停写仍待核验"
+        return ""
+
+    def _task_status_after(self, task_id: str, status: str) -> dict[str, Any]:
+        task = self.task(task_id)
+        if self._cancel_locked(task):
+            return task
+        return self._task_put(task_id, status=status)
+
+    def _receipt_matches(self, attempt: dict[str, Any], receipt: Any,
+                         delivery_id: str = "") -> bool:
+        if not isinstance(receipt, dict):
+            return False
+        expected = delivery_id or str(attempt.get("delivery_id") or "")
+        if not expected:
+            return False  # 没有正式 delivery_id 就是待核，不得用内部 dispatch_id 自证
+        return (str(receipt.get("delivery_id") or "") == expected
+                and str(receipt.get("host") or "") == str(attempt["target_host"] or "")
+                and str(receipt.get("session_id") or "")
+                == str(attempt["target_session_id"] or ""))
+
+    @staticmethod
+    def _long_path(path: Path) -> Path:
+        """把 Windows 8.3 短路径展开为长路径，避免同一授权根因写法不同被误拒。"""
+        text = str(path)
+        try:
+            buffer = ctypes.create_unicode_buffer(32768)
+            if ctypes.windll.kernel32.GetLongPathNameW(text, buffer, 32768):
+                return Path(buffer.value)
+        except (AttributeError, OSError):
+            pass
+        return path
+
+    def _approved_roots(self) -> list[Path]:
+        base = self._long_path(self.store.root.parent)
+        project = self._long_path(Path(__file__).resolve().parents[2])
+        items = [base, project]
+        if self.source == "synthetic":
+            items.append(self._long_path(Path(tempfile.gettempdir())))
+        roots: list[Path] = []
+        for item in items:
+            roots.append(item)
+            roots.append(item.resolve())
+        return roots
+
+    def _resolve_authorized_path(self, value: str,
+                                 roots_override: Iterable[str] | None = None) -> tuple[Path | None, str]:
+        raw = str(value or "").strip()
+        if not raw:
+            return None, "路径为空"
+        if roots_override:
+            raw_roots = [self._long_path(Path(str(item))) for item in roots_override
+                         if str(item).strip()]
+            roots = raw_roots or [self._long_path(item) for item in self._approved_roots()]
+        else:
+            roots = [self._long_path(item) for item in self._approved_roots()]
+        resolved_roots = []
+        for root in roots:
+            try:
+                resolved_roots.append(root.resolve(strict=False))
+            except OSError:
+                resolved_roots.append(root)
+        base = resolved_roots[0]
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = base / candidate  # 相对路径只按服务端基准解析，绝不使用调用者 CWD
+        candidate = self._long_path(candidate)
+        try:
+            target = candidate.resolve(strict=False)  # 先解析实际目标，再判断归属
+        except OSError:
+            return None, "路径无法解析"
+        try:
+            real = Path(os.path.realpath(candidate))
+        except OSError:
+            real = target
+        for root in resolved_roots:
+            root_real = Path(os.path.realpath(root))
+            try:
+                target.relative_to(root)
+                real.relative_to(root_real)
+                return target, ""
+            except ValueError:
+                continue
+        return None, "路径实际目标不在服务端授权基准内"
+
+    def _artifact_drift(self, task_id: str, role: str, attempt_no: int,
+                        handback_id: str = "") -> list[str]:
+        receipt = self.store.row("receipts", receipt_id=handback_id) if handback_id else None
+        if receipt is None:
+            receipt = self._latest_receipt(task_id, role, "handback", "accepted")
+        if not receipt:
+            return [f"{role} 缺少可复核的交回回执"]
+        return self._receipt_artifact_drift(role, receipt)
+
+    def _receipt_artifact_drift(self, role: str, receipt: dict[str, Any]) -> list[str]:
+        try:
+            artifacts = json.loads(receipt.get("artifacts_json") or "[]")
+            evidence = json.loads(receipt.get("evidence_json") or "[]")
+        except ValueError:
+            return [f"{role} 交回工件/证据记录无法解析"]
+        receipt_roots, roots_error = self._authorization_roots_from_receipt(receipt)
+        gaps: list[str] = [roots_error] if roots_error else []
+        for item in artifacts:
+            if not isinstance(item, dict):
+                gaps.append(f"{role} 工件条目格式不合法")
+                continue
+            name = str(item.get("name") or item.get("path") or "工件")
+            path_value = str(item.get("path") or "")
+            stored = str(item.get("sha256") or "").lower()
+            if item.get("hashMismatch"):
+                gaps.append(f"{role} 工件声明摘要与实际内容不一致：{name}")
+                continue
+            if not path_value or not valid_sha256(stored):
+                gaps.append(f"{role} 工件缺少可复核路径或哈希：{name}")
+                continue
+            path, path_error = self._resolve_authorized_path(path_value, receipt_roots)
+            if path_error or path is None:
+                gaps.append(f"{role} 工件实际目标越出授权根：{name}")
+                continue
+            actual, error = safe_file_digest(path)
+            if error:
+                gaps.append(f"{role} 工件不可读：{name}（{error}）")
+            elif actual != stored:
+                gaps.append(f"{role} 工件内容已变化（评审失效）：{name}")
+        for item in evidence:
+            if not isinstance(item, dict):
+                gaps.append(f"{role} 证据条目格式不合法")
+                continue
+            name = str(item.get("path") or "证据")
+            path_value = str(item.get("path") or "")
+            stored = str(item.get("sha256") or "").lower()
+            if item.get("hashMismatch"):
+                gaps.append(f"{role} 证据声明摘要与实际内容不一致：{name}")
+                continue
+            if not path_value or not valid_sha256(stored):
+                gaps.append(f"{role} 证据缺少可复核路径或哈希：{name}")
+                continue
+            path, path_error = self._resolve_authorized_path(path_value, receipt_roots)
+            if path_error or path is None:
+                gaps.append(f"{role} 证据实际目标越出授权根：{name}")
+                continue
+            actual, error = safe_file_digest(path)
+            if error:
+                gaps.append(f"{role} 证据不可读：{name}（{error}）")
+            elif actual != stored:
+                gaps.append(f"{role} 证据内容已变化（评审失效）：{name}")
+        try:
+            assertions = json.loads(receipt.get("assertions_json") or "[]")
+        except ValueError:
+            return gaps + [f"{role} 断言记录无法解析"]
+        for assertion in assertions if isinstance(assertions, list) else []:
+            if not isinstance(assertion, dict):
+                gaps.append(f"{role} 断言条目格式不合法")
+                continue
+            for ev in assertion.get("evidence") or []:
+                if not isinstance(ev, dict):
+                    gaps.append(f"{role} 嵌套断言证据格式不合法")
+                    continue
+                path_value = str(ev.get("path") or "")
+                stored = str(ev.get("sha256") or "").lower()
+                if not path_value:
+                    continue
+                path, path_error = self._resolve_authorized_path(path_value, receipt_roots)
+                if path_error or path is None:
+                    gaps.append(f"{role} 嵌套断言证据实际目标越出授权根")
+                    continue
+                actual, error = safe_file_digest(path)
+                if error:
+                    gaps.append(f"{role} 嵌套断言证据不可读")
+                elif ev.get("hashMismatch") or (stored and (not valid_sha256(stored) or actual != stored)):
+                    gaps.append(f"{role} 嵌套断言证据声明摘要与实际内容不一致")
+        return gaps
+
+    def _refresh_task_status(self, task_id: str) -> dict[str, Any]:
+        """按分支状态重算任务投影状态，避免 verify/poll 后任务仍停在 blocked。"""
+        task = self.task(task_id)
+        if task["acceptance_state"] == "accepted":
+            return task
+        branches = self.store.rows("branches", task_id=task_id)
+        if any(b["status"] == "blocked" for b in branches):
+            status = "blocked"
+        elif any(b["status"] in ("handed_back", "reviewed") for b in branches):
+            status = "collecting"
+        else:
+            status = "dispatched"
+        if self._cancel_locked(task):
+            return task
+        if status == task["status"]:
+            return task
+        row = self._task_put(task_id, status=status)
+        self._record("task.status_refreshed", rows={"tasks": row}, task_id=task_id, actor="system")
+        return row
+
+    @_state_locked
+    @_serialized
+    def verify_delivery(self, *, task_id: str, role: str, actor: str | None = None) -> dict[str, Any]:
+        self._check_pending_op_guard_now()
+        branch = self.branch(task_id, role)
+        if branch["status"] not in ("blocked", "delivering"):
+            raise DomainError("not_blocked", f"{role} 分支当前不是待核状态：{branch['status']}")
+        attempt = self.attempt(task_id, role, int(branch["current_attempt"]))
+        if attempt["state"] not in ("unknown", "delivering", "needs_verification"):
+            raise DomainError("not_unknown",
+                              f"{role} 当前尝试不是投递未知/待核：{attempt['state']}")
+        harness = branch.get("harness") or role
+        session_key = branch.get("session_key") or role
+        binding = self.binding(session_key) or {}
+        envelope = {
+            "task_id": task_id, "role": role, "attempt_no": int(attempt["attempt_no"]),
+            "dispatch_id": attempt["dispatch_id"],
+            "delivery_id": str(attempt.get("delivery_id") or ""),
+            "host": attempt["target_host"],
+            "session_id": attempt["target_session_id"], "kind": "dispatch",
+            "harness": harness, "session_key": session_key,
+            "account": binding.get("account", ""), "workspace": binding.get("workspace", ""),
+            "binding_verified": binding.get("verified", "0"), "source": self.source,
+        }
+        guard = self._delivery_destination_guard(
+            task_id, role, int(attempt["attempt_no"]), binding,
+            attempt["target_host"], attempt["target_session_id"],
+        )
+        self._check_delivery_destination_now(guard)
+        result = self.adapters.verify(harness, session_key, envelope)
+        state = result.get("state")
+        if state == "delivered" and (not attempt.get("delivery_id")
+                                     or not self._receipt_matches(attempt, result.get("receipt"))):
+            attempt.update(state="needs_verification",
+                           detail="读回回执与冻结投递/宿主/会话不匹配，需人工核对",
+                           write_state="unknown", updated_at=utcnow())
+            branch_row = self._branch_put(task_id, role, status="blocked",
+                                          blocker="读回回执归属待核，保持只读核对")
+            self._record("attempt.verified", rows={"attempts": attempt, "branches": branch_row},
+                         task_id=task_id, role=role, actor=actor or self.control_role, extra_tx=guard)
+            self._refresh_task_status(task_id)
+            return {"ok": False, "state": "needs_verification", "attempt": attempt}
+        if state == "delivered":
+            workspace = str(attempt.get("target_workspace") or binding.get("workspace") or "")
+            self._assert_frozen_workspace_identity(attempt, workspace)
+            attempt.update(state="delivered", detail="读回确认已送达",
+                           write_state="writing", updated_at=utcnow())
+            branch_row = self._branch_put(task_id, role, status="running", blocker="")
+            self._record("attempt.verified", rows={"attempts": attempt, "branches": branch_row},
+                         task_id=task_id, role=role, actor=actor or self.control_role, extra_tx=guard)
+            self._refresh_task_status(task_id)
+            return {"ok": True, "state": "delivered", "attempt": attempt}
+        if state == "not_delivered":
+            attempt.update(state="failed", detail="读回确认未送达，仍需停写确认后才可释放",
+                           write_state="unknown", updated_at=utcnow())
+            branch_row = self._branch_put(task_id, role, status="blocked",
+                                          blocker="读回确认未送达，仍需停写确认")
+            self._record("attempt.verified", rows={"attempts": attempt, "branches": branch_row},
+                         task_id=task_id, role=role, actor=actor or self.control_role, extra_tx=guard)
+            self._refresh_task_status(task_id)
+            return {"ok": True, "state": "not_delivered", "attempt": attempt}
+        raise DomainError("verify_inconclusive", f"读回仍无法确认送达：{result.get('detail', '')}",
+                          exit_code=EXIT_BLOCKED)
+
+    # ---- 超时 / 停写 ----
+    @_state_locked
+    @_serialized
+    def timeout(self, *, task_id: str, role: str, attempt_no: int | None = None,
+                note: str = "", actor: str | None = None) -> dict[str, Any]:
+        actor = self._resolve_controller_actor(actor, "标记超时", task_id=task_id)
+        branch = self.branch(task_id, role)
+        no = int(attempt_no or branch["current_attempt"])
+        if no <= 0:
+            raise DomainError("no_attempt", f"{role} 尚无尝试")
+        attempt = self.attempt(task_id, role, no)
+        if attempt["state"] in ("unknown", "delivering"):
+            raise DomainError("verify_first",
+                              "投递结果未知：先 verify-delivery 读回，再决定是否超时/停写",
+                              exit_code=EXIT_BLOCKED)
+        if attempt["state"] in ATTEMPT_TERMINAL:
+            raise DomainError("attempt_terminal", f"a{no} 已终态：{attempt['state']}")
+        if no != int(branch["current_attempt"]):
+            raise DomainError("stale_attempt", f"a{no} 不是当前轮次")
+        if (attempt["state"] == "timed_out" and branch.get("pause_state") == "pending"
+                and str(branch.get("pause_attempt")) == str(no)):
+            return {"ok": True, "duplicate": True, "attempt": attempt, "branch": branch,
+                    "next": "确认旧轮次停止后运行 stop-confirm"}
+        paused_at = utcnow()
+        reason = f"{role} a{no} 超时且停写未确认"
+        attempt.update(state="timed_out", stop_state="unconfirmed",
+                       timeout_after_seconds="60",
+                       last_confirmed_at=str(attempt.get("created_at") or attempt["updated_at"]),
+                       detail=note or "超时，等待确认旧轮次停写", updated_at=paused_at)
+        branch_row = self._branch_put(task_id, role, status="blocked",
+                                      blocker=f"已暂停派工：{reason}", pause_state="pending",
+                                      pause_reason=reason, pause_attempt=str(no), pause_at=paused_at)
+        task_row = self._task_put(task_id, blocker=f"已暂停派工：{reason}")
+        self._record("attempt.timed_out",
+                     rows={"attempts": attempt, "branches": branch_row, "tasks": task_row},
+                     task_id=task_id, role=role, actor=actor or self.control_role,
+                     check_controller=True)
+        return {"ok": True, "duplicate": False, "attempt": attempt, "branch": branch_row,
+                "next": "确认旧轮次停止后运行 stop-confirm"}
+
+    @_state_locked
+    @_serialized
+    def stop_confirm(self, *, task_id: str, role: str, attempt_no: int | None = None,
+                     evidence: str = "", children_stopped: bool = False,
+                     children_evidence: str = "", actor: str | None = None,
+                     allow_states: tuple[str, ...] | None = None) -> dict[str, Any]:
+        return self._stop_confirm_with_pause(
+            task_id=task_id, role=role, attempt_no=attempt_no,
+            evidence=evidence, children_stopped=children_stopped,
+            children_evidence=children_evidence, actor=actor,
+            verified_actor=None, allow_states=allow_states,
+        )
+
+    def _stop_confirm_with_pause(self, *, task_id: str, role: str, attempt_no: int | None = None,
+                                 evidence: str = "", children_stopped: bool = False,
+                                 children_evidence: str = "", actor: str | None = None,
+                                 verified_actor: str | None = None,
+                                 allow_states: tuple[str, ...] | None = None) -> dict[str, Any]:
+        try:
+            return self._stop_confirm_inner(task_id=task_id, role=role, attempt_no=attempt_no,
+                                            evidence=evidence, children_stopped=children_stopped,
+                                            children_evidence=children_evidence, actor=actor,
+                                            verified_actor=verified_actor,
+                                            allow_states=allow_states)
+        except DomainError as exc:
+            pause_codes = {"stop_unverified", "stop_readback_missing", "stop_evidence_invalid",
+                           "stop_evidence_missing", "children_stop_unconfirmed",
+                           "children_evidence_missing"}
+            if exc.code in pause_codes:
+                task_cur = self.task(task_id)
+                if task_cur.get("status") not in ("accepted", "cancelled"):
+                    branch = self.branch(task_id, role)
+                    no = int(attempt_no or branch["current_attempt"] or 0)
+                    att_cur = self.attempt(task_id, role, no) if no > 0 else None
+                    if (no > 0 and no == int(branch["current_attempt"] or 0)
+                            and (att_cur or {}).get("state") != "handed_back"):
+                        self._pause_for_stop(task_id, role, no, f"{exc.code}: {exc}", actor=actor or self.control_role)
+            raise
+        except (TypeError, ValueError) as exc:
+            task_cur = self.task(task_id)
+            if task_cur.get("status") not in ("accepted", "cancelled"):
+                branch = self.branch(task_id, role)
+                no = int(attempt_no or branch["current_attempt"] or 0)
+                att_cur = self.attempt(task_id, role, no) if no > 0 else None
+                if (no > 0 and no == int(branch["current_attempt"] or 0)
+                        and (att_cur or {}).get("state") != "handed_back"):
+                    self._pause_for_stop(task_id, role, no,
+                                         f"stop_evidence_invalid: {type(exc).__name__}: {exc}",
+                                         actor=actor or self.control_role)
+            raise DomainError("stop_evidence_invalid",
+                              f"停写证据字段异常，已暂停：{type(exc).__name__}: {exc}",
+                              exit_code=EXIT_BLOCKED)
+
+    def _stop_confirm_inner(self, *, task_id: str, role: str, attempt_no: int | None = None,
+                            evidence: str = "", children_stopped: bool = False,
+                            children_evidence: str = "", actor: str | None = None,
+                            verified_actor: str | None = None,
+                            allow_states: tuple[str, ...] | None = None) -> dict[str, Any]:
+        if verified_actor is not None:
+            actor = verified_actor
+        else:
+            actor = self._resolve_controller_actor(actor, "确认恢复/停写", task_id=task_id)
+        task = self.task(task_id)
+        terminal_task = task.get("status") in ("accepted", "cancelled")
+        branch = self.branch(task_id, role)
+        no = int(attempt_no or branch["current_attempt"])
+        if no != int(branch["current_attempt"] or 0):
+            raise DomainError("stale_attempt",
+                              f"a{no} 不是当前轮次 a{branch['current_attempt']}，不能停写确认")
+        attempt = self.attempt(task_id, role, no)
+        if attempt["state"] in ("unknown", "delivering"):
+            raise DomainError("verify_first",
+                              "投递结果未知：必须先 verify-delivery 读回核实，不能直接确认停写",
+                              exit_code=EXIT_BLOCKED)
+        if (attempt["stop_state"] == "confirmed"
+                and attempt["children_stop_state"] == "confirmed"
+                and attempt["write_state"] == "stopped"):
+            if terminal_task or attempt["state"] in ("stopped", "handed_back"):
+                existing_stop_rcp = self._attempt_receipt(task_id, role, no, "stop_confirm", "accepted")
+                return {"ok": True, "attempt": attempt, "applied": False, "duplicate": True,
+                        "receipt": existing_stop_rcp}
+        terminal_lock_recovery = (
+            terminal_task
+            and (attempt.get("write_state") in ("writing", "unknown")
+                 or attempt.get("state") in ("timed_out", "needs_verification", "queued", "delivering"))
+            and not (attempt.get("state") == "failed" and attempt.get("write_state") == "not_delivered")
+            and (attempt.get("stop_state") != "confirmed"
+                 or attempt.get("children_stop_state") != "confirmed")
+        )
+        handed_back_lock_release = (
+            not terminal_task
+            and attempt["state"] == "handed_back"
+            and attempt.get("write_state") == "writing"
+            and (attempt.get("stop_state") != "confirmed"
+                 or attempt.get("children_stop_state") != "confirmed")
+        )
+        preserve_state_recovery = terminal_lock_recovery or handed_back_lock_release
+        if terminal_task and not terminal_lock_recovery:
+            raise DomainError("task_closed", "任务已终态，迟到的停止回调不能改写",
+                              exit_code=EXIT_BLOCKED)
+        re_confirm_children = attempt["state"] == "stopped" and attempt["children_stop_state"] != "confirmed"
+        allowed_states = allow_states or (
+            ("handed_back", "timed_out", "failed", "claimed", "delivered", "running", "stopped")
+            if terminal_lock_recovery else
+            (("handed_back", "timed_out", "failed") if handed_back_lock_release else ("timed_out", "failed"))
+        )
+        if attempt["state"] not in allowed_states and not re_confirm_children:
+            raise DomainError("stop_not_applicable", f"a{no} 状态 {attempt['state']} 不需要停写确认")
+        if not evidence.strip():
+            raise DomainError("stop_evidence_missing", "停写确认必须附证据说明", exit_code=EXIT_USAGE)
+        if not children_stopped:
+            raise DomainError("children_stop_unconfirmed",
+                              "旧轮次的子任务尚未确认停止写入，不能开新尝试", exit_code=EXIT_BLOCKED)
+        if not children_evidence.strip():
+            raise DomainError("children_evidence_missing",
+                              "子任务停写必须提供独立证据，布尔声明不能完成确认",
+                              exit_code=EXIT_USAGE)
+        harness = branch.get("harness") or role
+        session_key = branch.get("session_key") or role
+        binding = self.binding(session_key) or {}
+        frozen_ws = str(attempt.get("target_workspace") or binding.get("workspace") or "")
+        frozen_gen = str(attempt.get("binding_generation") or "0")
+        envelope = {"task_id": task_id, "role": role, "attempt_no": no,
+                    "dispatch_id": attempt["dispatch_id"], "kind": "stop",
+                    "harness": harness, "session_key": session_key,
+                    "account": binding.get("account", ""), "workspace": frozen_ws,
+                    "binding_generation": frozen_gen,
+                    "binding_verified": binding.get("verified", "0"), "source": self.source,
+                    "host": attempt["target_host"], "session_id": attempt["target_session_id"]}
+        stopped = self.adapters.stop(harness, session_key, envelope)
+        if stopped.get("state") != "confirmed":
+            raise DomainError("stop_unverified",
+                              f"停写未获适配器确认：{stopped.get('detail', '无读回证据')}",
+                              exit_code=EXIT_BLOCKED)
+        readback = stopped.get("evidence")
+        if not isinstance(readback, dict):
+            raise DomainError("stop_readback_missing",
+                              "停写缺少独立读回证据；不得用本地说明生成已确认事件",
+                              exit_code=EXIT_BLOCKED)
+        scope = {"taskId": task_id, "role": role, "attemptId": str(no),
+                 "host": str(attempt.get("target_host") or ""),
+                 "sessionId": str(attempt.get("target_session_id") or "")}
+
+        def bad(message: str) -> None:
+            raise DomainError("stop_evidence_invalid", message, exit_code=EXIT_BLOCKED)
+
+        # 必须显式携带绑定代次，且与该尝试冻结的 binding_generation 精确一致
+        rb_gen = readback.get("bindingGeneration") if "bindingGeneration" in readback else readback.get("binding_generation")
+        if rb_gen is None or str(rb_gen).strip() == "":
+            bad("停写证据缺少绑定代次（bindingGeneration），禁止解除旧写锁")
+        if str(rb_gen).strip() != frozen_gen:
+            bad(f"停写证据绑定代次不匹配（期望 {frozen_gen}，实际 {rb_gen}）")
+
+        # 真实模式下强制拒绝本地自证/合成/手工估算观察者，并核验独立可信观察者签名
+        if self.source == "real":
+            obs_type = str(readback.get("observerType") or readback.get("observer_type") or "").strip().lower()
+            if not obs_type or obs_type in (
+                "local_self", "self", "synthetic", "synthetic_adapter", "manual_note", "local_estimate"
+            ):
+                bad(f"真实模式拒绝非独立宿主观察者来源（observerType={obs_type or '<empty>'}），保留旧写锁")
+            dep_stop, dep_err = self._load_deployment()
+            if dep_stop is None:
+                bad(f"真实模式缺少受控部署可信观察者配置（{dep_err}），拒绝解除旧写锁")
+            obs_issuer = str(readback.get("observerIssuerId") or "").strip()
+            obs_sig = str(readback.get("observerSignature") or "").strip().lower()
+            issuers_map = dep_stop.get("trusted_issuers") or {}
+            issuer_rec = issuers_map.get(obs_issuer) if obs_issuer else None
+            if not issuer_rec or ("stop_observer" not in (issuer_rec.get("allowed_roles") or [])):
+                bad("真实模式停写证据签发者未获受控部署授权，保留旧写锁")
+            frozen_host = str(attempt.get("target_host") or "")
+            if issuer_rec.get("stop_observer") != {"host": frozen_host, "type": obs_type}:
+                bad("真实模式停写观察者与冻结宿主或来源类型不匹配，保留旧写锁")
+            if not obs_sig:
+                bad("真实模式停写证据缺少独立可信观察者签名，保留旧写锁")
+            import hmac as _hmac
+            pwe_raw = readback.get("pendingWritesEvidence")
+            children_raw = readback.get("children")
+            obs_payload = canonical({
+                "taskId": task_id,
+                "role": role,
+                "attemptId": str(no),
+                "host": frozen_host,
+                "sessionId": str(attempt.get("target_session_id") or ""),
+                "bindingGeneration": frozen_gen,
+                "hostEventId": str(readback.get("hostEventId") or "").strip(),
+                "stoppedAt": str(readback.get("stoppedAt") or ""),
+                "childrenEventId": str(readback.get("childrenEventId") or "").strip(),
+                "childrenStoppedAt": str(readback.get("childrenStoppedAt") or ""),
+                "pendingWritesEvidence": pwe_raw if isinstance(pwe_raw, dict) else {},
+                "expectedSubtaskIds": list(readback.get("expectedSubtaskIds") or [])
+                if isinstance(readback.get("expectedSubtaskIds"), list) else [],
+                "children": sorted(
+                    [c for c in children_raw if isinstance(c, dict)],
+                    key=lambda x: str(x.get("id") or ""),
+                ) if isinstance(children_raw, list) else [],
+                "ledgerInstanceId": dep_stop["ledger_instance_id"],
+                "observerType": obs_type,
+                "observerIssuerId": obs_issuer,
+            })
+            obs_secret = str(issuer_rec.get("key_material") or "")
+            if not obs_secret:
+                bad("真实模式停写证据签发者缺少可核验签名材料，保留旧写锁")
+            expected_obs_sig = _hmac.new(
+                obs_secret.encode("utf-8"),
+                obs_payload.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest().lower()
+            if not _hmac.compare_digest(obs_sig, expected_obs_sig):
+                bad("真实模式停写证据观察者签名校验失败，保留旧写锁")
+
+        tz_modes: set[str] = set()
+
+        def parse_ts(value: Any) -> datetime | None:
+            try:
+                parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                return None
+            if parsed.tzinfo is None:
+                tz_modes.add("naive")
+                return parsed.replace(tzinfo=timezone.utc)
+            tz_modes.add("aware")
+            return parsed
+
+        host_event = str(readback.get("hostEventId") or "").strip()
+        host_time_raw = readback.get("stoppedAt")
+        host_time = parse_ts(host_time_raw)
+        if not host_event or host_time is None:
+            bad("宿主停写事件或时间缺失")
+        for key, expected in scope.items():
+            if str(readback.get(key) or "") != expected:
+                bad(f"宿主停写作用域不匹配：{key}")
+        child_event = str(readback.get("childrenEventId") or "").strip()
+        child_time_raw = readback.get("childrenStoppedAt")
+        child_time = parse_ts(child_time_raw)
+        if not child_event or child_time is None:
+            bad("子任务停写事件或时间缺失")
+        pwe = readback.get("pendingWritesEvidence")
+        pending_writes = pwe.get("pendingWrites") if isinstance(pwe, dict) else None
+        if (not isinstance(pwe, dict) or not isinstance(pending_writes, int)
+                or isinstance(pending_writes, bool) or pending_writes != 0):
+            bad("停写读回证据未给出整数 pendingWrites=0")
+        read_event = str(pwe.get("eventId") or "").strip()
+        read_time = parse_ts(pwe.get("checkedAt"))
+        if not read_event or read_time is None:
+            bad("pendingWrites 独立读回事件或时间缺失")
+        for key, expected in scope.items():
+            if str(pwe.get(key) or "") != expected:
+                bad(f"pendingWrites 读回作用域不匹配：{key}")
+        if len({host_event, child_event, read_event}) != 3:
+            bad("宿主、子任务与读回事件必须各自独立")
+        expected_subtasks = readback.get("expectedSubtaskIds")
+        if not isinstance(expected_subtasks, list):
+            bad("缺少独立预期子任务清单")
+        expected_ids = [str(item).strip() for item in expected_subtasks]
+        if not expected_ids or any(not item for item in expected_ids) \
+                or len(set(expected_ids)) != len(expected_ids):
+            bad("预期子任务清单为空、重复或格式不合法")
+        children = readback.get("children")
+        if children is None:
+            children = []
+        if not isinstance(children, list) or not children:
+            bad("子任务停写证据不能为空数组")
+        child_ids: set[str] = set()
+        child_event_ids: set[str] = set()
+        child_times: list[datetime] = []
+        terminal_states = {
+            "stopped", "done", "completed", "finished", "succeeded", "exited",
+            "aborted", "terminated", "failed", "cancelled", "canceled",
+        }
+        for child in children:
+            if not isinstance(child, dict) or not child.get("id") or not child.get("eventId"):
+                bad("子任务停写证据缺 id/事件")
+            child_id = str(child["id"])
+            if child_id in child_ids:
+                bad("停写证据包含重复子任务 ID")
+            if any(field in child and str(child[field]).strip().lower() not in terminal_states
+                   for field in ("state", "status")):
+                bad("子任务显式状态非停写终态")
+            child_at = parse_ts(child.get("stoppedAt"))
+            if child_at is None:
+                bad("子任务停写证据缺时间")
+            child_times.append(child_at)
+            for key, expected in scope.items():
+                if str(child.get(key) or "") != expected:
+                    bad(f"子任务停写作用域不匹配：{key}")
+            child_ids.add(child_id)
+            child_event_ids.add(str(child["eventId"]))
+        if len(child_event_ids) != len(children):
+            bad("子任务停写事件必须各自独立")
+        if child_event_ids & {host_event, child_event, read_event}:
+            bad("子任务停写事件不得复用宿主、汇总或读回事件")
+        if child_ids != set(expected_ids):
+            bad("子任务停写证据与预期子任务清单不一致")
+        if child_times and child_time < max(child_times):
+            bad("子任务汇总停写时间早于最后一个子任务停写")
+        if child_times and read_time <= max(child_times):
+            bad("pendingWrites 读回必须严格晚于最后一个子任务停写")
+        if len(tz_modes) > 1:
+            bad("停写证据时区混合，无法建立无歧义时间轴")
+        if child_time <= host_time:
+            bad("子任务停写必须严格晚于宿主停写")
+        if read_time <= host_time:
+            bad("pendingWrites 读回必须严格晚于宿主停写")
+        if read_time <= child_time:
+            bad("pendingWrites 读回必须严格晚于子任务汇总停写时间")
+        if child_times and read_time <= max(child_times):
+            bad("pendingWrites 读回必须严格晚于最后一个子任务停写")
+        explicit_pause = (branch.get("pause_state") == "pending"
+                          and str(branch.get("pause_attempt") or "") == str(no))
+        legacy_timeout = branch.get("pause_state") != "pending" and attempt["state"] == "timed_out"
+        if explicit_pause or legacy_timeout:
+            pause_at = parse_ts(branch.get("pause_at") if explicit_pause else attempt.get("updated_at"))
+            if pause_at is None:
+                bad("暂停时间缺失，不能确认恢复")
+            if not (host_time > pause_at and child_time > pause_at and read_time > pause_at):
+                bad("停写证据早于暂停时刻，不是暂停后的新鲜完整读回")
+        detail = (f"停写已确认：{evidence.strip()}；子任务：{children_evidence.strip() or '随父任务停止'}；"
+                  f"读回：{stopped.get('detail', 'confirmed')}")
+        if preserve_state_recovery:
+            # 终态补记或交回后释放写权：只更新停写证据与写权，严禁反转业务终态、验收状态、分支状态或历史回执
+            preserved_state = attempt["state"] if attempt["state"] == "handed_back" else "stopped"
+            attempt.update(state=preserved_state, stop_state="confirmed", children_stop_state="confirmed",
+                           host_stop_evidence=evidence.strip(),
+                           children_evidence=children_evidence.strip(),
+                           stop_evidence_json=canonical(readback),
+                           write_state="stopped", detail=detail, updated_at=utcnow())
+            stop_rcp_id = f"STOP-{digest({'task': task_id, 'role': role, 'attempt': no, 'kind': 'stop_confirm'})[:16]}"
+            stop_receipt = {
+                "receipt_id": stop_rcp_id, "task_id": task_id, "role": role,
+                "attempt_no": str(no), "kind": "stop_confirm",
+                "payload_sha256": digest(readback), "state": "accepted",
+                "detail": detail[:500],
+                "refs": canonical({
+                    "bindingGeneration": frozen_gen,
+                    "hostEventId": host_event,
+                    "childrenEventId": child_event,
+                    "readbackEventId": read_event,
+                }),
+                "assertions_json": "[]", "evidence_json": "[]", "artifacts_json": "[]",
+                "content_sha256": digest(readback), "run_no": "", "handback_id": "",
+                "source": self.source, "created_at": utcnow(),
+            }
+            def _stop_preserve_tx_guard(conn: sqlite3.Connection) -> None:
+                cur_row = conn.execute(
+                    "SELECT binding_generation, stop_state FROM attempts WHERE task_id = ? AND role = ? AND attempt_no = ?",
+                    (task_id, role, str(no)),
+                ).fetchone()
+                if not cur_row or str(cur_row[0] or "0") != frozen_gen:
+                    raise DomainError("stop_evidence_invalid", "事务提交前检测到尝试绑定代次变化，拒绝确认停写", exit_code=EXIT_BLOCKED)
+
+            self._record("attempt.stop_confirmed",
+                         rows={"attempts": attempt, "receipts": stop_receipt},
+                         task_id=task_id, role=role, actor=actor or self.control_role,
+                         check_controller=True, extra_tx=_stop_preserve_tx_guard)
+            return {"ok": True, "applied": True, "duplicate": False,
+                    "attempt": attempt, "branch": branch, "receipt": stop_receipt}
+        attempt.update(state="stopped", stop_state="confirmed", children_stop_state="confirmed",
+                       host_stop_evidence=evidence.strip(),
+                       children_evidence=children_evidence.strip(),
+                       stop_evidence_json=canonical(readback),
+                       write_state="stopped", detail=detail, updated_at=utcnow())
+        branch_row = self._branch_put(task_id, role, status="rework", blocker="",
+                                      pause_state="", pause_reason="", pause_attempt="")
+        rows: dict[str, Any] = {"attempts": attempt, "branches": branch_row}
+        if any(str(branch.get("pause_state") or "") == "pending"
+               or "已暂停派工" in str(branch.get("blocker") or "")
+               for branch in self.store.rows("branches", task_id=task_id)):
+            rows["tasks"] = self._task_put(task_id, blocker="")
+
+        def _stop_tx_guard(conn: sqlite3.Connection) -> None:
+            cur_row = conn.execute(
+                "SELECT binding_generation FROM attempts WHERE task_id = ? AND role = ? AND attempt_no = ?",
+                (task_id, role, str(no)),
+            ).fetchone()
+            if not cur_row or str(cur_row[0] or "0") != frozen_gen:
+                raise DomainError("stop_evidence_invalid", "事务提交前检测到尝试绑定代次变化，拒绝确认停写", exit_code=EXIT_BLOCKED)
+
+        self._record("attempt.stopped", rows=rows,
+                     task_id=task_id, role=role, actor=actor or self.control_role,
+                     check_controller=True, extra_tx=_stop_tx_guard)
+        return {"ok": True, "attempt": attempt, "branch": branch_row}
+
+    # ---- 交回 / 评审 / 验收 ----
+    def _reject_receipt(self, *, task_id: str, role: str, attempt_no: int, rid: str,
+                        payload_sha: str, detail: str, actor: str,
+                        extra_tx: Any = None) -> dict[str, Any]:
+        """拒绝的回执只留档，不推进任何状态，且绝不消耗未用合法证明。"""
+        final_id = rid
+        suffix = 1
+        while self.store.row("receipts", receipt_id=final_id):
+            suffix += 1
+            final_id = f"{rid}-rej{suffix}"
+        receipt = {"receipt_id": final_id, "task_id": task_id, "role": role,
+                   "attempt_no": str(attempt_no), "kind": "handback", "payload_sha256": payload_sha,
+                   "state": "rejected", "detail": detail, "refs": "", "created_at": utcnow()}
+        self._record("handback.rejected", rows={"receipts": receipt}, task_id=task_id,
+                     role=role, actor=actor or self.control_role,
+                     extra_tx=extra_tx, consume_proof=False)
+        return receipt
+
+    def _authorization_records(self, roots: Iterable[str]) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        for item in roots:
+            raw = Path(str(item))
+            try:
+                real = Path(os.path.realpath(raw))
+                stat = os.stat(real)
+            except OSError:
+                records.append({"path": str(raw), "realPath": "", "device": 0, "inode": 0})
+                continue
+            records.append({"path": str(raw), "realPath": str(real),
+                            "device": int(getattr(stat, "st_dev", 0) or 0),
+                            "inode": int(getattr(stat, "st_ino", 0) or 0)})
+        return records
+
+    def _authorization_roots_from_receipt(self, receipt: dict[str, Any]) -> tuple[list[str], str]:
+        try:
+            records = json.loads(receipt.get("refs") or "{}").get("authorizationRoots") or []
+        except ValueError:
+            records = []
+        if not records:
+            return [], ""
+        paths: list[str] = []
+        for record in records:
+            if not isinstance(record, dict):
+                return [], "授权根记录格式异常"
+            real = str(record.get("realPath") or "")
+            path = str(record.get("path") or "")
+            try:
+                stat = os.stat(real)
+            except OSError:
+                return [], "授权根已不可读取"
+            if int(getattr(stat, "st_dev", 0) or 0) != int(record.get("device") or 0) \
+                    or int(getattr(stat, "st_ino", 0) or 0) != int(record.get("inode") or 0):
+                return [], "授权根本身已变化"
+            paths.append(real)
+            if path:
+                try:
+                    if os.path.realpath(path) != real:
+                        return [], "授权根指向已变化"
+                except OSError:
+                    return [], "授权根路径无法解析"
+        return paths, ""
+
+    def _normalize_assertions(self, assertions: list[Any],
+                              roots: Iterable[str] | None = None) -> list[Any]:
+        normalized: list[Any] = []
+        for assertion in assertions:
+            if not isinstance(assertion, dict):
+                normalized.append(assertion)
+                continue
+            item = dict(assertion)
+            ev_list = item.get("evidence")
+            if isinstance(ev_list, list):
+                normalized_ev: list[Any] = []
+                for ev in ev_list:
+                    if not isinstance(ev, dict):
+                        normalized_ev.append(ev)
+                        continue
+                    entry = dict(ev)
+                    path_value = str(entry.get("path") or "").strip()
+                    if path_value:
+                        resolved, error = self._resolve_authorized_path(path_value, roots)
+                        if error or resolved is None:
+                            entry["authorization"] = "denied"
+                        else:
+                            entry["path"] = str(resolved)
+                            entry["authorization"] = "allowed"
+                            computed, digest_error = safe_file_digest(resolved)
+                            if digest_error:
+                                entry.setdefault("sha256", "")
+                            else:
+                                claimed = str(entry.get("sha256") or "").strip()
+                                if "sha256" in entry:
+                                    entry["declaredSha256"] = claimed
+                                if "sha256" in entry and not valid_sha256(claimed):
+                                    entry["invalidDigest"] = True
+                                entry["sha256"] = computed
+                                entry["algorithm"] = "sha256"
+                                entry["hashSource"] = "computed"
+                                if claimed and valid_sha256(claimed) and claimed.lower() != computed:
+                                    entry["hashMismatch"] = True
+                    normalized_ev.append(entry)
+                item["evidence"] = normalized_ev
+            normalized.append(item)
+        return normalized
+
+    @staticmethod
+    def _handback_payload_sha(*, task_id: str, role: str, attempt_no: int,
+                              handback_state: str, summary: str, refs: list[Any],
+                              observed: dict[str, Any], assertions: list[Any],
+                              evidence: list[Any], artifacts: list[Any], run_no: int,
+                              message_refs: Iterable[str]) -> str:
+        return digest({"task_id": task_id, "role": role, "attempt_no": int(attempt_no),
+                       "state": handback_state, "summary": summary, "refs": list(refs),
+                       "message_refs": sorted({str(item) for item in message_refs}),
+                       "observed": observed or {}, "assertions": assertions,
+                       "evidence": evidence, "artifacts": artifacts, "run_no": int(run_no)})
+
+    @_serialized
+    def handback(self, *, task_id: str, role: str, attempt_no: int, handback_state: str,
+                 summary: str, refs: Iterable[str] = (), observed_candidate: dict[str, str] | None = None,
+                 assertions: Iterable[Any] = (), evidence: Iterable[Any] = (),
+                 artifacts: Iterable[Any] = (), run_no: int = 0,
+                 message_refs: Iterable[str] = (), receipt_id: str = "",
+                 actor: str | None = None,
+                 authorized_roots: Iterable[str] = (),
+                 expected_binding_generation: str = "") -> dict[str, Any]:
+        actor = actor or role
+        if handback_state not in HAND_BACK_STATE:
+            raise DomainError("bad_handback", f"交回状态只能是 {HAND_BACK_STATE}", exit_code=EXIT_USAGE)
+        refs_list = [str(item) for item in refs]
+        authorization_records = self._authorization_records(authorized_roots)
+        roots_list = [str(record["realPath"]) for record in authorization_records
+                      if record.get("realPath")]
+        assertions_list = self._normalize_assertions(list(assertions), roots_list)
+        evidence_list = list(evidence)
+        artifacts_list = list(artifacts)
+        message_refs_list = [str(item) for item in message_refs]
+        payload_sha = self._handback_payload_sha(
+            task_id=task_id, role=role, attempt_no=int(attempt_no),
+            handback_state=handback_state, summary=summary, refs=refs_list,
+            observed=observed_candidate or {}, assertions=assertions_list,
+            evidence=evidence_list, artifacts=artifacts_list, run_no=int(run_no),
+            message_refs=message_refs_list)
+        rid = receipt_id.strip() or f"R-{payload_sha[:16]}"
+        if actor != role:
+            self._reject_receipt(task_id=task_id, role=role, attempt_no=attempt_no, rid=rid,
+                                 payload_sha=payload_sha, detail="发送身份与分支角色不一致", actor=actor or self.control_role)
+            raise DomainError("actor_mismatch", f"{role} 的交回必须由 {role} 发起")
+        existing = self.store.row("receipts", receipt_id=rid)
+        if existing:
+            if existing["payload_sha256"] != payload_sha:
+                replay_gaps = self._historical_digest_gaps(existing)
+                replay_gaps.extend(self._historical_artifact_gaps(existing))
+                if replay_gaps:
+                    raise DomainError("needs_verification",
+                                      "历史交回已验收，但当前工件/证据待核：" +
+                                      "；".join(replay_gaps),
+                                      exit_code=EXIT_BLOCKED, gaps=replay_gaps)
+                self._reject_receipt(task_id=task_id, role=role, attempt_no=attempt_no,
+                                     rid=f"{rid}-conflict", payload_sha=payload_sha,
+                                     detail="同回执 ID 内容不一致", actor=actor or self.control_role)
+                raise DomainError("receipt_conflict", f"回执 {rid} 已存在且内容不同")
+            if existing["state"] == "accepted":
+                replay_gaps = self._historical_digest_gaps(existing)
+                replay_gaps.extend(self._historical_artifact_gaps(existing))
+                if replay_gaps:
+                    raise DomainError("needs_verification",
+                                      "历史交回已验收，但当前工件/证据待核：" +
+                                      "；".join(replay_gaps),
+                                      exit_code=EXIT_BLOCKED, gaps=replay_gaps)
+            ok_state = existing["state"] == "accepted"
+            return {"ok": ok_state, "applied": False, "duplicate": True,
+                    "code": existing["state"], "receipt": existing}
+        branch = self.branch(task_id, role)
+        skey_hb = str(branch.get("session_key") or role)
+
+        def _hb_tx_guard(conn: sqlite3.Connection) -> None:
+            if expected_binding_generation:
+                self._assert_binding_active_in_tx(conn, skey_hb, expected_binding_generation)
+
+        hb_guard = _hb_tx_guard if expected_binding_generation else None
+        if not self._plan_confirmed(task_id):
+            raise DomainError("plan_unconfirmed", "任务计划尚未确认（或范围已变更待重审），禁止交回",
+                              exit_code=EXIT_BLOCKED)
+        binding_for_excl = self.binding(skey_hb) or {}
+        self._check_exclusive_paths(
+            task_id, role, artifacts_list,
+            str(binding_for_excl.get("workspace") or (roots_list[0] if roots_list else "")),
+        )
+        if int(branch["current_attempt"]) != int(attempt_no):
+            receipt = self._reject_receipt(task_id=task_id, role=role, attempt_no=attempt_no, rid=rid,
+                                           payload_sha=payload_sha,
+                                           detail=f"错轮次：当前 a{branch['current_attempt']}", actor=actor or self.control_role,
+                                           extra_tx=hb_guard)
+            raise DomainError("wrong_attempt",
+                              f"回执轮次 a{attempt_no} 不是当前轮次 a{branch['current_attempt']}",
+                              gaps=[f"已留档：{receipt['receipt_id']}"])
+        attempt = self.attempt(task_id, role, attempt_no)
+        if attempt["state"] not in ("delivered", "claimed"):
+            receipt = self._reject_receipt(task_id=task_id, role=role, attempt_no=attempt_no, rid=rid,
+                                           payload_sha=payload_sha,
+                                           detail=f"迟到回执：a{attempt_no} 状态 {attempt['state']}", actor=actor or self.control_role,
+                                           extra_tx=hb_guard)
+            raise DomainError("stale_attempt", f"a{attempt_no} 当前状态 {attempt['state']}，不接受回执",
+                              gaps=[f"已留档：{receipt['receipt_id']}"])
+        task = self.task(task_id)
+        candidate = json.loads(task["candidate_json"]) if task["candidate_json"] else {}
+        if candidate:
+            mismatches = candidate_mismatches(candidate, observed_candidate or {})
+            if mismatches:
+                detail = "回执候选哈希不符：" + "；".join(mismatches)
+                receipt = self._reject_receipt(task_id=task_id, role=role, attempt_no=attempt_no, rid=rid,
+                                               payload_sha=payload_sha, detail=detail, actor=actor or self.control_role,
+                                               extra_tx=hb_guard)
+                branch_row = self._branch_put(task_id, role, status="blocked", blocker=detail)
+                self._record("branch.blocked", rows={"branches": branch_row}, task_id=task_id,
+                             role=role, actor=actor or self.control_role,
+                             extra_tx=hb_guard, consume_proof=False)
+                raise DomainError("candidate_mismatch", detail, exit_code=EXIT_BLOCKED, gaps=mismatches)
+        quality: list[str] = []
+        if run_no <= 0:
+            quality.append("缺少实际运行轮次")
+        if not assertions_list:
+            quality.append("缺少断言结果")
+        if not evidence_list:
+            quality.append("缺少证据路径或哈希")
+        else:
+            usable = [item for item in evidence_list
+                      if isinstance(item, dict)
+                      and (item.get("path") or item.get("sha256") or item.get("file"))]
+            only_exit_codes = all(
+                isinstance(item, dict) and set(item.keys()) <= {"exit_code", "exitCode", "code"}
+                for item in evidence_list
+            )
+            if only_exit_codes:
+                quality.append("仅有退出码，不能作为证据")
+            elif not usable:
+                quality.append("证据缺少路径或哈希")
+        for item in evidence_list:
+            if not isinstance(item, dict):
+                quality.append("证据条目必须是对象")
+                continue
+            if set(item) - {"path", "sha256", "value", "name", "file", "algorithm",
+                            "hashSource", "authorization"}:
+                quality.append("证据条目含未声明字段")
+                continue
+            if "name" in item and not isinstance(item.get("name"), str):
+                quality.append("证据 name 必须是字符串")
+                continue
+            if isinstance(item.get("value"), (dict, list)):
+                quality.append("证据 value 必须是标量")
+                continue
+            path_value = str(item.get("path") or "").strip()
+            if "sha256" in item:
+                raw_digest = item.get("sha256")
+                if (not isinstance(raw_digest, str)
+                        or not valid_sha256(raw_digest.strip())):
+                    quality.append("证据 sha256 必须是非空 64 位十六进制")
+                    continue
+            claimed = str(item.get("sha256") or "").strip()
+            if not path_value:
+                quality.append("证据缺少路径，无法核对实际内容")
+                continue
+            path, path_error = self._resolve_authorized_path(path_value, roots_list)
+            if path_error:
+                quality.append(f"证据路径未授权（{path_error}）：{path_value}")
+                continue
+            actual, error = safe_file_digest(path)
+            if error:
+                quality.append(f"证据文件不可读（{error}）：{path_value}")
+            elif claimed:
+                if claimed.lower() != actual:
+                    quality.append(f"证据哈希不匹配：{path_value}")
+        for item in assertions_list:
+            if not isinstance(item, dict):
+                quality.append("断言条目必须是对象")
+                continue
+            raw_name = item.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                quality.append("断言 name 必须是字符串且非空")
+                name = ""
+            else:
+                name = raw_name.strip()
+            if not isinstance(item.get("passed"), bool):
+                quality.append(f"断言 {name or '未命名'} 的 passed 必须是布尔值")
+            elif item["passed"] is False:
+                quality.append(f"断言未通过：{name or '未命名断言'}")
+            assertion_evidence = item.get("evidence")
+            if assertion_evidence is not None:
+                if not isinstance(assertion_evidence, list) or not assertion_evidence:
+                    quality.append(f"断言 {name or '未命名'} 的 evidence 必须是非空数组")
+                else:
+                    for ev in assertion_evidence:
+                        if not isinstance(ev, dict) or set(ev) - {"path", "sha256", "value",
+                                                                  "algorithm", "hashSource",
+                                                                  "authorization", "hashMismatch", "invalidDigest",
+                                                                "declaredSha256"}:
+                            quality.append(f"断言 {name or '未命名'} 的 evidence 成员非法")
+                            break
+                        if not (ev.get("path") or ev.get("sha256") or ev.get("value")):
+                            quality.append(f"断言 {name or '未命名'} 的 evidence 缺少可核字段")
+                            break
+                        value = ev.get("value")
+                        if value is not None and isinstance(value, (dict, list)):
+                            quality.append(f"断言 {name or '未命名'} 的 evidence value 必须是标量")
+                            break
+                        if ev.get("invalidDigest") or ev.get("hashMismatch"):
+                            quality.append(f"断言 {name or '未命名'} 的 evidence 声明摘要与实际内容不一致")
+                            break
+                        if "sha256" in ev:
+                            claimed_digest = ev.get("sha256")
+                            if (not isinstance(claimed_digest, str)
+                                    or not valid_sha256(claimed_digest.strip())):
+                                quality.append(f"断言 {name or '未命名'} 的 evidence 摘要格式无效")
+                                break
+                        if ev.get("path"):
+                            ev_path, ev_error = self._resolve_authorized_path(
+                                str(ev["path"]), roots_list)
+                            if ev_error:
+                                quality.append(f"断言证据路径未授权：{ev['path']}")
+                            else:
+                                actual, err = safe_file_digest(ev_path)
+                                claimed = str(ev.get("sha256") or "")
+                                if err:
+                                    quality.append(f"断言证据不可读：{ev['path']}")
+                                elif claimed and (not valid_sha256(claimed)
+                                                  or claimed.lower() != actual):
+                                    quality.append(f"断言证据哈希不匹配：{ev['path']}")
+        if branch.get("write_scope") not in ("", "scope:merge", "scope:branch",
+                                              "scope:readonly", "scope:evidence", "scope:demo"):
+            quality.append(f"未知 write_scope：{branch.get('write_scope')}")
+        if branch.get("write_scope") == "scope:evidence" and artifacts_list:
+            quality.append("证据核对职责（scope:evidence）不允许提交写工件")
+        if branch.get("write_scope") == "scope:readonly" and (artifacts_list or any(
+                isinstance(item, dict) and item.get("path") for item in evidence_list)):
+            quality.append("只读职责（scope:readonly）不允许提交写工件/证据文件")
+        if artifacts_list:
+            for item in artifacts_list:
+                if not isinstance(item, dict):
+                    quality.append("工件条目必须是对象")
+                    continue
+                if set(item) - {"id", "name", "path", "sha256", "value", "algorithm",
+                                "hashSource", "authorization"}:
+                    quality.append("工件条目含未声明字段")
+                    continue
+                if not isinstance(item.get("name", ""), str):
+                    quality.append("工件 name 必须是字符串")
+                    continue
+                if isinstance(item.get("value"), (dict, list)):
+                    quality.append("工件 value 必须是标量")
+                    continue
+                if "sha256" in item:
+                    raw_digest = item.get("sha256")
+                    if (not isinstance(raw_digest, str)
+                            or not valid_sha256(raw_digest.strip())):
+                        quality.append(f"工件 sha256 必须是非空 64 位十六进制：{item.get('name', '工件')}")
+                        continue
+                claimed = str(item.get("sha256") or "").strip()
+                path_value = str(item.get("path") or "").strip()
+                name = str(item.get("name") or path_value or "工件")
+                if not path_value:
+                    quality.append(f"工件缺少路径，无法实算哈希：{name}")
+                    continue
+                path, path_error = self._resolve_authorized_path(path_value, roots_list)
+                if path_error:
+                    quality.append(f"工件路径未授权（{path_error}）：{name}")
+                    continue
+                actual, error = safe_file_digest(path)
+                if error:
+                    quality.append(f"工件文件不可读（{error}）：{name}")
+                else:
+                    if not claimed:
+                        pass  # 路径可读时由归一化步骤实算并落库 sha256
+                    elif not valid_sha256(claimed):
+                        quality.append(f"工件 sha256 格式不合法：{name}")
+                    elif claimed.lower() != actual:
+                        quality.append(f"工件哈希不匹配：{name}")
+        elif candidate:
+            quality.append("缺少工件哈希（冻结候选任务）")
+        # 保存本次交回绑定的实算摘要；路径可读即计算并落库，不能只留路径。
+        normalized_evidence: list[dict[str, Any]] = []
+        for item in evidence_list:
+            entry = dict(item) if isinstance(item, dict) else {"value": item}
+            path_value = str(entry.get("path") or "").strip()
+            if path_value:
+                resolved, path_error = self._resolve_authorized_path(path_value, roots_list)
+                if path_error or resolved is None:
+                    quality.append(f"证据路径未授权（{path_error}）：{path_value}")
+                    entry["authorization"] = "denied"
+                else:
+                    entry["path"] = str(resolved)
+                    entry["authorization"] = "allowed"
+                    computed, error = safe_file_digest(resolved)
+                    if error:
+                        quality.append(f"证据不可读（{error}）：{path_value}")
+                    else:
+                        entry["sha256"] = computed
+                        entry["algorithm"] = "sha256"
+                        entry["hashSource"] = "computed"
+            normalized_evidence.append(entry)
+        normalized_artifacts: list[dict[str, Any]] = []
+        for index, item in enumerate(artifacts_list):
+            entry = dict(item) if isinstance(item, dict) else {"value": item}
+            path_value = str(entry.get("path") or "").strip()
+            entry.setdefault("id", str(entry.get("name") or f"a{index + 1}"))
+            if path_value:
+                resolved, path_error = self._resolve_authorized_path(path_value, roots_list)
+                if path_error or resolved is None:
+                    quality.append(f"工件路径未授权（{path_error}）：{path_value}")
+                    entry["authorization"] = "denied"
+                else:
+                    entry["path"] = str(resolved)
+                    entry["authorization"] = "allowed"
+                    computed, error = safe_file_digest(resolved)
+                    if error:
+                        quality.append(f"工件不可读（{error}）：{path_value}")
+                    else:
+                        entry.setdefault("sha256", computed)
+                        entry["algorithm"] = "sha256"
+                        entry["hashSource"] = "computed"
+            normalized_artifacts.append(entry)
+        bound_messages: list[str] = []
+        for msg in message_refs_list:
+            message = self.store.row("messages", msg_id=str(msg))
+            if not message or message["task_id"] != task_id:
+                raise DomainError("message_not_found", f"交回绑定的消息不存在：{msg}",
+                                  exit_code=EXIT_USAGE)
+            if message["to_role"] != role:
+                raise DomainError("message_binding_mismatch",
+                                  f"消息 {msg} 的接收方不是 {role}", exit_code=EXIT_USAGE)
+            if str(message["attempt_no"]) != str(attempt_no):
+                raise DomainError("message_binding_mismatch",
+                                  f"消息 {msg} 绑定 a{message['attempt_no']}，不是 a{attempt_no}",
+                                  exit_code=EXIT_USAGE)
+            if message["state"] != "delivered" or not message.get("receipt_id"):
+                raise DomainError("message_not_delivered",
+                                  f"消息 {msg} 未确认送达，不能作为交回绑定",
+                                  exit_code=EXIT_BLOCKED)
+            msg_receipt = self.store.row("message_receipts",
+                                         receipt_id=message["receipt_id"]) or {}
+            if (msg_receipt.get("message_id") != msg
+                    or msg_receipt.get("host") != message["target_host"]
+                    or msg_receipt.get("session_id") != message["target_session_id"]):
+                raise DomainError("message_binding_mismatch",
+                                  f"消息 {msg} 的送达回执归属不匹配", exit_code=EXIT_BLOCKED)
+            bound_messages.append(str(msg))
+        refs_payload = {"refs": refs_list, "messageIds": bound_messages,
+                        "authorizationRoots": authorization_records}
+        content_sha = digest({"evidence": normalized_evidence,
+                              "artifacts": normalized_artifacts,
+                              "assertions": assertions_list, "refs": refs_payload})
+        if quality:
+            detail = "待核：" + "；".join(quality)
+            receipt = {"receipt_id": rid, "task_id": task_id, "role": role,
+                       "attempt_no": str(attempt_no), "kind": "handback",
+                       "payload_sha256": payload_sha, "state": "needs_verification",
+                       "detail": detail, "refs": canonical(refs_payload),
+                       "assertions_json": canonical(assertions_list),
+                       "evidence_json": canonical(normalized_evidence),
+                       "artifacts_json": canonical(normalized_artifacts),
+                       "content_sha256": content_sha,
+                       "run_no": str(run_no), "handback_id": rid, "source": self.source,
+                       "created_at": utcnow()}
+            branch_row = self._branch_put(task_id, role, status="blocked", blocker=detail)
+            self._record("handback.needs_verification",
+                         rows={"receipts": receipt, "branches": branch_row},
+                         task_id=task_id, role=role, actor=actor or self.control_role,
+                         extra_tx=hb_guard, consume_proof=False)
+            raise DomainError("needs_verification", detail, exit_code=EXIT_BLOCKED, gaps=quality)
+        receipt = {"receipt_id": rid, "task_id": task_id, "role": role, "attempt_no": str(attempt_no),
+                   "kind": "handback", "payload_sha256": payload_sha, "state": "accepted",
+                   "detail": summary[:500], "refs": canonical(refs_payload),
+                   "assertions_json": canonical(assertions_list),
+                   "evidence_json": canonical(normalized_evidence),
+                   "artifacts_json": canonical(normalized_artifacts),
+                   "content_sha256": content_sha,
+                   "run_no": str(run_no), "handback_id": rid, "source": self.source,
+                   "created_at": utcnow()}
+        attempt.update(state="handed_back", detail=f"交回：{handback_state}", updated_at=utcnow())
+        branch_row = self._branch_put(task_id, role, status="handed_back",
+                                      handback_state=handback_state, blocker="")
+        task_row = self._task_status_after(task_id, "collecting")
+
+        self._record("handback.received",
+                     rows={"receipts": receipt, "attempts": attempt, "branches": branch_row, "tasks": task_row},
+                     task_id=task_id, role=role, actor=actor or self.control_role,
+                     extra_tx=hb_guard)
+        return {"ok": True, "applied": True, "receipt": receipt}
+
+
+    def _historical_artifact_gaps(self, receipt: dict[str, Any]) -> list[str]:
+        """历史验收后当前文件字节漂移/不可读，重复终验必须待核。"""
+        gaps: list[str] = []
+        sections: list[tuple[str, list[Any]]] = []
+        for key in ("evidence_json", "artifacts_json"):
+            try:
+                value = json.loads(receipt.get(key) or "[]")
+            except ValueError:
+                gaps.append(f"历史{key}不可解析")
+                continue
+            if not isinstance(value, list):
+                gaps.append(f"历史{key}不是数组")
+                continue
+            sections.append((key, value))
+        try:
+            assertions = json.loads(receipt.get("assertions_json") or "[]")
+        except ValueError:
+            gaps.append("历史assertions_json不可解析")
+            assertions = []
+        for assertion in assertions if isinstance(assertions, list) else []:
+            if isinstance(assertion, dict) and isinstance(assertion.get("evidence"), list):
+                sections.append(("assertions.evidence", assertion["evidence"]))
+        for section, items in sections:
+            for item in items:
+                if not isinstance(item, dict):
+                    gaps.append(f"{section}条目格式异常")
+                    continue
+                if item.get("hashMismatch") is True:
+                    gaps.append(f"{section}历史摘要冲突")
+                    continue
+                path = str(item.get("path") or "")
+                digest = str(item.get("sha256") or "")
+                if not path:
+                    continue
+                try:
+                    data = Path(path).read_bytes()
+                except OSError:
+                    gaps.append(f"{section}文件不可读：{Path(path).name}")
+                    continue
+                if not valid_sha256(digest) or hashlib.sha256(data).hexdigest() != digest.lower():
+                    gaps.append(f"{section}文件字节已变化：{Path(path).name}")
+        return gaps
+
+    def _historical_digest_gaps(self, receipt: dict[str, Any]) -> list[str]:
+        """历史已接受的交回若摘要为空/null/非法，必须待核，不能沿用验收。"""
+        gaps: list[str] = []
+        content = str(receipt.get("content_sha256") or "")
+        if not valid_sha256(content):
+            gaps.append("历史交回缺少有效内容摘要")
+        for key in ("evidence_json", "artifacts_json"):
+            try:
+                items = json.loads(receipt.get(key) or "[]")
+            except ValueError:
+                gaps.append(f"历史交回 {key} 无法解析")
+                continue
+            for index, item in enumerate(items if isinstance(items, list) else []):
+                if not isinstance(item, dict):
+                    gaps.append(f"历史交回 {key}[{index}] 格式不合法")
+                    continue
+                if item.get("hashMismatch"):
+                    gaps.append(f"历史交回 {key}[{index}] 声明摘要与实际内容不一致")
+                if "sha256" in item and not valid_sha256(str(item.get("sha256") or "")):
+                    gaps.append(f"历史交回 {key}[{index}] 摘要为空/null/非法")
+        try:
+            assertions = json.loads(receipt.get("assertions_json") or "[]")
+        except ValueError:
+            gaps.append("历史交回断言无法解析")
+        else:
+            for assertion in assertions if isinstance(assertions, list) else []:
+                if not isinstance(assertion, dict):
+                    continue
+                for ev in assertion.get("evidence") or []:
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("hashMismatch"):
+                        gaps.append("历史交回嵌套证据声明摘要与实际内容不一致")
+                    if "sha256" in ev and not valid_sha256(str(ev.get("sha256") or "")):
+                        gaps.append("历史交回嵌套证据摘要为空/null/非法")
+                        break
+        return gaps
+
+    def _attempt_receipt(self, task_id: str, role: str, attempt_no: int, kind: str,
+                         state: str | None = None) -> dict[str, Any] | None:
+        rows = [row for row in self.store.rows("receipts", task_id=task_id, role=role)
+                if row.get("kind") == kind
+                and str(row.get("attempt_no")) == str(attempt_no)
+                and (state is None or row.get("state") == state)]
+        return max(rows, key=lambda row: (row.get("created_at", ""), row.get("receipt_id", ""))) \
+            if rows else None
+
+    def _latest_receipt(self, task_id: str, role: str, kind: str, state: str | None = None) -> dict[str, Any] | None:
+        rows = [r for r in self.store.rows("receipts", task_id=task_id, role=role)
+                if r["kind"] == kind and (state is None or r["state"] == state)]
+        rows.sort(key=lambda item: item["created_at"])
+        return rows[-1] if rows else None
+
+    @_state_locked
+    @_serialized
+    def review(self, *, task_id: str, role: str, decision: str, note: str = "",
+               attempt_no: int | None = None, handback_id: str = "",
+               receipt_id: str = "", actor: str | None = None) -> dict[str, Any]:
+        actor = self._resolve_controller_actor(actor, "评审/验收", task_id=task_id)
+        if not self._plan_confirmed(task_id):
+            raise DomainError("plan_unconfirmed", "任务计划尚未确认（或范围已变更待重审），禁止评审",
+                              exit_code=EXIT_BLOCKED)
+        if decision not in ("accept", "reject"):
+            raise DomainError("bad_review", "decision 只能是 accept 或 reject", exit_code=EXIT_USAGE)
+        if attempt_no is None or not str(handback_id).strip():
+            raise DomainError("review_binding_required",
+                              "评审必须指定实际看过的尝试号（--attempt）和交回回执（--handback-id）",
+                              exit_code=EXIT_USAGE)
+        branch = self.branch(task_id, role)
+        if int(attempt_no) != int(branch["current_attempt"] or 0):
+            raise DomainError("stale_attempt",
+                              f"评审轮次 a{attempt_no} 不是当前轮次 a{branch['current_attempt']}")
+        if self.task(task_id)["status"] not in ("accepted", "cancelled"):
+            attempt = self.attempt(task_id, role, int(attempt_no))
+            binding = self.binding(branch.get("session_key") or role) or {}
+            if not self._same_attempt_target(attempt, binding):
+                raise DomainError("rebound_requires_new_attempt", "当前绑定已变化，旧评审只留档",
+                                  exit_code=EXIT_BLOCKED)
+        # 幂等检查先于状态检查：同回执重试应返回 duplicate，而不是把成功误判为失败。
+        payload = {"task_id": task_id, "role": role, "decision": decision, "note": note,
+                   "attempt_no": int(attempt_no), "handback_id": str(handback_id).strip()}
+        payload_sha = digest(payload)
+        rid = receipt_id.strip() or f"V-{payload_sha[:16]}"
+        existing = self.store.row("receipts", receipt_id=rid)
+        if existing:
+            if existing["payload_sha256"] != payload_sha:
+                self._reject_receipt(task_id=task_id, role=role,
+                                     attempt_no=int(attempt_no),
+                                     rid=f"{rid}-conflict", payload_sha=payload_sha,
+                                     detail="同评审回执 ID 内容不一致", actor=actor or self.control_role)
+                raise DomainError("receipt_conflict", f"评审回执 {rid} 已存在且内容不同")
+            ok_state = existing["state"] == "accepted"
+            if ok_state and decision == "accept":
+                handback = self._latest_receipt(task_id, role, "handback", "accepted")
+                if handback:
+                    gaps = self._historical_digest_gaps(handback)
+                    gaps.extend(self._historical_artifact_gaps(handback))
+                    if gaps:
+                        raise DomainError("needs_verification",
+                                          "历史交回摘要待核，不能确认评审：" + "；".join(gaps),
+                                          exit_code=EXIT_BLOCKED, gaps=gaps)
+            return {"ok": ok_state, "applied": False, "duplicate": True,
+                    "code": existing["state"], "receipt": existing}
+        if branch["status"] != "handed_back":
+            raise DomainError("not_awaiting_review",
+                              f"{role} 分支状态 {branch['status']}，不在待评审状态")
+        if branch.get("handback_state") != "final":
+            raise DomainError("handback_not_final",
+                              f"{role} 交回状态 {branch.get('handback_state') or '未记录'}，"
+                              "只有最终交回可评审")
+        latest_handback = self._latest_receipt(task_id, role, "handback", "accepted")
+        if (not latest_handback or latest_handback["attempt_no"] != branch["current_attempt"]
+                or latest_handback["receipt_id"] != str(handback_id).strip()):
+            raise DomainError("handback_mismatch",
+                              f"{role} 指定的交回 {handback_id} 不是当前轮次最近一次交回，拒绝评审")
+        historical = self._historical_digest_gaps(latest_handback)
+        if historical:
+            raise DomainError("needs_verification",
+                              f"{role} 历史交回摘要待核：" + "；".join(historical),
+                              exit_code=EXIT_BLOCKED, gaps=historical)
+        drift = self._artifact_drift(task_id, role, int(attempt_no), str(handback_id).strip())
+        if drift:
+            stale = {"receipt_id": rid, "task_id": task_id, "role": role,
+                     "attempt_no": str(attempt_no), "kind": "review",
+                     "payload_sha256": payload_sha, "state": "rejected",
+                     "detail": "工件漂移，评审失效：" + "；".join(drift),
+                     "refs": "", "assertions_json": "", "evidence_json": "",
+                     "artifacts_json": "", "content_sha256": "", "run_no": "",
+                     "handback_id": str(handback_id).strip(), "source": self.source,
+                     "created_at": utcnow()}
+            branch_row = self._branch_put(task_id, role, status="rework",
+                                          review_state="rejected",
+                                          blocker="工件内容变化，需重新交回")
+            task_row = self._task_status_after(task_id, "collecting")
+            self._record("review.artifact_drift",
+                         rows={"receipts": stale, "branches": branch_row, "tasks": task_row},
+                         task_id=task_id, role=role, actor=actor or self.control_role,
+                         check_controller=True)
+            raise DomainError("artifact_drift", "工件内容变化，评审依据失效",
+                              exit_code=EXIT_BLOCKED, gaps=drift)
+        state = "accepted" if decision == "accept" else "rejected"
+        receipt = {"receipt_id": rid, "task_id": task_id, "role": role,
+                   "attempt_no": str(branch["current_attempt"]), "kind": "review",
+                   "payload_sha256": payload_sha, "state": state, "detail": note[:500],
+                   "refs": "", "assertions_json": "", "evidence_json": "", "artifacts_json": "",
+                   "run_no": "", "handback_id": str(handback_id).strip(), "source": self.source,
+                   "created_at": utcnow()}
+        if decision == "accept":
+            branch_row = self._branch_put(task_id, role, status="reviewed", review_state="accepted", blocker="")
+        else:
+            branch_row = self._branch_put(task_id, role, status="rework", review_state="rejected",
+                                          blocker=note or "评审未通过，等待返工")
+        task_row = self._task_status_after(task_id, "collecting")
+        self._record("review.recorded", rows={"receipts": receipt, "branches": branch_row, "tasks": task_row},
+                     task_id=task_id, role=role, actor=actor or self.control_role,
+                     check_controller=True)
+        return {"ok": True, "applied": True, "receipt": receipt}
+
+    @_serialized
+    def accept_task(self, *, task_id: str, note: str = "", actor: str | None = None,
+                    acceptor_token: str = "",
+                    acceptor_grant: dict[str, Any] | None = None,
+                    pipe_caller_token: Any = None) -> dict[str, Any]:
+        # 最终验收权严格保留由 Codex 独立执行（与轮换派工主控解耦）
+        # 省略 --actor 时继承账本当前主控身份，绝不静默伪装为 codex！
+        live_role, live_gen = self._read_live_control_state()
+        if live_role == "codex" and (self._bound_control_role != "codex" or self._bound_control_gen != live_gen):
+            raise DomainError("controller_stale", "当前实例持有的主控代次已过期，拒绝执行终验", exit_code=EXIT_BLOCKED)
+        eff = live_role if actor is None else str(actor).strip().lower()
+        if eff != "codex":
+            raise DomainError("only_codex", f"只有 Codex 可以执行最终验收合并（当前调用身份：{eff}）")
+        eff_grant = acceptor_grant
+        if eff_grant is None and isinstance(self._active_operation_grant, dict):
+            if str(self._active_operation_grant.get("action") or "").strip() == "accept_task":
+                eff_grant = self._active_operation_grant
+        # 无论当前主控是 Codex 还是 Antigravity，真实模式、轮换主控或已配置独立终验信任根时，
+        # 均强制核验独立 acceptor_trust_root（与通用 bindings.manifest_hash 彻底分权）。
+        with self.store.connect() as conn_check:
+            self._verify_acceptor_trust_root_in_tx(
+                conn_check, live_role=live_role, live_gen=live_gen,
+                acceptor_token=acceptor_token,
+                acceptor_grant=eff_grant, task_id=task_id, consume_nonce=False,
+                pipe_caller_token=pipe_caller_token,
+            )
+        if live_role != "codex" or self.source == "real":
+            codex_binding = self.binding("codex") or {}
+            err_code = "codex_identity_unverified" if live_role != "codex" else "only_codex"
+            if (not codex_binding
+                    or codex_binding.get("transport") != "self"
+                    or str(codex_binding.get("revoked_at") or "").strip()):
+                raise DomainError(err_code, "最终验收要求有效且未撤销的 Codex self 绑定", exit_code=EXIT_BLOCKED)
+            exp = parse_timestamp(str(codex_binding.get("valid_until") or ""))
+            if exp is not None and datetime.now(timezone.utc) > exp:
+                raise DomainError(err_code, "Codex 绑定已过期，拒绝最终验收", exit_code=EXIT_BLOCKED)
+        if not self._plan_confirmed(task_id):
+            raise DomainError("plan_unconfirmed", "任务计划尚未确认（或范围已变更待重审），禁止最终验收",
+                              exit_code=EXIT_BLOCKED)
+        actor = eff
+        task = self.task(task_id)
+        if task["acceptance_state"] == "accepted":
+            accepted_gaps: list[str] = []
+            for branch in self.store.rows("branches", task_id=task_id):
+                handback = self._latest_receipt(task_id, branch["role"], "handback", "accepted")
+                if handback:
+                    accepted_gaps.extend(self._historical_digest_gaps(handback))
+                    accepted_gaps.extend(self._historical_artifact_gaps(handback))
+            if accepted_gaps:
+                raise DomainError("needs_verification",
+                                  "历史交回摘要待核，不能确认已接受：" + "；".join(accepted_gaps),
+                                  exit_code=EXIT_BLOCKED, gaps=accepted_gaps)
+            return {"ok": True, "applied": False, "duplicate": True, "task": task}
+        if self._cancel_locked(task):
+            raise DomainError("task_closed", "取消中的任务不能验收", exit_code=EXIT_BLOCKED)
+        seen_accept_identities: set[tuple[str, str]] = set()
+        for entry in self.plan(task_id):
+            bound = self.binding(entry["session"]) or {}
+            if not bound.get("host") or not bound.get("session_id"):
+                continue
+            ident = canonical_identity(bound["host"], bound["session_id"])
+            if ident in seen_accept_identities:
+                raise DomainError("bad_plan", "验收时发现两条分支指向同一宿主/会话身份",
+                                  exit_code=EXIT_BLOCKED)
+            seen_accept_identities.add(ident)
+        historical_gaps: list[str] = []
+        for branch in self.store.rows("branches", task_id=task_id):
+            handback = self._latest_receipt(task_id, branch["role"], "handback", "accepted")
+            if handback:
+                historical_gaps.extend(self._historical_digest_gaps(handback))
+        if historical_gaps:
+            raise DomainError("needs_verification",
+                              "历史交回摘要待核，不能最终验收：" + "；".join(historical_gaps),
+                              exit_code=EXIT_BLOCKED, gaps=historical_gaps)
+        drift: list[str] = []
+        for branch in self.store.rows("branches", task_id=task_id):
+            review_receipt = self._latest_receipt(task_id, branch["role"], "review", "accepted")
+            if not review_receipt:
+                continue
+            drift.extend(self._artifact_drift(task_id, branch["role"],
+                                              int(review_receipt["attempt_no"]),
+                                              str(review_receipt.get("handback_id") or "")))
+        if drift:
+            superseded = []
+            reset_branches = []
+            for branch in self.store.rows("branches", task_id=task_id):
+                review_receipt = self._latest_receipt(task_id, branch["role"], "review", "accepted")
+                if not review_receipt:
+                    continue
+                stale = dict(review_receipt)
+                stale.update(state="superseded", detail="最终验收前工件漂移，评审失效",
+                             updated_at=utcnow())
+                superseded.append(stale)
+                reset_branches.append(self._branch_put(
+                    task_id, branch["role"], status="rework", review_state="pending",
+                    handback_state="", blocker="工件内容变化，需重新交回"))
+            row = self._task_put(task_id, acceptance_state="pending", accepted_at="",
+                                 status="collecting", blocker="工件漂移，验收依据失效")
+            def _drift_tx_guard(conn: sqlite3.Connection) -> None:
+                self._ensure_control_tables(conn)
+                got_ctrl = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
+                tx_live_role = str(got_ctrl[0]).strip().lower() if got_ctrl else live_role
+                tx_live_gen = int(got_ctrl[1]) if got_ctrl else live_gen
+                self._verify_acceptor_trust_root_in_tx(
+                    conn, live_role=tx_live_role, live_gen=tx_live_gen,
+                    acceptor_token=acceptor_token,
+                    acceptor_grant=eff_grant, task_id=task_id, consume_nonce=False,
+                    pipe_caller_token=pipe_caller_token,
+                )
+
+            self._record("task.artifact_drift",
+                         rows={"receipts": superseded, "tasks": row,
+                               "branches": reset_branches},
+                         task_id=task_id, actor=actor or self.control_role,
+                         extra_tx=_drift_tx_guard)
+            raise DomainError("artifact_drift", "最终验收前工件内容变化，旧评审失效",
+                              exit_code=EXIT_BLOCKED, gaps=drift)
+        if self._cancel_locked(task):
+            raise DomainError("task_closed", "取消中的任务不能验收", exit_code=EXIT_BLOCKED)
+        branches = self.store.rows("branches", task_id=task_id)
+        gaps = [f"{b['role']} 评审={b['review_state']}" for b in branches if b["review_state"] != "accepted"]
+        for branch in branches:
+            role = branch["role"]
+            if branch["status"] != "reviewed":
+                gaps.append(f"{role} 当前状态 {branch['status']}，不是已评审")
+            review_receipt = self._latest_receipt(task_id, role, "review", "accepted")
+            if not review_receipt or review_receipt["attempt_no"] != branch["current_attempt"]:
+                gaps.append(f"{role} 评审回执不属于当前轮次 a{branch['current_attempt']}")
+            attempt = self.attempt(task_id, role, int(branch["current_attempt"] or 0)) \
+                if int(branch["current_attempt"] or 0) > 0 else None
+            if not attempt or attempt["state"] != "handed_back":
+                gaps.append(f"{role} 当前轮次未处于已交回状态")
+            if branch["status"] == "blocked":
+                gaps.append(f"{role} 分支阻塞：{branch['blocker']}")
+            if branch.get("handback_state") != "final":
+                gaps.append(f"{role} 交回状态不是最终交回")
+            if attempt:
+                binding = self.binding(branch.get("session_key") or role) or {}
+                if not self._same_attempt_target(attempt, binding):
+                    gaps.append(f"{role} 尝试冻结的宿主/会话与当前绑定不一致，需重新交回")
+        active_messages = [m for m in self.store.rows("messages", task_id=task_id)
+                           if m["state"] in ("queued", "delivering", "unknown")]
+        if active_messages:
+            gaps.append(f"仍有 {len(active_messages)} 条消息未送达/未读回，不能验收")
+        if self.source == "real":
+            for entry in self.plan(task_id):
+                binding = self.binding(entry["session"]) or {}
+                if self._is_controller(entry["participant"]) or (
+                    entry["participant"] == "codex"
+                    and entry["session"] == "codex"
+                    and binding.get("transport") == "self"
+                    and not str(binding.get("revoked_at") or "").strip()
+                ):
+                    continue
+                bridge_binding = binding.get("transport") in ("bridge", "antigravity-wake")
+                if entry["harness"] == "dsh" and binding.get("transport") == "mcp-claim":
+                    branch = self.branch(task_id, entry["participant"])
+                    attempt_no = int(branch["current_attempt"] or 0)
+                    if attempt_no:
+                        attempt = self.attempt(task_id, branch["role"], attempt_no)
+                        bridge_binding = bool(self._native_mcp_dispatch(attempt, binding)
+                                              and self._message_scope(task_id, branch))
+                if not bridge_binding or self.adapters.transport(entry["harness"]) not in ("bridge", "antigravity-wake"):
+                    gaps.append(f"{entry['participant']} 真实来源要求桥接或原生唤醒适配器"
+                                f"（绑定 {binding.get('transport') or '未绑定'}）")
+        if gaps:
+            raise DomainError("branches_not_accepted", "仍有分支未通过评审", gaps=gaps, exit_code=EXIT_BLOCKED)
+        row = self._task_put(task_id, acceptance_state="accepted", status="accepted",
+                             accepted_at=utcnow(), blocker="")
+
+        def _accept_tx_guard(conn: sqlite3.Connection) -> None:
+            self._ensure_control_tables(conn)
+            trow = conn.execute(
+                "SELECT cancel_state, status, acceptance_state FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if trow and (str(trow[0] or "none") != "none" or str(trow[1] or "") in ("cancel_requested", "cancelled")):
+                raise DomainError("task_closed", "事务提交前检测到任务进入取消流程，拒绝终验", exit_code=EXIT_BLOCKED)
+            if trow and str(trow[2] or "") == "accepted":
+                raise DomainError("already_accepted", "事务提交前检测到任务已完成终验，拒绝重复写入", exit_code=EXIT_BLOCKED)
+            prow = conn.execute("SELECT confirmed FROM plan_confirmations WHERE task_id = ?", (task_id,)).fetchone()
+            if prow is not None and not bool(prow[0]):
+                raise DomainError("plan_unconfirmed", "事务提交前检测到任务计划尚未确认，拒绝终验", exit_code=EXIT_BLOCKED)
+            # 同事务实时复核所有分支评审状态、当前尝试冻结目标与绑定一致性，以及无未完结消息
+            tx_branches = conn.execute(
+                "SELECT role, status, review_state, current_attempt, session_key, handback_state "
+                "FROM branches WHERE task_id = ?", (task_id,),
+            ).fetchall()
+            for tb in tx_branches:
+                if str(tb[1] or "") != "reviewed" or str(tb[2] or "") != "accepted" or str(tb[5] or "") != "final":
+                    raise DomainError("branches_not_accepted", f"事务提交前分支 {tb[0]} 状态已变化，拒绝终验", exit_code=EXIT_BLOCKED)
+                att_no_tx = str(tb[3] or "0")
+                ta = conn.execute(
+                    "SELECT state, target_host, target_session_id, binding_generation "
+                    "FROM attempts WHERE task_id = ? AND role = ? AND attempt_no = ?",
+                    (task_id, tb[0], att_no_tx),
+                ).fetchone()
+                if not ta or str(ta[0] or "") != "handed_back":
+                    raise DomainError("branches_not_accepted", f"事务提交前分支 {tb[0]} 尝试非已交回态，拒绝终验", exit_code=EXIT_BLOCKED)
+                skey_tx = str(tb[4] or tb[0])
+                tb_bind = conn.execute(
+                    "SELECT host, session_id, generation, revoked_at FROM bindings WHERE role = ?", (skey_tx,)
+                ).fetchone()
+                if tb_bind:
+                    if (str(ta[1] or "") != str(tb_bind[0] or "")
+                            or str(ta[2] or "") != str(tb_bind[1] or "")
+                            or str(ta[3] or "0") != str(tb_bind[2] or "0")):
+                        raise DomainError("branches_not_accepted", f"事务提交前分支 {tb[0]} 绑定已变更，拒绝终验", exit_code=EXIT_BLOCKED)
+                if self.source == "real":
+                    self._assert_binding_active_in_tx(conn, skey_tx, str(ta[3] or "0"))
+                    reviewed = conn.execute(
+                        "SELECT handback_id FROM receipts WHERE task_id=? AND role=? AND attempt_no=? "
+                        "AND kind='review' AND state='accepted' ORDER BY created_at DESC, receipt_id DESC LIMIT 1",
+                        (task_id, tb[0], att_no_tx),
+                    ).fetchone()
+                    receipt = conn.execute(
+                        "SELECT * FROM receipts WHERE receipt_id=? AND task_id=? AND role=? AND attempt_no=? "
+                        "AND kind='handback' AND state='accepted'",
+                        (reviewed[0] if reviewed else "", task_id, tb[0], att_no_tx),
+                    ).fetchone()
+                    if receipt is None:
+                        raise DomainError("branches_not_accepted", "事务提交前找不到当前评审对应的交回", exit_code=EXIT_BLOCKED)
+                    pinned = dict(receipt)
+                    byte_gaps = self._historical_digest_gaps(pinned) + self._receipt_artifact_drift(tb[0], pinned)
+                    if byte_gaps:
+                        raise DomainError("artifact_drift", "终验提交前复核工件失败",
+                                          exit_code=EXIT_BLOCKED, gaps=byte_gaps)
+            pending_msg = conn.execute(
+                "SELECT count(*) FROM messages WHERE task_id = ? AND state IN ('queued', 'delivering', 'unknown')",
+                (task_id,),
+            ).fetchone()
+            if pending_msg and int(pending_msg[0]) > 0:
+                raise DomainError("branches_not_accepted", "事务提交前存在未完结消息，拒绝终验", exit_code=EXIT_BLOCKED)
+            got_ctrl = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
+            tx_live_role = str(got_ctrl[0]).strip().lower() if got_ctrl else live_role
+            tx_live_gen = int(got_ctrl[1]) if got_ctrl else live_gen
+            self._verify_acceptor_trust_root_in_tx(
+                conn, live_role=tx_live_role, live_gen=tx_live_gen,
+                acceptor_token=acceptor_token,
+                acceptor_grant=eff_grant, task_id=task_id, consume_nonce=True,
+                pipe_caller_token=pipe_caller_token,
+            )
+
+        self._record("task.accepted", rows={"tasks": row}, task_id=task_id, actor=actor or self.control_role,
+                     extra_tx=_accept_tx_guard)
+        return {"ok": True, "applied": True, "task": row}
+
+    # ---- 消息 ----
+    def _message_receipt(self, *, message: dict[str, Any], result: dict[str, Any],
+                         task_id: str, role: str) -> dict[str, Any] | None:
+        """只接受该消息自己的回执：delivery_id / host / session 必须逐项匹配。"""
+        receipt = result.get("receipt")
+        if not isinstance(receipt, dict):
+            return None
+        if str(receipt.get("delivery_id") or "") != str(message["delivery_id"] or ""):
+            return None
+        if str(receipt.get("host") or "") != str(message["target_host"] or ""):
+            return None
+        if str(receipt.get("session_id") or "") != str(message["target_session_id"] or ""):
+            return None
+        return {
+            "receipt_id": str(receipt.get("receipt_id") or f"MR-{message['msg_id']}"),
+            "message_id": message["msg_id"], "task_id": task_id, "role": role,
+            "attempt_no": str(message["attempt_no"]), "host": message["target_host"],
+            "session_id": message["target_session_id"],
+            "delivery_id": message["delivery_id"],
+            "observed_at": str(receipt.get("observed_at") or utcnow()),
+            "evidence_json": canonical(receipt.get("evidence") or {}),
+            "source": self.source,
+        }
+
+    def _apply_message_delivery(self, *, task_id: str, message: dict[str, Any], result: dict[str, Any],
+                                actor: str, extra_tx: Any = None) -> dict[str, Any]:
+        state = str(result.get("state") or "failed")
+        row = dict(message)
+        receipt_row: dict[str, Any] | None = None
+        if state == "delivered":
+            receipt_row = self._message_receipt(message=row, result=result, task_id=task_id,
+                                                role=row["to_role"])
+            if receipt_row:
+                row.update(state="delivered", receipt_id=receipt_row["receipt_id"],
+                           detail=str(result.get("detail") or "已送达"), queued_reason="",
+                           updated_at=utcnow())
+            else:
+                row.update(state="needs_verification", detail="缺少该消息自己的送达回执",
+                           updated_at=utcnow())
+        elif state == "queued":
+            row.update(state="queued", queued_reason=str(result.get("detail") or "宿主忙，已排队"),
+                       detail="", updated_at=utcnow())
+        elif state == "unknown":
+            row.update(state="unknown", detail=str(result.get("detail") or "投递结果未知"),
+                       updated_at=utcnow())
+        else:
+            row.update(state="blocked", detail=str(result.get("detail") or "消息投递失败"),
+                       updated_at=utcnow())
+        rows: dict[str, Any] = {"messages": row}
+        if receipt_row:
+            rows["message_receipts"] = receipt_row
+        self._record("message.delivery", rows=rows, task_id=task_id, role=row["to_role"],
+                     actor=actor or self.control_role, extra_tx=extra_tx)
+        return row
+
+    def send_message(self, *, task_id: str, from_role: str, to_role: str, kind: str, body: str,
+                     refs: Iterable[str] = (), msg_id: str = "", actor: str | None = None,
+                     pull_scopes: tuple[str, str] | None = None,
+                     extra_tx: Any = None) -> dict[str, Any]:
+        actor = actor or from_role
+        if actor != from_role:
+            raise DomainError("actor_mismatch", "消息的发送者与执行身份不一致")
+        participants = self.participants(task_id)
+        if (from_role not in participants or to_role not in participants
+                or from_role == to_role):
+            raise DomainError("bad_route", "发送方/接收方必须是派工单里的两个不同参与者",
+                              exit_code=EXIT_USAGE)
+        if kind not in MESSAGE_KINDS:
+            raise DomainError("bad_kind", f"消息类型只能是 {MESSAGE_KINDS}", exit_code=EXIT_USAGE)
+        if not body.strip():
+            raise DomainError("empty_message", "消息正文不能为空", exit_code=EXIT_USAGE)
+        ref_list = list(refs)
+        reply_refs = [str(ref) for ref in ref_list if str(ref).startswith("reply-to:")]
+        if kind == "answer" and len(reply_refs) != 1:
+            raise DomainError("answer_binding_required",
+                              "answer 必须且只能显式绑定一条原消息 reply-to:<msg_id>",
+                              exit_code=EXIT_USAGE)
+        if len(reply_refs) > 1:
+            raise DomainError("reserved_ref", "一条答复只能绑定一个问题", exit_code=EXIT_USAGE)
+        for ref in reply_refs:
+            original_id = str(ref).split(":", 1)[1]
+            original = self.store.row("messages", msg_id=original_id)
+            if kind != "answer" or not original:
+                raise DomainError("reserved_ref", "reply-to: 只能由 answer 通道绑定已存在消息",
+                                  exit_code=EXIT_USAGE)
+            if original["kind"] == "answer":
+                raise DomainError("cannot_answer_answer", "不能回答一条回答", exit_code=EXIT_USAGE)
+            if original["state"] != "delivered":
+                raise DomainError("message_not_delivered",
+                                  f"消息 {original_id} 尚未确认送达，不能回答",
+                                  exit_code=EXIT_BLOCKED)
+            if (original["task_id"] != task_id or original["to_role"] != from_role
+                    or original["from_role"] != to_role):
+                raise DomainError("bad_route", "回答的发送/接收方与原消息不一致",
+                                  exit_code=EXIT_USAGE)
+            branch = self.branch(task_id, from_role)
+            if str(original["attempt_no"]) != str(branch["current_attempt"]):
+                raise DomainError("stale_message",
+                                  "消息绑定轮次与当前尝试不一致，旧消息只能留档",
+                                  exit_code=EXIT_BLOCKED)
+            binding = self.binding(branch.get("session_key") or from_role) or {}
+            if (original["target_session_id"] != binding.get("session_id")
+                    or original["target_host"] != binding.get("host")):
+                raise DomainError("stale_message",
+                                  "消息目标会话与当前绑定不一致，旧消息只能留档",
+                                  exit_code=EXIT_BLOCKED)
+            for message in self.store.rows("messages", task_id=task_id):
+                if ref in (message["refs"] or ""):
+                    raise DomainError("already_answered",
+                                      f"消息 {original_id} 已被回答", exit_code=EXIT_BLOCKED)
+        payload = {"task_id": task_id, "from": from_role, "to": to_role,
+                   "kind": kind, "body": body, "refs": ref_list}
+        if pull_scopes:
+            payload["scopes"] = pull_scopes
+        payload_sha = digest(payload)
+        mid = msg_id.strip() or f"M-{payload_sha[:16]}"
+        existing = self.store.row("messages", msg_id=mid)
+        if existing:
+            if (existing["body"] != body or existing["to_role"] != to_role
+                    or existing["from_role"] != from_role or existing["kind"] != kind
+                    or existing["task_id"] != task_id or existing["refs"] != canonical(ref_list)):
+                raise DomainError("message_conflict", f"消息 ID {mid} 已存在且内容不同")
+            delivered = existing["state"] == "delivered"
+            return {"ok": delivered, "applied": False, "duplicate": True,
+                    "code": None if delivered else "message_not_delivered",
+                    "message": existing}
+        branch = self.branch(task_id, to_role)
+        attempt_no = int(branch["current_attempt"])
+        harness = branch.get("harness") or to_role
+        session_key = branch.get("session_key") or to_role
+        binding = self.binding(session_key) or {}
+        now = utcnow()
+        delivery_id = f"{task_id}/{to_role}/a{attempt_no}/{mid}"
+        row = {"msg_id": mid, "task_id": task_id, "from_role": from_role, "to_role": to_role,
+               "kind": kind, "body": body, "refs": canonical(ref_list),
+               "target_host": binding.get("host", ""),
+               "target_session_id": binding.get("session_id", ""),
+               "attempt_no": str(attempt_no), "delivery_id": delivery_id, "receipt_id": "",
+               "state": "delivering", "queued_reason": "", "detail": "",
+               "source": self.source, "created_at": now, "updated_at": now}
+        if pull_scopes:
+            # This receipt proves the atomic insertion into the intended inbox.
+            # It is not evidence of a native prompt or Desktop delivery.
+            local = self._message_receipt(
+                message=row, task_id=task_id, role=to_role,
+                result={"receipt": {"delivery_id": delivery_id, "host": row["target_host"],
+                                    "session_id": row["target_session_id"],
+                                    "evidence": {"method": "coordinator-inbox"}}})
+            assert local is not None
+            row.update(from_scope=pull_scopes[0], to_scope=pull_scopes[1],
+                       state="delivered", detail="已进入接收端收件箱",
+                       receipt_id=local["receipt_id"])
+            self._record("message.inbox", rows={"messages": row, "message_receipts": local},
+                         task_id=task_id, role=from_role, actor=actor or self.control_role,
+                         extra_tx=extra_tx)
+            return {"ok": True, "applied": True, "message": row}
+        sender_scope = self._message_scope(task_id, self.branch(task_id, from_role))
+        target_scope = self._message_scope(task_id, branch)
+        if sender_scope and target_scope:
+            row.update(from_scope=canonical(sender_scope), to_scope=canonical(target_scope))
+        target_guard = self._delivery_destination_guard(
+            task_id, to_role, attempt_no, binding, row["target_host"], row["target_session_id"],
+            frozen_scope=row.get("to_scope") or "",
+        )
+
+        def send_guard(conn: sqlite3.Connection) -> None:
+            if extra_tx is not None:
+                extra_tx(conn)
+            if target_guard is not None:
+                target_guard(conn)
+
+        written_guard = send_guard if extra_tx is not None or target_guard is not None else None
+        # 投递前先持久化：崩溃后只能按这条消息自己的 delivery_id 读回，不能重派。
+        self._record("message.created", rows={"messages": row}, task_id=task_id,
+                     role=from_role, actor=actor or self.control_role, extra_tx=written_guard)
+        task_now = self.task(task_id)
+        if self._cancel_locked(task_now):
+            row.update(state="blocked", detail="任务处于取消流程，消息不再投递",
+                       updated_at=utcnow())
+            self._record("message.delivery", rows={"messages": row}, task_id=task_id,
+                         role=to_role, actor="system")
+            return {"ok": False, "code": "cancel_locked", "message": row}
+        attempt_row = self.attempt(task_id, to_role, attempt_no) if attempt_no > 0 else None
+        if attempt_row and not self._same_attempt_target(attempt_row, binding):
+            row.update(state="blocked",
+                       detail="会话已换绑，旧消息只能留档；新目标必须走新尝试",
+                       updated_at=utcnow())
+            self._record("message.delivery", rows={"messages": row}, task_id=task_id,
+                         role=to_role, actor="system")
+            return {"ok": False, "code": "rebound_requires_new_attempt", "message": row}
+        if attempt_no <= 0 or branch["status"] not in ("running", "queued", "claimed"):
+            row.update(state="blocked", detail=f"接收端当前不可投递：{branch['status']}",
+                       updated_at=utcnow())
+            self._record("message.delivery", rows={"messages": row}, task_id=task_id,
+                         role=to_role, actor="system")
+            return {"ok": False, "code": "target_not_ready", "message": row}
+        envelope = {"task_id": task_id, "role": to_role, "attempt_no": attempt_no,
+                    "dispatch_id": f"{task_id}/{to_role}/a{attempt_no}", "kind": "message",
+                    "msg_id": mid, "delivery_id": delivery_id, "from_role": from_role,
+                    "body": body, "refs": list(refs),
+                    "harness": harness, "session_key": session_key,
+                    "host": binding.get("host", ""), "session_id": binding.get("session_id", ""),
+                    "account": binding.get("account", ""), "workspace": binding.get("workspace", ""),
+                    "binding_verified": binding.get("verified", "0"), "source": self.source}
+        self._check_delivery_destination_now(written_guard)
+        result = self.adapters.deliver(harness, session_key, envelope)
+        row = self._apply_message_delivery(task_id=task_id, message=row, result=result,
+                                           actor="system", extra_tx=written_guard)
+        return {"ok": row["state"] == "delivered", "message": row,
+                "code": None if row["state"] == "delivered" else row["state"]}
+
+    @_state_locked
+    @_serialized
+    def verify_message(self, *, task_id: str, msg_id: str, actor: str | None = None) -> dict[str, Any]:
+        self._check_pending_op_guard_now()
+        message = self.store.row("messages", msg_id=msg_id)
+        if not message or message["task_id"] != task_id:
+            raise DomainError("message_not_found", f"消息不存在：{msg_id}")
+        if message["state"] not in ("unknown", "needs_verification", "delivering", "queued"):
+            raise DomainError("not_verifiable", f"消息状态 {message['state']} 不需要读回")
+        branch = self.branch(task_id, message["to_role"])
+        harness = branch.get("harness") or message["to_role"]
+        session_key = branch.get("session_key") or message["to_role"]
+        binding = self.binding(session_key) or {}
+        envelope = {"task_id": task_id, "role": message["to_role"],
+                    "attempt_no": int(message["attempt_no"]),
+                    "dispatch_id": f"{task_id}/{message['to_role']}/a{message['attempt_no']}",
+                    "kind": "message", "msg_id": msg_id,
+                    "delivery_id": message["delivery_id"],
+                    "harness": harness, "session_key": session_key,
+                    "host": message["target_host"], "session_id": message["target_session_id"],
+                    "account": binding.get("account", ""), "workspace": binding.get("workspace", ""),
+                    "binding_verified": binding.get("verified", "0"), "source": self.source}
+        guard = self._delivery_destination_guard(
+            task_id, message["to_role"], int(message["attempt_no"]), binding,
+            message["target_host"], message["target_session_id"], frozen_scope=message.get("to_scope") or "",
+        )
+        self._check_delivery_destination_now(guard)
+        result = self.adapters.verify(harness, session_key, envelope)
+        state = str(result.get("state") or "")
+        updated = dict(message)
+        receipt_row = None
+        if state == "delivered":
+            receipt_row = self._message_receipt(message=updated, result=result, task_id=task_id,
+                                                role=message["to_role"])
+            if receipt_row:
+                updated.update(state="delivered", receipt_id=receipt_row["receipt_id"],
+                               detail="读回确认已送达", updated_at=utcnow())
+            else:
+                raise DomainError("receipt_mismatch", "读回缺少该消息自己的回执", exit_code=EXIT_BLOCKED)
+        elif state == "not_delivered":
+            updated.update(state="failed", detail="读回确认未送达", updated_at=utcnow())
+        else:
+            raise DomainError("verify_inconclusive", f"读回仍无法确认：{result.get('detail', '')}",
+                              exit_code=EXIT_BLOCKED)
+        rows: dict[str, Any] = {"messages": updated}
+        if receipt_row:
+            rows["message_receipts"] = receipt_row
+        self._record("message.verified", rows=rows, task_id=task_id,
+                     role=message["to_role"], actor=actor or self.control_role, extra_tx=guard)
+        return {"ok": True, "state": updated["state"], "message": updated}
+
+    @_state_locked
+    @_serialized
+    def answer_message(self, *, task_id: str, msg_id: str, from_role: str, body: str,
+                       refs: Iterable[str] = (), msg_id_new: str = "", actor: str | None = None,
+                       pull_scopes: tuple[str, str] | None = None,
+                       extra_tx: Any = None) -> dict[str, Any]:
+        self._check_pending_op_guard_now()
+        original = self.store.row("messages", msg_id=msg_id)
+        if not original:
+            raise DomainError("message_not_found", f"消息不存在：{msg_id}")
+        if original["task_id"] != task_id:
+            raise DomainError("task_mismatch", f"消息 {msg_id} 不属于任务 {task_id}")
+        if original["to_role"] != from_role:
+            raise DomainError("actor_mismatch", f"只有接收方 {original['to_role']} 可以回答该消息")
+        if original["kind"] == "answer":
+            raise DomainError("cannot_answer_answer", "不能回答一条回答")
+        if original["state"] != "delivered":
+            raise DomainError("message_not_delivered", f"消息 {msg_id} 尚未确认送达，不能回答")
+        branch = self.branch(task_id, from_role)
+        if str(original["attempt_no"]) != str(branch["current_attempt"]):
+            raise DomainError("stale_message",
+                              f"消息绑定 a{original['attempt_no']}，当前轮次 a{branch['current_attempt']}，"
+                              "旧轮次消息只能留档")
+        binding = self.binding(branch.get("session_key") or from_role) or {}
+        if (original["target_session_id"] != binding.get("session_id")
+                or original["target_host"] != binding.get("host")):
+            raise DomainError("stale_message", "消息目标会话与当前绑定不一致，旧消息只能留档")
+        if pull_scopes and (original.get("from_scope"), original.get("to_scope")) != pull_scopes[::-1]:
+            raise DomainError("stale_message", "答复的原消息不属于双方当前冻结尝试",
+                              exit_code=EXIT_BLOCKED)
+        origin_guard = self._delivery_destination_guard(
+            task_id, from_role, int(original["attempt_no"]), binding,
+            original["target_host"], original["target_session_id"],
+            frozen_scope=original.get("to_scope") or "", allow_controller=True,
+        )
+        self._check_delivery_destination_now(origin_guard)
+
+        def reply_guard(conn: sqlite3.Connection) -> None:
+            if extra_tx is not None:
+                extra_tx(conn)
+            if origin_guard is not None:
+                origin_guard(conn)
+
+        marker = f"reply-to:{msg_id}"
+        existing_answers = [m for m in self.store.rows("messages", task_id=task_id)
+                            if marker in (m["refs"] or "")]
+        for message in existing_answers:
+            if (message["from_role"] == from_role and message["kind"] == "answer"
+                    and message["body"] == body):
+                if pull_scopes and (message.get("from_scope"), message.get("to_scope")) != pull_scopes:
+                    raise DomainError("stale_message", "旧答复只留档", exit_code=EXIT_BLOCKED)
+                return {"ok": message["state"] == "delivered", "applied": False,
+                        "duplicate": True, "reply": message, "original": original}
+        if existing_answers:
+            raise DomainError("already_answered", f"消息 {msg_id} 已被回答")
+        refs_list = [marker] + list(refs)
+        result = self.send_message(task_id=original["task_id"], from_role=from_role,
+                                   to_role=original["from_role"],
+                                   kind="answer", body=body, refs=refs_list, msg_id=msg_id_new,
+                                   actor=actor or from_role, pull_scopes=pull_scopes,
+                                   extra_tx=reply_guard if origin_guard is not None else extra_tx)
+        return {"ok": result.get("ok", False), "reply": result.get("message"), "original": original}
+
+    # ---- 唤醒状态（仅协调器记账；不自动唤醒） ----
+    @_serialized
+    def wake_status(self, task_id: str) -> dict[str, Any]:
+        task = self.task(task_id)
+        rows = []
+        for branch in self.store.rows("branches", task_id=task_id):
+            rows.append({"role": branch["role"],
+                         "state": branch.get("wake_state") or "not_required",
+                         "detail": branch.get("wake_detail") or "",
+                         "attempts": int(branch.get("wake_attempts") or 0),
+                         "harness": branch.get("harness") or ""})
+        return {"ok": True, "task_id": task_id,
+                "states": ("not_required", "pending", "started", "unknown", "blocked"),
+                "required": [row for row in rows if row["state"] != "not_required"],
+                "branches": rows}
+
+    @_serialized
+    def set_wake_state(self, *, task_id: str, role: str, state: str, detail: str = "",
+                       count_attempt: bool = False, actor: str | None = None) -> dict[str, Any]:
+        """Record a wake state without performing a wake. Only controller may write it."""
+        actor = self._resolve_controller_actor(actor, "记录唤醒状态", task_id=task_id)
+        if state not in WAKE_STATES:
+            raise DomainError("bad_wake_state", "未知唤醒状态", exit_code=EXIT_USAGE)
+        branch = self.branch(task_id, role)
+        updates = {"wake_state": state, "wake_detail": detail}
+        if count_attempt:
+            updates["wake_attempts"] = str(int(branch.get("wake_attempts") or 0) + 1)
+        row = self._branch_put(task_id, role, **updates)
+        self._record("wake.state", rows={"branches": row}, task_id=task_id, role=role,
+                     actor=actor or self.control_role, check_controller=True)
+        return {"ok": True, "branch": row}
+
+    # ---- 视图 ----
+    def status(self, task_id: str | None = None) -> dict[str, Any]:
+        task = self.task(task_id) if task_id else (self.store.rows("tasks") or [None])[-1]
+        if not task:
+            return {"ok": True, "task": None, "branches": [], "messages": [], "receipts": []}
+        branches = self.store.rows("branches", task_id=task["task_id"])
+        out = []
+        for branch in branches:
+            attempt = None
+            if int(branch["current_attempt"] or 0) > 0:
+                attempt = self.store.row("attempts", task_id=task["task_id"], role=branch["role"],
+                                         attempt_no=branch["current_attempt"])
+            out.append({
+                "role": branch["role"], "branch_id": branch["branch_id"], "title": branch["title"],
+                "status": branch["status"], "handback": branch["handback_state"] or None,
+                "review": branch["review_state"], "attempt": int(branch["current_attempt"] or 0),
+                "attempt_state": attempt["state"] if attempt else None,
+                "stop_state": attempt["stop_state"] if attempt else None,
+                "children_stop_state": attempt["children_stop_state"] if attempt else None,
+                "harness": branch.get("harness") or "",
+                "session_key": branch.get("session_key") or "",
+                "task_role": branch.get("task_role") or "",
+                "write_scope": branch.get("write_scope") or "",
+                "wake_state": branch.get("wake_state") or "not_required",
+                "wake_detail": branch.get("wake_detail") or "",
+                "wake_attempts": int(branch.get("wake_attempts") or 0),
+                "blocker": branch["blocker"] or None,
+                "target": {"host": attempt["target_host"], "session_id": attempt["target_session_id"]}
+                if attempt else None,
+            })
+        return {
+            "ok": True, "task": task, "branches": out,
+            "messages": self.store.rows("messages", task_id=task["task_id"]),
+            "receipts": self.store.rows("receipts", task_id=task["task_id"]),
+            "candidate": json.loads(task["candidate_json"]) if task["candidate_json"] else {},
+        }
+
+    def collect(self, task_id: str) -> dict[str, Any]:
+        """Codex 自动回收：聚合三端交回物、回执、哈希与缺口（只读，不改变状态）。"""
+        data = self.status(task_id)
+        receipt_rows = data["receipts"]
+        collected = []
+        artifacts: list[dict[str, Any]] = []
+        gaps: list[str] = []
+        for branch in data["branches"]:
+            role = branch["role"]
+            handbacks = [r for r in receipt_rows if r["role"] == role and r["kind"] == "handback"
+                         and r["state"] == "accepted"]
+            reviews = [r for r in receipt_rows if r["role"] == role and r["kind"] == "review"]
+            if branch["status"] in ("pending", "blocked", "queued", "delivering", "running", "rework"):
+                gaps.append(f"{role}: 状态 {branch['status']} / {branch['blocker'] or '无原因'}")
+            if branch["attempt"] and branch["attempt_state"] != "handed_back":
+                gaps.append(f"{role}: 当前轮次 a{branch['attempt']} 状态 {branch['attempt_state']}，未交回")
+            if branch["handback"] is None:
+                gaps.append(f"{role}: 尚未交回")
+            if branch["review"] != "accepted":
+                gaps.append(f"{role}: 评审 {branch['review']}")
+            if handbacks:
+                latest = handbacks[-1]
+                historical = self._historical_digest_gaps(latest)
+                historical.extend(self._historical_artifact_gaps(latest))
+                if historical:
+                    gaps.append(f"{role}: 历史交回当前待核：" + "；".join(historical))
+                try:
+                    refs = json.loads(latest.get("refs") or "[]")
+                except ValueError:
+                    refs = []
+                artifacts.append({"role": role, "receipt_id": latest["receipt_id"],
+                                  "payload_sha256": latest["payload_sha256"],
+                                  "refs": refs, "detail": latest["detail"],
+                                  "current": "needs_verification" if historical else "accepted"})
+            collected.append({
+                "role": role, "status": branch["status"], "attempt": branch["attempt"],
+                "attempt_state": branch["attempt_state"], "handback": branch["handback"],
+                "review": branch["review"], "blocker": branch["blocker"],
+                "receipts": {"handback": len(handbacks), "review": len(reviews)},
+            })
+        return {
+            "ok": True,
+            "task": data["task"],
+            "candidate": data["candidate"],
+            "branches": collected,
+            "artifacts": artifacts,
+            "gaps": gaps,
+            "ready_for_acceptance": not gaps,
+            "collected_at": utcnow(),
+        }
+
+    def board(self, task_id: str | None = None) -> dict[str, Any]:
+        data = self.status(task_id)
+        task = data["task"]
+        if not task:
+            return {"task": None, "branches": [], "pending": [], "artifacts": {},
+                    "cursor": self.store.last_seq()}
+        messages = data["messages"]
+        receipts = data["receipts"]
+        pending: list[dict[str, Any]] = []
+        for branch in data["branches"]:
+            attempt = None
+            if branch["attempt"]:
+                attempt = self.store.row("attempts", task_id=task["task_id"], role=branch["role"],
+                                         attempt_no=str(branch["attempt"]))
+            if branch["blocker"]:
+                kind = "branch_blocked"
+                if attempt and attempt["state"] == "timed_out" and attempt["children_stop_state"] != "confirmed":
+                    kind = "stop_unconfirmed"
+                elif attempt and attempt["state"] == "unknown":
+                    kind = "delivery_unknown"
+                elif "审批" in (branch["blocker"] or "") or "approval" in (branch["blocker"] or "").lower():
+                    kind = "native_approval"
+                pending.append({"role": branch["role"], "type": kind,
+                                "reason": branch["blocker"],
+                                "note": "原生审批/权限由原应用处理，看板只提示"})
+        for entry in self.plan(task_id):
+            role = str(entry.get("participant") or "")
+            binding = self.binding(entry.get("session") or role)
+            if not self._is_controller(role) and (not binding or binding["verified"] != "1"):
+                pending.append({"role": role, "type": "binding_unverified",
+                                "reason": (binding or {}).get("blocked_reason") or "宿主/会话证据未核验",
+                                "affected": json.loads((binding or {}).get("affected_json") or "[]"),
+                                "note": "不得投递真实会话"})
+        masked_branches: list[dict[str, Any]] = []
+        for branch in data["branches"]:
+            item = dict(branch)
+            target = item.get("target")
+            if target:
+                item["target"] = {"host": target.get("host") or "",
+                                  "session_id": mask_session(target.get("session_id") or "")}
+            masked_branches.append(item)
+        latest_messages = [{"msg_id": m["msg_id"], "from_role": m["from_role"],
+                            "to_role": m["to_role"], "kind": m["kind"], "state": m["state"],
+                            "attempt_no": m["attempt_no"], "created_at": m["created_at"],
+                            "body_len": len(str(m.get("body") or ""))}
+                           for m in sorted(messages, key=lambda m: m["created_at"])[-3:]]
+        return {
+            "task": {
+                "task_id": task["task_id"], "title": task["title"], "status": task["status"],
+                "scope": task.get("scope") or "", "acceptance": task["acceptance_state"],
+                "blocker": task.get("blocker") or None,
+                "candidate": data["candidate"],
+            },
+            "branches": masked_branches,
+            "messages": {"total": len(messages),
+                         "delivered": sum(1 for m in messages if m["state"] == "delivered"),
+                         "queued": sum(1 for m in messages if m["state"] == "queued"),
+                         "blocked": sum(1 for m in messages if m["state"] in ("blocked", "unknown")),
+                         "latest": latest_messages},
+            "receipts": {"total": len(receipts),
+                         "accepted": sum(1 for r in receipts if r["state"] == "accepted"),
+                         "rejected": sum(1 for r in receipts if r["state"] == "rejected"),
+                         "reviewed": sum(1 for r in receipts if r["kind"] == "review")},
+            "artifacts": {
+                "candidate": data["candidate"],
+                "handbacks": [{"role": r["role"], "receipt_id": r["receipt_id"],
+                               "payload_sha256": r["payload_sha256"]}
+                              for r in receipts if r["kind"] == "handback" and r["state"] == "accepted"],
+            },
+            "pending": pending,
+            "cursor": self.store.last_seq(),
+            "generated_at": utcnow(),
+        }
+
+    def rebuild(self) -> dict[str, Any]:
+        count = self.store.rebuild()
+        return {"ok": True, "replayed_events": count}
+
+
+
+
+
+
+
+
+
+

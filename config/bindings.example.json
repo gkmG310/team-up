@@ -1,0 +1,26 @@
+{
+  "说明": "绑定期望值样例，仅用于人工登记；不得把本文件当核验证据。真实证据见 *.evidence.example.json。",
+  "roles": {
+    "codex": {
+      "host": "codex-desktop",
+      "title": "调研官 | 新能力",
+      "session_id": "<待 Codex 侧核验：原会话 ID>",
+      "mode": "self",
+      "note": "Codex 分支由主会话自己执行，不跨进程投递"
+    },
+    "dsh": {
+      "host": "dsh-desktop",
+      "title": "调研 | SampleApp",
+      "session_id": "<待核验：DSH 原桌面会话 ID>",
+      "mode": "native-gated",
+      "note": "证据不足前保持 blocked，不投递真实会话"
+    },
+    "kimi": {
+      "host": "kimi-desktop",
+      "title": "你是谁",
+      "session_id": "<待核验：Kimi Code 原桌面会话 ID>",
+      "mode": "native-gated",
+      "note": "证据不足前保持 blocked，不投递真实会话"
+    }
+  }
+}

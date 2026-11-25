@@ -1,0 +1,185 @@
+{
+  "contractVersion": "2.2.0",
+  "contractStatus": "candidate-awaiting-dsh-confirmation",
+  "dshConfirmation": "pending",
+  "integrationApproved": false,
+  "generatedAt": "2026-11-20T17:12:22.601642+00:00",
+  "mode": "loopback HTTP, in-memory synthetic public projection, Headless Edge",
+  "runtime": {
+    "python": "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+    "node": "C:\\Program Files\\nodejs\\node.EXE",
+    "edge": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "nodeDiscovery": "SANYUAN_NODE or PATH"
+  },
+  "checks": [
+    {
+      "case": "public response sanitization",
+      "expected": "/snapshot.js 响应本身无正文 canary、完整哈希、路径或原始会话字段",
+      "actual": {
+        "canaries": [],
+        "fullHash": false,
+        "windowsPath": false,
+        "privateKeys": []
+      },
+      "pass": true
+    },
+    {
+      "case": "snapshot content type",
+      "expected": "同源快照以 JavaScript 返回",
+      "actual": "application/javascript; charset=utf-8",
+      "pass": true
+    },
+    {
+      "case": "projection issue free positive fixture",
+      "expected": "正对照公开投影无结构问题",
+      "actual": [],
+      "pass": true
+    },
+    {
+      "case": "K02 malformed response sanitization",
+      "expected": "非法标量中的完整摘要、路径和枚举原文不进入同源响应",
+      "actual": [],
+      "pass": true
+    },
+    {
+      "case": "K02 malformed response issues",
+      "expected": "非法值丢弃且响应保留固定脱敏问题路径",
+      "actual": [
+        "messages[0].acknowledgedAt",
+        "messages[0].state",
+        "task.round"
+      ],
+      "pass": true
+    },
+    {
+      "case": "K02 projection issue response sanitization",
+      "expected": "问题字符串通道不回显摘要、canary 或原始引用",
+      "actual": {
+        "leaks": [],
+        "issues": [
+          "projectionIssues",
+          "messages[0].state"
+        ]
+      },
+      "pass": true
+    },
+    {
+      "case": "K02 contextual enum response",
+      "expected": "同源响应按结构路径拒绝非法枚举",
+      "actual": [
+        "agents[0].activity.state",
+        "messages[0].state",
+        "exceptions[0].type",
+        "exceptions[1].stop.state"
+      ],
+      "pass": true
+    },
+    {
+      "case": "K02 nested structure response",
+      "expected": "非法嵌套结构脱敏且保留可二次投影的问题",
+      "actual": [
+        "agents[0].activity",
+        "userActions[0].cancelEvidence"
+      ],
+      "pass": true
+    },
+    {
+      "case": "K08 portable Node discovery",
+      "expected": "同源复跑不依赖固定 Node 路径",
+      "actual": "C:\\Program Files\\nodejs\\node.EXE",
+      "pass": true
+    },
+    {
+      "case": "same-origin render",
+      "expected": "同源三卡渲染且 420px 无横向溢出",
+      "actual": {
+        "cards": 3,
+        "kimi": "已验收",
+        "overflow": false
+      },
+      "pass": true
+    },
+    {
+      "case": "legacy labels cannot overwrite fixture",
+      "expected": "旧 labels.js 不得覆盖测试来源标识，滚动后仍可见",
+      "actual": {
+        "label": "测试夹具 · 模拟真实来源 · 未连接",
+        "visible": true,
+        "hit": true
+      },
+      "pass": true
+    },
+    {
+      "case": "CSP scripts",
+      "expected": "仅同源脚本且 connect-src none",
+      "actual": {
+        "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'",
+        "scripts": [
+          "http://127.0.0.1:63806/snapshot.js",
+          "http://127.0.0.1:63806/public-projection.js",
+          "http://127.0.0.1:63806/app.js",
+          "http://127.0.0.1:63806/labels.js"
+        ]
+      },
+      "pass": true
+    },
+    {
+      "case": "public DOM sanitization",
+      "expected": "展开 DOM 不含敏感 canary 或完整哈希",
+      "actual": null,
+      "pass": true
+    },
+    {
+      "case": "CSP runtime enforcement",
+      "expected": "实际阻止内联脚本和 fetch，不只检查 CSP 元标签",
+      "actual": {
+        "inlineExecuted": false,
+        "fetchBlocked": true
+      },
+      "pass": true
+    },
+    {
+      "case": "loopback requests only",
+      "expected": "仅访问本次回环合成服务",
+      "actual": [],
+      "pass": true
+    },
+    {
+      "case": "console and page errors",
+      "expected": "无控制台错误和页面异常",
+      "actual": {
+        "console": [],
+        "page": []
+      },
+      "pass": true
+    }
+  ],
+  "requests": [
+    "http://127.0.0.1:63806/",
+    "http://127.0.0.1:63806/styles.css",
+    "http://127.0.0.1:63806/snapshot.js",
+    "http://127.0.0.1:63806/public-projection.js",
+    "http://127.0.0.1:63806/app.js",
+    "http://127.0.0.1:63806/labels.js",
+    "http://127.0.0.1:63806/",
+    "http://127.0.0.1:63806/styles.css",
+    "http://127.0.0.1:63806/snapshot.js",
+    "http://127.0.0.1:63806/public-projection.js",
+    "http://127.0.0.1:63806/app.js",
+    "http://127.0.0.1:63806/labels.js"
+  ],
+  "pageErrors": [],
+  "consoleErrors": [],
+  "cspRuntime": {
+    "inlineExecuted": false,
+    "fetchBlocked": true
+  },
+  "status": "pass",
+  "passed": 16,
+  "total": 16,
+  "limitations": [
+    "本次 HTTP 服务仅存在于测试进程内，已关闭；不是 DSH 真实服务或真实三端联动",
+    "公开响应由候选共享白名单模块从合成夹具生成，不证明 DSH 后端已实现相同投影",
+    "未验证真实 Windows DPI、WebView2 或原会话能力"
+  ]
+}

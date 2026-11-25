@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "trisession": {
+      "command": "<python.exe>",
+      "args": [
+        "-B",
+        "-m",
+        "trisession.mcp_server",
+        "--transport",
+        "stdio",
+        "--endpoint",
+        "antigravity",
+        "--state-dir",
+        "<test-data>/state",
+        "--config-dir",
+        "<test-data>/config",
+        "--source",
+        "synthetic"
+      ],
+      "env": {
+        "PYTHONPATH": "<candidate>/src",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}

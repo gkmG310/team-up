@@ -1,0 +1,274 @@
+"""Isolated DSH approval policy, with Windows identities and host readback as fixtures."""
+from __future__ import annotations
+
+from contextlib import closing
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import test_mcp as mcp_fixture
+from trisession.admin_auth import AdminTokenContext
+from trisession.approval import ApprovalQueue
+from trisession.mcp_server import ToolServer, handle_message
+
+HOST_SID = "S-1-5-21-1000-1000-1000-1001"
+APPROVER_SID = "S-1-5-21-1000-1000-1000-1002"
+ADMIN_SID = "S-1-5-21-1000-1000-1000-500"
+CONNECTION = "approval-fixture"
+CREDENTIAL = "a" * 64
+CLAIM = "trisession_claim_task"
+SUBMIT = "trisession_submit_result"
+LIST = "trisession_list_tasks"
+INBOX = "trisession_read_inbox"
+
+
+class DshApprovalPolicyTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        config = self.root / "config"
+        workspace = self.root / "fixture-workspace"
+        workspace.mkdir()
+        self.proofs = self.root / "approval.sqlite3"
+        self.proofs.touch()
+        scope = patch.dict(os.environ, {"TRISESSION_ALLOW_REAL_DELIVERY": "1"})
+        scope.start()
+        self.addCleanup(scope.stop)
+        acl = patch("trisession.admin_auth.verify_protected_path", return_value=True)
+        acl.start()
+        self.addCleanup(acl.stop)
+        self.service, self.grant = mcp_fixture.McpNativeRegistrationTest._init_real_deployment(
+            self, self.root / "state", config, approval_client_sid=APPROVER_SID,
+            mcp_client_sids=[HOST_SID],
+        )
+        self.host = self.token(HOST_SID)
+        self.approver = self.token(APPROVER_SID)
+        self.admin = self.token(ADMIN_SID, admin=True)
+        self.connection = {"endpoint_id": "dsh", "connection_id": CONNECTION, "connection_proof": CREDENTIAL}
+        (config / "mcp").mkdir()
+        (config / "mcp/dsh.json").write_text(json.dumps({
+            "endpointId": "dsh", "hostType": "dsh", "sessionKey": "dsh",
+            "sessionId": "fixture-dsh", "host": "dsh-desktop", "workspace": str(workspace),
+            "roots": [str(self.root)], "allowedClientSids": [HOST_SID],
+            "proofDb": str(self.proofs),
+        }), encoding="utf-8")
+        for role, session, transport in (("codex", "fixture-codex", "self"),
+                                         ("dsh", "fixture-dsh", "mcp-claim")):
+            host = role + "-desktop"
+            self.service.set_operation_grant(self.grant("bind"))
+            self.service.bind(
+                role=role, host=host, session_id=session, account="fixture",
+                workspace=str(workspace), host_version="fixture", transport=transport, harness=role,
+                verified=True, evidence={"method": "fixture", "host": host, "session_id": session,
+                                         "host_version": "fixture",
+                                         "checked_at": datetime.now(timezone.utc).isoformat()},
+            )
+        self.service.set_operation_grant(self.grant("create_task"))
+        self.task = self.service.create_task(title="isolated approval fixture", plan=[
+            {"participant": "codex", "harness": "codex", "session": "codex",
+             "task_role": "control", "write_scope": "scope:merge"},
+            {"participant": "dsh", "harness": "dsh", "session": "dsh",
+             "task_role": "execute", "write_scope": "scope:branch"},
+        ])["task"]["task_id"]
+
+        def delivered(_harness, _key, envelope):
+            return {"state": "delivered", "delivery_id": envelope["delivery_id"],
+                    "receipt": {key: envelope[key] for key in ("delivery_id", "host", "session_id")}}
+
+        self.service.set_operation_grant(self.grant("dispatch", self.task))
+        with patch.object(self.service.adapters, "probe", return_value=[]), patch.object(
+            self.service.adapters, "deliver", side_effect=delivered,
+        ):
+            self.assertTrue(self.service.dispatch(task_id=self.task, roles=["dsh"])["ok"])
+        self.args = {"taskId": self.task}
+        fields = {"endpoint_id": "dsh", "connection_id": CONNECTION,
+                  "credential_sha": hashlib.sha256(CREDENTIAL.encode()).hexdigest()}
+        self.assertFalse(self.call("approval_register", self.host, **fields)["ok"])
+        result = self.call("approval_register", self.admin, **fields)
+        self.assertTrue(result["ok"], result)
+
+    @staticmethod
+    def token(sid, *, admin=False):
+        return AdminTokenContext(sid, admin, admin, "High" if admin else "Medium",
+                                 "windows_named_pipe_client_token", identity_complete=True,
+                                 admin_group_present=admin)
+
+    def call(self, op, caller, **fields):
+        return self.service.handle_coordinator_pipe_request({"op": op, **fields}, caller)
+
+    def request(self, tool, call_id, args=None, **credentials):
+        result = self.call("approval_request", self.host, **{**self.connection, **credentials},
+                           tool_name=tool, tool_args=self.args if args is None else args, host_call_id=call_id)
+        return result
+
+    def status(self, request_id, cancel=False, **credentials):
+        return self.call("approval_status", self.host, **{**self.connection, **credentials},
+                         request_id=request_id, cancel=cancel)
+
+    def approve(self, request_id, decision="approve"):
+        cards = self.call("approval_pending", self.approver)["requests"]
+        card = next(item for item in cards if item["requestId"] == request_id)
+        return self.call("approval_decide", self.approver, request_id=request_id,
+                         displayed_digest=card["displayedDigest"], decision=decision)
+
+    def dispatch(self, tool, args, proof, **overrides):
+        ops = {CLAIM: "claim_mcp_task", SUBMIT: "submit_mcp_result",
+               LIST: "list_mcp_tasks", INBOX: "read_mcp_inbox"}
+        fields = {**self.connection, "tool_name": tool, "tool_args": args,
+                  "proof_nonce": proof.get("proofNonce", ""), "approval_request_id": proof.get("requestId", "")}
+        fields.update(overrides)
+        return self.call(ops[tool], self.host, **fields)
+
+    def counts(self):
+        with closing(sqlite3.connect(self.proofs.as_uri() + "?mode=ro", uri=True)) as conn:
+            return conn.execute("SELECT count(*),coalesce(sum(used),0) FROM proofs").fetchone()
+
+    def test_guarded_claim_and_handback_are_each_approved_once(self):
+        listed = self.request(LIST, "list-a")
+        self.assertEqual(listed.get("state"), "issued", listed)
+        self.assertTrue(self.dispatch(LIST, self.args, listed)["ok"])
+        self.assertEqual(self.call("approval_pending", self.approver)["requests"], [])
+        first = self.request(CLAIM, "claim-a")
+        self.assertEqual(first["state"], "pending", first)
+        self.assertFalse(self.dispatch(CLAIM, self.args, first)["ok"])
+        self.assertEqual(self.request(CLAIM, "claim-a"), first)
+        self.assertEqual(self.approve(first["requestId"])["state"], "approved")
+        self.assertEqual(self.counts(), (1, 1))
+        issued = self.status(first["requestId"])
+        claim = self.dispatch(CLAIM, self.args, issued)
+        self.assertTrue(claim["ok"], claim)
+        self.assertEqual(self.status(first["requestId"])["receiptId"], claim["claimReceiptId"])
+        self.assertFalse(self.dispatch(CLAIM, self.args, issued)["ok"])
+        inbox = self.request(INBOX, "inbox-a")
+        self.assertTrue(self.dispatch(INBOX, self.args, inbox)["ok"])
+        artifact = self.root / "fixture.txt"
+        artifact.write_text("fixture", encoding="utf-8")
+        row = {"path": str(artifact), "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}
+        args = {**self.args, "claimReceiptId": claim["claimReceiptId"],
+                "summary": "fixture", "artifacts": [row], "evidence": [row],
+                "assertions": [{"name": "fixture", "passed": True}]}
+        request = self.request(SUBMIT, "submit-a", args)
+        self.assertEqual(request["state"], "pending", request)
+        self.assertTrue(self.approve(request["requestId"])["ok"])
+        proof = self.status(request["requestId"])
+        artifact.write_text("drifted", encoding="utf-8")
+        self.assertEqual(self.dispatch(SUBMIT, args, proof)["code"], "approval_artifact_changed")
+        self.assertEqual(self.counts(), (4, 3))
+        artifact.write_text("fixture", encoding="utf-8")
+        original = self.service._approval_queue.assert_snapshot
+        attempted_write = []
+
+        def mutate_after_check(conn, intent):
+            original(conn, intent)
+            with self.assertRaises(PermissionError):
+                artifact.write_bytes(b"cannot drift during commit")
+            attempted_write.append(True)
+
+        with patch.object(self.service._approval_queue, "assert_snapshot", side_effect=mutate_after_check):
+            returned = self.dispatch(SUBMIT, args, proof)
+        self.assertTrue(returned["ok"], returned)
+        self.assertEqual(attempted_write, [True])
+        self.assertEqual(artifact.read_text(encoding="utf-8"), "fixture")
+        self.assertFalse(self.dispatch(SUBMIT, args, proof)["ok"])
+        self.assertEqual(self.counts(), (4, 4))
+        self.assertEqual(len(self.service.store.rows("attempts", task_id=self.task)), 1)
+        receipts = self.service.store.rows("receipts", task_id=self.task)
+        self.assertCountEqual([row["kind"] for row in receipts], ["claim", "handback"])
+
+    def test_reject_expire_wrong_identity_and_mixed_approved_pair(self):
+        pending = self.request(CLAIM, "reject-a")
+        card = self.call("approval_pending", self.approver)["requests"][0]
+        for caller in (self.host, self.admin, None):
+            with self.subTest(caller=caller):
+                self.assertFalse(self.call("approval_pending", caller)["ok"])
+                self.assertFalse(self.call("approval_decide", caller, request_id=pending["requestId"],
+                                           displayed_digest=card["displayedDigest"], decision="approve")["ok"])
+        self.assertFalse(self.status(pending["requestId"], connection_proof="b" * 64)["ok"])
+        self.assertEqual(self.approve(pending["requestId"], "reject")["state"], "rejected")
+        expiring = self.request(CLAIM, "expire-a")
+        expiring_card = self.call("approval_pending", self.approver)["requests"][0]
+        with patch("trisession.approval.time.time", return_value=expiring_card["expiresAt"] + 1):
+            self.assertEqual(self.call("approval_decide", self.approver, request_id=expiring["requestId"],
+                                       displayed_digest=expiring_card["displayedDigest"],
+                                       decision="approve")["state"], "expired")
+        self.assertEqual(self.counts(), (0, 0))
+        a, b = (self.request(CLAIM, call_id)["requestId"] for call_id in ("approved-a", "approved-b"))
+        for req in (a, b):
+            self.assertEqual(self.approve(req)["state"], "approved")
+        aa, bb = self.status(a), self.status(b)
+        self.assertFalse(self.dispatch(CLAIM, self.args, aa, approval_request_id=b)["ok"])
+        self.assertFalse(self.dispatch(CLAIM, {"taskId": "different"}, bb)["ok"])
+        self.assertEqual(self.counts(), (2, 0))
+        self.assertEqual(self.status(b, cancel=True)["state"], "cancelled")
+        self.assertFalse(self.dispatch(CLAIM, self.args, bb)["ok"])
+        self.assertEqual(self.counts(), (2, 0))
+        self.assertTrue(self.dispatch(CLAIM, self.args, aa)["ok"])
+        self.assertEqual(self.counts(), (2, 1))
+
+    def test_disconnected_approval_does_not_issue_and_duplicate_click_is_idempotent(self):
+        pending = self.request(CLAIM, "disconnect-before-mint")
+        card = self.call("approval_pending", self.approver)["requests"][0]
+        fields = {"request_id": pending["requestId"], "displayed_digest": card["displayedDigest"],
+                  "decision": "approve"}
+        self.assertEqual(self.call("approval_decide", self.approver, **fields)["state"], "approved")
+        self.assertEqual(self.call("approval_decide", self.approver, **fields)["state"], "approved")
+        self.assertEqual(self.counts(), (0, 0))
+        with patch("trisession.approval.time.time", return_value=card["expiresAt"] - 100):
+            self.assertEqual(self.status(pending["requestId"])["state"], "expired")
+        self.assertEqual(self.counts(), (0, 0))
+
+    def test_restart_retains_commit_readback_and_invalidates_unissued_approval(self):
+        durable = self.request(CLAIM, "committed-before-restart")
+        self.approve(durable["requestId"])
+        proof = self.status(durable["requestId"])
+        receipt = self.dispatch(CLAIM, self.args, proof)
+        self.assertTrue(receipt["ok"], receipt)
+        unfinished = self.request(CLAIM, "unfinished-before-restart")
+        self.approve(unfinished["requestId"])
+        self.service._approval_queue = ApprovalQueue()
+        self.assertEqual(self.status(unfinished["requestId"])["code"], "approval_request_unknown")
+        readback = self.status(durable["requestId"])
+        self.assertEqual(readback["state"], "committed")
+        self.assertEqual(readback["receiptId"], receipt["claimReceiptId"])
+        self.assertEqual(self.request(CLAIM, "committed-before-restart")["state"], "committed")
+        self.assertFalse(self.dispatch(CLAIM, self.args, proof)["ok"])
+        self.assertEqual(self.counts(), (1, 1))
+
+    def test_changed_registration_cannot_issue_into_old_proof_database(self):
+        pending = self.request(CLAIM, "proof-file-replaced")
+        self.approve(pending["requestId"])
+        next_db = self.root / "other.sqlite3"
+        with closing(sqlite3.connect(self.proofs)) as old, closing(sqlite3.connect(next_db)) as new:
+            old.backup(new)
+        path = self.root / "config/mcp/dsh.json"
+        registration = json.loads(path.read_text(encoding="utf-8"))
+        registration["proofDb"] = str(next_db)
+        path.write_text(json.dumps(registration), encoding="utf-8")
+        self.assertEqual(self.status(pending["requestId"])["code"], "approval_registration_changed")
+        with closing(sqlite3.connect(next_db)) as new:
+            self.assertEqual(new.execute("SELECT count(*) FROM proofs").fetchone()[0], 0)
+        self.assertEqual(self.counts(), (0, 0))
+
+    def test_private_mcp_preflight_preserves_exact_pair(self):
+        server = object.__new__(ToolServer)
+        with patch.object(server, "approval_request", return_value={"ok": False}) as request:
+            result = handle_message(server, {"id": 1, "method": "trisession/approval_request",
+                                             "params": {"host_call_id": "test"}},
+                                    connection_id=CONNECTION)
+            request.assert_called_once_with("approval_request", {"host_call_id": "test"},
+                                            connection_id=CONNECTION)
+            self.assertEqual(result["result"], {"ok": False})
+        with patch.object(server, "call", return_value={"isError": True}) as call:
+            handle_message(server, {"id": 2, "method": "tools/call", "params": {
+                "name": CLAIM, "arguments": self.args,
+                "_meta": {"trisessionProofNonce": "n1", "trisessionApprovalRequestId": "r1"},
+            }})
+            call.assert_called_once_with(CLAIM, self.args, connection_id="", connection_proof="",
+                                         proof_nonce="n1", approval_request_id="r1")

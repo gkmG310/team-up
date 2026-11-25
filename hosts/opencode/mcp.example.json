@@ -1,0 +1,25 @@
+{
+  "args": [
+    "-m",
+    "trisession.mcp_server",
+    "--transport",
+    "stdio",
+    "--endpoint",
+    "opencode",
+    "--state-dir",
+    "<work>/state",
+    "--config-dir",
+    "<work>/config",
+    "--source",
+    "synthetic"
+  ],
+  "env": {
+    "PYTHONPATH": "<candidate>/src",
+    "TRISESSION_OBSERVER_LOG": "<work>/evidence/opencode-observer.jsonl",
+    "PYTHONIOENCODING": "utf-8"
+  },
+  "cwd": "<candidate>",
+  "server": "trisession",
+  "command": "python",
+  "transport": "stdio"
+}

@@ -1,0 +1,12 @@
+{
+  "sessionId": "sess-kimi-work-A",
+  "toolsManifest": "../../mcp/tools.json",
+  "source": "四端核查 evidence-kimi-work",
+  "wake": "blocked",
+  "protectedTools": "mcp/tools.json",
+  "workspace": "pilot-workspace",
+  "sessionKey": "kimiwork",
+  "host": "host-kimi-work",
+  "endpointId": "kimiwork",
+  "reason": "旧协调器合成端点授权边界反例；共享端点不能证明目标宿主身份；本轮不自动唤醒"
+}

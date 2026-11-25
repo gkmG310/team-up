@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "createdAt": "2026-11-22T04:46:03.009193+00:00",
+  "runner": {
+    "path": "scripts/control_runner.py",
+    "sha256": "E31A39D763065BA22E6E87203694CA04FD37DA897DF8AE1421C2C9C8969CB55D"
+  },
+  "interpreters": [
+    {
+      "implementation": "CPython",
+      "sha256": "4D6F5F81A4BCA11191C4C7C6B43632694D0A4CE74E068619D8FDC161D469859A",
+      "version": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]"
+    }
+  ]
+}

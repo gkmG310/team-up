@@ -1,0 +1,5 @@
+- insert:
+    - id: trisession-dsh-host-bridge
+      name: '@local/trisession-dsh-host-bridge'
+      disabled: true
+      config: {}

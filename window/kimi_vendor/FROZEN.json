@@ -1,0 +1,15 @@
+{
+  "design": "v2.2.0-k01-k08-r2-candidate",
+  "designManifestSha256": "44B4D09A9FF34B6A8B9D161E96F1BD4D12ADD6F4688636BD2D30978B8D12F742",
+  "contractVersion": "2.2.0",
+  "files": {
+    "app.js": "671AC9EE6AC0916D19E9136FA02D7B66E11FE3F6005360DA1B0195816CC97EDB",
+    "dsh-adapter.js": "102049C9CD619994FC32B2B845DB1BD868E9C101C15A97D31BA3440F0BB4D6E1",
+    "index.html": "B63ADCCDDF4D09EAA9BB44204D4D7A5DA3CC8B5FA4744F6F42D2A6D7F8C6D3E1",
+    "public-projection.js": "B9698EA1FDF9B7BED744F9B8E3584828A23C639191606468DA70E926F434E241",
+    "styles.css": "88930DFD73319E6A64B9D3F5BEFCA555B28ADA4B392640B1DF5B162464E914AD",
+    "window-status.js": "C7C3721180DF2172DDC8A1CB38CE08740DA60CA5A21DE9043E84C8E267800676"
+  },
+  "note": "Kimi R2 read-only window integrated through trisession.kimi_contract; backend DSH 2.1 projection adapted at window boundary.",
+  "integration": "Kimi R2 app + DSH public projection identity adapter + 2s live status/refresh"
+}

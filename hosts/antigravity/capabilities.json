@@ -1,0 +1,15 @@
+{
+  "host": "antigravity",
+  "claim": { "state": "synthetic-pass" },
+  "messages": { "state": "synthetic-pass" },
+  "identity": {
+    "trusted": false,
+    "source": "Antigravity App PreToolUse conversationId",
+    "reason": "命令钩子报错会放行，写入仍需服务端逐调用核验可信会话证明"
+  },
+  "wake": {
+    "state": "blocked",
+    "source": "Antigravity App conversation-scoped /schedule",
+    "reason": "原会话定时唤醒有文档，协调器定向触发和宿主读回未实机验证"
+  }
+}

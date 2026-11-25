@@ -1,0 +1,20 @@
+{
+  "design": "v2.2.0-k01-k08-r2-candidate",
+  "contractVersion": "2.2.0",
+  "contractStatus": "candidate-awaiting-dsh-confirmation",
+  "designManifest": "delivery-manifest.json",
+  "designManifestSha256": "44B4D09A9FF34B6A8B9D161E96F1BD4D12ADD6F4688636BD2D30978B8D12F742",
+  "windowFiles": {
+    "app.js": "CAB5612E239861AB0A89A1BC79B9668B73849F320BF7934A790DEA3CCAB464BC",
+    "index.html": "B63ADCCDDF4D09EAA9BB44204D4D7A5DA3CC8B5FA4744F6F42D2A6D7F8C6D3E1",
+    "styles.css": "BB8C6996336481C50FDB405EC3EB5D35F36FC8DB8021EA6B7A54F839A41A545E",
+    "public-projection.js": "B9698EA1FDF9B7BED744F9B8E3584828A23C639191606468DA70E926F434E241",
+    "dsh-adapter.js": "102049C9CD619994FC32B2B845DB1BD868E9C101C15A97D31BA3440F0BB4D6E1",
+    "window-status.js": "C7C3721180DF2172DDC8A1CB38CE08740DA60CA5A21DE9043E84C8E267800676"
+  },
+  "integration": "window/kimi_board.py + trisession.kimi_contract.to_kimi_2_2",
+  "apiContract": "/api/board 2.2.0 (contract=2.1 为旧窗兼容查询)",
+  "note": "该清单是候选窗唯一设计来源；FROZEN.json 为逐文件冻结校验。",
+  "designEvidence": "docs/KIMI-DESIGN-EVIDENCE.json",
+  "designEvidenceSha256": "9FFB2E97A13F225D0AA5BC8E06E6D25830E5B87686183354038E23871CC3764C"
+}

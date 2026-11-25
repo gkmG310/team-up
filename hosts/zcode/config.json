@@ -1,0 +1,12 @@
+{
+  "scope": "workspace-level settings / app-server session-scoped config",
+  "metadata": "workspace scope cannot prove one old session identity",
+  "wake": "blocked",
+  "sessionKey": "zcode",
+  "sessionId": "sess-zcode-A",
+  "endpointId": "zcode",
+  "reason": "ZCode MCP and app-server session-level config are documented, but target old Desktop session load/identity/start not proven",
+  "source": "https://zcode.z.ai/cn/docs/mcp-services; https://github.com/zai-org/ZCode/blob/main/docs/zcode-protocol.md; https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/design/v2/mcp.md",
+  "host": "host-zcode",
+  "workspace": "pilot-workspace"
+}

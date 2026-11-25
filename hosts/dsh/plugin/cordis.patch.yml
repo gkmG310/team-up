@@ -1,0 +1,5 @@
+- insert:
+    - id: trisession-thin-guard
+      name: '@trisession/dsh-thin-guard'
+      disabled: true
+      config: {}

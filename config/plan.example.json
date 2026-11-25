@@ -1,0 +1,23 @@
+[
+  {
+    "participant": "codex",
+    "harness": "codex",
+    "session": "codex",
+    "task_role": "派工与合并",
+    "write_scope": "scope:merge"
+  },
+  {
+    "participant": "dsh",
+    "harness": "dsh",
+    "session": "dsh",
+    "task_role": "实现",
+    "write_scope": "scope:branch"
+  },
+  {
+    "participant": "kimi",
+    "harness": "kimi",
+    "session": "kimi",
+    "task_role": "证据核对",
+    "write_scope": "scope:evidence"
+  }
+]
