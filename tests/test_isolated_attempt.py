@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -152,4 +154,21 @@ class IsolatedAttemptTests(unittest.TestCase):
                 self.dispatch()
             sent.assert_not_called()
         self.assertEqual(reserved["target_workspace"], self.svc.attempt(self.task, "dsh", 2)["target_workspace"])
+        self.assertEqual(self.a1, self.svc.attempt(self.task, "dsh", 1))
+
+    def test_concurrent_requests_grant_one_attempt(self):
+        barrier = Barrier(2)
+
+        def retry():
+            barrier.wait(timeout=15)
+            try:
+                return self.dispatch()["ok"]
+            except DomainError as exc:
+                return exc.code
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(executor.map(lambda _: retry(), range(2)))
+        self.assertCountEqual([True, "worktree_retry_stale"], outcomes)
+        self.assertEqual(2, len(self.svc.store.rows("attempts", task_id=self.task)))
+        self.assertEqual(1, len(list(self.parent.iterdir())))
         self.assertEqual(self.a1, self.svc.attempt(self.task, "dsh", 1))

@@ -109,10 +109,12 @@ function eventsPage(request) {
 const sessionController = {
   async state(request) {
     logCall('state', { request, cursor: seq, queue_length: queue.length })
-    return stateValue()
+    if (mode === 'other-session') return { ...stateValue(), sessionId: 'other-synthetic-session' }
+    if (mode === 'busy-session') return { ...stateValue(), running: true }
+    return { ...stateValue(), sessionId: request.sessionId }
   },
   async prompt(request) {
-    logCall('prompt', { requestId: request && request.requestId, sessionId: request && request.sessionId, mode: request && request.mode })
+    logCall('prompt', { requestId: request && request.requestId, sessionId: request && request.sessionId, mode: request && request.mode, notice: request?.content?.[0]?.text })
     if (mode === 'never') return await new Promise(() => {})
     if (promptDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, promptDelayMs))
     if (mode === 'error') throw new Error('synthetic_upstream_error')
@@ -605,6 +607,30 @@ class DshBridgeR10Test(unittest.TestCase):
         self.assertLessEqual(request["maxMessages"], 50)
         self.assertEqual(self.count_calls("prompt"), 1)
         self.assertEqual(self.count_calls("cancel"), 0)
+
+    def test_isolated_native_notice_and_fresh_idle_gate(self):
+        path = str(self.workdir / "独立 工作树")
+        bridge = self.start_bridge("submitted")
+        self.assertEqual({"confirmed": True, "running": False},
+                         bridge.http("/health")[1]["target_state_readback"])
+        _, result = bridge.http("/deliver", method="POST", payload=envelope(
+            "ISO-a2", attempt=2, execution_workspace=path, transport="mcp-claim"))
+        self.assertEqual("submitted", result["state"])
+        self.assertEqual(path, result["receipt"]["execution_workspace"])
+        prompt = [row for row in self.read_calls() if row["kind"] == "prompt"]
+        self.assertEqual(1, len(prompt))
+        self.assertIn(path, prompt[0]["notice"])
+        bridge.stop()
+        for mode, state in (("busy-session", {"confirmed": True, "running": True}),
+                            ("other-session", {"confirmed": False, "running": None})):
+            with self.subTest(mode=mode):
+                bridge = self.start_bridge(mode)
+                self.assertEqual(state, bridge.http("/health")[1]["target_state_readback"])
+                _, result = bridge.http("/deliver", method="POST", payload=envelope(
+                    mode, attempt=2, execution_workspace=path, transport="mcp-claim"))
+                self.assertEqual("blocked", result["state"])
+                self.assertEqual(1, self.count_calls("prompt"))
+                bridge.stop()
 
     def test_native_queue_readback_maps_queued(self):
         bridge = self.start_bridge("queued")

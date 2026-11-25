@@ -4954,6 +4954,9 @@ class Service:
             raise DomainError("worktree_binding_stale", "原宿主绑定不可用或已变更", exit_code=EXIT_BLOCKED)
         if self.source == "real" and not self._uses_mcp_dispatch(binding):
             raise DomainError("worktree_host_unsupported", "现有真实适配器尚无独立重试验证", exit_code=EXIT_BLOCKED)
+        if self.source == "real" and os.environ.get("TRISESSION_ALLOW_REAL_DELIVERY") != "1":
+            raise DomainError("worktree_real_delivery_disabled", "真实投递开关关闭，保持现有目录权限",
+                              exit_code=EXIT_BLOCKED)
         candidate = json.loads(task["candidate_json"] or "{}")
         if candidate:
             raise DomainError("worktree_binary_candidate_unsupported",
