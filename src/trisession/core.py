@@ -202,7 +202,7 @@ TABLES: dict[str, tuple[str, ...]] = {
                  "target_workspace_real", "target_workspace_dev", "target_workspace_ino",
                  "stop_state", "children_stop_state",
                  "host_stop_evidence", "children_evidence", "stop_evidence_json",
-                 "last_confirmed_at", "timeout_after_seconds",
+                 "last_confirmed_at", "timeout_after_seconds", "worktree_json",
                  "write_state", "delivery_id",
                  "receipt_id", "run_no", "created_at", "updated_at"),
     "messages": ("msg_id", "task_id", "from_role", "to_role", "kind", "body", "refs",
@@ -893,6 +893,7 @@ class Service:
         same_task_role: str = "",
         conn_override: sqlite3.Connection | None = None,
         binding_session_key: str | None = None,
+        exclude_attempt: tuple[str, str, str] | None = None,
     ) -> list[str]:
         """扫描当前账本及同 root 下其它 source 账本中未确认停写的 writing 尝试。
 
@@ -960,6 +961,8 @@ class Service:
                         for br in conn.execute("SELECT task_id, role, session_key FROM branches").fetchall():
                             session_by_branch[(br["task_id"], br["role"])] = str(br["session_key"] or br["role"])
                     for r in rows:
+                        if src == self.source and (r["task_id"], r["role"], r["attempt_no"]) == exclude_attempt:
+                            continue
                         is_same_task = bool(exclude_task_id and src == self.source and r["task_id"] == exclude_task_id)
                         if is_same_task:
                             if not same_task_role or str(r["role"] or "") == same_task_role:
@@ -1085,6 +1088,7 @@ class Service:
         "cancel.stopped": ("cancel_stop",),
         "task.cancelled": ("cancel_confirm",),
         "attempt.created": ("dispatch",),
+        "worktree.reserved": ("dispatch",),
         "task.dispatched": ("dispatch",),
         "attempt.stop_confirmed": ("stop_confirm", "cancel_stop"),
         "attempt.stopped": ("stop_confirm", "cancel_stop"),
@@ -2439,6 +2443,7 @@ class Service:
                     roles=args.get("roles") if isinstance(args.get("roles"), list) else None,
                     actor=args.get("actor"),
                     observed_candidate=args.get("observed_candidate") if isinstance(args.get("observed_candidate"), dict) else None,
+                    isolated_retry=args.get("isolated_retry"),
                 )
             if op == "timeout":
                 att_no = args.get("attempt_no")
@@ -2742,7 +2747,7 @@ class Service:
             "SELECT plan_version, plan_digest FROM plan_confirmations WHERE task_id = ?", (task_id,),
         ).fetchone()
         branches = conn.execute(
-            "SELECT b.role, b.session_key, b.current_attempt, a.binding_generation, a.receipt_id "
+            "SELECT b.role, b.session_key, b.current_attempt, a.binding_generation, a.receipt_id, a.worktree_json "
             "FROM branches AS b LEFT JOIN attempts AS a ON a.task_id = b.task_id AND a.role = b.role "
             "AND a.attempt_no = b.current_attempt WHERE b.task_id = ? ORDER BY b.role", (task_id,),
         )
@@ -3859,7 +3864,7 @@ class Service:
         if not row or not attempt or row.get("kind") != "claim" or row.get("state") != "accepted":
             return False
         claim_id = attempt["delivery_id"]
-        if self._native_mcp_dispatch(attempt, binding):
+        if attempt.get("worktree_json") or self._native_mcp_dispatch(attempt, binding):
             claim_id = self._claim_receipt_id(task_id, str(endpoint["endpointId"]),
                                               int(attempt["attempt_no"]))
         if row["receipt_id"] != claim_id or row["role"] != attempt["role"]:
@@ -3897,7 +3902,7 @@ class Service:
                                              "handback", "accepted") if attempt_no else None
             claim_id = (attempt or {}).get("delivery_id", "")
             claim = self.store.row("receipts", receipt_id=claim_id) if claim_id else None
-            if attempt and self._native_mcp_dispatch(attempt, binding):
+            if attempt and (attempt.get("worktree_json") or self._native_mcp_dispatch(attempt, binding)):
                 claim = self._attempt_receipt(task["task_id"], branch["role"], attempt_no,
                                                "claim", "accepted")
                 claim_id = (claim or {}).get("receipt_id", "")
@@ -4125,6 +4130,8 @@ class Service:
         branch = self._mcp_branch(task_id, endpoint)
         no = int(branch["current_attempt"] or 0)
         existing = self.attempt(task_id, branch["role"], no) if no else None
+        if existing and existing.get("worktree_json"):
+            return self._claim_worktree(task_id, branch, existing, endpoint, binding)
         if self._uses_mcp_dispatch(binding) or (existing and self._native_mcp_dispatch(existing, binding)):
             return self._claim_native_mcp_dispatch(
                 task_id, branch, endpoint, binding, expected_binding_generation=exp_gen
@@ -4185,6 +4192,8 @@ class Service:
             new_no = no + 1
         else:
             new_no = 1
+        if self.store.row("attempts", task_id=task_id, role=branch["role"], attempt_no=str(new_no)):
+            raise DomainError("worktree_reservation_conflict", "下一尝试号已预留，拒绝覆盖", exit_code=EXIT_BLOCKED)
         ws_cur = str(binding.get("workspace") or endpoint.get("workspace") or "")
         ws_phys = self._require_workspace_physical_identity(ws_cur)
         # 签发全新写权前：统一检查同任务其他分支、同账本/跨命名空间重叠物理目录未确认写锁 + 物理独占目录冲突
@@ -4290,6 +4299,11 @@ class Service:
         claim = self.store.row("receipts", receipt_id=str(claim_receipt_id)) \
             if claim_receipt_id else None
         if not self._claim_matches(claim, task_id, attempt, endpoint, binding):
+            if (claim and attempt and attempt.get("worktree_json") and claim.get("task_id") == task_id
+                    and claim.get("role") == branch["role"] and claim.get("kind") == "claim"
+                    and claim.get("attempt_no") != str(no)):
+                self._record("handback.stale_claim", rows={}, task_id=task_id, role=branch["role"],
+                             actor=str(endpoint["endpointId"]), consume_proof=False)
             raise DomainError("claim_mismatch",
                               "认领回执/认证接入端/冻结目标与当前请求不一致",
                               exit_code=EXIT_BLOCKED)
@@ -4320,21 +4334,20 @@ class Service:
         if not self._plan_confirmed(task_id):
             raise DomainError("plan_unconfirmed", "任务计划尚未确认（或范围已变更待重审），禁止交回",
                               exit_code=EXIT_BLOCKED)
-        self._check_exclusive_paths(
-            task_id, branch["role"], artifacts,
-            str(binding.get("workspace") or endpoint.get("workspace") or ""),
-        )
+        worktree = json.loads(attempt["worktree_json"]) if attempt.get("worktree_json") else None
+        work_root = attempt["target_workspace"] if worktree else str(binding.get("workspace") or endpoint.get("workspace") or "")
+        self._check_exclusive_paths(task_id, branch["role"], artifacts, work_root)
         result = self.handback(
             task_id=task_id, role=branch["role"], attempt_no=no, handback_state="final",
             summary=summary, assertions=list(assertions), evidence=list(evidence),
             artifacts=list(artifacts), run_no=run_no, message_refs=list(message_refs),
-            actor=branch["role"], authorized_roots=endpoint.get("roots") or [],
+            actor=branch["role"], authorized_roots=[work_root] if worktree else endpoint.get("roots") or [],
             expected_binding_generation=expected_binding_generation or str(binding.get("generation") or "0"))
         receipt = result["receipt"]
         readback = {"taskId": task_id, "attempt": no,
                     "claimReceiptId": claim_receipt_id,
                     "receiptId": receipt["receipt_id"], "state": receipt["state"],
-                    "workspace": binding.get("workspace", "")}
+                    "workspace": work_root}
         return {"ok": receipt["state"] == "accepted", "applied": result.get("applied", False),
                 "duplicate": bool(result.get("duplicate", False)),
                 "receipt": receipt, "readback": readback}
@@ -4850,11 +4863,310 @@ class Service:
         gaps = self.adapters.probe(harness, session_key, binding)
         return binding, gaps, session_key, harness
 
+    def _worktree_policy(self, spec: dict[str, Any], *, saved: bool = False) -> tuple[dict[str, Any], Any]:
+        from .admin_auth import directory_physical_identity, verify_protected_path
+        from .worktree_acl import WindowsWorktreeAcl
+
+        names = ("staging_repo", "worktree_parent", "main_repo")
+        acl = None
+        if self.source == "real":
+            deployment, _ = self._load_deployment()
+            if (not deployment or not deployment.get("dsh_medium_client_sid")
+                    or not verify_protected_path(Path(deployment["config_path"]),
+                                                 service_sid=deployment["service_sid"], private=True)):
+                raise DomainError("worktree_deployment_unverified", "缺少受保护的工作树部署配置",
+                                  exit_code=EXIT_BLOCKED)
+            policy = deployment.get("attempt_worktree")
+            if not isinstance(policy, dict) or (saved and any(spec.get(k) != policy.get(k) for k in names)):
+                raise DomainError("worktree_deployment_unverified", "工作树路径未登记或已变化", exit_code=EXIT_BLOCKED)
+            acl = WindowsWorktreeAcl(deployment["service_sid"], deployment["dsh_medium_client_sid"])
+        else:
+            policy = spec
+        result = {}
+        for key in names:
+            value = policy.get(key)
+            if not isinstance(value, str) or not Path(value).is_absolute():
+                raise DomainError("worktree_path_invalid", f"{key} 须为已存在的绝对目录", exit_code=EXIT_BLOCKED)
+            identity = directory_physical_identity(value)
+            if not identity.get("ok") or identity.get("hasReparseAncestor") or ".." in Path(value).parts:
+                raise DomainError("worktree_path_invalid", f"{key} 物理身份或祖先不合法", exit_code=EXIT_BLOCKED)
+            result[key] = str(identity["realPath"])
+        for index, name in enumerate(names):
+            for other in names[index + 1:]:
+                if self._workspaces_overlap(result[name], result[other]):
+                    raise DomainError("worktree_path_overlap", f"{name} 与 {other} 重叠", exit_code=EXIT_BLOCKED)
+        if acl:
+            acl.require_protected(Path(result["main_repo"]), tree=True)
+            acl.require_protected(Path(result["staging_repo"]), tree=True)
+            acl.require_protected(Path(result["worktree_parent"]))
+        return result, acl
+
+    def _worktree_validate(self, attempt: dict[str, Any], *, pinned: bool = False) -> dict[str, Any]:
+        from .admin_auth import directory_physical_identity
+        from .attempt_worktree import validate_worktree
+
+        meta = json.loads(attempt["worktree_json"])
+        root = attempt["target_workspace"]
+        info = directory_physical_identity(root)
+        if info.get("hasReparseAncestor"):
+            raise DomainError("worktree_identity_drift", "独立工作树经过重解析点", exit_code=EXIT_BLOCKED)
+        self._assert_frozen_workspace_identity(attempt, root)
+        try:
+            validate_worktree(Path(meta["staging_repo"]), Path(root), meta["branch"], meta["base"],
+                              meta.get("commit") if pinned else None)
+        except (OSError, ValueError) as exc:
+            raise DomainError("worktree_identity_drift", str(exc), exit_code=EXIT_BLOCKED) from exc
+        return meta
+
+    def _dispatch_in_worktree(self, task: dict[str, Any], role: str, spec: dict[str, Any],
+                              actor: str) -> dict[str, Any]:
+        from .admin_auth import directory_physical_identity
+        from .attempt_worktree import create_worktree, validate_worktree
+
+        task_id = task["task_id"]
+        keys = {"expected_attempt", "base"}
+        if self.source == "synthetic":
+            keys.update(("staging_repo", "worktree_parent", "main_repo"))
+        if (not isinstance(spec, dict) or set(spec) != keys
+                or type(spec.get("expected_attempt")) is not int
+                or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", str(spec.get("base") or ""))):
+            raise DomainError("worktree_request_invalid", "独立重试需要旧尝试号和固定基线", exit_code=EXIT_USAGE)
+        old_no = spec["expected_attempt"]
+        branch = self.branch(task_id, role)
+        current = int(branch["current_attempt"] or 0)
+        if task["status"] in ("accepted", "cancelled", "cancel_requested") or task.get("cancel_state") in ("requested", "confirmed"):
+            raise DomainError("task_closed", "任务已取消或结束", exit_code=EXIT_BLOCKED)
+        if (not self._plan_confirmed(task_id) or
+                any(b["role"] != role and self.branch_pause_reason(b)
+                    for b in self.store.rows("branches", task_id=task_id))):
+            raise DomainError("worktree_branch_blocked", "计划待确认或其他分支仍暂停", exit_code=EXIT_BLOCKED)
+        if branch.get("write_scope") in ("scope:readonly", "scope:evidence"):
+            raise DomainError("worktree_role_read_only", "只读或证据核对分支不可分配写工作树", exit_code=EXIT_BLOCKED)
+        if old_no < 1 or old_no >= MAX_ATTEMPTS_PER_BRANCH or current != old_no:
+            raise DomainError("worktree_retry_stale", "重试所指定的旧尝试已不是当前尝试", exit_code=EXIT_BLOCKED)
+        old = self.attempt(task_id, role, old_no)
+        if (old.get("write_state") != "writing" or
+                old.get("stop_state") == old.get("children_stop_state") == "confirmed"
+                or branch.get("status") in ("handed_back", "reviewed", "cancelled")):
+            raise DomainError("worktree_retry_not_applicable", "当前尝试没有可保留的旧写锁", exit_code=EXIT_BLOCKED)
+        binding, gaps, session_key, harness = self._binding_problem(task_id, role)
+        if gaps or not binding or not self._same_attempt_target(old, binding):
+            raise DomainError("worktree_binding_stale", "原宿主绑定不可用或已变更", exit_code=EXIT_BLOCKED)
+        if self.source == "real" and not self._uses_mcp_dispatch(binding):
+            raise DomainError("worktree_host_unsupported", "现有真实适配器尚无独立重试验证", exit_code=EXIT_BLOCKED)
+        candidate = json.loads(task["candidate_json"] or "{}")
+        if candidate:
+            raise DomainError("worktree_binary_candidate_unsupported",
+                              "独立重试的现有 MCP 合约只支持 Git 基线和固定交回提交，带 EXE/ASAR 冻结候选沿用原验收入口",
+                              exit_code=EXIT_BLOCKED)
+        old_root = Path(str(old.get("target_workspace") or ""))
+        self._assert_frozen_workspace_identity(old, str(old_root))
+        if directory_physical_identity(str(old_root)).get("hasReparseAncestor") or not old.get("target_workspace_real"):
+            raise DomainError("worktree_old_root_unverified", "旧目录无法验证，保留写锁", exit_code=EXIT_BLOCKED)
+
+        def ensure_idle() -> None:
+            if not self.adapters.worktree_idle(harness, session_key, binding):
+                raise DomainError("worktree_session_busy", "指定旧会话忙或空闲未知", exit_code=EXIT_BLOCKED)
+
+        ensure_idle()
+        self._check_pending_op_guard_now()
+        try:
+            policy, acl = self._worktree_policy(spec)
+            previous = json.loads(old.get("worktree_json") or "{}")
+            allowed_previous = bool(previous and old_root.parent == Path(policy["worktree_parent"]))
+            if (self._workspaces_overlap(str(old_root), policy["staging_repo"])
+                    or (not allowed_previous and self._workspaces_overlap(str(old_root), policy["worktree_parent"]))):
+                raise DomainError("worktree_path_overlap", "旧目录与暂存仓或工作树父级重叠", exit_code=EXIT_BLOCKED)
+            old_in_main = old_root.is_relative_to(Path(policy["main_repo"]))
+            if acl and not old_in_main:
+                dep, _ = self._load_deployment()
+                registered = (dep.get("attempt_worktree") or {}).get("legacy_roots", [])
+                if not allowed_previous and (not isinstance(registered, list) or str(old_root) not in registered):
+                    raise DomainError("worktree_old_root_unverified", "旧目录未获保护配置授权收紧 ACL",
+                                      exit_code=EXIT_BLOCKED)
+            no = old_no + 1
+            target = (task_id, role, str(no))
+            dispatch_id = f"{task_id}/{role}/a{no}"
+            delivery_id = f"DEL-{digest({'dispatch': dispatch_id})[:24]}"
+            generation = str(binding.get("generation") or "0")
+            meta = {**policy, "base": spec["base"], "branch": f"teamup/{dispatch_id}",
+                    "host_workspace": binding.get("workspace", ""), "old_attempt": old_no}
+            row = self.store.row("attempts", task_id=task_id, role=role, attempt_no=str(no))
+            if row:
+                if (row["state"] != "worktree_reserved" or json.loads(row.get("worktree_json") or "{}") != meta
+                        or not self._same_attempt_target(row, binding)):
+                    raise DomainError("worktree_reservation_conflict", "独立重试预留不匹配", exit_code=EXIT_BLOCKED)
+                root = Path(row["target_workspace"])
+                if root.parent != Path(policy["worktree_parent"]):
+                    raise DomainError("worktree_reservation_conflict", "预留目录不在受保护父级内", exit_code=EXIT_BLOCKED)
+            else:
+                root = Path(policy["worktree_parent"]) / uuid.uuid4().hex
+                row = {"task_id": task_id, "role": role, "attempt_no": str(no), "dispatch_id": dispatch_id,
+                       "state": "worktree_reserved", "write_state": "not_delivered", "delivery_id": delivery_id,
+                       "target_host": binding["host"], "target_session_id": binding["session_id"],
+                       "binding_generation": generation, "target_workspace": str(root),
+                       "worktree_json": canonical(meta), "created_at": utcnow(), "updated_at": utcnow()}
+                self._record("worktree.reserved", rows={"attempts": row}, task_id=task_id, role=role,
+                             actor=actor, check_controller=True, consume_proof=False)
+            if os.path.lexists(root):
+                validate_worktree(Path(meta["staging_repo"]), root, meta["branch"], meta["base"], meta["base"])
+            else:
+                create_worktree(Path(meta["staging_repo"]), root, meta["branch"], meta["base"])
+            info = directory_physical_identity(str(root))
+            if not info.get("ok") or info.get("hasReparseAncestor"):
+                raise DomainError("worktree_identity_drift", "新目录物理身份未核实", exit_code=EXIT_BLOCKED)
+            if self._unconfirmed_write_locks(workspace=str(root), exclude_attempt=target):
+                raise DomainError("stop_unconfirmed", "新目录仍与未确认写锁重叠", exit_code=EXIT_BLOCKED)
+            row.update(target_workspace_real=str(info["realPath"]), target_workspace_dev=str(info["device"]),
+                       target_workspace_ino=str(info["inode"]), state="delivering", write_state="unknown",
+                       updated_at=utcnow())
+            if acl and not old_in_main:
+                acl.seal(old_root)
+            if acl:
+                acl.seal(root)
+            ensure_idle()
+            try:
+                next_branch = self._branch_put(task_id, role, status="delivering", current_attempt=str(no),
+                                               pause_state="", pause_reason="", pause_attempt="", pause_at="",
+                                               blocker="")
+                messages = [dict(m, state="archived", detail="旧尝试消息已归档", updated_at=utcnow())
+                            for m in self.store.rows("messages", task_id=task_id)
+                            if role in (m["to_role"], m["from_role"])
+                            and m["state"] in ("queued", "delivering", "unknown", "delivered")]
+                others_blocked = any(b["role"] != role and b["status"] == "blocked"
+                                     for b in self.store.rows("branches", task_id=task_id))
+                next_task = self._task_put(task_id, status="blocked" if others_blocked else "dispatched")
+
+                def guard(conn: sqlite3.Connection) -> None:
+                    self._assert_binding_active_in_tx(conn, session_key, generation)
+                    self._assert_frozen_workspace_identity(row, str(root))
+                    if self._unconfirmed_write_locks(workspace=str(root), exclude_attempt=target, conn_override=conn):
+                        raise DomainError("stop_unconfirmed", "事务内发现写锁重叠", exit_code=EXIT_BLOCKED)
+
+                self._record("attempt.created", rows={"attempts": row, "branches": next_branch,
+                             "tasks": next_task, "messages": messages}, task_id=task_id, role=role,
+                             actor=actor, check_controller=True, extra_tx=guard)
+            except Exception:
+                if acl:
+                    acl.seal(root)
+                raise
+            if acl:
+                try:
+                    acl.activate(root)
+                    ensure_idle()
+                except Exception:
+                    acl.seal(root)
+                    raise
+            envelope = {
+                "task_id": task_id, "role": role, "attempt_no": no, "dispatch_id": dispatch_id,
+                "delivery_id": delivery_id, "harness": harness, "session_key": session_key,
+                "host": binding["host"], "session_id": binding["session_id"], "account": binding.get("account", ""),
+                "workspace": meta["host_workspace"], "execution_workspace": str(root), "source": self.source,
+                "host_version": binding.get("host_version", ""), "transport": binding.get("transport", ""),
+                "capabilities": json.loads(binding.get("capabilities_json") or "[]"),
+                "kind": "dispatch", "title": branch["title"], "task_title": task["title"], "scope": task["scope"],
+                "task_role": branch.get("task_role", ""), "write_scope": branch.get("write_scope", ""),
+                "candidate": candidate, "binding_verified": binding["verified"],
+            }
+            self._check_pending_op_guard_now()
+            result = self.adapters.deliver(harness, session_key, envelope)
+            if result.get("state") in ("queued", "unsure"):
+                result = {**result, "state": "unknown", "detail": "只读核对原投递 ID，不自动补发"}
+            if result.get("state") == "not_delivered":
+                result = {**result, "state": "blocked"}
+            if acl and result.get("state") in ("failed", "blocked"):
+                acl.seal(root)
+            attempt, updated_branch = self._apply_delivery(task_id, role, no, result, actor)
+        except (OSError, ValueError) as exc:
+            raise DomainError("worktree_io_blocked", str(exc), exit_code=EXIT_BLOCKED) from exc
+        ok = attempt["state"] == "delivered"
+        return {"ok": ok, "task_id": task_id, "blocked": [] if ok else [role],
+                "outcomes": [{"ok": ok, "role": role, "attempt": no, "code": attempt["state"],
+                              "branch_status": updated_branch["status"]}]}
+
+    def _claim_worktree(self, task_id: str, branch: dict[str, Any], attempt: dict[str, Any],
+                       endpoint: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
+        no = int(attempt["attempt_no"])
+        role = branch["role"]
+        if not self._same_attempt_target(attempt, binding) or attempt["state"] not in ("delivered", "handed_back"):
+            raise DomainError("worktree_claim_not_ready", "独立尝试未确认送达或目标变更", exit_code=EXIT_BLOCKED)
+        current = self._attempt_receipt(task_id, role, no, "claim", "accepted")
+        response = {"ok": True, "duplicate": bool(current), "taskId": task_id, "attempt": no,
+                    "claimReceiptId": self._claim_receipt_id(task_id, str(endpoint["endpointId"]), no),
+                    "state": "claimed", "workspace": attempt["target_workspace"]}
+        if current:
+            if not self._claim_matches(current, task_id, attempt, endpoint, binding):
+                raise DomainError("claim_active_owner", "独立尝试已归属另一登记端点", exit_code=EXIT_BLOCKED)
+            handback = self._attempt_receipt(task_id, role, no, "handback", "accepted")
+            response["handbackReceiptId"] = (handback or {}).get("receipt_id", "")
+            if handback:
+                response["state"] = "handed_back"
+            return response
+        if attempt["state"] != "delivered":
+            raise DomainError("worktree_claim_not_ready", "已交回尝试缺少领取凭证", exit_code=EXIT_BLOCKED)
+        self._worktree_validate(attempt)
+        self._assert_isolated_lock(attempt)
+        receipt = self._mcp_claim_receipt(task_id, branch, endpoint, binding, no, response["claimReceiptId"])
+
+        def guard(conn: sqlite3.Connection) -> None:
+            self._assert_binding_active_in_tx(conn, str(endpoint["sessionKey"]), str(attempt["binding_generation"]))
+            self._assert_frozen_workspace_identity(attempt, attempt["target_workspace"])
+            self._assert_isolated_lock(attempt, conn)
+
+        self._record("task.claimed", rows={"receipts": receipt}, task_id=task_id, role=role,
+                     actor=str(endpoint["endpointId"]), extra_tx=guard)
+        return response
+
+    def _assert_isolated_lock(self, attempt: dict[str, Any], conn: sqlite3.Connection | None = None) -> None:
+        if self._unconfirmed_write_locks(workspace=attempt["target_workspace"], conn_override=conn,
+                                         exclude_attempt=(attempt["task_id"], attempt["role"], attempt["attempt_no"])):
+            raise DomainError("stop_unconfirmed", "独立尝试目录与其他未停写工作区重叠", exit_code=EXIT_BLOCKED)
+
+    def _pin_attempt_worktree(self, attempt: dict[str, Any], items: Iterable[dict[str, Any]]) -> dict[str, Any]:
+        from .attempt_worktree import pin_worktree, pinned_file_sha256
+
+        meta = self._worktree_validate(attempt)
+        root = Path(attempt["target_workspace"])
+        repo = Path(meta["staging_repo"])
+        try:
+            _, acl = self._worktree_policy(meta, saved=True)
+            if self.source == "real" and not self._attempt_receipt(
+                    attempt["task_id"], attempt["role"], int(attempt["attempt_no"]), "claim", "accepted"):
+                raise DomainError("worktree_claim_not_ready", "独立尝试缺少领取回执", exit_code=EXIT_BLOCKED)
+            self._assert_isolated_lock(attempt)
+            files = []
+            for item in items:
+                if item.get("path"):
+                    path = Path(item["path"])
+                    rel = path.relative_to(root).as_posix()
+                    if not path.is_absolute() or any(part.casefold() == ".git" for part in Path(rel).parts):
+                        raise ValueError("工件或证据指向 Git 管理目录")
+                    files.append((rel, item.get("sha256")))
+            if acl:
+                acl.seal(root, require_no_write_handles=True)
+            def verify(commit: str, changed: list[str]) -> None:
+                self._check_exclusive_paths(attempt["task_id"], attempt["role"],
+                                            [{"path": str(root / path)} for path in changed], str(root))
+                for rel, expected in files:
+                    if not expected or pinned_file_sha256(repo, commit, rel) != expected:
+                        raise ValueError("固定提交的文件字节与已核验工件或证据不一致")
+
+            commit = pin_worktree(repo, root, meta["branch"], meta["base"], verify=verify)
+            return {**meta, "commit": commit}
+        except (OSError, ValueError) as exc:
+            raise DomainError("worktree_pin_blocked", str(exc), exit_code=EXIT_BLOCKED) from exc
+
+    def _assert_pinned_worktree(self, attempt: dict[str, Any], receipt: dict[str, Any]) -> None:
+        meta = self._worktree_validate(attempt, pinned=True)
+        if not meta.get("commit") or json.loads(receipt["refs"]).get("worktree") != meta:
+            raise DomainError("worktree_receipt_mismatch", "终验回执与固定工作树提交不一致", exit_code=EXIT_BLOCKED)
+
     @_state_locked
     @_serialized
     def dispatch(self, *, task_id: str, roles: Iterable[str] | None = None,
                  observed_candidate: dict[str, str] | None = None,
-                 actor: str | None = None) -> dict[str, Any]:
+                 actor: str | None = None,
+                 isolated_retry: dict[str, Any] | None = None) -> dict[str, Any]:
         actor = self._resolve_controller_actor(actor, "派发", task_id=task_id)
         task = self.task(task_id)
         participants = self.participants(task_id)
@@ -4866,6 +5178,10 @@ class Service:
         unknown_roles = [role for role in role_list if role not in participants]
         if unknown_roles:
             raise DomainError("bad_role", f"未知参与者：{','.join(unknown_roles)}", exit_code=EXIT_USAGE)
+        if isolated_retry is not None:
+            if len(role_list) != 1:
+                raise DomainError("worktree_retry_role", "独立重试必须且只能指定一个角色", exit_code=EXIT_USAGE)
+            return self._dispatch_in_worktree(task, role_list[0], isolated_retry, actor)
         if self._cancel_locked(task) or task["status"] in ("accepted", "cancelled"):
             raise DomainError("task_closed", "任务处于暂停/取消/结束状态，拒绝派工",
                               exit_code=EXIT_BLOCKED)
@@ -4981,6 +5297,8 @@ class Service:
                     blocked.append(role)
                     continue
             attempt_no = current + 1
+            if self.store.row("attempts", task_id=task_id, role=role, attempt_no=str(attempt_no)):
+                raise DomainError("worktree_reservation_conflict", "下一尝试号已预留，拒绝覆盖", exit_code=EXIT_BLOCKED)
             dispatch_id = f"{task_id}/{role}/a{attempt_no}"
             formal_delivery_id = f"DEL-{digest({'dispatch': dispatch_id})[:24]}"
             now = utcnow()
@@ -5185,6 +5503,10 @@ class Service:
                     self._assert_frozen_workspace_identity(attempt, ws_poll)
                 except DomainError:
                     continue
+                isolated = json.loads(attempt.get("worktree_json") or "{}")
+                if isolated:
+                    # No second upstream delivery on an isolated attempt. Only verify the original ID.
+                    continue
                 if self._unconfirmed_write_locks(
                     workspace=ws_poll, exclude_task_id=task["task_id"], same_task_role=branch["role"]
                 ):
@@ -5307,6 +5629,8 @@ class Service:
         expected = delivery_id or str(attempt.get("delivery_id") or "")
         if not expected:
             return False  # 没有正式 delivery_id 就是待核，不得用内部 dispatch_id 自证
+        if attempt.get("worktree_json") and self.source == "real" and receipt.get("execution_workspace") != attempt["target_workspace"]:
+            return False
         return (str(receipt.get("delivery_id") or "") == expected
                 and str(receipt.get("host") or "") == str(attempt["target_host"] or "")
                 and str(receipt.get("session_id") or "")
@@ -5498,6 +5822,10 @@ class Service:
         harness = branch.get("harness") or role
         session_key = branch.get("session_key") or role
         binding = self.binding(session_key) or {}
+        isolated = json.loads(attempt.get("worktree_json") or "{}")
+        if isolated:
+            self._worktree_validate(attempt)
+            self._assert_isolated_lock(attempt)
         envelope = {
             "task_id": task_id, "role": role, "attempt_no": int(attempt["attempt_no"]),
             "dispatch_id": attempt["dispatch_id"],
@@ -5508,6 +5836,8 @@ class Service:
             "account": binding.get("account", ""), "workspace": binding.get("workspace", ""),
             "binding_verified": binding.get("verified", "0"), "source": self.source,
         }
+        if isolated:
+            envelope["execution_workspace"] = attempt["target_workspace"]
         guard = self._delivery_destination_guard(
             task_id, role, int(attempt["attempt_no"]), binding,
             attempt["target_host"], attempt["target_session_id"],
@@ -5708,7 +6038,9 @@ class Service:
         harness = branch.get("harness") or role
         session_key = branch.get("session_key") or role
         binding = self.binding(session_key) or {}
-        frozen_ws = str(attempt.get("target_workspace") or binding.get("workspace") or "")
+        meta = json.loads(attempt.get("worktree_json") or "{}")
+        frozen_ws = str(meta.get("host_workspace") if meta else
+                        attempt.get("target_workspace") or binding.get("workspace") or "")
         frozen_gen = str(attempt.get("binding_generation") or "0")
         envelope = {"task_id": task_id, "role": role, "attempt_no": no,
                     "dispatch_id": attempt["dispatch_id"], "kind": "stop",
@@ -5787,6 +6119,9 @@ class Service:
                 "observerType": obs_type,
                 "observerIssuerId": obs_issuer,
             })
+            if readback.get("expectedSubtaskIds") == []:
+                obs_payload = canonical({**json.loads(obs_payload),
+                                         "childrenInventoryComplete": readback.get("childrenInventoryComplete")})
             obs_secret = str(issuer_rec.get("key_material") or "")
             if not obs_secret:
                 bad("真实模式停写证据签发者缺少可核验签名材料，保留旧写锁")
@@ -5842,13 +6177,12 @@ class Service:
         if not isinstance(expected_subtasks, list):
             bad("缺少独立预期子任务清单")
         expected_ids = [str(item).strip() for item in expected_subtasks]
-        if not expected_ids or any(not item for item in expected_ids) \
+        zero_children = not expected_ids and readback.get("childrenInventoryComplete") is True
+        if (not expected_ids and not zero_children) or any(not item for item in expected_ids) \
                 or len(set(expected_ids)) != len(expected_ids):
             bad("预期子任务清单为空、重复或格式不合法")
         children = readback.get("children")
-        if children is None:
-            children = []
-        if not isinstance(children, list) or not children:
+        if not isinstance(children, list) or (not children and not zero_children):
             bad("子任务停写证据不能为空数组")
         child_ids: set[str] = set()
         child_event_ids: set[str] = set()
@@ -6100,6 +6434,9 @@ class Service:
         if handback_state not in HAND_BACK_STATE:
             raise DomainError("bad_handback", f"交回状态只能是 {HAND_BACK_STATE}", exit_code=EXIT_USAGE)
         refs_list = [str(item) for item in refs]
+        isolated_attempt = self.store.row("attempts", task_id=task_id, role=role, attempt_no=str(attempt_no)) or {}
+        if isolated_attempt.get("worktree_json"):
+            authorized_roots = [isolated_attempt["target_workspace"]]
         authorization_records = self._authorization_records(authorized_roots)
         roots_list = [str(record["realPath"]) for record in authorization_records
                       if record.get("realPath")]
@@ -6157,7 +6494,8 @@ class Service:
         binding_for_excl = self.binding(skey_hb) or {}
         self._check_exclusive_paths(
             task_id, role, artifacts_list,
-            str(binding_for_excl.get("workspace") or (roots_list[0] if roots_list else "")),
+            str(isolated_attempt["target_workspace"] if isolated_attempt.get("worktree_json") else
+                binding_for_excl.get("workspace") or (roots_list[0] if roots_list else "")),
         )
         if int(branch["current_attempt"]) != int(attempt_no):
             receipt = self._reject_receipt(task_id=task_id, role=role, attempt_no=attempt_no, rid=rid,
@@ -6418,6 +6756,12 @@ class Service:
             bound_messages.append(str(msg))
         refs_payload = {"refs": refs_list, "messageIds": bound_messages,
                         "authorizationRoots": authorization_records}
+        if not quality and isolated_attempt.get("worktree_json"):
+            if handback_state != "final":
+                raise DomainError("worktree_final_required", "独立工作树只接受最终交回", exit_code=EXIT_BLOCKED)
+            refs_payload["worktree"] = self._pin_attempt_worktree(
+                attempt, [*normalized_artifacts, *normalized_evidence,
+                          *(ev for row in assertions_list for ev in row.get("evidence", []))])
         content_sha = digest({"evidence": normalized_evidence,
                               "artifacts": normalized_artifacts,
                               "assertions": assertions_list, "refs": refs_payload})
@@ -6449,6 +6793,8 @@ class Service:
                    "run_no": str(run_no), "handback_id": rid, "source": self.source,
                    "created_at": utcnow()}
         attempt.update(state="handed_back", detail=f"交回：{handback_state}", updated_at=utcnow())
+        if "worktree" in refs_payload:
+            attempt["worktree_json"] = canonical(refs_payload["worktree"])
         branch_row = self._branch_put(task_id, role, status="handed_back",
                                       handback_state=handback_state, blocker="")
         task_row = self._task_status_after(task_id, "collecting")
@@ -6618,6 +6964,9 @@ class Service:
                 or latest_handback["receipt_id"] != str(handback_id).strip()):
             raise DomainError("handback_mismatch",
                               f"{role} 指定的交回 {handback_id} 不是当前轮次最近一次交回，拒绝评审")
+        review_attempt = self.attempt(task_id, role, int(attempt_no))
+        if review_attempt.get("worktree_json"):
+            self._assert_pinned_worktree(review_attempt, latest_handback)
         historical = self._historical_digest_gaps(latest_handback)
         if historical:
             raise DomainError("needs_verification",
@@ -6709,6 +7058,12 @@ class Service:
                 if handback:
                     accepted_gaps.extend(self._historical_digest_gaps(handback))
                     accepted_gaps.extend(self._historical_artifact_gaps(handback))
+                    accepted_attempt = self.attempt(task_id, branch["role"], int(branch["current_attempt"]))
+                    if accepted_attempt.get("worktree_json"):
+                        try:
+                            self._assert_pinned_worktree(accepted_attempt, handback)
+                        except DomainError as exc:
+                            accepted_gaps.append(str(exc))
             if accepted_gaps:
                 raise DomainError("needs_verification",
                                   "历史交回摘要待核，不能确认已接受：" + "；".join(accepted_gaps),
@@ -6853,7 +7208,7 @@ class Service:
                     raise DomainError("branches_not_accepted", f"事务提交前分支 {tb[0]} 状态已变化，拒绝终验", exit_code=EXIT_BLOCKED)
                 att_no_tx = str(tb[3] or "0")
                 ta = conn.execute(
-                    "SELECT state, target_host, target_session_id, binding_generation "
+                    "SELECT state, target_host, target_session_id, binding_generation, worktree_json "
                     "FROM attempts WHERE task_id = ? AND role = ? AND attempt_no = ?",
                     (task_id, tb[0], att_no_tx),
                 ).fetchone()
@@ -6868,7 +7223,7 @@ class Service:
                             or str(ta[2] or "") != str(tb_bind[1] or "")
                             or str(ta[3] or "0") != str(tb_bind[2] or "0")):
                         raise DomainError("branches_not_accepted", f"事务提交前分支 {tb[0]} 绑定已变更，拒绝终验", exit_code=EXIT_BLOCKED)
-                if self.source == "real":
+                if self.source == "real" or ta[4]:
                     self._assert_binding_active_in_tx(conn, skey_tx, str(ta[3] or "0"))
                     reviewed = conn.execute(
                         "SELECT handback_id FROM receipts WHERE task_id=? AND role=? AND attempt_no=? "
@@ -6883,6 +7238,9 @@ class Service:
                     if receipt is None:
                         raise DomainError("branches_not_accepted", "事务提交前找不到当前评审对应的交回", exit_code=EXIT_BLOCKED)
                     pinned = dict(receipt)
+                    if ta[4]:
+                        attempt_row = self.attempt(task_id, tb[0], int(att_no_tx))
+                        self._assert_pinned_worktree(attempt_row, pinned)
                     byte_gaps = self._historical_digest_gaps(pinned) + self._receipt_artifact_drift(tb[0], pinned)
                     if byte_gaps:
                         raise DomainError("artifact_drift", "终验提交前复核工件失败",

@@ -500,6 +500,7 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
     return {
         "deployment_id": dep_id,
         "ledger_instance_id": ledger_id,
+        "attempt_worktree": raw.get("attempt_worktree"),
         "state_root_raw": state_root,
         "state_root": str(Path(os.path.realpath(state_root))),
         "config_path": str(Path(os.path.realpath(str(path)))),

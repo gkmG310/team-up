@@ -248,6 +248,13 @@ class ToolServer:
 
     def _check_roots(self, arguments: dict[str, Any]) -> None:
         roots = [Path(item) for item in self.endpoint.get("roots") or []]
+        task_id = str(arguments.get("taskId") or "")
+        if task_id:
+            branch = self.service._mcp_branch(task_id, self.endpoint)
+            number = int(branch["current_attempt"] or 0)
+            attempt = self.service.attempt(task_id, branch["role"], number) if number else {}
+            if attempt.get("worktree_json"):
+                roots = [Path(attempt["target_workspace"])]
         if not roots:
             raise EndpointError("roots_missing",
                                 "接入端未登记工件/证据授权根，拒绝提交路径")

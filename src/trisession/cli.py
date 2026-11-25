@@ -159,6 +159,8 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument("--task", required=True)
     dispatch.add_argument("--roles", default="", help="默认派工单全部参与者")
     dispatch.add_argument("--candidate-dir", default="")
+    dispatch.add_argument("--isolated-retry-json", default="",
+                          help="独立重试请求 JSON 文件，须指定一个角色")
     dispatch.add_argument("--commit", default="")
 
     poll = sub.add_parser("poll", help="推进排队中的投递与消息")
@@ -782,7 +784,9 @@ class App:
             observed = candidate_from_dir(self.args.candidate_dir, self.args.commit)
         roles = [role.strip() for role in self.args.roles.split(",") if role.strip()]
         result = self.service.dispatch(task_id=self.args.task, roles=roles or None,
-                                       observed_candidate=observed, actor=self.args.actor)
+                                       observed_candidate=observed, actor=self.args.actor,
+                                       isolated_retry=(json.loads(Path(self.args.isolated_retry_json).read_text(encoding="utf-8"))
+                                                       if self.args.isolated_retry_json else None))
         return result, 0 if result["ok"] else EXIT_BLOCKED
 
     def cmd_poll(self) -> tuple[dict[str, Any], int]:

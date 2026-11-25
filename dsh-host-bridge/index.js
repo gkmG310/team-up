@@ -86,6 +86,7 @@ function requestSha(envelope) {
     delivery_id: envelope.delivery_id || '', kind: envelope.kind || '',
     title: envelope.title || '', task_title: envelope.task_title || '', scope: envelope.scope || '',
     task_role: envelope.task_role || '', write_scope: envelope.write_scope || '',
+    ...(envelope.execution_workspace ? { execution_workspace: envelope.execution_workspace } : {}),
     from_role: envelope.from_role || '', msg_id: envelope.msg_id || '', body: envelope.body || '',
     ...(envelope.transport === 'mcp-claim' ? { transport: 'mcp-claim' } : {}),
   })).digest('hex')
@@ -958,11 +959,17 @@ export function apply(ctx, config) {
       if (req.method === 'GET' && url.pathname === '/health') {
         const stateResult = await readControllerState()
         const stateValue = stateResult.ok && stateResult.value && typeof stateResult.value === 'object' ? stateResult.value : null
+        const nativeStateConfirmed = typeof stateValue?.running === 'boolean'
+          && (!('sessionId' in stateValue) || stateValue.sessionId === sessionId)
         let lockPresent = false
         try { statSync(lockPath); lockPresent = true } catch { lockPresent = false }
         json(res, 200, {
           host, account, workspace, session_id: sessionId, host_version: hostVersion,
           running: Boolean(stateValue && stateValue.running),
+          target_state_readback: {
+            confirmed: nativeStateConfirmed,
+            running: nativeStateConfirmed ? stateValue.running : null,
+          },
           capabilities: ['deliver', 'readback', 'stop'],
           readback: capabilityReport(),
           capability_gap: capabilityGap(),
@@ -1071,6 +1078,7 @@ export function apply(ctx, config) {
         inflight.set(deliveryId, { promise: gate })
         try {
           const receipt = {
+            ...(envelope.execution_workspace ? { execution_workspace: envelope.execution_workspace } : {}),
             receipt_id: 'DSH-' + deliveryId.replace(/[^A-Za-z0-9_-]/g, '').slice(-24),
             delivery_id: deliveryId, host, session_id: sessionId,
             account, workspace, task_id: taskId, attempt_no: attemptNo,
@@ -1160,6 +1168,19 @@ export function apply(ctx, config) {
             }
           } catch { /* baseline is optional readback metadata */ }
 
+          if (envelope.execution_workspace) {
+            const fresh = await readControllerState()
+            const target = fresh.ok && fresh.value
+            if (!target || target.running !== false
+                || ('sessionId' in target && target.sessionId !== sessionId)) {
+              receipt.state = 'blocked'
+              receipt.detail = 'isolated_target_not_idle'
+              receipt.readback_at = nowIso()
+              await persistReceipt(receipt)
+              json(res, 200, { ...exposeReceipt(receipt), state: 'blocked' })
+              return
+            }
+          }
           let accepted = false
           try {
             const result = await controller().prompt({
@@ -1306,8 +1327,9 @@ function promptText(envelope, deliveryId, taskId, attemptNo) {
   if (envelope.kind === 'message') {
     return `【三原协作桥接】delivery_id=${deliveryId}\n来自 ${envelope.from_role || ''} 的消息：\n${envelope.body || ''}\n请在原会话中处理；不要重复派发。`
   }
+  const executionRoot = envelope.execution_workspace ? '\n本次独立工作树：' + envelope.execution_workspace + '（文件操作和终端命令均在此目录执行）' : ''
   if (envelope.transport === 'mcp-claim') {
-    return `【协作任务通知】\ndelivery_id=${deliveryId}\ntask_id=${taskId}\nattempt=${attemptNo}\n请在本会话使用 trisession_list_tasks 和 trisession_claim_task 领取此任务。领取成功后按任务范围执行，再用 trisession_submit_result 交回。尚未可领取时等待协调器读回，不执行任务，不新建会话。`
+    return `【协作任务通知】\ndelivery_id=${deliveryId}\ntask_id=${taskId}\nattempt=${attemptNo}${executionRoot}\n请在本会话使用 trisession_list_tasks 和 trisession_claim_task 领取此任务。领取成功后按任务范围执行，再用 trisession_submit_result 交回。尚未可领取时等待协调器读回，不执行任务，不新建会话。`
   }
-  return `【三原协作桥接任务】\ndelivery_id=${deliveryId}\ntask_id=${taskId}\nattempt=${attemptNo}\n标题：${title}\n任务角色：${envelope.task_role || ''}\n准写范围：${envelope.write_scope || ''}\n任务范围：${envelope.scope || ''}\n请在本会话中执行并交回；不要新建会话或重复派发。`
+  return `【三原协作桥接任务】\ndelivery_id=${deliveryId}\ntask_id=${taskId}\nattempt=${attemptNo}\n标题：${title}\n任务角色：${envelope.task_role || ''}\n准写范围：${envelope.write_scope || ''}\n任务范围：${envelope.scope || ''}${executionRoot}\n请在本会话中执行并交回；不要新建会话或重复派发。`
 }

@@ -181,6 +181,14 @@ class R10PauseTest(unittest.TestCase):
                         if row["state"] == "accepted"]
             self.assertEqual(accepted, [])
 
+    def test_authoritative_zero_child_inventory(self) -> None:
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel), tempfile.TemporaryDirectory() as raw:
+                service, task, evidence = self._setup(Path(raw), cancel=cancel)
+                evidence.update(expectedSubtaskIds=[], children=[], childrenInventoryComplete=True)
+                self.assertTrue(self._entry(service, task, cancel)(evidence)["ok"])
+                self.assertEqual("confirmed", service.attempt(task, "dsh", 1)["stop_state"])
+
     def test_all_naive_times_use_one_unambiguous_timeline(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             service, task, evidence = self._setup(Path(raw))

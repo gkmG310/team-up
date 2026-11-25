@@ -438,6 +438,19 @@ class HostBridgeAdapter(Adapter):
                         gaps.append(f"{self.role} 桥接回报 {field} 与绑定不一致")
         return gaps
 
+    def worktree_idle(self, binding: dict[str, Any]) -> bool:
+        if self._manifest_gaps():
+            return False
+        health = self._request("GET", "/health", require_switch=False)
+        if not isinstance(health, dict) or health.get("error"):
+            return False
+        if any(not binding.get(k) or health.get(k) != binding[k]
+               for k in ("host", "account", "workspace", "session_id", "host_version")):
+            return False
+        native = health.get("target_state_readback")
+        return (isinstance(native, dict) and native.get("confirmed") is True
+                and native.get("running") is False)
+
     @staticmethod
     def _normalize_opencode_dispatch(envelope: dict[str, Any],
                                       result: dict[str, Any]) -> dict[str, Any]:
@@ -521,6 +534,8 @@ class HostBridgeAdapter(Adapter):
                 and type(native.get("event_seq")) is int
                 and type(receipt.get("native_baseline_seq")) is int
                 and native["event_seq"] > receipt["native_baseline_seq"]
+                and (not envelope.get("execution_workspace") or
+                     receipt.get("execution_workspace") == envelope["execution_workspace"])
                 and (not real or all(envelope.get(key) and receipt.get(key) == envelope[key]
                                      for key in ("account", "workspace")))
                 and all(str(receipt.get(key) or "") == str(envelope.get(key) or "")
@@ -744,6 +759,12 @@ class Registry:
     def probe(self, harness: str, session_key: str, binding: dict[str, Any]) -> list[str]:
         adapter = self._get(harness, session_key)
         return adapter.probe(binding)
+
+    def worktree_idle(self, harness: str, session_key: str, binding: dict[str, Any]) -> bool:
+        adapter = self._get(harness, session_key)
+        if isinstance(adapter, SyntheticAdapter):
+            return not adapter.probe(binding) and adapter._load().get("status") == "idle"
+        return isinstance(adapter, HostBridgeAdapter) and adapter.worktree_idle(binding)
 
     def deliver(self, harness: str, session_key: str, envelope: dict[str, Any]) -> dict[str, Any]:
         return self._get(harness, session_key).deliver(envelope)

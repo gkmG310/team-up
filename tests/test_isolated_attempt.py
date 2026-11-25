@@ -1,0 +1,155 @@
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+from trisession.adapters import build_registry
+from trisession.core import DomainError, Service
+from trisession.mcp_server import ToolServer
+
+
+class IsolatedAttemptTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="独立 工作树 ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.main = self.root / "main"
+        self.stage = self.root / "stage.git"
+        self.parent = self.root / "attempts"
+        self.old = self.root / "old"
+        for p in (self.main, self.parent, self.old):
+            p.mkdir()
+        self.git(self.main, "init")
+        (self.main / "base.txt").write_bytes(b"base\n")
+        self.git(self.main, "add", "base.txt")
+        self.git(self.main, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "-m", "base")
+        self.base = self.git(self.main, "rev-parse", "HEAD")
+        self.git(self.root, "clone", "--bare", "--no-hardlinks", str(self.main), str(self.stage))
+        self.git(self.stage, "remote", "remove", "origin")
+        self.state = self.root / "state"
+        self.config = self.root / "config"
+        self.config.mkdir()
+        self.svc = self.restart()
+        self.svc.bind(role="dsh", host="dsh-desktop", session_id="synthetic-old-dsh",
+                      account="fixture", workspace=str(self.old), host_version="fixture",
+                      transport="mcp-claim", harness="dsh", actor="codex", verified=True,
+                      evidence={"method": "fixture", "checked_at": datetime.now(timezone.utc).isoformat(),
+                                "host_version": "fixture", "host": "dsh-desktop",
+                                "session_id": "synthetic-old-dsh", "verified": True})
+        self.task = self.svc.create_task(title="isolated recovery", actor="codex", plan=[
+            {"participant": "dsh", "harness": "dsh", "session": "dsh", "task_role": "execute",
+             "write_scope": "scope:branch"}])["task"]["task_id"]
+        self.endpoint = {"endpointId": "dsh", "sessionKey": "dsh", "host": "dsh-desktop",
+                         "hostType": "dsh", "workspace": str(self.old), "roots": [str(self.old)]}
+        self.a1_claim = self.svc.claim_mcp_task(endpoint=self.endpoint, task_id=self.task)
+        self.a1 = self.svc.attempt(self.task, "dsh", 1)
+        self.spec = {"expected_attempt": 1, "base": self.base, "staging_repo": str(self.stage),
+                     "worktree_parent": str(self.parent), "main_repo": str(self.main)}
+
+    def git(self, cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE,
+                                       encoding="utf-8").strip()
+
+    def restart(self):
+        return Service(self.state, build_registry(self.state / "synthetic", self.config), source="synthetic")
+
+    def dispatch(self, **change):
+        return self.svc.dispatch(task_id=self.task, roles=["dsh"], isolated_retry={**self.spec, **change},
+                                 actor="codex")
+
+    def submit(self, claim, path):
+        return self.svc.submit_mcp_result(endpoint=self.endpoint, task_id=self.task,
+                                          claim_receipt_id=claim["claimReceiptId"], summary="done", run_no=2,
+                                          assertions=[{"name": "read byte", "passed": True}],
+                                          evidence=[{"path": str(path)}], artifacts=[{"path": str(path)}])
+
+    def test_old_frozen_new_claim_and_fixed_review(self):
+        self.assertEqual("writing", self.a1["write_state"])
+        self.assertFalse(self.svc.dispatch(task_id=self.task, roles=["dsh"], actor="codex")["ok"])
+        self.assertTrue(self.dispatch()["ok"])
+        self.assertEqual(self.a1, self.svc.attempt(self.task, "dsh", 1))
+        with self.assertRaisesRegex(DomainError, "不是当前"):
+            self.dispatch()
+        claim = self.svc.claim_mcp_task(endpoint=self.endpoint, task_id=self.task)
+        self.assertEqual(2, claim["attempt"])
+        self.assertTrue(self.svc.claim_mcp_task(endpoint=self.endpoint, task_id=self.task)["duplicate"])
+        root = Path(claim["workspace"])
+        self.assertEqual(self.parent.resolve(), root.parent.resolve())
+        server = ToolServer.__new__(ToolServer)
+        server.endpoint = self.endpoint
+        server.service = self.svc
+        path = root / "result.txt"
+        path.write_bytes(b"attempt2\n")
+        server._check_roots({"taskId": self.task, "artifacts": [{"path": str(path)}]})
+        for bad in (self.old / "bad.txt", self.main / "base.txt", root / ".git"):
+            if bad.parent == self.old:
+                bad.write_bytes(b"old\n")
+            with self.assertRaises(DomainError):
+                self.submit(claim, bad)
+        with self.assertRaises(DomainError):
+            self.submit(self.a1_claim, path)
+        result = self.submit(claim, path)
+        receipt = result["receipt"]
+        self.assertEqual("accepted", receipt["state"])
+        pin = json.loads(receipt["refs"])["worktree"]
+        self.assertEqual(self.git(self.stage, "rev-parse", pin["branch"]), pin["commit"])
+        self.assertEqual(self.git(self.stage, "show", pin["commit"] + ":result.txt"), "attempt2")
+        self.assertEqual(self.base, self.git(self.main, "rev-parse", "HEAD"))
+        self.svc.review(task_id=self.task, role="dsh", decision="accept", attempt_no=2, handback_id=receipt["receipt_id"],
+                        note="bytes match", actor="codex")
+        self.git(self.stage, "update-ref", f"refs/heads/{pin['branch']}", self.base, pin["commit"])
+        with self.assertRaises(DomainError):
+            self.svc.accept_task(task_id=self.task, actor="codex")
+        self.git(self.stage, "update-ref", f"refs/heads/{pin['branch']}", pin["commit"], self.base)
+        self.assertTrue(self.svc.accept_task(task_id=self.task, actor="codex")["ok"])
+        self.assertEqual(self.a1, self.svc.attempt(self.task, "dsh", 1))
+
+    def test_busy_unknown_and_directory_overlap(self):
+        for status in ("busy", "offline"):
+            self.svc.adapters.synthetic("dsh").set_status(status)
+            with self.assertRaises(DomainError) as caught:
+                self.dispatch()
+            self.assertEqual("worktree_session_busy", caught.exception.code)
+        self.svc.adapters.synthetic("dsh").set_status("idle")
+        nested = self.old / "nested"
+        nested.mkdir()
+        for root in (self.old, nested):
+            with self.assertRaises(DomainError) as caught:
+                self.dispatch(worktree_parent=str(root))
+            self.assertEqual("worktree_path_overlap", caught.exception.code)
+        if os.name == "nt":
+            junction = self.root / "junction"
+            subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(junction), str(self.old)],
+                           check=True, capture_output=True)
+            try:
+                with self.assertRaises(DomainError):
+                    self.dispatch(worktree_parent=str(junction))
+            finally:
+                junction.rmdir()
+        self.assertEqual(1, len(self.svc.store.rows("attempts", task_id=self.task)))
+        self.assertEqual(self.a1, self.svc.attempt(self.task, "dsh", 1))
+
+    def test_reservation_restart_and_unknown_never_resends(self):
+        with patch("trisession.attempt_worktree.create_worktree", side_effect=OSError("fixture crash")):
+            with self.assertRaises(DomainError):
+                self.dispatch()
+        reserved = self.svc.attempt(self.task, "dsh", 2)
+        self.assertEqual("worktree_reserved", reserved["state"])
+        self.assertEqual("1", self.svc.branch(self.task, "dsh")["current_attempt"])
+        self.svc = self.restart()
+        with patch.object(self.svc.adapters, "deliver", side_effect=OSError("transport response lost")) as sent:
+            with self.assertRaises(DomainError):
+                self.dispatch()
+        self.assertEqual(1, sent.call_count)
+        self.svc = self.restart()
+        with patch.object(self.svc.adapters, "deliver") as sent:
+            with self.assertRaises(DomainError):
+                self.dispatch()
+            sent.assert_not_called()
+        self.assertEqual(reserved["target_workspace"], self.svc.attempt(self.task, "dsh", 2)["target_workspace"])
+        self.assertEqual(self.a1, self.svc.attempt(self.task, "dsh", 1))
