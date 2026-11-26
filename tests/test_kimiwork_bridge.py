@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from trisession.kimiwork_bridge import (
-    FALLBACK, HOOK_TOOLS, RECEIPT_TOOL, SharedMcp, pipe_transport, plugin_manifest, route_hook,
+    FALLBACK, HOOK_TOOLS, RECEIPT_TOOL, SharedMcp, hook_tools, pipe_transport, plugin_manifest, route_hook,
 )
 from trisession.mcp_server import handle_message
 from trisession.intent_signing import EphemeralReceiptSigner, verify_receipt
@@ -116,6 +116,31 @@ class KimiWorkBridgeTests(unittest.TestCase):
             self.assertTrue(re.fullmatch(hook["matcher"], "mcp__plugin-teamup-kw_tasks__trisession_claim_task"))
         with self.assertRaises(ValueError):
             plugin_manifest(runtime / "%TEMP%", python, "fixture", "S-1-5-21-1-2-3-1001")
+
+    def test_personal_market_public_names_match_desktop_wire(self):
+        market = "teamup-kw-r9-3bde6479"
+        expected = {
+            "mcp__plugin-teamup-kw_teamup-kw-r9-3bde6479_tasks__tris_43c073da": CLAIM,
+            "mcp__plugin-teamup-kw_teamup-kw-r9-3bde6479_tasks__tri_-57b9ad12": SUBMIT,
+            "mcp__plugin-teamup-kw_teamup-kw-r9-3bde6479_tasks__tri_-2b8c7f75": RECEIPT_TOOL,
+        }
+        self.assertEqual(expected, hook_tools(market))
+        manifest = plugin_manifest(Path.cwd(), Path(sys.executable), "fixture", "S-1-5-21-1-2-3-1001",
+                                   market=market)
+        hooks = manifest["hooks"]
+        for public, tool in expected.items():
+            for index, hook in enumerate(hooks):
+                self.assertEqual(index == 0 if tool == RECEIPT_TOOL else index > 0,
+                                 bool(re.fullmatch(hook["matcher"], public)))
+                self.assertTrue(hook["command"].endswith(" --market " + market))
+        event = host_event("PreToolUse", CLAIM, {"taskId": "fixture"})
+        self.assertEqual({}, route_hook(event, lambda _: self.fail("short name routed"), market=market))
+        event["tool_name"] = next(name for name, tool in expected.items() if tool == CLAIM)
+        self.assertEqual({}, route_hook(event, lambda _: self.fail("wrong market routed"),
+                                        market="teamup-kw-r9-00000000"))
+        calls = []
+        route_hook(event, lambda req: calls.append(req) or {"ok": True}, market=market)
+        self.assertEqual(["kimiwork_pre"], [req["op"] for req in calls])
 
     @unittest.skipUnless(sys.platform == "win32", "requires Windows CNG")
     def test_host_event_to_signed_readback_on_an_isolated_ledger(self):

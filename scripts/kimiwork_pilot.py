@@ -50,6 +50,10 @@ def target(path):
     return value
 
 
+def pilot_market(tag):
+    return "teamup-kw-r9-" + tag
+
+
 def prepare(root, public, metadata, tag, service_sid, desktop_sid, desktop_session, key, public_key):
     info = target(metadata)
     state, config = root / "state", root / "private"
@@ -82,7 +86,8 @@ def prepare(root, public, metadata, tag, service_sid, desktop_sid, desktop_sessi
     write(config / "deployment.json", deployment)
     write(public / "coordinator-client.json", descriptor)
     client = public / "client"
-    manifest = plugin_manifest(client, client / "runtime/python.exe", pipes, service_sid)
+    manifest = plugin_manifest(client, client / "runtime/python.exe", pipes, service_sid,
+                               market=pilot_market(tag))
     plugin_dir = public / "pilot-plugin"
     plugin_dir.mkdir()
     write(plugin_dir / "kimi.plugin.json", manifest)
@@ -172,6 +177,7 @@ def serve(root, tag, host_version):
         raise RuntimeError("Sealed manual worktree was not reserved")
     payload = "TEAMUP_R9_KIMIWORK_" + tag
     write(root / "diagnostics/ready.json", {"taskId": task, "base": base, "payload": payload,
+                                           "market": pilot_market(tag),
                                           "sha256": sha256(payload.encode("ascii")).hexdigest(),
                                           "publicKey": dep["kimiwork_manual"]["public_key_hex"]})
     return cli.main(["--source", "real", "--mode", "native", "--config-dir", str(config),

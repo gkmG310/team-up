@@ -3,7 +3,7 @@
 ## 本轮已接入的入口
 
 - Kimi Work 3.2.29.38 钩子命名与 stdin 适配，覆盖 PreToolUse、PostToolUse、PostToolUseFailure。
-- 插件 0.3.1 的 MCP 入口通过 Windows cmd.exe 启动固定的试点 Python，Daimon 官方隔离登记显示 tasks 服务及三类钩子。共享 stdio MCP 提供两项暂存工具与回执固定拒绝入口。固定拒绝不访问管道。写工具只能返回限定字段的暂存响应。
+- 插件 0.3.2 的 MCP 入口通过 Windows cmd.exe 启动固定的试点 Python，Daimon 官方隔离登记显示 tasks 服务及三类钩子。共享 stdio MCP 提供两项暂存工具与回执固定拒绝入口。固定拒绝不访问管道。写工具只能返回限定字段的暂存响应。
 - 钩子客户端通过 Windows 现有管道 API 验证专用协调器 TokenUser SID 后才发送。本轮没有安装插件或启动真实服务。
 - 使用 0 ms 回执读回与单次 3 秒管道预算。协调器现用同步串行管道，避免等待回执阻塞 Post 和 High IL 审批。钩子可用稍后短查询重试，业务请求不得自动重发。
 
@@ -50,7 +50,7 @@
 
 1. 从已核验的原会话来源取得 `sessionId`、绝对 `workspace`、`account` 和 `hostVersion`，写入受控本地目标 JSON。脚本核对原会话 ID 的 SHA-256 和已验证客户端版本 `3.2.29.38`。交接材料保留摘要即可。
 2. 在同一用户桌面打开一次 64 位管理员 Windows PowerShell。使用试点包的固定 SHA-256 运行 `Start-KimiWorkPilot.ps1`，传入 `-Tag`、`-Target`、`-Bundle`、`-ManifestSha256`。启动器先核对可见 Kimi Work 主窗口的进程映像、文件版本和 SHA-256，再核对桌面 ASAR 与 Daimon 内核 SHA-256。任一项漂移即中止试点启动。脚本启动专用协调器与 High IL 审批窗，并在 `pilot-ready.json` 给出任务 ID、工件内容、摘要和个人插件路径。
-3. 通过 Plugin Builder 校验并登记输出的个人插件目录，在「插件 → 个人」安装或更新 `Team up 试点`。回到原测试对话，通过斜杠选择插件。 [Kimi 个人插件说明](https://www.kimi.com/help/plugins-and-skills/create)
+3. 使用 Daimon 官方个人插件登记入口。将 `pilot-ready.json` 的 `market` 原样传给 `--market`，核对安装 ID 为 `teamup-kw@<market>`，在「插件 → 个人」安装 `Team up 试点 0.3.2`。回到原测试对话，通过斜杠选择插件。 [Kimi 个人插件说明](https://www.kimi.com/help/plugins-and-skills/create)
 4. 对 `pilot-ready.json` 给出的任务调用一次 `trisession_claim_task`，在 High IL 窗确认对应任务并批准。用 `trisession_get_intent_result` 读回这次意图，使用返回的工作树路径。
 5. 在该工作树用原生文件工具创建 `pilot-proof.txt`，字节与 `payload` 完全一致，文件尾没有换行。调用一次 `trisession_submit_result`，填写任务、领取回执、工件绝对路径和 `sha256`，然后在 High IL 窗批准交回。用 `trisession_get_intent_result` 读回并本地保存完整签名信封。
 6. 关闭审批窗结束试点。脚本核对 Git 固定提交、工件字节和 ACL 收权，并在私有 `diagnostics/close.json` 写入结果。用试点脚本的 `verify` 子命令传入公开目录、`close.json` 和从原会话保存的回执 JSON，复核签名、会话、任务、尝试和提交。

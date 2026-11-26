@@ -34,9 +34,10 @@ RECEIPT_SPEC = {
 }
 
 
-def qualified_name(name: str) -> str:
+def qualified_name(name: str, *, market: str | None = None) -> str:
     # Match the pinned desktop's plugin namespace, sanitization and signed 32-bit hash.
-    raw = f"mcp__plugin-{PLUGIN_NAME}_{SERVER_NAME}__{re.sub(r'_+', '_', name)}"
+    publisher = f"{PLUGIN_NAME}_{market}" if market else PLUGIN_NAME
+    raw = f"mcp__plugin-{publisher}_{SERVER_NAME}__{re.sub(r'_+', '_', name)}"
     if len(raw) <= 64:
         return raw
     value = 2166136261
@@ -48,31 +49,38 @@ def qualified_name(name: str) -> str:
     return f"{raw[:63 - len(suffix)]}_{suffix}"
 
 
-HOOK_TOOLS = {qualified_name(name): name for name in (*sorted(WRITE_TOOLS), RECEIPT_TOOL)}
+def hook_tools(market: str | None) -> dict[str, str]:
+    return {qualified_name(name, market=market): name for name in (*sorted(WRITE_TOOLS), RECEIPT_TOOL)}
 
 
-def hook_matcher(*, read: bool) -> str:
-    names = [re.escape(public) for public, name in HOOK_TOOLS.items()
+HOOK_TOOLS = hook_tools(None)
+
+
+def hook_matcher(*, read: bool, market: str | None = None) -> str:
+    names = [re.escape(public) for public, name in hook_tools(market).items()
              if (name == RECEIPT_TOOL) == read]
     return "^(?:" + "|".join(names) + ")$"
 
 
 
-def plugin_manifest(runtime: Path, python: Path, pipe: str, expected_sid: str) -> dict:
+def plugin_manifest(runtime: Path, python: Path, pipe: str, expected_sid: str,
+                    *, market: str | None = None) -> dict:
     """Build the plugin manifest for a dedicated TokenUser service account."""
     # Kimi Work interprets the hook command through a shell. Keep shell syntax
     # out of deployment inputs, while allowing spaces and Unicode in paths.
     if (not runtime.is_absolute() or not python.is_absolute()
             or any(any(symbol in str(path) for symbol in '"%&|<>^!\r\n') for path in (runtime, python))
             or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", pipe)
-            or not re.fullmatch(r"S-1(?:-[0-9]+){2,15}", expected_sid)):
+            or not re.fullmatch(r"S-1(?:-[0-9]+){2,15}", expected_sid)
+            or (market is not None and not re.fullmatch(r"teamup-kw-r9-[a-f0-9]{8}", market))):
         raise ValueError("invalid Kimi Work deployment arguments")
     entry = str(runtime / "scripts" / "kimiwork_bridge_entry.py")
     common = ["--pipe", pipe, "--service-sid", expected_sid]
-    hook_command = f'"{python}" -I -B "{entry}" hook ' + " ".join(common)
+    hook_args = [*common, "--market", market] if market else common
+    hook_command = f'"{python}" -I -B "{entry}" hook ' + " ".join(hook_args)
     return {
         "name": PLUGIN_NAME,
-        "version": "0.3.1",
+        "version": "0.3.2",
         "description": "Team up Kimi Work 原会话试点",
         "interface": {"displayName": "Team up 试点", "shortDescription": "原会话任务协作"},
         "mcpServers": {SERVER_NAME: {
@@ -82,8 +90,8 @@ def plugin_manifest(runtime: Path, python: Path, pipe: str, expected_sid: str) -
             "args": ["/d", "/c", "call", str(python), "-I", "-B", entry, "stdio", *common],
         }},
         "hooks": [
-            {"event": "PreToolUse", "matcher": hook_matcher(read=True), "command": hook_command, "timeout": 5},
-            *({"event": stage, "matcher": hook_matcher(read=False), "command": hook_command, "timeout": 5}
+            {"event": "PreToolUse", "matcher": hook_matcher(read=True, market=market), "command": hook_command, "timeout": 5},
+            *({"event": stage, "matcher": hook_matcher(read=False, market=market), "command": hook_command, "timeout": 5}
               for stage in ("PreToolUse", "PostToolUse", "PostToolUseFailure")),
         ],
     }
@@ -93,13 +101,13 @@ def veto(reply: dict) -> dict:
                                    "permissionDecisionReason": receipt_bytes(reply).decode("utf-8")}}
 
 
-def route_hook(event: dict, request) -> dict:
+def route_hook(event: dict, request, *, market: str | None = None) -> dict:
     """Only the host hook stdin contributes session identity and native invocation ID."""
     stage = event.get("hook_event_name")
     public = event.get("tool_name")
-    if not isinstance(public, str) or public not in HOOK_TOOLS:
+    name = hook_tools(market).get(public) if isinstance(public, str) else None
+    if name is None:
         return {}
-    name = HOOK_TOOLS[public]
     session = event.get("session_id")
     call_id = event.get("tool_call_id")
     args = event.get("tool_input")
@@ -201,7 +209,10 @@ def main() -> int:
     parser.add_argument("mode", choices=["hook", "stdio"])
     parser.add_argument("--pipe", required=True)
     parser.add_argument("--service-sid", required=True)
+    parser.add_argument("--market")
     args = parser.parse_args()
+    if args.market is not None and not re.fullmatch(r"teamup-kw-r9-[a-f0-9]{8}", args.market):
+        parser.error("invalid Kimi Work pilot market")
     request = pipe_transport(args.pipe, args.service_sid)
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
@@ -210,7 +221,7 @@ def main() -> int:
     raw = sys.stdin.read(128_001)
     try:
         event = json.loads(raw, object_pairs_hook=_unique_json) if len(raw) <= 128_000 else None
-        result = route_hook(event, request) if isinstance(event, dict) else veto(FALLBACK)
+        result = route_hook(event, request, market=args.market) if isinstance(event, dict) else veto(FALLBACK)
     except (UnicodeError, ValueError, RecursionError):
         result = veto(FALLBACK)
     print(json.dumps(result, ensure_ascii=False))
