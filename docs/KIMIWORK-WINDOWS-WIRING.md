@@ -3,7 +3,7 @@
 ## 本轮已接入的入口
 
 - Kimi Work 3.2.29.38 钩子命名与 stdin 适配，覆盖 PreToolUse、PostToolUse、PostToolUseFailure。
-- 共享 stdio MCP 已注册两项暂存工具与回执固定拒绝入口。固定拒绝不访问管道。写工具只能返回限定字段的暂存响应。
+- 插件 0.3.1 的 MCP 入口通过 Windows cmd.exe 启动固定的试点 Python，Daimon 官方隔离登记显示 tasks 服务及三类钩子。共享 stdio MCP 提供两项暂存工具与回执固定拒绝入口。固定拒绝不访问管道。写工具只能返回限定字段的暂存响应。
 - 钩子客户端通过 Windows 现有管道 API 验证专用协调器 TokenUser SID 后才发送。本轮没有安装插件或启动真实服务。
 - 使用 0 ms 回执读回与单次 3 秒管道预算。协调器现用同步串行管道，避免等待回执阻塞 Post 和 High IL 审批。钩子可用稍后短查询重试，业务请求不得自动重发。
 

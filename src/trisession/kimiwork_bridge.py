@@ -69,14 +69,17 @@ def plugin_manifest(runtime: Path, python: Path, pipe: str, expected_sid: str) -
         raise ValueError("invalid Kimi Work deployment arguments")
     entry = str(runtime / "scripts" / "kimiwork_bridge_entry.py")
     common = ["--pipe", pipe, "--service-sid", expected_sid]
-    hook_command = f'"{python}" -B "{entry}" hook ' + " ".join(common)
+    hook_command = f'"{python}" -I -B "{entry}" hook ' + " ".join(common)
     return {
         "name": PLUGIN_NAME,
-        "version": "0.3.0",
+        "version": "0.3.1",
         "description": "Team up Kimi Work 原会话试点",
         "interface": {"displayName": "Team up 试点", "shortDescription": "原会话任务协作"},
         "mcpServers": {SERVER_NAME: {
-            "command": str(python), "args": ["-B", entry, "stdio", *common],
+            # Kimi Work accepts a PATH command or a plugin-relative executable.
+            # cmd.exe invokes the protected Python image without PATH lookup for Python.
+            "command": "cmd.exe",
+            "args": ["/d", "/c", "call", str(python), "-I", "-B", entry, "stdio", *common],
         }},
         "hooks": [
             {"event": "PreToolUse", "matcher": hook_matcher(read=True), "command": hook_command, "timeout": 5},

@@ -102,6 +102,11 @@ class KimiWorkBridgeTests(unittest.TestCase):
         runtime = Path.cwd() / "synthetic runtime"
         python = Path(sys.executable)
         manifest = plugin_manifest(runtime, python, "fixture", "S-1-5-21-1-2-3-1001")
+        stdio = manifest["mcpServers"]["tasks"]
+        self.assertEqual("cmd.exe", stdio["command"])
+        self.assertEqual(["/d", "/c", "call", str(python), "-I", "-B",
+                          str(runtime / "scripts" / "kimiwork_bridge_entry.py"), "stdio",
+                          "--pipe", "fixture", "--service-sid", "S-1-5-21-1-2-3-1001"], stdio["args"])
         hooks = manifest["hooks"]
         read_name = "mcp__plugin-teamup-kw_tasks__trisession_get_intent_result"
         self.assertEqual({"PreToolUse", "PostToolUse", "PostToolUseFailure"}, {h["event"] for h in hooks})
