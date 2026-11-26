@@ -26,6 +26,7 @@ from trisession.kimiwork_bridge import plugin_manifest
 from trisession.kimiwork_intents import receipt_bytes
 from trisession.worktree_acl import WindowsWorktreeAcl
 
+HOST_VERSION = "3.2.29.38"
 SESSION_SHA = "8d4c0d19b0a113aa2909af15c5d107392890afcbed86391ad2d4de9942ce6f8c"
 
 
@@ -44,7 +45,7 @@ def target(path):
             or any(not isinstance(value[field], str) or not value[field].strip() for field in fields)
             or sha256(value["sessionId"].encode("utf-8")).hexdigest() != SESSION_SHA
             or not Path(value["workspace"]).is_absolute()
-            or value["hostVersion"] != "3.2.28.33"):
+            or value["hostVersion"] != HOST_VERSION):
         raise ValueError("Original Kimi Work session metadata did not match the verified target")
     return value
 

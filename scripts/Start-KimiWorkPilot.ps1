@@ -60,13 +60,37 @@ function Invoke-PilotPython([string[]]$Arguments) {
     return $result
 }
 
-PilotDirectory $root
-$stagedManifest = Join-Path $root 'manifest.json'
-Copy-Pinned (Join-Path $Bundle 'manifest.json') $stagedManifest $ManifestSha256
-$pins = Get-Content -LiteralPath $stagedManifest -Raw -Encoding UTF8 | ConvertFrom-Json
-if ($pins.desktopSid -ne $desktopSid -or $pins.desktopSession -ne $desktopSession) {
-    throw 'Elevation must use the original desktop identity and Windows session.'
+function Assert-KimiWorkBaseline($HostPins, [int]$SessionId) {
+    $main = @(Get-Process -Name Kimi -ErrorAction SilentlyContinue | Where-Object {
+        $_.SessionId -eq $SessionId -and $_.MainWindowHandle -ne 0
+    })
+    if ($main.Count -ne 1 -or $main[0].Path -ne $HostPins.exe.path -or
+        $main[0].MainModule.FileVersionInfo.ProductVersion -ne $HostPins.version) {
+        throw 'The visible Kimi Work process does not match the enrolled pilot desktop.'
+    }
+    foreach ($file in @($HostPins.exe, $HostPins.asar, $HostPins.kernel)) {
+        if ($file.sha256 -notmatch '^[a-fA-F0-9]{64}$' -or
+            (Get-FileHash -LiteralPath $file.path).Hash -ne $file.sha256) {
+            throw 'A Kimi Work installation file does not match the pilot baseline.'
+        }
+    }
 }
+
+$manifestBytes = [IO.File]::ReadAllBytes((Join-Path $Bundle 'manifest.json'))
+$manifestHasher = [Security.Cryptography.SHA256]::Create()
+try {
+    $actualManifestSha = [BitConverter]::ToString($manifestHasher.ComputeHash($manifestBytes)).Replace('-', '')
+} finally {
+    $manifestHasher.Dispose()
+}
+if ($actualManifestSha -ne $ManifestSha256) { throw 'SHA-256 mismatch for manifest.json' }
+$pins = [Text.Encoding]::UTF8.GetString($manifestBytes) | ConvertFrom-Json
+if ($pins.desktopSid -ne $desktopSid -or $pins.desktopSession -ne $desktopSession -or $pins.tag -ne $Tag) {
+    throw 'The elevation identity, Windows session or pilot tag does not match the manifest.'
+}
+Assert-KimiWorkBaseline $pins.kimiWork $desktopSession
+PilotDirectory $root
+[IO.File]::WriteAllBytes((Join-Path $root 'manifest.json'), $manifestBytes)
 foreach ($file in @('candidate.zip','LabLauncher.R9.dll','machine_key_probe.py')) {
     Copy-Pinned (Join-Path $Bundle $file) (Join-Path $root $file) $pins.files.$file
 }

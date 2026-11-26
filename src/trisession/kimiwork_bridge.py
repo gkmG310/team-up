@@ -1,4 +1,4 @@
-"""Kimi Work 3.2.28.33 hook and stdio adapters for the isolated pilot."""
+"""Kimi Work Desktop hook and stdio adapters for the isolated pilot."""
 from __future__ import annotations
 
 import json
