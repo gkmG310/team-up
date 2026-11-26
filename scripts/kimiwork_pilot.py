@@ -103,6 +103,15 @@ def git(repo, *args):
     return result.stdout.strip()
 
 
+def seed_staging(main, staging, bundle, base):
+    # Local fetch starts Git's MSYS shell, which cannot start on the private service desktop.
+    git(main, "bundle", "create", str(bundle), "HEAD")
+    git(staging, "init", "--bare", "--quiet", "--template=")
+    git(staging, "bundle", "unbundle", str(bundle))
+    git(staging, "update-ref", "refs/heads/pilot-base", base)
+    bundle.unlink()
+
+
 def serve(root, tag, host_version):
     os.environ.pop("TRISESSION_ALLOW_REAL_DELIVERY", None)
     state, config = root / "state", root / "private"
@@ -118,10 +127,7 @@ def serve(root, tag, host_version):
     git(main, "-c", "user.name=Team up pilot", "-c", "user.email=teamup-pilot@localhost",
         "commit", "--quiet", "-m", "Isolated pilot base")
     base = git(main, "rev-parse", "HEAD")
-    git(staging, "init", "--bare", "--quiet", "--template=")
-    # Local fetch also opens the fixed source repo in a Git child process.
-    git(staging, "-c", f"safe.directory={main}", "fetch", "--quiet",
-        "--no-tags", "--no-recurse-submodules", str(main), base)
+    seed_staging(main, staging, state / "pilot-base.bundle", base)
     endpoint = read(config / "mcp/kimiwork.json")
     service = Service(state, build_registry(state, config, mode="native"),
                       source="real", coordinator_service=True)
