@@ -1,0 +1,371 @@
+
+"""Isolated Kimi Work async intent contract.
+
+The caller of hook(), approval and scoped receipt APIs is a trusted adapter.
+This module is not wired to MCP, a named pipe, or the production state store.
+"""
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+import hmac
+import json
+import math
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import time
+
+from .mcp_server import EndpointError, ToolServer
+
+
+WRITE_TOOLS = frozenset({"trisession_claim_task", "trisession_submit_result"})
+_HEX = re.compile(r"[0-9a-f]{64}\Z")
+_CALL = re.compile(r"[\w.:/-]{1,192}\Z")
+_RESULTS = frozenset({"worktree_root", "branch", "commit_sha", "artifact_digest",
+                      "claim_receipt", "handback_receipt"})
+_TERMINAL = frozenset({"executed", "denied", "expired", "rejected"})
+
+
+class IntentError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def receipt_bytes(value: dict) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
+
+
+def _unique_json(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _arguments(tool: str, args: dict) -> tuple[str, str]:
+    if tool not in WRITE_TOOLS:
+        raise IntentError("tool_out_of_scope")
+    try:
+        ToolServer._check_schema(None, tool, args)
+        packed = receipt_bytes(args)
+    except (EndpointError, TypeError, ValueError, RecursionError) as error:
+        raise IntentError("invalid_arguments") from error
+    if len(packed) > 65536 or not args.get("taskId"):
+        raise IntentError("invalid_arguments")
+    return packed.decode("utf-8"), sha256(packed).hexdigest()
+
+
+@dataclass(frozen=True)
+class Binding:
+    """Already validated by a separate trusted caller transport."""
+    endpoint: str
+    epoch: int
+    session_digest: str
+
+
+class IntentLedger:
+    def __init__(self, path: Path, *, sign, resolve_attempt, execute, clock=time.time):
+        self.path = Path(path)
+        self.sign = sign
+        self.resolve_attempt = resolve_attempt
+        self.execute = execute
+        self.clock = clock
+        with closing(sqlite3.connect(self.path)) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS kwi_sequence (id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
+                INSERT OR IGNORE INTO kwi_sequence VALUES (1, 0);
+                CREATE TABLE IF NOT EXISTS kwi_binding (
+                    endpoint TEXT PRIMARY KEY, epoch INTEGER NOT NULL, session TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS kwi_pre (
+                    endpoint TEXT NOT NULL, call_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+                    tool TEXT NOT NULL, args_sha TEXT NOT NULL, seq INTEGER NOT NULL,
+                    expires REAL NOT NULL, state TEXT NOT NULL,
+                    PRIMARY KEY(endpoint, call_id)
+                );
+                CREATE TABLE IF NOT EXISTS kwi_intent (
+                    id TEXT PRIMARY KEY, endpoint TEXT NOT NULL, epoch INTEGER NOT NULL,
+                    tool TEXT NOT NULL, args TEXT NOT NULL, args_sha TEXT NOT NULL,
+                    seq INTEGER NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL,
+                    call_id TEXT, session TEXT, attempt INTEGER, nonce TEXT UNIQUE,
+                    displayed_digest TEXT, terminal TEXT
+                );
+                CREATE INDEX IF NOT EXISTS kwi_intent_liveness ON kwi_intent (state, expires);
+            """)
+
+    @contextmanager
+    def _tx(self):
+        with closing(sqlite3.connect(self.path, timeout=5, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _sequence(db) -> int:
+        db.execute("UPDATE kwi_sequence SET value=value+1 WHERE id=1")
+        return db.execute("SELECT value FROM kwi_sequence WHERE id=1").fetchone()[0]
+
+    @staticmethod
+    def _binding(db, binding: Binding) -> None:
+        if type(binding.epoch) is not int or binding.epoch < 1:
+            raise IntentError("binding_unverified")
+        row = db.execute("SELECT epoch, session FROM kwi_binding WHERE endpoint=?",
+                         (binding.endpoint,)).fetchone()
+        if not row or tuple(row) != (binding.epoch, binding.session_digest):
+            raise IntentError("binding_unverified")
+
+    @staticmethod
+    def _call_id(call_id: str) -> None:
+        if not isinstance(call_id, str) or not _CALL.fullmatch(call_id):
+            raise IntentError("native_call_invalid")
+
+    @staticmethod
+    def _intent(db, ident: str):
+        if not isinstance(ident, str) or not _HEX.fullmatch(ident):
+            raise IntentError("intent_unknown")
+        row = db.execute("SELECT * FROM kwi_intent WHERE id=?", (ident,)).fetchone()
+        if not row:
+            raise IntentError("intent_unknown")
+        return row
+
+    def _finish(self, db, row, decision: str, code: str, result: dict | None = None):
+        if decision not in _TERMINAL:
+            raise IntentError("decision_invalid")
+        if result is not None and (not isinstance(result, dict) or set(result) - _RESULTS
+                                  or any(not isinstance(v, str) for v in result.values())):
+            raise IntentError("unsafe_result")
+        args = json.loads(row["args"])
+        receipt = {
+            "receipt_version": 1, "intent_id": row["id"], "tool_call_id": row["call_id"],
+            "endpoint": row["endpoint"], "binding_epoch": row["epoch"], "session_digest": row["session"],
+            "tool_name": row["tool"], "args_sha256": row["args_sha"], "decision": decision,
+            "reason_code": code, "task_id": args["taskId"], "attempt_id": row["attempt"],
+            "ledger_seq": self._sequence(db),
+        }
+        receipt.update(result or {})
+        signature = self.sign(receipt_bytes(receipt))
+        if not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{128}", signature):
+            raise IntentError("receipt_signature_invalid")
+        signed = {"receipt": receipt, "signature": signature}
+        db.execute("UPDATE kwi_intent SET state=?, terminal=?, nonce=NULL, args=? WHERE id=?",
+                   (decision, receipt_bytes(signed).decode(), receipt_bytes({"taskId": args["taskId"]}).decode(), row["id"]))
+        return signed
+
+    def register_binding(self, binding: Binding) -> None:
+        if (not isinstance(binding.endpoint, str) or not re.fullmatch(r"[\w-]{1,48}", binding.endpoint)
+                or type(binding.epoch) is not int or binding.epoch < 1
+                or not isinstance(binding.session_digest, str) or not _HEX.fullmatch(binding.session_digest)):
+            raise IntentError("binding_invalid")
+        with self._tx() as db:
+            old = db.execute("SELECT epoch FROM kwi_binding WHERE endpoint=?", (binding.endpoint,)).fetchone()
+            if old and binding.epoch <= old[0]:
+                raise IntentError("binding_epoch_stale")
+            db.execute("INSERT OR REPLACE INTO kwi_binding VALUES (?, ?, ?)",
+                       (binding.endpoint, binding.epoch, binding.session_digest))
+            db.execute("UPDATE kwi_pre SET state='revoked' WHERE endpoint=? AND state='pre_registered'",
+                       (binding.endpoint,))
+            rows = db.execute("SELECT * FROM kwi_intent WHERE endpoint=? AND state IN "
+                              "('received_unverified','awaiting_human_approval')", (binding.endpoint,)).fetchall()
+            for row in rows:
+                self._finish(db, row, "rejected", "stale_binding_epoch")
+
+    @staticmethod
+    def _completed_hook(now: float, completed_at: float, deadline: float) -> bool:
+        return (type(completed_at) in (int, float) and type(deadline) in (int, float)
+                and math.isfinite(completed_at) and math.isfinite(deadline)
+                and now - 60 <= completed_at <= now < deadline <= completed_at + 60)
+
+    def record_pre(self, binding: Binding, call_id: str, tool: str, args: dict, *,
+                   completed_at: float, deadline: float):
+        """Record a successful completion from a trusted host observer.
+
+        Merely sending the hook payload before the hook process exits is insufficient.
+        """
+        self._call_id(call_id)
+        _, args_sha = _arguments(tool, args)
+        with self._tx() as db:
+            self._binding(db, binding)
+            now = self.clock()
+            if not self._completed_hook(now, completed_at, deadline):
+                raise IntentError("pre_completion_unverified")
+            seq = self._sequence(db)
+            try:
+                db.execute("INSERT INTO kwi_pre VALUES (?,?,?,?,?,?,?,'pre_registered')",
+                           (binding.endpoint, call_id, binding.epoch, tool, args_sha, seq, now + 60))
+            except sqlite3.IntegrityError as error:
+                raise IntentError("native_call_replayed") from error
+
+    def receive(self, endpoint: str, tool: str, args: dict) -> dict:
+        """Handle a shared MCP request without looking up or consuming a pre-proof."""
+        packed, args_sha = _arguments(tool, args)
+        with self._tx() as db:
+            binding = db.execute("SELECT epoch FROM kwi_binding WHERE endpoint=?", (endpoint,)).fetchone()
+            if not binding:
+                raise IntentError("endpoint_unregistered")
+            now = self.clock()
+            # Retain the ID tombstone, discard raw arguments of abandoned MCP responses.
+            db.execute("UPDATE kwi_intent SET state='expired', args='{}' WHERE endpoint=? "
+                       "AND state='received_unverified' AND expires<=?", (endpoint, now))
+            # No approval UI, business writer or pre-proof is consulted on this path.
+            live = db.execute("SELECT count(*) FROM kwi_intent WHERE endpoint=? AND state IN "
+                              "('received_unverified','awaiting_human_approval') AND expires>?",
+                              (endpoint, now)).fetchone()[0]
+            if live >= 64:
+                raise IntentError("pending_intent_limit")
+            ident = secrets.token_hex(32)
+            seq = self._sequence(db)
+            db.execute("INSERT INTO kwi_intent (id,endpoint,epoch,tool,args,args_sha,seq,expires,state) "
+                       "VALUES (?,?,?,?,?,?,?,?,'received_unverified')",
+                       (ident, endpoint, binding[0], tool, packed, args_sha, seq, now + 10))
+        return {"intent_id": ident, "status": "intent_received_pending_verification",
+                "tool": tool, "args_sha256": args_sha,
+                "next_action": "Call trisession_get_intent_result with this intent_id."}
+
+    def record_post(self, binding: Binding, call_id: str, tool: str, args: dict,
+                    tool_output: str, *, completed_at: float, deadline: float) -> dict:
+        """Return an internal ticket for the approval UI. The hook receives only an ACK."""
+        self._call_id(call_id)
+        _, args_sha = _arguments(tool, args)
+        try:
+            if not isinstance(tool_output, str) or len(tool_output.encode("utf-8")) >= 512:
+                raise ValueError("invalid response length")
+            bridge_result = json.loads(tool_output, object_pairs_hook=_unique_json)
+            if not isinstance(bridge_result, dict):
+                raise ValueError("invalid response structure")
+        except (UnicodeError, ValueError) as error:
+            raise IntentError("intent_response_invalid") from error
+        expected = {"intent_id": bridge_result.get("intent_id"),
+                    "status": "intent_received_pending_verification", "tool": tool, "args_sha256": args_sha,
+                    "next_action": "Call trisession_get_intent_result with this intent_id."}
+        if bridge_result != expected:
+            raise IntentError("intent_response_mismatch")
+        missing = False
+        with self._tx() as db:
+            self._binding(db, binding)
+            row = self._intent(db, expected["intent_id"])
+            now = self.clock()
+            if not self._completed_hook(now, completed_at, deadline):
+                raise IntentError("post_completion_unverified")
+            if (row["endpoint"], row["epoch"], row["tool"], row["args_sha"]) != (
+                    binding.endpoint, binding.epoch, tool, args_sha):
+                raise IntentError("intent_scope_mismatch")
+            if row["state"] != "received_unverified" or row["expires"] <= now:
+                raise IntentError("intent_unavailable")
+            pre = db.execute("SELECT * FROM kwi_pre WHERE endpoint=? AND call_id=?",
+                             (binding.endpoint, call_id)).fetchone()
+            if not pre:
+                missing = True
+                db.execute("INSERT INTO kwi_pre VALUES (?,?,?,?,?,?,?,'missing_pre')", (
+                    binding.endpoint, call_id, binding.epoch, tool, args_sha, self._sequence(db), now))
+                db.execute("UPDATE kwi_intent SET state='rejected', args='{}' WHERE id=?", (row["id"],))
+            elif (pre["epoch"], pre["tool"], pre["args_sha"], pre["state"]) != (
+                    binding.epoch, tool, args_sha, "pre_registered"):
+                raise IntentError("pre_scope_mismatch")
+            elif pre["expires"] <= now or pre["seq"] >= row["seq"]:
+                raise IntentError("pre_causality_unverified")
+            else:
+                frozen_args = json.loads(row["args"])
+                attempt = self.resolve_attempt(db, tool, frozen_args)
+                if type(attempt) is not int or attempt < 1:
+                    raise IntentError("attempt_unverified")
+                ticket = {"intent_id": row["id"], "binding_epoch": binding.epoch,
+                          "session_digest": binding.session_digest, "tool_call_id": call_id,
+                          "tool": tool, "args_sha256": args_sha, "task_id": frozen_args["taskId"], "attempt": attempt}
+                shown = sha256(receipt_bytes(ticket)).hexdigest()
+                nonce = secrets.token_hex(32)
+                db.execute("UPDATE kwi_pre SET state='paired' WHERE endpoint=? AND call_id=?",
+                           (binding.endpoint, call_id))
+                db.execute("UPDATE kwi_intent SET state='awaiting_human_approval', call_id=?, session=?, "
+                           "attempt=?, nonce=?, displayed_digest=?, expires=? WHERE id=?",
+                           (call_id, binding.session_digest, attempt, nonce, shown, now + 150, row["id"]))
+        if missing:
+            raise IntentError("missing_pre_proof")
+        return {"intent_id": row["id"], "nonce": nonce, "displayed_digest": shown}
+
+    def record_failure(self, binding: Binding, call_id: str) -> None:
+        self._call_id(call_id)
+        with self._tx() as db:
+            self._binding(db, binding)
+            db.execute("INSERT OR IGNORE INTO kwi_pre VALUES (?,?,?,'','',?,?,'aborted_tool_error')",
+                       (binding.endpoint, call_id, binding.epoch, self._sequence(db), self.clock()))
+            db.execute("UPDATE kwi_pre SET state='aborted_tool_error' WHERE endpoint=? AND call_id=? "
+                       "AND epoch=? AND state='pre_registered'", (binding.endpoint, call_id, binding.epoch))
+            row = db.execute("SELECT * FROM kwi_intent WHERE endpoint=? AND epoch=? AND call_id=? "
+                             "AND state='awaiting_human_approval'", (binding.endpoint, binding.epoch, call_id)).fetchone()
+            if row:
+                db.execute("UPDATE kwi_pre SET state='aborted_tool_error' WHERE endpoint=? AND call_id=? AND epoch=?",
+                           (binding.endpoint, call_id, binding.epoch))
+                self._finish(db, row, "rejected", "host_tool_failed")
+
+    def decide(self, intent_id: str, nonce: str, displayed_digest: str, *, approve: bool) -> dict:
+        """Execute inside the trusted approver path and the same ledger transaction."""
+        if type(approve) is not bool or not isinstance(nonce, str) or not isinstance(displayed_digest, str):
+            raise IntentError("approval_invalid")
+        with self._tx() as db:
+            row = self._intent(db, intent_id)
+            if (row["state"] != "awaiting_human_approval"
+                    or not hmac.compare_digest(row["nonce"], nonce)
+                    or not hmac.compare_digest(row["displayed_digest"], displayed_digest)):
+                raise IntentError("approval_mismatch")
+            self._binding(db, Binding(row["endpoint"], row["epoch"], row["session"]))
+            if row["expires"] <= self.clock():
+                return self._finish(db, row, "expired", "approval_timeout")
+            if not approve:
+                return self._finish(db, row, "denied", "human_denied")
+            args = json.loads(row["args"])
+            current_attempt = self.resolve_attempt(db, row["tool"], args)
+            if type(current_attempt) is not int or current_attempt != row["attempt"]:
+                return self._finish(db, row, "rejected", "attempt_changed")
+            # The internal fixture writer must use this transaction without committing or doing external I/O.
+            result = self.execute(db, row["tool"], args, row["attempt"])
+            if not isinstance(result, dict):
+                raise IntentError("execution_result_unverified")
+            if row["tool"] == "trisession_claim_task":
+                valid = bool(re.fullmatch(r"CLM-[0-9a-f]{20}", str(result.get("claim_receipt", ""))))
+            else:
+                valid = (bool(re.fullmatch(r"R-[0-9a-f]{16}", str(result.get("handback_receipt", ""))))
+                         and bool(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", str(result.get("commit_sha", ""))))
+                         and bool(_HEX.fullmatch(str(result.get("artifact_digest", "")))))
+            if not valid:
+                raise IntentError("execution_result_unverified")
+            return self._finish(db, row, "executed", "approved", result)
+
+    def read_result(self, binding: Binding, intent_id: str, *, wait_ms: int = 0) -> dict:
+        """Require verified session scope separately from the model-visible intent ID."""
+        if type(wait_ms) is not int or not 0 <= wait_ms <= 25000:
+            raise IntentError("wait_invalid")
+        end = time.monotonic() + wait_ms / 1000
+        while True:
+            with self._tx() as db:
+                self._binding(db, binding)
+                row = self._intent(db, intent_id)
+                if (row["endpoint"] != binding.endpoint or row["epoch"] != binding.epoch
+                        or (row["session"] and row["session"] != binding.session_digest)):
+                    raise IntentError("receipt_scope_unverified")
+                if not row["session"] and row["state"] == "rejected" and not row["terminal"]:
+                    return {"status": "rejected", "reason_code": "missing_pre_proof"}
+                if not row["session"] and (row["state"] == "expired" or row["expires"] <= self.clock()):
+                    if row["state"] != "expired":
+                        db.execute("UPDATE kwi_intent SET state='expired', args='{}' WHERE id=?", (intent_id,))
+                    return {"status": "expired", "reason_code": "expired_post_hook"}
+                if row["terminal"]:
+                    return json.loads(row["terminal"])
+                if row["expires"] <= self.clock():
+                    return self._finish(db, row, "expired", "approval_timeout")
+                status = row["state"]
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return {"status": status}
+            time.sleep(min(0.05, remaining))
