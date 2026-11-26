@@ -71,12 +71,16 @@ class Binding:
 
 
 class IntentLedger:
-    def __init__(self, path: Path, *, sign, resolve_attempt, execute, clock=time.time):
+    def __init__(self, path: Path, *, sign, resolve_attempt, execute, clock=time.time,
+                 allow_hook_registration: bool = False):
         self.path = Path(path)
         self.sign = sign
         self.resolve_attempt = resolve_attempt
         self.execute = execute
         self.clock = clock
+        if type(allow_hook_registration) is not bool:
+            raise TypeError("allow_hook_registration must be a boolean")
+        self.allow_hook_registration = allow_hook_registration
         with closing(sqlite3.connect(self.path)) as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS kwi_sequence (id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
@@ -99,6 +103,12 @@ class IntentLedger:
                 );
                 CREATE INDEX IF NOT EXISTS kwi_intent_liveness ON kwi_intent (state, expires);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            for table in ("kwi_pre", "kwi_intent"):
+                columns = db.execute(f"PRAGMA table_info({table})").fetchall()
+                if not any(column[1] == "hook_evidence" for column in columns):
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN hook_evidence TEXT")
+            db.commit()
 
     @contextmanager
     def _tx(self):
@@ -154,6 +164,8 @@ class IntentLedger:
             "reason_code": code, "task_id": args["taskId"], "attempt_id": row["attempt"],
             "ledger_seq": self._sequence(db),
         }
+        if row["hook_evidence"] == "registered":
+            receipt["hook_evidence"] = "registered"
         receipt.update(result or {})
         signature = self.sign(receipt_bytes(receipt))
         if not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{128}", signature):
@@ -187,23 +199,27 @@ class IntentLedger:
                 and math.isfinite(completed_at) and math.isfinite(deadline)
                 and now - 60 <= completed_at <= now < deadline <= completed_at + 60)
 
-    def record_pre(self, binding: Binding, call_id: str, tool: str, args: dict, *,
-                   completed_at: float, deadline: float):
-        """Record a successful completion from a trusted host observer.
+    def _hook_evidence(self, now, completed_at, deadline, stage: str) -> str:
+        if completed_at is None and deadline is None and self.allow_hook_registration:
+            return "registered"
+        if not self._completed_hook(now, completed_at, deadline):
+            raise IntentError(f"{stage}_completion_unverified")
+        return "host_completed"
 
-        Merely sending the hook payload before the hook process exits is insufficient.
-        """
+    def record_pre(self, binding: Binding, call_id: str, tool: str, args: dict, *,
+                   completed_at: float | None = None, deadline: float | None = None):
+        """Register the trusted hook payload, or require host completion in strict mode."""
         self._call_id(call_id)
         _, args_sha = _arguments(tool, args)
         with self._tx() as db:
             self._binding(db, binding)
             now = self.clock()
-            if not self._completed_hook(now, completed_at, deadline):
-                raise IntentError("pre_completion_unverified")
+            evidence = self._hook_evidence(now, completed_at, deadline, "pre")
             seq = self._sequence(db)
             try:
-                db.execute("INSERT INTO kwi_pre VALUES (?,?,?,?,?,?,?,'pre_registered')",
-                           (binding.endpoint, call_id, binding.epoch, tool, args_sha, seq, now + 60))
+                db.execute("INSERT INTO kwi_pre "
+                           "(endpoint,call_id,epoch,tool,args_sha,seq,expires,state,hook_evidence) VALUES (?,?,?,?,?,?,?,'pre_registered',?)",
+                           (binding.endpoint, call_id, binding.epoch, tool, args_sha, seq, now + 60, evidence))
             except sqlite3.IntegrityError as error:
                 raise IntentError("native_call_replayed") from error
 
@@ -234,7 +250,8 @@ class IntentLedger:
                 "next_action": "Call trisession_get_intent_result with this intent_id."}
 
     def record_post(self, binding: Binding, call_id: str, tool: str, args: dict,
-                    tool_output: str, *, completed_at: float, deadline: float) -> dict:
+                    tool_output: str, *, completed_at: float | None = None,
+                    deadline: float | None = None) -> dict:
         """Return an internal ticket for the approval UI. The hook receives only an ACK."""
         self._call_id(call_id)
         _, args_sha = _arguments(tool, args)
@@ -256,8 +273,7 @@ class IntentLedger:
             self._binding(db, binding)
             row = self._intent(db, expected["intent_id"])
             now = self.clock()
-            if not self._completed_hook(now, completed_at, deadline):
-                raise IntentError("post_completion_unverified")
+            evidence = self._hook_evidence(now, completed_at, deadline, "post")
             if (row["endpoint"], row["epoch"], row["tool"], row["args_sha"]) != (
                     binding.endpoint, binding.epoch, tool, args_sha):
                 raise IntentError("intent_scope_mismatch")
@@ -267,12 +283,15 @@ class IntentLedger:
                              (binding.endpoint, call_id)).fetchone()
             if not pre:
                 missing = True
-                db.execute("INSERT INTO kwi_pre VALUES (?,?,?,?,?,?,?,'missing_pre')", (
+                db.execute("INSERT INTO kwi_pre "
+                           "(endpoint,call_id,epoch,tool,args_sha,seq,expires,state,hook_evidence) VALUES (?,?,?,?,?,?,?,'missing_pre',NULL)", (
                     binding.endpoint, call_id, binding.epoch, tool, args_sha, self._sequence(db), now))
                 db.execute("UPDATE kwi_intent SET state='rejected', args='{}' WHERE id=?", (row["id"],))
             elif (pre["epoch"], pre["tool"], pre["args_sha"], pre["state"]) != (
                     binding.epoch, tool, args_sha, "pre_registered"):
                 raise IntentError("pre_scope_mismatch")
+            elif (pre["hook_evidence"] or "host_completed") != evidence:
+                raise IntentError("hook_evidence_mismatch")
             elif pre["expires"] <= now or pre["seq"] >= row["seq"]:
                 raise IntentError("pre_causality_unverified")
             else:
@@ -283,22 +302,26 @@ class IntentLedger:
                 ticket = {"intent_id": row["id"], "binding_epoch": binding.epoch,
                           "session_digest": binding.session_digest, "tool_call_id": call_id,
                           "tool": tool, "args_sha256": args_sha, "task_id": frozen_args["taskId"], "attempt": attempt}
+                if evidence == "registered":
+                    ticket["hook_evidence"] = evidence
                 shown = sha256(receipt_bytes(ticket)).hexdigest()
                 nonce = secrets.token_hex(32)
                 db.execute("UPDATE kwi_pre SET state='paired' WHERE endpoint=? AND call_id=?",
                            (binding.endpoint, call_id))
                 db.execute("UPDATE kwi_intent SET state='awaiting_human_approval', call_id=?, session=?, "
-                           "attempt=?, nonce=?, displayed_digest=?, expires=? WHERE id=?",
-                           (call_id, binding.session_digest, attempt, nonce, shown, now + 150, row["id"]))
+                           "attempt=?, nonce=?, displayed_digest=?, expires=?, hook_evidence=? WHERE id=?",
+                           (call_id, binding.session_digest, attempt, nonce, shown, now + 150, evidence, row["id"]))
         if missing:
             raise IntentError("missing_pre_proof")
-        return {"intent_id": row["id"], "nonce": nonce, "displayed_digest": shown}
+        return {"intent_id": row["id"], "nonce": nonce, "displayed_digest": shown,
+                "hook_evidence": evidence}
 
     def record_failure(self, binding: Binding, call_id: str) -> None:
         self._call_id(call_id)
         with self._tx() as db:
             self._binding(db, binding)
-            db.execute("INSERT OR IGNORE INTO kwi_pre VALUES (?,?,?,'','',?,?,'aborted_tool_error')",
+            db.execute("INSERT OR IGNORE INTO kwi_pre "
+                           "(endpoint,call_id,epoch,tool,args_sha,seq,expires,state,hook_evidence) VALUES (?,?,?,'','',?,?,'aborted_tool_error',NULL)",
                        (binding.endpoint, call_id, binding.epoch, self._sequence(db), self.clock()))
             db.execute("UPDATE kwi_pre SET state='aborted_tool_error' WHERE endpoint=? AND call_id=? "
                        "AND epoch=? AND state='pre_registered'", (binding.endpoint, call_id, binding.epoch))
@@ -320,6 +343,8 @@ class IntentLedger:
                     or not hmac.compare_digest(row["displayed_digest"], displayed_digest)):
                 raise IntentError("approval_mismatch")
             self._binding(db, Binding(row["endpoint"], row["epoch"], row["session"]))
+            if row["hook_evidence"] == "registered" and not self.allow_hook_registration:
+                raise IntentError("hook_registration_disabled")
             if row["expires"] <= self.clock():
                 return self._finish(db, row, "expired", "approval_timeout")
             if not approve:
@@ -342,30 +367,84 @@ class IntentLedger:
                 raise IntentError("execution_result_unverified")
             return self._finish(db, row, "executed", "approved", result)
 
-    def read_result(self, binding: Binding, intent_id: str, *, wait_ms: int = 0) -> dict:
-        """Require verified session scope separately from the model-visible intent ID."""
+    def expire_intents(self) -> None:
+        """Advance expiry from the coordinator writer, never from receipt queries."""
+        with self._tx() as db:
+            now = self.clock()
+            db.execute("UPDATE kwi_intent SET state='expired', args='{}' WHERE "
+                       "state='received_unverified' AND expires<=?", (now,))
+            rows = db.execute("SELECT * FROM kwi_intent WHERE state='awaiting_human_approval' "
+                              "AND expires<=?", (now,)).fetchall()
+            for row in rows:
+                self._finish(db, row, "expired", "approval_timeout")
+
+    def read_result(self, binding: Binding, intent_id: str, *, wait_ms: int = 0,
+                    scope: tuple[str, int] | None = None) -> dict:
+        """Read a snapshot scoped to a verified session, without advancing expiry."""
         if type(wait_ms) is not int or not 0 <= wait_ms <= 25000:
             raise IntentError("wait_invalid")
         end = time.monotonic() + wait_ms / 1000
+        uri = f"{self.path.resolve().as_uri()}?mode=ro"
         while True:
-            with self._tx() as db:
+            busy_budget = max(0.0, min(5.0, end - time.monotonic()))
+            with closing(sqlite3.connect(uri, uri=True, timeout=busy_budget, isolation_level=None)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN")
                 self._binding(db, binding)
-                row = self._intent(db, intent_id)
-                if (row["endpoint"] != binding.endpoint or row["epoch"] != binding.epoch
-                        or (row["session"] and row["session"] != binding.session_digest)):
-                    raise IntentError("receipt_scope_unverified")
-                if not row["session"] and row["state"] == "rejected" and not row["terminal"]:
-                    return {"status": "rejected", "reason_code": "missing_pre_proof"}
-                if not row["session"] and (row["state"] == "expired" or row["expires"] <= self.clock()):
-                    if row["state"] != "expired":
-                        db.execute("UPDATE kwi_intent SET state='expired', args='{}' WHERE id=?", (intent_id,))
-                    return {"status": "expired", "reason_code": "expired_post_hook"}
-                if row["terminal"]:
-                    return json.loads(row["terminal"])
-                if row["expires"] <= self.clock():
-                    return self._finish(db, row, "expired", "approval_timeout")
-                status = row["state"]
+                if scope is None:
+                    row = self._intent(db, intent_id)
+                elif isinstance(intent_id, str) and _HEX.fullmatch(intent_id):
+                    row = db.execute("SELECT * FROM kwi_intent WHERE id=? AND endpoint=? AND epoch=?",
+                                     (intent_id, binding.endpoint, binding.epoch)).fetchone()
+                else:
+                    raise IntentError("intent_unknown")
+                if scope is not None and (row is None or not row["session"]):
+                    # Before Post pairs (or for an unknown ID), reveal only a generic pending state.
+                    status = "pending_verification"
+                else:
+                    if (row["endpoint"] != binding.endpoint or row["epoch"] != binding.epoch
+                            or (row["session"] and row["session"] != binding.session_digest)):
+                        raise IntentError("receipt_scope_unverified")
+                    if scope is not None and scope != (json.loads(row["args"]).get("taskId"), row["attempt"]):
+                        raise IntentError("receipt_scope_unverified")
+                    if row["terminal"]:
+                        return json.loads(row["terminal"])
+                    if row["state"] == "rejected":
+                        return {"status": "rejected", "reason_code": "missing_pre_proof"}
+                    if row["state"] == "expired" or row["expires"] <= self.clock():
+                        reason = "approval_timeout" if row["session"] else "expired_post_hook"
+                        return {"status": "expired", "reason_code": reason}
+                    status = row["state"]
             remaining = end - time.monotonic()
             if remaining <= 0:
                 return {"status": status}
             time.sleep(min(0.05, remaining))
+
+
+def shared_receipt_stub() -> dict:
+    """The shared MCP transport has no receipt reader or ledger reference."""
+    return {"status": "rejected", "reason_code": "host_session_channel_required"}
+
+
+def scoped_hook_receipt(ledger: IntentLedger, binding: Binding, scope: tuple[str, int],
+                        intent_id: str, *, wait_ms: int = 0) -> dict:
+    """Format a response for the session-bound PreToolUse relay.
+
+    The protected adapter must independently resolve the binding and task scope.
+    Neither may be deserialized from tool input.
+    """
+    try:
+        if (not isinstance(binding, Binding) or not isinstance(scope, tuple) or len(scope) != 2
+                or not isinstance(scope[0], str) or not scope[0]
+                or type(scope[1]) is not int or scope[1] < 1
+                or type(wait_ms) is not int or not 0 <= wait_ms <= 20000):
+            raise IntentError("receipt_scope_unverified")
+        reply = ledger.read_result(binding, intent_id, wait_ms=wait_ms, scope=scope)
+    except (IntentError, sqlite3.Error):
+        reply = {"status": "rejected", "reason_code": "receipt_scope_unverified"}
+    encoded = receipt_bytes(reply)
+    reason = encoded.decode("utf-8")
+    if len(encoded) > 32_000 or len(reason.encode("utf-16-le")) > 96_000:
+        reason = '{"status":"rejected","reason_code":"receipt_unavailable"}'
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}

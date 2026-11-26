@@ -6,13 +6,17 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+import time
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Event
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from trisession.kimiwork_intents import Binding, IntentError, IntentLedger, receipt_bytes
+from trisession.kimiwork_intents import (
+    Binding, IntentError, IntentLedger, receipt_bytes, scoped_hook_receipt, shared_receipt_stub,
+)
 
 
 CLAIM = "trisession_claim_task"
@@ -40,13 +44,14 @@ class KimiWorkIntentContractTests(unittest.TestCase):
         self.ledger = self.open_ledger()
         self.ledger.register_binding(TARGET)
 
-    def open_ledger(self, sign=None):
+    def open_ledger(self, sign=None, *, allow_hook_registration=False):
         return IntentLedger(
             self.db,
             sign=sign or self.sign,
             resolve_attempt=self.resolve_attempt,
             execute=self.execute,
             clock=lambda: self.now,
+            allow_hook_registration=allow_hook_registration,
         )
 
     @staticmethod
@@ -416,6 +421,151 @@ class KimiWorkIntentContractTests(unittest.TestCase):
         self.assertEqual([], self.writes())
         self.assertEqual("executed", self.decide(ticket)["receipt"]["decision"])
         self.assertEqual([(CLAIM, 1)], self.writes())
+
+
+    def test_registered_pre_or_post_timeout_can_only_queue_human_card(self):
+        self.ledger = self.open_ledger(allow_hook_registration=True)
+        for stage, approve in (("pre", False), ("pre", True), ("post", False), ("post", True)):
+            with self.subTest(stage=stage, approve=approve):
+                before = self.writes()
+                call = f"native-registered-{stage}-{approve}"
+                self.ledger.record_pre(TARGET, call, CLAIM, TASK)
+                if stage == "pre":
+                    self.now += 16  # Simulated timeout after Pre registration.
+                intent = self.receive()
+                ticket = self.ledger.record_post(TARGET, call, CLAIM, TASK, json.dumps(intent))
+                if stage == "post":
+                    self.now += 16  # Simulated timeout after Post registration.
+                self.assertEqual("registered", ticket["hook_evidence"])
+                self.assertEqual(before, self.writes())
+                with self.assertRaisesRegex(IntentError, "hook_registration_disabled"):
+                    self.decide(ticket, ledger=self.open_ledger())
+                decision = self.decide(ticket, approve=approve)
+                self.assertEqual("executed" if approve else "denied", decision["receipt"]["decision"])
+                self.assertEqual("registered", decision["receipt"]["hook_evidence"])
+                with self.assertRaises(IntentError):
+                    self.decide(ticket, approve=approve)
+                self.assertEqual(len(before) + int(approve), len(self.writes()))
+
+    def test_registered_approval_executes_once_and_known_failure_cancels(self):
+        self.ledger = self.open_ledger(allow_hook_registration=True)
+        for call, fail in (("failed", True), ("approved", False)):
+            self.ledger.record_pre(TARGET, call, CLAIM, TASK)
+            ticket = self.ledger.record_post(TARGET, call, CLAIM, TASK, json.dumps(self.receive()))
+            self.assertEqual([], self.writes())
+            if fail:
+                self.ledger.record_failure(TARGET, call)
+                with self.assertRaises(IntentError):
+                    self.decide(ticket)
+                continue
+            result = self.decide(ticket)
+            self.assertEqual("executed", result["receipt"]["decision"])
+            self.assertEqual("registered", result["receipt"]["hook_evidence"])
+            with self.assertRaises(IntentError):
+                self.decide(ticket)
+        self.assertEqual([(CLAIM, 1)], self.writes())
+
+    def test_declared_pre_denial_and_mixed_evidence_cannot_pair(self):
+        self.ledger = self.open_ledger(allow_hook_registration=True)
+        self.ledger.record_failure(TARGET, "denied-pre")
+        with self.assertRaises(IntentError):
+            self.ledger.record_post(TARGET, "denied-pre", CLAIM, TASK, json.dumps(self.receive()))
+        self.ledger.record_pre(TARGET, "registered-pre", CLAIM, TASK)
+        with self.assertRaisesRegex(IntentError, "hook_evidence_mismatch"):
+            self.post(self.receive(), "registered-pre")
+        self.assertEqual([], self.writes())
+
+    def test_receipt_relay_scopes_terminal_read_and_shared_stub_is_constant(self):
+        ticket = self.pair()
+        terminal = self.decide(ticket)
+        scope = (TASK["taskId"], 1)
+        ident = ticket["intent_id"]
+        call = scoped_hook_receipt(self.ledger, TARGET, scope, ident)
+        hook = call["hookSpecificOutput"]
+        self.assertEqual("deny", hook["permissionDecision"])
+        self.assertEqual(terminal, json.loads(hook["permissionDecisionReason"]))
+        self.assertEqual(call, scoped_hook_receipt(self.open_ledger(), TARGET, scope, ident))
+        for binding, candidate_scope in (
+            (WRONG, scope), (None, scope), (Binding("kimiwork", 2, TARGET.session_digest), scope),
+            (TARGET, ("different-task", 1)), (TARGET, (TASK["taskId"], 2)), (TARGET, (TASK["taskId"], True)),
+        ):
+            reason = scoped_hook_receipt(self.ledger, binding, candidate_scope, ident)[
+                "hookSpecificOutput"]["permissionDecisionReason"]
+            self.assertEqual({"status": "rejected", "reason_code": "receipt_scope_unverified"},
+                             json.loads(reason))
+        self.assertEqual({"status": "rejected", "reason_code": "host_session_channel_required"},
+                         shared_receipt_stub())
+        self.assertEqual([(CLAIM, 1)], self.writes())
+
+    def test_receipt_expiry_does_not_change_bytes_until_writer_runs(self):
+        ticket = self.pair()
+        self.now += 151
+        before = self.db.read_bytes()
+        self.assertEqual({"status": "expired", "reason_code": "approval_timeout"},
+                         self.ledger.read_result(TARGET, ticket["intent_id"]))
+        self.assertEqual(before, self.db.read_bytes())
+        self.ledger.expire_intents()
+        self.assertNotEqual(before, self.db.read_bytes())
+        self.assertEqual("expired", self.ledger.read_result(TARGET, ticket["intent_id"])["receipt"]["decision"])
+        self.assertEqual([], self.writes())
+
+    def test_rebind_during_receipt_wait_is_rechecked_before_return(self):
+        ticket = self.pair()
+        waiting, released = Event(), Event()
+
+        def wait_once(_):
+            waiting.set()
+            if not released.wait(5):
+                raise AssertionError("rebind test barrier timed out")
+
+        with patch("trisession.kimiwork_intents.time", wraps=time) as clock:
+            clock.sleep.side_effect = wait_once
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(scoped_hook_receipt, self.ledger, TARGET,
+                                     (TASK["taskId"], 1), ticket["intent_id"], wait_ms=2000)
+                try:
+                    self.assertTrue(waiting.wait(5))
+                    self.ledger.register_binding(Binding("kimiwork", 2, WRONG.session_digest))
+                finally:
+                    released.set()
+                result = future.result(timeout=5)
+        reason = json.loads(result["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual({"status": "rejected", "reason_code": "receipt_scope_unverified"}, reason)
+        self.assertEqual([], self.writes())
+
+    def test_relay_waits_for_asynchronous_post_without_disclosing_pending_scope(self):
+        self.pre()
+        intent = self.receive()
+        scope = (TASK["taskId"], 1)
+        ident = intent["intent_id"]
+        self.assertEqual(scoped_hook_receipt(self.ledger, TARGET, scope, ident),
+                         scoped_hook_receipt(self.ledger, TARGET, scope, "a" * 64))
+        waiting, release = Event(), Event()
+
+        def wait_once(_):
+            waiting.set()
+            if not release.wait(5):
+                raise AssertionError("post test barrier timed out")
+
+        with patch("trisession.kimiwork_intents.time", wraps=time) as clock:
+            clock.sleep.side_effect = wait_once
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(scoped_hook_receipt, self.ledger, TARGET, scope,
+                                     ident, wait_ms=2000)
+                try:
+                    self.assertTrue(waiting.wait(5))
+                    terminal = self.decide(self.post(intent))
+                finally:
+                    release.set()
+                event = future.result(timeout=5)
+        self.assertEqual(terminal, json.loads(event["hookSpecificOutput"]["permissionDecisionReason"]))
+
+    def test_relay_oversize_non_bmp_receipt_uses_fixed_status(self):
+        ticket = self.pair()
+        with patch.object(self.ledger, "read_result", return_value={"receipt": "🚀" * 25_000}):
+            response = scoped_hook_receipt(self.ledger, TARGET, (TASK["taskId"], 1), ticket["intent_id"])
+        self.assertEqual({"status": "rejected", "reason_code": "receipt_unavailable"},
+                         json.loads(response["hookSpecificOutput"]["permissionDecisionReason"]))
 
 
 if __name__ == "__main__":
