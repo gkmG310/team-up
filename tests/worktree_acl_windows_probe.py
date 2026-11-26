@@ -30,21 +30,24 @@ def handoff(exchange, name, data):
 
 
 def read(exchange, name):
-    path = inbox(exchange, name) / (name + ".json")
     deadline = time.monotonic() + 180
-    while not path.is_file():
-        if time.monotonic() > deadline:
-            raise TimeoutError(name)
+    while time.monotonic() <= deadline:
+        path = inbox(exchange, name) / (name + ".json")
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
         time.sleep(0.1)
-    return json.loads(path.read_text(encoding="utf-8"))
+    raise TimeoutError(name)
 
 
 def git(where, *args):
-    return subprocess.check_output(
+    run = subprocess.run(
         ["git", "-C", str(where), "-c", "core.autocrlf=false",
          "-c", "user.name=Team up Fixture", "-c", "user.email=fixture@localhost", *args],
-        text=True,
-    ).strip()
+        text=True, capture_output=True,
+    )
+    if run.returncode != 0:
+        raise OSError(f"fixture git failed ({run.returncode}): {run.stderr.strip()}")
+    return run.stdout.strip()
 
 
 def protect_setup_tree(path, desktop_sid, service_sid):
