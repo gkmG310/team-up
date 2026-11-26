@@ -1,7 +1,7 @@
 """DSH pilot approvals, kept inside the single protected coordinator process."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 import json
 import re
@@ -135,6 +135,7 @@ class Intent:
     state: str = "pending"
     nonce: str = ""
     proof_expires: float = 0
+    durable_link_guard: Any = None
 
     def response(self, *, reveal_proof: bool = False) -> dict[str, Any]:
         result = {"ok": True, "requestId": self.request_id, "state": self.state}
@@ -204,7 +205,7 @@ class ApprovalQueue:
             if previous.card["argsSha"] != sha or previous.tool != tool or previous.scope != scope:
                 raise denied("approval_call_changed", "同一调用编号的审批材料已经改变")
             previous.last_seen = time.time()
-            return previous.response(reveal_proof=True)
+            return self._proof_response(previous)
         if len(self.intents) >= MAX_INTENTS:
             raise denied("approval_queue_full", "待审批队列已满")
         now = time.time()
@@ -223,7 +224,7 @@ class ApprovalQueue:
         self.intents[request_id] = intent
         if tool in READ_TOOLS:
             self.issue(intent)
-        return intent.response(reveal_proof=True)
+        return self._proof_response(intent)
 
     @staticmethod
     def connection(server: Any, connection_id: str, connection_proof: str, generation: str) -> None:
@@ -371,7 +372,7 @@ class ApprovalQueue:
             intent.state = "cancelled"
         elif not cancel and intent.state == "approved":
             self.issue(intent)
-        return intent.response(reveal_proof=True)
+        return self._proof_response(intent)
 
     def pending(self) -> dict[str, Any]:
         self.prune()
@@ -447,11 +448,13 @@ class ApprovalQueue:
 
     def issue(self, intent: Intent) -> None:
         server, card = intent.server, intent.card
+        if intent.tool in WRITE_TOOLS and intent.state != "approved":
+            raise denied("approval_decision_required", "尚未完成该操作的人工批准")
         proof_db, ledger = server.proof_db.resolve(), server.service.store.db_path.resolve()
         if proof_db.stat().st_dev != ledger.stat().st_dev or proof_db.samefile(ledger):
             raise denied("proof_store_invalid", "证明库必须是与账本同卷的独立文件")
         nonce = secrets.token_urlsafe(32)
-        with server.service.store.connect() as conn:
+        with self._durable_link(intent), server.service.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("ATTACH DATABASE ? AS call_proofs", (proof_db.as_uri() + "?mode=rw",))
             if (conn.execute("PRAGMA call_proofs.journal_mode").fetchone()[0] != "delete"
@@ -479,6 +482,28 @@ class ApprovalQueue:
             conn.execute("COMMIT")
         intent.nonce, intent.proof_expires, intent.state = nonce, expires, "issued"
 
+    @staticmethod
+    @contextmanager
+    def _durable_link(intent: Intent):
+        guard = intent.durable_link_guard if intent.tool in WRITE_TOOLS else None
+        if guard is None:
+            if intent.tool in WRITE_TOOLS and intent.server.endpoint.get("hostType") == "kimiwork":
+                raise denied("approval_link_required", "Kimi Work 审批必须先持久关联原意图")
+            yield
+            return
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(guard(intent))
+            except (OSError, sqlite3.Error, TypeError, ValueError):
+                raise denied("approval_link_required", "原审批与意图的持久关联未核实") from None
+            yield
+
+    def _proof_response(self, intent: Intent) -> dict[str, Any]:
+        if intent.state == "issued":
+            with self._durable_link(intent):
+                return intent.response(reveal_proof=True)
+        return intent.response()
+
     def require_proof(self, request_id: str, nonce: str, connection_id: str, tool: str,
                       args_sha: str, server: Any) -> Intent:
         self.prune()
@@ -487,7 +512,9 @@ class ApprovalQueue:
                 or intent.connection_id != connection_id or intent.tool != tool
                 or intent.card["argsSha"] != args_sha or intent.server.endpoint_id != server.endpoint_id):
             raise denied("approval_proof_required", "需要本次有效审批请求和对应的精确凭证")
-        return intent
+        self.require_registration(server, intent)
+        with self._durable_link(intent):
+            return intent
 
 def register_connection(server: Any, *, connection_id: str, credential_sha: str) -> dict[str, Any]:
     """Register once from the administrator-only coordinator method."""

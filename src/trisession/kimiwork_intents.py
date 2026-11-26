@@ -346,6 +346,33 @@ class IntentLedger:
             raise IntentError("approval_scope_mismatch")
         return row
 
+    @contextmanager
+    def _require_coordinator_issue_link(self, intent_id: str, binding: Binding, intent):
+        from .approval import ApprovalQueue
+
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+                raise ValueError("approval link requires DELETE journal mode")
+            try:
+                row = self._verify_coordinator_scope(db, binding, intent_id, intent.server)
+            except IntentError as error:
+                raise ValueError("approval link scope mismatch") from error
+            link = db.execute("SELECT * FROM kwi_coordinator_approval WHERE intent_id=?", (intent_id,)).fetchone()
+            registration = sha256(receipt_bytes(ApprovalQueue.registration(intent.server))).hexdigest()
+            if (link is None or row["state"] not in ("awaiting_coordinator_commit", "executed")
+                    or (link["request_id"], link["connection_id"], link["registration_sha"]) !=
+                       (intent.request_id, intent.connection_id, registration)
+                    or (row["call_id"], row["tool"], row["args_sha"], row["attempt"], row["epoch"],
+                        json.loads(row["args"])["taskId"]) !=
+                       (intent.call_id, intent.tool, intent.card["argsSha"], intent.card["attempt"],
+                        int(intent.card["bindingGeneration"]), intent.card["taskId"])):
+                raise ValueError("approval link differs from persisted intent")
+            # Keep this snapshot's read lock until the proof operation commits.
+            yield
+
     def link_coordinator_approval(self, binding: Binding, intent_id: str, server, queue, request_id: str) -> None:
         """Pin the approved coordinator card before the guarded proof is issued."""
         from .approval import ApprovalQueue
@@ -382,6 +409,7 @@ class IntentLedger:
             # The coordinator now owns approval, expiry, and business decisions.
             db.execute("UPDATE kwi_intent SET state='awaiting_coordinator_commit', nonce=NULL WHERE id=?",
                        (intent_id,))
+            intent.durable_link_guard = lambda current: self._require_coordinator_issue_link(intent_id, binding, current)
 
     def reconcile_coordinator_receipt(self, binding: Binding, intent_id: str, server,
                                       *, connection_proof: str) -> dict:

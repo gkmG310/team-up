@@ -272,6 +272,19 @@ class DshApprovalPolicyTests(unittest.TestCase):
         self.assertEqual(evidence, (self.service.store.db_path.read_bytes(), self.proofs.read_bytes()))
         self.assertEqual((1, 1), self.counts())
 
+    def test_kimiwork_mint_refuses_missing_link(self):
+        pending = self.request(CLAIM, "missing-persistent-link")
+        self.assertTrue(self.approve(pending["requestId"])["ok"])
+        queue = self.service._approval_queue
+        intent = queue.intents[pending["requestId"]]
+        # This fixture checks the mint gate directly. The actual Kimi Work
+        # coordinator endpoint is still disabled.
+        with patch.dict(intent.server.endpoint, hostType="kimiwork"):
+            with self.assertRaises(DomainError) as refusal:
+                queue.issue(intent)
+        self.assertEqual("approval_link_required", refusal.exception.code)
+        self.assertEqual((0, 0), self.counts())
+
     @unittest.skipUnless(os.name == "nt", "Windows CNG fixture")
     def test_coordinator_link_publishes_signed_receipt_after_business_restart(self):
         from trisession.intent_signing import EphemeralReceiptSigner, verify_receipt
@@ -343,6 +356,48 @@ class DshApprovalPolicyTests(unittest.TestCase):
             self.assertEqual({"status": "coordinator_channel_required"}, ledger.read_result(binding, ident))
             self.assertEqual(old, (self.service.store.db_path.read_bytes(), self.proofs.read_bytes()))
             self.assertEqual((1, 1), self.counts())
+
+    def test_revoked_link_cannot_reveal_or_consume_guarded_nonce(self):
+        from trisession.kimiwork_intents import Binding, IntentLedger
+
+        call_id = "revoked-durable-link"
+        pending = self.request(CLAIM, call_id)
+        queue = self.service._approval_queue
+        card = queue.intents[pending["requestId"]]
+        server = card.server
+        binding = Binding(server.endpoint_id, int(card.card["bindingGeneration"]),
+                          hashlib.sha256(server.endpoint["sessionId"].encode()).hexdigest())
+        ledger = IntentLedger(self.root / "revoked-link.sqlite", sign=lambda _: "a" * 128,
+                              resolve_attempt=lambda *_: 1, execute=lambda *_: self.fail("synthetic write"),
+                              allow_hook_registration=True)
+        ledger.register_binding(binding)
+        ledger.record_pre(binding, call_id, CLAIM, self.args)
+        staged = ledger.receive(binding.endpoint, CLAIM, self.args)
+        ledger.record_post(binding, call_id, CLAIM, self.args, json.dumps(staged))
+        self.assertTrue(self.approve(pending["requestId"])["ok"])
+        ledger.link_coordinator_approval(binding, staged["intent_id"], server, queue, pending["requestId"])
+        check_snapshot = queue.assert_snapshot
+        read_lock_checked = []
+
+        def check_and_probe(conn, intent):
+            check_snapshot(conn, intent)
+            with closing(sqlite3.connect(ledger.path, timeout=0)) as second:
+                second.execute("BEGIN IMMEDIATE")
+                second.execute("UPDATE kwi_binding SET epoch=epoch+1")
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    second.commit()
+                second.rollback()
+            read_lock_checked.append(True)
+
+        with patch.object(queue, "assert_snapshot", side_effect=check_and_probe):
+            proof = self.status(pending["requestId"])
+        self.assertEqual([True], read_lock_checked)
+        self.assertEqual("issued", proof["state"])
+        ledger.register_binding(Binding(binding.endpoint, binding.epoch + 1, "b" * 64))
+        self.assertEqual("approval_link_required", self.status(pending["requestId"])["code"])
+        self.assertEqual("approval_link_required", self.dispatch(CLAIM, self.args, proof)["code"])
+        self.assertEqual((1, 0), self.counts())
+        self.assertEqual([], self.service.store.rows("receipts", task_id=self.task))
 
     def test_changed_registration_cannot_issue_into_old_proof_database(self):
         pending = self.request(CLAIM, "proof-file-replaced")

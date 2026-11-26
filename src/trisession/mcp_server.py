@@ -629,6 +629,11 @@ class ToolServer:
                 if "opencode" in (binding.get("harness"), self.endpoint.get("hostType")):
                     raise EndpointError("host_dispatch_unavailable",
                                         "OpenCode native dispatch and readback are not connected")
+                if (name in ("trisession_claim_task", "trisession_submit_result")
+                        and "kimiwork" in (binding.get("harness"), self.endpoint.get("hostType"))
+                        and self.service._approval_queue is None):
+                    raise EndpointError("approval_unavailable",
+                                        "Kimi Work 写操作必须经受保护协调器人工审批")
             if name == "trisession_submit_result":
                 self._check_roots(arguments)
             expected_gen, consume_cb, consume_state = self._prepare_per_call_proof(

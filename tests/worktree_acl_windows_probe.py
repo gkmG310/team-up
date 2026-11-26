@@ -14,14 +14,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from trisession import worktree_acl as acl
 
 
+COORDINATOR_MESSAGES = {"before", "await-sealed-probe", "active", "close-writer", "sealed"}
+
+
+def inbox(exchange, name):
+    member = "from-coordinator" if name in COORDINATOR_MESSAGES else "from-desktop"
+    return exchange / member if (exchange / member).is_dir() else exchange
+
+
 def handoff(exchange, name, data):
+    exchange = inbox(exchange, name)
     temp = exchange / (name + ".tmp")
     temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     temp.replace(exchange / (name + ".json"))
 
 
 def read(exchange, name):
-    path = exchange / (name + ".json")
+    path = inbox(exchange, name) / (name + ".json")
     deadline = time.monotonic() + 180
     while not path.is_file():
         if time.monotonic() > deadline:
@@ -95,12 +104,20 @@ def coordinator(exchange):
     handoff(exchange, "before", {"root": str(root), "a1": str(a1), "a2": str(a2), "token": token.redacted()})
     assert read(exchange, "old-probe")["writeBeforeSeal"]
     policy.seal(a1)
-    policy.activate(a2)
+    a2_stat = a2.stat()
+    frozen = (a2_stat.st_dev, a2_stat.st_ino)
+    policy.seal(a2, expected_root=frozen)
+    policy.verify(a2, writable=False, expected_root=frozen)
+    handoff(exchange, "await-sealed-probe", {"ok": True})
+    assert read(exchange, "sealed-before-active")["ok"]
+    policy.activate(a2, expected_root=frozen)
     handoff(exchange, "active", {"ok": True})
     active = read(exchange, "active-probe")
     assert active["ok"], active
+    policy.verify(a2, writable=True, expected_root=frozen)
+    assert (a2 / "native-child" / "nested.txt").read_bytes() == b"desktop inherited file"
     try:
-        policy.seal(a2, require_no_write_handles=True)
+        policy.seal(a2, require_no_write_handles=True, expected_root=frozen)
     except OSError as exc:
         if exc.winerror != 32:
             raise
@@ -109,12 +126,14 @@ def coordinator(exchange):
         raise AssertionError("A surviving write handle did not block commit eligibility")
     handoff(exchange, "close-writer", {"ok": True})
     assert read(exchange, "closed")["ok"]
-    policy.seal(a2, require_no_write_handles=True)
+    policy.seal(a2, require_no_write_handles=True, expected_root=frozen)
+    policy.verify(a2, writable=False, expected_root=frozen)
     git(a2, "-c", f"safe.directory={a2.as_posix()}", "add", "--", "child.txt")
     git(a2, "-c", f"safe.directory={a2.as_posix()}", "commit", "-qm", "sealed result")
     commit = git(staging, "rev-parse", "refs/heads/teamup/fixture/dsh/a2")
     assert commit != base
-    handoff(exchange, "sealed", {"commit": commit, "openWriterBlocked": open_writer_blocked})
+    handoff(exchange, "sealed", {"commit": commit, "openWriterBlocked": open_writer_blocked,
+                                   "inheritedAclVerified": True, "sealedAclVerified": True})
     assert read(exchange, "closed-probe")["ok"]
 
 
@@ -146,6 +165,10 @@ def child(root, a1, a2):
     main, staging = root / "main", root / "staging.git"
     path = a2 / "child.txt"
     results = [attempt("a2 child file write", lambda: path.write_bytes(b"a2 native child\n"))]
+    nested = a2 / "native-child"
+    results.append(attempt("a2 native child directory", nested.mkdir))
+    results.append(attempt("a2 native nested file", lambda: (nested / "nested.txt").write_bytes(
+        b"desktop inherited file")))
     for name, directory in (("a1", a1), ("main", main)):
         file = directory / "source.txt"
         results += [
@@ -175,6 +198,9 @@ def desktop(exchange):
     root, a1, a2 = (Path(before[key]) for key in ("root", "a1", "a2"))
     (a1 / "old-active.txt").write_bytes(b"old attempt previously writable")
     handoff(exchange, "old-probe", {"writeBeforeSeal": True})
+    assert read(exchange, "await-sealed-probe")["ok"]
+    sealed_before = attempt("a2 create before approval", lambda: write(a2 / "early", create=True), denied=True)
+    handoff(exchange, "sealed-before-active", {"ok": sealed_before["ok"], "row": sealed_before})
     assert read(exchange, "active")["ok"]
     rows = json.loads(subprocess.check_output(
         [sys.executable, "-IB", __file__, "child", str(root), str(a1), str(a2)], text=True,
