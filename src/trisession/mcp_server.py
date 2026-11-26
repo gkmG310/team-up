@@ -798,6 +798,8 @@ def handle_message(server: ToolServer, message: dict[str, Any],
     method = message.get("method")
     msg_id = message.get("id")
     params = message.get("params") or {}
+    if not isinstance(params, dict):
+        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "params must be an object"}}
     if method == "initialize":
         server.observe("initialize")
         requested = str(params.get("protocolVersion") or "")
@@ -812,7 +814,7 @@ def handle_message(server: ToolServer, message: dict[str, Any],
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
     if method == "tools/list":
         server.observe("tools/list")
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": getattr(server, "tools", TOOLS)}}
     if method in ("trisession/approval_request", "trisession/approval_status"):
         if not isinstance(params, dict):
             return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "params 必须是对象"}}
