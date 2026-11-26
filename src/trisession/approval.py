@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+import json
 import re
 import secrets
 import sqlite3
@@ -255,6 +256,90 @@ class ApprovalQueue:
     def committed(request_id: str, row: Any) -> dict[str, Any]:
         return {"ok": True, "requestId": request_id, "state": "committed",
                 "taskId": row[0], "attempt": row[1], "receiptId": row[2] or "", "tool": row[3]}
+
+    @staticmethod
+    def read_committed_business_receipt(
+        server: Any, *, request_id: str, connection_id: str, connection_proof: str,
+        generation: str, task_id: str, attempt: int, host_call_id: str,
+        tool: str, args_sha: str,
+    ) -> dict[str, Any] | None:
+        """Read exactly one used proof and its accepted receipt in one read-only snapshot."""
+        service = server.service
+        if type(attempt) is not int or attempt < 1 or tool not in WRITE_TOOLS:
+            raise denied("approval_receipt_scope", "回执查询范围无效")
+        binding = service._mcp_binding(server.endpoint)
+        if str(binding["generation"]) != generation:
+            raise denied("approval_receipt_scope", "绑定代次已变化")
+        session_key = str(server.endpoint["sessionKey"])
+        ledger_uri = service.store.db_path.resolve().as_uri() + "?mode=ro"
+        proof_uri = server.proof_db.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(ledger_uri, uri=True, isolation_level=None)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("ATTACH DATABASE ? AS call_proofs", (proof_uri,))
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            service._assert_binding_active_in_tx(conn, session_key, generation)
+            server._verify_trusted_connection(
+                conn, eff_conn=connection_id, expected_gen=generation, now=time.time(),
+                connection_proof=connection_proof, attached=True,
+            )
+            current = conn.execute(
+                "SELECT role FROM branches WHERE task_id=? AND session_key=? AND current_attempt=?",
+                (task_id, session_key, str(attempt)),
+            ).fetchall()
+            if len(current) != 1:
+                raise denied("approval_receipt_scope", "任务不属于当前绑定尝试")
+            args = (request_id, connection_id, generation, server.expected_conv_digest,
+                    host_call_id, task_id, attempt, tool, args_sha)
+            proof = conn.execute(
+                "SELECT approval_receipt_id FROM call_proofs.proofs WHERE approval_request_id=? "
+                "AND connection_id=? AND binding_generation=? AND conv_digest=? AND host_call_id=? "
+                "AND task_id=? AND attempt_no=? AND tool_name=? AND args_sha=? "
+                "AND approval_mode='human_confirmed' AND used=1", args,
+            ).fetchall()
+            if not proof:
+                return None
+            kind = "claim" if tool == "trisession_claim_task" else "handback"
+            if len(proof) != 1 or not proof[0][0]:
+                raise denied("approval_receipt_unverified", "已消费审批缺少唯一业务回执")
+            receipt = conn.execute(
+                "SELECT r.receipt_id,r.refs,r.content_sha256,a.worktree_json "
+                "FROM receipts r JOIN attempts a ON a.task_id=r.task_id AND a.role=r.role "
+                "AND a.attempt_no=r.attempt_no WHERE r.receipt_id=? AND r.task_id=? AND r.role=? "
+                "AND r.attempt_no=? AND r.kind=? AND r.state='accepted' AND a.binding_generation=? "
+                "AND a.target_host=? AND a.target_session_id=?",
+                (proof[0][0], task_id, current[0][0], str(attempt), kind, generation,
+                 binding["host"], binding["session_id"]),
+            ).fetchone()
+            if receipt is None:
+                raise denied("approval_receipt_unverified", "已消费审批的业务回执未核实")
+            result = {"request_id": request_id, "task_id": task_id, "attempt_id": attempt,
+                      "endpoint": server.endpoint_id, "session_digest": server.expected_conv_digest,
+                      "binding_generation": generation, "tool_name": tool, "host_call_id": host_call_id,
+                      "args_sha256": args_sha, "receipt_id": receipt["receipt_id"], "decision": "executed"}
+            try:
+                refs = json.loads(receipt["refs"])
+                meta = json.loads(receipt["worktree_json"] or "{}")
+                if not isinstance(refs, dict) or not isinstance(meta, dict):
+                    raise ValueError("invalid receipt metadata")
+            except (TypeError, ValueError):
+                raise denied("approval_receipt_unverified", "账本回执格式无效") from None
+            if kind == "claim":
+                expected = service._mcp_claim_receipt(
+                    task_id, current[0], server.endpoint, binding, attempt, receipt["receipt_id"],
+                )
+                if json.loads(expected["refs"]) != refs:
+                    raise denied("approval_receipt_unverified", "领取回执与冻结会话范围不一致")
+            elif meta:
+                if (refs.get("worktree") != meta
+                        or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", str(meta.get("commit", "")))
+                        or not re.fullmatch(r"[0-9a-f]{64}", str(receipt["content_sha256"] or ""))):
+                    raise denied("approval_receipt_unverified", "交回固定提交或内容摘要与账本不一致")
+                result.update(commit_sha=meta["commit"], content_sha256=receipt["content_sha256"])
+            if not meta and server.endpoint.get("hostType") == "kimiwork":
+                raise denied("approval_receipt_unverified", "Kimi Work 业务回执缺少独立工作树关联")
+            # A replay describes the historical receipt. It grants no workspace access.
+            return result
 
     def status(self, server: Any, *, request_id: str, connection_id: str,
                connection_proof: str, cancel: bool = False) -> dict[str, Any]:

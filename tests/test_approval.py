@@ -15,6 +15,7 @@ from unittest.mock import patch
 import test_mcp as mcp_fixture
 from trisession.admin_auth import AdminTokenContext
 from trisession.approval import ApprovalQueue
+from trisession.core import DomainError, digest
 from trisession.mcp_server import ToolServer, handle_message
 
 HOST_SID = "S-1-5-21-1000-1000-1000-1001"
@@ -240,6 +241,36 @@ class DshApprovalPolicyTests(unittest.TestCase):
         self.assertEqual(self.request(CLAIM, "committed-before-restart")["state"], "committed")
         self.assertFalse(self.dispatch(CLAIM, self.args, proof)["ok"])
         self.assertEqual(self.counts(), (1, 1))
+
+    def test_committed_reader_uses_original_proof_and_does_not_issue_or_replay(self):
+        call_id = "readback-bound-to-original"
+        pending = self.request(CLAIM, call_id)
+        card = self.service._approval_queue.intents[pending["requestId"]]
+        server = card.server
+        fields = {"request_id": pending["requestId"], "connection_id": CONNECTION,
+                  "connection_proof": CREDENTIAL, "generation": card.card["bindingGeneration"],
+                  "task_id": self.task, "attempt": 1, "host_call_id": call_id,
+                  "tool": CLAIM, "args_sha": digest(self.args)}
+        self.assertIsNone(ApprovalQueue.read_committed_business_receipt(server, **fields))
+        self.assertTrue(self.approve(pending["requestId"])["ok"])
+        self.assertIsNone(ApprovalQueue.read_committed_business_receipt(server, **fields))
+        self.assertEqual((0, 0), self.counts())
+        proof = self.status(pending["requestId"])
+        result = self.dispatch(CLAIM, self.args, proof)
+        self.assertTrue(result["ok"], result)
+        self.service._approval_queue = ApprovalQueue()
+        evidence = (self.service.store.db_path.read_bytes(), self.proofs.read_bytes())
+        receipt = ApprovalQueue.read_committed_business_receipt(server, **fields)
+        self.assertEqual(result["claimReceiptId"], receipt["receipt_id"])
+        self.assertEqual(receipt, ApprovalQueue.read_committed_business_receipt(server, **fields))
+        for change in ({"host_call_id": "other"}, {"args_sha": "b" * 64},
+                       {"request_id": "c" * 64}, {"tool": SUBMIT}):
+            self.assertIsNone(ApprovalQueue.read_committed_business_receipt(server, **(fields | change)))
+        for change in ({"attempt": True}, {"attempt": 2}, {"generation": "999"}):
+            with self.assertRaises(DomainError):
+                ApprovalQueue.read_committed_business_receipt(server, **(fields | change))
+        self.assertEqual(evidence, (self.service.store.db_path.read_bytes(), self.proofs.read_bytes()))
+        self.assertEqual((1, 1), self.counts())
 
     def test_changed_registration_cannot_issue_into_old_proof_database(self):
         pending = self.request(CLAIM, "proof-file-replaced")
