@@ -93,11 +93,14 @@ def prepare(root, public, metadata, tag, service_sid, desktop_sid, desktop_sessi
 def git(repo, *args):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("GIT_", "XDG_CONFIG_HOME"))}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
-    return subprocess.check_output(
+    result = subprocess.run(
         [_git_binary(), "-c", f"safe.directory={repo}", "-c", "core.hooksPath=NUL",
          "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false", *args],
-        cwd=repo, env=env, text=True, encoding="utf-8", timeout=30,
-    ).strip()
+        cwd=repo, env=env, text=True, encoding="utf-8", timeout=30, capture_output=True,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Pilot Git exited {result.returncode}: {result.stderr.strip()[-2048:]}")
+    return result.stdout.strip()
 
 
 def serve(root, tag, host_version):
@@ -116,7 +119,9 @@ def serve(root, tag, host_version):
         "commit", "--quiet", "-m", "Isolated pilot base")
     base = git(main, "rev-parse", "HEAD")
     git(staging, "init", "--bare", "--quiet", "--template=")
-    git(staging, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", str(main), base)
+    # Local fetch also opens the fixed source repo in a Git child process.
+    git(staging, "-c", f"safe.directory={main}", "fetch", "--quiet",
+        "--no-tags", "--no-recurse-submodules", str(main), base)
     endpoint = read(config / "mcp/kimiwork.json")
     service = Service(state, build_registry(state, config, mode="native"),
                       source="real", coordinator_service=True)
