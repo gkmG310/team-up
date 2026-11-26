@@ -603,6 +603,8 @@ class App:
                     "observed_candidate": observed, "actor": args.actor,
                 },
             }
+            if args.isolated_retry_json:
+                req["args"]["isolated_retry"] = json.loads(Path(args.isolated_retry_json).read_text(encoding="utf-8"))
         elif args.command == "timeout":
             req = {
                 "op": "timeout",
@@ -1087,6 +1089,16 @@ class App:
                     "无法为已登记账号提供服务进程与令牌的只读身份查询",
                     exit_code=EXIT_BLOCKED,
                 ) from exc
+        if dep.get("kimiwork_manual") is not None:
+            import sqlite3
+            from .kimiwork_coordinator import KimiWorkCoordinator
+
+            try:
+                self.service._kimiwork_runtime = KimiWorkCoordinator(self.service, dep)
+                self.service.recover_manual_worktrees()
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                raise DomainError("kimiwork_startup_unverified", "签名身份或手动工作树恢复未核实",
+                                  exit_code=EXIT_BLOCKED) from exc
         srv = AdminPipeServer(
             self.args.pipe_name,
             self.service.handle_coordinator_pipe_request,

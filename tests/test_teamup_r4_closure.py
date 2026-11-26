@@ -1416,22 +1416,22 @@ class TeamupR4ClosureTest(unittest.TestCase):
             s_p.bind(role="codex", host="hc", session_id="sc", account="a", workspace=str(w_p),
                      host_version="1", harness="codex", transport="self", verified=True, evidence=_ev("hc", "sc"))
             s_p.set_operation_grant(_gp(s_p, "bind"))
-            s_p.bind(role="kimiwork", host="hkw", session_id="skw-target", account="a", workspace=str(w_p),
-                     host_version="1", harness="kimiwork", transport="mcp-claim", verified=True, evidence=_ev("hkw", "skw-target"))
+            s_p.bind(role="kimicode", host="hkw", session_id="skw-target", account="a", workspace=str(w_p),
+                     host_version="1", harness="kimicode", transport="mcp-claim", verified=True, evidence=_ev("hkw", "skw-target"))
             s_p.set_operation_grant(_gp(s_p, "create_task"))
             t_p = s_p.create_task(
                 title="proof-9-cases",
                 plan=[
                     {"participant": "codex", "harness": "codex", "session": "codex", "write_scope": "scope:merge"},
-                    {"participant": "kimiwork", "harness": "kimiwork", "session": "kimiwork", "write_scope": "scope:branch"},
+                    {"participant": "kimicode", "harness": "kimicode", "session": "kimicode", "write_scope": "scope:branch"},
                 ],
             )["task"]["task_id"]
             proof_db = tmp / "proofs-r4.sqlite3"
             conv_good = hashlib.sha256(b"target-session-conv").hexdigest()[:12]
             conv_other = hashlib.sha256(b"non-target-conv").hexdigest()[:12]
-            (cfg_p / "mcp" / "kimiwork.json").write_text(json.dumps({
-                "endpointId": "kimiwork", "sessionKey": "kimiwork", "host": "hkw",
-                "sessionId": "skw-target", "workspace": str(w_p), "hostType": "kimiwork", "roots": [str(w_p)],
+            (cfg_p / "mcp" / "kimicode.json").write_text(json.dumps({
+                "endpointId": "kimicode", "sessionKey": "kimicode", "host": "hkw",
+                "sessionId": "skw-target", "workspace": str(w_p), "hostType": "kimicode", "roots": [str(w_p)],
                 "proofDb": str(proof_db), "expectedConvDigest": conv_good,
             }), encoding="utf-8")
             denials: list[dict] = []
@@ -1439,7 +1439,7 @@ class TeamupR4ClosureTest(unittest.TestCase):
             def _register(conn_id: str, generation: str) -> None:
                 with closing(sqlite3.connect(str(proof_db))) as conn:
                     register_fixture_connection(
-                        conn, connection_id=conn_id, endpoint_id="kimiwork", conv_digest=conv_good,
+                        conn, connection_id=conn_id, endpoint_id="kimicode", conv_digest=conv_good,
                         client_sid=r4_svc_sid3, binding_generation=generation,
                     )
                     conn.commit()
@@ -1448,7 +1448,7 @@ class TeamupR4ClosureTest(unittest.TestCase):
                 with patch.dict(os.environ, {"TRISESSION_ALLOW_REAL_DELIVERY": "1"}, clear=False):
                     os.environ.pop("TRISESSION_CONNECTION_ID", None)
                     srv = ToolServer(
-                        r_p, cfg_p, "kimiwork", source="real", mode="native",
+                        r_p, cfg_p, "kimicode", source="real", mode="native",
                         coordinator_pipe=pipe_3c,
                     )
                     resp = handle_message(
@@ -1518,14 +1518,14 @@ class TeamupR4ClosureTest(unittest.TestCase):
             _write_proof(proof_db, conv_good, "trisession_claim_task", {"taskId": t_p},
                          nonce="n8-after-revoke", connection_id="conn-1", binding_generation="1", task_id=t_p)
             s_p.set_operation_grant(_gp(s_p, "revoke_binding"))
-            s_p.revoke_binding(role="kimiwork", reason="revoke-gen1", actor="codex")
+            s_p.revoke_binding(role="kimicode", reason="revoke-gen1", actor="codex")
             d8 = _call_mcp("trisession_claim_task", {"taskId": t_p}, proof_nonce='n8-after-revoke')
             self.assertTrue(d8["isError"])
             denials.append({"case": "old_proof_after_revoke", "code": d8["_meta"]["errorCode"]})
             # 9) 同一会话重新注册后使用旧证明（必须推进新代次 gen=3，旧 gen=1 证明永久失效）
             s_p.set_operation_grant(_gp(s_p, "bind"))
-            re_reg = s_p.bind(role="kimiwork", host="hkw", session_id="skw-target", account="a", workspace=str(w_p),
-                              host_version="1", harness="kimiwork", transport="mcp-claim", verified=True,
+            re_reg = s_p.bind(role="kimicode", host="hkw", session_id="skw-target", account="a", workspace=str(w_p),
+                              host_version="1", harness="kimicode", transport="mcp-claim", verified=True,
                               evidence=_ev("hkw", "skw-target"))
             new_gen = str(re_reg["binding"]["generation"])
             self.assertGreater(int(new_gen), 1)
@@ -1547,7 +1547,7 @@ class TeamupR4ClosureTest(unittest.TestCase):
             def _do_revoke_first() -> None:
                 bar_rev.wait()
                 s_p.set_operation_grant(_gp(s_p, "revoke_binding"))
-                s_p.revoke_binding(role="kimiwork", reason="barrier-revoke", actor="codex")
+                s_p.revoke_binding(role="kimicode", reason="barrier-revoke", actor="codex")
                 rev_first_done.set()
 
             def _do_inflight_claim() -> None:
@@ -1564,8 +1564,8 @@ class TeamupR4ClosureTest(unittest.TestCase):
 
             # 新代次目标会话完成 查单 / 领单 / 交回 3/3 + 重复交回幂等无第二条有效交回
             s_p.set_operation_grant(_gp(s_p, "bind"))
-            final_reg = s_p.bind(role="kimiwork", host="hkw", session_id="skw-target", account="a", workspace=str(w_p),
-                                 host_version="1", harness="kimiwork", transport="mcp-claim", verified=True,
+            final_reg = s_p.bind(role="kimicode", host="hkw", session_id="skw-target", account="a", workspace=str(w_p),
+                                 host_version="1", harness="kimicode", transport="mcp-claim", verified=True,
                                  evidence=_ev("hkw", "skw-target"))
             final_gen = str(final_reg["binding"]["generation"])
             _register("conn-final", final_gen)

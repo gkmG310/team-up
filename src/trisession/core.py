@@ -563,6 +563,7 @@ class Service:
         self._medium_dsh_sid = ""
         self._medium_dsh_session = None
         self._approval_queue = None
+        self._kimiwork_runtime = None
         if self.source == "real" and not self.read_only:
             self._approval_sid = str(dep_pre.get("approval_client_sid") or "")
             self._approval_desktop_mode = dep_pre["approval_desktop_mode"]
@@ -1697,6 +1698,8 @@ class Service:
         "approval_pending": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
         "approval_decide": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
         "approval_register": {"category": "approval", "enabled": True, "auth": "windows_elevated_admin_token", "task_scoped": False},
+        **{op: {"category": "kimiwork", "enabled": True, "auth": "registered_kimiwork_medium_token", "task_scoped": True}
+           for op in ("kimiwork_stage", "kimiwork_pre", "kimiwork_post", "kimiwork_failure", "kimiwork_receipt")},
         # 主控写操作（15 类）：单次签名主控授权 + 主控代次/绑定代次/任务作用域
         "bind": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": False},
         "revoke_binding": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": False},
@@ -1871,7 +1874,8 @@ class Service:
         return grant_role, (_check_state_in_tx, _consume_in_tx, state)
 
     def _load_coordinator_mcp_tool(self, op: str, req: dict[str, Any], caller_token: Any,
-                                   *, approval_setup: bool = False) -> tuple[Any, str, dict[str, Any], str]:
+                                   *, approval_setup: bool = False,
+                                   kimiwork_internal: bool = False) -> tuple[Any, str, dict[str, Any], str]:
         """在受保护协调器服务端权威加载本地 MCP 注册、分层核验 Windows 进程 SID/受信连接/逐调用 proof 与 roots 边界后执行 MCP 业务。"""
         from .admin_auth import PROTECTED_CONFIG_ANCHOR_SIDS, read_path_security_info, verify_protected_path
         from .mcp_server import EndpointError, ToolServer, load_endpoint
@@ -1885,7 +1889,10 @@ class Service:
                 exit_code=EXIT_BLOCKED,
             )
         endpoint_id = str(req.get("endpoint_id") or "").strip()
-        if self._approval_queue is not None and endpoint_id != "dsh":
+        expected_host = "kimiwork" if kimiwork_internal else "dsh"
+        if kimiwork_internal and (self._kimiwork_runtime is None or endpoint_id != "kimiwork"):
+            raise DomainError("approval_endpoint_disabled", "Kimi Work 受保护端点未启用", exit_code=EXIT_BLOCKED)
+        if self._approval_queue is not None and endpoint_id != expected_host:
             raise DomainError("approval_endpoint_disabled", "审批试点仅开放 DSH", exit_code=EXIT_BLOCKED)
         if not endpoint_id or "/" in endpoint_id or "\\" in endpoint_id or ".." in endpoint_id:
             raise DomainError(
@@ -1990,7 +1997,7 @@ class Service:
             if not self._medium_dsh_sid:
                 reserved.update((dep or {}).get("allowed_admin_sids") or [])
             if (len(ep_allowed_sids) != 1 or ep_allowed_sids[0] not in ordinary
-                    or ep_allowed_sids[0] in reserved or endpoint_cfg.get("hostType") != "dsh"
+                    or ep_allowed_sids[0] in reserved or endpoint_cfg.get("hostType") != expected_host
                     or (self._medium_dsh_sid and ep_allowed_sids[0] != self._medium_dsh_sid)):
                 raise DomainError("approval_endpoint_untrusted", "试点须固定 DSH 和一个专用端点 SID",
                                   exit_code=EXIT_BLOCKED)
@@ -2094,6 +2101,7 @@ class Service:
                 expected_conv_digest=server_conv_digest,
                 _coordinator_service=self,
                 _caller_token=caller_token,
+                _kimiwork_runtime=self._kimiwork_runtime if kimiwork_internal else None,
             )
         except EndpointError as exc:
             raise DomainError(exc.code, str(exc), exit_code=EXIT_BLOCKED) from exc
@@ -2125,7 +2133,8 @@ class Service:
         return (str(deployment.get("approval_client_sid") or "") == self._approval_sid
                 and deployment.get("approval_desktop_mode", "separate_session") == self._approval_desktop_mode
                 and str(deployment.get("dsh_medium_client_sid") or "") == self._medium_dsh_sid
-                and deployment.get("dsh_windows_session_id") == self._medium_dsh_session)
+                and deployment.get("dsh_windows_session_id") == self._medium_dsh_session
+                and (self._kimiwork_runtime is None or self._kimiwork_runtime.matches_deployment(deployment)))
 
     def _handle_approval(self, op: str, req: dict[str, Any], caller: Any) -> dict[str, Any]:
         from .admin_auth import AdminTokenContext
@@ -2158,6 +2167,10 @@ class Service:
                     if op == "approval_pending":
                         return queue.pending()
                     intent = queue.intents.get(req["request_id"])
+                    if intent is not None and intent.server.endpoint_id == "kimiwork":
+                        if self._kimiwork_runtime is None:
+                            raise denied("approval_endpoint_disabled", "Kimi Work 受保护端点未启用")
+                        return self._kimiwork_runtime.decide(req, intent)
                     server = None
                     if intent is not None and intent.state == "pending" and req["decision"] == "approve":
                         server, _, _, _ = self._load_coordinator_mcp_tool(
@@ -2212,6 +2225,10 @@ class Service:
                 "code": str(matrix_entry.get("disabled_code") or "raw_pipe_op_disabled"),
                 "error": str(matrix_entry.get("reason") or f"协调器已关闭原始管道操作：{op}"),
             }
+        if matrix_entry["category"] == "kimiwork":
+            if self._kimiwork_runtime is None or req.get("op") != op:
+                return {"ok": False, "code": "approval_endpoint_disabled"}
+            return self._kimiwork_runtime.handle(req, caller_token)
         if self._medium_dsh_sid:
             from .admin_auth import AdminTokenContext
             if (not isinstance(caller_token, AdminTokenContext) or not caller_token.identity_complete
@@ -2227,6 +2244,9 @@ class Service:
                 if op not in allowed and not high_decision_path:
                     return {"ok": False, "code": "approval_dsh_scope_denied", "error": "指定 DSH SID 只允许专用调用"}
         if matrix_entry["category"] == "approval":
+            if self._kimiwork_runtime is not None:
+                with self.store.lock():
+                    return self._handle_approval(op, req, caller_token)
             return self._handle_approval(op, req, caller_token)
         if self.source == "real" and op in ("accept_intent", "accept_task"):
             approval_dep, _ = self._load_deployment()
@@ -4878,7 +4898,7 @@ class Service:
                 raise DomainError("worktree_deployment_unverified", "缺少受保护的工作树部署配置",
                                   exit_code=EXIT_BLOCKED)
             policy = deployment.get("attempt_worktree")
-            if not isinstance(policy, dict) or (saved and any(spec.get(k) != policy.get(k) for k in names)):
+            if not isinstance(policy, dict):
                 raise DomainError("worktree_deployment_unverified", "工作树路径未登记或已变化", exit_code=EXIT_BLOCKED)
             acl = WindowsWorktreeAcl(deployment["service_sid"], deployment["dsh_medium_client_sid"])
         else:
@@ -4892,6 +4912,8 @@ class Service:
             if not identity.get("ok") or identity.get("hasReparseAncestor") or ".." in Path(value).parts:
                 raise DomainError("worktree_path_invalid", f"{key} 物理身份或祖先不合法", exit_code=EXIT_BLOCKED)
             result[key] = str(identity["realPath"])
+        if self.source == "real" and saved and any(spec.get(key) != result[key] for key in names):
+            raise DomainError("worktree_deployment_unverified", "工作树登记的物理路径已变化", exit_code=EXIT_BLOCKED)
         for index, name in enumerate(names):
             for other in names[index + 1:]:
                 if self._workspaces_overlap(result[name], result[other]):
@@ -4928,7 +4950,7 @@ class Service:
         task_id = task["task_id"]
         keys = {"expected_attempt", "base"}
         manual_wake = isinstance(spec, dict) and spec.get("manual_wake") is True
-        if manual_wake and self.source == "synthetic":
+        if manual_wake and (self.source == "synthetic" or self._kimiwork_runtime is not None):
             keys.add("manual_wake")
         if self.source == "synthetic":
             keys.update(("staging_repo", "worktree_parent", "main_repo"))
@@ -4958,14 +4980,23 @@ class Service:
               old.get("stop_state") == old.get("children_stop_state") == "confirmed"
               or branch.get("status") in ("handed_back", "reviewed", "cancelled")):
             raise DomainError("worktree_retry_not_applicable", "当前尝试没有可保留的旧写锁", exit_code=EXIT_BLOCKED)
-        binding, gaps, session_key, harness = self._binding_problem(task_id, role)
+        if manual_wake and self.source == "real":
+            endpoint = self._kimiwork_runtime.server(self._service_token, setup=True).endpoint
+            binding = self._mcp_binding(endpoint)
+            session_key = branch["session_key"]
+            harness = branch["harness"]
+            gaps = [] if (self._mcp_branch(task_id, endpoint)["role"] == role
+                          and session_key == endpoint["sessionKey"]
+                          and harness == binding.get("harness") == "kimiwork") else ["wrong manual endpoint"]
+        else:
+            binding, gaps, session_key, harness = self._binding_problem(task_id, role)
         if gaps or not binding or (old and not self._same_attempt_target(old, binding)):
             raise DomainError("worktree_binding_stale", "原宿主绑定不可用或已变更", exit_code=EXIT_BLOCKED)
         if manual_wake and (harness != "kimiwork" or old_no != 0):
             raise DomainError("manual_worktree_scope", "手动工作树仅验收 Kimi Work 首次尝试", exit_code=EXIT_BLOCKED)
-        if self.source == "real" and not self._uses_mcp_dispatch(binding):
+        if self.source == "real" and not manual_wake and not self._uses_mcp_dispatch(binding):
             raise DomainError("worktree_host_unsupported", "现有真实适配器尚无独立重试验证", exit_code=EXIT_BLOCKED)
-        if self.source == "real" and os.environ.get("TRISESSION_ALLOW_REAL_DELIVERY") != "1":
+        if self.source == "real" and not manual_wake and os.environ.get("TRISESSION_ALLOW_REAL_DELIVERY") != "1":
             raise DomainError("worktree_real_delivery_disabled", "真实投递开关关闭，保持现有目录权限",
                               exit_code=EXIT_BLOCKED)
         candidate = json.loads(task["candidate_json"] or "{}")
@@ -5150,7 +5181,7 @@ class Service:
     @_serialized
     def recover_manual_worktrees(self) -> dict[str, int]:
         """Recover interrupted ACL activation conservatively; never issue proof or grant access."""
-        if self.source != "synthetic":
+        if self.source != "synthetic" and self._kimiwork_runtime is None:
             raise DomainError("manual_recovery_unavailable", "手动领取恢复仅在隔离验收启用", exit_code=EXIT_BLOCKED)
         held = sealed = 0
         for attempt in self.store.rows("attempts"):
@@ -5159,7 +5190,7 @@ class Service:
                 continue
             if json.loads(attempt.get("worktree_json") or "{}").get("dispatch_mode") != "manual_wake":
                 continue
-            if phase != "claim_activating":
+            if phase in ("manual_awaiting_claim", "claimed"):
                 try:
                     task_id, role = attempt["task_id"], attempt["role"]
                     branch = self.branch(task_id, role)
@@ -5182,9 +5213,7 @@ class Service:
 
     def _claim_manual_worktree(self, task_id: str, branch: dict[str, Any], attempt: dict[str, Any],
                                endpoint: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
-        # The protected Kimi Work service wiring must opt in explicitly. This path
-        # remains confined to the isolated Windows/synthetic acceptance ledger.
-        if (self.source != "synthetic" or endpoint.get("hostType") != "kimiwork"
+        if ((self.source != "synthetic" and self._kimiwork_runtime is None) or endpoint.get("hostType") != "kimiwork"
                 or not self._same_attempt_target(attempt, binding)):
             raise DomainError("manual_claim_unavailable", "手动工作树领取入口未放行", exit_code=EXIT_BLOCKED)
         if attempt["state"] != "manual_awaiting_claim" or self._pending_proof_consumer is None:
@@ -5251,7 +5280,7 @@ class Service:
     def _read_manual_worktree(self, *, endpoint: dict[str, Any], task_id: str, attempt_no: int,
                               receipt_id: str, generation: str) -> str:
         """Read current workspace for a trusted, independently checked committed claim."""
-        if (self.source != "synthetic" or endpoint.get("hostType") != "kimiwork"
+        if ((self.source != "synthetic" and self._kimiwork_runtime is None) or endpoint.get("hostType") != "kimiwork"
                 or type(attempt_no) is not int or attempt_no < 1):
             raise DomainError("manual_workspace_unavailable", "未开放手动工作树读回", exit_code=EXIT_BLOCKED)
         binding = self._mcp_binding(endpoint)

@@ -41,6 +41,7 @@ class HighApprovalTests(unittest.TestCase):
         service._approval_desktop_mode = MODE
         service.source = "real"
         service.op_lock = RLock()
+        service._kimiwork_runtime = None
         service._approval_queue = Mock(intents={}, **{"pending.return_value": {"ok": True, "requests": []}})
         service._load_deployment = Mock(return_value=({
             "approval_client_sid": HOST_SID, "approval_desktop_mode": MODE,

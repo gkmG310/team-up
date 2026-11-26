@@ -115,6 +115,8 @@ def run_window(call) -> int:
             ]
             if card.get("runNo") is not None:
                 fields += [("交回批次", card["runNo"]), ("领取回执", card["claimReceiptId"])]
+            if card.get("hostCompletion") == "not_verified":
+                fields.append(("宿主完成", "未核实"))
             body.insert(tk.END, "\n".join(f"{label}  {value}" for label, value in fields))
             for item in card.get("artifacts", []):
                 body.insert(tk.END, f"\n工件  {item['name']}  {item['sha256']}")
@@ -154,7 +156,9 @@ def run_window(call) -> int:
                 return
         refresh()
         feedback.set({"approved": "已批准，等待该次调用领取凭证",
-                      "issued": "该次调用已领取凭证", "rejected": "本次已拒绝"}.get(
+                      "issued": "该次调用已领取凭证", "rejected": "本次已拒绝",
+                      "committed": "本次操作已记账，请在原会话查回执",
+                      "needs_verification": "结果待核，请在原会话查同一请求"}.get(
             result.get("state"), "审批未生效，请核对最新待审卡"))
 
     ttk.Button(actions, text="刷新", command=refresh).pack(side=tk.LEFT)

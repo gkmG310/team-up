@@ -435,6 +435,17 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
             return None, "DSH 未提权试点须登记会话 SID、Windows 会话编号及独立审批/服务主体"
     if high_desktop and (not limited_dsh_sid or approval_client_sid != limited_dsh_sid):
         return None, "当前桌面高完整性审批须登记同一 DSH 用户与当前 Windows 会话"
+    kimiwork_manual = raw.get("kimiwork_manual")
+    if "kimiwork_manual" in raw:
+        fields = {"key_name", "public_key_hex", "connection_id", "connection_proof"}
+        if (not high_desktop or not isinstance(kimiwork_manual, dict)
+                or set(kimiwork_manual) != fields
+                or not all(isinstance(kimiwork_manual[field], str) for field in fields)
+                or not re.fullmatch(r"teamup-kimiwork-receipt-[A-Za-z0-9_-]{1,48}", kimiwork_manual["key_name"])
+                or not re.fullmatch(r"[0-9a-f]{128}", kimiwork_manual["public_key_hex"])
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", kimiwork_manual["connection_id"])
+                or not _SHA256_RE.fullmatch(kimiwork_manual["connection_proof"])):
+            return None, "Kimi Work 手动试点登记无效"
     if service_sid_mode not in ALLOWED_SERVICE_SID_MODES:
         return None, f"受控部署配置 service_sid_mode 非法（仅允许 {', '.join(ALLOWED_SERVICE_SID_MODES)}）"
     if service_sid and not _SID_RE.fullmatch(service_sid):
@@ -501,6 +512,7 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
         "deployment_id": dep_id,
         "ledger_instance_id": ledger_id,
         "attempt_worktree": raw.get("attempt_worktree"),
+        "kimiwork_manual": kimiwork_manual,
         "state_root_raw": state_root,
         "state_root": str(Path(os.path.realpath(state_root))),
         "config_path": str(Path(os.path.realpath(str(path)))),

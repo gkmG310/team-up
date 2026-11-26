@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -9,8 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from trisession.intent_signing import EnrolledReceiptSigner, EphemeralReceiptSigner, verify_receipt
-from trisession.admin_auth import get_current_windows_token_identity
+from trisession.intent_signing import (
+    EnrolledReceiptSigner, EphemeralReceiptSigner, _assert_machine_key_permissions, verify_receipt,
+)
+from trisession.admin_auth import _ADVAPI32, _K32, get_current_windows_token_identity
 from trisession.kimiwork_intents import Binding, IntentLedger, receipt_bytes
 
 
@@ -126,6 +129,39 @@ class IntentSigningTests(unittest.TestCase):
                     self.fail("mismatched public key accepted")
             self.assertEqual(4, api.NCryptFreeObject.call_count)
             api.NCryptSignHash.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows security descriptors")
+    def test_machine_key_dacl_checks_owner_protection_and_exact_rights(self):
+        service = "S-1-5-21-1-2-3-1000"
+        allowed = f"O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;{service})"
+        for sddl in (
+            allowed,
+            allowed.replace("O:BA", "O:SY"),
+            allowed.replace(";;GR;", ";;0x120089;"),
+            allowed.replace(";;GR;", ";;0x80120089;"),
+            allowed.replace("D:P", "D:"),
+            allowed.replace("O:BA", "O:" + service),
+            allowed + "(A;;GR;;;WD)",
+            allowed + f"(A;;GR;;;{service})",
+            allowed.replace(";;GR;", ";;GA;"),
+            allowed.replace(";;GR;", ";;0x160089;"),
+            allowed.replace("(A;;GR;", "(D;;GR;"),
+            "O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)",
+        ):
+            with self.subTest(sddl=sddl):
+                descriptor = ctypes.c_void_p()
+                self.assertTrue(_ADVAPI32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl, 1, ctypes.byref(descriptor), None))
+                try:
+                    if sddl in (allowed, allowed.replace("O:BA", "O:SY"),
+                                allowed.replace(";;GR;", ";;0x120089;"),
+                                allowed.replace(";;GR;", ";;0x80120089;")):
+                        _assert_machine_key_permissions(descriptor, service)
+                    else:
+                        with self.assertRaises(PermissionError):
+                            _assert_machine_key_permissions(descriptor, service)
+                finally:
+                    _K32.LocalFree(descriptor)
 
     def test_verifier_rejects_invalid_wire_format(self):
         pair = "11" * 64

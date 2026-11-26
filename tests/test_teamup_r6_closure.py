@@ -206,7 +206,7 @@ def _write_proof(
              connection_id, str(binding_generation), str(task_id), attempt_no),
         )
         register_fixture_connection(
-            conn, connection_id=connection_id, endpoint_id="kimiwork",
+            conn, connection_id=connection_id, endpoint_id="kimicode",
             conv_digest=conv_digest, client_sid=read_current_process_token().user_sid,
             binding_generation=str(binding_generation),
         )
@@ -546,7 +546,7 @@ class TeamupR6ClosureTest(unittest.TestCase):
                     gf.write_text(json.dumps(g), encoding="utf-8")
                     return gf
 
-                # CLI 经 --coordinator-pipe 绑定 codex + kimiwork、创建任务并 dispatch --roles codex
+                # CLI 经 --coordinator-pipe 绑定 codex + kimicode、创建任务并 dispatch --roles codex
                 g_bind = _mk_grant("bind")
                 ev_file = tmp / "codex-ev.json"
                 ev_file.write_text(json.dumps(_ev("hc-pipe", "sc-pipe")), encoding="utf-8")
@@ -566,18 +566,18 @@ class TeamupR6ClosureTest(unittest.TestCase):
                 g_bind_kw = _mk_grant("bind")
                 coord_svc.set_operation_grant(json.loads(g_bind_kw.read_text(encoding="utf-8")))
                 coord_svc.bind(
-                    role="kimiwork", host="h-kw", session_id="s-kw-pipe", account="a",
-                    workspace=str(ws_kw), host_version="1", harness="kimiwork",
+                    role="kimicode", host="h-kw", session_id="s-kw-pipe", account="a",
+                    workspace=str(ws_kw), host_version="1", harness="kimicode",
                     transport="mcp-claim", verified=True, evidence=_ev("h-kw", "s-kw-pipe"),
                 )
 
                 # 已有真实库且已绑定、但未配 coordinator_pipe 的普通 MCP 进程严格本地只读且拒绝写工具
                 mcp_nopipe_cfg = tmp / "coord-cfg-nopipe"
                 (mcp_nopipe_cfg / "mcp").mkdir(parents=True, exist_ok=True)
-                (mcp_nopipe_cfg / "mcp" / "kimiwork.json").write_text(json.dumps({
-                    "endpointId": "kimiwork", "sessionKey": "kimiwork", "host": "h-kw",
+                (mcp_nopipe_cfg / "mcp" / "kimicode.json").write_text(json.dumps({
+                    "endpointId": "kimicode", "sessionKey": "kimicode", "host": "h-kw",
                     "sessionId": "s-kw-pipe", "workspace": str(ws_kw),
-                    "hostType": "kimiwork", "roots": [str(ws_kw)],
+                    "hostType": "kimicode", "roots": [str(ws_kw)],
                 }), encoding="utf-8")
                 proof_db = tmp / "coord-proofs.sqlite3"
                 conv_kw = hashlib.sha256(b"s-kw-pipe").hexdigest()[:12]
@@ -585,7 +585,7 @@ class TeamupR6ClosureTest(unittest.TestCase):
                              connection_id="conn-np", binding_generation="1", task_id="T-NOPIPE")
                 with patch.dict(os.environ, {"TRISESSION_ALLOW_REAL_DELIVERY": "1"}, clear=False):
                     nopipe_srv = ToolServer(
-                        coord_state, mcp_nopipe_cfg, "kimiwork", source="real", mode="native",
+                        coord_state, mcp_nopipe_cfg, "kimicode", source="real", mode="native",
                         proof_db=proof_db, expected_conv_digest=conv_kw,
                     )
                     self.assertIsNone(nopipe_srv.service)
@@ -603,7 +603,7 @@ class TeamupR6ClosureTest(unittest.TestCase):
                 plan_file = tmp / "pipe-plan.json"
                 plan_file.write_text(json.dumps([
                     {"participant": "codex", "harness": "codex", "session": "codex", "write_scope": "scope:merge"},
-                    {"participant": "kimiwork", "harness": "kimiwork", "session": "kimiwork", "write_scope": "scope:branch"},
+                    {"participant": "kimicode", "harness": "kimicode", "session": "kimicode", "write_scope": "scope:branch"},
                 ]), encoding="utf-8")
                 g_task = _mk_grant("create_task")
                 p_task = subprocess.run(
@@ -633,22 +633,22 @@ class TeamupR6ClosureTest(unittest.TestCase):
                 # 服务端权威校验防绕过：直接往协调器管道发伪造自报 endpoint（无 endpoint_id / 无 proof）必须当场拒绝
                 spoof_no_id = call_admin_pipe(pipe_name, {
                     "op": "claim_mcp_task",
-                    "args": {"endpoint": {"endpointId": "kimiwork", "sessionKey": "kimiwork", "roots": ["C:\\"]}, "task_id": created_tid},
+                    "args": {"endpoint": {"endpointId": "kimicode", "sessionKey": "kimicode", "roots": ["C:\\"]}, "task_id": created_tid},
                 })
                 self.assertIs(spoof_no_id.get("ok"), False)
                 self.assertIn(spoof_no_id.get("code"), ("endpoint_id_required", "untrusted_proof_source"))
 
                 (coord_cfg / "mcp").mkdir(parents=True, exist_ok=True)
-                (coord_cfg / "mcp" / "kimiwork.json").write_text(json.dumps({
-                    "endpointId": "kimiwork", "sessionKey": "kimiwork", "host": "h-kw",
+                (coord_cfg / "mcp" / "kimicode.json").write_text(json.dumps({
+                    "endpointId": "kimicode", "sessionKey": "kimicode", "host": "h-kw",
                     "sessionId": "s-kw-pipe", "workspace": str(ws_kw),
-                    "hostType": "kimiwork", "roots": [str(ws_kw)],
+                    "hostType": "kimicode", "roots": [str(ws_kw)],
                 }), encoding="utf-8")
 
                 with patch.dict(os.environ, {"TRISESSION_ALLOW_REAL_DELIVERY": "1"}, clear=False):
                     spoof_no_proof = call_admin_pipe(pipe_name, {
                         "op": "claim_mcp_task",
-                        "endpoint_id": "kimiwork",
+                        "endpoint_id": "kimicode",
                         "tool_name": "trisession_claim_task",
                         "tool_args": {"taskId": created_tid},
                         "connection_id": "conn-spoof",
@@ -657,16 +657,16 @@ class TeamupR6ClosureTest(unittest.TestCase):
                     self.assertIn(spoof_no_proof.get("code"), ("real_proof_required", "untrusted_proof_source"))
 
                     # R7：由受保护服务端本地注册权威指定 proofDb 与 expectedConvDigest，客户端不再传递证明源
-                    (coord_cfg / "mcp" / "kimiwork.json").write_text(json.dumps({
-                        "endpointId": "kimiwork", "sessionKey": "kimiwork", "host": "h-kw",
+                    (coord_cfg / "mcp" / "kimicode.json").write_text(json.dumps({
+                        "endpointId": "kimicode", "sessionKey": "kimicode", "host": "h-kw",
                         "sessionId": "s-kw-pipe", "workspace": str(ws_kw),
-                        "hostType": "kimiwork", "roots": [str(ws_kw)],
+                        "hostType": "kimicode", "roots": [str(ws_kw)],
                         "proofDb": str(proof_db), "expectedConvDigest": conv_kw,
                     }), encoding="utf-8")
 
                     # ToolServer 连接同一 coordinator_pipe：本地只读、执行 list + 写入型 claim + submit 完整闭环（零死锁！）
                     mcp_srv = ToolServer(
-                        coord_state, coord_cfg, "kimiwork", source="real", mode="native",
+                        coord_state, coord_cfg, "kimicode", source="real", mode="native",
                         coordinator_pipe=pipe_name,
                     )
                     self.assertIsNone(mcp_srv.service)

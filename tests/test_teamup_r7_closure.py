@@ -318,7 +318,7 @@ class TeamupR7ClosureTest(unittest.TestCase):
 
             for r_name, host, sid, ws_p, harness, tr in (
                 ("codex", "h-codex", "s-codex-1", ws_codex, "codex", "self"),
-                ("kimiwork", "h-kw", "s-kw-1", ws_kw, "kimiwork", "mcp-claim"),
+                ("kimicode", "h-kw", "s-kw-1", ws_kw, "kimicode", "mcp-claim"),
                 ("dsh", "h-dsh", "s-dsh-1", ws_dsh, "dsh", "bridge"),
             ):
                 svc.set_operation_grant(_grant("bind"))
@@ -335,7 +335,7 @@ class TeamupR7ClosureTest(unittest.TestCase):
                 title="R7-Item1-Main",
                 plan=[
                     {"participant": "codex", "harness": "codex", "session": "codex", "write_scope": "scope:merge"},
-                    {"participant": "kimiwork", "harness": "kimiwork", "session": "kimiwork", "write_scope": "scope:branch"},
+                    {"participant": "kimicode", "harness": "kimicode", "session": "kimicode", "write_scope": "scope:branch"},
                     {"participant": "dsh", "harness": "dsh", "session": "dsh", "write_scope": "scope:branch"},
                 ],
                 allow_multiple=True,
@@ -346,25 +346,25 @@ class TeamupR7ClosureTest(unittest.TestCase):
             conv_kw = _sha256_text("s-kw-1")[:12]
             conv_other = _sha256_text("s-other-session")[:12]
             (cfg / "mcp").mkdir(parents=True, exist_ok=True)
-            (cfg / "mcp" / "kimiwork.json").write_text(json.dumps({
-                "endpointId": "kimiwork", "sessionKey": "kimiwork", "host": "h-kw",
-                "sessionId": "s-kw-1", "workspace": str(ws_kw), "hostType": "kimiwork",
+            (cfg / "mcp" / "kimicode.json").write_text(json.dumps({
+                "endpointId": "kimicode", "sessionKey": "kimicode", "host": "h-kw",
+                "sessionId": "s-kw-1", "workspace": str(ws_kw), "hostType": "kimicode",
                 "roots": [str(ws_kw)], "proofDb": str(proof_db), "expectedConvDigest": conv_kw,
                 "allowedClientSids": [cur_sid], "requireTrustedConnection": True,
             }), encoding="utf-8")
-            (cfg / "mcp" / "kimiwork-sid-deny.json").write_text(json.dumps({
-                "endpointId": "kimiwork-sid-deny", "sessionKey": "kimiwork", "host": "h-kw",
-                "sessionId": "s-kw-1", "workspace": str(ws_kw), "hostType": "kimiwork",
+            (cfg / "mcp" / "kimicode-sid-deny.json").write_text(json.dumps({
+                "endpointId": "kimicode-sid-deny", "sessionKey": "kimicode", "host": "h-kw",
+                "sessionId": "s-kw-1", "workspace": str(ws_kw), "hostType": "kimicode",
                 "roots": [str(ws_kw)], "proofDb": str(proof_db), "expectedConvDigest": conv_kw,
                 "allowedClientSids": ["S-1-5-21-9999-8888-7777-1099"], "requireTrustedConnection": True,
             }), encoding="utf-8")
 
             _register_trusted_conn(
-                proof_db, connection_id="conn-kw-good", endpoint_id="kimiwork",
+                proof_db, connection_id="conn-kw-good", endpoint_id="kimicode",
                 conv_digest=conv_kw, client_sid=cur_sid, binding_generation="1",
             )
             _register_trusted_conn(
-                proof_db, connection_id="conn-kw-revoked", endpoint_id="kimiwork",
+                proof_db, connection_id="conn-kw-revoked", endpoint_id="kimicode",
                 conv_digest=conv_kw, client_sid=cur_sid, binding_generation="1",
                 revoked_at=datetime.now(timezone.utc).isoformat(),
             )
@@ -445,12 +445,12 @@ class TeamupR7ClosureTest(unittest.TestCase):
                         nonce="atk-n1", connection_id="conn-kw-good", binding_generation="1", task_id=t_main,
                     )
                     r1 = call_admin_pipe(pipe_name, {
-                        "op": "claim_mcp_task", "endpoint_id": "kimiwork",
+                        "op": "claim_mcp_task", "endpoint_id": "kimicode",
                         "tool_name": "trisession_claim_task", "tool_args": {"taskId": t_main},
                         "connection_id": "conn-kw-good", "proof_db": str(attacker_proof_db),
                     }, expected_server_sid=cur_sid, require_server_identity=True)
                     r1_camel = call_admin_pipe(pipe_name, {
-                        "op": "list_mcp_tasks", "endpoint_id": "kimiwork",
+                        "op": "list_mcp_tasks", "endpoint_id": "kimicode",
                         "tool_name": "trisession_list_tasks", "tool_args": {"taskId": t_main},
                         "connection_id": "conn-kw-good", "proofDb": str(attacker_proof_db),
                     }, expected_server_sid=cur_sid, require_server_identity=True)
@@ -466,7 +466,7 @@ class TeamupR7ClosureTest(unittest.TestCase):
                         "connection_id": "conn-kw-good",
                     }, expected_server_sid=cur_sid, require_server_identity=True)
                     r2b = call_admin_pipe(pipe_name, {
-                        "op": "list_mcp_tasks", "endpoint_id": "kimiwork",
+                        "op": "list_mcp_tasks", "endpoint_id": "kimicode",
                         "tool_name": "trisession_list_tasks", "tool_args": {"taskId": t_main},
                         "connection_id": "conn-kw-good", "roots": ["C:\\"],
                     }, expected_server_sid=cur_sid, require_server_identity=True)
@@ -478,12 +478,12 @@ class TeamupR7ClosureTest(unittest.TestCase):
 
                     # 3) 连接不符（已撤销连接）+ 客户端 SID 白名单拒绝
                     r3a = call_admin_pipe(pipe_name, {
-                        "op": "read_mcp_inbox", "endpoint_id": "kimiwork",
+                        "op": "read_mcp_inbox", "endpoint_id": "kimicode",
                         "tool_name": "trisession_read_inbox", "tool_args": {"taskId": t_main},
                         "connection_id": "conn-kw-revoked",
                     }, expected_server_sid=cur_sid, require_server_identity=True)
                     r3b = call_admin_pipe(pipe_name, {
-                        "op": "read_mcp_inbox", "endpoint_id": "kimiwork-sid-deny",
+                        "op": "read_mcp_inbox", "endpoint_id": "kimicode-sid-deny",
                         "tool_name": "trisession_read_inbox", "tool_args": {"taskId": t_main},
                         "connection_id": "conn-kw-good",
                     }, expected_server_sid=cur_sid, require_server_identity=True)
@@ -497,7 +497,7 @@ class TeamupR7ClosureTest(unittest.TestCase):
                     n4 = _write_proof(proof_db, conv_other, "trisession_claim_task", {"taskId": t_main},
                                       connection_id="conn-kw-good", binding_generation="1", task_id=t_main)
                     r4 = call_admin_pipe(pipe_name, {
-                        "op": "claim_mcp_task", "endpoint_id": "kimiwork",
+                        "op": "claim_mcp_task", "endpoint_id": "kimicode",
                         "tool_name": "trisession_claim_task", "tool_args": {"taskId": t_main},
                         "proof_nonce": n4, "connection_id": "conn-kw-good",
                     }, expected_server_sid=cur_sid, require_server_identity=True)
@@ -509,7 +509,7 @@ class TeamupR7ClosureTest(unittest.TestCase):
                     n5 = _write_proof(proof_db, conv_kw, "trisession_claim_task", {"taskId": t_main},
                                       connection_id="conn-kw-good", binding_generation="1", task_id="T-OTHER")
                     r5 = call_admin_pipe(pipe_name, {
-                        "op": "claim_mcp_task", "endpoint_id": "kimiwork",
+                        "op": "claim_mcp_task", "endpoint_id": "kimicode",
                         "tool_name": "trisession_claim_task", "tool_args": {"taskId": t_main},
                         "proof_nonce": n5, "connection_id": "conn-kw-good",
                     }, expected_server_sid=cur_sid, require_server_identity=True)
@@ -521,7 +521,7 @@ class TeamupR7ClosureTest(unittest.TestCase):
                     n6 = _write_proof(proof_db, conv_kw, "trisession_claim_task", {"taskId": t_main},
                                       connection_id="conn-kw-good", binding_generation="99", task_id=t_main)
                     r6 = call_admin_pipe(pipe_name, {
-                        "op": "claim_mcp_task", "endpoint_id": "kimiwork",
+                        "op": "claim_mcp_task", "endpoint_id": "kimicode",
                         "tool_name": "trisession_claim_task", "tool_args": {"taskId": t_main},
                         "proof_nonce": n6, "connection_id": "conn-kw-good",
                     }, expected_server_sid=cur_sid, require_server_identity=True)
@@ -534,7 +534,7 @@ class TeamupR7ClosureTest(unittest.TestCase):
                                       connection_id="conn-kw-good", binding_generation="1", task_id=t_main,
                                       issued_offset=-20.0, expires_offset=-5.0)
                     r7 = call_admin_pipe(pipe_name, {
-                        "op": "claim_mcp_task", "endpoint_id": "kimiwork",
+                        "op": "claim_mcp_task", "endpoint_id": "kimicode",
                         "tool_name": "trisession_claim_task", "tool_args": {"taskId": t_main},
                         "proof_nonce": n7, "connection_id": "conn-kw-good",
                     }, expected_server_sid=cur_sid, require_server_identity=True)
@@ -548,7 +548,7 @@ class TeamupR7ClosureTest(unittest.TestCase):
 
                     for token in ("", "0" * 64):
                         invalid_conn = call_admin_pipe(pipe_name, {
-                            "op": "list_mcp_tasks", "endpoint_id": "kimiwork",
+                            "op": "list_mcp_tasks", "endpoint_id": "kimicode",
                             "tool_name": "trisession_list_tasks", "tool_args": {"taskId": t_main},
                             "proof_nonce": canary_nonce, "connection_id": "conn-kw-good", "connection_proof": token,
                         }, expected_server_sid=cur_sid, require_server_identity=True)
@@ -572,7 +572,7 @@ class TeamupR7ClosureTest(unittest.TestCase):
                                     )
                                     conn.commit()
                                     invalid_expiry = call_admin_pipe(pipe_name, {
-                                        "op": "list_mcp_tasks", "endpoint_id": "kimiwork",
+                                        "op": "list_mcp_tasks", "endpoint_id": "kimicode",
                                         "tool_name": "trisession_list_tasks", "tool_args": {"taskId": t_main},
                                         "connection_id": "conn-kw-good",
                                     }, expected_server_sid=cur_sid, require_server_identity=True)
@@ -592,14 +592,14 @@ class TeamupR7ClosureTest(unittest.TestCase):
 
                     # 8) 重放
                     ok_list = call_admin_pipe(pipe_name, {
-                        "op": "list_mcp_tasks", "endpoint_id": "kimiwork",
+                        "op": "list_mcp_tasks", "endpoint_id": "kimicode",
                         "tool_name": "trisession_list_tasks", "tool_args": {"taskId": t_main},
                         "connection_id": "conn-kw-good", "proof_nonce": canary_nonce,
                     }, expected_server_sid=cur_sid, require_server_identity=True)
                     self.assertTrue(ok_list.get("ok"), ok_list)
                     self.assertEqual(_proof_used_count(proof_db, canary_nonce), 1)
                     r8 = call_admin_pipe(pipe_name, {
-                        "op": "list_mcp_tasks", "endpoint_id": "kimiwork",
+                        "op": "list_mcp_tasks", "endpoint_id": "kimicode",
                         "tool_name": "trisession_list_tasks", "tool_args": {"taskId": t_main},
                         "connection_id": "conn-kw-good", "proof_nonce": canary_nonce,
                     }, expected_server_sid=cur_sid, require_server_identity=True)
@@ -610,7 +610,7 @@ class TeamupR7ClosureTest(unittest.TestCase):
 
                 # ========== Part B: MCP 5/5 + 幂等 + 旧尝试 1/1 拒绝 + 质量缺陷拒绝不耗证明 ==========
                 with patch.dict(os.environ, {"TRISESSION_ALLOW_REAL_DELIVERY": "1"}, clear=False):
-                    mcp_srv = ToolServer(state, cfg, "kimiwork", source="real", mode="native", coordinator_pipe=pipe_name)
+                    mcp_srv = ToolServer(state, cfg, "kimicode", source="real", mode="native", coordinator_pipe=pipe_name)
                     # 1/5 list_tasks
                     list_nonce = _write_proof(proof_db, conv_kw, "trisession_list_tasks", {"taskId": t_main},
                                  connection_id="conn-kw-good", binding_generation="1", task_id=t_main)
@@ -650,8 +650,8 @@ class TeamupR7ClosureTest(unittest.TestCase):
                     self.assertTrue(observed_proof_update.is_set())
                     self.assertEqual(svc.store.last_seq(), before_claim)
                     self.assertEqual(_proof_used_count(proof_db, atomic_nonce), 0)
-                    self.assertEqual(svc.store.rows("attempts", task_id=t_main, role="kimiwork"), [])
-                    self.assertEqual(svc.store.rows("receipts", task_id=t_main, role="kimiwork"), [])
+                    self.assertEqual(svc.store.rows("attempts", task_id=t_main, role="kimicode"), [])
+                    self.assertEqual(svc.store.rows("receipts", task_id=t_main, role="kimicode"), [])
 
                     # 中止进程发生在两库已经收到写入且尚未 COMMIT 的边界。
                     crash_program = """
@@ -679,7 +679,7 @@ def halt_after_write(event, **kwargs):
 svc.store.record = halt_after_write
 proof = json.loads(sys.stdin.read())
 svc.handle_coordinator_pipe_request({
-    "op":"claim_mcp_task","endpoint_id":"kimiwork","tool_name":"trisession_claim_task",
+    "op":"claim_mcp_task","endpoint_id":"kimicode","tool_name":"trisession_claim_task",
     "tool_args":{"taskId":sys.argv[4]},"connection_id":"conn-kw-good",
     "connection_proof":proof["connection_proof"],"proof_nonce":proof["proof_nonce"],
 }, token)
@@ -697,8 +697,8 @@ svc.handle_coordinator_pipe_request({
                         self.assertEqual(recovered.execute(
                             "SELECT used FROM proofs WHERE nonce=?", (atomic_nonce,),
                         ).fetchone()[0], 0)
-                    self.assertEqual(svc.store.rows("attempts", task_id=t_main, role="kimiwork"), [])
-                    self.assertEqual(svc.store.rows("receipts", task_id=t_main, role="kimiwork"), [])
+                    self.assertEqual(svc.store.rows("attempts", task_id=t_main, role="kimicode"), [])
+                    self.assertEqual(svc.store.rows("receipts", task_id=t_main, role="kimicode"), [])
 
                     res_claim1 = handle_message(mcp_srv, {
                         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -707,7 +707,7 @@ svc.handle_coordinator_pipe_request({
                     self.assertFalse(res_claim1.get("isError", False), res_claim1)
                     self.assertEqual(_proof_used_count(proof_db, atomic_nonce), 1)
                     claim_a1 = res_claim1["structuredContent"]["claimReceiptId"]
-                    attempts_after_claim1 = len(svc.store.rows("attempts", task_id=t_main, role="kimiwork"))
+                    attempts_after_claim1 = len(svc.store.rows("attempts", task_id=t_main, role="kimicode"))
                     retry_nonce = _write_proof(proof_db, conv_kw, "trisession_claim_task", {"taskId": t_main},
                                  connection_id="conn-kw-good", binding_generation="1", task_id=t_main, attempt_no=1)
                     same_args_claim = {
@@ -736,7 +736,7 @@ svc.handle_coordinator_pipe_request({
                     }, proof_nonce=retry_nonce, connection_id="conn-kw-good")["result"]
                     self.assertTrue(res_claim_dup["structuredContent"]["duplicate"])
                     self.assertEqual(_proof_used_count(proof_db, retry_nonce), 1)
-                    self.assertEqual(len(svc.store.rows("attempts", task_id=t_main, role="kimiwork")), attempts_after_claim1)
+                    self.assertEqual(len(svc.store.rows("attempts", task_id=t_main, role="kimicode")), attempts_after_claim1)
 
                     # 3/5 send_message
                     msg_args = {"taskId": t_main, "toRole": "codex", "kind": "question", "body": "SECRET_MCP_BODY_R7"}
@@ -816,25 +816,25 @@ svc.handle_coordinator_pipe_request({
 
                     # 同任务同绑定旧尝试 1/1 拒绝：a1 超时停写 -> 领单 a2 -> 旧 a1 claimReceiptId 提交拒绝且 a1 消息正文读回 = 0
                     svc.set_operation_grant(_grant("timeout", task_id=t_main))
-                    svc.timeout(task_id=t_main, role="kimiwork", attempt_no=1, note="r7-stale-test")
-                    paused_at = datetime.fromisoformat(svc.branch(t_main, "kimiwork")["pause_at"])
+                    svc.timeout(task_id=t_main, role="kimicode", attempt_no=1, note="r7-stale-test")
+                    paused_at = datetime.fromisoformat(svc.branch(t_main, "kimicode")["pause_at"])
                     host_stopped_at = (paused_at + timedelta(milliseconds=1)).isoformat()
                     children_stopped_at = (paused_at + timedelta(milliseconds=2)).isoformat()
                     writes_checked_at = (paused_at + timedelta(milliseconds=3)).isoformat()
                     stop_ev = _sign_stop_evidence({
-                        "taskId": t_main, "role": "kimiwork", "attemptId": "1",
+                        "taskId": t_main, "role": "kimicode", "attemptId": "1",
                         "host": "h-kw", "sessionId": "s-kw-1", "bindingGeneration": "1",
                         "hostEventId": "H-STOP-1", "stoppedAt": host_stopped_at,
                         "childrenEventId": "C-STOP-1", "childrenStoppedAt": children_stopped_at,
                         "pendingWritesEvidence": {
-                            "taskId": t_main, "role": "kimiwork", "attemptId": "1",
+                            "taskId": t_main, "role": "kimicode", "attemptId": "1",
                             "host": "h-kw", "sessionId": "s-kw-1",
                             "pendingWrites": 0, "eventId": "P-CHK-1", "checkedAt": writes_checked_at,
                         },
                         "expectedSubtaskIds": ["sub-1"],
                         "children": [{
                             "id": "sub-1", "eventId": "CH-1", "stoppedAt": children_stopped_at,
-                            "taskId": t_main, "role": "kimiwork", "attemptId": "1",
+                            "taskId": t_main, "role": "kimicode", "attemptId": "1",
                             "host": "h-kw", "sessionId": "s-kw-1",
                         }],
                         "observerType": "host_process_observer", "observerIssuerId": "r7-issuer",
@@ -842,7 +842,7 @@ svc.handle_coordinator_pipe_request({
                     svc.set_operation_grant(_grant("stop_confirm", task_id=t_main))
                     with patch.object(svc.adapters, "stop", return_value={"state": "confirmed", "evidence": stop_ev}):
                         svc.stop_confirm(
-                            task_id=t_main, role="kimiwork", attempt_no=1,
+                            task_id=t_main, role="kimicode", attempt_no=1,
                             evidence="confirmed", children_stopped=True, children_evidence="sub-1 stopped",
                         )
                     stale_inbox_nonce = _write_proof(
@@ -866,7 +866,7 @@ svc.handle_coordinator_pipe_request({
                     self.assertEqual(_proof_used_count(proof_db, stale_claim_nonce), 0)
                     self.assertEqual(_proof_used_count(proof_db, next_claim_nonce), 0)
                     self.assertEqual(svc.store.last_seq(), seq_before_stale_claim)
-                    self.assertEqual(svc.branch(t_main, "kimiwork")["current_attempt"], "1")
+                    self.assertEqual(svc.branch(t_main, "kimicode")["current_attempt"], "1")
 
                     res_claim_a2 = handle_message(mcp_srv, {
                         "jsonrpc": "2.0", "id": 6, "method": "tools/call",
@@ -960,7 +960,7 @@ svc.handle_coordinator_pipe_request({
                     self.assertFalse(res_sub.get("isError", False), res_sub)
                     self.assertEqual(res_sub["structuredContent"]["state"], "accepted")
                     hb_count_after_sub = len([
-                        r for r in svc.store.rows("receipts", task_id=t_main, role="kimiwork")
+                        r for r in svc.store.rows("receipts", task_id=t_main, role="kimicode")
                         if r["kind"] == "handback" and r["state"] == "accepted"
                     ])
                     resubmit_nonce = _write_proof(proof_db, conv_kw, "trisession_submit_result", good_sub_args,
@@ -971,16 +971,16 @@ svc.handle_coordinator_pipe_request({
                     }, proof_nonce=resubmit_nonce, connection_id="conn-kw-good")["result"]
                     self.assertFalse(res_sub_dup.get("isError", False), res_sub_dup)
                     self.assertEqual(len([
-                        r for r in svc.store.rows("receipts", task_id=t_main, role="kimiwork")
+                        r for r in svc.store.rows("receipts", task_id=t_main, role="kimicode")
                         if r["kind"] == "handback" and r["state"] == "accepted"
                     ]), hb_count_after_sub)
 
                     # 无管道写工具拒绝证明 0 -> 0 回归
                     cfg_nopipe = tmp / "cfg-nopipe"
                     (cfg_nopipe / "mcp").mkdir(parents=True, exist_ok=True)
-                    (cfg_nopipe / "mcp" / "kimiwork.json").write_text(json.dumps({
-                        "endpointId": "kimiwork", "sessionKey": "kimiwork", "host": "h-kw",
-                        "sessionId": "s-kw-1", "workspace": str(ws_kw), "hostType": "kimiwork",
+                    (cfg_nopipe / "mcp" / "kimicode.json").write_text(json.dumps({
+                        "endpointId": "kimicode", "sessionKey": "kimicode", "host": "h-kw",
+                        "sessionId": "s-kw-1", "workspace": str(ws_kw), "hostType": "kimicode",
                         "roots": [str(ws_kw)],
                     }), encoding="utf-8")
                     np_nonce = _write_proof(
@@ -989,7 +989,7 @@ svc.handle_coordinator_pipe_request({
                         binding_generation="1", task_id=t_main,
                     )
                     np_srv = ToolServer(
-                        state, cfg_nopipe, "kimiwork", source="real", mode="native",
+                        state, cfg_nopipe, "kimicode", source="real", mode="native",
                         proof_db=proof_db, expected_conv_digest=conv_kw,
                     )
                     np_res = handle_message(np_srv, {
@@ -1169,7 +1169,7 @@ svc.handle_coordinator_pipe_request({
                 svc.set_operation_grant(_grant("bind"))
                 svc.bind(
                     role="opencode", host="h-oc", session_id="s-oc-1", account="acct",
-                    workspace=str(ws_bar), host_version="1.0", harness="kimiwork", transport="mcp-claim",
+                    workspace=str(ws_bar), host_version="1.0", harness="kimicode", transport="mcp-claim",
                     verified=True, evidence=_ev("h-oc", "s-oc-1"),
                 )
                 svc.set_operation_grant(_grant("create_task"))
@@ -1177,7 +1177,7 @@ svc.handle_coordinator_pipe_request({
                     title="R7-Barriers",
                     plan=[
                         {"participant": "codex", "harness": "codex", "session": "codex", "write_scope": "scope:merge"},
-                        {"participant": "opencode", "harness": "kimiwork", "session": "opencode", "write_scope": "scope:branch"},
+                        {"participant": "opencode", "harness": "kimicode", "session": "opencode", "write_scope": "scope:branch"},
                     ],
                     allow_multiple=True,
                 )["task"]["task_id"]
@@ -1186,14 +1186,14 @@ svc.handle_coordinator_pipe_request({
                     svc.set_operation_grant(_grant("bind"))
                     cur_b = svc.bind(
                         role="opencode", host="h-oc", session_id=f"s-oc-r{idx}", account="acct",
-                        workspace=str(ws_bar), host_version="1.0", harness="kimiwork", transport="mcp-claim",
+                        workspace=str(ws_bar), host_version="1.0", harness="kimicode", transport="mcp-claim",
                         verified=True, evidence=_ev("h-oc", f"s-oc-r{idx}"),
                     )["binding"]
                     b_gen = str(cur_b["generation"])
                     cur_conv = _sha256_text(f"s-oc-r{idx}")[:12]
                     (cfg / "mcp" / "ocbar.json").write_text(json.dumps({
                         "endpointId": "ocbar", "sessionKey": "opencode", "host": "h-oc",
-                        "sessionId": f"s-oc-r{idx}", "workspace": str(ws_bar), "hostType": "kimiwork",
+                        "sessionId": f"s-oc-r{idx}", "workspace": str(ws_bar), "hostType": "kimicode",
                         "roots": [str(ws_bar)], "proofDb": str(proof_db), "expectedConvDigest": cur_conv,
                         "allowedClientSids": [cur_sid], "requireTrustedConnection": True,
                     }), encoding="utf-8")
@@ -1909,8 +1909,8 @@ svc.handle_coordinator_pipe_request({
                 secret=issuer_sec, issuer_id="i3", role="codex", action="bind",
                 ledger_id=lid_p, deployment_id="DEP-R7-PIPE", control_generation=1, binding_generation="1",
             ))
-            svc_p.bind(role="kimiwork", host="h-kw", session_id="s-kw-p", account="a", workspace=str(ws_kw_p),
-                       host_version="1", harness="kimiwork", transport="mcp-claim", verified=True, evidence=_ev("h-kw", "s-kw-p"))
+            svc_p.bind(role="kimicode", host="h-kw", session_id="s-kw-p", account="a", workspace=str(ws_kw_p),
+                       host_version="1", harness="kimicode", transport="mcp-claim", verified=True, evidence=_ev("h-kw", "s-kw-p"))
             svc_p.set_operation_grant(sign_operation_grant(
                 secret=issuer_sec, issuer_id="i3", role="codex", action="create_task",
                 ledger_id=lid_p, deployment_id="DEP-R7-PIPE", control_generation=1, binding_generation="1",
@@ -1919,20 +1919,20 @@ svc.handle_coordinator_pipe_request({
                 title="R7-Lost-Response",
                 plan=[
                     {"participant": "codex", "harness": "codex", "session": "codex", "write_scope": "scope:merge"},
-                    {"participant": "kimiwork", "harness": "kimiwork", "session": "kimiwork", "write_scope": "scope:branch"},
+                    {"participant": "kimicode", "harness": "kimicode", "session": "kimicode", "write_scope": "scope:branch"},
                 ],
             )["task"]["task_id"]
             proof_db_p = cfg_p / "mcp" / "pipe-proofs.sqlite3"
             conv_kw_p = _sha256_text("s-kw-p")[:12]
             (cfg_p / "mcp").mkdir(parents=True, exist_ok=True)
-            (cfg_p / "mcp" / "kimiwork.json").write_text(json.dumps({
-                "endpointId": "kimiwork", "sessionKey": "kimiwork", "host": "h-kw",
-                "sessionId": "s-kw-p", "workspace": str(ws_kw_p), "hostType": "kimiwork",
+            (cfg_p / "mcp" / "kimicode.json").write_text(json.dumps({
+                "endpointId": "kimicode", "sessionKey": "kimicode", "host": "h-kw",
+                "sessionId": "s-kw-p", "workspace": str(ws_kw_p), "hostType": "kimicode",
                 "roots": [str(ws_kw_p)], "proofDb": str(proof_db_p),
                 "expectedConvDigest": conv_kw_p, "allowedClientSids": [cur_sid],
             }), encoding="utf-8")
             _register_trusted_conn(
-                proof_db_p, connection_id="conn-lost", endpoint_id="kimiwork",
+                proof_db_p, connection_id="conn-lost", endpoint_id="kimicode",
                 conv_digest=conv_kw_p, client_sid=cur_sid, binding_generation="1",
             )
             lost_nonce = _write_proof(proof_db_p, conv_kw_p, "trisession_claim_task", {"taskId": t_lost},
@@ -1960,14 +1960,14 @@ svc.handle_coordinator_pipe_request({
             time.sleep(0.05)
             with self.assertRaises((ConnectionError, OSError)):
                 call_admin_pipe(pipe_lost, {
-                    "op": "claim_mcp_task", "endpoint_id": "kimiwork",
+                    "op": "claim_mcp_task", "endpoint_id": "kimicode",
                     "tool_name": "trisession_claim_task", "tool_args": {"taskId": t_lost},
                     "proof_nonce": lost_nonce, "connection_id": "conn-lost",
                 }, expected_server_sid=cur_sid, require_server_identity=True, timeout_sec=3.0)
             th_lost.join(timeout=3.0)
             ro_svc = Service(st_p, build_registry(st_p / "real", cfg_p, mode="native"),
                              create=False, source="real", read_only=True)
-            self.assertEqual(len(ro_svc.store.rows("attempts", task_id=t_lost, role="kimiwork")), 1)
+            self.assertEqual(len(ro_svc.store.rows("attempts", task_id=t_lost, role="kimicode")), 1)
             # 经公开 AdminPipeServer 管道幂等重试
             pipe_retry = rf"\\.\pipe\teamup-r7-retry-{uuid.uuid4().hex[:10]}"
             srv_retry = AdminPipeServer(pipe_retry, svc_p.handle_coordinator_pipe_request, allowed_sids=[cur_sid], owner_sid=cur_sid)
@@ -1977,14 +1977,14 @@ svc.handle_coordinator_pipe_request({
                              connection_id="conn-lost", binding_generation="1", task_id=t_lost, attempt_no=1)
                 with patch.dict(os.environ, {"TRISESSION_ALLOW_REAL_DELIVERY": "1"}, clear=False):
                     retry_resp = call_admin_pipe(pipe_retry, {
-                        "op": "claim_mcp_task", "endpoint_id": "kimiwork",
+                        "op": "claim_mcp_task", "endpoint_id": "kimicode",
                         "tool_name": "trisession_claim_task", "tool_args": {"taskId": t_lost},
                         "proof_nonce": retry_lost_nonce, "connection_id": "conn-lost",
                     }, expected_server_sid=cur_sid, require_server_identity=True, timeout_sec=3.0)
             finally:
                 srv_retry.stop()
             self.assertTrue(retry_resp.get("ok") and retry_resp.get("duplicate"), retry_resp)
-            self.assertEqual(len(ro_svc.store.rows("attempts", task_id=t_lost, role="kimiwork")), 1)
+            self.assertEqual(len(ro_svc.store.rows("attempts", task_id=t_lost, role="kimicode")), 1)
 
             _write_r7_evidence("r7-item3-windows-deployment-and-pipe-bounds", {
                 "item": "R7-Item3",

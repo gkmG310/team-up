@@ -154,7 +154,8 @@ class ApprovalQueue:
         now = time.time()
         for key, intent in list(self.intents.items()):
             if intent.state in ("pending", "approved") and (
-                now >= intent.deadline or now - intent.last_seen > LIVENESS_SECONDS
+                now >= intent.deadline or (intent.server.endpoint.get("hostType") != "kimiwork"
+                                           and now - intent.last_seen > LIVENESS_SECONDS)
             ):
                 intent.state = "expired"
             if intent.state == "issued" and now >= intent.proof_expires:
@@ -163,7 +164,7 @@ class ApprovalQueue:
                 del self.intents[key]
 
     def request(self, server: Any, *, tool: str, args: dict[str, Any], call_id: str,
-                connection_id: str, connection_proof: str) -> dict[str, Any]:
+                connection_id: str, connection_proof: str, hook_evidence: str = "") -> dict[str, Any]:
         self.prune()
         args = server._check_schema(tool, args)
         permitted_tool(tool, args)
@@ -179,8 +180,14 @@ class ApprovalQueue:
             scope, attempt = snapshot(conn, task, role)
         if tool in WRITE_TOOLS:
             live = server.service.attempt(task, role, attempt) if attempt > 0 else None
-            if (live is None or not server.service._native_mcp_dispatch(live, binding)
-                    or live["state"] not in ("delivered", "handed_back")
+            manual = (server.endpoint.get("hostType") == "kimiwork"
+                      and server.service._kimiwork_runtime is not None)
+            if manual:
+                eligible = server.service._kimiwork_runtime.matches_attempt(server, binding, live, tool)
+            else:
+                eligible = (live is not None and server.service._native_mcp_dispatch(live, binding)
+                            and live["state"] in ("delivered", "handed_back"))
+            if (not eligible
                     or not server.service._plan_confirmed(task)):
                 raise denied("approval_dispatch_required", "等待原会话的宿主派工读回与已确认计划")
             if tool == "trisession_submit_result":
@@ -218,6 +225,8 @@ class ApprovalQueue:
             "claimReceiptId": args.get("claimReceiptId", ""),
             "expiresAt": now + PENDING_SECONDS,
         }
+        if hook_evidence == "registered" and server.endpoint.get("hostType") == "kimiwork":
+            card["hostCompletion"] = "not_verified"
         card["displayedDigest"] = digest(card)
         intent = Intent(request_id, call_id, server, connection_id, connection_proof,
                         tool, args, role, scope, card, now + PENDING_SECONDS, now, self.registration(server))

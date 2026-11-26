@@ -33,18 +33,26 @@
 - High 逐树对照 Medium 新建的实际继承 ACL；仍存在写句柄时阻断交回。句柄关闭后 ACL 封存读回通过，固定提交 `065f52be01488124072321d27ae8df5295efcb52`。收权后创建与删除均拒绝 2/2。
 - 夹具证据为 `C:/ProgramData/TeamUpKimiworkAcl-1a2182e5332/exchange/from-desktop/closed-probe.json`，SHA-256 `172353623DF93A01E92ADE10AA640E9484F4D3FD3F7BD4E0DD4347C1C5E8F30B`。授写前读回见同目录 `sealed-before-active.json`。只操作隔离 Git 仓；无 Kimi Work 原会话行为。
 
-## 已登记服务账号签名仍待通过
+## 已登记服务账号签名 · Windows 隔离验收通过
 
-- 隔离窗站携带 LOGON_WITH_PROFILE 的启动返回 Win32 5，签名夹具进程未启动。一次性 Windows 任务在 80 秒内未留下签名脚本日志。
-- 已读回临时任务移除、试点账号禁用、两次启动进程均退出。当前服务账号对应用户配置文件数为 0。TaskScheduler Operational 日志关闭，暂无证据确定服务子进程未进入脚本的原因。
-- 服务启动两份原始结果在 `C:/ProgramData/TeamUpKimiworkSigner-1a218313dea`。进一步核查委托见 `/path/to/workspace/AI工作流/Team up R9 原会话放行 20261125/Kimi Work 服务账号签名启动卡点-给 Antigravity.md`。
-- Kimi Work 原会话继续待验。当前真实审批端点仍仅 DSH，手动领取和恢复仍受合成模式门禁保护。
+- 服务账号用无配置进程启动和 Microsoft Software Key Storage Provider 的 Machine KSP 密钥。重开并验签 2/2，篡改拒绝 2/2，ECCPRIVATEBLOB 导出拒绝 2/2。签名器复核不可导出、密钥范围、固定公钥、受保护 DACL 和三个明确主体。
+- 独立桌面 Medium IL 打开同一仍存在的密钥被拒绝 1/1。High IL 读回公钥取证后删钥。退出时密钥缺失，账号禁用，无加载 hive 或新配置登记。两处旧配置残留保留。
+- 最终读回在 `C:/ProgramData/TeamUpMachineKey-5c43af8c916cc/result.json`，SHA-256 `6DCF711FA3B81AB4B638026B4A32DA6E1F2E143941CF722FA9D07ABE07F2EB17`。临时密钥已清理。真实端点安装需要单独登记的新密钥。
 
-## 单端真机仍需的服务端接线
+## 受保护协调器接线与单端放行
 
-1. 受保护配置固定 endpoint、会话摘要、绑定代次与许可范围。管道授权矩阵新增仅供该端点的暂存、Pre、Post、失败和读回。服务端应验证实际 Medium IL 来访令牌，从受保护配置核对宿主字段，在同一查询内校验当前任务和尝试。共享 stdio 只允许暂存，不能访问读回和审批决定入口。
-2. 配对后进入现有 High IL ApprovalQueue。签发和凭证回送门禁已要求并核实持久关联，签发持有意图库只读快照直到提交；关联撤销后不再返还或消费旧凭证。真实 Kimi Work 端点仍须接入这条路径。继续用已有 proof 的原子消费与业务提交。签名回执从已提交的 approval_receipt_id 与该次业务回执重建。崩溃后只读回原请求，不重新领取或交回。禁止把新的 SQLite 写事务嵌在已有 IntentLedger 写事务内，Git 固定与 ACL 收权沿用已有失败边界。
-3. Kimi Work 手动预留应显式未投递、未授写权。现有分支要求权威会话空闲及原生投递，不能直接当作手动送达。建议首次试点使用独立账本的单一首次尝试，预留目录一直封存。在指定会话及当前尝试的已批准领取事务通过后，才限时开放专属目录。重绑、重启及异常恢复须先核对当前尝试与物理路径。交回复用固定 commit 和 ACL 收回，禁止把用户已经发起工具调用的事实当作空闲或原生投递回执。
-4. 实机再核对接入目标为「SampleAppworkspace / 测试对话」，原生写入与交回固定 commit 各 1/1。签名回执从原窗得到并验签 1/1。缺钩子、错会话、重放与撤销都必须无新业务写入。浏览器/真实客户端操作不在本轮证据里。
+1. 显式配置私有部署的 `kimiwork_manual`。登记项为 `key_name`、`public_key_hex`、`connection_id` 和私有的 `connection_proof`。受保护 `mcp/kimiwork.json` 登记同一目标会话、客户端 SID、工作区及同卷证明库。现有同桌面 High IL 和 Medium IL 实际令牌校验继续生效。宿主会话字段由登记的桌面钩子提供，同 Windows 账号恶意进程超出试点信任模型。
+2. 私有运行时只接受暂存、Pre、Post、失败和原会话读回。共享 stdio 的回执入口保持拒绝，High IL 批准在同一处理链内先持久关联才签发。凭证只在服务进程内流转，业务与消费原子提交，重复批准和读回只读原记录。登记型钩子在审批卡摘要和窗口显示「宿主完成未核实」。
+3. 手动预留仅用于首次尝试。真实投递开关可保持关闭，受保护的 Kimi Work 内部入口仍保留每项授权。目录初始封存，领取通过后授写。交回固定 commit 并收回写权。协调器重启时，已领取尝试经过活跃绑定、冻结物理身份、固定基线与只读 ACL 核验后继续提供原目录。核验失败时保锁并尝试封存。已交回的历史回执可读。
+4. 隔离接线夹具使用真实 Git、SQLite 和 CNG 签名，Windows 调用方身份与 NTFS 操作在该夹具注入。真实 Windows 双令牌和 Machine KSP 分别已有独立证据。原会话总体仍待实际安装，手动触发领单、原生写入、交回固定 commit 和签名回执读回。自动定向唤醒继续标记 BLOCKED。
 
-源文件以本分支提交为准。当前尚未满足提示用户安装或批准的真机门槛。
+### 「SampleAppworkspace / 测试对话」试点操作
+
+1. 从已核验的原会话来源取得 `sessionId`、绝对 `workspace`、`account` 和 `hostVersion`，写入受控本地目标 JSON。脚本核对原会话 ID 的 SHA-256 和已验证客户端版本 `3.2.28.33`。交接材料保留摘要即可。
+2. 在同一用户桌面打开一次 64 位管理员 Windows PowerShell。使用试点包的固定 SHA-256 运行 `Start-KimiWorkPilot.ps1`，传入 `-Tag`、`-Target`、`-Bundle`、`-ManifestSha256`。脚本启动专用协调器与 High IL 审批窗，并在 `pilot-ready.json` 给出任务 ID、工件内容、摘要和个人插件路径。
+3. 通过 Plugin Builder 校验并登记输出的个人插件目录，在「插件 → 个人」安装或更新 `Team up 试点`。回到原测试对话，通过斜杠选择插件。 [Kimi 个人插件说明](https://www.kimi.com/help/plugins-and-skills/create)
+4. 对 `pilot-ready.json` 给出的任务调用一次 `trisession_claim_task`，在 High IL 窗确认对应任务并批准。用 `trisession_get_intent_result` 读回这次意图，使用返回的工作树路径。
+5. 在该工作树用原生文件工具创建 `pilot-proof.txt`，字节与 `payload` 完全一致，文件尾没有换行。调用一次 `trisession_submit_result`，填写任务、领取回执、工件绝对路径和 `sha256`，然后在 High IL 窗批准交回。用 `trisession_get_intent_result` 读回并本地保存完整签名信封。
+6. 关闭审批窗结束试点。脚本核对 Git 固定提交、工件字节和 ACL 收权，并在私有 `diagnostics/close.json` 写入结果。用试点脚本的 `verify` 子命令传入公开目录、`close.json` 和从原会话保存的回执 JSON，复核签名、会话、任务、尝试和提交。
+
+验收覆盖插件加载、原会话领单、原生写入、两次 High IL 批准、固定提交、收权与原会话回执。脚本准备阶段的隔离证据记录在共享台账。

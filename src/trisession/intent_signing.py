@@ -8,7 +8,8 @@ from hmac import compare_digest
 import os
 import re
 
-from .admin_auth import _verify_p256_signature, get_current_windows_token_identity
+from .admin_auth import _ADVAPI32, _sid_to_string, _verify_p256_signature, get_current_windows_token_identity
+from .worktree_acl import _entries
 
 
 _HEX_PAIR = re.compile(r"[0-9a-fA-F]{128}")
@@ -121,7 +122,51 @@ class EphemeralReceiptSigner:
         self._close()
 
 
+_NCRYPT_MACHINE_KEY = 0x20
 _NCRYPT_SILENT = 0x40
+_OWNER_AND_DACL_SECURITY_INFORMATION = 0x05
+_SECURITY_DESCRIPTOR_PROTECTED_DACL = 0x1000
+_SYSTEM_SID = "S-1-5-18"
+_ADMINISTRATORS_SID = "S-1-5-32-544"
+_GENERIC_READ = 0x80000000
+_FILE_GENERIC_READ = 0x00120089
+# Software KSP on the pilot Windows host retains GENERIC_READ next to its mapped read bits.
+_SERVICE_KEY_RIGHTS = {_GENERIC_READ, _FILE_GENERIC_READ, _GENERIC_READ | _FILE_GENERIC_READ}
+
+
+if os.name == "nt":
+    _ADVAPI32.GetSecurityDescriptorOwner.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wt.BOOL),
+    ]
+    _ADVAPI32.GetSecurityDescriptorOwner.restype = wt.BOOL
+
+
+def _assert_machine_key_permissions(descriptor, service_sid: str) -> None:
+    owner, dacl = ctypes.c_void_p(), ctypes.c_void_p()
+    present, defaulted = wt.BOOL(), wt.BOOL()
+    control, revision = wt.WORD(), wt.DWORD()
+    if (not _ADVAPI32.GetSecurityDescriptorControl(
+            descriptor, ctypes.byref(control), ctypes.byref(revision))
+            or not control.value & _SECURITY_DESCRIPTOR_PROTECTED_DACL
+            or not _ADVAPI32.GetSecurityDescriptorOwner(
+                descriptor, ctypes.byref(owner), ctypes.byref(defaulted))
+            or not owner or _sid_to_string(owner) not in {_SYSTEM_SID, _ADMINISTRATORS_SID}
+            or not _ADVAPI32.GetSecurityDescriptorDacl(
+                descriptor, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted))
+            or not present.value or not dacl):
+        raise PermissionError("machine receipt key requires a protected administrator-owned DACL")
+
+    expected_principals = {_SYSTEM_SID, _ADMINISTRATORS_SID, service_sid}
+    for sid, rights, flags in _entries(dacl):
+        if sid not in expected_principals:
+            raise PermissionError("machine receipt key has an unexpected or repeated principal")
+        if flags:
+            raise PermissionError(f"machine receipt key access entry has flags 0x{flags:02X}")
+        if sid == service_sid and rights not in _SERVICE_KEY_RIGHTS:
+            raise PermissionError(f"machine receipt key service rights mismatch (mask 0x{rights:08X})")
+        expected_principals.remove(sid)
+    if expected_principals:
+        raise PermissionError("machine receipt key is missing a required access entry")
 
 
 def _configure_key_storage():
@@ -143,16 +188,19 @@ def _configure_key_storage():
 
 
 class EnrolledReceiptSigner:
-    """Open an existing non-exportable, current-service-user key; never provision one."""
+    """Open an enrolled non-exportable key in its configured scope."""
 
-    def __init__(self, key_name: str, *, expected_service_sid: str, expected_public_key_hex: str):
+    def __init__(self, key_name: str, *, expected_service_sid: str, expected_public_key_hex: str,
+                 machine_key: bool = False):
         if (not isinstance(key_name, str) or not re.fullmatch(r"teamup-kimiwork-receipt-[A-Za-z0-9_-]{1,48}", key_name)
                 or not isinstance(expected_service_sid, str) or not re.fullmatch(r"S-1-5-21(?:-\d+){4}", expected_service_sid)
-                or not isinstance(expected_public_key_hex, str) or not _HEX_PAIR.fullmatch(expected_public_key_hex)):
+                or not isinstance(expected_public_key_hex, str) or not _HEX_PAIR.fullmatch(expected_public_key_hex)
+                or not isinstance(machine_key, bool) or (machine_key and expected_service_sid.endswith("-500"))):
             raise ValueError("invalid receipt signer enrollment")
         self.key_name = key_name
         self.expected_service_sid = expected_service_sid
         self.expected_public_key_hex = expected_public_key_hex.lower()
+        self.machine_key = machine_key
         self._api = None
         self._provider = ctypes.c_void_p()
         self._key = ctypes.c_void_p()
@@ -166,6 +214,21 @@ class EnrolledReceiptSigner:
             raise OSError("unexpected CNG receipt key policy format")
         return value.value
 
+    def _assert_machine_permissions(self) -> None:
+        size = wt.DWORD()
+        _check_status(self._api.NCryptGetProperty(
+            self._key, "Security Descr", None, 0, ctypes.byref(size),
+            _OWNER_AND_DACL_SECURITY_INFORMATION), "size CNG receipt key descriptor")
+        if not 20 <= size.value <= 65536:
+            raise OSError("unexpected CNG receipt key descriptor size")
+        descriptor = ctypes.create_string_buffer(size.value)
+        _check_status(self._api.NCryptGetProperty(
+            self._key, "Security Descr", descriptor, len(descriptor), ctypes.byref(size),
+            _OWNER_AND_DACL_SECURITY_INFORMATION), "read CNG receipt key descriptor")
+        if size.value != len(descriptor):
+            raise OSError("unexpected CNG receipt key descriptor length")
+        _assert_machine_key_permissions(descriptor, self.expected_service_sid)
+
     def __enter__(self) -> EnrolledReceiptSigner:
         if self._api is not None:
             raise RuntimeError("receipt signer is already active")
@@ -174,16 +237,21 @@ class EnrolledReceiptSigner:
         token = get_current_windows_token_identity()
         if not token.identity_complete or token.user_sid != self.expected_service_sid:
             raise PermissionError("receipt signer requires the enrolled service account")
+        if self.machine_key and (token.elevated or token.admin_group_present):
+            raise PermissionError("machine receipt key requires the non-administrator service token")
         self._api = _configure_key_storage()
         try:
             _check_status(self._api.NCryptOpenStorageProvider(
                 ctypes.byref(self._provider), "Microsoft Software Key Storage Provider", 0),
                 "open receipt key provider")
+            scope = _NCRYPT_MACHINE_KEY if self.machine_key else 0
             _check_status(self._api.NCryptOpenKey(
-                self._provider, ctypes.byref(self._key), self.key_name, 0, _NCRYPT_SILENT),
+                self._provider, ctypes.byref(self._key), self.key_name, 0, scope | _NCRYPT_SILENT),
                 "open enrolled receipt key")
-            if self._property("Export Policy") != 0 or self._property("Key Type") != 0:
-                raise PermissionError("receipt key must be a non-exportable current-user key")
+            if self._property("Export Policy") != 0 or self._property("Key Type") != scope:
+                raise PermissionError("receipt key must be non-exportable and match its enrolled scope")
+            if self.machine_key:
+                self._assert_machine_permissions()
             public, length = ctypes.create_string_buffer(72), wt.DWORD()
             _check_status(self._api.NCryptExportKey(
                 self._key, None, "ECCPUBLICBLOB", None, public, len(public), ctypes.byref(length), 0),

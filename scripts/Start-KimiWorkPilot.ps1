@@ -1,0 +1,178 @@
+# Run in Windows PowerShell elevated from the original desktop.
+param(
+    [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{8}$')][string]$Tag,
+    [Parameter(Mandatory)][string]$Target,
+    [Parameter(Mandatory)][string]$Bundle,
+    [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ManifestSha256,
+    [string]$RuntimeArchive = 'C:\ProgramData\TeamUpR9Pilot-7e8d3a41\runtime.zip'
+)
+$ErrorActionPreference = 'Stop'
+$admin = 'S-1-5-32-544'
+$system = 'S-1-5-18'
+$desktop = [Security.Principal.WindowsIdentity]::GetCurrent()
+$desktopSid = $desktop.User.Value
+$desktopSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+if ($desktopSession -lt 1 -or -not ([Security.Principal.WindowsPrincipal]::new($desktop)).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run once elevated from the original interactive desktop account.'
+}
+$data = [Environment]::GetFolderPath('CommonApplicationData')
+if ((Get-Item -LiteralPath $data).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw 'ProgramData must not be a reparse point.'
+}
+$root = Join-Path $data "TeamUpR9KimiWork-$Tag"
+$public = Join-Path $data "TeamUpR9KimiWorkPublic-$Tag"
+$name = "tu9kw$Tag"
+$pipe = '\\.\pipe\teamup-r9-kw-' + $Tag
+if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $public) -or
+    (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) -or
+    ([IO.Directory]::GetFiles('\\.\pipe\') -contains $pipe)) {
+    throw 'Pilot tag is already in use.'
+}
+
+function PilotDirectory([string]$Path, [hashtable]$Extra = @{}) {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new($admin))
+    $rules = @{$admin='FullControl'; $system='FullControl'}
+    foreach ($who in $Extra.Keys) { $rules[$who] = $Extra[$who] }
+    foreach ($who in $rules.Keys) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($who), $rules[$who],
+            'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    }
+    $item = [IO.Directory]::CreateDirectory($Path, $acl)
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        (Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm('Owner,Access') -ne
+        $acl.GetSecurityDescriptorSddlForm('Owner,Access')) { throw 'Pilot ACL did not match.' }
+}
+
+function Copy-Pinned([string]$Source, [string]$Dest, [string]$Sha) {
+    Copy-Item -LiteralPath $Source -Destination $Dest
+    if ($Sha -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $Dest).Hash -ne $Sha) {
+        throw ('SHA-256 mismatch for ' + (Split-Path -Leaf $Dest))
+    }
+}
+
+function Invoke-PilotPython([string[]]$Arguments) {
+    $result = & $python -I -S -B @Arguments
+    if ($LASTEXITCODE -ne 0) { throw ('Protected Python failed, exit ' + $LASTEXITCODE) }
+    return $result
+}
+
+PilotDirectory $root
+$stagedManifest = Join-Path $root 'manifest.json'
+Copy-Pinned (Join-Path $Bundle 'manifest.json') $stagedManifest $ManifestSha256
+$pins = Get-Content -LiteralPath $stagedManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($pins.desktopSid -ne $desktopSid -or $pins.desktopSession -ne $desktopSession) {
+    throw 'Elevation must use the original desktop identity and Windows session.'
+}
+foreach ($file in @('candidate.zip','LabLauncher.R9.dll','machine_key_probe.py')) {
+    Copy-Pinned (Join-Path $Bundle $file) (Join-Path $root $file) $pins.files.$file
+}
+$runtime = Join-Path $root 'runtime.zip'
+Copy-Pinned $RuntimeArchive $runtime '53E11437B29D1852B73B9E39D7839C4E0A915E7B0BD96AAD04396027C6241669'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$candidate = Join-Path $root 'candidate.zip'
+$package = Join-Path $root 'package'
+$approval = Join-Path $root 'approval'
+[IO.Compression.ZipFile]::ExtractToDirectory($candidate, $approval)
+[IO.Compression.ZipFile]::ExtractToDirectory($runtime, $approval)
+$python = Join-Path $approval 'runtime\python.exe'
+$helper = Join-Path $approval 'scripts/kimiwork_pilot.py'
+$metadata = Join-Path $root 'target.json'
+Copy-Item -LiteralPath $Target -Destination $metadata
+Invoke-PilotPython @($helper, 'target', $metadata)
+$hostVersion = (Get-Content -LiteralPath $metadata -Raw -Encoding UTF8 | ConvertFrom-Json).hostVersion
+
+$account = $null
+$service = $null
+$window = $null
+$keyCreated = $false
+$key = 'teamup-kimiwork-receipt-lab-' + [guid]::NewGuid().ToString('N')
+try {
+    $password = ConvertTo-SecureString ('Kw9!' + [guid]::NewGuid().ToString('N') + 'aZ!') -AsPlainText -Force
+    $account = New-LocalUser -Name $name -Password $password -AccountExpires ((Get-Date).AddMinutes(35))
+    $sid = $account.Sid.Value
+    $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+    if (-not (Get-LocalGroupMember -SID $users | Where-Object {$_.SID.Value -eq $sid})) {
+        Add-LocalGroupMember -SID $users -Member $account
+    }
+    # The approval install remains a separate administrator/SYSTEM-only tree.
+    $parentAcl = Get-Acl -LiteralPath $root
+    $parentAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $account.Sid, 'ReadAndExecute', 'None', 'None', 'Allow'))
+    Set-Acl -LiteralPath $root -AclObject $parentAcl
+    PilotDirectory $package @{$sid='ReadAndExecute'}
+    PilotDirectory $public @{$desktopSid='ReadAndExecute'; $sid='ReadAndExecute'}
+    foreach ($folder in @('private','private\mcp')) {
+        PilotDirectory (Join-Path $root $folder) @{$sid='ReadAndExecute'}
+    }
+    foreach ($folder in @('state','state\real','diagnostics','worktree-main','staging.git','attempts')) {
+        PilotDirectory (Join-Path $root $folder) @{$sid='FullControl'}
+    }
+    [IO.Compression.ZipFile]::ExtractToDirectory($candidate, $package)
+    [IO.Compression.ZipFile]::ExtractToDirectory($runtime, $package)
+    $client = Join-Path $public 'client'
+    [IO.Compression.ZipFile]::ExtractToDirectory($candidate, $client)
+    [IO.Compression.ZipFile]::ExtractToDirectory($runtime, $client)
+    $keyTool = Join-Path $approval 'machine_key_probe.py'
+    Copy-Item -LiteralPath (Join-Path $root 'machine_key_probe.py') -Destination $keyTool
+    $created = Invoke-PilotPython @($keyTool, 'provision', $key, '--sid', $sid)
+    $keyCreated = $true
+    $publicKey = ($created | ConvertFrom-Json).public
+    if ($publicKey -notmatch '^[a-f0-9]{128}$') { throw 'Pilot signer public key is invalid.' }
+    Invoke-PilotPython @($helper, 'prepare', $root, $public, $metadata,
+        $Tag, $sid, $desktopSid, [string]$desktopSession, $key, $publicKey)
+    $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+    foreach ($folder in @($root,$public)) {
+        & $icacls (Join-Path $folder '*') /setowner ('*' + $admin) /T /Q | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Pilot owner check failed.' }
+    }
+    $uiArgs = @('-I','-S','-B', ('"' + (Join-Path $approval 'scripts/approval_window.py') + '"'),
+        '--config-dir', ('"' + $public + '"'), 'window', '--same-desktop-high')
+    $window = Start-Process -FilePath $python -ArgumentList $uiArgs -WorkingDirectory $approval -WindowStyle Hidden -PassThru
+    $null = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $root 'LabLauncher.R9.dll')))
+    [TeamUpR9PilotLauncher]::Init(('TeamUpR9KW_' + $Tag), $sid)
+    $credential = [PSCredential]::new($name, $password)
+    $serviceArgs = '-I -S -B "' + (Join-Path $package 'scripts/kimiwork_pilot.py') + '" serve "' +
+        $root + '" ' + $Tag + ' ' + $hostVersion
+    $service = [TeamUpR9PilotLauncher]::Start($name, $env:COMPUTERNAME,
+        $credential.GetNetworkCredential().Password, (Join-Path $package 'runtime/python.exe'), $serviceArgs, $package)
+    $deadline = [DateTime]::UtcNow.AddSeconds(45)
+    while (-not $service.HasExited -and -not $window.HasExited -and
+           -not ([IO.Directory]::GetFiles('\\.\pipe\') -contains $pipe) -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+    }
+    if ($service.HasExited -or $window.HasExited -or -not ([IO.Directory]::GetFiles('\\.\pipe\') -contains $pipe)) {
+        throw 'Coordinator or High IL approval window is not ready.'
+    }
+    Invoke-PilotPython @($helper, 'ready', $public)
+    $ready = Get-Content -LiteralPath (Join-Path $root 'diagnostics\ready.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $ready | Add-Member -NotePropertyName plugin -NotePropertyValue (Join-Path $public 'teamup-kw-r9.zip')
+    $ready | Add-Member -NotePropertyName pluginDirectory -NotePropertyValue (Join-Path $public 'pilot-plugin')
+    [IO.File]::WriteAllText((Join-Path $public 'pilot-ready.json'), ($ready | ConvertTo-Json))
+    $ready
+    $deadline = [DateTime]::UtcNow.AddMinutes(25)
+    while (-not $service.HasExited -and -not $window.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Seconds 1
+    }
+} finally {
+    try {
+        try {
+            if ($service -and -not $service.HasExited) { $service.Kill() }
+            if ($service -and -not $service.WaitForExit(5000)) { throw 'Coordinator exit is unconfirmed.' }
+        } finally {
+            if ($window -and -not $window.HasExited) { $window.Kill() }
+        }
+        if (Test-Path -LiteralPath (Join-Path $root 'diagnostics\ready.json')) {
+            Invoke-PilotPython @($helper, 'stop', $root)
+        }
+    } finally {
+        try {
+            if ($keyCreated) { Invoke-PilotPython @($keyTool, 'cleanup', $key) }
+        } finally {
+            if ($account) { Disable-LocalUser -SID $account.Sid }
+        }
+    }
+}

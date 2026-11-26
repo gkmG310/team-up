@@ -179,13 +179,15 @@ class IntentLedger:
                    (decision, receipt_bytes(signed).decode(), receipt_bytes({"taskId": args["taskId"]}).decode(), row["id"]))
         return signed
 
-    def register_binding(self, binding: Binding) -> None:
+    def register_binding(self, binding: Binding, *, allow_current: bool = False) -> None:
         if (not isinstance(binding.endpoint, str) or not re.fullmatch(r"[\w-]{1,48}", binding.endpoint)
                 or type(binding.epoch) is not int or binding.epoch < 1
                 or not isinstance(binding.session_digest, str) or not _HEX.fullmatch(binding.session_digest)):
             raise IntentError("binding_invalid")
         with self._tx() as db:
-            old = db.execute("SELECT epoch FROM kwi_binding WHERE endpoint=?", (binding.endpoint,)).fetchone()
+            old = db.execute("SELECT epoch, session FROM kwi_binding WHERE endpoint=?", (binding.endpoint,)).fetchone()
+            if old and allow_current and (old[0], old[1]) == (binding.epoch, binding.session_digest):
+                return
             if old and binding.epoch <= old[0]:
                 raise IntentError("binding_epoch_stale")
             db.execute("INSERT OR REPLACE INTO kwi_binding VALUES (?, ?, ?)",
@@ -505,6 +507,23 @@ class IntentLedger:
                               "AND expires<=?", (now,)).fetchall()
             for row in rows:
                 self._finish(db, row, "expired", "approval_timeout")
+
+    def paired_request(self, binding: Binding, intent_id: str) -> tuple[str, int, str | None] | None:
+        """Resolve scope only from a paired intent in the current verified session."""
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            self._binding(db, binding)
+            row = db.execute(
+                "SELECT kwi_intent.*, kwi_coordinator_approval.request_id AS coordinator_request "
+                "FROM kwi_intent LEFT JOIN kwi_coordinator_approval ON kwi_intent.id=kwi_coordinator_approval.intent_id "
+                "WHERE id=? AND endpoint=? AND epoch=? AND session=?",
+                (intent_id, binding.endpoint, binding.epoch, binding.session_digest),
+            ).fetchone()
+            if row is None:
+                return None
+            return json.loads(row["args"])["taskId"], row["attempt"], row["coordinator_request"]
 
     def read_result(self, binding: Binding, intent_id: str, *, wait_ms: int = 0,
                     scope: tuple[str, int] | None = None) -> dict:

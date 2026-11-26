@@ -98,14 +98,17 @@ class ToolServer:
                  expected_session_id: str = "", expected_workspace: str = "",
                  proof_db: Path | None = None, expected_conv_digest: str = "",
                  coordinator_pipe: str = "", _coordinator_service: Service | None = None,
-                 _caller_token: Any = None):
+                 _caller_token: Any = None, _kimiwork_runtime: Any = None):
         if source not in ("synthetic", "real"):
             raise EndpointError("bad_source", "来源只能是 synthetic/real")
         if mode not in ("synthetic", "native"):
             raise EndpointError("bad_mode", "适配器模式只能是 synthetic/native")
         if source == "real" and mode == "synthetic":
             raise EndpointError("bad_source_mode", "真实来源不能配 synthetic 适配器")
-        if source == "real" and os.environ.get("TRISESSION_ALLOW_REAL_DELIVERY") != "1":
+        isolated_manual = (endpoint_id == "kimiwork" and _coordinator_service is not None
+                           and _kimiwork_runtime is not None
+                           and _coordinator_service._kimiwork_runtime is _kimiwork_runtime)
+        if source == "real" and not isolated_manual and os.environ.get("TRISESSION_ALLOW_REAL_DELIVERY") != "1":
             raise EndpointError("real_delivery_blocked",
                                 "真实来源/MCP 写入默认关闭；需显式开启真实投递开关")
         if source == "real" and endpoint_id == "opencode":
