@@ -4700,6 +4700,7 @@ class Service:
         return {"ok": False, "paused": True, "attempt": attempt, "task": task_row,
                 "reason": reason}
 
+    @_state_locked
     @_serialized
     def cancel_request(self, *, task_id: str, reason: str = "", actor: str | None = None) -> dict[str, Any]:
         """取消第一步：只登记请求；不释放单主任务名额。"""
@@ -4901,7 +4902,8 @@ class Service:
             acl.require_protected(Path(result["worktree_parent"]))
         return result, acl
 
-    def _worktree_validate(self, attempt: dict[str, Any], *, pinned: bool = False) -> dict[str, Any]:
+    def _worktree_validate(self, attempt: dict[str, Any], *, pinned: bool = False,
+                           at_base: bool = False) -> dict[str, Any]:
         from .admin_auth import directory_physical_identity
         from .attempt_worktree import validate_worktree
 
@@ -4913,7 +4915,7 @@ class Service:
         self._assert_frozen_workspace_identity(attempt, root)
         try:
             validate_worktree(Path(meta["staging_repo"]), Path(root), meta["branch"], meta["base"],
-                              meta.get("commit") if pinned else None)
+                              meta["base"] if at_base else meta.get("commit") if pinned else None)
         except (OSError, ValueError) as exc:
             raise DomainError("worktree_identity_drift", str(exc), exit_code=EXIT_BLOCKED) from exc
         return meta
@@ -5111,8 +5113,177 @@ class Service:
                 "outcomes": [{"ok": ok, "role": role, "attempt": no, "code": attempt["state"],
                               "branch_status": updated_branch["status"]}]}
 
+    def _manual_worktree_acl(self, attempt: dict[str, Any]):
+        from .admin_auth import directory_physical_identity
+
+        root = Path(attempt["target_workspace"])
+        self._assert_frozen_workspace_identity(attempt, str(root))
+        if directory_physical_identity(str(root)).get("hasReparseAncestor"):
+            raise DomainError("worktree_identity_drift", "手动工作树祖先发生漂移", exit_code=EXIT_BLOCKED)
+        meta = json.loads(attempt["worktree_json"])
+        _, acl = self._worktree_policy(meta, saved=True)
+        if acl is None:
+            raise DomainError("manual_acl_unavailable", "缺少手动工作树 ACL 检查", exit_code=EXIT_BLOCKED)
+        frozen = int(attempt["target_workspace_dev"]), int(attempt["target_workspace_ino"])
+        return root, acl, frozen
+
+    def _hold_manual_worktree(self, attempt: dict[str, Any]) -> bool:
+        """Seal only the verified directory. In either case persist an unknown write lock."""
+        try:
+            root, acl, frozen = self._manual_worktree_acl(attempt)
+            acl.seal(root, require_no_write_handles=True, expected_root=frozen)
+            acl.verify(root, writable=False, expected_root=frozen)
+            sealed = True
+        except (DomainError, OSError, ValueError):
+            sealed = False
+        task_id, role = attempt["task_id"], attempt["role"]
+        reason = "手动领取中断，目录已封存并保锁" if sealed else "手动领取中断，目录或写权未核实，保锁"
+        frozen_attempt = dict(attempt, state="needs_verification", write_state="unknown",
+                              detail=reason, updated_at=utcnow())
+        rows = {"attempts": frozen_attempt}
+        if str(self.branch(task_id, role)["current_attempt"]) == str(attempt["attempt_no"]):
+            rows["branches"] = self._branch_put(task_id, role, status="blocked", blocker=reason)
+        self.store.record("worktree.manual_held", rows=rows, task_id=task_id, role=role, actor=self.control_role)
+        return sealed
+
+    @_state_locked
+    @_serialized
+    def recover_manual_worktrees(self) -> dict[str, int]:
+        """Recover interrupted ACL activation conservatively; never issue proof or grant access."""
+        if self.source != "synthetic":
+            raise DomainError("manual_recovery_unavailable", "手动领取恢复仅在隔离验收启用", exit_code=EXIT_BLOCKED)
+        held = sealed = 0
+        for attempt in self.store.rows("attempts"):
+            phase = attempt["state"]
+            if phase not in ("manual_awaiting_claim", "claim_activating", "claimed"):
+                continue
+            if json.loads(attempt.get("worktree_json") or "{}").get("dispatch_mode") != "manual_wake":
+                continue
+            if phase != "claim_activating":
+                try:
+                    task_id, role = attempt["task_id"], attempt["role"]
+                    branch = self.branch(task_id, role)
+                    binding = self.binding(branch["session_key"])
+                    if (not binding or not self._same_attempt_target(attempt, binding)
+                            or branch["current_attempt"] != attempt["attempt_no"]
+                            or self.branch_pause_reason(branch) or self._cancel_locked(self.task(task_id))):
+                        raise DomainError("manual_claim_state_changed", "手动尝试绑定或状态已变化")
+                    with self.store.connect() as conn:
+                        self._assert_binding_active_in_tx(conn, branch["session_key"], str(binding["generation"]))
+                    root, acl, frozen = self._manual_worktree_acl(attempt)
+                    self._worktree_validate(attempt, at_base=True)
+                    acl.verify(root, writable=(phase == "claimed"), expected_root=frozen)
+                    continue
+                except (DomainError, OSError, ValueError):
+                    pass
+            sealed += int(self._hold_manual_worktree(attempt))
+            held += 1
+        return {"held": held, "sealed": sealed}
+
+    def _claim_manual_worktree(self, task_id: str, branch: dict[str, Any], attempt: dict[str, Any],
+                               endpoint: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
+        # The protected Kimi Work service wiring must opt in explicitly. This path
+        # remains confined to the isolated Windows/synthetic acceptance ledger.
+        if (self.source != "synthetic" or endpoint.get("hostType") != "kimiwork"
+                or not self._same_attempt_target(attempt, binding)):
+            raise DomainError("manual_claim_unavailable", "手动工作树领取入口未放行", exit_code=EXIT_BLOCKED)
+        if attempt["state"] != "manual_awaiting_claim" or self._pending_proof_consumer is None:
+            raise DomainError("manual_claim_not_ready", "等待原尝试的独立审批或恢复核验", exit_code=EXIT_BLOCKED)
+        role, no = branch["role"], int(attempt["attempt_no"])
+        try:
+            root, acl, frozen = self._manual_worktree_acl(attempt)
+            self._worktree_validate(attempt, at_base=True)
+            self._assert_isolated_lock(attempt)
+            acl.verify(root, writable=False, expected_root=frozen)
+        except (DomainError, OSError, ValueError):
+            self._hold_manual_worktree(attempt)
+            raise DomainError("manual_claim_workspace_unverified", "手动领取目录或写权未核实，保持写锁",
+                              exit_code=EXIT_BLOCKED) from None
+        claim_id = self._claim_receipt_id(task_id, str(endpoint["endpointId"]), no)
+        receipt = self._mcp_claim_receipt(task_id, branch, endpoint, binding, no, claim_id)
+
+        def guard(conn: sqlite3.Connection, expected_state: str) -> None:
+            self._assert_binding_active_in_tx(conn, str(endpoint["sessionKey"]), str(attempt["binding_generation"]))
+            current = conn.execute(
+                "SELECT b.current_attempt,a.state,b.pause_state,t.cancel_state,t.status "
+                "FROM branches b JOIN attempts a ON a.task_id=b.task_id "
+                "AND a.role=b.role AND a.attempt_no=b.current_attempt JOIN tasks t ON t.task_id=b.task_id "
+                "WHERE b.task_id=? AND b.role=?",
+                (task_id, role),
+            ).fetchone()
+            if (current is None or tuple(current)[:2] != (str(no), expected_state)
+                    or current[2] not in (None, "", "none") or current[3] not in (None, "", "none")
+                    or current[4] in ("accepted", "cancelled", "cancel_requested")):
+                raise DomainError("manual_claim_state_changed", "手动领取状态已变化", exit_code=EXIT_BLOCKED)
+            self._assert_frozen_workspace_identity(attempt, str(root))
+            self._assert_isolated_lock(attempt, conn)
+
+        activating = dict(attempt, state="claim_activating", write_state="unknown", updated_at=utcnow())
+        self._record("worktree.claim_activating", rows={
+            "attempts": activating, "receipts": receipt,
+            "branches": self._branch_put(task_id, role, status="claim_activating"),
+        }, task_id=task_id, role=role, actor=str(endpoint["endpointId"]),
+            extra_tx=lambda conn: guard(conn, "manual_awaiting_claim"))
+        try:
+            # T1 has committed the only accepted claim and consumed the proof.
+            # Hold the state lock until T2 or the conservative hold has completed.
+            self._worktree_validate(activating, at_base=True)
+            with self.store.connect() as conn:
+                guard(conn, "claim_activating")
+            acl.activate(root, expected_root=frozen)
+            acl.verify(root, writable=True, expected_root=frozen)
+            active = dict(activating, state="claimed", write_state="writing", updated_at=utcnow())
+            # T2 validates the new state. The approval guard for the pre-T1
+            # snapshot and the consumed proof cannot be applied again.
+            self.store.record("worktree.claim_active", rows={
+                "attempts": active, "branches": self._branch_put(task_id, role, status="claimed"),
+            }, task_id=task_id, role=role, actor=str(endpoint["endpointId"]),
+                before_commit=lambda conn: guard(conn, "claim_activating"))
+        except (DomainError, OSError, ValueError, sqlite3.Error):
+            self._hold_manual_worktree(activating)
+            raise DomainError("manual_claim_activation_unverified", "手动领取写权未核实，保持写锁",
+                              exit_code=EXIT_BLOCKED) from None
+        return {"ok": True, "duplicate": False, "taskId": task_id, "attempt": no,
+                "claimReceiptId": claim_id, "state": "claimed", "workspace": str(root)}
+
+    @_state_locked
+    @_serialized
+    def _read_manual_worktree(self, *, endpoint: dict[str, Any], task_id: str, attempt_no: int,
+                              receipt_id: str, generation: str) -> str:
+        """Read current workspace for a trusted, independently checked committed claim."""
+        if (self.source != "synthetic" or endpoint.get("hostType") != "kimiwork"
+                or type(attempt_no) is not int or attempt_no < 1):
+            raise DomainError("manual_workspace_unavailable", "未开放手动工作树读回", exit_code=EXIT_BLOCKED)
+        binding = self._mcp_binding(endpoint)
+        branch = self._mcp_branch(task_id, endpoint)
+        task = self.task(task_id)
+        if (str(binding["generation"]) != generation or int(branch["current_attempt"] or 0) != attempt_no
+                or self.branch_pause_reason(branch) or self._cancel_locked(task)
+                or task["status"] in ("accepted", "cancelled", "cancel_requested")):
+            raise DomainError("manual_workspace_unavailable", "当前绑定或尝试不能读回可用目录", exit_code=EXIT_BLOCKED)
+        role = branch["role"]
+        attempt = self.attempt(task_id, role, attempt_no)
+        claim = self._attempt_receipt(task_id, role, attempt_no, "claim", "accepted")
+        if (json.loads(attempt.get("worktree_json") or "{}").get("dispatch_mode") != "manual_wake"
+                or (attempt["state"], attempt["write_state"]) != ("claimed", "writing")
+                or not self._same_attempt_target(attempt, binding)
+                or not self._claim_matches(claim, task_id, attempt, endpoint, binding)
+                or claim["receipt_id"] != receipt_id
+                or self._attempt_receipt(task_id, role, attempt_no, "handback", "accepted")):
+            raise DomainError("manual_workspace_unavailable", "领取回执当前不能提供可用目录", exit_code=EXIT_BLOCKED)
+        try:
+            root, acl, frozen = self._manual_worktree_acl(attempt)
+            self._worktree_validate(attempt, at_base=True)
+            self._assert_isolated_lock(attempt)
+            acl.verify(root, writable=True, expected_root=frozen)
+        except (DomainError, OSError, ValueError):
+            raise DomainError("manual_workspace_unavailable", "工作树写权或物理身份未核实", exit_code=EXIT_BLOCKED) from None
+        return str(root)
+
     def _claim_worktree(self, task_id: str, branch: dict[str, Any], attempt: dict[str, Any],
                        endpoint: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
+        if json.loads(attempt["worktree_json"]).get("dispatch_mode") == "manual_wake":
+            return self._claim_manual_worktree(task_id, branch, attempt, endpoint, binding)
         no = int(attempt["attempt_no"])
         role = branch["role"]
         if not self._same_attempt_target(attempt, binding) or attempt["state"] not in ("delivered", "handed_back"):

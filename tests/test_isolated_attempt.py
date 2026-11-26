@@ -8,7 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from trisession.adapters import build_registry
 from trisession.core import DomainError, Service
@@ -72,7 +72,7 @@ class IsolatedAttemptTests(unittest.TestCase):
                                           assertions=[{"name": "read byte", "passed": True}],
                                           evidence=[{"path": str(path)}], artifacts=[{"path": str(path)}])
 
-    def test_kimiwork_manual_reservation_has_no_delivery_or_unapproved_claim(self):
+    def prepare_manual_worktree(self):
         self.state = self.root / "manual-state"
         self.svc = self.restart()
         stamp = datetime.now(timezone.utc).isoformat()
@@ -104,9 +104,147 @@ class IsolatedAttemptTests(unittest.TestCase):
         self.assertEqual(self.base, self.git(root, "rev-parse", "HEAD"))
         endpoint = {**self.endpoint, "endpointId": "kimiwork", "sessionKey": "kimiwork",
                     "host": "kimiwork-desktop", "hostType": "kimiwork"}
+        return task, endpoint, root
+
+    def test_kimiwork_manual_reservation_has_no_delivery_or_unapproved_claim(self):
+        task, endpoint, _ = self.prepare_manual_worktree()
         with self.assertRaises(DomainError):
             self.svc.claim_mcp_task(endpoint=endpoint, task_id=task)
         self.assertEqual([], self.svc.store.rows("receipts", task_id=task))
+
+    def manual_proof(self, task):
+        with self.svc.store.connect() as conn:
+            conn.execute("CREATE TABLE fixture_proof (used INTEGER NOT NULL)")
+            conn.execute("INSERT INTO fixture_proof VALUES (0)")
+
+        def consume(conn):
+            self.assertEqual("claim_activating", conn.execute(
+                "SELECT state FROM attempts WHERE task_id=?", (task,)
+            ).fetchone()[0])
+            self.assertEqual(1, conn.execute("SELECT count(*) FROM receipts WHERE task_id=?", (task,)).fetchone()[0])
+            self.assertEqual(1, conn.execute("UPDATE fixture_proof SET used=1 WHERE used=0").rowcount)
+
+        return consume
+
+    def assert_manual_proof_once(self, task):
+        with self.svc.store.connect() as conn:
+            self.assertEqual(1, conn.execute("SELECT used FROM fixture_proof").fetchone()[0])
+            self.assertEqual(1, conn.execute("SELECT count(*) FROM receipts WHERE task_id=?", (task,)).fetchone()[0])
+
+    def test_manual_claim_commits_proof_before_acl_and_activates_once(self):
+        task, endpoint, root = self.prepare_manual_worktree()
+        consume = self.manual_proof(task)
+        acl = Mock()
+
+        def activate(path, **_):
+            self.assertEqual(root, path)
+            self.assertEqual("unknown", self.svc.attempt(task, "kimiwork", 1)["write_state"])
+            self.assert_manual_proof_once(task)
+
+        acl.activate.side_effect = activate
+        def original_approval_guard(conn):
+            self.assertEqual("manual_awaiting_claim", conn.execute(
+                "SELECT state FROM attempts WHERE task_id=?", (task,)
+            ).fetchone()[0])
+
+        with patch.object(self.svc, "_worktree_policy", return_value=({}, acl)), self.svc._with_proof_consumer(
+                consume, state_guard=original_approval_guard):
+            result = self.svc.claim_mcp_task(endpoint=endpoint, task_id=task)
+            with self.assertRaises(DomainError):
+                self.svc.claim_mcp_task(endpoint=endpoint, task_id=task)
+        self.assertEqual(str(root), result["workspace"])
+        self.assertEqual("claimed", self.svc.attempt(task, "kimiwork", 1)["state"])
+        acl.activate.assert_called_once()
+        acl.seal.assert_not_called()
+        self.assert_manual_proof_once(task)
+        self.svc = self.restart()
+        generation = self.svc.binding("kimiwork")["generation"]
+        with patch.object(self.svc, "_worktree_policy", return_value=({}, acl)):
+            self.assertEqual({"held": 0, "sealed": 0}, self.svc.recover_manual_worktrees())
+            self.assertEqual(str(root), self.svc._read_manual_worktree(
+                endpoint=endpoint, task_id=task, attempt_no=1,
+                receipt_id=result["claimReceiptId"], generation=generation))
+            with self.assertRaises(DomainError):
+                self.svc._read_manual_worktree(endpoint=endpoint, task_id=task, attempt_no=1,
+                                               receipt_id=result["claimReceiptId"], generation="wrong")
+        acl.activate.assert_called_once()
+        self.assert_manual_proof_once(task)
+
+    def test_manual_recovery_blocks_if_git_advanced_before_handback_was_recorded(self):
+        task, endpoint, root = self.prepare_manual_worktree()
+        consume = self.manual_proof(task)
+        acl = Mock()
+        with patch.object(self.svc, "_worktree_policy", return_value=({}, acl)), self.svc._with_proof_consumer(consume):
+            result = self.svc.claim_mcp_task(endpoint=endpoint, task_id=task)
+        self.git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+                 "commit", "--allow-empty", "-m", "simulated already-pinned commit")
+        self.svc = self.restart()
+        with patch.object(self.svc, "_worktree_policy", return_value=({}, acl)):
+            self.assertEqual({"held": 1, "sealed": 1}, self.svc.recover_manual_worktrees())
+            with self.assertRaises(DomainError):
+                self.svc._read_manual_worktree(endpoint=endpoint, task_id=task, attempt_no=1,
+                    receipt_id=result["claimReceiptId"], generation=self.svc.binding("kimiwork")["generation"])
+        self.assertEqual("needs_verification", self.svc.attempt(task, "kimiwork", 1)["state"])
+        self.assertEqual("unknown", self.svc.attempt(task, "kimiwork", 1)["write_state"])
+        acl.activate.assert_called_once()
+        acl.seal.assert_called_once()
+        self.assert_manual_proof_once(task)
+
+    def test_manual_activation_crash_recovers_same_claim_with_no_path_release(self):
+        task, endpoint, _ = self.prepare_manual_worktree()
+        consume = self.manual_proof(task)
+        acl = Mock()
+        class Interruption(BaseException):
+            pass
+
+        acl.activate.side_effect = Interruption
+        with patch.object(self.svc, "_worktree_policy", return_value=({}, acl)), self.svc._with_proof_consumer(consume):
+            with self.assertRaises(Interruption):
+                self.svc.claim_mcp_task(endpoint=endpoint, task_id=task)
+        self.assert_manual_proof_once(task)
+        self.assertEqual("claim_activating", self.svc.attempt(task, "kimiwork", 1)["state"])
+        self.svc = self.restart()
+        with patch.object(self.svc, "_worktree_policy", return_value=({}, acl)):
+            self.assertEqual({"held": 1, "sealed": 1}, self.svc.recover_manual_worktrees())
+            self.assertEqual({"held": 0, "sealed": 0}, self.svc.recover_manual_worktrees())
+        self.assertEqual("needs_verification", self.svc.attempt(task, "kimiwork", 1)["state"])
+        self.assertEqual("unknown", self.svc.attempt(task, "kimiwork", 1)["write_state"])
+        acl.seal.assert_called_once()
+        acl.activate.assert_called_once()
+        self.assert_manual_proof_once(task)
+
+    def test_manual_claim_identity_drift_preserves_lock_and_does_not_touch_replacement(self):
+        task, endpoint, root = self.prepare_manual_worktree()
+        consume = self.manual_proof(task)
+        root.rename(root.with_name("drifted-manual-root"))
+        root.mkdir()
+        acl = Mock()
+        with patch.object(self.svc, "_worktree_policy", return_value=({}, acl)), self.svc._with_proof_consumer(consume):
+            with self.assertRaises(DomainError) as error:
+                self.svc.claim_mcp_task(endpoint=endpoint, task_id=task)
+        self.assertEqual("manual_claim_workspace_unverified", error.exception.code)
+        self.assertEqual([], list(root.iterdir()))
+        self.assertEqual([], acl.mock_calls)
+        self.assertEqual("unknown", self.svc.attempt(task, "kimiwork", 1)["write_state"])
+        self.assertEqual("needs_verification", self.svc.attempt(task, "kimiwork", 1)["state"])
+        with self.svc.store.connect() as conn:
+            self.assertEqual(0, conn.execute("SELECT used FROM fixture_proof").fetchone()[0])
+        self.assertEqual([], self.svc.store.rows("receipts", task_id=task))
+
+    def test_manual_acl_failure_retains_write_lock_when_no_writers_check_fails(self):
+        task, endpoint, root = self.prepare_manual_worktree()
+        consume = self.manual_proof(task)
+        acl = Mock()
+        acl.activate.side_effect = PermissionError("fixture interrupted ACL grant")
+        acl.seal.side_effect = PermissionError("fixture open writer")
+        with patch.object(self.svc, "_worktree_policy", return_value=({}, acl)), self.svc._with_proof_consumer(consume):
+            with self.assertRaises(DomainError) as error:
+                self.svc.claim_mcp_task(endpoint=endpoint, task_id=task)
+        self.assertEqual("manual_claim_activation_unverified", error.exception.code)
+        self.assertTrue(self.svc._unconfirmed_write_locks(workspace=str(root)))
+        self.assertEqual("needs_verification", self.svc.attempt(task, "kimiwork", 1)["state"])
+        acl.seal.assert_called_once()
+        self.assert_manual_proof_once(task)
 
     def test_old_frozen_new_claim_and_fixed_review(self):
         self.claim_legacy_a1()
