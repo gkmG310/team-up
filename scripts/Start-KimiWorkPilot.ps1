@@ -17,7 +17,7 @@ if ($desktopSession -lt 1 -or -not ([Security.Principal.WindowsPrincipal]::new($
     throw 'Run once elevated from the original interactive desktop account.'
 }
 $data = [Environment]::GetFolderPath('CommonApplicationData')
-if ((Get-Item -LiteralPath $data).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+if ((Get-Item -LiteralPath $data -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
     throw 'ProgramData must not be a reparse point.'
 }
 $root = Join-Path $data "TeamUpR9KimiWork-$Tag"
