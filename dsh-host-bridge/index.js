@@ -1329,6 +1329,9 @@ function promptText(envelope, deliveryId, taskId, attemptNo) {
   }
   const executionRoot = envelope.execution_workspace ? '\n本次独立工作树：' + envelope.execution_workspace + '（文件操作和终端命令均在此目录执行）' : ''
   if (envelope.transport === 'mcp-claim') {
+    if (executionRoot) {
+      return `【协作任务通知】\ndelivery_id=${deliveryId}\ntask_id=${taskId}\nattempt=${attemptNo}${executionRoot}\n任务范围：${envelope.scope || ''}\n请在此会话领取，领取成功后按上面的任务范围执行。未领取前不要执行，不新建会话。`
+    }
     return `【协作任务通知】\ndelivery_id=${deliveryId}\ntask_id=${taskId}\nattempt=${attemptNo}${executionRoot}\n请在本会话使用 trisession_list_tasks 和 trisession_claim_task 领取此任务。领取成功后按任务范围执行，再用 trisession_submit_result 交回。尚未可领取时等待协调器读回，不执行任务，不新建会话。`
   }
   return `【三原协作桥接任务】\ndelivery_id=${deliveryId}\ntask_id=${taskId}\nattempt=${attemptNo}\n标题：${title}\n任务角色：${envelope.task_role || ''}\n准写范围：${envelope.write_scope || ''}\n任务范围：${envelope.scope || ''}${executionRoot}\n请在本会话中执行并交回；不要新建会话或重复派发。`

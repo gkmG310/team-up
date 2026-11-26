@@ -13,7 +13,7 @@
 
 ## 单端试点部署条件
 
-使用新测试任务及独立账本。真实配置通过受保护的部署文件登记 `attempt_worktree` 对象，其中包含 `staging_repo`、`worktree_parent`、`main_repo` 和可选的精确 `legacy_roots` 路径列表。三个必需目录是相互独立的本机 NTFS 目录。隔离暂存仓使用独立 bare 仓库，从固定基线导入 Git 对象，无 remote、外部配置和对象 alternates。私有资产预先由已登记的协调器身份控制。旧测试目录的所有者、父级和 ACL 也应满足保护约束。主控通过既有一次性授权调用 `dispatch`，单独选择 DSH 角色，`isolated_retry` 包含 `expected_attempt` 和完整小写 `base` commit。合成 CLI 可以用 `dispatch --roles dsh --isolated-retry-json <file>`，测试 JSON 另外带上述三个目录键。
+使用新测试任务及独立账本。真实配置通过受保护的部署文件登记 `attempt_worktree` 对象，其中包含 `staging_repo`、`worktree_parent`、`main_repo` 和可选的精确 `legacy_roots` 路径列表。三个必需目录是相互独立的本机 NTFS 目录。隔离暂存仓使用独立 bare 仓库，从固定基线导入 Git 对象，无 remote、外部配置和对象 alternates。私有资产预先由已登记的协调器身份控制。旧测试目录的所有者、父级和 ACL 也应满足保护约束。主控通过既有一次性授权调用 `dispatch`，单独选择 DSH 角色，`isolated_retry` 包含 `expected_attempt` 和完整小写 `base` commit。 新分支首次独立派工传 `expected_attempt=0`，重试传当前持锁尝试号。合成 CLI 可以用 `dispatch --roles dsh --isolated-retry-json <file>`，测试 JSON 另外带上述三个目录键。
 
 DSH 原会话经现有桌面权限运行，桥在发出通知前独立复查宿主是否空闲，领取与交回继续使用既有人工确认。桥的通知与领取回执都标明尝试执行根。宿主原生空闲检查与提交 prompt 之间存在很短的竞争窗口，测试期间保持指定会话无并行人工操作。真实试点另需核对实际协调器服务身份、保护目录和新版桥。现有 DSH 首端审批试点关闭真实 Codex 终验入口。带 EXE/ASAR 冻结物的既有候选任务继续走原流程。
 

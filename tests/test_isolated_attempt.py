@@ -48,10 +48,12 @@ class IsolatedAttemptTests(unittest.TestCase):
              "write_scope": "scope:branch"}])["task"]["task_id"]
         self.endpoint = {"endpointId": "dsh", "sessionKey": "dsh", "host": "dsh-desktop",
                          "hostType": "dsh", "workspace": str(self.old), "roots": [str(self.old)]}
-        self.a1_claim = self.svc.claim_mcp_task(endpoint=self.endpoint, task_id=self.task)
-        self.a1 = self.svc.attempt(self.task, "dsh", 1)
         self.spec = {"expected_attempt": 1, "base": self.base, "staging_repo": str(self.stage),
                      "worktree_parent": str(self.parent), "main_repo": str(self.main)}
+
+    def claim_legacy_a1(self):
+        self.a1_claim = self.svc.claim_mcp_task(endpoint=self.endpoint, task_id=self.task)
+        self.a1 = self.svc.attempt(self.task, "dsh", 1)
 
     def git(self, cwd, *args):
         return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE,
@@ -71,6 +73,7 @@ class IsolatedAttemptTests(unittest.TestCase):
                                           evidence=[{"path": str(path)}], artifacts=[{"path": str(path)}])
 
     def test_old_frozen_new_claim_and_fixed_review(self):
+        self.claim_legacy_a1()
         self.assertEqual("writing", self.a1["write_state"])
         self.assertFalse(self.svc.dispatch(task_id=self.task, roles=["dsh"], actor="codex")["ok"])
         self.assertTrue(self.dispatch()["ok"])
@@ -112,6 +115,7 @@ class IsolatedAttemptTests(unittest.TestCase):
         self.assertEqual(self.a1, self.svc.attempt(self.task, "dsh", 1))
 
     def test_busy_unknown_and_directory_overlap(self):
+        self.claim_legacy_a1()
         for status in ("busy", "offline"):
             self.svc.adapters.synthetic("dsh").set_status(status)
             with self.assertRaises(DomainError) as caught:
@@ -137,6 +141,7 @@ class IsolatedAttemptTests(unittest.TestCase):
         self.assertEqual(self.a1, self.svc.attempt(self.task, "dsh", 1))
 
     def test_reservation_restart_and_unknown_never_resends(self):
+        self.claim_legacy_a1()
         with patch("trisession.attempt_worktree.create_worktree", side_effect=OSError("fixture crash")):
             with self.assertRaises(DomainError):
                 self.dispatch()
@@ -157,6 +162,7 @@ class IsolatedAttemptTests(unittest.TestCase):
         self.assertEqual(self.a1, self.svc.attempt(self.task, "dsh", 1))
 
     def test_concurrent_requests_grant_one_attempt(self):
+        self.claim_legacy_a1()
         barrier = Barrier(2)
 
         def retry():
@@ -172,3 +178,37 @@ class IsolatedAttemptTests(unittest.TestCase):
         self.assertEqual(2, len(self.svc.store.rows("attempts", task_id=self.task)))
         self.assertEqual(1, len(list(self.parent.iterdir())))
         self.assertEqual(self.a1, self.svc.attempt(self.task, "dsh", 1))
+
+
+    def test_fresh_task_a1_and_a2_both_use_independent_worktrees(self):
+        self.assertEqual([], self.svc.store.rows("attempts"))
+        self.svc.adapters.synthetic("dsh").set_status("busy")
+        with self.assertRaises(DomainError) as caught:
+            self.dispatch(expected_attempt=0)
+        self.assertEqual("worktree_session_busy", caught.exception.code)
+        self.assertEqual([], self.svc.store.rows("attempts"))
+        self.svc.adapters.synthetic("dsh").set_status("idle")
+        self.assertTrue(self.dispatch(expected_attempt=0)["ok"])
+        a1 = self.svc.attempt(self.task, "dsh", 1)
+        a1_root = Path(a1["target_workspace"])
+        self.assertEqual(self.parent.resolve(), a1_root.parent.resolve())
+        self.assertEqual("writing", a1["write_state"])
+        one = self.svc.claim_mcp_task(endpoint=self.endpoint, task_id=self.task)
+        self.assertEqual(a1_root, Path(one["workspace"]))
+        self.assertTrue(self.dispatch()["ok"])
+        self.assertEqual(a1, self.svc.attempt(self.task, "dsh", 1))
+        two = self.svc.claim_mcp_task(endpoint=self.endpoint, task_id=self.task)
+        self.assertEqual(2, two["attempt"])
+        a2_root = Path(two["workspace"])
+        self.assertEqual(self.parent.resolve(), a2_root.parent.resolve())
+        self.assertNotEqual(a1_root, a2_root)
+        result = a2_root / "result.txt"
+        result.write_bytes(b"a2 native file\n")
+        with self.assertRaises(DomainError):
+            self.submit(one, result)
+        handback = self.submit(two, result)["receipt"]
+        self.assertEqual("accepted", handback["state"])
+        meta = json.loads(handback["refs"])["worktree"]
+        self.assertEqual("a2 native file", self.git(self.stage, "show", meta["commit"] + ":result.txt"))
+        self.assertEqual([], list(self.old.iterdir()))
+        self.assertEqual(a1, self.svc.attempt(self.task, "dsh", 1))

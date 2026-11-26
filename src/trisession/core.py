@@ -4942,15 +4942,19 @@ class Service:
             raise DomainError("worktree_branch_blocked", "计划待确认或其他分支仍暂停", exit_code=EXIT_BLOCKED)
         if branch.get("write_scope") in ("scope:readonly", "scope:evidence"):
             raise DomainError("worktree_role_read_only", "只读或证据核对分支不可分配写工作树", exit_code=EXIT_BLOCKED)
-        if old_no < 1 or old_no >= MAX_ATTEMPTS_PER_BRANCH or current != old_no:
+        if old_no < 0 or old_no >= MAX_ATTEMPTS_PER_BRANCH or current != old_no:
             raise DomainError("worktree_retry_stale", "重试所指定的旧尝试已不是当前尝试", exit_code=EXIT_BLOCKED)
-        old = self.attempt(task_id, role, old_no)
-        if (old.get("write_state") != "writing" or
-                old.get("stop_state") == old.get("children_stop_state") == "confirmed"
-                or branch.get("status") in ("handed_back", "reviewed", "cancelled")):
+        old = self.attempt(task_id, role, old_no) if old_no else None
+        if old is None:
+            if branch["status"] != "pending" or self._cancel_locked(task):
+                raise DomainError("worktree_initial_not_applicable", "首次工作树派工只允许待派工分支",
+                                  exit_code=EXIT_BLOCKED)
+        elif (old.get("write_state") != "writing" or
+              old.get("stop_state") == old.get("children_stop_state") == "confirmed"
+              or branch.get("status") in ("handed_back", "reviewed", "cancelled")):
             raise DomainError("worktree_retry_not_applicable", "当前尝试没有可保留的旧写锁", exit_code=EXIT_BLOCKED)
         binding, gaps, session_key, harness = self._binding_problem(task_id, role)
-        if gaps or not binding or not self._same_attempt_target(old, binding):
+        if gaps or not binding or (old and not self._same_attempt_target(old, binding)):
             raise DomainError("worktree_binding_stale", "原宿主绑定不可用或已变更", exit_code=EXIT_BLOCKED)
         if self.source == "real" and not self._uses_mcp_dispatch(binding):
             raise DomainError("worktree_host_unsupported", "现有真实适配器尚无独立重试验证", exit_code=EXIT_BLOCKED)
@@ -4962,10 +4966,12 @@ class Service:
             raise DomainError("worktree_binary_candidate_unsupported",
                               "独立重试的现有 MCP 合约只支持 Git 基线和固定交回提交，带 EXE/ASAR 冻结候选沿用原验收入口",
                               exit_code=EXIT_BLOCKED)
-        old_root = Path(str(old.get("target_workspace") or ""))
-        self._assert_frozen_workspace_identity(old, str(old_root))
-        if directory_physical_identity(str(old_root)).get("hasReparseAncestor") or not old.get("target_workspace_real"):
-            raise DomainError("worktree_old_root_unverified", "旧目录无法验证，保留写锁", exit_code=EXIT_BLOCKED)
+        old_root = Path(str(old.get("target_workspace") or "")) if old else None
+        if old_root is not None:
+            self._assert_frozen_workspace_identity(old, str(old_root))
+            if directory_physical_identity(str(old_root)).get("hasReparseAncestor") or not old.get("target_workspace_real"):
+                raise DomainError("worktree_old_root_unverified", "旧目录无法验证，保留写锁",
+                                  exit_code=EXIT_BLOCKED)
 
         def ensure_idle() -> None:
             if not self.adapters.worktree_idle(harness, session_key, binding):
@@ -4975,18 +4981,20 @@ class Service:
         self._check_pending_op_guard_now()
         try:
             policy, acl = self._worktree_policy(spec)
-            previous = json.loads(old.get("worktree_json") or "{}")
-            allowed_previous = bool(previous and old_root.parent == Path(policy["worktree_parent"]))
-            if (self._workspaces_overlap(str(old_root), policy["staging_repo"])
-                    or (not allowed_previous and self._workspaces_overlap(str(old_root), policy["worktree_parent"]))):
-                raise DomainError("worktree_path_overlap", "旧目录与暂存仓或工作树父级重叠", exit_code=EXIT_BLOCKED)
-            old_in_main = old_root.is_relative_to(Path(policy["main_repo"]))
-            if acl and not old_in_main:
-                dep, _ = self._load_deployment()
-                registered = (dep.get("attempt_worktree") or {}).get("legacy_roots", [])
-                if not allowed_previous and (not isinstance(registered, list) or str(old_root) not in registered):
-                    raise DomainError("worktree_old_root_unverified", "旧目录未获保护配置授权收紧 ACL",
-                                      exit_code=EXIT_BLOCKED)
+            old_in_main = False
+            if old_root is not None:
+                previous = json.loads(old.get("worktree_json") or "{}")
+                allowed_previous = bool(previous and old_root.parent == Path(policy["worktree_parent"]))
+                if (self._workspaces_overlap(str(old_root), policy["staging_repo"])
+                        or (not allowed_previous and self._workspaces_overlap(str(old_root), policy["worktree_parent"]))):
+                    raise DomainError("worktree_path_overlap", "旧目录与暂存仓或工作树父级重叠", exit_code=EXIT_BLOCKED)
+                old_in_main = old_root.is_relative_to(Path(policy["main_repo"]))
+                if acl and not old_in_main:
+                    dep, _ = self._load_deployment()
+                    registered = (dep.get("attempt_worktree") or {}).get("legacy_roots", [])
+                    if not allowed_previous and (not isinstance(registered, list) or str(old_root) not in registered):
+                        raise DomainError("worktree_old_root_unverified", "旧目录未获保护配置授权收紧 ACL",
+                                          exit_code=EXIT_BLOCKED)
             no = old_no + 1
             target = (task_id, role, str(no))
             dispatch_id = f"{task_id}/{role}/a{no}"
@@ -5023,7 +5031,7 @@ class Service:
             row.update(target_workspace_real=str(info["realPath"]), target_workspace_dev=str(info["device"]),
                        target_workspace_ino=str(info["inode"]), state="delivering", write_state="unknown",
                        updated_at=utcnow())
-            if acl and not old_in_main:
+            if acl and old_root is not None and not old_in_main:
                 acl.seal(old_root)
             if acl:
                 acl.seal(root)

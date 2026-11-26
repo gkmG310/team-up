@@ -1078,7 +1078,9 @@ class App:
         allowed_sids = sorted(allowed_sids)
         if self.args.source == "real":
             try:
-                grant_coordinator_identity_queries(allowed_sids)
+                # LocalSystem already controls local tokens. Keep its SID on the pipe,
+                # but grant query access explicitly only to registered account SIDs.
+                grant_coordinator_identity_queries([sid for sid in allowed_sids if sid != "S-1-5-18"])
             except (OSError, ValueError) as exc:
                 raise DomainError(
                     "coordinator_identity_acl_unverified",
