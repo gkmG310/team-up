@@ -60,6 +60,28 @@ function Invoke-PilotPython([string[]]$Arguments) {
     return $result
 }
 
+function Expand-PinnedPython([string]$Archive, [string]$Destination) {
+    $runtimeRoot = [IO.Path]::GetFullPath((Join-Path $Destination 'runtime')) + '\'
+    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $name = $entry.FullName.Replace('\', '/')
+            if (-not $name.StartsWith('runtime/', [StringComparison]::Ordinal) -or -not $entry.Name) {continue}
+            $path = [IO.Path]::GetFullPath((Join-Path $Destination $name))
+            if (-not $path.StartsWith($runtimeRoot, [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Invalid runtime archive path.'
+            }
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path, $false)
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $runtimeRoot 'python.exe') -PathType Leaf)) {
+        throw 'Pinned Python executable is missing.'
+    }
+}
+
 function Assert-KimiWorkBaseline($HostPins, [int]$SessionId) {
     $main = @(Get-Process -Name Kimi -ErrorAction SilentlyContinue | Where-Object {
         $_.SessionId -eq $SessionId -and $_.MainWindowHandle -ne 0
@@ -96,12 +118,13 @@ foreach ($file in @('candidate.zip','LabLauncher.R9.dll','machine_key_probe.py')
 }
 $runtime = Join-Path $root 'runtime.zip'
 Copy-Pinned $RuntimeArchive $runtime '53E11437B29D1852B73B9E39D7839C4E0A915E7B0BD96AAD04396027C6241669'
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $candidate = Join-Path $root 'candidate.zip'
 $package = Join-Path $root 'package'
 $approval = Join-Path $root 'approval'
 [IO.Compression.ZipFile]::ExtractToDirectory($candidate, $approval)
-[IO.Compression.ZipFile]::ExtractToDirectory($runtime, $approval)
+Expand-PinnedPython $runtime $approval
 $python = Join-Path $approval 'runtime\python.exe'
 $helper = Join-Path $approval 'scripts/kimiwork_pilot.py'
 $metadata = Join-Path $root 'target.json'
@@ -136,10 +159,10 @@ try {
         PilotDirectory (Join-Path $root $folder) @{$sid='FullControl'}
     }
     [IO.Compression.ZipFile]::ExtractToDirectory($candidate, $package)
-    [IO.Compression.ZipFile]::ExtractToDirectory($runtime, $package)
+    Expand-PinnedPython $runtime $package
     $client = Join-Path $public 'client'
     [IO.Compression.ZipFile]::ExtractToDirectory($candidate, $client)
-    [IO.Compression.ZipFile]::ExtractToDirectory($runtime, $client)
+    Expand-PinnedPython $runtime $client
     $keyTool = Join-Path $approval 'machine_key_probe.py'
     Copy-Item -LiteralPath (Join-Path $root 'machine_key_probe.py') -Destination $keyTool
     $created = Invoke-PilotPython @($keyTool, 'provision', $key, '--sid', $sid)
