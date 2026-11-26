@@ -1,17 +1,14 @@
-"""Windows CNG receipt signing with an in-process, ephemeral P-256 key.
-
-The helper is used by synthetic acceptance. Key enrollment and durable signing
-identity are deployment concerns outside this helper.
-"""
+"""Windows CNG receipt signing for ephemeral tests and enrolled service keys."""
 from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes as wt
 from hashlib import sha256
+from hmac import compare_digest
 import os
 import re
 
-from .admin_auth import _verify_p256_signature
+from .admin_auth import _verify_p256_signature, get_current_windows_token_identity
 
 
 _HEX_PAIR = re.compile(r"[0-9a-fA-F]{128}")
@@ -122,3 +119,106 @@ class EphemeralReceiptSigner:
 
     def __exit__(self, exc_type, exc, traceback) -> None:
         self._close()
+
+
+_NCRYPT_SILENT = 0x40
+
+
+def _configure_key_storage():
+    api = ctypes.WinDLL("ncrypt.dll", winmode=0x00000800)
+    handle = ctypes.c_void_p
+    ptr = ctypes.POINTER(handle)
+    word = wt.DWORD
+    written = ctypes.POINTER(word)
+    api.NCryptOpenStorageProvider.argtypes = [ptr, wt.LPCWSTR, word]
+    api.NCryptOpenKey.argtypes = [handle, ptr, wt.LPCWSTR, word, word]
+    api.NCryptGetProperty.argtypes = [handle, wt.LPCWSTR, handle, word, written, word]
+    api.NCryptExportKey.argtypes = [handle, handle, wt.LPCWSTR, handle, handle, word, written, word]
+    api.NCryptSignHash.argtypes = [handle, handle, ctypes.c_char_p, word, handle, word, written, word]
+    api.NCryptFreeObject.argtypes = [handle]
+    for fn in (api.NCryptOpenStorageProvider, api.NCryptOpenKey, api.NCryptGetProperty,
+               api.NCryptExportKey, api.NCryptSignHash, api.NCryptFreeObject):
+        fn.restype = wt.LONG
+    return api
+
+
+class EnrolledReceiptSigner:
+    """Open an existing non-exportable, current-service-user key; never provision one."""
+
+    def __init__(self, key_name: str, *, expected_service_sid: str, expected_public_key_hex: str):
+        if (not isinstance(key_name, str) or not re.fullmatch(r"teamup-kimiwork-receipt-[A-Za-z0-9_-]{1,48}", key_name)
+                or not isinstance(expected_service_sid, str) or not re.fullmatch(r"S-1-5-21(?:-\d+){4}", expected_service_sid)
+                or not isinstance(expected_public_key_hex, str) or not _HEX_PAIR.fullmatch(expected_public_key_hex)):
+            raise ValueError("invalid receipt signer enrollment")
+        self.key_name = key_name
+        self.expected_service_sid = expected_service_sid
+        self.expected_public_key_hex = expected_public_key_hex.lower()
+        self._api = None
+        self._provider = ctypes.c_void_p()
+        self._key = ctypes.c_void_p()
+
+    def _property(self, name: str) -> int:
+        value, length = wt.DWORD(), wt.DWORD()
+        _check_status(self._api.NCryptGetProperty(
+            self._key, name, ctypes.byref(value), ctypes.sizeof(value), ctypes.byref(length), 0),
+            "get CNG receipt key policy")
+        if length.value != ctypes.sizeof(value):
+            raise OSError("unexpected CNG receipt key policy format")
+        return value.value
+
+    def __enter__(self) -> EnrolledReceiptSigner:
+        if self._api is not None:
+            raise RuntimeError("receipt signer is already active")
+        if os.name != "nt":
+            raise OSError("Windows CNG is required to sign receipts")
+        token = get_current_windows_token_identity()
+        if not token.identity_complete or token.user_sid != self.expected_service_sid:
+            raise PermissionError("receipt signer requires the enrolled service account")
+        self._api = _configure_key_storage()
+        try:
+            _check_status(self._api.NCryptOpenStorageProvider(
+                ctypes.byref(self._provider), "Microsoft Software Key Storage Provider", 0),
+                "open receipt key provider")
+            _check_status(self._api.NCryptOpenKey(
+                self._provider, ctypes.byref(self._key), self.key_name, 0, _NCRYPT_SILENT),
+                "open enrolled receipt key")
+            if self._property("Export Policy") != 0 or self._property("Key Type") != 0:
+                raise PermissionError("receipt key must be a non-exportable current-user key")
+            public, length = ctypes.create_string_buffer(72), wt.DWORD()
+            _check_status(self._api.NCryptExportKey(
+                self._key, None, "ECCPUBLICBLOB", None, public, len(public), ctypes.byref(length), 0),
+                "export receipt public key")
+            if (length.value != len(public) or not public.raw.startswith(_PUBLIC_HEADER)
+                    or not compare_digest(public.raw[len(_PUBLIC_HEADER):].hex(), self.expected_public_key_hex)):
+                raise PermissionError("enrolled receipt public key mismatch")
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def sign(self, payload: bytes) -> str:
+        if self._api is None or not self._key:
+            raise RuntimeError("receipt signer is closed")
+        if not isinstance(payload, bytes):
+            raise TypeError("receipt payload must be bytes")
+        digest = sha256(payload).digest()
+        signature, length = ctypes.create_string_buffer(64), wt.DWORD()
+        _check_status(self._api.NCryptSignHash(
+            self._key, None, digest, len(digest), signature, len(signature),
+            ctypes.byref(length), _NCRYPT_SILENT), "sign receipt with enrolled key")
+        if length.value != len(signature):
+            raise OSError("unexpected CNG P-256 signature length")
+        return signature.raw.hex()
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        api, key, provider = self._api, self._key, self._provider
+        self._api = None
+        self._key = ctypes.c_void_p()
+        self._provider = ctypes.c_void_p()
+        if api is not None:
+            try:
+                if key:
+                    api.NCryptFreeObject(key)
+            finally:
+                if provider:
+                    api.NCryptFreeObject(provider)

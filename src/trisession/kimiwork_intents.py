@@ -25,7 +25,7 @@ WRITE_TOOLS = frozenset({"trisession_claim_task", "trisession_submit_result"})
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _CALL = re.compile(r"[\w.:/-]{1,192}\Z")
 _RESULTS = frozenset({"worktree_root", "branch", "commit_sha", "artifact_digest",
-                      "claim_receipt", "handback_receipt"})
+                      "claim_receipt", "handback_receipt", "approval_request_id", "content_sha256"})
 _TERMINAL = frozenset({"executed", "denied", "expired", "rejected"})
 
 
@@ -102,6 +102,10 @@ class IntentLedger:
                     displayed_digest TEXT, terminal TEXT
                 );
                 CREATE INDEX IF NOT EXISTS kwi_intent_liveness ON kwi_intent (state, expires);
+                CREATE TABLE IF NOT EXISTS kwi_coordinator_approval (
+                    intent_id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE,
+                    connection_id TEXT NOT NULL, registration_sha TEXT NOT NULL
+                );
             """)
             db.execute("BEGIN IMMEDIATE")
             for table in ("kwi_pre", "kwi_intent"):
@@ -332,6 +336,102 @@ class IntentLedger:
                            (binding.endpoint, call_id, binding.epoch))
                 self._finish(db, row, "rejected", "host_tool_failed")
 
+    def _verify_coordinator_scope(self, db, binding: Binding, intent_id: str, server):
+        self._binding(db, binding)
+        row = self._intent(db, intent_id)
+        if ((row["endpoint"], row["epoch"], row["session"]) !=
+                (binding.endpoint, binding.epoch, binding.session_digest)
+                or server.endpoint_id != binding.endpoint
+                or sha256(str(server.endpoint.get("sessionId") or "").encode()).hexdigest() != binding.session_digest):
+            raise IntentError("approval_scope_mismatch")
+        return row
+
+    def link_coordinator_approval(self, binding: Binding, intent_id: str, server, queue, request_id: str) -> None:
+        """Pin the approved coordinator card before the guarded proof is issued."""
+        from .approval import ApprovalQueue
+
+        with server.service.store.lock(), server.service.op_lock, self._tx() as db:
+            row = self._verify_coordinator_scope(db, binding, intent_id, server)
+            if row["hook_evidence"] == "registered" and not self.allow_hook_registration:
+                raise IntentError("hook_registration_disabled")
+            previous = db.execute("SELECT request_id FROM kwi_coordinator_approval WHERE intent_id=?",
+                                  (intent_id,)).fetchone()
+            if previous and previous[0] == request_id:
+                return
+            if (previous or row["state"] != "awaiting_human_approval" or row["expires"] <= self.clock()):
+                raise IntentError("approval_link_unavailable")
+            if queue is not server.service._approval_queue:
+                raise IntentError("approval_card_unverified")
+            queue.prune()
+            intent = queue.intents.get(request_id)
+            if intent is None or intent.server is not server or intent.state != "approved":
+                raise IntentError("approval_card_unverified")
+            queue.require_registration(server, intent)
+            card = intent.card
+            if ((intent.call_id, intent.tool, card.get("taskId"), card.get("attempt"),
+                 card.get("bindingGeneration"), card.get("argsSha")) !=
+                (row["call_id"], row["tool"], json.loads(row["args"])["taskId"], row["attempt"],
+                 str(row["epoch"]), row["args_sha"])):
+                raise IntentError("approval_card_unverified")
+            registration = sha256(receipt_bytes(ApprovalQueue.registration(server))).hexdigest()
+            try:
+                db.execute("INSERT INTO kwi_coordinator_approval VALUES (?,?,?,?)",
+                           (intent_id, request_id, intent.connection_id, registration))
+            except sqlite3.IntegrityError as error:
+                raise IntentError("approval_link_reused") from error
+            # The coordinator now owns approval, expiry, and business decisions.
+            db.execute("UPDATE kwi_intent SET state='awaiting_coordinator_commit', nonce=NULL WHERE id=?",
+                       (intent_id,))
+
+    def reconcile_coordinator_receipt(self, binding: Binding, intent_id: str, server,
+                                      *, connection_proof: str) -> dict:
+        """Publish once from an already committed original approval; never execute a tool."""
+        from .approval import ApprovalQueue
+
+        with server.service.store.lock(), server.service.op_lock:
+            with self._tx() as db:
+                row = self._verify_coordinator_scope(db, binding, intent_id, server)
+                link = db.execute("SELECT * FROM kwi_coordinator_approval WHERE intent_id=?",
+                                  (intent_id,)).fetchone()
+                if link is None:
+                    raise IntentError("approval_link_missing")
+                registered = sha256(receipt_bytes(ApprovalQueue.registration(server))).hexdigest()
+                if registered != link["registration_sha"]:
+                    raise IntentError("approval_registration_changed")
+                committed = ApprovalQueue.read_committed_business_receipt(
+                    server, request_id=link["request_id"], connection_id=link["connection_id"],
+                    connection_proof=connection_proof, generation=str(binding.epoch),
+                    task_id=json.loads(row["args"])["taskId"], attempt=row["attempt"],
+                    host_call_id=row["call_id"], tool=row["tool"], args_sha=row["args_sha"],
+                )
+                if committed is None:
+                    queue = server.service._approval_queue
+                    original = queue.intents.get(link["request_id"]) if queue else None
+                    if (original is None or original.state not in ("approved", "issued")
+                            or original.deadline <= time.time()):
+                        return {"status": "needs_verification"}
+                    return {"status": "awaiting_coordinator_commit"}
+                if committed["decision"] not in ("executed", "historical"):
+                    return {"status": committed["decision"]}
+                if row["terminal"]:
+                    return json.loads(row["terminal"])
+                if row["state"] != "awaiting_coordinator_commit":
+                    raise IntentError("approval_link_unavailable")
+                result = {"approval_request_id": link["request_id"]}
+                if row["tool"] == "trisession_claim_task":
+                    if not re.fullmatch(r"CLM-[0-9a-f]{20}", committed["receipt_id"]):
+                        raise IntentError("coordinator_receipt_invalid")
+                    result["claim_receipt"] = committed["receipt_id"]
+                else:
+                    if not re.fullmatch(r"R-[0-9a-f]{16}", committed["receipt_id"]):
+                        raise IntentError("coordinator_receipt_invalid")
+                    for key in ("commit_sha", "content_sha256"):
+                        if key not in committed:
+                            raise IntentError("coordinator_receipt_invalid")
+                        result[key] = committed[key]
+                    result["handback_receipt"] = committed["receipt_id"]
+                return self._finish(db, row, "executed", "coordinator_committed", result)
+
     def decide(self, intent_id: str, nonce: str, displayed_digest: str, *, approve: bool) -> dict:
         """Execute inside the trusted approver path and the same ledger transaction."""
         if type(approve) is not bool or not isinstance(nonce, str) or not isinstance(displayed_digest, str):
@@ -407,11 +507,16 @@ class IntentLedger:
                         raise IntentError("receipt_scope_unverified")
                     if scope is not None and scope != (json.loads(row["args"]).get("taskId"), row["attempt"]):
                         raise IntentError("receipt_scope_unverified")
+                    if db.execute("SELECT 1 FROM kwi_coordinator_approval WHERE intent_id=?",
+                                  (row["id"],)).fetchone():
+                        # The intent DB cannot check coordinator-side binding and proof revocation.
+                        return {"status": "coordinator_channel_required"}
                     if row["terminal"]:
                         return json.loads(row["terminal"])
                     if row["state"] == "rejected":
                         return {"status": "rejected", "reason_code": "missing_pre_proof"}
-                    if row["state"] == "expired" or row["expires"] <= self.clock():
+                    if row["state"] == "expired" or (row["expires"] <= self.clock()
+                            and row["state"] != "awaiting_coordinator_commit"):
                         reason = "approval_timeout" if row["session"] else "expired_post_hook"
                         return {"status": "expired", "reason_code": reason}
                     status = row["state"]

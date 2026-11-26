@@ -272,6 +272,78 @@ class DshApprovalPolicyTests(unittest.TestCase):
         self.assertEqual(evidence, (self.service.store.db_path.read_bytes(), self.proofs.read_bytes()))
         self.assertEqual((1, 1), self.counts())
 
+    @unittest.skipUnless(os.name == "nt", "Windows CNG fixture")
+    def test_coordinator_link_publishes_signed_receipt_after_business_restart(self):
+        from trisession.intent_signing import EphemeralReceiptSigner, verify_receipt
+        from trisession.kimiwork_intents import Binding, IntentError, IntentLedger, receipt_bytes
+
+        call_id = "linked-original-call"
+        request = self.request(CLAIM, call_id)
+        queue = self.service._approval_queue
+        card = queue.intents[request["requestId"]]
+        server = card.server
+        binding = Binding(server.endpoint_id, int(card.card["bindingGeneration"]),
+                          hashlib.sha256(server.endpoint["sessionId"].encode()).hexdigest())
+        path = self.root / "linked-kimiwork.sqlite3"
+
+        def forbid_execute(*_):
+            self.fail("connected intent invoked its synthetic business writer")
+
+        def reopen(sign):
+            return IntentLedger(path, sign=sign, resolve_attempt=lambda *_: 1,
+                                execute=forbid_execute, allow_hook_registration=True)
+
+        with EphemeralReceiptSigner() as signer:
+            ledger = reopen(signer.sign)
+            ledger.register_binding(binding)
+            ledger.record_pre(binding, call_id, CLAIM, self.args)
+            staged = ledger.receive(binding.endpoint, CLAIM, self.args)
+            ticket = ledger.record_post(binding, call_id, CLAIM, self.args, json.dumps(staged))
+            ident = staged["intent_id"]
+            with self.assertRaisesRegex(IntentError, "approval_card_unverified"):
+                ledger.link_coordinator_approval(binding, ident, server, queue, request["requestId"])
+            self.assertTrue(self.approve(request["requestId"])["ok"])
+            ledger.link_coordinator_approval(binding, ident, server, queue, request["requestId"])
+            ledger.link_coordinator_approval(binding, ident, server, queue, request["requestId"])
+            with self.assertRaises(IntentError):
+                ledger.decide(ident, ticket["nonce"], ticket["displayed_digest"], approve=True)
+            self.assertEqual({"status": "awaiting_coordinator_commit"},
+                             ledger.reconcile_coordinator_receipt(binding, ident, server, connection_proof=CREDENTIAL))
+            self.assertEqual((0, 0), self.counts())
+            self.service._approval_queue = ApprovalQueue()
+            self.assertEqual({"status": "needs_verification"},
+                             ledger.reconcile_coordinator_receipt(binding, ident, server, connection_proof=CREDENTIAL))
+            self.assertEqual((0, 0), self.counts())
+            self.service._approval_queue = queue  # Continue the separate original-commit fixture.
+            proof = self.status(request["requestId"])
+            claim = self.dispatch(CLAIM, self.args, proof)
+            self.assertTrue(claim["ok"], claim)
+            self.service._approval_queue = ApprovalQueue()
+            ledger = reopen(signer.sign)
+            old = (self.service.store.db_path.read_bytes(), self.proofs.read_bytes())
+            with self.assertRaisesRegex(IntentError, "receipt_signature_invalid"):
+                reopen(lambda _: "").reconcile_coordinator_receipt(
+                    binding, ident, server, connection_proof=CREDENTIAL)
+            self.assertEqual({"status": "coordinator_channel_required"}, ledger.read_result(binding, ident))
+            signed = ledger.reconcile_coordinator_receipt(binding, ident, server, connection_proof=CREDENTIAL)
+            payload = signed["receipt"]
+            self.assertTrue(verify_receipt(signer.public_key_hex, receipt_bytes(payload), signed["signature"]))
+            self.assertEqual(request["requestId"], payload["approval_request_id"])
+            self.assertEqual(claim["claimReceiptId"], payload["claim_receipt"])
+            self.assertEqual(ident, payload["intent_id"])
+            self.assertNotIn("worktree_root", payload)
+            with self.assertRaises(IntentError):
+                ledger.reconcile_coordinator_receipt(Binding(binding.endpoint, binding.epoch + 1, binding.session_digest),
+                                                     ident, server, connection_proof=CREDENTIAL)
+            from trisession.mcp_server import EndpointError
+            with self.assertRaises(EndpointError):
+                ledger.reconcile_coordinator_receipt(binding, ident, server, connection_proof="b" * 64)
+            self.assertEqual(signed, ledger.reconcile_coordinator_receipt(
+                binding, ident, server, connection_proof=CREDENTIAL))
+            self.assertEqual({"status": "coordinator_channel_required"}, ledger.read_result(binding, ident))
+            self.assertEqual(old, (self.service.store.db_path.read_bytes(), self.proofs.read_bytes()))
+            self.assertEqual((1, 1), self.counts())
+
     def test_changed_registration_cannot_issue_into_old_proof_database(self):
         pending = self.request(CLAIM, "proof-file-replaced")
         self.approve(pending["requestId"])
