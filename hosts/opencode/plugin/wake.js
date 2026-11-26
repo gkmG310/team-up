@@ -57,7 +57,7 @@ async function readBaseline(options, signal) {
   return baseline
 }
 
-export async function startWakeBridge(ctx, options, verifyTarget, signal, pipe) {
+export async function startWakeBridge(ctx, options, verifyTarget, signal, pipe, report = () => {}) {
   const real = options.source === 'real'
   const config = options.wake
   const isPrivateTest = process.env.TRISESSION_OPENCODE_PRIVATE_TEST === '1'
@@ -223,6 +223,7 @@ export async function startWakeBridge(ctx, options, verifyTarget, signal, pipe) 
               idle = !limit.aborted
             } catch { /* Busy or unavailable is not idle. */ }
             const health = await wakeRpc('opencode_health', { running: !idle })
+            report(!health.ok ? `health-${health.code ?? 'unavailable'}` : idle ? 'idle-confirmed' : 'busy-or-unknown')
             if (health.ok && idle && observing && await verifyTarget()) {
               const baseline = await readBaseline(options, signal)
               const { wake } = await wakeRpc('opencode_take_wake', { baseline })
@@ -237,12 +238,13 @@ export async function startWakeBridge(ctx, options, verifyTarget, signal, pipe) 
                   command_sha256: wake.command_sha256, enqueues: new Map(), delivered: new Map(),
                   sequences: new Set() }
                 active.set(deliveryId, job)
+                report('native-send-started')
                 await ctx.session.prompt({ sessionID: identity.session_id, text: wake.text,
                   delivery: 'queue', resume: true, metadata: { trisessionDeliveryId: deliveryId } }, { signal })
               }
             }
           }
-        } catch { /* An issued delivery is never retried. */ }
+        } catch { report('wake-transport-unconfirmed') /* An issued delivery is never retried. */ }
         try { await delay(750, undefined, { signal }) } catch { break }
       }
     }

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { readFileSync, realpathSync } from 'node:fs'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -135,15 +135,27 @@ async function callMcp(options, tool, input, signal) {
 }
 
 export default {
-  id: 'trisession-opencode',
+  id: 'teamup-r9-opencode-desktop',
   async setup(ctx) {
     const options = ctx.options ?? {}
+    let lastPhase
+    const report = (phase) => {
+      if (!options.statusFile || !isAbsolute(options.statusFile) || phase === lastPhase) return
+      try {
+        writeFileSync(options.statusFile, JSON.stringify({ phase, at: new Date().toISOString() }))
+        lastPhase = phase
+      } catch { /* Host-local status is diagnostic only. */ }
+    }
+    report('setup')
     if (options.enabled !== true) return
     if (options.source !== 'synthetic' && options.source !== 'real') {
       throw new Error('必须明确配置 OpenCode 接入来源')
     }
     const real = options.source === 'real'
-    if (real && (options.hostVersion !== '2.4.2' || !isAbsolute(options.connectionFile || ''))) return
+    if (real && (options.hostVersion !== '2.4.2' || !isAbsolute(options.connectionFile || ''))) {
+      report('configuration-rejected')
+      return
+    }
     for (const flag of ['targetSessionId', 'targetProjectId', 'targetDirectory', 'pythonExe', 'stateDir', 'configDir']) {
       if (typeof options[flag] !== 'string' || !options[flag].trim()) {
         throw new Error('缺少 OpenCode 接入参数 ' + flag)
@@ -154,7 +166,10 @@ export default {
     }
     const directory = realDirectory(options.targetDirectory)
     if (ctx.location?.project?.id !== options.targetProjectId ||
-        realDirectory(ctx.location.directory) !== directory) return
+        realDirectory(ctx.location.directory) !== directory) {
+      report('location-rejected')
+      return
+    }
     async function verifyTarget() {
       const session = await ctx.session.get({ sessionID: options.targetSessionId })
       return session?.id === options.targetSessionId &&
@@ -163,7 +178,11 @@ export default {
         !session.time?.archived &&
         realDirectory(session.location.directory) === directory
     }
-    if (!await verifyTarget()) return
+    if (!await verifyTarget()) {
+      report('session-rejected')
+      return
+    }
+    report('target-verified')
     const pipe = real ? protectedClient(options) : undefined
 
     const lifetime = new AbortController()
@@ -212,13 +231,14 @@ export default {
     })
     let stopWake
     try {
-      stopWake = await startWakeBridge(ctx, options, verifyTarget, lifetime.signal, pipe)
+      stopWake = await startWakeBridge(ctx, options, verifyTarget, lifetime.signal, pipe, report)
     } catch (error) {
       lifetime.abort()
       await registry.dispose()
       throw error
     }
     ready = true
+    report('tools-ready')
     return async () => {
       ready = false
       lifetime.abort()
