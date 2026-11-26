@@ -303,7 +303,7 @@ class ApprovalQueue:
             if len(proof) != 1 or not proof[0][0]:
                 raise denied("approval_receipt_unverified", "已消费审批缺少唯一业务回执")
             receipt = conn.execute(
-                "SELECT r.receipt_id,r.refs,r.content_sha256,a.worktree_json "
+                "SELECT r.receipt_id,r.refs,r.content_sha256,a.worktree_json,a.state,a.write_state "
                 "FROM receipts r JOIN attempts a ON a.task_id=r.task_id AND a.role=r.role "
                 "AND a.attempt_no=r.attempt_no WHERE r.receipt_id=? AND r.task_id=? AND r.role=? "
                 "AND r.attempt_no=? AND r.kind=? AND r.state='accepted' AND a.binding_generation=? "
@@ -338,7 +338,17 @@ class ApprovalQueue:
                 result.update(commit_sha=meta["commit"], content_sha256=receipt["content_sha256"])
             if not meta and server.endpoint.get("hostType") == "kimiwork":
                 raise denied("approval_receipt_unverified", "Kimi Work 业务回执缺少独立工作树关联")
-            # A replay describes the historical receipt. It grants no workspace access.
+            if kind == "claim" and meta.get("dispatch_mode") == "manual_wake":
+                # This is only a historical/business snapshot. The separate, protected
+                # workspace release must independently verify the active NTFS profile.
+                state_pair = (receipt["state"], receipt["write_state"])
+                if receipt["state"] == "handed_back":
+                    result["decision"] = "historical"
+                else:
+                    result["decision"] = {
+                        ("claim_activating", "unknown"): "activation_pending",
+                        ("claimed", "writing"): "executed",
+                    }.get(state_pair, "needs_verification")
             return result
 
     def status(self, server: Any, *, request_id: str, connection_id: str,

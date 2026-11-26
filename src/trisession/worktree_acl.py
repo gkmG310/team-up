@@ -49,9 +49,23 @@ class _FileInformation(ctypes.Structure):
     ]
 
 
+class _FileIdInfo(ctypes.Structure):
+    _fields_ = [("volume", ctypes.c_uint64), ("file_id", ctypes.c_ubyte * 16)]
+
+
+def _assert_handle_identity(handle: int, expected: tuple[int, int], path: Path) -> None:
+    info = _FileIdInfo()
+    if not _K32.GetFileInformationByHandleEx(handle, 18, ctypes.byref(info), ctypes.sizeof(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if (info.volume, int.from_bytes(bytes(info.file_id), "little")) != expected:
+        _fail("worktree_acl_root_identity_changed", path)
+
+
 if os.name == "nt":
     _K32.GetFileInformationByHandle.argtypes = [wt.HANDLE, ctypes.POINTER(_FileInformation)]
     _K32.GetFileInformationByHandle.restype = wt.BOOL
+    _K32.GetFileInformationByHandleEx.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+    _K32.GetFileInformationByHandleEx.restype = wt.BOOL
     _K32.GetVolumeInformationW.argtypes = [
         wt.LPCWSTR, wt.LPWSTR, wt.DWORD, ctypes.POINTER(wt.DWORD),
         ctypes.POINTER(wt.DWORD), ctypes.POINTER(wt.DWORD), wt.LPWSTR, wt.DWORD,
@@ -216,23 +230,25 @@ class WindowsWorktreeAcl:
                 or token.elevated and token.admin_group_enabled)):
             _fail("worktree_acl_requires_protected_coordinator", path)
 
-    def activate(self, path: Path) -> None:
+    def activate(self, path: Path, *, expected_root: tuple[int, int] | None = None) -> None:
         """Grant the registered Desktop token ordinary file access within this checkout."""
         self._prepare(path)
-        pointer = path / ".git"
-        if not stat.S_ISREG(pointer.lstat().st_mode):
-            _fail("worktree_acl_missing_git_pointer", pointer)
-        # Protect the pointer before granting directory writes. The root never gets DELETE_CHILD.
-        self._apply(pointer, writable=False, root=False)
-        self._walk_apply(path, writable=True, root=True)
+        self._walk_apply(path, writable=True, root=True, expected_root=expected_root)
 
-    def seal(self, path: Path, *, require_no_write_handles: bool = False) -> None:
+    def seal(self, path: Path, *, require_no_write_handles: bool = False,
+             expected_root: tuple[int, int] | None = None) -> None:
         """Revoke new Desktop writes. Existing a1 handles are covered by its old lock."""
         self._prepare(path)
-        self._walk_apply(path, writable=False, root=True)
+        if expected_root is None:
+            self._walk_apply(path, writable=False, root=True)
+        else:
+            self._walk_apply(path, writable=False, root=True, expected_root=expected_root)
         if require_no_write_handles:
             # Run after the whole tree denies new writes. Reject any surviving open writable file.
-            self._check_no_writers(path)
+            if expected_root is None:
+                self._check_no_writers(path)
+            else:
+                self._check_no_writers(path, expected_root=expected_root)
 
     def _prepare(self, path: Path) -> None:
         _check_ntfs(path)
@@ -260,8 +276,19 @@ class WindowsWorktreeAcl:
                 if descriptor.value:
                     _K32.LocalFree(descriptor)
 
-    def _walk_apply(self, path: Path, *, writable: bool, root: bool) -> None:
+    def _walk_apply(self, path: Path, *, writable: bool, root: bool,
+                    expected_root: tuple[int, int] | None = None) -> None:
         with _open(path, access=_READ_CONTROL | _WRITE_DAC) as (handle, directory):
+            if expected_root is not None:
+                _assert_handle_identity(handle, expected_root, path)
+            if root and writable:
+                if not directory:
+                    _fail("worktree_acl_requires_attempt_directory", path)
+                pointer = path / ".git"
+                if not stat.S_ISREG(pointer.lstat().st_mode):
+                    _fail("worktree_acl_missing_git_pointer", pointer)
+                # Protect .git before granting writes on the already-open parent.
+                self._apply(pointer, writable=False, root=False)
             self._apply_open(handle, directory, writable=writable, root=root)
             if directory:
                 for child in path.iterdir():
@@ -272,7 +299,7 @@ class WindowsWorktreeAcl:
         with _open(path, access=_READ_CONTROL | _WRITE_DAC) as (handle, directory):
             self._apply_open(handle, directory, writable=writable, root=root)
 
-    def _apply_open(self, handle: int, directory: bool, *, writable: bool, root: bool) -> None:
+    def _expected_entries(self, directory: bool, *, writable: bool, root: bool) -> list:
         inheritance = 3 if directory else 0
         entries = [(sid, _FILE_ALL_ACCESS, inheritance) for sid in sorted(self.trusted)]
         # Owner Rights suppresses the owner's implicit WRITE_DAC on Desktop-created files.
@@ -285,14 +312,50 @@ class WindowsWorktreeAcl:
         entries.append((self.desktop_sid, desktop, 0 if root and writable else inheritance))
         if root and writable:
             entries.append((self.desktop_sid, desktop | _DELETE, 11))
+        return sorted(entries)
+
+    def verify(self, path: Path, *, writable: bool, expected_root: tuple[int, int]) -> None:
+        """Read the complete ACL profile without granting, repairing, or closing handles."""
+        self._prepare(path)
+        self._verify_tree(path, writable=writable, root=True, expected_root=expected_root,
+                          git_pointer=False)
+
+    def _verify_tree(self, path: Path, *, writable: bool, root: bool,
+                     expected_root: tuple[int, int] | None, git_pointer: bool) -> None:
+        with _open(path, access=_READ_CONTROL) as (handle, directory):
+            if root:
+                _assert_handle_identity(handle, expected_root, path)
+            if (root and not directory) or (git_pointer and directory):
+                _fail("worktree_acl_wrong_node_type", path)
+            owner, protected, actual = _read_acl(handle)
+            expected = self._expected_entries(directory, writable=writable, root=root)
+            exact = protected and actual == expected
+            inherited = (writable and not root and not protected and all(flags & 0x10 for _, _, flags in actual)
+                         and sorted((sid, rights, flags & ~0x10) for sid, rights, flags in actual) == expected)
+            owners = self.trusted if root or git_pointer else self.trusted | {self.desktop_sid}
+            if owner not in owners or not (exact or inherited):
+                _fail("worktree_acl_readback_mismatch", path)
+            if directory:
+                children = list(path.iterdir())
+                if root and not any(child.name.casefold() == ".git" for child in children):
+                    _fail("worktree_acl_missing_git_pointer", path)
+                for child in children:
+                    pointer = root and child.name.casefold() == ".git"
+                    self._verify_tree(child, writable=writable and not pointer, root=False,
+                                      expected_root=None, git_pointer=pointer)
+
+    def _apply_open(self, handle: int, directory: bool, *, writable: bool, root: bool) -> None:
+        entries = self._expected_entries(directory, writable=writable, root=root)
         _set_acl(handle, entries)
         owner, protected, actual = _read_acl(handle)
         if (owner not in self.trusted | {self.desktop_sid}
                 or not protected or actual != sorted(entries)):
             raise PermissionError("worktree_acl_readback_mismatch")
 
-    def _check_no_writers(self, path: Path) -> None:
-        with _open(path, access=1, share=_FILE_SHARE_READ) as (_, directory):
+    def _check_no_writers(self, path: Path, *, expected_root: tuple[int, int] | None = None) -> None:
+        with _open(path, access=1, share=_FILE_SHARE_READ) as (handle, directory):
+            if expected_root is not None:
+                _assert_handle_identity(handle, expected_root, path)
             if directory:
                 for child in path.iterdir():
                     self._check_no_writers(child)

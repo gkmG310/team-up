@@ -4925,6 +4925,9 @@ class Service:
 
         task_id = task["task_id"]
         keys = {"expected_attempt", "base"}
+        manual_wake = isinstance(spec, dict) and spec.get("manual_wake") is True
+        if manual_wake and self.source == "synthetic":
+            keys.add("manual_wake")
         if self.source == "synthetic":
             keys.update(("staging_repo", "worktree_parent", "main_repo"))
         if (not isinstance(spec, dict) or set(spec) != keys
@@ -4956,6 +4959,8 @@ class Service:
         binding, gaps, session_key, harness = self._binding_problem(task_id, role)
         if gaps or not binding or (old and not self._same_attempt_target(old, binding)):
             raise DomainError("worktree_binding_stale", "原宿主绑定不可用或已变更", exit_code=EXIT_BLOCKED)
+        if manual_wake and (harness != "kimiwork" or old_no != 0):
+            raise DomainError("manual_worktree_scope", "手动工作树仅验收 Kimi Work 首次尝试", exit_code=EXIT_BLOCKED)
         if self.source == "real" and not self._uses_mcp_dispatch(binding):
             raise DomainError("worktree_host_unsupported", "现有真实适配器尚无独立重试验证", exit_code=EXIT_BLOCKED)
         if self.source == "real" and os.environ.get("TRISESSION_ALLOW_REAL_DELIVERY") != "1":
@@ -4977,7 +4982,8 @@ class Service:
             if not self.adapters.worktree_idle(harness, session_key, binding):
                 raise DomainError("worktree_session_busy", "指定旧会话忙或空闲未知", exit_code=EXIT_BLOCKED)
 
-        ensure_idle()
+        if not manual_wake:
+            ensure_idle()
         self._check_pending_op_guard_now()
         try:
             policy, acl = self._worktree_policy(spec)
@@ -5002,6 +5008,8 @@ class Service:
             generation = str(binding.get("generation") or "0")
             meta = {**policy, "base": spec["base"], "branch": f"teamup/{dispatch_id}",
                     "host_workspace": binding.get("workspace", ""), "old_attempt": old_no}
+            if manual_wake:
+                meta["dispatch_mode"] = "manual_wake"
             row = self.store.row("attempts", task_id=task_id, role=role, attempt_no=str(no))
             if row:
                 if (row["state"] != "worktree_reserved" or json.loads(row.get("worktree_json") or "{}") != meta
@@ -5035,9 +5043,12 @@ class Service:
                 acl.seal(old_root)
             if acl:
                 acl.seal(root)
-            ensure_idle()
+            if manual_wake:
+                row.update(state="manual_awaiting_claim", write_state="not_delivered")
+            else:
+                ensure_idle()
             try:
-                next_branch = self._branch_put(task_id, role, status="delivering", current_attempt=str(no),
+                next_branch = self._branch_put(task_id, role, status=row["state"], current_attempt=str(no),
                                                pause_state="", pause_reason="", pause_attempt="", pause_at="",
                                                blocker="")
                 messages = [dict(m, state="archived", detail="旧尝试消息已归档", updated_at=utcnow())
@@ -5061,6 +5072,11 @@ class Service:
                 if acl:
                     acl.seal(root)
                 raise
+            if manual_wake:
+                return {"ok": True, "task_id": task_id, "blocked": [],
+                        "outcomes": [{"ok": True, "role": role, "attempt": no,
+                                      "code": "manual_awaiting_claim",
+                                      "branch_status": next_branch["status"]}]}
             if acl:
                 try:
                     acl.activate(root)

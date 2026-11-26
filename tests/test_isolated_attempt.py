@@ -72,6 +72,42 @@ class IsolatedAttemptTests(unittest.TestCase):
                                           assertions=[{"name": "read byte", "passed": True}],
                                           evidence=[{"path": str(path)}], artifacts=[{"path": str(path)}])
 
+    def test_kimiwork_manual_reservation_has_no_delivery_or_unapproved_claim(self):
+        self.state = self.root / "manual-state"
+        self.svc = self.restart()
+        stamp = datetime.now(timezone.utc).isoformat()
+        self.svc.bind(role="kimiwork", host="kimiwork-desktop", session_id="synthetic-kimiwork",
+                      account="fixture", workspace=str(self.old), host_version="fixture",
+                      transport="mcp-claim", harness="kimiwork", actor="codex", verified=True,
+                      evidence={"method": "fixture", "checked_at": stamp, "host_version": "fixture",
+                                "host": "kimiwork-desktop", "session_id": "synthetic-kimiwork",
+                                "verified": True})
+        task = self.svc.create_task(title="manual worktree fixture", actor="codex", plan=[
+            {"participant": "kimiwork", "harness": "kimiwork", "session": "kimiwork",
+             "task_role": "execute", "write_scope": "scope:branch"},
+        ])["task"]["task_id"]
+        spec = dict(self.spec, expected_attempt=0, manual_wake=True)
+        with patch.object(self.svc.adapters, "worktree_idle") as idle, patch.object(
+                self.svc.adapters, "deliver") as deliver:
+            result = self.svc.dispatch(task_id=task, roles=["kimiwork"],
+                                      isolated_retry=spec, actor="codex")
+        self.assertTrue(result["ok"], result)
+        idle.assert_not_called()
+        deliver.assert_not_called()
+        self.svc = self.restart()
+        branch = self.svc.branch(task, "kimiwork")
+        attempt = self.svc.attempt(task, "kimiwork", 1)
+        self.assertEqual("1", branch["current_attempt"])
+        self.assertEqual("manual_awaiting_claim", attempt["state"])
+        self.assertEqual("not_delivered", attempt["write_state"])
+        root = Path(attempt["target_workspace"])
+        self.assertEqual(self.base, self.git(root, "rev-parse", "HEAD"))
+        endpoint = {**self.endpoint, "endpointId": "kimiwork", "sessionKey": "kimiwork",
+                    "host": "kimiwork-desktop", "hostType": "kimiwork"}
+        with self.assertRaises(DomainError):
+            self.svc.claim_mcp_task(endpoint=endpoint, task_id=task)
+        self.assertEqual([], self.svc.store.rows("receipts", task_id=task))
+
     def test_old_frozen_new_claim_and_fixed_review(self):
         self.claim_legacy_a1()
         self.assertEqual("writing", self.a1["write_state"])
