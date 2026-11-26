@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { readFileSync, realpathSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -9,6 +11,75 @@ const run = promisify(execFile)
 const candidate = fileURLToPath(new URL('../../../', import.meta.url))
 const manifest = JSON.parse(readFileSync(new URL('../../../mcp/tools.json', import.meta.url), 'utf8'))
 const endpoint = 'opencode'
+const protectedTools = new Map([
+  ['trisession_list_tasks', 'list_mcp_tasks'],
+  ['trisession_claim_task', 'claim_mcp_task'],
+  ['trisession_submit_result', 'submit_mcp_result'],
+  ['trisession_read_inbox', 'read_mcp_inbox'],
+])
+
+function protectedClient(options) {
+  const config = JSON.parse(readFileSync(options.connectionFile, 'utf8'))
+  if (typeof config.connectionId !== 'string' || !/^OC-[a-f0-9]{24}$/.test(config.connectionId) ||
+      typeof config.connectionProof !== 'string' || !/^[a-f0-9]{64}$/.test(config.connectionProof)) {
+    throw new Error('OpenCode protected connection is invalid')
+  }
+  const entry = fileURLToPath(new URL('../../../scripts/opencode_pipe_entry.py', import.meta.url))
+  return async (op, payload, signal) => {
+    const task = run(options.pythonExe, ['-I', '-B', entry, options.configDir],
+      { windowsHide: true, signal, timeout: 10000, maxBuffer: 1024 * 1024 })
+    task.child.stdin.on('error', () => {})
+    task.child.stdin.end(JSON.stringify({ op, ...payload, connection_id: config.connectionId,
+      connection_proof: config.connectionProof }), 'utf8')
+    return JSON.parse((await task).stdout)
+  }
+}
+
+async function callProtected(pipe, tool, input, context, signal, assertLive) {
+  if (!input.taskId || input.includeArchived) return '仅开放本次试点任务'
+  const hostCallId = createHash('sha256')
+    .update(JSON.stringify([context.sessionID, context.messageID, context.id])).digest('hex')
+  const deadline = Date.now() + 120000
+  const proofDeadline = Date.now() + 5000
+  let approval
+  do {
+    assertLive()
+    approval = await pipe('approval_request', {
+      endpoint_id: endpoint, tool_name: tool, tool_args: input, host_call_id: hostCallId,
+    }, signal)
+    if (tool !== 'trisession_claim_task' || approval?.code !== 'approval_dispatch_required' ||
+        Date.now() >= proofDeadline) break
+    // The native event and context projections may arrive just after the model calls the tool.
+    await delay(300, undefined, { signal })
+  } while (true)
+  const requestId = approval?.requestId
+  if (!approval?.ok || !/^[a-f0-9]{64}$/.test(requestId || '')) {
+    return '协调器未创建审批：' + (approval?.code ?? 'unknown')
+  }
+  const status = () => pipe('approval_status', { endpoint_id: endpoint, request_id: requestId, cancel: false }, signal)
+  while (approval.ok && approval.state === 'pending' && Date.now() < deadline) {
+    await delay(450, undefined, { signal })
+    assertLive()
+    approval = await status()
+  }
+  if (approval?.ok && approval.state === 'committed') return JSON.stringify(approval)
+  if (!approval?.ok || approval.state !== 'issued' ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(approval.proofNonce || '')) {
+    return '审批未签发：' + (approval?.state ?? approval?.code ?? 'unknown')
+  }
+  assertLive()
+  try {
+    const result = await pipe(protectedTools.get(tool), { endpoint_id: endpoint, tool_name: tool, tool_args: input,
+      proof_nonce: approval.proofNonce, approval_request_id: requestId }, signal)
+    if (result?.mcp_result?.structuredContent) return JSON.stringify(result.mcp_result.structuredContent)
+    return '协调器未记账：' + (result?.code ?? 'unknown')
+  } catch {
+    // Only the original request may be read after an ambiguous transport result.
+    const observed = await status()
+    if (observed?.ok && observed.state === 'committed' && observed.tool === tool) return JSON.stringify(observed)
+    throw new Error('OpenCode approval delivery is unconfirmed')
+  }
+}
 
 function realDirectory(path) {
   const resolved = realpathSync(path)
@@ -71,7 +142,8 @@ export default {
     if (options.source !== 'synthetic' && options.source !== 'real') {
       throw new Error('必须明确配置 OpenCode 接入来源')
     }
-    if (options.source === 'real' && process.env.TRISESSION_ALLOW_REAL_DELIVERY !== '1') return
+    const real = options.source === 'real'
+    if (real && (options.hostVersion !== '2.4.2' || !isAbsolute(options.connectionFile || ''))) return
     for (const flag of ['targetSessionId', 'targetProjectId', 'targetDirectory', 'pythonExe', 'stateDir', 'configDir']) {
       if (typeof options[flag] !== 'string' || !options[flag].trim()) {
         throw new Error('缺少 OpenCode 接入参数 ' + flag)
@@ -92,16 +164,19 @@ export default {
         realDirectory(session.location.directory) === directory
     }
     if (!await verifyTarget()) return
+    const pipe = real ? protectedClient(options) : undefined
 
     const lifetime = new AbortController()
     let ready = false
     function canDispatch(context) {
       return ready && !lifetime.signal.aborted && context?.sessionID === options.targetSessionId &&
         context.signal && !context.signal.aborted &&
-        (options.source !== 'real' || process.env.TRISESSION_ALLOW_REAL_DELIVERY === '1')
+        (!real || [context.messageID, context.id].every((value) =>
+          typeof value === 'string' && value.length > 0 && value.length <= 192))
     }
     const registry = await ctx.tool.transform((editor) => {
       for (const tool of manifest.tools) {
+        if (real && !protectedTools.has(tool.name)) continue
         editor.add({
           name: tool.name,
           description: tool.description,
@@ -121,6 +196,12 @@ export default {
             if (!valid || !canDispatch(context)) return { content: 'OpenCode 会话绑定已失效' }
             const signal = AbortSignal.any([context.signal, lifetime.signal])
             try {
+              if (real) {
+                const assertLive = () => {
+                  if (!canDispatch(context)) throw new Error('OpenCode call revoked')
+                }
+                return { content: await callProtected(pipe, tool.name, input, context, signal, assertLive) }
+              }
               return { content: await callMcp(options, tool.name, input, signal) }
             } catch {
               return { content: '协调器调用未确认。请按原任务和回执核对后再继续。' }
@@ -131,7 +212,7 @@ export default {
     })
     let stopWake
     try {
-      stopWake = await startWakeBridge(ctx, options, verifyTarget, lifetime.signal)
+      stopWake = await startWakeBridge(ctx, options, verifyTarget, lifetime.signal, pipe)
     } catch (error) {
       lifetime.abort()
       await registry.dispose()

@@ -184,14 +184,14 @@ def serve(root, tag, host_version):
                      "--state-dir", str(state), "coordinator-serve", "--pipe-name", dep["coordinator_pipe"]])
 
 
-def stop(root):
+def stop(root, *, role="kimiwork"):
     dep = read(root / "private/deployment.json")
     ready = read(root / "diagnostics/ready.json")
     uri = (root / "state/real/hub.sqlite3").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
-        attempt = db.execute("SELECT * FROM attempts WHERE task_id=? AND role='kimiwork' AND attempt_no='1'",
-                             (ready["taskId"],)).fetchone()
+        attempt = db.execute("SELECT * FROM attempts WHERE task_id=? AND role=? AND attempt_no='1'",
+                             (ready["taskId"], role)).fetchone()
         if attempt is None:
             raise RuntimeError("Pilot attempt missing")
         workspace = Path(attempt["target_workspace"])

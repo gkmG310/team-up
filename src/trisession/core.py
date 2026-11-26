@@ -203,7 +203,7 @@ TABLES: dict[str, tuple[str, ...]] = {
                  "stop_state", "children_stop_state",
                  "host_stop_evidence", "children_evidence", "stop_evidence_json",
                  "last_confirmed_at", "timeout_after_seconds", "worktree_json",
-                 "write_state", "delivery_id",
+                 "write_state", "delivery_id", "native_delivery_json",
                  "receipt_id", "run_no", "created_at", "updated_at"),
     "messages": ("msg_id", "task_id", "from_role", "to_role", "kind", "body", "refs",
                  "target_host", "target_session_id", "attempt_no", "delivery_id", "receipt_id",
@@ -564,7 +564,10 @@ class Service:
         self._medium_dsh_session = None
         self._approval_queue = None
         self._kimiwork_runtime = None
+        self._opencode_pilot = None
+        self._opencode_health = None
         if self.source == "real" and not self.read_only:
+            self._opencode_pilot = dep_pre.get("opencode_pilot")
             self._approval_sid = str(dep_pre.get("approval_client_sid") or "")
             self._approval_desktop_mode = dep_pre["approval_desktop_mode"]
             self._medium_dsh_sid = str(dep_pre.get("dsh_medium_client_sid") or "")
@@ -1700,6 +1703,8 @@ class Service:
         "approval_register": {"category": "approval", "enabled": True, "auth": "windows_elevated_admin_token", "task_scoped": False},
         **{op: {"category": "kimiwork", "enabled": True, "auth": "registered_kimiwork_medium_token", "task_scoped": True}
            for op in ("kimiwork_stage", "kimiwork_pre", "kimiwork_post", "kimiwork_failure", "kimiwork_receipt")},
+        **{op: {"category": "opencode", "enabled": True, "auth": "registered_opencode_medium_token", "task_scoped": True}
+           for op in ("opencode_health", "opencode_take_wake", "opencode_complete_wake")},
         # 主控写操作（15 类）：单次签名主控授权 + 主控代次/绑定代次/任务作用域
         "bind": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": False},
         "revoke_binding": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": False},
@@ -1889,11 +1894,12 @@ class Service:
                 exit_code=EXIT_BLOCKED,
             )
         endpoint_id = str(req.get("endpoint_id") or "").strip()
-        expected_host = "kimiwork" if kimiwork_internal else "dsh"
+        expected_host = ("kimiwork" if kimiwork_internal else
+                         "opencode" if endpoint_id == "opencode" and self._opencode_enabled() else "dsh")
         if kimiwork_internal and (self._kimiwork_runtime is None or endpoint_id != "kimiwork"):
             raise DomainError("approval_endpoint_disabled", "Kimi Work 受保护端点未启用", exit_code=EXIT_BLOCKED)
         if self._approval_queue is not None and endpoint_id != expected_host:
-            raise DomainError("approval_endpoint_disabled", "审批试点仅开放 DSH", exit_code=EXIT_BLOCKED)
+            raise DomainError("approval_endpoint_disabled", "当前受保护部署未登记该审批端点", exit_code=EXIT_BLOCKED)
         if not endpoint_id or "/" in endpoint_id or "\\" in endpoint_id or ".." in endpoint_id:
             raise DomainError(
                 "endpoint_id_required",
@@ -1998,6 +2004,12 @@ class Service:
                 reserved.update((dep or {}).get("allowed_admin_sids") or [])
             if (len(ep_allowed_sids) != 1 or ep_allowed_sids[0] not in ordinary
                     or ep_allowed_sids[0] in reserved or endpoint_cfg.get("hostType") != expected_host
+                    or (expected_host == "opencode" and not self._opencode_matches({
+                        "session_id": endpoint_cfg.get("sessionId"),
+                        "host_version": self._opencode_pilot["host_version"],
+                        "host": endpoint_cfg.get("host"),
+                        "harness": endpoint_cfg.get("hostType"),
+                    }))
                     or (self._medium_dsh_sid and ep_allowed_sids[0] != self._medium_dsh_sid)):
                 raise DomainError("approval_endpoint_untrusted", "试点须固定 DSH 和一个专用端点 SID",
                                   exit_code=EXIT_BLOCKED)
@@ -2134,6 +2146,7 @@ class Service:
                 and deployment.get("approval_desktop_mode", "separate_session") == self._approval_desktop_mode
                 and str(deployment.get("dsh_medium_client_sid") or "") == self._medium_dsh_sid
                 and deployment.get("dsh_windows_session_id") == self._medium_dsh_session
+                and deployment.get("opencode_pilot") == getattr(self, "_opencode_pilot", None)
                 and (self._kimiwork_runtime is None or self._kimiwork_runtime.matches_deployment(deployment)))
 
     def _handle_approval(self, op: str, req: dict[str, Any], caller: Any) -> dict[str, Any]:
@@ -2225,6 +2238,12 @@ class Service:
                 "code": str(matrix_entry.get("disabled_code") or "raw_pipe_op_disabled"),
                 "error": str(matrix_entry.get("reason") or f"协调器已关闭原始管道操作：{op}"),
             }
+        if matrix_entry["category"] == "opencode":
+            from .opencode_pilot import handle_wake
+
+            if not self._opencode_enabled() or req.get("op") != op:
+                return {"ok": False, "code": "approval_endpoint_disabled"}
+            return handle_wake(self, req, caller_token)
         if matrix_entry["category"] == "kimiwork":
             if self._kimiwork_runtime is None or req.get("op") != op:
                 return {"ok": False, "code": "approval_endpoint_disabled"}
@@ -2266,6 +2285,9 @@ class Service:
             return self.handle_admin_pipe_request(req, caller_token)
         if category == "mcp":
             try:
+                if self._opencode_enabled():
+                    with self.store.lock(), self.op_lock:
+                        return self._handle_coordinator_mcp_tool(op, req, caller_token=caller_token)
                 with self.op_lock:
                     return self._handle_coordinator_mcp_tool(op, req, caller_token=caller_token)
             except DomainError as exc:
@@ -3809,12 +3831,27 @@ class Service:
                           f"任务没有 {endpoint.get('endpointId')} 的参与分支",
                           exit_code=EXIT_USAGE)
 
+    def _opencode_enabled(self) -> bool:
+        return (self.source == "real" and self._coordinator_service and
+                self._approval_queue is not None and getattr(self, "_opencode_pilot", None) is not None
+                and os.environ.get("TRISESSION_ALLOW_REAL_DELIVERY") == "1")
+
+    def _opencode_matches(self, binding: dict[str, Any]) -> bool:
+        if not self._opencode_enabled():
+            return False
+        return (binding.get("harness") == "opencode" and binding.get("host") == "opencode-desktop"
+                and binding.get("host_version") == self._opencode_pilot["host_version"]
+                and hashlib.sha256(str(binding.get("session_id") or "").encode()).hexdigest()
+                == self._opencode_pilot["session_sha256"])
+
     def _mcp_binding(self, endpoint: dict[str, Any]) -> dict[str, Any]:
         binding = self.binding(str(endpoint.get("sessionKey") or "")) or {}
         if not binding:
             raise DomainError("mcp_binding_missing", "接入端未在试点登记会话绑定",
                               exit_code=EXIT_BLOCKED)
-        if self.source == "real" and "opencode" in (binding.get("harness"), endpoint.get("hostType")):
+        if (self.source == "real" and "opencode" in (binding.get("harness"), endpoint.get("hostType"))
+                and not (endpoint.get("endpointId") == endpoint.get("hostType") == "opencode"
+                         and self._opencode_matches(binding))):
             raise DomainError("host_dispatch_unavailable",
                               "OpenCode native dispatch and readback are not connected",
                               exit_code=EXIT_BLOCKED)
@@ -3856,12 +3893,18 @@ class Service:
         if binding.get("transport") != "mcp-claim":
             return False
         harness = binding.get("harness")
-        return ((self.source == "real" and harness == "dsh")
+        return ((self.source == "real" and (harness == "dsh" or self._opencode_matches(binding)))
                 or (self.source == "synthetic" and harness == "opencode"
                     and (self.adapters.config_dir / "opencode.bridge.json").is_file()))
 
     def _native_mcp_dispatch(self, attempt: dict[str, Any], binding: dict[str, Any]) -> bool:
-        if self.source == "synthetic" and binding.get("harness") == "opencode":
+        if self.source == "real" and binding.get("harness") == "opencode":
+            if not self._opencode_matches(binding):
+                return False
+            evidence = json.loads(attempt.get("native_delivery_json") or "{}")
+            if evidence.get("state") != "verified" or not evidence.get("native_message_id"):
+                return False
+        elif self.source == "synthetic" and binding.get("harness") == "opencode":
             if binding.get("transport") != "mcp-claim":
                 return False
             with self.store.connect() as conn:
@@ -4989,7 +5032,15 @@ class Service:
                           and session_key == endpoint["sessionKey"]
                           and harness == binding.get("harness") == "kimiwork") else ["wrong manual endpoint"]
         else:
-            binding, gaps, session_key, harness = self._binding_problem(task_id, role)
+            session_key = branch.get("session_key") or role
+            harness = branch.get("harness") or role
+            bound = self.binding(session_key) or {}
+            if (self.source == "real" and harness == "opencode" and session_key == "opencode"
+                    and self._opencode_matches(bound)):
+                binding = bound
+                gaps = [] if old_no == 0 else ["OpenCode 单端试点只发首次尝试"]
+            else:
+                binding, gaps, session_key, harness = self._binding_problem(task_id, role)
         if gaps or not binding or (old and not self._same_attempt_target(old, binding)):
             raise DomainError("worktree_binding_stale", "原宿主绑定不可用或已变更", exit_code=EXIT_BLOCKED)
         if manual_wake and (harness != "kimiwork" or old_no != 0):
@@ -5011,8 +5062,16 @@ class Service:
                 raise DomainError("worktree_old_root_unverified", "旧目录无法验证，保留写锁",
                                   exit_code=EXIT_BLOCKED)
 
+        opencode_wake = self.source == "real" and harness == "opencode" and self._opencode_matches(binding)
+
         def ensure_idle() -> None:
-            if not self.adapters.worktree_idle(harness, session_key, binding):
+            if opencode_wake:
+                from .opencode_pilot import idle_confirmed
+
+                idle = idle_confirmed(self, binding)
+            else:
+                idle = self.adapters.worktree_idle(harness, session_key, binding)
+            if not idle:
                 raise DomainError("worktree_session_busy", "指定旧会话忙或空闲未知", exit_code=EXIT_BLOCKED)
 
         if not manual_wake:
@@ -5043,6 +5102,8 @@ class Service:
                     "host_workspace": binding.get("workspace", ""), "old_attempt": old_no}
             if manual_wake:
                 meta["dispatch_mode"] = "manual_wake"
+            elif opencode_wake:
+                meta["dispatch_mode"] = "opencode_native"
             row = self.store.row("attempts", task_id=task_id, role=role, attempt_no=str(no))
             if row:
                 if (row["state"] != "worktree_reserved" or json.loads(row.get("worktree_json") or "{}") != meta
@@ -5078,7 +5139,7 @@ class Service:
                 acl.seal(root)
             if manual_wake:
                 row.update(state="manual_awaiting_claim", write_state="not_delivered")
-            else:
+            elif not opencode_wake:
                 ensure_idle()
             try:
                 next_branch = self._branch_put(task_id, role, status=row["state"], current_attempt=str(no),
@@ -5110,6 +5171,10 @@ class Service:
                         "outcomes": [{"ok": True, "role": role, "attempt": no,
                                       "code": "manual_awaiting_claim",
                                       "branch_status": next_branch["status"]}]}
+            if opencode_wake:
+                return {"ok": True, "task_id": task_id, "blocked": [],
+                        "outcomes": [{"ok": True, "role": role, "attempt": no,
+                                      "code": "opencode_wake_pending", "branch_status": "delivering"}]}
             if acl:
                 try:
                     acl.activate(root)
@@ -5213,10 +5278,14 @@ class Service:
 
     def _claim_manual_worktree(self, task_id: str, branch: dict[str, Any], attempt: dict[str, Any],
                                endpoint: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
-        if ((self.source != "synthetic" and self._kimiwork_runtime is None) or endpoint.get("hostType") != "kimiwork"
-                or not self._same_attempt_target(attempt, binding)):
-            raise DomainError("manual_claim_unavailable", "手动工作树领取入口未放行", exit_code=EXIT_BLOCKED)
-        if attempt["state"] != "manual_awaiting_claim" or self._pending_proof_consumer is None:
+        native = endpoint.get("hostType") == "opencode"
+        eligible = (self._native_mcp_dispatch(attempt, binding) if native else
+                    endpoint.get("hostType") == "kimiwork" and
+                    (self.source == "synthetic" or self._kimiwork_runtime is not None))
+        expected = "delivered" if native else "manual_awaiting_claim"
+        if not eligible or not self._same_attempt_target(attempt, binding):
+            raise DomainError("manual_claim_unavailable", "独立工作树领取入口未放行", exit_code=EXIT_BLOCKED)
+        if attempt["state"] != expected or self._pending_proof_consumer is None:
             raise DomainError("manual_claim_not_ready", "等待原尝试的独立审批或恢复核验", exit_code=EXIT_BLOCKED)
         role, no = branch["role"], int(attempt["attempt_no"])
         try:
@@ -5252,7 +5321,7 @@ class Service:
             "attempts": activating, "receipts": receipt,
             "branches": self._branch_put(task_id, role, status="claim_activating"),
         }, task_id=task_id, role=role, actor=str(endpoint["endpointId"]),
-            extra_tx=lambda conn: guard(conn, "manual_awaiting_claim"))
+            extra_tx=lambda conn: guard(conn, expected))
         try:
             # T1 has committed the only accepted claim and consumed the proof.
             # Hold the state lock until T2 or the conservative hold has completed.
@@ -5311,7 +5380,7 @@ class Service:
 
     def _claim_worktree(self, task_id: str, branch: dict[str, Any], attempt: dict[str, Any],
                        endpoint: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
-        if json.loads(attempt["worktree_json"]).get("dispatch_mode") == "manual_wake":
+        if json.loads(attempt["worktree_json"]).get("dispatch_mode") in ("manual_wake", "opencode_native"):
             return self._claim_manual_worktree(task_id, branch, attempt, endpoint, binding)
         no = int(attempt["attempt_no"])
         role = branch["role"]

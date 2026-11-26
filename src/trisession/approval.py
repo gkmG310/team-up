@@ -185,8 +185,11 @@ class ApprovalQueue:
             if manual:
                 eligible = server.service._kimiwork_runtime.matches_attempt(server, binding, live, tool)
             else:
+                states = ("delivered", "handed_back")
+                if server.endpoint.get("hostType") == "opencode" and tool == "trisession_submit_result":
+                    states = ("claimed", "handed_back")
                 eligible = (live is not None and server.service._native_mcp_dispatch(live, binding)
-                            and live["state"] in ("delivered", "handed_back"))
+                            and live["state"] in states)
             if (not eligible
                     or not server.service._plan_confirmed(task)):
                 raise denied("approval_dispatch_required", "等待原会话的宿主派工读回与已确认计划")

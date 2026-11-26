@@ -111,7 +111,7 @@ class ToolServer:
         if source == "real" and not isolated_manual and os.environ.get("TRISESSION_ALLOW_REAL_DELIVERY") != "1":
             raise EndpointError("real_delivery_blocked",
                                 "真实来源/MCP 写入默认关闭；需显式开启真实投递开关")
-        if source == "real" and endpoint_id == "opencode":
+        if (source == "real" and endpoint_id == "opencode" and (_coordinator_service is None or not _coordinator_service._opencode_enabled())):
             raise EndpointError("host_dispatch_unavailable",
                                 "OpenCode native dispatch and readback are not connected")
         cleaned_digest = str(expected_conv_digest or "").strip().lower()
@@ -629,7 +629,8 @@ class ToolServer:
                 )
             if self.source == "real":
                 binding = self.service.binding(str(self.endpoint.get("sessionKey") or "")) or {}
-                if "opencode" in (binding.get("harness"), self.endpoint.get("hostType")):
+                if ("opencode" in (binding.get("harness"), self.endpoint.get("hostType"))
+                        and not self.service._opencode_matches(binding)):
                     raise EndpointError("host_dispatch_unavailable",
                                         "OpenCode native dispatch and readback are not connected")
                 if (name in ("trisession_claim_task", "trisession_submit_result")

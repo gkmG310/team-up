@@ -446,6 +446,14 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", kimiwork_manual["connection_id"])
                 or not _SHA256_RE.fullmatch(kimiwork_manual["connection_proof"])):
             return None, "Kimi Work 手动试点登记无效"
+    opencode_pilot = raw.get("opencode_pilot")
+    if "opencode_pilot" in raw:
+        if (not high_desktop or kimiwork_manual is not None or not isinstance(opencode_pilot, dict)
+                or set(opencode_pilot) != {"session_sha256", "host_version"}
+                or not isinstance(opencode_pilot["session_sha256"], str)
+                or not _SHA256_RE.fullmatch(opencode_pilot["session_sha256"])
+                or opencode_pilot["host_version"] != "2.4.2"):
+            return None, "OpenCode 保护试点登记无效"
     if service_sid_mode not in ALLOWED_SERVICE_SID_MODES:
         return None, f"受控部署配置 service_sid_mode 非法（仅允许 {', '.join(ALLOWED_SERVICE_SID_MODES)}）"
     if service_sid and not _SID_RE.fullmatch(service_sid):
@@ -513,6 +521,7 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
         "ledger_instance_id": ledger_id,
         "attempt_worktree": raw.get("attempt_worktree"),
         "kimiwork_manual": kimiwork_manual,
+        "opencode_pilot": opencode_pilot,
         "state_root_raw": state_root,
         "state_root": str(Path(os.path.realpath(state_root))),
         "config_path": str(Path(os.path.realpath(str(path)))),

@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { isAbsolute, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { setTimeout as delay } from 'node:timers/promises'
 
 const run = promisify(execFile)
 const frozenKeys = ['delivery_id', 'dispatch_id', 'task_id', 'attempt_no', 'host', 'session_id', 'account', 'workspace']
@@ -56,19 +57,20 @@ async function readBaseline(options, signal) {
   return baseline
 }
 
-export async function startWakeBridge(ctx, options, verifyTarget, signal) {
+export async function startWakeBridge(ctx, options, verifyTarget, signal, pipe) {
+  const real = options.source === 'real'
   const config = options.wake
   const isPrivateTest = process.env.TRISESSION_OPENCODE_PRIVATE_TEST === '1'
   const isDesktopSynthetic = config?.desktopSynthetic === true
-  if (config?.enabled !== true || options.source !== 'synthetic' ||
-      (!isPrivateTest && !isDesktopSynthetic)) return
-  if (!Number.isInteger(config.port) || config.port < 1024 || config.port > 65535 ||
-      !isAbsolute(config.nativeDb || '') || !isAbsolute(config.tokenFile || '') ||
+  if (config?.enabled !== true || (real ? !pipe : (!isPrivateTest && !isDesktopSynthetic))) return
+  if (!isAbsolute(config.nativeDb || '') ||
+      (!real && (!Number.isInteger(config.port) || config.port < 1024 || config.port > 65535 ||
+                 !isAbsolute(config.tokenFile || ''))) ||
       typeof config.host !== 'string' || !config.host.trim() ||
       typeof config.account !== 'string' || !config.account.trim()) {
     throw new Error('invalid OpenCode wake bridge configuration')
   }
-  if (isPrivateTest) {
+  if (!real && isPrivateTest) {
     const privateRoot = process.env.TRISESSION_OPENCODE_PRIVATE_ROOT
     if (!privateRoot || !isAbsolute(privateRoot) || !process.env.OPENCODE_DB) {
       throw new Error('private OpenCode fixture not configured')
@@ -85,13 +87,16 @@ export async function startWakeBridge(ctx, options, verifyTarget, signal) {
       throw new Error('OpenCode test bridge database is not the running profile')
     }
   }
-  const tokenPath = relative(await realpath(options.configDir), await realpath(config.tokenFile))
-  if (!tokenPath || isAbsolute(tokenPath) || tokenPath === '..' || tokenPath.startsWith('..' + sep)) {
-    throw new Error('OpenCode wake bridge token must be in the coordinator configuration directory')
+  let authorization
+  if (!real) {
+    const tokenPath = relative(await realpath(options.configDir), await realpath(config.tokenFile))
+    if (!tokenPath || isAbsolute(tokenPath) || tokenPath === '..' || tokenPath.startsWith('..' + sep)) {
+      throw new Error('OpenCode wake bridge token must be in the coordinator configuration directory')
+    }
+    const token = (await readFile(config.tokenFile, 'utf8')).trim()
+    if (!/^[a-fA-F0-9]{64}$/.test(token)) throw new Error('invalid OpenCode wake bridge token')
+    authorization = Buffer.from('Bearer ' + token)
   }
-  const token = (await readFile(config.tokenFile, 'utf8')).trim()
-  if (!/^[a-fA-F0-9]{64}$/.test(token)) throw new Error('invalid OpenCode wake bridge token')
-  const authorization = Buffer.from('Bearer ' + token)
   const identity = { host: config.host, account: config.account, workspace: options.targetDirectory,
     session_id: options.targetSessionId }
   const watch = new AbortController()
@@ -99,6 +104,8 @@ export async function startWakeBridge(ctx, options, verifyTarget, signal) {
   let observing = false
   const sameSession = (event) => event.sessionID === identity.session_id
   const sameBinding = (value) => Object.entries(identity).every(([key, expected]) => value?.[key] === expected)
+  const wakeRpc = (op, payload) => pipe(op, { session_id: identity.session_id,
+    host_version: options.hostVersion, ...payload }, signal)
   async function journal(operation, values) {
     const env = {
       PYTHONPATH: fileURLToPath(new URL('../../../src', import.meta.url)),
@@ -127,7 +134,7 @@ export async function startWakeBridge(ctx, options, verifyTarget, signal) {
     }
     job.saving = true
     try {
-      const proof = {
+      const proof = job.proof ?? {
         state: 'submitted', delivery_id: job.deliveryId, request_sha256: job.fingerprint,
         receipt: { ...job.frozen, persisted: true, command_sha256: job.command_sha256,
           native_message_id: delivered.inbox_id, observed_at: new Date().toISOString() },
@@ -135,10 +142,14 @@ export async function startWakeBridge(ctx, options, verifyTarget, signal) {
           coverage: { baseline_seq: job.baseline, observed_seq: delivered.seq,
             continuous: true, matching_inbox_ids: 1 } },
       }
-      const result = await journal('commit', { record: proof })
-      if (result.status === 'saved') active.delete(job.deliveryId)
+      if (real) job.proof = proof
+      const result = real ? await wakeRpc('opencode_complete_wake', { record: proof })
+        : await journal('commit', { record: proof })
+      if (real ? result.ok && result.state === 'verified' : result.status === 'saved') active.delete(job.deliveryId)
     } catch {
       // Keep the pending reservation if the proof could not be committed.
+    } finally {
+      if (real) job.saving = false
     }
   }
 
@@ -194,6 +205,54 @@ export async function startWakeBridge(ctx, options, verifyTarget, signal) {
     }
   }
   const observer = observe()
+  if (real) {
+    const worker = async () => {
+      while (!signal.aborted) {
+        try {
+          for (const job of active.values()) {
+            if (job.proof && (job.confirmations ?? 0) < 3) {
+              job.confirmations = (job.confirmations ?? 0) + 1
+              await complete(job)
+            }
+          }
+          if (observing && active.size === 0 && await verifyTarget()) {
+            let idle = false
+            try {
+              const limit = AbortSignal.any([signal, AbortSignal.timeout(700)])
+              await ctx.session.wait({ sessionID: identity.session_id }, { signal: limit })
+              idle = !limit.aborted
+            } catch { /* Busy or unavailable is not idle. */ }
+            const health = await wakeRpc('opencode_health', { running: !idle })
+            if (health.ok && idle && observing && await verifyTarget()) {
+              const baseline = await readBaseline(options, signal)
+              const { wake } = await wakeRpc('opencode_take_wake', { baseline })
+              if (wake && wake.frozen && sameBinding(wake.frozen) && wake.baseline === baseline &&
+                  deliveryPattern.test(wake.frozen.delivery_id) && digest(wake.text) === wake.command_sha256 &&
+                  observing && !signal.aborted && await verifyTarget()) {
+                const limit = AbortSignal.any([signal, AbortSignal.timeout(700)])
+                await ctx.session.wait({ sessionID: identity.session_id }, { signal: limit })
+                if (!observing || limit.aborted || signal.aborted) continue
+                const deliveryId = wake.frozen.delivery_id
+                const job = { baseline, deliveryId, fingerprint: wake.command_sha256, frozen: wake.frozen,
+                  command_sha256: wake.command_sha256, enqueues: new Map(), delivered: new Map(),
+                  sequences: new Set() }
+                active.set(deliveryId, job)
+                await ctx.session.prompt({ sessionID: identity.session_id, text: wake.text,
+                  delivery: 'queue', resume: true, metadata: { trisessionDeliveryId: deliveryId } }, { signal })
+              }
+            }
+          }
+        } catch { /* An issued delivery is never retried. */ }
+        try { await delay(750, undefined, { signal }) } catch { break }
+      }
+    }
+    const running = worker()
+    return async () => {
+      watch.abort()
+      await contextHook.dispose()
+      await Promise.allSettled([observer, running])
+    }
+  }
   let dispatching = false
   const server = createServer((req, res) => {
     async function handle() {
