@@ -459,9 +459,22 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
                 or not _SHA256_RE.fullmatch(kimicode_manual["session_sha256"])
                 or kimicode_manual["host_version"] != "1.5.1"):
             return None, "Kimi Code 手动试点登记无效"
+    antigravity_manual = raw.get("antigravity_manual")
+    if "antigravity_manual" in raw:
+        fields = {"key_name", "public_key_hex", "connection_id", "connection_proof", "session_sha256", "host_version"}
+        if (not high_desktop or kimiwork_manual is not None or kimicode_manual is not None or not isinstance(antigravity_manual, dict)
+                or set(antigravity_manual) != fields
+                or not all(isinstance(antigravity_manual[field], str) for field in fields)
+                or not re.fullmatch(r"teamup-antigravity-receipt-[A-Za-z0-9_-]{1,48}", antigravity_manual["key_name"])
+                or not re.fullmatch(r"[0-9a-f]{128}", antigravity_manual["public_key_hex"])
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", antigravity_manual["connection_id"])
+                or not _SHA256_RE.fullmatch(antigravity_manual["connection_proof"])
+                or not _SHA256_RE.fullmatch(antigravity_manual["session_sha256"])
+                or antigravity_manual["host_version"] != "2.35.2.0"):
+            return None, "Antigravity 手动试点登记无效"
     opencode_pilot = raw.get("opencode_pilot")
     if "opencode_pilot" in raw:
-        if (not high_desktop or kimiwork_manual is not None or kimicode_manual is not None
+        if (not high_desktop or kimiwork_manual is not None or kimicode_manual is not None or antigravity_manual is not None
                 or not isinstance(opencode_pilot, dict)
                 or set(opencode_pilot) != {"session_sha256", "host_version"}
                 or not isinstance(opencode_pilot["session_sha256"], str)
@@ -536,6 +549,7 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
         "attempt_worktree": raw.get("attempt_worktree"),
         "kimiwork_manual": kimiwork_manual,
         "kimicode_manual": kimicode_manual,
+        "antigravity_manual": antigravity_manual,
         "opencode_pilot": opencode_pilot,
         "state_root_raw": state_root,
         "state_root": str(Path(os.path.realpath(state_root))),

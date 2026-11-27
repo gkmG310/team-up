@@ -154,7 +154,8 @@ class ApprovalQueue:
         now = time.time()
         for key, intent in list(self.intents.items()):
             if intent.state in ("pending", "approved") and (
-                now >= intent.deadline or (intent.server.endpoint.get("hostType") not in ("kimiwork", "kimicode")
+                now >= intent.deadline or ((intent.server.endpoint.get("hostType") not in ("kimiwork", "kimicode")
+                                               and not getattr(intent.server, "_protected_manual", False))
                                            and now - intent.last_seen > LIVENESS_SECONDS)
             ):
                 intent.state = "expired"
@@ -228,7 +229,7 @@ class ApprovalQueue:
             "claimReceiptId": args.get("claimReceiptId", ""),
             "expiresAt": now + PENDING_SECONDS,
         }
-        if hook_evidence == "registered" and server.endpoint.get("hostType") in ("kimiwork", "kimicode"):
+        if hook_evidence == "registered" and (server.endpoint.get("hostType") in ("kimiwork", "kimicode") or getattr(server, "_protected_manual", False)):
             card["hostCompletion"] = "not_verified"
         card["displayedDigest"] = digest(card)
         intent = Intent(request_id, call_id, server, connection_id, connection_proof,
@@ -349,7 +350,7 @@ class ApprovalQueue:
                         or not re.fullmatch(r"[0-9a-f]{64}", str(receipt["content_sha256"] or ""))):
                     raise denied("approval_receipt_unverified", "交回固定提交或内容摘要与账本不一致")
                 result.update(commit_sha=meta["commit"], content_sha256=receipt["content_sha256"])
-            if not meta and server.endpoint.get("hostType") in ("kimiwork", "kimicode"):
+            if not meta and (server.endpoint.get("hostType") in ("kimiwork", "kimicode") or getattr(server, "_protected_manual", False)):
                 raise denied("approval_receipt_unverified", "业务回执缺少独立工作树关联")
             if kind == "claim" and meta.get("dispatch_mode") == "manual_wake":
                 # This is only a historical/business snapshot. The separate, protected
@@ -499,7 +500,7 @@ class ApprovalQueue:
     def _durable_link(intent: Intent):
         guard = intent.durable_link_guard if intent.tool in WRITE_TOOLS else None
         if guard is None:
-            if intent.tool in WRITE_TOOLS and intent.server.endpoint.get("hostType") in ("kimiwork", "kimicode"):
+            if intent.tool in WRITE_TOOLS and (intent.server.endpoint.get("hostType") in ("kimiwork", "kimicode") or getattr(intent.server, "_protected_manual", False)):
                 raise denied("approval_link_required", "原会话审批必须先持久关联原意图")
             yield
             return

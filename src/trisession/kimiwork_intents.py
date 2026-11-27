@@ -112,6 +112,11 @@ class IntentLedger:
                 columns = db.execute(f"PRAGMA table_info({table})").fetchall()
                 if not any(column[1] == "hook_evidence" for column in columns):
                     db.execute(f"ALTER TABLE {table} ADD COLUMN hook_evidence TEXT")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(kwi_pre)")}
+            for column in ("link_sha", "linked_intent"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE kwi_pre ADD COLUMN {column} TEXT")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS kwi_pre_link_sha ON kwi_pre(link_sha)")
             db.commit()
 
     @contextmanager
@@ -213,10 +218,13 @@ class IntentLedger:
         return "host_completed"
 
     def record_pre(self, binding: Binding, call_id: str, tool: str, args: dict, *,
-                   completed_at: float | None = None, deadline: float | None = None):
+                   completed_at: float | None = None, deadline: float | None = None,
+                   link_sha: str | None = None):
         """Register the trusted hook payload, or require host completion in strict mode."""
         self._call_id(call_id)
         _, args_sha = _arguments(tool, args)
+        if link_sha is not None and (binding.endpoint != "antigravity" or not _HEX.fullmatch(link_sha)):
+            raise IntentError("native_link_invalid")
         with self._tx() as db:
             self._binding(db, binding)
             now = self.clock()
@@ -224,12 +232,12 @@ class IntentLedger:
             seq = self._sequence(db)
             try:
                 db.execute("INSERT INTO kwi_pre "
-                           "(endpoint,call_id,epoch,tool,args_sha,seq,expires,state,hook_evidence) VALUES (?,?,?,?,?,?,?,'pre_registered',?)",
-                           (binding.endpoint, call_id, binding.epoch, tool, args_sha, seq, now + 60, evidence))
+                           "(endpoint,call_id,epoch,tool,args_sha,seq,expires,state,hook_evidence,link_sha) VALUES (?,?,?,?,?,?,?,'pre_registered',?,?)",
+                           (binding.endpoint, call_id, binding.epoch, tool, args_sha, seq, now + 60, evidence, link_sha))
             except sqlite3.IntegrityError as error:
                 raise IntentError("native_call_replayed") from error
 
-    def receive(self, endpoint: str, tool: str, args: dict) -> dict:
+    def receive(self, endpoint: str, tool: str, args: dict, *, link_sha: str | None = None) -> dict:
         """Handle a shared MCP request without looking up or consuming a pre-proof."""
         packed, args_sha = _arguments(tool, args)
         with self._tx() as db:
@@ -237,6 +245,16 @@ class IntentLedger:
             if not binding:
                 raise IntentError("endpoint_unregistered")
             now = self.clock()
+            pre = None
+            if endpoint == "antigravity":
+                pre = db.execute("SELECT * FROM kwi_pre WHERE endpoint=? AND link_sha=?",
+                                 (endpoint, link_sha)).fetchone() if link_sha else None
+                if (pre is None or pre["linked_intent"] is not None or pre["expires"] <= now
+                        or tuple(pre[k] for k in ("epoch", "tool", "args_sha", "state")) !=
+                        (binding[0], tool, args_sha, "pre_registered")):
+                    raise IntentError("native_link_unverified")
+            elif link_sha is not None:
+                raise IntentError("native_link_invalid")
             # Retain the ID tombstone, discard raw arguments of abandoned MCP responses.
             db.execute("UPDATE kwi_intent SET state='expired', args='{}' WHERE endpoint=? "
                        "AND state='received_unverified' AND expires<=?", (endpoint, now))
@@ -251,33 +269,51 @@ class IntentLedger:
             db.execute("INSERT INTO kwi_intent (id,endpoint,epoch,tool,args,args_sha,seq,expires,state) "
                        "VALUES (?,?,?,?,?,?,?,?,'received_unverified')",
                        (ident, endpoint, binding[0], tool, packed, args_sha, seq, now + 10))
+            if pre is not None:
+                db.execute("UPDATE kwi_pre SET linked_intent=? WHERE endpoint=? AND call_id=?",
+                           (ident, endpoint, pre["call_id"]))
         return {"intent_id": ident, "status": "intent_received_pending_verification",
                 "tool": tool, "args_sha256": args_sha,
                 "next_action": "Call trisession_get_intent_result with this intent_id."}
 
     def record_post(self, binding: Binding, call_id: str, tool: str, args: dict,
-                    tool_output: str, *, completed_at: float | None = None,
-                    deadline: float | None = None) -> dict:
+                    tool_output: str | None, *, completed_at: float | None = None,
+                    deadline: float | None = None, link_sha: str | None = None) -> dict:
         """Return an internal ticket for the approval UI. The hook receives only an ACK."""
         self._call_id(call_id)
         _, args_sha = _arguments(tool, args)
-        try:
-            if not isinstance(tool_output, str) or len(tool_output.encode("utf-8")) >= 512:
-                raise ValueError("invalid response length")
-            bridge_result = json.loads(tool_output, object_pairs_hook=_unique_json)
-            if not isinstance(bridge_result, dict):
-                raise ValueError("invalid response structure")
-        except (UnicodeError, ValueError) as error:
-            raise IntentError("intent_response_invalid") from error
-        expected = {"intent_id": bridge_result.get("intent_id"),
-                    "status": "intent_received_pending_verification", "tool": tool, "args_sha256": args_sha,
-                    "next_action": "Call trisession_get_intent_result with this intent_id."}
-        if bridge_result != expected:
-            raise IntentError("intent_response_mismatch")
+        if binding.endpoint == "antigravity":
+            if tool_output is not None or not isinstance(link_sha, str) or not _HEX.fullmatch(link_sha):
+                raise IntentError("native_link_invalid")
+        elif link_sha is not None:
+            raise IntentError("native_link_invalid")
+        else:
+            try:
+                if not isinstance(tool_output, str) or len(tool_output.encode("utf-8")) >= 512:
+                    raise ValueError("invalid response length")
+                bridge_result = json.loads(tool_output, object_pairs_hook=_unique_json)
+                if not isinstance(bridge_result, dict):
+                    raise ValueError("invalid response structure")
+            except (UnicodeError, ValueError) as error:
+                raise IntentError("intent_response_invalid") from error
+            expected = {"intent_id": bridge_result.get("intent_id"),
+                        "status": "intent_received_pending_verification", "tool": tool, "args_sha256": args_sha,
+                        "next_action": "Call trisession_get_intent_result with this intent_id."}
+            if bridge_result != expected:
+                raise IntentError("intent_response_mismatch")
         missing = False
         with self._tx() as db:
             self._binding(db, binding)
-            row = self._intent(db, expected["intent_id"])
+            if binding.endpoint == "antigravity":
+                link = db.execute("SELECT linked_intent FROM kwi_pre WHERE endpoint=? AND call_id=? "
+                                  "AND link_sha=? AND epoch=? AND tool=? AND args_sha=?",
+                                  (binding.endpoint, call_id, link_sha, binding.epoch, tool, args_sha)).fetchone()
+                if not link or not link[0]:
+                    raise IntentError("native_link_unverified")
+                ident = link[0]
+            else:
+                ident = expected["intent_id"]
+            row = self._intent(db, ident)
             now = self.clock()
             evidence = self._hook_evidence(now, completed_at, deadline, "post")
             if (row["endpoint"], row["epoch"], row["tool"], row["args_sha"]) != (

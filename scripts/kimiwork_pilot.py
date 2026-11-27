@@ -18,6 +18,7 @@ sys.path.insert(0, str(PACKAGE / "src"))
 
 from trisession import cli
 from trisession.adapters import build_registry
+from trisession.antigravity_bridge import PLUGIN as ANTIGRAVITY_PLUGIN, write_plugin
 from trisession.admin_auth import call_admin_pipe, get_current_windows_token_identity, sign_operation_grant
 from trisession.attempt_worktree import _git, _git_binary
 from trisession.core import Service
@@ -30,6 +31,11 @@ HOST_VERSION = "3.2.29.38"
 SESSION_SHA = "8d4c0d19b0a113aa2909af15c5d107392890afcbed86391ad2d4de9942ce6f8c"
 KIMI_CODE_VERSION = "1.5.1"
 KIMI_CODE_SESSION_SHA = "81c76e964ac646ab7e79f5a27fbd14b094e99e79693a23d8bf72b641830f851c"
+
+
+ANTIGRAVITY_VERSION = "2.35.2.0"
+ANTIGRAVITY_SESSION_SHA = "bf3974950cd0e084f71a815165d5d4f95d40d9e656fb7f73a227cdc558d58aa5"
+ANTIGRAVITY_TITLE = "\u6d4b\u8bd5\u4f1a\u8bdd"
 
 
 def read(path):
@@ -62,6 +68,21 @@ def target(path):
                 or Path(native["cwd"]) != Path(value["workspace"])):
             raise ValueError("Kimi Code native metadata changed")
         return value
+    if isinstance(value, dict) and value.get("hostVersion") == ANTIGRAVITY_VERSION:
+        if (set(value) != {"sessionId", "workspace", "account", "hostVersion"}
+                or not isinstance(value["sessionId"], str) or value["workspace"] != ""
+                or value["account"] != "local-desktop"
+                or sha256(value["sessionId"].encode()).hexdigest() != ANTIGRAVITY_SESSION_SHA):
+            raise ValueError("Antigravity session metadata did not match the verified target")
+        profile = Path.home() / ".gemini/antigravity"
+        uri = (profile / "conversation_summaries.db").resolve(strict=True).as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            rows = db.execute("SELECT conversation_id,workspace_uris,status,not_fully_idle,killed "
+                              "FROM conversation_summaries WHERE title=?", (ANTIGRAVITY_TITLE,)).fetchall()
+        if (len(rows) != 1 or rows[0][0] != value["sessionId"] or json.loads(rows[0][1] or "[]") != []
+                or rows[0][2:] != ("CASCADE_RUN_STATUS_IDLE", 0, 0)):
+            raise ValueError("Antigravity old session must remain uniquely identified and idle")
+        return value
     fields = ("sessionId", "workspace", "account", "hostVersion")
     if (not isinstance(value, dict) or set(value) != set(fields)
             or any(not isinstance(value[field], str) or not value[field].strip() for field in fields)
@@ -77,6 +98,8 @@ def pilot_market(tag, short="kw"):
 
 
 def pilot_identity(version):
+    if version == ANTIGRAVITY_VERSION:
+        return "antigravity", "ag", "Antigravity", "antigravity-desktop"
     if version == KIMI_CODE_VERSION:
         return "kimicode", "kc", "Kimi Code", "kimi-code-desktop"
     if version != HOST_VERSION:
@@ -108,17 +131,27 @@ def prepare(root, public, metadata, tag, service_sid, desktop_sid, desktop_sessi
     }
     if host == "kimicode":
         deployment[host + "_manual"].update(session_sha256=KIMI_CODE_SESSION_SHA, host_version=KIMI_CODE_VERSION)
+    elif host == "antigravity":
+        deployment[host + "_manual"].update(session_sha256=ANTIGRAVITY_SESSION_SHA, host_version=ANTIGRAVITY_VERSION)
     proof = state / "proofs.sqlite3"
     proof.touch(exist_ok=False)
     write(config / "mcp" / (host + ".json"), {
         "endpointId": host, "hostType": host, "sessionKey": host,
         "sessionId": info["sessionId"], "host": native, "account": info["account"],
-        "workspace": info["workspace"], "allowedClientSids": [desktop_sid],
+        "workspace": str(public) if host == "antigravity" else info["workspace"], "allowedClientSids": [desktop_sid],
         "roots": [str(root / "attempts")], "proofDb": str(proof),
     })
     write(config / "deployment.json", deployment)
     write(public / "coordinator-client.json", descriptor)
     client = public / "client"
+    if host == "antigravity":
+        plugin_dir = public / "pilot-plugin" / ANTIGRAVITY_PLUGIN
+        plugin_dir.parent.mkdir()
+        write_plugin(plugin_dir, client, client / "runtime/python.exe", pipes, service_sid)
+        with zipfile.ZipFile(public / "teamup-ag-r9.zip", "x", zipfile.ZIP_DEFLATED) as plugin:
+            for file in sorted(plugin_dir.iterdir()):
+                plugin.write(file, str(file.relative_to(plugin_dir.parent)))
+        return
     manifest = plugin_manifest(client, client / "runtime/python.exe", pipes, service_sid,
                                market=pilot_market(tag) if host == "kimiwork" else None, host=host)
     plugin_dir = public / "pilot-plugin"
@@ -271,20 +304,21 @@ def verify(public, close, envelope):
     print(json.dumps({"ok": True, "taskId": ready["taskId"], "commit": closed["commit"]}))
 
 
-def code_pilot_evidence(root):
+def code_pilot_evidence(root, host="kimicode"):
+    session_sha = ANTIGRAVITY_SESSION_SHA if host == "antigravity" else KIMI_CODE_SESSION_SHA
     ready = read(root / "diagnostics/ready.json")
     task = ready["taskId"]
     signed = []
-    path = root / "state/kimicode-intents.sqlite"
+    path = root / "state" / (host + "-intents.sqlite")
     if path.is_file():
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             signed = [json.loads(r[0]) for r in db.execute("SELECT terminal FROM kwi_intent "
-                                   "WHERE endpoint='kimicode' AND state='executed' AND attempt=1")]
+                                   "WHERE endpoint=? AND state='executed' AND attempt=1", (host,))]
     with closing(sqlite3.connect((root / "state/real/hub.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
-        attempt, = db.execute("SELECT * FROM attempts WHERE task_id=? AND role='kimicode'", (task,)).fetchall()
-        business = db.execute("SELECT kind,receipt_id,content_sha256 FROM receipts WHERE task_id=? AND role='kimicode' "
-                              "AND attempt_no='1' AND state='accepted' AND kind IN ('claim','handback')", (task,)).fetchall()
+        attempt, = db.execute("SELECT * FROM attempts WHERE task_id=? AND role=?", (task, host)).fetchall()
+        business = db.execute("SELECT kind,receipt_id,content_sha256 FROM receipts WHERE task_id=? AND role=? "
+                              "AND attempt_no='1' AND state='accepted' AND kind IN ('claim','handback')", (task, host)).fetchall()
     counts = {kind: sum(row["kind"] == kind for row in business) for kind in ("claim", "handback")}
     report = {"taskId": task, "state": attempt["state"], "attempt": int(attempt["attempt_no"]),
               "receiptCounts": counts, "signedTools": []}
@@ -296,9 +330,9 @@ def code_pilot_evidence(root):
     report["humanApprovalsUsed"] = len(used)
     for envelope in signed:
         receipt = envelope["receipt"]
-        if (receipt["task_id"] != task or receipt["endpoint"] != "kimicode" or receipt["attempt_id"] != 1
+        if (receipt["task_id"] != task or receipt["endpoint"] != host or receipt["attempt_id"] != 1
                 or receipt["binding_epoch"] != int(attempt["binding_generation"])
-                or receipt["session_digest"] != KIMI_CODE_SESSION_SHA or receipt["decision"] != "executed"
+                or receipt["session_digest"] != session_sha or receipt["decision"] != "executed"
                 or not verify_receipt(ready["publicKey"], receipt_bytes(receipt), envelope["signature"])):
             raise ValueError("Original Kimi Code signed receipt is invalid")
         tool = receipt["tool_name"]
@@ -316,15 +350,15 @@ def code_pilot_evidence(root):
         else:
             raise ValueError("Original Kimi Code signed receipt does not match the accepted business receipt")
         authority = (tool, receipt["approval_request_id"], business_id, receipt["args_sha256"], receipt["tool_call_id"],
-                     KIMI_CODE_SESSION_SHA[:12], str(receipt["binding_epoch"]), "human_confirmed")
+                     session_sha[:12], str(receipt["binding_epoch"]), "human_confirmed")
         if used.count(authority) != 1:
             raise ValueError("Original Kimi Code signed receipt is missing its consumed human approval")
         report["signedTools"].append(tool)
     return report, attempt
 
 
-def observe_code(root, public, destination):
-    report, _ = code_pilot_evidence(root)
+def observe_code(root, public, destination, host="kimicode"):
+    report, _ = code_pilot_evidence(root, host)
     desc = read(public / "coordinator-client.json")
     try:
         pending = call_admin_pipe(desc["coordinator_pipe"], {"op": "approval_pending"}, timeout_sec=1,
@@ -333,13 +367,13 @@ def observe_code(root, public, destination):
         pending = {"ok": False}
     report["approvalReadback"] = pending.get("ok") is True
     items = [card for card in pending.get("requests", [])
-             if report["approvalReadback"] and card["endpoint"] == "kimicode" and card["taskId"] == report["taskId"]]
+             if report["approvalReadback"] and card["endpoint"] == host and card["taskId"] == report["taskId"]]
     report["approvalTools"] = [card["tool"] for card in items]
     write(destination, report)
 
 
-def export_code(root, destination):
-    report, attempt = code_pilot_evidence(root)
+def export_code(root, destination, host="kimicode"):
+    report, attempt = code_pilot_evidence(root, host)
     closed = read(root / "diagnostics/close.json")
     report["writeAccessRevoked"] = closed["writeAccessRevoked"]
     if closed["state"] == "handed_back" and report.get("commit") == closed["commit"]:
@@ -380,8 +414,8 @@ if __name__ == "__main__":
     elif mode == "verify":
         verify(*(Path(value) for value in args))
     elif mode == "observe-code":
-        observe_code(*(Path(value) for value in args))
+        observe_code(*(Path(value) for value in args[:3]), *args[3:])
     elif mode == "export-code":
-        export_code(*(Path(value) for value in args))
+        export_code(*(Path(value) for value in args[:2]), *args[2:])
     else:
         raise SystemExit("Unknown pilot mode")

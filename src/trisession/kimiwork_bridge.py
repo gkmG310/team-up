@@ -172,8 +172,15 @@ class SharedMcp:
     """The shared stdio path has no receipt reader or approval methods."""
     tools = [*TOOLS_BY_NAME.values(), RECEIPT_SPEC]
 
-    def __init__(self, request):
+    def __init__(self, request, *, linked=False):
         self.request = request
+        self.linked = linked
+        if linked:
+            self.tools = [
+                {**tool, "inputSchema": {**tool["inputSchema"], "properties": {
+                    **tool["inputSchema"]["properties"], "teamup_native_link": {"type": "string"},
+                }}} if tool["name"] in WRITE_TOOLS else tool for tool in self.tools
+            ]
 
     def observe(self, _method):
         pass
@@ -187,9 +194,17 @@ class SharedMcp:
         elif name in WRITE_TOOLS:
             result = FALLBACK
             try:
-                _, args_hash = _arguments(name, arguments)
-                outcome = self.request({"op": "kimiwork_stage", "tool_name": name,
-                                        "tool_args": arguments})
+                wire = {"op": "kimiwork_stage", "tool_name": name, "tool_args": arguments}
+                if self.linked:
+                    if not isinstance(arguments, dict):
+                        raise ValueError("invalid arguments")
+                    business_args = dict(arguments)
+                    link = business_args.pop("teamup_native_link", None)
+                    if not isinstance(link, str) or not re.fullmatch(r"[a-f0-9]{64}", link):
+                        raise ValueError("native link required")
+                    wire.update(tool_args=business_args, native_link=link)
+                _, args_hash = _arguments(name, wire["tool_args"])
+                outcome = self.request(wire)
                 staged = outcome.get("intent") if outcome.get("ok") is True else None
                 ident = staged.get("intent_id") if isinstance(staged, dict) else None
                 if isinstance(ident, str) and re.fullmatch(r"[0-9a-f]{64}", ident):

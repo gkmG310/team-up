@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 
 from .admin_auth import get_current_windows_token_identity, verify_medium_dsh_layout, verify_protected_path
@@ -24,7 +25,10 @@ class KimiWorkCoordinator:
 
     def __init__(self, service, deployment):
         self.service = service
-        self.endpoint_id = "kimicode" if deployment.get("kimicode_manual") is not None else "kimiwork"
+        hosts = [host for host in ("kimiwork", "kimicode", "antigravity") if deployment.get(host + "_manual") is not None]
+        if len(hosts) != 1:
+            raise PermissionError("Exactly one pilot host is required")
+        self.endpoint_id, = hosts
         self.config_key = self.endpoint_id + "_manual"
         self.config = dict(deployment[self.config_key])
         self.service_sid = deployment["service_sid"]
@@ -61,7 +65,8 @@ class KimiWorkCoordinator:
     def matches_deployment(self, deployment):
         return (deployment.get("service_sid") == self.service_sid
                 and deployment.get(self.config_key) == self.config
-                and deployment.get("kimiwork_manual" if self.endpoint_id == "kimicode" else "kimicode_manual") is None)
+                and all(deployment.get(host + "_manual") is None for host in ("kimiwork", "kimicode", "antigravity")
+                        if host != self.endpoint_id))
 
     def server(self, caller, *, setup=False):
         if setup and caller is None:
@@ -72,9 +77,9 @@ class KimiWorkCoordinator:
         )
         if server.endpoint.get("hostType") != self.endpoint_id:
             raise IntentError("binding_unverified")
-        if self.endpoint_id == "kimicode":
+        if self.endpoint_id in ("kimicode", "antigravity"):
             binding = self.service._mcp_binding(server.endpoint)
-            if (binding.get("harness") != self.endpoint_id or binding.get("host") != "kimi-code-desktop"
+            if (binding.get("harness") != self.endpoint_id or binding.get("host") != ("antigravity-desktop" if self.endpoint_id == "antigravity" else "kimi-code-desktop")
                     or binding.get("host_version") != self.config["host_version"]
                     or hashlib.sha256(binding["session_id"].encode("utf-8")).hexdigest() != self.config["session_sha256"]):
                 raise IntentError("binding_unverified")
@@ -126,7 +131,14 @@ class KimiWorkCoordinator:
             fields.update(("session_id", "host_call_id"))
             if self.endpoint_id == "kimicode":
                 fields.add("host_cwd")
-        if op == "kimiwork_post":
+        antigravity = self.endpoint_id == "antigravity"
+        if antigravity and op != "kimiwork_stage":
+            fields.add("host_workspace_count")
+            if type(req.get("host_workspace_count")) is not int or req["host_workspace_count"] != 0:
+                return {"ok": False, "code": "receipt_scope_unverified"}
+        if antigravity and op in ("kimiwork_stage", "kimiwork_post"):
+            fields.add("native_link")
+        elif op == "kimiwork_post":
             fields.add("tool_output")
         if set(req) != fields or not isinstance(req["tool_args"], dict):
             return {"ok": False, "code": "kimiwork_bad_request"}
@@ -154,14 +166,25 @@ class KimiWorkCoordinator:
                 if op == "kimiwork_receipt":
                     return {"ok": True, "hook": veto(self._receipt(server, binding, args))}
                 server._check_schema(tool, args)
+                link_sha = None
+                if "native_link" in fields:
+                    link = req["native_link"]
+                    if not isinstance(link, str) or not re.fullmatch(r"[a-f0-9]{64}", link):
+                        raise IntentError("native_link_invalid")
+                    link_sha = hashlib.sha256(link.encode("ascii")).hexdigest()
                 if op == "kimiwork_stage":
                     self._attempt(server, tool, args)
-                    return {"ok": True, "intent": self.ledger.receive(self.endpoint_id, tool, args)}
+                    return {"ok": True, "intent": self.ledger.receive(self.endpoint_id, tool, args, link_sha=link_sha)}
                 if op == "kimiwork_pre":
                     self._attempt(server, tool, args)
+                    if antigravity:
+                        link = secrets.token_hex(32)
+                        self.ledger.record_pre(binding, call_id, tool, args,
+                                               link_sha=hashlib.sha256(link.encode("ascii")).hexdigest())
+                        return {"ok": True, "native_link": link}
                     self.ledger.record_pre(binding, call_id, tool, args)
                 elif op == "kimiwork_post":
-                    ticket = self.ledger.record_post(binding, call_id, tool, args, req["tool_output"])
+                    ticket = self.ledger.record_post(binding, call_id, tool, args, req.get("tool_output"), link_sha=link_sha)
                     self._register_initial_connection(server)
                     card = self.queue.request(
                         server, tool=tool, args=args, call_id=call_id,

@@ -105,7 +105,7 @@ class ToolServer:
             raise EndpointError("bad_mode", "适配器模式只能是 synthetic/native")
         if source == "real" and mode == "synthetic":
             raise EndpointError("bad_source_mode", "真实来源不能配 synthetic 适配器")
-        isolated_manual = (endpoint_id in ("kimiwork", "kimicode") and _coordinator_service is not None
+        isolated_manual = (endpoint_id in ("kimiwork", "kimicode", "antigravity") and _coordinator_service is not None
                            and _kimiwork_runtime is not None
                            and _coordinator_service._kimiwork_runtime is _kimiwork_runtime
                            and endpoint_id == _coordinator_service._manual_hook_endpoint())
@@ -646,6 +646,12 @@ class ToolServer:
                     dep, _ = self.service._load_deployment()
                     if dep and dep.get("kimicode_manual") is not None:
                         raise EndpointError("approval_unavailable", "Kimi Code 写操作必须经受保护的原会话审批")
+                if (name in ("trisession_claim_task", "trisession_submit_result")
+                        and "antigravity" in (binding.get("harness"), self.endpoint.get("hostType"))):
+                    dep, _ = self.service._load_deployment()
+                    if dep and dep.get("antigravity_manual") is not None and (
+                            not self._protected_manual or not approval_request_id):
+                        raise EndpointError("approval_required", "Antigravity requires protected hook approval")
             if name == "trisession_submit_result":
                 self._check_roots(arguments)
             expected_gen, consume_cb, consume_state = self._prepare_per_call_proof(

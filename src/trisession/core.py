@@ -2180,7 +2180,7 @@ class Service:
                     if op == "approval_pending":
                         return queue.pending()
                     intent = queue.intents.get(req["request_id"])
-                    if intent is not None and intent.server.endpoint_id in ("kimiwork", "kimicode"):
+                    if intent is not None and intent.server.endpoint_id in ("kimiwork", "kimicode", self._manual_hook_endpoint()):
                         if intent.server.endpoint_id != self._manual_hook_endpoint():
                             raise denied("approval_endpoint_disabled", "原会话钩子受保护端点未启用")
                         return self._kimiwork_runtime.decide(req, intent)

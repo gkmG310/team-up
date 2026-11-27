@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Target,
     [Parameter(Mandatory)][string]$Bundle,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ManifestSha256,
-    [ValidateSet('KimiWork','KimiCode')][string]$PilotHost = 'KimiWork',
+    [ValidateSet('KimiWork','KimiCode','Antigravity')][string]$PilotHost = 'KimiWork',
     [string]$RuntimeArchive = 'C:\ProgramData\TeamUpR9Pilot-7e8d3a41\runtime.zip'
 )
 $ErrorActionPreference = 'Stop'
@@ -22,7 +22,8 @@ if ((Get-Item -LiteralPath $data -Force).Attributes -band [IO.FileAttributes]::R
     throw 'ProgramData must not be a reparse point.'
 }
 $codePilot = $PilotHost -eq 'KimiCode'
-$short = if ($codePilot) {'kc'} else {'kw'}
+$agPilot = $PilotHost -eq 'Antigravity'
+$short = if ($agPilot) {'ag'} elseif ($codePilot) {'kc'} else {'kw'}
 $role = $PilotHost.ToLowerInvariant()
 $root = Join-Path $data ("TeamUpR9" + $PilotHost + '-' + $Tag)
 $public = Join-Path $data ("TeamUpR9" + $PilotHost + 'Public-' + $Tag)
@@ -87,7 +88,7 @@ function Expand-PinnedPython([string]$Archive, [string]$Destination) {
 }
 
 function Assert-KimiBaseline($HostPins, [int]$SessionId) {
-    $processName = if ($codePilot) {'Kimi Code'} else {'Kimi'}
+    $processName = if ($agPilot) {'Antigravity'} elseif ($codePilot) {'Kimi Code'} else {'Kimi'}
     $main = @(Get-Process -Name $processName -ErrorAction SilentlyContinue | Where-Object {
         $_.SessionId -eq $SessionId -and $_.MainWindowHandle -ne 0
     })
@@ -96,7 +97,8 @@ function Assert-KimiBaseline($HostPins, [int]$SessionId) {
         throw 'The visible app process does not match the enrolled pilot desktop.'
     }
     $files = @($HostPins.exe, $HostPins.asar)
-    if (-not $codePilot) {$files += $HostPins.kernel}
+    if ($agPilot) {$files += $HostPins.languageServer}
+    elseif (-not $codePilot) {$files += $HostPins.kernel}
     foreach ($file in $files) {
         if ($file.sha256 -notmatch '^[a-fA-F0-9]{64}$' -or
             (Get-FileHash -LiteralPath $file.path).Hash -ne $file.sha256) {
@@ -117,7 +119,7 @@ $pins = [Text.Encoding]::UTF8.GetString($manifestBytes) | ConvertFrom-Json
 if ($pins.desktopSid -ne $desktopSid -or $pins.desktopSession -ne $desktopSession -or $pins.tag -ne $Tag) {
     throw 'The elevation identity, Windows session or pilot tag does not match the manifest.'
 }
-$hostPins = if ($codePilot) {$pins.kimiCode} else {$pins.kimiWork}
+$hostPins = if ($agPilot) {$pins.antigravity} elseif ($codePilot) {$pins.kimiCode} else {$pins.kimiWork}
 Assert-KimiBaseline $hostPins $desktopSession
 PilotDirectory $root
 [IO.File]::WriteAllBytes((Join-Path $root 'manifest.json'), $manifestBytes)
@@ -136,7 +138,7 @@ Expand-PinnedPython $runtime $approval
 $python = Join-Path $approval 'runtime\python.exe'
 $helper = Join-Path $approval 'scripts/kimiwork_pilot.py'
 $metadata = Join-Path $root 'target.json'
-if ($codePilot) { Copy-Pinned $Target $metadata $pins.files.'target.json' }
+if ($codePilot -or $agPilot) { Copy-Pinned $Target $metadata $pins.files.'target.json' }
 else { Copy-Item -LiteralPath $Target -Destination $metadata }
 Invoke-PilotPython @($helper, 'target', $metadata)
 $hostVersion = (Get-Content -LiteralPath $metadata -Raw -Encoding UTF8 | ConvertFrom-Json).hostVersion
@@ -206,15 +208,16 @@ try {
     Invoke-PilotPython @($helper, 'ready', $public)
     $ready = Get-Content -LiteralPath (Join-Path $root 'diagnostics\ready.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $ready | Add-Member -NotePropertyName plugin -NotePropertyValue (Join-Path $public ('teamup-' + $short + '-r9.zip'))
-    $ready | Add-Member -NotePropertyName pluginDirectory -NotePropertyValue (Join-Path $public 'pilot-plugin')
+    $pluginFolder = if ($agPilot) {'pilot-plugin\teamupagr9pilot'} else {'pilot-plugin'}
+    $ready | Add-Member -NotePropertyName pluginDirectory -NotePropertyValue (Join-Path $public $pluginFolder)
     [IO.File]::WriteAllText((Join-Path $public 'pilot-ready.json'), ($ready | ConvertTo-Json))
     $ready
     $deadline = [DateTime]::UtcNow.AddMinutes(25)
     while (-not $service.HasExited -and -not $window.HasExited -and [DateTime]::UtcNow -lt $deadline) {
-        if ($codePilot) {
+        if ($codePilot -or $agPilot) {
             $status = Join-Path $Bundle 'status.json'
             try {
-                Invoke-PilotPython @($helper,'observe-code',$root,$public,$status)
+                Invoke-PilotPython @($helper,'observe-code',$root,$public,$status,$role)
                 $observed = Get-Content -LiteralPath $status -Raw -Encoding UTF8 | ConvertFrom-Json
                 if ($observed.state -eq 'handed_back' -and $observed.signedTools.Count -eq 2 -and
                     (Test-Path -LiteralPath (Join-Path $Bundle 'finish-signal'))) { break }
@@ -235,8 +238,8 @@ try {
         }
         if (Test-Path -LiteralPath (Join-Path $root 'diagnostics\ready.json')) {
             Invoke-PilotPython @($helper, 'stop', $root, $role)
-            if ($codePilot) {
-                Invoke-PilotPython @($helper,'export-code',$root,(Join-Path $Bundle 'final-evidence.json'))
+            if ($codePilot -or $agPilot) {
+                Invoke-PilotPython @($helper,'export-code',$root,(Join-Path $Bundle 'final-evidence.json'),$role)
             }
         }
     } finally {
@@ -248,11 +251,11 @@ try {
     }
 }
 
-if ($codePilot) {
+if ($codePilot -or $agPilot) {
     $proof = Get-Content -LiteralPath (Join-Path $Bundle 'final-evidence.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($proof.state -ne 'handed_back' -or $proof.signedTools.Count -ne 2 -or $proof.humanApprovalsUsed -ne 2 -or
         $proof.receiptCounts.claim -ne 1 -or $proof.receiptCounts.handback -ne 1 -or
         -not $proof.writeAccessRevoked -or -not $proof.artifactSha256 -or $proof.attempt -ne 1) {
-        throw 'Kimi Code pilot closed with incomplete proof.'
+        throw 'The desktop pilot closed with incomplete proof.'
     }
 }
