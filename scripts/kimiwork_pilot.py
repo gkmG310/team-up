@@ -28,6 +28,8 @@ from trisession.worktree_acl import WindowsWorktreeAcl
 
 HOST_VERSION = "3.2.29.38"
 SESSION_SHA = "8d4c0d19b0a113aa2909af15c5d107392890afcbed86391ad2d4de9942ce6f8c"
+KIMI_CODE_VERSION = "1.5.1"
+KIMI_CODE_SESSION_SHA = "81c76e964ac646ab7e79f5a27fbd14b094e99e79693a23d8bf72b641830f851c"
 
 
 def read(path):
@@ -40,6 +42,26 @@ def write(path, value):
 
 def target(path):
     value = read(path)
+    if isinstance(value, dict) and value.get("hostVersion") == KIMI_CODE_VERSION:
+        expected = {"sessionId", "workspace", "account", "hostVersion", "profile"}
+        if (set(value) != expected or not all(isinstance(v, str) and v for v in value.values())
+                or sha256(value["sessionId"].encode("utf-8")).hexdigest() != KIMI_CODE_SESSION_SHA
+                or value["account"] != "local-desktop" or not Path(value["workspace"]).is_absolute()):
+            raise ValueError("Original Kimi Code session metadata did not match the verified target")
+        profile = Path(value["profile"]).resolve(strict=True)
+        if profile != (Path.home() / ".kimi-code").resolve(strict=True):
+            raise ValueError("Kimi Code profile is not the current interactive user")
+        with (profile / "session_index.jsonl").open(encoding="utf-8") as index:
+            session, = [row for line in index if (row := json.loads(line)).get("sessionId") == value["sessionId"]
+                        and not row.get("deleted")]
+        folder = (profile / session["sessionDir"]).resolve(strict=True)
+        if not folder.is_relative_to(profile / "sessions") or Path(session["workDir"]) != Path(value["workspace"]):
+            raise ValueError("Kimi Code session index changed")
+        native = read(folder / "state.json")
+        if (native["id"] != value["sessionId"] or native["title"] != "\u4f60\u662f\u8c01" or native.get("archived")
+                or Path(native["cwd"]) != Path(value["workspace"])):
+            raise ValueError("Kimi Code native metadata changed")
+        return value
     fields = ("sessionId", "workspace", "account", "hostVersion")
     if (not isinstance(value, dict) or set(value) != set(fields)
             or any(not isinstance(value[field], str) or not value[field].strip() for field in fields)
@@ -50,36 +72,47 @@ def target(path):
     return value
 
 
-def pilot_market(tag):
-    return "teamup-kw-r9-" + tag
+def pilot_market(tag, short="kw"):
+    return f"teamup-{short}-r9-{tag}"
+
+
+def pilot_identity(version):
+    if version == KIMI_CODE_VERSION:
+        return "kimicode", "kc", "Kimi Code", "kimi-code-desktop"
+    if version != HOST_VERSION:
+        raise ValueError("Unsupported pinned Kimi desktop version")
+    return "kimiwork", "kw", "Kimi Work", "kimi-work-desktop"
 
 
 def prepare(root, public, metadata, tag, service_sid, desktop_sid, desktop_session, key, public_key):
     info = target(metadata)
+    host, short, label, native = pilot_identity(info["hostVersion"])
     state, config = root / "state", root / "private"
-    pipes = "teamup-r9-kw-" + tag
-    descriptor = {"deployment_id": "r9-kw-" + tag, "coordinator_pipe": r"\\.\pipe" + "\\" + pipes,
+    pipes = f"teamup-r9-{short}-{tag}"
+    descriptor = {"deployment_id": f"r9-{short}-{tag}", "coordinator_pipe": r"\\.\pipe" + "\\" + pipes,
                   "service_sid": service_sid, "service_sid_mode": "token_user", "pipe_io_timeout_sec": 5.0}
     secret = secrets.token_hex(32)
     deployment = {
-        **descriptor, "ledger_instance_id": "LEDGER-R9-KW-" + tag, "state_root": str(state),
+        **descriptor, "ledger_instance_id": f"LEDGER-R9-{short.upper()}-{tag}", "state_root": str(state),
         "protected_config_root": str(config), "protected_config_owner_sids": ["S-1-5-32-544"],
         "allowed_admin_sids": ["S-1-5-18"], "allowed_mcp_client_sids": [desktop_sid],
         "dsh_medium_client_sid": desktop_sid, "dsh_windows_session_id": int(desktop_session),
         "approval_client_sid": desktop_sid, "approval_desktop_mode": "same_desktop_high",
-        "trusted_issuers": {"kw-pilot": {"allowed_roles": ["codex"], "key_material": secret,
+        "trusted_issuers": {short + "-pilot": {"allowed_roles": ["codex"], "key_material": secret,
                                          "fingerprint_sha256": sha256(secret.encode()).hexdigest()}},
         "attempt_worktree": {name: str(root / folder) for name, folder in
                             (("main_repo", "worktree-main"), ("staging_repo", "staging.git"),
                              ("worktree_parent", "attempts"))},
-        "kimiwork_manual": {"key_name": key, "public_key_hex": public_key, "connection_id": "kw-" + tag,
+        host + "_manual": {"key_name": key, "public_key_hex": public_key, "connection_id": f"{short}-{tag}",
                             "connection_proof": secrets.token_hex(32)},
     }
+    if host == "kimicode":
+        deployment[host + "_manual"].update(session_sha256=KIMI_CODE_SESSION_SHA, host_version=KIMI_CODE_VERSION)
     proof = state / "proofs.sqlite3"
     proof.touch(exist_ok=False)
-    write(config / "mcp/kimiwork.json", {
-        "endpointId": "kimiwork", "hostType": "kimiwork", "sessionKey": "kimiwork",
-        "sessionId": info["sessionId"], "host": "kimi-work-desktop", "account": info["account"],
+    write(config / "mcp" / (host + ".json"), {
+        "endpointId": host, "hostType": host, "sessionKey": host,
+        "sessionId": info["sessionId"], "host": native, "account": info["account"],
         "workspace": info["workspace"], "allowedClientSids": [desktop_sid],
         "roots": [str(root / "attempts")], "proofDb": str(proof),
     })
@@ -87,12 +120,17 @@ def prepare(root, public, metadata, tag, service_sid, desktop_sid, desktop_sessi
     write(public / "coordinator-client.json", descriptor)
     client = public / "client"
     manifest = plugin_manifest(client, client / "runtime/python.exe", pipes, service_sid,
-                               market=pilot_market(tag))
+                               market=pilot_market(tag) if host == "kimiwork" else None, host=host)
     plugin_dir = public / "pilot-plugin"
     plugin_dir.mkdir()
     write(plugin_dir / "kimi.plugin.json", manifest)
-    with zipfile.ZipFile(public / "teamup-kw-r9.zip", "x", zipfile.ZIP_DEFLATED) as plugin:
+    with zipfile.ZipFile(public / f"teamup-{short}-r9.zip", "x", zipfile.ZIP_DEFLATED) as plugin:
         plugin.write(plugin_dir / "kimi.plugin.json", "kimi.plugin.json")
+    if host == "kimicode":
+        write(public / "marketplace.json", {"version": "2", "plugins": [{
+            "id": manifest["name"], "displayName": f"Team up · {label} 试点", "source": "./pilot-plugin",
+            "clients": ["desktop"], "platforms": ["windows"],
+        }]})
 
 
 def git(repo, *args):
@@ -118,6 +156,7 @@ def seed_staging(main, staging, bundle, base):
 
 
 def serve(root, tag, host_version):
+    host, short, label, _ = pilot_identity(host_version)
     os.environ.pop("TRISESSION_ALLOW_REAL_DELIVERY", None)
     state, config = root / "state", root / "private"
     dep = read(config / "deployment.json")
@@ -127,13 +166,13 @@ def serve(root, tag, host_version):
         raise PermissionError("Pilot service token is unverified")
     main, staging = root / "worktree-main", root / "staging.git"
     git(main, "init", "--quiet", "--template=")
-    (main / "README.txt").write_text("Kimi Work isolated pilot\n", encoding="utf-8")
+    (main / "README.txt").write_text(f"{label} isolated pilot\n", encoding="utf-8")
     git(main, "add", "--", "README.txt")
     git(main, "-c", "user.name=Team up pilot", "-c", "user.email=teamup-pilot@localhost",
         "commit", "--quiet", "-m", "Isolated pilot base")
     base = git(main, "rev-parse", "HEAD")
     seed_staging(main, staging, state / "pilot-base.bundle", base)
-    endpoint = read(config / "mcp/kimiwork.json")
+    endpoint = read(config / "mcp" / (host + ".json"))
     service = Service(state, build_registry(state, config, mode="native"),
                       source="real", coordinator_service=True)
     if service.store.rows("tasks"):
@@ -144,18 +183,18 @@ def serve(root, tag, host_version):
 
     def grant(action, task=""):
         service.set_operation_grant(sign_operation_grant(
-            secret=dep["trusted_issuers"]["kw-pilot"]["key_material"], issuer_id="kw-pilot",
+            secret=dep["trusted_issuers"][short + "-pilot"]["key_material"], issuer_id=short + "-pilot",
             role="codex", action=action, ledger_id=dep["ledger_instance_id"],
             deployment_id=dep["deployment_id"], control_generation=1,
             binding_generation=str((service.binding("codex") or {}).get("generation", 0)), task_id=task,
         ))
 
     grant("bind")
-    service.bind(role="codex", harness="codex", host="local-coordinator", session_id="kw-pilot-" + tag,
+    service.bind(role="codex", harness="codex", host="local-coordinator", session_id=f"{short}-pilot-{tag}",
                  account="isolated-pilot", workspace=str(root), host_version="R9", transport="self")
     grant("bind")
     binding = service.bind(
-        role="kimiwork", harness="kimiwork", host=endpoint["host"], session_id=endpoint["sessionId"],
+        role=host, harness=host, host=endpoint["host"], session_id=endpoint["sessionId"],
         account=endpoint["account"], workspace=endpoint["workspace"], host_version=host_version,
         transport="mcp-claim", verified=True, evidence={
             "method": "pinned-original-session-pretooluse", "host": endpoint["host"],
@@ -166,20 +205,20 @@ def serve(root, tag, host_version):
     if str(binding["verified"]) != "1":
         raise RuntimeError("Pilot target binding was not verified")
     grant("create_task")
-    task = service.create_task(title="Kimi Work 单端试点", plan=[
+    task = service.create_task(title=f"{label} 单端试点", plan=[
         {"participant": "codex", "harness": "codex", "session": "codex", "write_scope": "scope:merge"},
-        {"participant": "kimiwork", "harness": "kimiwork", "session": "kimiwork", "write_scope": "scope:branch"},
+        {"participant": host, "harness": host, "session": host, "write_scope": "scope:branch"},
     ])["task"]["task_id"]
     grant("dispatch", task)
-    reserved = service.dispatch(task_id=task, roles=["kimiwork"],
+    reserved = service.dispatch(task_id=task, roles=[host],
                                 isolated_retry={"expected_attempt": 0, "base": base, "manual_wake": True})
-    if not reserved["ok"] or service.attempt(task, "kimiwork", 1)["state"] != "manual_awaiting_claim":
+    if not reserved["ok"] or service.attempt(task, host, 1)["state"] != "manual_awaiting_claim":
         raise RuntimeError("Sealed manual worktree was not reserved")
-    payload = "TEAMUP_R9_KIMIWORK_" + tag
+    payload = f"TEAMUP_R9_{host.upper()}_{tag}"
     write(root / "diagnostics/ready.json", {"taskId": task, "base": base, "payload": payload,
-                                           "market": pilot_market(tag),
+                                           "market": pilot_market(tag, short),
                                           "sha256": sha256(payload.encode("ascii")).hexdigest(),
-                                          "publicKey": dep["kimiwork_manual"]["public_key_hex"]})
+                                          "publicKey": dep[host + "_manual"]["public_key_hex"]})
     return cli.main(["--source", "real", "--mode", "native", "--config-dir", str(config),
                      "--state-dir", str(state), "coordinator-serve", "--pipe-name", dep["coordinator_pipe"]])
 
@@ -232,6 +271,84 @@ def verify(public, close, envelope):
     print(json.dumps({"ok": True, "taskId": ready["taskId"], "commit": closed["commit"]}))
 
 
+def code_pilot_evidence(root):
+    ready = read(root / "diagnostics/ready.json")
+    task = ready["taskId"]
+    signed = []
+    path = root / "state/kimicode-intents.sqlite"
+    if path.is_file():
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            signed = [json.loads(r[0]) for r in db.execute("SELECT terminal FROM kwi_intent "
+                                   "WHERE endpoint='kimicode' AND state='executed' AND attempt=1")]
+    with closing(sqlite3.connect((root / "state/real/hub.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        attempt, = db.execute("SELECT * FROM attempts WHERE task_id=? AND role='kimicode'", (task,)).fetchall()
+        business = db.execute("SELECT kind,receipt_id,content_sha256 FROM receipts WHERE task_id=? AND role='kimicode' "
+                              "AND attempt_no='1' AND state='accepted' AND kind IN ('claim','handback')", (task,)).fetchall()
+    counts = {kind: sum(row["kind"] == kind for row in business) for kind in ("claim", "handback")}
+    report = {"taskId": task, "state": attempt["state"], "attempt": int(attempt["attempt_no"]),
+              "receiptCounts": counts, "signedTools": []}
+    if not signed:
+        return report, attempt
+    with closing(sqlite3.connect((root / "state/proofs.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+        used = db.execute("SELECT tool_name,approval_request_id,approval_receipt_id,args_sha,host_call_id,conv_digest,"
+                          "binding_generation,approval_mode FROM proofs WHERE task_id=? AND used=1 AND attempt_no=1", (task,)).fetchall()
+    report["humanApprovalsUsed"] = len(used)
+    for envelope in signed:
+        receipt = envelope["receipt"]
+        if (receipt["task_id"] != task or receipt["endpoint"] != "kimicode" or receipt["attempt_id"] != 1
+                or receipt["binding_epoch"] != int(attempt["binding_generation"])
+                or receipt["session_digest"] != KIMI_CODE_SESSION_SHA or receipt["decision"] != "executed"
+                or not verify_receipt(ready["publicKey"], receipt_bytes(receipt), envelope["signature"])):
+            raise ValueError("Original Kimi Code signed receipt is invalid")
+        tool = receipt["tool_name"]
+        if tool in report["signedTools"]:
+            raise ValueError("Multiple executed receipts for the same tool")
+        if tool == "trisession_claim_task" and any(row["kind"] == "claim" and row["receipt_id"] == receipt["claim_receipt"]
+                                                   for row in business):
+            report["claimReceipt"] = receipt["claim_receipt"]
+            business_id = receipt["claim_receipt"]
+        elif (tool == "trisession_submit_result" and any(row["kind"] == "handback" and row["receipt_id"] == receipt["handback_receipt"]
+                                                        and row["content_sha256"] == receipt["content_sha256"] for row in business)
+              and json.loads(attempt["worktree_json"])["commit"] == receipt["commit_sha"]):
+            report.update(handbackReceipt=receipt["handback_receipt"], commit=receipt["commit_sha"])
+            business_id = receipt["handback_receipt"]
+        else:
+            raise ValueError("Original Kimi Code signed receipt does not match the accepted business receipt")
+        authority = (tool, receipt["approval_request_id"], business_id, receipt["args_sha256"], receipt["tool_call_id"],
+                     KIMI_CODE_SESSION_SHA[:12], str(receipt["binding_epoch"]), "human_confirmed")
+        if used.count(authority) != 1:
+            raise ValueError("Original Kimi Code signed receipt is missing its consumed human approval")
+        report["signedTools"].append(tool)
+    return report, attempt
+
+
+def observe_code(root, public, destination):
+    report, _ = code_pilot_evidence(root)
+    desc = read(public / "coordinator-client.json")
+    try:
+        pending = call_admin_pipe(desc["coordinator_pipe"], {"op": "approval_pending"}, timeout_sec=1,
+                                  expected_server_sid=desc["service_sid"], require_server_identity=True)
+    except (OSError, ValueError, RuntimeError):
+        pending = {"ok": False}
+    report["approvalReadback"] = pending.get("ok") is True
+    items = [card for card in pending.get("requests", [])
+             if report["approvalReadback"] and card["endpoint"] == "kimicode" and card["taskId"] == report["taskId"]]
+    report["approvalTools"] = [card["tool"] for card in items]
+    write(destination, report)
+
+
+def export_code(root, destination):
+    report, attempt = code_pilot_evidence(root)
+    closed = read(root / "diagnostics/close.json")
+    report["writeAccessRevoked"] = closed["writeAccessRevoked"]
+    if closed["state"] == "handed_back" and report.get("commit") == closed["commit"]:
+        report["artifactSha256"] = read(root / "diagnostics/ready.json")["sha256"]
+        (destination.parent / "revocation-target.txt").write_text(
+            str(Path(attempt["target_workspace"]) / "pilot-proof.txt"), encoding="utf-8")
+    write(destination, report)
+
+
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
     if mode == "prepare":
@@ -259,8 +376,12 @@ if __name__ == "__main__":
                 finally:
                     watchdog.cancel()
     elif mode == "stop":
-        stop(Path(args[0]))
+        stop(Path(args[0]), role=args[1] if len(args) > 1 else "kimiwork")
     elif mode == "verify":
         verify(*(Path(value) for value in args))
+    elif mode == "observe-code":
+        observe_code(*(Path(value) for value in args))
+    elif mode == "export-code":
+        export_code(*(Path(value) for value in args))
     else:
         raise SystemExit("Unknown pilot mode")

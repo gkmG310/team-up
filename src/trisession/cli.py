@@ -1089,7 +1089,7 @@ class App:
                     "无法为已登记账号提供服务进程与令牌的只读身份查询",
                     exit_code=EXIT_BLOCKED,
                 ) from exc
-        if dep.get("kimiwork_manual") is not None:
+        if dep.get("kimiwork_manual") is not None or dep.get("kimicode_manual") is not None:
             import sqlite3
             from .kimiwork_coordinator import KimiWorkCoordinator
 

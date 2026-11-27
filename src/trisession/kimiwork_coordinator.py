@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
 
@@ -23,7 +24,9 @@ class KimiWorkCoordinator:
 
     def __init__(self, service, deployment):
         self.service = service
-        self.config = dict(deployment["kimiwork_manual"])
+        self.endpoint_id = "kimicode" if deployment.get("kimicode_manual") is not None else "kimiwork"
+        self.config_key = self.endpoint_id + "_manual"
+        self.config = dict(deployment[self.config_key])
         self.service_sid = deployment["service_sid"]
         self.desktop_sid = deployment["dsh_medium_client_sid"]
         self.desktop_session = deployment["dsh_windows_session_id"]
@@ -33,11 +36,11 @@ class KimiWorkCoordinator:
             raise PermissionError("Kimi Work requires the protected Windows deployment")
         self.key = EnrolledReceiptSigner(
             self.config["key_name"], expected_service_sid=self.service_sid,
-            expected_public_key_hex=self.config["public_key_hex"], machine_key=True,
+            expected_public_key_hex=self.config["public_key_hex"], machine_key=True, endpoint_id=self.endpoint_id,
         )
         with self.key:
             pass
-        path = service.root / "kimiwork-intents.sqlite"
+        path = service.root / (self.endpoint_id + "-intents.sqlite")
         for item in (path, *(service.root / (path.name + suffix) for suffix in ("-journal", "-wal", "-shm"))):
             if os.path.lexists(item) and not verify_protected_path(
                 item, service_sid=self.service_sid, private=True, exact_trust=True,
@@ -57,22 +60,29 @@ class KimiWorkCoordinator:
 
     def matches_deployment(self, deployment):
         return (deployment.get("service_sid") == self.service_sid
-                and deployment.get("kimiwork_manual") == self.config)
+                and deployment.get(self.config_key) == self.config
+                and deployment.get("kimiwork_manual" if self.endpoint_id == "kimicode" else "kimicode_manual") is None)
 
     def server(self, caller, *, setup=False):
         if setup and caller is None:
             caller = get_current_windows_token_identity()
         server, _, _, _ = self.service._load_coordinator_mcp_tool(
-            "list_mcp_tasks", {"op": "list_mcp_tasks", "endpoint_id": "kimiwork", "tool_args": {}},
+            "list_mcp_tasks", {"op": "list_mcp_tasks", "endpoint_id": self.endpoint_id, "tool_args": {}},
             caller, approval_setup=setup, kimiwork_internal=True,
         )
-        if server.endpoint.get("hostType") != "kimiwork":
+        if server.endpoint.get("hostType") != self.endpoint_id:
             raise IntentError("binding_unverified")
+        if self.endpoint_id == "kimicode":
+            binding = self.service._mcp_binding(server.endpoint)
+            if (binding.get("harness") != self.endpoint_id or binding.get("host") != "kimi-code-desktop"
+                    or binding.get("host_version") != self.config["host_version"]
+                    or hashlib.sha256(binding["session_id"].encode("utf-8")).hexdigest() != self.config["session_sha256"]):
+                raise IntentError("binding_unverified")
         return server
 
     def matches_attempt(self, server, binding, live, tool):
-        if (live is None or server.endpoint["endpointId"] != "kimiwork"
-                or binding.get("harness") != "kimiwork" or not self.service._same_attempt_target(live, binding)
+        if (live is None or server.endpoint["endpointId"] != self.endpoint_id
+                or binding.get("harness") != self.endpoint_id or not self.service._same_attempt_target(live, binding)
                 or int(live["attempt_no"]) != 1
                 or json.loads(live["worktree_json"] or "{}").get("dispatch_mode") != "manual_wake"):
             return False
@@ -106,7 +116,7 @@ class KimiWorkCoordinator:
 
     def _binding(self, server):
         row = self.service._mcp_binding(server.endpoint)
-        return Binding("kimiwork", int(row["generation"]), hashlib.sha256(
+        return Binding(self.endpoint_id, int(row["generation"]), hashlib.sha256(
             server.endpoint["sessionId"].encode("utf-8")).hexdigest())
 
     def handle(self, req, caller):
@@ -114,6 +124,8 @@ class KimiWorkCoordinator:
         fields = {"op", "tool_name", "tool_args"}
         if op != "kimiwork_stage":
             fields.update(("session_id", "host_call_id"))
+            if self.endpoint_id == "kimicode":
+                fields.add("host_cwd")
         if op == "kimiwork_post":
             fields.add("tool_output")
         if set(req) != fields or not isinstance(req["tool_args"], dict):
@@ -131,6 +143,11 @@ class KimiWorkCoordinator:
                                                        binding.session_digest)
                             or not isinstance(call_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", call_id)):
                         raise IntentError("receipt_scope_unverified")
+                    if self.endpoint_id == "kimicode":
+                        cwd = req["host_cwd"]
+                        if (not isinstance(cwd, str) or not 0 < len(cwd) <= 4096 or not Path(cwd).is_absolute()
+                                or Path(cwd).resolve(strict=True) != Path(server.endpoint["workspace"]).resolve(strict=True)):
+                            raise IntentError("receipt_scope_unverified")
                 if not isinstance(tool, str) or tool not in (WRITE_TOOLS if op != "kimiwork_receipt" else {RECEIPT_TOOL}):
                     raise IntentError("tool_unknown")
                 self.ledger.register_binding(binding, allow_current=True)
@@ -139,7 +156,7 @@ class KimiWorkCoordinator:
                 server._check_schema(tool, args)
                 if op == "kimiwork_stage":
                     self._attempt(server, tool, args)
-                    return {"ok": True, "intent": self.ledger.receive("kimiwork", tool, args)}
+                    return {"ok": True, "intent": self.ledger.receive(self.endpoint_id, tool, args)}
                 if op == "kimiwork_pre":
                     self._attempt(server, tool, args)
                     self.ledger.record_pre(binding, call_id, tool, args)

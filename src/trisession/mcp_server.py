@@ -105,9 +105,11 @@ class ToolServer:
             raise EndpointError("bad_mode", "适配器模式只能是 synthetic/native")
         if source == "real" and mode == "synthetic":
             raise EndpointError("bad_source_mode", "真实来源不能配 synthetic 适配器")
-        isolated_manual = (endpoint_id == "kimiwork" and _coordinator_service is not None
+        isolated_manual = (endpoint_id in ("kimiwork", "kimicode") and _coordinator_service is not None
                            and _kimiwork_runtime is not None
-                           and _coordinator_service._kimiwork_runtime is _kimiwork_runtime)
+                           and _coordinator_service._kimiwork_runtime is _kimiwork_runtime
+                           and endpoint_id == _coordinator_service._manual_hook_endpoint())
+        self._protected_manual = isolated_manual
         if source == "real" and not isolated_manual and os.environ.get("TRISESSION_ALLOW_REAL_DELIVERY") != "1":
             raise EndpointError("real_delivery_blocked",
                                 "真实来源/MCP 写入默认关闭；需显式开启真实投递开关")
@@ -638,6 +640,12 @@ class ToolServer:
                         and self.service._approval_queue is None):
                     raise EndpointError("approval_unavailable",
                                         "Kimi Work 写操作必须经受保护协调器人工审批")
+                if (name in ("trisession_claim_task", "trisession_submit_result")
+                        and "kimicode" in (binding.get("harness"), self.endpoint.get("hostType"))
+                        and not self._protected_manual):
+                    dep, _ = self.service._load_deployment()
+                    if dep and dep.get("kimicode_manual") is not None:
+                        raise EndpointError("approval_unavailable", "Kimi Code 写操作必须经受保护的原会话审批")
             if name == "trisession_submit_result":
                 self._check_roots(arguments)
             expected_gen, consume_cb, consume_state = self._prepare_per_call_proof(

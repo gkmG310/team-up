@@ -191,8 +191,9 @@ class EnrolledReceiptSigner:
     """Open an enrolled non-exportable key in its configured scope."""
 
     def __init__(self, key_name: str, *, expected_service_sid: str, expected_public_key_hex: str,
-                 machine_key: bool = False):
-        if (not isinstance(key_name, str) or not re.fullmatch(r"teamup-kimiwork-receipt-[A-Za-z0-9_-]{1,48}", key_name)
+                 machine_key: bool = False, endpoint_id: str = "kimiwork"):
+        if (endpoint_id not in ("kimiwork", "kimicode") or not isinstance(key_name, str)
+                or not re.fullmatch(rf"teamup-{endpoint_id}-receipt-[A-Za-z0-9_-]{{1,48}}", key_name)
                 or not isinstance(expected_service_sid, str) or not re.fullmatch(r"S-1-5-21(?:-\d+){4}", expected_service_sid)
                 or not isinstance(expected_public_key_hex, str) or not _HEX_PAIR.fullmatch(expected_public_key_hex)
                 or not isinstance(machine_key, bool) or (machine_key and expected_service_sid.endswith("-500"))):

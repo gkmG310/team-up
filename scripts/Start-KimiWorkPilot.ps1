@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Target,
     [Parameter(Mandatory)][string]$Bundle,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ManifestSha256,
+    [ValidateSet('KimiWork','KimiCode')][string]$PilotHost = 'KimiWork',
     [string]$RuntimeArchive = 'C:\ProgramData\TeamUpR9Pilot-7e8d3a41\runtime.zip'
 )
 $ErrorActionPreference = 'Stop'
@@ -20,10 +21,13 @@ $data = [Environment]::GetFolderPath('CommonApplicationData')
 if ((Get-Item -LiteralPath $data -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
     throw 'ProgramData must not be a reparse point.'
 }
-$root = Join-Path $data "TeamUpR9KimiWork-$Tag"
-$public = Join-Path $data "TeamUpR9KimiWorkPublic-$Tag"
-$name = "tu9kw$Tag"
-$pipe = '\\.\pipe\teamup-r9-kw-' + $Tag
+$codePilot = $PilotHost -eq 'KimiCode'
+$short = if ($codePilot) {'kc'} else {'kw'}
+$role = $PilotHost.ToLowerInvariant()
+$root = Join-Path $data ("TeamUpR9" + $PilotHost + '-' + $Tag)
+$public = Join-Path $data ("TeamUpR9" + $PilotHost + 'Public-' + $Tag)
+$name = 'tu9' + $short + $Tag
+$pipe = '\\.\pipe\teamup-r9-' + $short + '-' + $Tag
 if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $public) -or
     (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) -or
     ([IO.Directory]::GetFiles('\\.\pipe\') -contains $pipe)) {
@@ -82,18 +86,21 @@ function Expand-PinnedPython([string]$Archive, [string]$Destination) {
     }
 }
 
-function Assert-KimiWorkBaseline($HostPins, [int]$SessionId) {
-    $main = @(Get-Process -Name Kimi -ErrorAction SilentlyContinue | Where-Object {
+function Assert-KimiBaseline($HostPins, [int]$SessionId) {
+    $processName = if ($codePilot) {'Kimi Code'} else {'Kimi'}
+    $main = @(Get-Process -Name $processName -ErrorAction SilentlyContinue | Where-Object {
         $_.SessionId -eq $SessionId -and $_.MainWindowHandle -ne 0
     })
     if ($main.Count -ne 1 -or $main[0].Path -ne $HostPins.exe.path -or
         $main[0].MainModule.FileVersionInfo.ProductVersion -ne $HostPins.version) {
-        throw 'The visible Kimi Work process does not match the enrolled pilot desktop.'
+        throw 'The visible app process does not match the enrolled pilot desktop.'
     }
-    foreach ($file in @($HostPins.exe, $HostPins.asar, $HostPins.kernel)) {
+    $files = @($HostPins.exe, $HostPins.asar)
+    if (-not $codePilot) {$files += $HostPins.kernel}
+    foreach ($file in $files) {
         if ($file.sha256 -notmatch '^[a-fA-F0-9]{64}$' -or
             (Get-FileHash -LiteralPath $file.path).Hash -ne $file.sha256) {
-            throw 'A Kimi Work installation file does not match the pilot baseline.'
+            throw 'An installation file does not match the pilot baseline.'
         }
     }
 }
@@ -110,7 +117,8 @@ $pins = [Text.Encoding]::UTF8.GetString($manifestBytes) | ConvertFrom-Json
 if ($pins.desktopSid -ne $desktopSid -or $pins.desktopSession -ne $desktopSession -or $pins.tag -ne $Tag) {
     throw 'The elevation identity, Windows session or pilot tag does not match the manifest.'
 }
-Assert-KimiWorkBaseline $pins.kimiWork $desktopSession
+$hostPins = if ($codePilot) {$pins.kimiCode} else {$pins.kimiWork}
+Assert-KimiBaseline $hostPins $desktopSession
 PilotDirectory $root
 [IO.File]::WriteAllBytes((Join-Path $root 'manifest.json'), $manifestBytes)
 foreach ($file in @('candidate.zip','LabLauncher.R9.dll','machine_key_probe.py')) {
@@ -128,7 +136,8 @@ Expand-PinnedPython $runtime $approval
 $python = Join-Path $approval 'runtime\python.exe'
 $helper = Join-Path $approval 'scripts/kimiwork_pilot.py'
 $metadata = Join-Path $root 'target.json'
-Copy-Item -LiteralPath $Target -Destination $metadata
+if ($codePilot) { Copy-Pinned $Target $metadata $pins.files.'target.json' }
+else { Copy-Item -LiteralPath $Target -Destination $metadata }
 Invoke-PilotPython @($helper, 'target', $metadata)
 $hostVersion = (Get-Content -LiteralPath $metadata -Raw -Encoding UTF8 | ConvertFrom-Json).hostVersion
 
@@ -136,7 +145,7 @@ $account = $null
 $service = $null
 $window = $null
 $keyCreated = $false
-$key = 'teamup-kimiwork-receipt-lab-' + [guid]::NewGuid().ToString('N')
+$key = 'teamup-' + $role + '-receipt-lab-' + [guid]::NewGuid().ToString('N')
 try {
     $password = ConvertTo-SecureString ('Kw9!' + [guid]::NewGuid().ToString('N') + 'aZ!') -AsPlainText -Force
     $account = New-LocalUser -Name $name -Password $password -AccountExpires ((Get-Date).AddMinutes(35))
@@ -180,7 +189,7 @@ try {
         '--config-dir', ('"' + $public + '"'), 'window', '--same-desktop-high')
     $window = Start-Process -FilePath $python -ArgumentList $uiArgs -WorkingDirectory $approval -WindowStyle Hidden -PassThru
     $null = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $root 'LabLauncher.R9.dll')))
-    [TeamUpR9PilotLauncher]::Init(('TeamUpR9KW_' + $Tag), $sid)
+    [TeamUpR9PilotLauncher]::Init(('TeamUpR9' + $short.ToUpperInvariant() + '_' + $Tag), $sid)
     $credential = [PSCredential]::new($name, $password)
     $serviceArgs = '-I -S -B "' + (Join-Path $package 'scripts/kimiwork_pilot.py') + '" serve "' +
         $root + '" ' + $Tag + ' ' + $hostVersion
@@ -196,12 +205,23 @@ try {
     }
     Invoke-PilotPython @($helper, 'ready', $public)
     $ready = Get-Content -LiteralPath (Join-Path $root 'diagnostics\ready.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-    $ready | Add-Member -NotePropertyName plugin -NotePropertyValue (Join-Path $public 'teamup-kw-r9.zip')
+    $ready | Add-Member -NotePropertyName plugin -NotePropertyValue (Join-Path $public ('teamup-' + $short + '-r9.zip'))
     $ready | Add-Member -NotePropertyName pluginDirectory -NotePropertyValue (Join-Path $public 'pilot-plugin')
     [IO.File]::WriteAllText((Join-Path $public 'pilot-ready.json'), ($ready | ConvertTo-Json))
     $ready
     $deadline = [DateTime]::UtcNow.AddMinutes(25)
     while (-not $service.HasExited -and -not $window.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+        if ($codePilot) {
+            $status = Join-Path $Bundle 'status.json'
+            try {
+                Invoke-PilotPython @($helper,'observe-code',$root,$public,$status)
+                $observed = Get-Content -LiteralPath $status -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($observed.state -eq 'handed_back' -and $observed.signedTools.Count -eq 2 -and
+                    (Test-Path -LiteralPath (Join-Path $Bundle 'finish-signal'))) { break }
+            } catch {
+                Write-Warning 'Pilot observation is temporarily unavailable.'
+            }
+        }
         Start-Sleep -Seconds 1
     }
 } finally {
@@ -210,10 +230,14 @@ try {
             if ($service -and -not $service.HasExited) { $service.Kill() }
             if ($service -and -not $service.WaitForExit(5000)) { throw 'Coordinator exit is unconfirmed.' }
         } finally {
-            if ($window -and -not $window.HasExited) { $window.Kill() }
+            try { if ($window -and -not $window.HasExited) { $window.Kill() } }
+            catch { Write-Warning 'Approval window exit could not be confirmed.' }
         }
         if (Test-Path -LiteralPath (Join-Path $root 'diagnostics\ready.json')) {
-            Invoke-PilotPython @($helper, 'stop', $root)
+            Invoke-PilotPython @($helper, 'stop', $root, $role)
+            if ($codePilot) {
+                Invoke-PilotPython @($helper,'export-code',$root,(Join-Path $Bundle 'final-evidence.json'))
+            }
         }
     } finally {
         try {
@@ -221,5 +245,14 @@ try {
         } finally {
             if ($account) { Disable-LocalUser -SID $account.Sid }
         }
+    }
+}
+
+if ($codePilot) {
+    $proof = Get-Content -LiteralPath (Join-Path $Bundle 'final-evidence.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($proof.state -ne 'handed_back' -or $proof.signedTools.Count -ne 2 -or $proof.humanApprovalsUsed -ne 2 -or
+        $proof.receiptCounts.claim -ne 1 -or $proof.receiptCounts.handback -ne 1 -or
+        -not $proof.writeAccessRevoked -or -not $proof.artifactSha256 -or $proof.attempt -ne 1) {
+        throw 'Kimi Code pilot closed with incomplete proof.'
     }
 }

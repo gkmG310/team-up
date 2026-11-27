@@ -1894,10 +1894,10 @@ class Service:
                 exit_code=EXIT_BLOCKED,
             )
         endpoint_id = str(req.get("endpoint_id") or "").strip()
-        expected_host = ("kimiwork" if kimiwork_internal else
+        expected_host = (self._manual_hook_endpoint() if kimiwork_internal else
                          "opencode" if endpoint_id == "opencode" and self._opencode_enabled() else "dsh")
-        if kimiwork_internal and (self._kimiwork_runtime is None or endpoint_id != "kimiwork"):
-            raise DomainError("approval_endpoint_disabled", "Kimi Work 受保护端点未启用", exit_code=EXIT_BLOCKED)
+        if kimiwork_internal and (not expected_host or endpoint_id != expected_host):
+            raise DomainError("approval_endpoint_disabled", "原会话钩子受保护端点未启用", exit_code=EXIT_BLOCKED)
         if self._approval_queue is not None and endpoint_id != expected_host:
             raise DomainError("approval_endpoint_disabled", "当前受保护部署未登记该审批端点", exit_code=EXIT_BLOCKED)
         if not endpoint_id or "/" in endpoint_id or "\\" in endpoint_id or ".." in endpoint_id:
@@ -2180,9 +2180,9 @@ class Service:
                     if op == "approval_pending":
                         return queue.pending()
                     intent = queue.intents.get(req["request_id"])
-                    if intent is not None and intent.server.endpoint_id == "kimiwork":
-                        if self._kimiwork_runtime is None:
-                            raise denied("approval_endpoint_disabled", "Kimi Work 受保护端点未启用")
+                    if intent is not None and intent.server.endpoint_id in ("kimiwork", "kimicode"):
+                        if intent.server.endpoint_id != self._manual_hook_endpoint():
+                            raise denied("approval_endpoint_disabled", "原会话钩子受保护端点未启用")
                         return self._kimiwork_runtime.decide(req, intent)
                     server = None
                     if intent is not None and intent.state == "pending" and req["decision"] == "approve":
@@ -3831,6 +3831,10 @@ class Service:
                           f"任务没有 {endpoint.get('endpointId')} 的参与分支",
                           exit_code=EXIT_USAGE)
 
+    def _manual_hook_endpoint(self) -> str:
+        runtime = self._kimiwork_runtime
+        return getattr(runtime, "endpoint_id", "kimiwork") if runtime is not None else ""
+
     def _opencode_enabled(self) -> bool:
         return (self.source == "real" and self._coordinator_service and
                 self._approval_queue is not None and getattr(self, "_opencode_pilot", None) is not None
@@ -5030,7 +5034,7 @@ class Service:
             harness = branch["harness"]
             gaps = [] if (self._mcp_branch(task_id, endpoint)["role"] == role
                           and session_key == endpoint["sessionKey"]
-                          and harness == binding.get("harness") == "kimiwork") else ["wrong manual endpoint"]
+                          and harness == binding.get("harness") == self._manual_hook_endpoint()) else ["wrong manual endpoint"]
         else:
             session_key = branch.get("session_key") or role
             harness = branch.get("harness") or role
@@ -5043,8 +5047,9 @@ class Service:
                 binding, gaps, session_key, harness = self._binding_problem(task_id, role)
         if gaps or not binding or (old and not self._same_attempt_target(old, binding)):
             raise DomainError("worktree_binding_stale", "原宿主绑定不可用或已变更", exit_code=EXIT_BLOCKED)
-        if manual_wake and (harness != "kimiwork" or old_no != 0):
-            raise DomainError("manual_worktree_scope", "手动工作树仅验收 Kimi Work 首次尝试", exit_code=EXIT_BLOCKED)
+        manual_endpoint = "kimiwork" if self.source == "synthetic" else self._manual_hook_endpoint()
+        if manual_wake and (harness != manual_endpoint or old_no != 0):
+            raise DomainError("manual_worktree_scope", "手动工作树只开放已登记端点的首次尝试", exit_code=EXIT_BLOCKED)
         if self.source == "real" and not manual_wake and not self._uses_mcp_dispatch(binding):
             raise DomainError("worktree_host_unsupported", "现有真实适配器尚无独立重试验证", exit_code=EXIT_BLOCKED)
         if self.source == "real" and not manual_wake and os.environ.get("TRISESSION_ALLOW_REAL_DELIVERY") != "1":
@@ -5279,9 +5284,9 @@ class Service:
     def _claim_manual_worktree(self, task_id: str, branch: dict[str, Any], attempt: dict[str, Any],
                                endpoint: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
         native = endpoint.get("hostType") == "opencode"
-        eligible = (self._native_mcp_dispatch(attempt, binding) if native else
-                    endpoint.get("hostType") == "kimiwork" and
-                    (self.source == "synthetic" or self._kimiwork_runtime is not None))
+        manual_endpoint = "kimiwork" if self.source == "synthetic" else self._manual_hook_endpoint()
+        eligible = (self._native_mcp_dispatch(attempt, binding) if native else bool(manual_endpoint)
+                    and endpoint.get("hostType") == manual_endpoint)
         expected = "delivered" if native else "manual_awaiting_claim"
         if not eligible or not self._same_attempt_target(attempt, binding):
             raise DomainError("manual_claim_unavailable", "独立工作树领取入口未放行", exit_code=EXIT_BLOCKED)
@@ -5349,7 +5354,8 @@ class Service:
     def _read_manual_worktree(self, *, endpoint: dict[str, Any], task_id: str, attempt_no: int,
                               receipt_id: str, generation: str) -> str:
         """Read current workspace for a trusted, independently checked committed claim."""
-        if ((self.source != "synthetic" and self._kimiwork_runtime is None) or endpoint.get("hostType") != "kimiwork"
+        manual_endpoint = "kimiwork" if self.source == "synthetic" else self._manual_hook_endpoint()
+        if (not manual_endpoint or endpoint.get("hostType") != manual_endpoint
                 or type(attempt_no) is not int or attempt_no < 1):
             raise DomainError("manual_workspace_unavailable", "未开放手动工作树读回", exit_code=EXIT_BLOCKED)
         binding = self._mcp_binding(endpoint)

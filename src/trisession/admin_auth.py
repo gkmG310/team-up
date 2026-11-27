@@ -446,9 +446,23 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", kimiwork_manual["connection_id"])
                 or not _SHA256_RE.fullmatch(kimiwork_manual["connection_proof"])):
             return None, "Kimi Work 手动试点登记无效"
+    kimicode_manual = raw.get("kimicode_manual")
+    if "kimicode_manual" in raw:
+        fields = {"key_name", "public_key_hex", "connection_id", "connection_proof", "session_sha256", "host_version"}
+        if (not high_desktop or kimiwork_manual is not None or not isinstance(kimicode_manual, dict)
+                or set(kimicode_manual) != fields
+                or not all(isinstance(kimicode_manual[field], str) for field in fields)
+                or not re.fullmatch(r"teamup-kimicode-receipt-[A-Za-z0-9_-]{1,48}", kimicode_manual["key_name"])
+                or not re.fullmatch(r"[0-9a-f]{128}", kimicode_manual["public_key_hex"])
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", kimicode_manual["connection_id"])
+                or not _SHA256_RE.fullmatch(kimicode_manual["connection_proof"])
+                or not _SHA256_RE.fullmatch(kimicode_manual["session_sha256"])
+                or kimicode_manual["host_version"] != "1.5.1"):
+            return None, "Kimi Code 手动试点登记无效"
     opencode_pilot = raw.get("opencode_pilot")
     if "opencode_pilot" in raw:
-        if (not high_desktop or kimiwork_manual is not None or not isinstance(opencode_pilot, dict)
+        if (not high_desktop or kimiwork_manual is not None or kimicode_manual is not None
+                or not isinstance(opencode_pilot, dict)
                 or set(opencode_pilot) != {"session_sha256", "host_version"}
                 or not isinstance(opencode_pilot["session_sha256"], str)
                 or not _SHA256_RE.fullmatch(opencode_pilot["session_sha256"])
@@ -521,6 +535,7 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
         "ledger_instance_id": ledger_id,
         "attempt_worktree": raw.get("attempt_worktree"),
         "kimiwork_manual": kimiwork_manual,
+        "kimicode_manual": kimicode_manual,
         "opencode_pilot": opencode_pilot,
         "state_root_raw": state_root,
         "state_root": str(Path(os.path.realpath(state_root))),
