@@ -1,0 +1,149 @@
+"""SQLite start transaction tests. Windows caller tokens are synthetic."""
+from dataclasses import replace
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from trisession.admin_auth import AdminTokenContext
+from trisession.approval import ApprovalQueue, Intent, WRITE_TOOLS
+from trisession.core import DomainError, Service
+from trisession import shared_task_start as start
+from trisession import shared_pilot_steps
+
+
+class SharedTaskStartTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.service = Service(Path(temp.name))
+        self.service.source = "real"
+        self.service._production_mode = self.service._shared_ledger_test = True
+        self.service._production_task_preauth = True
+        self.service._approval_queue = ApprovalQueue()
+        self.service._approval_desktop_mode = "same_desktop_high"
+        self.sid = "S-1-5-21-100-100-100-500"
+        self.service._approval_sid = self.service._medium_dsh_sid = self.sid
+        self.service._approval_deployment_matches = Mock(return_value=True)
+        self.service._current_desktop_session = Mock(return_value=5)
+        self.deployment = {
+            "production_task_preauth": True, "deployment_id": "DEP-SIX-PROD-01234567",
+            "ledger_instance_id": "LEDGER-SIX-PROD-01234567", "approval_client_sid": self.sid,
+            "trusted_issuers": {"shared-setup": {"key_material": "isolated synthetic fixture only",
+                                              "allowed_roles": ["codex"]}},
+        }
+        self.service._load_deployment = Mock(return_value=(self.deployment, ""))
+        with self.service.store.connect() as conn:
+            self.service._ensure_control_tables(conn)
+            conn.execute("INSERT INTO bindings(role,generation,transport,revoked_at,harness,host,session_id) "
+                         "VALUES ('codex','1','self','','codex','codex-desktop','fixture-session')")
+            conn.execute("INSERT INTO ledger_meta VALUES (1,?,?,'')",
+                         (self.deployment["ledger_instance_id"], self.deployment["deployment_id"]))
+            conn.execute("INSERT INTO acceptor_trust_root(id,token_sha256,updated_at,issuer_id,deployment_id,"
+                         "ledger_instance_id) VALUES (1,?,'','codex-independent',?,?)",
+                         ("f" * 64, self.deployment["deployment_id"], self.deployment["ledger_instance_id"]))
+        self.high = AdminTokenContext(self.sid, True, True, "High", "windows_named_pipe_client_token",
+                                      session_id=5, identity_complete=True, admin_group_present=True,
+                                      admin_group_enabled=True, admin_group_deny_only=False, ui_access=False)
+        self.medium = replace(self.high, elevated=False, is_admin=False, integrity_level="Medium",
+                              admin_group_enabled=False, admin_group_deny_only=True)
+        self.draft = {"op": "propose_task", "request_id": "start-" + "c" * 32,
+                      "title": "Proof fixture", "scope": "Write within the allocated worktree",
+                      "plan": {role: "Check the named branch" for role in ("codex", *start.ROLES)}}
+
+    def propose(self):
+        return self.service.handle_coordinator_pipe_request(self.draft, self.medium)
+
+    def card(self):
+        with patch("trisession.admin_auth.active_console_session_id", return_value=5):
+            pending = self.service.handle_coordinator_pipe_request({"op": "approval_pending"}, self.high)
+        return pending["requests"][0]
+
+    def decide(self, card, decision="approve", token=None, **change):
+        return self.service.handle_coordinator_pipe_request(
+            {"op": "approval_decide", "request_id": card["requestId"],
+             "displayed_digest": card["displayedDigest"], "decision": decision, **change}, token or self.high)
+
+    def test_medium_can_only_stage_and_high_approval_commits_once(self):
+        pending = self.propose()
+        self.assertEqual(pending["state"], "pending")
+        self.assertEqual(self.service.store.rows("tasks"), [])
+        card = self.card()
+        self.assertEqual(card["draft"]["title"], self.draft["title"])
+        self.assertFalse(self.decide(card, token=self.medium)["ok"])
+        self.assertFalse(self.decide(card, displayed_digest="e" * 64)["ok"])
+        committed = self.decide(card)
+        self.assertEqual(committed["state"], "committed")
+        self.assertEqual(self.decide(card), committed)
+        task = committed["taskId"]
+        self.assertTrue(self.service._plan_confirmed(task))
+        self.assertEqual(len(self.service.store.rows("tasks")), 1)
+        self.assertEqual(len(self.service.store.rows("branches", task_id=task)), 6)
+        tool = "trisession_claim_task"
+        with self.service.store.connect() as conn:
+            self.assertEqual(conn.execute("SELECT action FROM consumed_grants").fetchone()[0], "create_task")
+            conn.execute("UPDATE branches SET current_attempt='1' WHERE task_id=? AND role='dsh'", (task,))
+            start.require_policy(conn, self.service, task, "dsh", tool, 1)
+            with self.assertRaises(DomainError):
+                start.require_policy(conn, self.service, task, "dsh", "accept_task", 1)
+            with self.assertRaises(DomainError):
+                start.require_policy(conn, self.service, task, "dsh", tool, 2)
+            conn.execute("UPDATE tasks SET scope='different' WHERE task_id=?", (task,))
+            with self.assertRaises(DomainError):
+                start.require_policy(conn, self.service, task, "dsh", tool, 1)
+
+    def test_database_failure_does_not_create_task_confirm_plan_or_consume_card(self):
+        self.assertTrue(self.propose()["ok"])
+        card = self.card()
+        with self.service.store.connect() as conn:
+            conn.execute("CREATE TRIGGER veto_start BEFORE INSERT ON task_preauthorizations "
+                         "BEGIN SELECT RAISE(ABORT,'synthetic disk failure'); END")
+        self.assertFalse(self.decide(card)["ok"])
+        with self.service.store.connect() as conn:
+            for table in ("tasks", "branches", "plan_confirmations", "task_preauthorizations", "consumed_grants"):
+                self.assertEqual(conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        self.assertEqual(self.decide(card, "status")["state"], "pending")
+        self.assertEqual(self.decide(card, "reject")["state"], "rejected")
+        self.assertEqual(self.decide(card)["state"], "rejected")
+
+    def test_scheduler_waits_for_approval_and_holds_unknown_dispatch(self):
+        self.assertTrue(self.propose()["ok"])
+        with patch.object(self.service, "_execute_shared_pilot_step") as step:
+            start.advance(self.service, self.deployment)
+            step.assert_not_called()
+            approved = self.decide(self.card())
+            task_id = approved["taskId"]
+            start.advance(self.service, self.deployment)
+            request = step.call_args.args[0]
+            self.assertEqual(request["payload"], {"roles": ["codex"]})
+            with self.service.store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                shared_pilot_steps.begin(conn, step_id=request["step_id"], task_id=task_id,
+                                         action="dispatch", args=request["payload"])
+                conn.execute("COMMIT")
+            step.reset_mock()
+            start.advance(self.service, self.deployment)
+            step.assert_not_called()
+
+    def test_policy_mode_does_not_claim_human_confirmation(self):
+        for tool in WRITE_TOOLS:
+            intent = Intent("r", "c", None, "", "", tool, {}, "dsh", "", {}, 0, 0, (),
+                            policy_preauthorized=True)
+            self.assertFalse(intent.human_confirmed)
+            self.assertEqual(intent.approval_mode(), "policy_preauthorized")
+
+    def test_registration_alone_cannot_issue_production_manual_write_proof(self):
+        server = Mock()
+        server._protected_manual = True
+        server.service = self.service
+        server._check_schema.side_effect = lambda _name, args: args
+        self.service._mcp_binding = Mock(return_value={"generation": "1"})
+        self.service._mcp_branch = Mock(return_value={"role": "kimiwork"})
+        queue = self.service._approval_queue
+        with patch.object(queue, "connection"), patch("trisession.approval.snapshot", return_value=("scope", 1)):
+            for tool in WRITE_TOOLS:
+                with self.assertRaises(DomainError) as error:
+                    queue.request(server, tool=tool, args={"taskId": "fixture"}, call_id="same-call",
+                                  connection_id="fixture", connection_proof="fixture", hook_evidence="registered")
+                self.assertEqual(error.exception.code, "host_completion_unverified")
+        self.assertEqual(queue.intents, {})

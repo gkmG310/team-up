@@ -320,6 +320,11 @@ class KimiWorkCoordinator:
                         connection_id=self.config["connection_id"], connection_proof=self.config["connection_proof"],
                         hook_evidence=ticket["hook_evidence"],
                     )
+                    if tool in WRITE_TOOLS and card.get("state") == "approved":
+                        current = self.queue.intents[card["requestId"]]
+                        if not current.policy_preauthorized:
+                            raise IntentError("approval_link_unavailable")
+                        return self._execute_approved(current, ticket["intent_id"], binding)
                     if tool in MESSAGE_TOOLS:
                         if card.get("state") == "committed":
                             return {"ok": True}
@@ -378,6 +383,14 @@ class KimiWorkCoordinator:
         if decision != "approve" or response["state"] != "approved":
             return response
         try:
+            return self._execute_approved(intent, intent_id, binding)
+        finally:
+            # A repeat click must never resume an interrupted dispatch.
+            self.cards.pop(request_id, None)
+
+    def _execute_approved(self, intent, intent_id, binding):
+        request_id = intent.request_id
+        try:
             self.ledger.link_coordinator_approval(binding, intent_id, intent.server, self.queue, request_id)
             self.queue.issue(intent)
             # The proof stays within this process. A replayed decision or receipt query cannot dispatch.
@@ -394,9 +407,6 @@ class KimiWorkCoordinator:
         except (DomainError, EndpointError, IntentError, OSError, sqlite3.Error, ValueError) as error:
             intent.state = "needs_verification"
             return {**intent.response(), "code": getattr(error, "code", "receipt_unverified")}
-        finally:
-            # A repeat click must never resume an interrupted dispatch.
-            self.cards.pop(request_id, None)
 
     def _receipt(self, server, binding, args):
         intent_id = args.get("intent_id")

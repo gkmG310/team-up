@@ -607,6 +607,7 @@ class Service:
         self._medium_dsh_sid = ""
         self._medium_dsh_session = None
         self._production_mode = False
+        self._production_task_preauth = False
         self._desktop_anchor: tuple[int, float] | None = None
         self._approval_queue = None
         self._kimiwork_runtime = None
@@ -621,6 +622,7 @@ class Service:
         if self.source == "real" and not self.read_only:
             self._opencode_pilot = dep_pre.get("opencode_pilot")
             self._production_mode = dep_pre.get("production_mode") is True
+            self._production_task_preauth = dep_pre.get("production_task_preauth") is True
             self._shared_ledger_test = dep_pre.get("shared_ledger_test") is True
             if self._shared_ledger_test:
                 if not hasattr(self.adapters, "require_dsh_tls"):
@@ -746,6 +748,9 @@ class Service:
                          "enrolled_by_sid_digest", "public_session_sha256"):
             if col_name not in ar_cols:
                 conn.execute(f"ALTER TABLE acceptor_trust_root ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
+        if getattr(self, "_production_task_preauth", False):
+            from .shared_task_start import ensure_tables
+            ensure_tables(conn)
 
     def ledger_instance_id(self, *, create_if_missing: bool = False) -> str:
         """只读返回当前账本已持久化的唯一实例标识；认证通过前绝不自动写入 ledger_meta。"""
@@ -1778,6 +1783,7 @@ class Service:
         "approval_request": {"category": "approval", "enabled": True, "auth": "pilot_endpoint", "task_scoped": True},
         "approval_status": {"category": "approval", "enabled": True, "auth": "pilot_endpoint", "task_scoped": True},
         "approval_pending": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
+        "propose_task": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "approval_decide": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
         "shared_pilot_step": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
         "approval_register": {"category": "approval", "enabled": True, "auth": "windows_elevated_admin_token", "task_scoped": False},
@@ -2231,6 +2237,7 @@ class Service:
                 and str(deployment.get("dsh_medium_client_sid") or "") == self._medium_dsh_sid
                 and deployment.get("dsh_windows_session_id") == self._medium_dsh_session
                 and (deployment.get("production_mode") is True) == getattr(self, "_production_mode", False)
+                and (deployment.get("production_task_preauth") is True) == getattr(self, "_production_task_preauth", False)
                 and deployment.get("opencode_pilot") == getattr(self, "_opencode_pilot", None)
                 and (deployment.get("shared_ledger_test") is True) == getattr(self, "_shared_ledger_test", False)
                 and (not getattr(self, "_shared_ledger_test", False)
@@ -2528,6 +2535,14 @@ class Service:
                 if (not hmac.compare_digest(base, frozen_base)
                         or not hmac.compare_digest(payload['isolated_retry']['base'], frozen_base)):
                     return {'ok': False, 'code': 'worktree_base_mismatch'}
+                if getattr(self, "_production_task_preauth", False) and payload['roles'][0] in ('dsh', 'opencode'):
+                    if payload['roles'][0] == 'opencode':
+                        from .opencode_pilot import idle_confirmed
+                        idle = idle_confirmed(self, target)
+                    else:
+                        idle = self.adapters.worktree_idle('dsh', 'dsh', target)
+                    if not idle:
+                        return {'ok': False, 'code': 'worktree_session_busy'}
             role, generation = self._read_live_control_state()
             if role != 'codex' or self._controller_binding_problem(role)[0]:
                 return {'ok': False, 'code': 'controller_binding_required'}
@@ -2551,7 +2566,8 @@ class Service:
                         'stepId': step_id, 'result': record['result']}
             if action == 'verify_binding':
                 safe = {'ok': True, 'taskId': task_id, 'action': action, 'role': 'dsh'}
-                if str((self.binding('dsh') or {}).get('verified') or '') != '0':
+                allowed = ('0', '1') if self._production_mode else ('0',)
+                if str((self.binding('dsh') or {}).get('verified') or '') not in allowed:
                     return {'ok': False, 'state': 'unknown', 'stepId': step_id}
                 def finish_verification(conn):
                     steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'],
@@ -2678,7 +2694,7 @@ class Service:
             return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
 
     def _current_desktop_session(self) -> int | None:
-        if not self._production_mode:
+        if not getattr(self, "_production_mode", False):
             return self._medium_dsh_session
         from .admin_auth import active_console_session_id
 
@@ -2689,8 +2705,9 @@ class Service:
 
     def _handle_approval(self, op: str, req: dict[str, Any], caller: Any) -> dict[str, Any]:
         from .admin_auth import AdminTokenContext
-        from .approval import denied, register_connection, require_approver
+        from .approval import denied, register_connection, require_approver, require_medium_dsh
         from .mcp_server import EndpointError
+        from . import shared_task_start
 
         try:
             with self.op_lock:
@@ -2699,11 +2716,21 @@ class Service:
                 if (queue is None or deployment is None
                         or not self._approval_deployment_matches(deployment)):
                     raise denied("approval_unavailable", "本机尚未启用该审批试点")
+                starts_enabled = shared_task_start.enabled(self, deployment)
+                production = getattr(self, "_production_mode", False)
+                if op == "propose_task":
+                    if not starts_enabled:
+                        raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
+                    session = self._current_desktop_session()
+                    require_medium_dsh(caller, self._medium_dsh_sid, session, no_ui_access=True)
+                    return shared_task_start.propose(self, deployment, req, session)
                 if op == 'shared_pilot_step':
                     if not self._shared_ledger_test:
                         raise denied('approval_endpoint_disabled', '仅共享试点允许此入口')
                     require_approver(caller, self._approval_sid, self._current_desktop_session(),
                                      desktop_mode=self._approval_desktop_mode)
+                    if starts_enabled and req.get("action") in ("confirm_plan", "dispatch", "review", "codex_handback"):
+                        raise denied("task_start_required", "生产任务由起跑审批后自动推进")
                     return self._execute_shared_pilot_step(req, deployment)
                 allowed = {
                     "approval_pending": set(),
@@ -2720,7 +2747,7 @@ class Service:
                         raise denied("approval_bad_request", "审批标识字段无效")
                 if op in ("approval_pending", "approval_decide"):
                     desktop_session = self._current_desktop_session()
-                    if self._production_mode and op == "approval_pending":
+                    if production and op == "approval_pending":
                         from .admin_auth import active_console_session_id
 
                         desktop_session = active_console_session_id()
@@ -2734,9 +2761,15 @@ class Service:
                                 conn.execute('PRAGMA query_only=ON')
                                 conn.execute('BEGIN')
                                 result['requests'].extend(pending_cards(conn))
-                        if self._production_mode and result.get("ok") is True:
+                                if starts_enabled:
+                                    result['requests'].extend(shared_task_start.pending(conn, desktop_session))
+                        if production and result.get("ok") is True:
                             self._desktop_anchor = (desktop_session, time.monotonic() + 20)
                         return result
+                    if req["request_id"].startswith("start-"):
+                        if not starts_enabled:
+                            raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
+                        return shared_task_start.decide(self, deployment, req, caller)
                     if getattr(self, '_shared_ledger_test', False) and req['request_id'].startswith('final-'):
                         from .shared_final_approvals import decide as decide_final, decision_status
                         with self.store.connect() as conn:
@@ -2750,7 +2783,7 @@ class Service:
                             return {'state': state}
                     intent = queue.intents.get(req["request_id"])
                     if intent is not None:
-                        if (self._production_mode
+                        if (production
                                 and getattr(intent.server._caller_token, "session_id", None) != desktop_session):
                             raise denied("approval_session_changed", "宿主调用来自此前的桌面会话")
                         endpoint = intent.server.endpoint_id
@@ -2878,6 +2911,8 @@ class Service:
                            "approval_request", "approval_status")
                 if getattr(self, "_shared_ledger_test", False):
                     allowed += ("send_mcp_message",)
+                if getattr(self, "_production_task_preauth", False):
+                    allowed += ("propose_task",)
                 high_decision_path = (
                     getattr(self, "_approval_desktop_mode", "separate_session") == "same_desktop_high"
                     and (op in ("approval_pending", "approval_decide") or
@@ -4819,17 +4854,22 @@ class Service:
             raise DomainError("branches_not_accepted", "交回缺少同一当前尝试的领取", exit_code=EXIT_BLOCKED)
         try:
             alias = self._attach_shared_proof_for_acceptance(conn, server.proof_db)
+            from .shared_task_start import has_policy, require_use
+            policy = has_policy(conn, task_id)
             for tool, receipt_id in (("trisession_claim_task", claim[0]["receipt_id"]),
                                      ("trisession_submit_result", receipt["receipt_id"])):
                 uses = conn.execute(
-                    f"SELECT 1 FROM {alias}.proofs WHERE task_id=? AND attempt_no=? AND binding_generation=? "
+                    f"SELECT approval_request_id FROM {alias}.proofs WHERE task_id=? AND attempt_no=? AND binding_generation=? "
                     "AND lower(conv_digest)=? AND approval_receipt_id=? AND tool_name=? AND used=1 "
-                    "AND approval_mode='human_confirmed' AND length(approval_request_id)>0 AND length(host_call_id)>0",
+                    "AND approval_mode=? AND length(approval_request_id)>0 AND length(host_call_id)>0",
                     (task_id, int(attempt["attempt_no"]), str(attempt["binding_generation"]),
-                     server.expected_conv_digest, receipt_id, tool),
+                     server.expected_conv_digest, receipt_id, tool,
+                     "policy_preauthorized" if policy else "human_confirmed"),
                 ).fetchall()
                 if len(uses) != 1:
                     raise DomainError("branches_not_accepted", "领取或交回缺少独立批准证据", exit_code=EXIT_BLOCKED)
+                if policy:
+                    require_use(conn, self, task_id, role, tool, int(attempt["attempt_no"]), uses[0][0])
             self._assert_pinned_worktree(attempt, receipt)
             workspace, acl, frozen = self._manual_worktree_acl(attempt)
             acl.verify(workspace, writable=False, expected_root=frozen)

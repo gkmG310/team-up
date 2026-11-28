@@ -1160,6 +1160,11 @@ class App:
         phase = "shared" if dep.get("shared_ledger_test") is True else "bootstrap"
         stop = self.config / (phase + ".stop") if is_six_pilot else None
         service_control = getattr(self, "_service_control", None)
+        advance_tasks = None
+        if service_control is not None and dep.get("production_task_preauth") is True:
+            from .shared_task_start import advance
+
+            advance_tasks = advance
         srv.start()
         try:
             if service_control is not None:
@@ -1168,6 +1173,8 @@ class App:
                 srv._thread.join(timeout=0.5)
                 if service_control is not None and service_control[0].is_set():
                     break
+                if advance_tasks is not None and srv._thread.is_alive():
+                    advance_tasks(self.service, dep)
                 if stop is not None and stop.is_file():
                     from .admin_auth import _MODIFY_RIGHTS, _path_access_is_protected, verify_protected_path
 
@@ -1178,13 +1185,13 @@ class App:
             pass
         finally:
             srv.stop()
-        if service_control is not None and dep.get("shared_ledger_test") is True:
-            from scripts.six_host_shared_pilot import _seal_shared_worktrees_after_stopped
+            if service_control is not None and dep.get("shared_ledger_test") is True:
+                from scripts.six_host_shared_pilot import _seal_shared_worktrees_after_stopped
 
-            report = _seal_shared_worktrees_after_stopped(dep)
-            if not report["writeAccessRevoked"]:
-                raise DomainError("production_closeout_unverified", "常驻协调器退出后的工作树收权仍需核验",
-                                  exit_code=EXIT_BLOCKED)
+                report = _seal_shared_worktrees_after_stopped(dep)
+                if not report["writeAccessRevoked"]:
+                    raise DomainError("production_closeout_unverified", "常驻协调器退出后的工作树收权仍需核验",
+                                      exit_code=EXIT_BLOCKED)
         return {"ok": True, "pipe_name": self.args.pipe_name}, 0
 
     def cmd_quotas(self) -> tuple[dict[str, Any], int]:

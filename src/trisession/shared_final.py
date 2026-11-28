@@ -58,6 +58,8 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
     roles = {'codex', 'dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity'}
     if len(rows) != 6 or {row[0] for row in rows} != roles:
         raise ValueError('shared final branches are incomplete')
+    from .shared_task_start import TOOLS, has_policy
+    policy = deployment_id.startswith('DEP-SIX-PROD-') and has_policy(conn, task_id)
     branches = []
     for role, status, review_state, handback_state, attempt, attempt_state, worktree_json in rows:
         if (status, review_state, handback_state, attempt_state) != ('reviewed', 'accepted', 'final', 'handed_back'):
@@ -101,6 +103,12 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
             raise ValueError('shared final artifact evidence is invalid') from exc
         branches.append({'role': role, 'attempt': attempt_no, 'handback_id': handback[0],
                          'review_id': review[0], 'commit_sha': commit, 'artifact_sha256': artifact})
+        if role != 'codex' and policy:
+            used = conn.execute("SELECT tool FROM task_policy_uses WHERE task_id=? AND role=?",
+                                (task_id, role)).fetchall()
+            if {item[0] for item in used} != set(TOOLS):
+                raise ValueError('shared final task preauthorization uses are incomplete')
+            branches[-1]['approval_mode'] = 'policy_preauthorized'
     summary = {'deployment_id': deployment_id, 'ledger_id': ledger_id, 'task_id': task_id,
                'binding_generation': str(binding[2]), 'control_generation': control[0],
                'material_sha256': root[0], 'session_digest': root[1],
@@ -139,7 +147,9 @@ def build_shared_final_card(summary, *, now=None):
     items = []
     for branch in summary['branches']:
         if (not isinstance(branch, dict)
-                or set(branch) != {'role', 'attempt', 'handback_id', 'review_id', 'commit_sha', 'artifact_sha256'}
+                or set(branch) - {'approval_mode'} != {'role', 'attempt', 'handback_id', 'review_id', 'commit_sha', 'artifact_sha256'}
+                or ('approval_mode' in branch and (match[1] != 'PROD' or branch['role'] == 'codex'
+                                                   or branch['approval_mode'] != 'policy_preauthorized'))
                 or not isinstance(branch['role'], str) or branch['role'] not in roles
                 or type(branch['attempt']) is not int or branch['attempt'] < 1
                 or any(not isinstance(branch[k], str) or not 0 < len(branch[k]) <= 128 for k in ('handback_id', 'review_id'))):
@@ -163,7 +173,8 @@ def build_shared_final_card(summary, *, now=None):
             'branches': items,
             'artifacts': [{'name': item['role'], 'attempt': item['attempt'], 'sha256': item['artifact_sha256'],
                            'commit': item['commit_sha'], 'handback': item['handback_id'],
-                           'review': item['review_id']} for item in items]}
+                           'review': item['review_id'],
+                           **({'approvalMode': item['approval_mode']} if 'approval_mode' in item else {})} for item in items]}
     card['displayedDigest'] = sha(canonical_json(card).encode())
     return card
 

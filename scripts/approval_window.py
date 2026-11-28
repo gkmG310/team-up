@@ -27,6 +27,8 @@ def main() -> int:
     register = commands.add_parser("register")
     register.add_argument("--connection-id", required=True)
     register.add_argument("--credential-sha", required=True)
+    propose = commands.add_parser("propose")
+    propose.add_argument("draft", type=Path)
     args = parser.parse_args()
     descriptor = load_coordinator_client(args.config_dir)
     if descriptor is None:
@@ -45,6 +47,14 @@ def main() -> int:
     if args.command == "register":
         result = call("approval_register", endpoint_id="dsh", connection_id=args.connection_id,
                       credential_sha=args.credential_sha)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 2
+    if args.command == "propose":
+        with args.draft.open("rb") as stream:
+            draft = json.loads(stream.read(65537))
+        if not isinstance(draft, dict) or set(draft) != {"request_id", "title", "scope", "plan"}:
+            raise ValueError("任务草案字段不符")
+        result = call("propose_task", **draft)
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get("ok") else 2
 
@@ -80,8 +90,8 @@ class MouseApproval:
 
 
 def approval_details_viewed(card, visible_end: float) -> bool:
-    """Six-branch final cards require the details to be scrollable to the end."""
-    return not card.get('branches') or visible_end >= 0.999
+    """Require the full task draft or final summary to be viewed."""
+    return not (card.get('branches') or card.get('draft')) or visible_end >= 0.999
 
 
 def validated_pending_cards(result, *, now=None):
@@ -161,6 +171,12 @@ def run_window(call) -> int:
                 fields += [("主控代次", card["controlGeneration"]), ("签发公钥摘要", card["signerFingerprint"])]
             if card.get("hostCompletion") == "not_verified":
                 fields.append(("宿主完成", "未核实"))
+            if card.get("draft"):
+                draft = card["draft"]
+                fields.extend((("任务标题", draft["title"]), ("任务范围", draft["scope"]),
+                               ("预授权", "各执行端仅限当前任务的第一次领取和交回。终验另行批准。"),
+                               ("宿主证据", "原会话自动领取和交回须取得宿主完成证明。")))
+                fields.extend((step["participant"], step["task_role"]) for step in draft["plan"])
             body.insert(tk.END, "\n".join(f"{label}  {value}" for label, value in fields))
             for item in card.get("artifacts", []):
                 label = '主控分支' if item['name'] == 'codex' and not item['sha256'] else '工件'
@@ -169,6 +185,8 @@ def run_window(call) -> int:
                     body.insert(tk.END, f"  尝试 {item['attempt']}")
                 if item.get("commit"):
                     body.insert(tk.END, f"\n  commit  {item['commit']}")
+                if item.get("approvalMode") == "policy_preauthorized":
+                    body.insert(tk.END, "\n  授权  任务预授权（policy_preauthorized）")
                 if item.get("handback"):
                     body.insert(tk.END, f"\n  交回  {item['handback']}  评审  {item.get('review', '')}")
         body.configure(state=tk.DISABLED)
@@ -216,7 +234,7 @@ def run_window(call) -> int:
         if card is None:
             return
         if decision == "approve" and not approval_details_viewed(card, body.yview()[1]):
-            feedback.set("请先滚动查看完整分支摘要")
+            feedback.set("请先滚动查看完整审批内容")
             return
         binding = {"request_id": card["requestId"], "displayed_digest": card["displayedDigest"]}
         try:
@@ -230,7 +248,7 @@ def run_window(call) -> int:
         refresh()
         feedback.set({"approved": "已批准，等待该次调用领取凭证",
                       "issued": "该次调用已领取凭证", "rejected": "本次已拒绝",
-                      "committed": "本次操作已记账，请在原会话查回执",
+                      "committed": "已建单并确认计划" if card.get("draft") else "本次操作已记账，请在原会话查回执",
                       "needs_verification": "结果待核，请在原会话查同一请求"}.get(
             result.get("state"), "审批未生效，请核对最新待审卡"))
 

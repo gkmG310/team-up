@@ -453,12 +453,8 @@ class ToolServer:
             ]
             params: list[Any] = [self.expected_conv_digest, name, args_sha, now, now]
             if intent is not None:
-                from .approval import WRITE_TOOLS, MESSAGE_TOOLS
-
                 clauses.extend(("approval_mode = ?", "approval_request_id COLLATE BINARY = ?"))
-                params.extend(("human_confirmed" if name in WRITE_TOOLS else
-                               ("human_confirmed_message" if intent.human_confirmed else "hook_message")
-                               if name in MESSAGE_TOOLS else "hook_readonly", approval_request_id))
+                params.extend((intent.approval_mode(), approval_request_id))
             branch_role = ""
             expected_attempt = None
             if self.source == "real":
@@ -595,6 +591,14 @@ class ToolServer:
                     from .approval import WRITE_TOOLS, MESSAGE_TOOLS
 
                     if name in WRITE_TOOLS:
+                        if intent.policy_preauthorized:
+                            from .shared_task_start import require_policy
+                            require_policy(tx_conn, self.service, req_task, branch_role, name, actual_attempt)
+                            if tx_conn.execute(
+                                "INSERT OR IGNORE INTO task_policy_uses VALUES (?,?,?,?)",
+                                (req_task, branch_role, name, intent.request_id),
+                            ).rowcount != 1:
+                                raise DomainError("task_preauthorization_spent", "该动作的任务预授权已消费")
                         kind = "claim" if name == "trisession_claim_task" else "handback"
                         receipt = tx_conn.execute(
                             "SELECT receipt_id FROM receipts WHERE task_id=? AND role=? AND attempt_no=? "
