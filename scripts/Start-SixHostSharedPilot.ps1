@@ -226,6 +226,9 @@ function New-BridgeCertificate([string]$Destination) {
     }
     $null = Invoke-Helper @($helper,'verify-openssl','--config-dir',$prep)
     New-ProtectedDirectory $Destination
+    $opensslConfig = Join-Path $Destination 'req.cnf'
+    [IO.File]::WriteAllText($opensslConfig, "[req]`ndistinguished_name=subject`n[subject]`n", [Text.Encoding]::ASCII)
+    Set-TrustedOwner $opensslConfig
     $envBefore = @{}
     foreach ($name in @('PATH','OPENSSL_CONF','OPENSSL_CONF_INCLUDE','OPENSSL_MODULES','OPENSSL_ENGINES')) {
         $envBefore[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -234,11 +237,11 @@ function New-BridgeCertificate([string]$Destination) {
     Push-Location -LiteralPath $Destination
     try {
         $env:PATH = $bin
-        $env:OPENSSL_CONF = 'NUL'
+        $env:OPENSSL_CONF = 'req.cnf'
         $now = [DateTime]::UtcNow
         $before = $now.AddMinutes(-2).ToString('yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture) + 'Z'
         $after = $now.AddMinutes(45).ToString('yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture) + 'Z'
-        & (Join-Path $bin 'openssl.exe') req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc `
+        & (Join-Path $bin 'openssl.exe') req -config 'req.cnf' -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc `
             -not_before $before -not_after $after -subj '/CN=127.0.0.1' `
             -addext 'basicConstraints=critical,CA:FALSE' -addext 'keyUsage=critical,digitalSignature' `
             -addext 'extendedKeyUsage=serverAuth' -addext 'subjectAltName=IP:127.0.0.1' `
