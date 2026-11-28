@@ -172,8 +172,12 @@ class KimiWorkCoordinator:
         if set(req) != fields or not isinstance(req["tool_args"], dict):
             return {"ok": False, "code": "kimiwork_bad_request"}
         try:
-            require_medium_dsh(caller, self.desktop_sid, self.desktop_session, no_ui_access=True)
+            production = getattr(self.service, "_production_mode", False) is True
+            desktop_session = self.service._current_desktop_session() if production else self.desktop_session
+            require_medium_dsh(caller, self.desktop_sid, desktop_session, no_ui_access=True)
             with self.service.store.lock(), self.service.op_lock:
+                if production:
+                    require_medium_dsh(caller, self.desktop_sid, self.service._current_desktop_session(), no_ui_access=True)
                 if op == 'kimiwork_verify_binding':
                     session, call_id = req['session_id'], req['host_call_id']
                     challenge = req['tool_args'].get('teamup_binding_challenge')
@@ -221,7 +225,7 @@ class KimiWorkCoordinator:
                                 or not verify_receipt(self.config['public_key_hex'], receipt_bytes(saved['receipt']), saved.get('signature'))):
                             raise IntentError('binding_challenge_invalid')
                         return {'ok': True, 'hook': veto(saved)}
-                    if str(binding.get('verified') or '') != '0':
+                    if str(binding.get('verified') or '') not in (('0', '1') if production else ('0',)):
                         raise IntentError('binding_challenge_invalid')
                     payload = {'status': 'binding_verified', 'endpoint': self.endpoint_id,
                                'deployment_id': row[0], 'ledger_id': row[1], 'binding_generation': row[2],

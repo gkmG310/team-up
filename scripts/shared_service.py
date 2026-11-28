@@ -1,0 +1,102 @@
+"""Run an installed Team up production worker from its fixed SCM definition."""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import re
+import sys
+
+PACKAGE = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(PACKAGE), str(PACKAGE / "src")]
+
+from trisession.admin_auth import get_current_windows_token_identity, load_deployment_config, verify_protected_path
+from trisession.windows_service import run_service
+
+
+def coordinator(root: Path, stop, ready) -> int:
+    from scripts.six_host_shared_pilot import _strict_phase_json, run_bootstrap_coordinator, run_shared_coordinator
+
+    config = root / "private"
+    config_file = config / "deployment.json"
+    deployment, _ = load_deployment_config(config_file)
+    if not deployment or deployment.get("production_mode") is not True:
+        raise PermissionError("installed production configuration is required")
+    raw = _strict_phase_json(config_file.read_bytes())
+    driver = run_shared_coordinator if deployment["shared_ledger_test"] else run_bootstrap_coordinator
+    return driver(raw, config_dir=config, service_control=(stop, ready))
+
+
+def signer(root: Path, stop, ready) -> int:
+    from scripts.codex_final_pilot import call, load_shared_signer_descriptor, read, shared_sign_once
+
+    token = get_current_windows_token_identity()
+    descriptor = load_shared_signer_descriptor(root, token.user_sid)
+    tag = root.name.rsplit("-", 1)[-1]
+    if descriptor.get("deploymentId") != "DEP-SIX-PROD-" + tag:
+        raise PermissionError("production signer descriptor does not match its install")
+    journal_dir = root / "signer-output"
+    if not verify_protected_path(journal_dir, service_sid=token.user_sid, private=True, exact_trust=True):
+        raise PermissionError("production signer journal directory is unverified")
+    recovery = []
+    for path in journal_dir.glob("sign-journal-*.json"):
+        if (not re.fullmatch(r"sign-journal-final-[a-f0-9]{24}\.json", path.name)
+                or not verify_protected_path(path, service_sid=token.user_sid, private=True, exact_trust=True)):
+            raise PermissionError("production signer journal is unverified")
+        entry = read(path)
+        if entry.get("state") == "signed" and entry.get("submission") == "started":
+            recovery.append(entry["statement"]["task_id"])
+    ready()
+    last_committed = ""
+    while not stop.is_set():
+        try:
+            for task_id in recovery.copy():
+                readback = call(descriptor, {"op": "accept_ready", "task_id": task_id})
+                if not readback.get("ok"):
+                    return 2
+                if readback.get("committed"):
+                    if shared_sign_once(descriptor, task_id, journal_dir).get("state") != "historical_committed":
+                        return 2
+                recovery.remove(task_id)
+            state = call(descriptor, {"op": "accept_ready"})
+        except OSError:
+            stop.wait(2)
+            continue
+        if state.get("ok") is not True:
+            return 2
+        task = state.get("taskId")
+        if task and task != last_committed:
+            if not isinstance(task, str) or not re.fullmatch(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", task):
+                return 2
+            outcome = shared_sign_once(descriptor, task, journal_dir)
+            if outcome.get("state") == "historical_committed":
+                last_committed = task
+            elif outcome.get("state") not in ("pending_human_approval", "approval_rejected", "approval_expired"):
+                return 2
+        stop.wait(2)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("worker", choices=("coordinator", "signer"))
+    parser.add_argument("--root", type=Path, required=True)
+    args = parser.parse_args()
+    root = args.root
+    package_name = "package" if args.worker == "coordinator" else "signer-package"
+    token = get_current_windows_token_identity()
+    if (not root.is_absolute() or root.parent.resolve() != Path("C:/ProgramData").resolve()
+            or not re.fullmatch(r"TeamUpR9SixProd-[a-f0-9]{8}", root.name)
+            or PACKAGE != (root / package_name).resolve()
+            or not token.identity_complete or token.source != "windows_process_token" or token.session_id != 0
+            or token.elevated is not False or token.is_admin is not False or token.integrity_level != "Medium"
+            or token.admin_group_present or token.ui_access is not False
+            or not verify_protected_path(Path(__file__).resolve(), service_sid=token.user_sid,
+                                         private=True, exact_trust=True)):
+        raise PermissionError("protected noninteractive production service identity is required")
+    if args.worker == "coordinator":
+        return run_service("TeamUpCoordinator", lambda stop, ready: coordinator(root, stop, ready))
+    return run_service("TeamUpSigner", lambda stop, ready: signer(root, stop, ready))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

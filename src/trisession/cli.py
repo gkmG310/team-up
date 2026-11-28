@@ -445,7 +445,7 @@ class App:
                         f"真实模式启动受保护协调器服务失败：缺少可验证部署配置（{dep_err}）",
                         exit_code=EXIT_BLOCKED,
                     )
-                if str(dep.get("deployment_id") or "").startswith("DEP-SIX-TEST-"):
+                if str(dep.get("deployment_id") or "").startswith(("DEP-SIX-TEST-", "DEP-SIX-PROD-")):
                     if args.command != "coordinator-serve":
                         raise DomainError("shared_daemon_unavailable", "共享试点只允许唯一协调器入口",
                                           exit_code=EXIT_BLOCKED)
@@ -1111,6 +1111,12 @@ class App:
 
             try:
                 preflight_shared_ledger(self.service, dep, self.config)
+                if dep.get("production_mode") is True:
+                    from scripts.six_host_shared_pilot import _seal_shared_worktrees_after_stopped, verify_production_dsh_pin
+
+                    verify_production_dsh_pin(dep, self.config)
+                    if not _seal_shared_worktrees_after_stopped(dep)["writeAccessRevoked"]:
+                        raise PermissionError("interrupted worktree write access has not been revoked")
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, PermissionError) as exc:
                 raise DomainError("shared_preflight_unverified", "六端目标或账本状态未核实，拒绝恢复工作树或打开管道",
                                   exit_code=EXIT_BLOCKED) from exc
@@ -1128,6 +1134,10 @@ class App:
 
             try:
                 seed_or_check_shared_ledger(self.service, dep, self.config)
+                if dep.get("production_mode") is True:
+                    from scripts.six_host_shared_pilot import initialize_production_connections
+
+                    initialize_production_connections(self.service, dep, self.config)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, PermissionError) as exc:
                 raise DomainError("shared_seed_unverified", "六端静态初始化未核实或存在部分状态，保留现场并拒绝打开管道",
                                   exit_code=EXIT_BLOCKED) from exc
@@ -1138,7 +1148,8 @@ class App:
             owner_sid=owner_sid,
             io_timeout_sec=float((dep or {}).get("pipe_io_timeout_sec") or 10.0),
         )
-        is_six_pilot = self.args.source == "real" and str(dep.get("deployment_id") or "").startswith("DEP-SIX-TEST-")
+        is_six_pilot = self.args.source == "real" and str(dep.get("deployment_id") or "").startswith(
+            ("DEP-SIX-TEST-", "DEP-SIX-PROD-"))
         if is_six_pilot:
             from .lifecycle import register_shutdown_check
 
@@ -1148,10 +1159,15 @@ class App:
                                      and not getattr(srv, "_stop_event", None))
         phase = "shared" if dep.get("shared_ledger_test") is True else "bootstrap"
         stop = self.config / (phase + ".stop") if is_six_pilot else None
+        service_control = getattr(self, "_service_control", None)
         srv.start()
         try:
+            if service_control is not None:
+                service_control[1]()
             while srv._thread and srv._thread.is_alive():
                 srv._thread.join(timeout=0.5)
+                if service_control is not None and service_control[0].is_set():
+                    break
                 if stop is not None and stop.is_file():
                     from .admin_auth import _MODIFY_RIGHTS, _path_access_is_protected, verify_protected_path
 
@@ -1162,6 +1178,13 @@ class App:
             pass
         finally:
             srv.stop()
+        if service_control is not None and dep.get("shared_ledger_test") is True:
+            from scripts.six_host_shared_pilot import _seal_shared_worktrees_after_stopped
+
+            report = _seal_shared_worktrees_after_stopped(dep)
+            if not report["writeAccessRevoked"]:
+                raise DomainError("production_closeout_unverified", "常驻协调器退出后的工作树收权仍需核验",
+                                  exit_code=EXIT_BLOCKED)
         return {"ok": True, "pipe_name": self.args.pipe_name}, 0
 
     def cmd_quotas(self) -> tuple[dict[str, Any], int]:
@@ -1238,7 +1261,7 @@ def _shared_lifecycle_for_args(args, expected_deployment=None, expected_config_s
         dep, _ = load_deployment_config(config_dir / "deployment.json")
         if expected_deployment is not None and dep != expected_deployment:
             raise PermissionError("coordinator deployment differs from the requested phase")
-        if dep and str(dep.get("deployment_id") or "").startswith("DEP-SIX-TEST-"):
+        if dep and str(dep.get("deployment_id") or "").startswith(("DEP-SIX-TEST-", "DEP-SIX-PROD-")):
             if not isinstance(expected_deployment, dict) or dep != expected_deployment:
                 raise PermissionError("shared coordinator requires the exact phase deployment")
             with coordinator_lifecycle(dep, config_dir):
@@ -1254,7 +1277,7 @@ def _shared_lifecycle_for_args(args, expected_deployment=None, expected_config_s
 
 
 def main(argv: list[str] | None = None, *, _expected_shared_deployment=None,
-         _expected_shared_config_sha256="") -> int:
+         _expected_shared_config_sha256="", _service_control=None) -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
     except Exception:
@@ -1263,20 +1286,26 @@ def main(argv: list[str] | None = None, *, _expected_shared_deployment=None,
     args = parser.parse_args(argv)
     try:
         with _shared_lifecycle_for_args(args, _expected_shared_deployment, _expected_shared_config_sha256) as locked_deployment:
+            if _service_control is not None and not (locked_deployment or {}).get("production_mode"):
+                raise PermissionError("SCM control requires the protected production deployment")
             app = App(args, _locked_shared_deployment=locked_deployment)
+            app._service_control = _service_control
             payload, code = app.run()
-            if args.command == "board-serve":
+            if args.command == "board-serve" or _service_control is not None:
                 return code
             emit(payload)
             return code
     except DomainError as exc:
-        emit(exc.as_dict())
+        if _service_control is None:
+            emit(exc.as_dict())
         return exc.exit_code
     except FileNotFoundError as exc:
-        emit({"ok": False, "code": "file_not_found", "error": str(exc)})
+        if _service_control is None:
+            emit({"ok": False, "code": "file_not_found", "error": str(exc)})
         return EXIT_USAGE
     except Exception as exc:
-        emit({"ok": False, "code": "internal_error", "error": f"{type(exc).__name__}: {exc}"})
+        if _service_control is None:
+            emit({"ok": False, "code": "internal_error", "error": f"{type(exc).__name__}: {exc}"})
         return EXIT_ERROR
 
 

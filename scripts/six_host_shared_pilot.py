@@ -29,6 +29,8 @@ _INSTALL = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path[:0] = [str(_INSTALL), str(_INSTALL / "src")]
 
+from trisession.admin_auth import SIX_DEPLOYMENT_RE
+
 _SID = re.compile(r"S-1-5-21(?:-[0-9]+){4}\Z")
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _KEY = re.compile(r"[0-9a-f]{128}\Z")
@@ -43,6 +45,8 @@ _KIMICODE_METADATA_SHA = "db2fd04020b870f56076de4db62da4873783cc026c37658b4070b1
 _OPENCODE_METADATA_SHA = "6012c9d256c0c46e0f4349a397725ddb68aa54a5e384abffae3ac9001f041ec9"
 _ANTIGRAVITY_METADATA_SHA = "2fbaa6893d9bfd41a3b42cf215cc93d6fd9076f116f84348c25997f29bef2062"
 _PROGRAM_DATA = Path("C:/ProgramData")
+_SHARED_ROOT_RE = re.compile(r"TeamUpR9Six(Test|Prod)-([a-f0-9]{8})")
+_SHARED_PREP_RE = re.compile(r"TeamUpR9Six(Test|Prod)Prep-([a-f0-9]{8})")
 # The authorized desktop workspace is fixed independently of the service user's profile.
 _CODEX_WORKSPACE = Path("C:/Users/Administrator/Documents/SampleApp")
 
@@ -219,7 +223,7 @@ def load_pinned_targets(paths: dict, *, test_root: Path, codex_workspace: Path, 
     test_root, codex_workspace = Path(test_root), Path(codex_workspace)
     if (not test_root.is_absolute() or ".." in test_root.parts
             or test_root.parent.resolve() != _PROGRAM_DATA.resolve()
-            or not re.fullmatch(r"TeamUpR9SixTest-[a-f0-9]{8}", test_root.name)
+            or not _SHARED_ROOT_RE.fullmatch(test_root.name)
             or not codex_workspace.is_absolute() or codex_workspace.resolve() != _CODEX_WORKSPACE.resolve()):
         raise ValueError("test or Codex workspace differs from the pinned boundary")
     from trisession.admin_auth import read_path_security_info
@@ -298,7 +302,11 @@ def make_policy(root: Path, tag: str, *, service_sid: str, signer_sid: str,
                 targets_sha256: str, pilot_base: str = '') -> dict:
     """Create one fresh shared policy; never read or reuse a single-host secret."""
     root = Path(root)
+    root_profile = _SHARED_ROOT_RE.fullmatch(root.name)
+    production = bool(root_profile and root_profile[1] == "Prod")
+    kind = "PROD" if production else "TEST"
     if (not root.is_absolute() or ".." in root.parts or not re.fullmatch(r"[a-f0-9]{8}", tag)
+            or production and root_profile[2] != tag
             or not all(isinstance(s, str) and _SID.fullmatch(s) for s in (service_sid, signer_sid, desktop_sid))
             or len({service_sid, signer_sid, desktop_sid}) != 3
             or type(desktop_session) is not int or desktop_session < 1
@@ -327,13 +335,14 @@ def make_policy(root: Path, tag: str, *, service_sid: str, signer_sid: str,
     fp = hashlib.sha256(bytes.fromhex(codex_key)).hexdigest()
     seed = secrets.token_hex(32)
     return {
-        "deployment_id": "DEP-SIX-TEST-" + tag, "ledger_instance_id": "LEDGER-SIX-TEST-" + tag,
-        "state_root": str(root / ("six-test-" + tag)), "protected_config_root": str(root / "private"),
+        "deployment_id": f"DEP-SIX-{kind}-" + tag, "ledger_instance_id": f"LEDGER-SIX-{kind}-" + tag,
+        "state_root": str(root / (f"six-{kind.lower()}-" + tag)), "protected_config_root": str(root / "private"),
         "protected_config_owner_sids": ["S-1-5-32-544"], "service_sid": service_sid,
         "service_sid_mode": "token_user", "acceptor_client_sid": signer_sid,
         "allowed_admin_sids": ["S-1-5-18"], "allowed_mcp_client_sids": [desktop_sid],
         "approval_client_sid": desktop_sid, "approval_desktop_mode": "same_desktop_high",
-        "dsh_medium_client_sid": desktop_sid, "dsh_windows_session_id": desktop_session,
+        "dsh_medium_client_sid": desktop_sid,
+        **({"production_mode": True} if production else {"dsh_windows_session_id": desktop_session}),
         "coordinator_pipe": "\\\\.\\pipe\\teamup-r9-six-" + tag, "pipe_io_timeout_sec": 5,
         "shared_ledger_test": True, "shared_targets_sha256": targets_sha256,
         "opencode_pilot": {"session_sha256": opencode_session_digest, "host_version": "2.4.2"},
@@ -363,6 +372,7 @@ def make_bootstrap_policy(shared: dict, *, elevated_desktop_sid: str) -> dict:
         raise ValueError("bootstrap identity is invalid")
     bootstrap = copy.deepcopy(shared)
     bootstrap["shared_ledger_test"] = False
+    bootstrap.pop("production_task_preauth", None)
     bootstrap["allowed_admin_sids"] = [elevated_desktop_sid]
     bootstrap["allowed_mcp_client_sids"] = []
     for field in ("approval_client_sid", "dsh_medium_client_sid", "dsh_windows_session_id",
@@ -396,8 +406,7 @@ def make_phase_transition_records(bootstrap_bytes: bytes, shared_bytes: bytes, *
         raise ValueError('phase configurations must be objects')
     verify_policy_transition(bootstrap, shared, elevated_desktop_sid=elevated_desktop_sid)
     dep = shared.get('deployment_id')
-    match = re.fullmatch(r'DEP-SIX-TEST-([a-f0-9]{8})', str(dep))
-    if not match or shared.get('ledger_instance_id') != 'LEDGER-SIX-TEST-' + match.group(1):
+    if not SIX_DEPLOYMENT_RE.fullmatch(str(dep)) or shared.get('ledger_instance_id') != dep.replace("DEP-", "LEDGER-", 1):
         raise ValueError('phase deployment and ledger are invalid')
     fields = {'deployment_id': dep, 'ledger_instance_id': shared['ledger_instance_id'],
               'bootstrap_sha256': hashlib.sha256(bootstrap_bytes).hexdigest(),
@@ -409,9 +418,9 @@ def decide_phase_recovery(marker: dict, deployment_bytes: bytes, *, deployment_i
                           ledger_instance_id: str, root_generation: int) -> str:
     """Classify an interrupted transition without changing disk or approving recovery."""
     expected = {'state', 'deployment_id', 'ledger_instance_id', 'bootstrap_sha256', 'shared_sha256', 'target_phase'}
-    match = re.fullmatch(r'DEP-SIX-TEST-([a-f0-9]{8})', str(deployment_id))
     if (not isinstance(marker, dict) or set(marker) != expected or marker.get('state') != 'preparing'
-            or not match or ledger_instance_id != 'LEDGER-SIX-TEST-' + match.group(1)
+            or not SIX_DEPLOYMENT_RE.fullmatch(str(deployment_id))
+            or ledger_instance_id != deployment_id.replace("DEP-", "LEDGER-", 1)
             or marker.get('target_phase') != 'shared' or marker.get('deployment_id') != deployment_id
             or marker.get('ledger_instance_id') != ledger_instance_id
             or type(root_generation) is not int or root_generation != 1
@@ -520,6 +529,14 @@ def _stage_protected_phase_file(path: Path, data: bytes, service_sid: str) -> No
             temp.unlink(missing_ok=True)
 
 
+def _transition_desktop_session(shared: dict) -> int:
+    if shared.get("production_mode") is True:
+        from trisession.admin_auth import active_console_session_id
+
+        return active_console_session_id() or 0
+    return shared["dsh_windows_session_id"]
+
+
 def stage_phase_transition(bootstrap: dict, shared: dict, *, elevated_desktop_sid: str,
                            config_dir: Path, shared_input: Path) -> None:
     """Stage protected inputs after bootstrap exits, without publishing the phase."""
@@ -531,7 +548,7 @@ def stage_phase_transition(bootstrap: dict, shared: dict, *, elevated_desktop_si
         raise ValueError('invalid phase staging input location')
     sid = shared['service_sid']
     with transition_lifecycle(bootstrap, config_dir, desktop_sid=elevated_desktop_sid,
-                              desktop_session=shared['dsh_windows_session_id']):
+                              desktop_session=_transition_desktop_session(shared)):
         before = _read_protected_phase_file(config_dir / 'deployment.json', sid)
         after = _read_protected_phase_file(shared_input, sid)
         if _strict_phase_json(before) != bootstrap or _strict_phase_json(after) != shared:
@@ -571,7 +588,7 @@ def switch_shared_policy(bootstrap: dict, shared: dict, *, elevated_desktop_sid:
     before_file = config_dir / 'deployment.bootstrap.recovery.json'
     after_file = config_dir / 'deployment.shared.recovery.json'
     with transition_lifecycle(bootstrap, config_dir, desktop_sid=elevated_desktop_sid,
-                              desktop_session=shared['dsh_windows_session_id']):
+                              desktop_session=_transition_desktop_session(shared)):
         before = _read_protected_phase_file(active, shared['service_sid'])
         after = _read_protected_phase_file(staged_path, shared['service_sid'])
         if (_read_protected_phase_file(before_file, shared['service_sid']) != before
@@ -707,7 +724,7 @@ def recover_phase_transition(bootstrap: dict, shared: dict, *, elevated_desktop_
     commit_file = config_dir / 'phase-transition.committed.staged.json'
     sid = shared['service_sid']
     with transition_lifecycle(bootstrap, config_dir, desktop_sid=elevated_desktop_sid,
-                              desktop_session=shared['dsh_windows_session_id']):
+                              desktop_session=_transition_desktop_session(shared)):
         verify_phase_parent_acl(shared, config_dir)
         before, after = _read_protected_phase_file(before_file, sid), _read_protected_phase_file(after_file, sid)
         preparing, committed = make_phase_transition_records(before, after, elevated_desktop_sid=elevated_desktop_sid)
@@ -987,6 +1004,9 @@ def _seed_shared_ledger_locked(service, shared: dict, targets: dict) -> dict:
                                              "liveCallbackVerified": False, "checked_at": datetime.now(timezone.utc).isoformat()})
             if str(created["binding"].get("verified")) != "0":
                 raise RuntimeError("static target must not be marked as live verified")
+        if shared.get("production_mode") is True:
+            return {"verificationStage": "preflight_static_only", "liveCallbackVerified": False,
+                    "dispatchCount": 0}
         grant("create_task")
         task = service.create_task(title="Team up 六端联测试点", scope="隔离测试任务；仅使用各自授权的独立工作树。",
                                    plan=make_test_plan(), require_plan_confirm=True)["task"]["task_id"]
@@ -1066,10 +1086,13 @@ def _read_shared_preflight(shared: dict, config_dir: Path, *, ledger_path: Path 
     if not tasks and not bindings:
         return targets, {"state": "fresh", "liveCallbackVerified": False}
     expected = {entry["participant"] for entry in make_test_plan()}
-    if (len(tasks) != 1 or tasks[0].get("source") != "real" or len(bindings) != 6
+    production = shared.get("production_mode") is True
+    if ((not production and len(tasks) != 1) or any(task.get("source") != "real" for task in tasks)
+            or len(bindings) != 6
             or {row.get("role") for row in bindings} != expected):
         raise RuntimeError("shared ledger initialization is partial; preserve state")
-    Service._require_six_host_plan(Service.normalize_plan(json.loads(tasks[0]["plan_json"])))
+    for task in tasks:
+        Service._require_six_host_plan(Service.normalize_plan(json.loads(task["plan_json"])))
     for row in bindings:
         role = row["role"]
         target = targets[role]
@@ -1078,15 +1101,19 @@ def _read_shared_preflight(shared: dict, config_dir: Path, *, ledger_path: Path 
         if (row.get("harness") != role or row.get("transport") != ("self" if role == "codex" else "mcp-claim")
                 or row.get("revoked_at") or any(row.get(key) != target.get(value) for key, value in checks.items())):
             raise RuntimeError("shared binding changed; preserve state")
-    return targets, {"taskId": tasks[0]["task_id"], "state": "existing", "liveCallbackVerified": False}
+    status = {"state": "existing", "liveCallbackVerified": False}
+    if not production:
+        status["taskId"] = tasks[0]["task_id"]
+    return targets, status
 
 
 def make_coordinator_descriptor(shared: dict) -> dict:
     """Return the public, non-secret pipe identity descriptor."""
     dep = shared.get("deployment_id", "") if isinstance(shared, dict) else ""
-    match = re.fullmatch(r"DEP-SIX-TEST-([a-f0-9]{8})", dep)
+    match = SIX_DEPLOYMENT_RE.fullmatch(dep)
     if (not match or shared.get("shared_ledger_test") is not True
-            or shared.get("coordinator_pipe") != "\\\\.\\pipe\\teamup-r9-six-" + match.group(1)
+            or (shared.get("production_mode") is True) != (match[1] == "PROD")
+            or shared.get("coordinator_pipe") != "\\\\.\\pipe\\teamup-r9-six-" + match[2]
             or not isinstance(shared.get("service_sid"), str) or not _SID.fullmatch(shared["service_sid"])
             or shared.get("service_sid_mode") != "token_user"):
         raise ValueError("shared coordinator descriptor is invalid")
@@ -1108,7 +1135,7 @@ def make_shared_signer_descriptor(shared: dict) -> dict:
     if (not isinstance(signer, str) or not _SID.fullmatch(signer)
             or not isinstance(desktop, str) or not _SID.fullmatch(desktop)
             or len({signer, desktop, coordinator['service_sid']}) != 3
-            or shared.get('ledger_instance_id') != 'LEDGER-SIX-TEST-' + tag
+            or shared.get('ledger_instance_id') != coordinator['deployment_id'].replace("DEP-", "LEDGER-", 1)
             or not isinstance(public, str) or not _KEY.fullmatch(public)
             or not isinstance(session, str) or not _HEX.fullmatch(session)
             or fingerprint != hashlib.sha256(bytes.fromhex(public)).hexdigest()
@@ -1244,8 +1271,9 @@ def make_shared_publication(assembled: dict, *, root: Path, dsh_port: int, dsh_c
         raise ValueError('shared launch endpoints or target digest changed')
     bridge = make_dsh_bridge_material(shared, endpoints['dsh'], credentials['dsh'], root=root,
                                       port=dsh_port, cert_sha256=dsh_cert_sha256)
-    bridge['client']['bridge'].update(lifecycle_stop_file=str(root / 'public/dsh-runtime/stop'),
-                                      lifecycle_expires_at=int((time.time() + 180 * 60) * 1000))
+    if shared.get("production_mode") is not True:
+        bridge['client']['bridge'].update(lifecycle_stop_file=str(root / 'public/dsh-runtime/stop'),
+                                          lifecycle_expires_at=int((time.time() + 180 * 60) * 1000))
     native_regs = assembled['registrations']
     for role in ('dsh', 'opencode'):
         expected = {'id': credentials[role]['connectionId'],
@@ -1270,7 +1298,8 @@ def make_dsh_shared_plugin(*, tag: str, config_path: Path, install: Path) -> byt
     """Bundle only the pinned guard and bridge with a fresh isolated config path."""
     if (not re.fullmatch(r'[a-f0-9]{8}', tag) or not config_path.is_absolute()
             or not install.is_absolute() or install != _INSTALL
-            or config_path != _PROGRAM_DATA / ('TeamUpR9SixTest-' + tag) / 'public' / 'dsh-shared-config.json'):
+            or config_path not in tuple(_PROGRAM_DATA / (f'TeamUpR9Six{kind}-' + tag) /
+                                       'public' / 'dsh-shared-config.json' for kind in ('Test', 'Prod'))):
         raise ValueError('DSH shared plugin paths are invalid')
     name = 'trisession-dsh-shared-' + tag
     wrapper = ("import { existsSync, readFileSync } from 'node:fs'\nimport * as guard from './guard.js'\n"
@@ -1282,12 +1311,14 @@ def make_dsh_shared_plugin(*, tag: str, config_path: Path, install: Path) -> byt
                "  if (!c.guard?.targetSessionId || c.guard.targetSessionId!==c.bridge?.session_id || "
                "c.guard.approvalPilot!==true || c.guard.sharedLedgerPilot!==true || "
                "c.bridge.allow_real_delivery!==true || c.bridge.tls_required!==true) throw new Error('shared_config_invalid')\n"
-               "  const stopped = () => Date.now() >= c.bridge.lifecycle_expires_at || existsSync(c.bridge.lifecycle_stop_file)\n"
+               "  const stopped = () => Boolean(c.bridge.lifecycle_stop_file) &&\n"
+               "    (Date.now() >= c.bridge.lifecycle_expires_at || existsSync(c.bridge.lifecycle_stop_file))\n"
                "  if (stopped()) throw new Error('shared_pilot_stopped')\n"
                "  const guardHandle = ctx.plugin(guard, c.guard)\n"
                "  let bridgeHandle\n"
                "  try { await guardHandle; bridgeHandle = ctx.plugin(bridge, c.bridge); await bridgeHandle }\n"
                "  catch (error) { await guardHandle.dispose(); throw error }\n"
+               "  if (!c.bridge.lifecycle_stop_file) return\n"
                "  ctx.effect(() => {\n"
                "    const timer = setInterval(() => {\n"
                "      if (!stopped()) return\n"
@@ -1327,10 +1358,11 @@ def preflight_targets_to_protected_file(request: dict, destination: Path) -> dic
     from scripts.codex_final_pilot import protected_write
     caller = get_current_windows_token_identity()
     destination = Path(destination)
+    profile = _SHARED_PREP_RE.fullmatch(destination.parent.name)
     if (not isinstance(request, dict) or set(request) != {'paths', 'test_root', 'codex_workspace', 'codex_evidence'}
             or not destination.is_absolute() or destination.name != 'preflight-targets.json'
             or destination.parent.parent.resolve() != _PROGRAM_DATA.resolve()
-            or not re.fullmatch(r'TeamUpR9SixTestPrep-[a-f0-9]{8}', destination.parent.name)
+            or not profile
             or not caller.identity_complete or caller.source != 'windows_process_token'
             or caller.integrity_level != 'High' or caller.elevated is not True
             or caller.is_admin is not True or caller.admin_group_enabled is not True
@@ -1338,7 +1370,7 @@ def preflight_targets_to_protected_file(request: dict, destination: Path) -> dic
             or not verify_protected_path(destination.parent, private=True, exact_trust=True)):
         raise PermissionError('protected target preflight is unavailable')
     root = Path(request['test_root'])
-    if root.name.rsplit('-', 1)[-1] != destination.parent.name.rsplit('-', 1)[-1]:
+    if root.name != f"TeamUpR9Six{profile[1]}-{profile[2]}":
         raise ValueError('preflight and deployment tags differ')
     targets = load_pinned_targets(request['paths'], test_root=root,
                                   codex_workspace=Path(request['codex_workspace']),
@@ -1359,20 +1391,21 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
     from trisession.antigravity_bridge import plugin_files
     caller = get_current_windows_token_identity()
     root = Path(root)
+    profile = _SHARED_ROOT_RE.fullmatch(root.name)
     fields = {'targets_file', 'targets_sha256', 'service_sid', 'signer_sid', 'desktop_sid', 'desktop_session',
               'codex_public_key', 'manual_public_keys', 'pilot_base', 'dsh_port', 'dsh_cert_sha256'}
     if (not isinstance(request, dict) or set(request) != fields or not root.is_absolute()
             or root.parent.resolve() != _PROGRAM_DATA.resolve()
-            or not re.fullmatch(r'TeamUpR9SixTest-[a-f0-9]{8}', root.name)
+            or not profile
             or not caller.identity_complete or caller.source != 'windows_process_token'
             or caller.user_sid != request['desktop_sid'] or caller.session_id != request['desktop_session']
             or caller.integrity_level != 'High' or caller.elevated is not True or caller.is_admin is not True
             or caller.admin_group_enabled is not True or caller.admin_group_deny_only is not False
             or caller.ui_access is not False):
         raise PermissionError('shared configuration publication requires the pinned High desktop')
-    tag = root.name.rsplit('-', 1)[-1]
+    tag = profile[2]
     target_file = Path(request['targets_file'])
-    if target_file != _PROGRAM_DATA / ('TeamUpR9SixTestPrep-' + tag) / 'preflight-targets.json':
+    if target_file != _PROGRAM_DATA / f'TeamUpR9Six{profile[1]}Prep-{tag}' / 'preflight-targets.json':
         raise ValueError('protected target snapshot path differs')
     raw = _read_initial_phase_input(target_file)
     targets = _strict_phase_json(raw)
@@ -1433,15 +1466,16 @@ def prepare_shared_base(root: Path, service_sid: str) -> dict:
     from trisession.attempt_worktree import _git_binary
     caller = get_current_windows_token_identity()
     root = Path(root)
+    profile = _SHARED_ROOT_RE.fullmatch(root.name)
     if (not root.is_absolute() or root.parent.resolve() != _PROGRAM_DATA.resolve()
-            or not re.fullmatch(r'TeamUpR9SixTest-[a-f0-9]{8}', root.name)
+            or not profile
             or not _SID.fullmatch(service_sid) or not caller.identity_complete
             or caller.source != 'windows_process_token' or caller.integrity_level != 'High'
             or caller.elevated is not True or caller.is_admin is not True
             or caller.admin_group_enabled is not True or caller.admin_group_deny_only is not False
             or caller.ui_access is not False):
         raise PermissionError('shared baseline requires the elevated pilot desktop')
-    main, staging, state = root / 'worktree-main', root / 'staging.git', root / ('six-test-' + root.name.rsplit('-', 1)[-1])
+    main, staging, state = root / 'worktree-main', root / 'staging.git', root / f'six-{profile[1].lower()}-{profile[2]}'
     if (not verify_protected_path(root, service_sid=service_sid, private=False)
             or not all(verify_protected_path(path, service_sid=service_sid, private=True, exact_trust=True)
                        for path in (main, staging, state))):
@@ -1475,10 +1509,9 @@ def publish_dsh_tls(root: Path, prep: Path, *, desktop_sid: str, service_sid: st
                                       verify_protected_path)
     caller = get_current_windows_token_identity()
     root, prep = Path(root), Path(prep)
-    tag = root.name.rsplit('-', 1)[-1]
+    profile = _SHARED_ROOT_RE.fullmatch(root.name)
     if (not root.is_absolute() or root.parent.resolve() != _PROGRAM_DATA.resolve()
-            or not re.fullmatch(r'TeamUpR9SixTest-[a-f0-9]{8}', root.name)
-            or prep != _PROGRAM_DATA / ('TeamUpR9SixTestPrep-' + tag)
+            or not profile or prep != _PROGRAM_DATA / f'TeamUpR9Six{profile[1]}Prep-{profile[2]}'
             or not _SID.fullmatch(desktop_sid) or not _SID.fullmatch(service_sid) or desktop_sid == service_sid
             or not caller.identity_complete or caller.source != 'windows_process_token'
             or caller.user_sid != desktop_sid or caller.integrity_level != 'High'
@@ -1508,7 +1541,7 @@ def publish_dsh_tls(root: Path, prep: Path, *, desktop_sid: str, service_sid: st
     return {'ok': True, 'certificateSha256': fingerprint}
 
 
-def run_bootstrap_coordinator(bootstrap: dict, *, config_dir: Path) -> int:
+def run_bootstrap_coordinator(bootstrap: dict, *, config_dir: Path, service_control=None) -> int:
     """Run phase one only under the dedicated non-elevated service identity."""
     from trisession import cli
     from trisession.admin_auth import get_current_windows_token_identity, load_deployment_config, verify_protected_path
@@ -1534,10 +1567,11 @@ def run_bootstrap_coordinator(bootstrap: dict, *, config_dir: Path) -> int:
     return cli.main(["--source", "real", "--mode", "native", "--config-dir", str(config_dir),
                      "--state-dir", bootstrap["state_root"], "coordinator-serve",
                      "--pipe-name", bootstrap["coordinator_pipe"]], _expected_shared_deployment=loaded,
-                    _expected_shared_config_sha256=hashlib.sha256(raw_bytes).hexdigest())
+                    _expected_shared_config_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                    **({"_service_control": service_control} if service_control is not None else {}))
 
 
-def run_shared_coordinator(shared: dict, *, config_dir: Path) -> int:
+def run_shared_coordinator(shared: dict, *, config_dir: Path, service_control=None) -> int:
     """Start the shared coordinator only after its independent root is verified.
 
     The external launcher must verify the runtime/ACL before executing this code
@@ -1569,9 +1603,49 @@ def run_shared_coordinator(shared: dict, *, config_dir: Path) -> int:
         return cli.main(["--source", "real", "--mode", "native", "--config-dir", str(config_dir),
                          "--state-dir", shared["state_root"], "coordinator-serve",
                          "--pipe-name", shared["coordinator_pipe"]], _expected_shared_deployment=loaded,
-                        _expected_shared_config_sha256=hashlib.sha256(raw_bytes).hexdigest())
+                        _expected_shared_config_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                        **({"_service_control": service_control} if service_control is not None else {}))
     finally:
         os.environ.pop("TRISESSION_ALLOW_REAL_DELIVERY", None)
+
+
+def verify_production_dsh_pin(shared: dict, config_dir: Path) -> None:
+    """Verify the installation pin before the persistent coordinator exposes its pipe."""
+    from trisession.admin_auth import verify_protected_path
+
+    sid = shared["service_sid"]
+    manifest = config_dir / "dsh.bridge.json"
+    cert = config_dir / "dsh-bridge.crt"
+    if not all(verify_protected_path(path, service_sid=sid, private=True, exact_trust=True)
+               for path in (manifest, cert)):
+        raise PermissionError("production DSH certificate material is not protected")
+    cfg = _strict_phase_json(manifest.read_bytes())
+    pem = cert.read_text(encoding="ascii")
+    if (cfg.get("tls_cert_file") != cert.name
+            or hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest() != cfg.get("expected_cert_sha256")):
+        raise PermissionError("production DSH certificate does not match its installation pin")
+
+
+def initialize_production_connections(service, shared: dict, config_dir: Path) -> None:
+    """Reuse only the two frozen native connection identities from the protected installation."""
+    from trisession.admin_auth import get_current_windows_token_identity
+    from trisession.approval import register_connection
+
+    raw = _read_protected_phase_file(config_dir / "native-registrations.json", shared["service_sid"])
+    records = _strict_phase_json(raw)
+    if set(records) != {"dsh", "opencode"}:
+        raise ValueError("installed native connection set differs")
+    with service.store.lock(), service.op_lock:
+        caller = get_current_windows_token_identity()
+        for role, entry in records.items():
+            if not isinstance(entry, dict) or set(entry) != {"id", "sha256"}:
+                raise ValueError("installed native connection is invalid")
+            server, _, _, _ = service._load_coordinator_mcp_tool(
+                "list_mcp_tasks", {"op": "list_mcp_tasks", "endpoint_id": role, "tool_args": {}},
+                caller, approval_setup=True,
+            )
+            register_connection(server, connection_id=entry["id"], credential_sha=entry["sha256"],
+                                _production_startup=True)
 
 
 def enroll_bootstrap_root(shared: dict, bootstrap: dict, *, elevated_desktop_sid: str) -> dict:
@@ -1608,12 +1682,13 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
 
     desc = make_coordinator_descriptor(shared)
     tag = desc["deployment_id"].rsplit("-", 1)[-1]
+    profile = "Prod" if shared.get("production_mode") is True else "Test"
     root = Path(shared["state_root"]).parent
     attempts = Path(shared["attempt_worktree"]["worktree_parent"])
     ledger = Path(shared["state_root"]) / "real" / "hub.sqlite3"
     if (not root.is_absolute() or root.parent.resolve() != _PROGRAM_DATA.resolve()
-            or root.name != "TeamUpR9SixTest-" + tag or attempts != root / "attempts"
-            or Path(shared["state_root"]) != root / ("six-test-" + tag)):
+            or root.name != f"TeamUpR9Six{profile}-{tag}" or attempts != root / "attempts"
+            or Path(shared["state_root"]) != root / f"six-{profile.lower()}-{tag}"):
         raise ValueError("shared closeout paths do not match the isolated deployment")
     if not verify_protected_path(root, service_sid=shared["service_sid"], private=False):
         raise PermissionError("shared closeout root is not protected")
@@ -1828,11 +1903,12 @@ def main(argv: list[str] | None = None) -> int:
     caller = get_current_windows_token_identity()
     config_dir = args.config_dir
     root = config_dir.parent
+    profile = _SHARED_ROOT_RE.fullmatch(root.name)
     if args.action in ('stage-transition', 'switch-transition', 'recover-transition', 'enroll-bootstrap',
                        'pilot-step', 'closeout-seal'):
         if (not config_dir.is_absolute() or config_dir.name != 'private'
                 or root.parent.resolve() != _PROGRAM_DATA.resolve()
-                or not re.fullmatch(r'TeamUpR9SixTest-[a-f0-9]{8}', root.name)
+                or not profile
                 or not caller.identity_complete or caller.source != 'windows_process_token'
                 or caller.integrity_level != 'High' or caller.elevated is not True
                 or caller.is_admin is not True or caller.admin_group_enabled is not True
@@ -1843,7 +1919,7 @@ def main(argv: list[str] | None = None) -> int:
         shared = _strict_phase_json(raw)
         sid = shared.get('service_sid', '')
         if (not _SID.fullmatch(str(sid)) or _read_protected_phase_file(shared_input, sid) != raw
-                or shared.get('deployment_id') != 'DEP-SIX-TEST-' + root.name.rsplit('-', 1)[-1]
+                or shared.get('deployment_id') != f'DEP-SIX-{profile[1].upper()}-{profile[2]}'
                 or shared.get('protected_config_root') != str(config_dir)
                 or shared.get('approval_client_sid') != caller.user_sid):
             raise PermissionError('phase transition input is not protected or does not match the desktop')
@@ -1879,7 +1955,7 @@ def main(argv: list[str] | None = None) -> int:
             from trisession.admin_auth import AdminPipeServer
             from trisession.lifecycle import transition_lifecycle
             with transition_lifecycle(shared, config_dir, desktop_sid=caller.user_sid,
-                                      desktop_session=shared['dsh_windows_session_id']):
+                                      desktop_session=_transition_desktop_session(shared)):
                 sentinel = AdminPipeServer(shared['coordinator_pipe'],
                     lambda _req, _caller: {'ok': False, 'code': 'closeout_in_progress'},
                     allowed_sids=[caller.user_sid], owner_sid='S-1-5-32-544')
@@ -1897,7 +1973,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if (not config_dir.is_absolute() or config_dir.name != "private"
             or root.parent.resolve() != _PROGRAM_DATA.resolve()
-            or not re.fullmatch(r"TeamUpR9SixTest-[a-f0-9]{8}", root.name)
+            or not profile
             or not caller.identity_complete or caller.source != "windows_process_token"
             or caller.integrity_level != "Medium" or caller.elevated is not False
             or caller.is_admin is not False or caller.admin_group_present or caller.ui_access is not False
@@ -1906,8 +1982,8 @@ def main(argv: list[str] | None = None) -> int:
         raise PermissionError("coordinator entry identity or protected path is invalid")
     bootstrap = json.loads((config_dir / "deployment.json").read_text(encoding="utf-8"))
     if (bootstrap.get("service_sid") != caller.user_sid
-            or bootstrap.get("deployment_id") != "DEP-SIX-TEST-" + root.name.rsplit("-", 1)[-1]
-            or bootstrap.get("state_root") != str(root / ("six-test-" + root.name.rsplit("-", 1)[-1]))):
+            or bootstrap.get("deployment_id") != f"DEP-SIX-{profile[1].upper()}-{profile[2]}"
+            or bootstrap.get("state_root") != str(root / f"six-{profile[1].lower()}-{profile[2]}")):
         raise PermissionError("coordinator entry deployment does not match its isolated root")
     if args.action == "bootstrap":
         return run_bootstrap_coordinator(bootstrap, config_dir=config_dir)

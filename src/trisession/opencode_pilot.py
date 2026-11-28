@@ -6,10 +6,11 @@ import json
 import re
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 
 from .adapters import HostBridgeAdapter
 from .approval import ApprovalQueue
-from .core import DomainError, EXIT_BLOCKED, canonical, utcnow
+from .core import DomainError, EXIT_BLOCKED, canonical, parse_timestamp, utcnow
 from .mcp_server import EndpointError
 
 
@@ -147,8 +148,13 @@ def handle_wake(service, req, caller):
                 "list_mcp_tasks", {"op": "list_mcp_tasks", "endpoint_id": "opencode", "tool_args": {}}, caller,
             )
             candidate = service.binding('opencode') or {}
+            production = getattr(service, '_production_mode', False)
+            # An idle authenticated callback can refresh a stale installed binding.
+            verified_at = parse_timestamp(str(candidate.get('verified_at') or ''))
+            renew = (production and str(candidate.get('verified') or '') == '1'
+                     and (verified_at is None or verified_at < datetime.now(timezone.utc) - timedelta(hours=12)))
             preflight_health = (op == 'opencode_health' and getattr(service, '_shared_ledger_test', False)
-                                and str(candidate.get('verified') or '') == '0')
+                                and (str(candidate.get('verified') or '') == '0' or (renew and req['running'] is False)))
             if preflight_health:
                 if (not service._opencode_matches(candidate) or candidate.get('revoked_at')
                         or req['session_id'] != candidate.get('session_id')

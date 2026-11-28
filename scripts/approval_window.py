@@ -23,6 +23,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     window = commands.add_parser("window")
     window.add_argument("--same-desktop-high", action="store_true")
+    window.add_argument("--detach-console", action="store_true")
     register = commands.add_parser("register")
     register.add_argument("--connection-id", required=True)
     register.add_argument("--credential-sha", required=True)
@@ -56,6 +57,9 @@ def main() -> int:
         except OSError:
             print("无法验证 High IL 审批进程及受保护安装", file=sys.stderr)
             return 2
+    if args.detach_console and os.name == "nt":
+        import ctypes
+        ctypes.windll.kernel32.FreeConsole()
     return run_window(call)
 
 

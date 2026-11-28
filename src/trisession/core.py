@@ -574,7 +574,7 @@ class Service:
             )
             if not ok_src:
                 raise DomainError(src_code, src_msg, exit_code=EXIT_BLOCKED)
-            if str(dep_pre.get("deployment_id") or "").startswith("DEP-SIX-TEST-"):
+            if str(dep_pre.get("deployment_id") or "").startswith(("DEP-SIX-TEST-", "DEP-SIX-PROD-")):
                 from .lifecycle import (capture_coordinator_lifecycle, coordinator_lifecycle_is_live,
                                         coordinator_lifecycle_connection, poison_coordinator_lifecycle)
                 shared_lifecycle = capture_coordinator_lifecycle(dep_pre, require_phase=True)
@@ -606,6 +606,8 @@ class Service:
         self._approval_desktop_mode = "separate_session"
         self._medium_dsh_sid = ""
         self._medium_dsh_session = None
+        self._production_mode = False
+        self._desktop_anchor: tuple[int, float] | None = None
         self._approval_queue = None
         self._kimiwork_runtime = None
         self._manual_runtimes = {}
@@ -618,6 +620,7 @@ class Service:
         self._opencode_health = None
         if self.source == "real" and not self.read_only:
             self._opencode_pilot = dep_pre.get("opencode_pilot")
+            self._production_mode = dep_pre.get("production_mode") is True
             self._shared_ledger_test = dep_pre.get("shared_ledger_test") is True
             if self._shared_ledger_test:
                 if not hasattr(self.adapters, "require_dsh_tls"):
@@ -1801,6 +1804,7 @@ class Service:
         # 独立终验（1 类）：单次可撤销 Codex 终验授权（含任务/原会话/Codex 绑定代次/主控代次/根代次/材料指纹）
         "accept_task": {"category": "acceptor", "enabled": True, "auth": "single_use_codex_acceptor_grant", "task_scoped": True},
         "accept_intent": {"category": "readonly", "enabled": True, "auth": "windows_acceptor_signer_sid", "task_scoped": True},
+        "accept_ready": {"category": "readonly", "enabled": True, "auth": "windows_acceptor_signer_sid", "task_scoped": False},
         # 保留的受控协调器运行操作（4 类）：单次签名操作授权 + 角色/动作/任务作用域 + 提交前代次复核
         "poll": {"category": "coordinator_ops", "enabled": True, "auth": "single_use_coordinator_op_grant", "allowed_roles": ("live_controller", "scheduler"), "task_scoped": "optional"},
         "verify_delivery": {"category": "coordinator_ops", "enabled": True, "auth": "single_use_coordinator_op_grant", "allowed_roles": ("live_controller", "scheduler"), "task_scoped": True},
@@ -2095,7 +2099,7 @@ class Service:
                                   exit_code=EXIT_BLOCKED)
             if not approval_setup:
                 if self._medium_dsh_sid:
-                    require_medium_dsh(caller_token, self._medium_dsh_sid, self._medium_dsh_session,
+                    require_medium_dsh(caller_token, self._medium_dsh_sid, self._current_desktop_session(),
                                        no_ui_access=self._approval_desktop_mode == "same_desktop_high")
                 else:
                     require_client_token(caller_token, ep_allowed_sids[0])
@@ -2226,6 +2230,7 @@ class Service:
                 and deployment.get("approval_desktop_mode", "separate_session") == self._approval_desktop_mode
                 and str(deployment.get("dsh_medium_client_sid") or "") == self._medium_dsh_sid
                 and deployment.get("dsh_windows_session_id") == self._medium_dsh_session
+                and (deployment.get("production_mode") is True) == getattr(self, "_production_mode", False)
                 and deployment.get("opencode_pilot") == getattr(self, "_opencode_pilot", None)
                 and (deployment.get("shared_ledger_test") is True) == getattr(self, "_shared_ledger_test", False)
                 and (not getattr(self, "_shared_ledger_test", False)
@@ -2239,7 +2244,7 @@ class Service:
 
     def _verify_shared_live_binding(self, role: str, endpoint: dict[str, Any], *, method: str,
                                     readback: bool = False) -> dict[str, Any]:
-        """Upgrade only a pinned, unattempted shared binding after its scoped callback."""
+        """Accept scoped live evidence for an initial verification or installed binding refresh."""
         from .admin_auth import sign_operation_grant
 
         methods = {'dsh': 'tls13-pinned-dsh-health', 'opencode': 'protected-opencode-health-callback',
@@ -2255,6 +2260,8 @@ class Service:
             if not self._approval_deployment_matches(deployment):
                 raise DomainError('approval_unavailable', '共享试点配置已变化', exit_code=EXIT_BLOCKED)
             binding = self.binding(role) or {}
+            verified = str(binding.get('verified') or '')
+            refresh = getattr(self, '_production_mode', False) and verified == '1' and not readback
             if readback and str(binding.get('verified') or '') != '1':
                 raise DomainError('mcp_binding_unverified', '只读回执要求已验证绑定', exit_code=EXIT_BLOCKED)
             active_attempts = (any(int(branch.get('current_attempt') or 0) != 0
@@ -2267,7 +2274,7 @@ class Service:
                     or any(str(binding.get(k) or '') != str(endpoint.get(ek) or '') or not binding.get(k)
                            for k, ek in (('host', 'host'), ('session_id', 'sessionId'),
                                          ('account', 'account'), ('workspace', 'workspace')))
-                    or (active_attempts and not readback)):
+                    or (active_attempts and not (readback or refresh))):
                 raise DomainError('mcp_binding_unverified', '绑定身份已变化或已有尝试', exit_code=EXIT_BLOCKED)
             expires = parse_timestamp(str(binding.get('valid_until') or ''))
             if expires is not None and datetime.now(timezone.utc) > expires:
@@ -2282,9 +2289,9 @@ class Service:
                 raise DomainError('mcp_binding_unverified', 'DSH 版本不匹配', exit_code=EXIT_BLOCKED)
             if json.loads(binding.get('affected_json') or '[]') or binding.get('blocked_reason'):
                 raise DomainError('mcp_binding_unverified', '绑定存在待处理变更', exit_code=EXIT_BLOCKED)
-            if str(binding.get('verified') or '') == '1':
+            if verified == '1' and not refresh:
                 return {'ok': True, 'state': 'binding_verified', 'endpoint': role, 'hostCompletion': 'not_verified'}
-            if str(binding.get('verified') or '') != '0':
+            if verified != '0' and not refresh:
                 raise DomainError('mcp_binding_unverified', '绑定状态无效', exit_code=EXIT_BLOCKED)
             issuer = (deployment.get('trusted_issuers') or {}).get('shared-setup') or {}
             secret = issuer.get('key_material')
@@ -2454,6 +2461,8 @@ class Service:
             return {'ok': False, 'code': 'approval_bad_request'}
         with self.store.lock(), self.op_lock:
             tasks = self.store.rows('tasks')
+            if self._production_mode:
+                tasks = [task for task in tasks if task['status'] not in ('accepted', 'cancelled')]
             if action == 'discover_task':
                 if len(tasks) != 1 or tasks[0].get('source') != 'real':
                     return {'ok': False, 'code': 'shared_task_mismatch'}
@@ -2565,9 +2574,11 @@ class Service:
                 import secrets
                 role = payload['role']
                 target = self.binding(role) or {}
-                if (str(target.get('verified') or '') != '0' or target.get('revoked_at')
-                        or self.store.rows('attempts', role=role)
-                        or any(int(b.get('current_attempt') or 0) for b in self.store.rows('branches', session_key=role))):
+                allowed_verification = ('0', '1') if self._production_mode else ('0',)
+                if (str(target.get('verified') or '') not in allowed_verification or target.get('revoked_at')
+                        or (not self._production_mode and (self.store.rows('attempts', role=role)
+                            or any(int(b.get('current_attempt') or 0)
+                                   for b in self.store.rows('branches', session_key=role))))):
                     return {'ok': False, 'state': 'unknown', 'stepId': step_id}
                 challenge = secrets.token_hex(32)
                 expires = time.time() + 600
@@ -2580,7 +2591,7 @@ class Service:
                                  'generation TEXT NOT NULL, challenge_sha TEXT NOT NULL, expires_at REAL NOT NULL, '
                                  'call_id TEXT NOT NULL, signed_json TEXT NOT NULL, used INTEGER NOT NULL)')
                     previous = conn.execute('SELECT expires_at,used FROM shared_binding_challenges WHERE role=?', (role,)).fetchone()
-                    if previous and (previous[1] or previous[0] > time.time()):
+                    if previous and (previous[0] > time.time() or (previous[1] and not self._production_mode)):
                         raise DomainError('binding_challenge_active', '已有有效的会话核验挑战', exit_code=EXIT_BLOCKED)
                     conn.execute('DELETE FROM shared_binding_challenges WHERE role=?', (role,))
                     conn.execute('INSERT INTO shared_binding_challenges VALUES(?,?,?,?,?,?,?,?,?)',
@@ -2666,6 +2677,16 @@ class Service:
                 conn.execute('COMMIT')
             return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
 
+    def _current_desktop_session(self) -> int | None:
+        if not self._production_mode:
+            return self._medium_dsh_session
+        from .admin_auth import active_console_session_id
+
+        anchor = self._desktop_anchor
+        if anchor and time.monotonic() < anchor[1] and active_console_session_id() == anchor[0]:
+            return anchor[0]
+        return None
+
     def _handle_approval(self, op: str, req: dict[str, Any], caller: Any) -> dict[str, Any]:
         from .admin_auth import AdminTokenContext
         from .approval import denied, register_connection, require_approver
@@ -2681,7 +2702,7 @@ class Service:
                 if op == 'shared_pilot_step':
                     if not self._shared_ledger_test:
                         raise denied('approval_endpoint_disabled', '仅共享试点允许此入口')
-                    require_approver(caller, self._approval_sid, self._medium_dsh_session,
+                    require_approver(caller, self._approval_sid, self._current_desktop_session(),
                                      desktop_mode=self._approval_desktop_mode)
                     return self._execute_shared_pilot_step(req, deployment)
                 allowed = {
@@ -2698,7 +2719,12 @@ class Service:
                     if not isinstance(req[field], str) or len(req[field]) > 256:
                         raise denied("approval_bad_request", "审批标识字段无效")
                 if op in ("approval_pending", "approval_decide"):
-                    require_approver(caller, self._approval_sid, self._medium_dsh_session,
+                    desktop_session = self._current_desktop_session()
+                    if self._production_mode and op == "approval_pending":
+                        from .admin_auth import active_console_session_id
+
+                        desktop_session = active_console_session_id()
+                    require_approver(caller, self._approval_sid, desktop_session,
                                      desktop_mode=self._approval_desktop_mode)
                     if op == "approval_pending":
                         result = queue.pending()
@@ -2708,6 +2734,8 @@ class Service:
                                 conn.execute('PRAGMA query_only=ON')
                                 conn.execute('BEGIN')
                                 result['requests'].extend(pending_cards(conn))
+                        if self._production_mode and result.get("ok") is True:
+                            self._desktop_anchor = (desktop_session, time.monotonic() + 20)
                         return result
                     if getattr(self, '_shared_ledger_test', False) and req['request_id'].startswith('final-'):
                         from .shared_final_approvals import decide as decide_final, decision_status
@@ -2722,6 +2750,9 @@ class Service:
                             return {'state': state}
                     intent = queue.intents.get(req["request_id"])
                     if intent is not None:
+                        if (self._production_mode
+                                and getattr(intent.server._caller_token, "session_id", None) != desktop_session):
+                            raise denied("approval_session_changed", "宿主调用来自此前的桌面会话")
                         endpoint = intent.server.endpoint_id
                         runtime = self._manual_runtime_for(endpoint)
                         if runtime is not None:
@@ -2784,7 +2815,7 @@ class Service:
         if set(req) != {"op", "deployment_id"} or req["op"] != "board_snapshot":
             return {"ok": False, "code": "board_bad_request"}
         try:
-            require_medium_dsh(caller_token, self._medium_dsh_sid, self._medium_dsh_session, no_ui_access=True)
+            require_medium_dsh(caller_token, self._medium_dsh_sid, self._current_desktop_session(), no_ui_access=True)
         except DomainError:
             return {"ok": False, "code": "board_identity_denied"}
         try:
@@ -2817,6 +2848,8 @@ class Service:
             return {'ok': False, 'code': 'approval_endpoint_disabled'}
         if op == "board_snapshot":
             return self._shared_board_snapshot(req, caller_token)
+        if op == "accept_ready":
+            return self._production_accept_ready(req, caller_token)
         if matrix_entry["category"] == "opencode":
             from .opencode_pilot import handle_wake
 
@@ -3420,9 +3453,57 @@ class Service:
         if (not expected_sid or not isinstance(caller_token, AdminTokenContext)
                 or caller_token.source != "windows_named_pipe_client_token"
                 or caller_token.user_sid != expected_sid or not caller_token.identity_complete
-                or caller_token.admin_group_present or caller_token.is_admin or caller_token.elevated):
+                or caller_token.admin_group_present or caller_token.is_admin or caller_token.elevated
+                or (dep.get("production_mode") is True
+                    and (caller_token.session_id != 0 or caller_token.integrity_level != "Medium"
+                         or caller_token.ui_access is not False))):
             raise DomainError("acceptor_signer_unauthorized", "终验签发只允许登记的独立 Windows 签发账号",
                               exit_code=EXIT_BLOCKED)
+
+    def _production_accept_ready(self, req: dict[str, Any], caller_token: Any) -> dict[str, Any]:
+        from .shared_final import shared_final_summary_from_snapshot
+
+        if not self._production_mode or not self._shared_ledger_test or set(req) not in ({"op"}, {"op", "task_id"}):
+            return {"ok": False, "code": "production_accept_discovery_disabled"}
+        task_id = req.get("task_id", "")
+        if "task_id" in req and (not isinstance(task_id, str) or not re.fullmatch(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", task_id)):
+            return {"ok": False, "code": "bad_accept_intent"}
+        try:
+            dep, _ = self._load_deployment()
+            if not self._approval_deployment_matches(dep):
+                return {"ok": False, "code": "approval_unavailable"}
+            self._require_acceptor_signer(dep, caller_token)
+            with self.store.connect() as conn:
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("BEGIN")
+                if task_id:
+                    committed = conn.execute("SELECT 1 FROM tasks WHERE task_id=? AND source='real' "
+                                             "AND acceptance_state='accepted'", (task_id,)).fetchone()
+                    return {"ok": True, "committed": committed is not None}
+                now = time.time()
+                row = conn.execute(
+                    "SELECT t.task_id FROM tasks t LEFT JOIN final_acceptance_approvals a ON a.request_id=("
+                    "SELECT request_id FROM final_acceptance_approvals WHERE task_id=t.task_id AND used=0 "
+                    "ORDER BY created_at DESC LIMIT 1) WHERE t.source='real' "
+                    "AND coalesce(t.acceptance_state,'')<>'accepted' AND t.status NOT IN ('accepted','cancelled','paused') "
+                    "AND coalesce(t.cancel_state,'none') IN ('','none') "
+                    "AND (a.request_id IS NULL OR (a.state IN ('pending','approved') AND a.expires_at>? "
+                    "AND (a.statement_expires_at IS NULL OR a.statement_expires_at>?))) "
+                    "AND (SELECT count(*) FROM branches b WHERE b.task_id=t.task_id "
+                    "AND b.status='reviewed' AND b.review_state='accepted' AND b.handback_state='final')=6 "
+                    "ORDER BY t.task_id LIMIT 1", (now, now),
+                ).fetchone()
+                if row:
+                    try:
+                        shared_final_summary_from_snapshot(conn, row[0], deployment_id=dep["deployment_id"],
+                                                          ledger_id=dep["ledger_instance_id"], now=now)
+                    except ValueError:
+                        return {"ok": True, "taskId": ""}
+            return {"ok": True, "taskId": row[0] if row else ""}
+        except DomainError as exc:
+            return {"ok": False, "code": exc.code}
+        except (OSError, sqlite3.Error):
+            return {"ok": False, "code": "approval_unavailable"}
 
     def _shared_final_intent(self, task_id: str, caller_token: Any, *, reapply: bool = False,
                              abandon_request_id: str = '') -> dict[str, Any]:

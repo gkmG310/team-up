@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import threading
 
-from .admin_auth import (_K32, INVALID_HANDLE_VALUE, GENERIC_READ, GENERIC_WRITE,
+from .admin_auth import (_K32, INVALID_HANDLE_VALUE, GENERIC_READ, GENERIC_WRITE, SIX_DEPLOYMENT_RE,
                          get_current_windows_token_identity, verify_protected_path)
 
 _OPEN_ALWAYS = 4
@@ -260,15 +260,15 @@ def transition_lifecycle(deployment: dict, config_dir: Path, *, desktop_sid: str
     root = Path(deployment.get("state_root", ""))
     config_dir = Path(config_dir)
     token = get_current_windows_token_identity()
-    match = re.fullmatch(r"DEP-SIX-TEST-([a-f0-9]{8})", str(dep_id))
+    match = SIX_DEPLOYMENT_RE.fullmatch(str(dep_id))
     sid_pattern = r"S-1-5-21(?:-[0-9]+){4}"
     if (not match or not re.fullmatch(sid_pattern, str(sid))
             or not re.fullmatch(sid_pattern, str(desktop_sid)) or desktop_sid == sid
             or type(desktop_session) is not int or desktop_session < 1
             or deployment.get("service_sid_mode") != "token_user"
             or not root.is_absolute() or not config_dir.is_absolute()
-            or root.name != "six-test-" + match.group(1)
-            or root.parent.name != "TeamUpR9SixTest-" + match.group(1)
+            or root.name != "six-" + match[1].lower() + "-" + match[2]
+            or root.parent.name != "TeamUpR9Six" + match[1].title() + "-" + match[2]
             or root.parent.parent.resolve() != Path("C:/ProgramData").resolve()
             or config_dir != root.parent / "private"
             or config_dir != Path(deployment.get("protected_config_root", ""))
@@ -303,12 +303,12 @@ def coordinator_lifecycle(deployment: dict, config_dir: Path):
     root = Path(deployment.get("state_root", ""))
     config_dir = Path(config_dir)
     token = get_current_windows_token_identity()
-    match = re.fullmatch(r"DEP-SIX-TEST-([a-f0-9]{8})", str(dep_id))
+    match = SIX_DEPLOYMENT_RE.fullmatch(str(dep_id))
     if (not match or not re.fullmatch(r"S-1-5-21(?:-[0-9]+){4}", str(sid))
             or deployment.get("service_sid_mode") != "token_user"
             or not root.is_absolute() or not config_dir.is_absolute()
-            or root.name != "six-test-" + match.group(1)
-            or root.parent.name != "TeamUpR9SixTest-" + match.group(1)
+            or root.name != "six-" + match[1].lower() + "-" + match[2]
+            or root.parent.name != "TeamUpR9Six" + match[1].title() + "-" + match[2]
             or root.parent.parent.resolve() != Path("C:/ProgramData").resolve()
             or config_dir != root.parent / "private"
             or config_dir != Path(deployment.get("protected_config_root", ""))

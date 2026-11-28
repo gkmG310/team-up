@@ -70,6 +70,7 @@ _SCM_SERVICE_SID_RE = re.compile(r"S-1-5-80(?:-[0-9]{1,10}){5}", re.I)
 _SHARED_SERVICE_ACCOUNTS = frozenset({"S-1-5-18", "S-1-5-19", "S-1-5-20"})
 ALLOWED_SERVICE_SID_MODES = ("token_user", "scm_service_sid")
 PROTECTED_CONFIG_ANCHOR_SIDS = frozenset({"S-1-5-18", BUILTIN_ADMINS_SID})
+SIX_DEPLOYMENT_RE = re.compile(r"DEP-SIX-(TEST|PROD)-([a-f0-9]{8})")
 
 
 class _OVERLAPPED(ctypes.Structure):
@@ -366,6 +367,16 @@ def canonical_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def active_console_session_id() -> int | None:
+    if os.name != "nt" or _K32 is None:
+        return None
+    call = _K32.WTSGetActiveConsoleSessionId
+    call.argtypes = []
+    call.restype = wt.DWORD
+    session = call()
+    return session if 0 < session < 0xFFFFFFFF else None
+
+
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest().lower()
 
@@ -391,6 +402,21 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
     state_root_path = Path(state_root)
     if not state_root_path.is_absolute() or ".." in state_root_path.parts:
         return None, "受控部署配置 state_root 必须为绝对路径且不含上级越界段"
+    production_mode = raw.get("production_mode", False)
+    six_profile = SIX_DEPLOYMENT_RE.fullmatch(dep_id)
+    if type(production_mode) is not bool or production_mode != bool(six_profile and six_profile[1] == "PROD"):
+        return None, "同账本生产标识与 production_mode 必须一致"
+    if production_mode and (
+        ledger_id != dep_id.replace("DEP-", "LEDGER-", 1)
+        or state_root_path.name != "six-prod-" + six_profile[2]
+        or service_sid_mode != "token_user"
+        or not re.fullmatch(r"S-1-5-21(?:-[0-9]+){4}", service_sid)
+    ):
+        return None, "同账本生产部署需要独立账本与专用 Windows 用户 SID"
+    production_preauth = raw.get("production_task_preauth", False)
+    if type(production_preauth) is not bool or (
+            production_preauth and (not production_mode or raw.get("shared_ledger_test") is not True)):
+        return None, "任务预授权只允许在已启用的受保护生产部署内使用"
     if not isinstance(admin_sids, list) or not admin_sids or not all(
         isinstance(s, str) and _SID_RE.fullmatch(s.strip()) for s in admin_sids
     ):
@@ -431,7 +457,8 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
                 or limited_dsh_sid not in mcp_client_sids
                 or limited_dsh_sid in {service_sid, acceptor_client_sid, *(s.strip() for s in admin_sids)}
                 or high_desktop != (limited_dsh_sid == approval_client_sid)
-                or type(limited_dsh_session) is not int or limited_dsh_session <= 0):
+                or (not production_mode and (type(limited_dsh_session) is not int or limited_dsh_session <= 0))
+                or (production_mode and limited_dsh_session is not None)):
             return None, "DSH 未提权试点须登记会话 SID、Windows 会话编号及独立审批/服务主体"
     if high_desktop and (not limited_dsh_sid or approval_client_sid != limited_dsh_sid):
         return None, "当前桌面高完整性审批须登记同一 DSH 用户与当前 Windows 会话"
@@ -495,10 +522,10 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
                 or opencode_pilot["host_version"] != "2.4.2"):
             return None, "OpenCode 保护试点登记无效"
     if shared_ledger_test:
-        if (not re.fullmatch(r"DEP-SIX-TEST-[a-f0-9]{8}", dep_id)
+        if (not six_profile
                 or ledger_id != dep_id.replace("DEP-", "LEDGER-", 1)
-                or not state_root_path.name.startswith("six-test-")):
-            return None, "同账本试点必须使用独立测试部署和账本"
+                or state_root_path.name != "six-" + six_profile[1].lower() + "-" + six_profile[2]):
+            return None, "同账本必须使用独立且标识匹配的部署和账本"
         if any(host is None for host in (kimiwork_manual, kimicode_manual, antigravity_manual, opencode_pilot)):
             return None, "同账本试点必须完整登记手动端和 OpenCode"
         for field in ("connection_id", "connection_proof", "key_name", "public_key_hex"):
@@ -582,6 +609,8 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
         "kimicode_manual": kimicode_manual,
         "antigravity_manual": antigravity_manual,
         "shared_ledger_test": shared_ledger_test,
+        "production_mode": production_mode,
+        "production_task_preauth": production_preauth,
         "shared_targets_sha256": shared_targets_sha256,
         "opencode_pilot": opencode_pilot,
         "state_root_raw": state_root,

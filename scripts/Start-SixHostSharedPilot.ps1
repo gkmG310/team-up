@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Bundle,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ManifestSha256,
     [string]$RuntimeArchive = 'C:\ProgramData\TeamUpR9Pilot-7e8d3a41\runtime.zip',
-    [switch]$ValidateOnly
+    [switch]$ValidateOnly,
+    [switch]$InstallProduction
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,10 +18,12 @@ $data = [Environment]::GetFolderPath('CommonApplicationData')
 if ((Get-Item -LiteralPath $data -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
     throw 'ProgramData is a reparse point.'
 }
-$root = Join-Path $data ('TeamUpR9SixTest-' + $Tag)
-$prep = Join-Path $data ('TeamUpR9SixTestPrep-' + $Tag)
-$serviceName = 'tu9sc' + $Tag
-$signerName = 'tu9ss' + $Tag
+$deploymentProfile = if ($InstallProduction) {'Prod'} else {'Test'}
+$root = Join-Path $data ('TeamUpR9Six' + $deploymentProfile + '-' + $Tag)
+$prep = Join-Path $data ('TeamUpR9Six' + $deploymentProfile + 'Prep-' + $Tag)
+$stateName = 'six-' + $deploymentProfile.ToLowerInvariant() + '-' + $Tag
+$serviceName = if ($InstallProduction) {'teamup_coord'} else {'tu9sc' + $Tag}
+$signerName = if ($InstallProduction) {'teamup_signer'} else {'tu9ss' + $Tag}
 $pipe = '\\.\pipe\teamup-r9-six-' + $Tag
 
 function New-ProtectedDirectory([string]$Path, [hashtable]$Extra = @{}) {
@@ -73,7 +76,11 @@ function Expand-SafeArchive([string]$Archive, [string]$Destination, [string]$Pre
 
 function New-PilotAccount([string]$Name) {
     $password = ConvertTo-SecureString ('Tu9!' + [guid]::NewGuid().ToString('N') + 'aZ!') -AsPlainText -Force
-    $account = New-LocalUser -Name $Name -Password $password -Disabled -AccountExpires ((Get-Date).AddMinutes(240))
+    $account = if ($InstallProduction) {
+        New-LocalUser -Name $Name -Password $password -Disabled -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword
+    } else {
+        New-LocalUser -Name $Name -Password $password -Disabled -AccountExpires ((Get-Date).AddMinutes(240))
+    }
     try {
         $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
         if (-not (Get-LocalGroupMember -SID $users | Where-Object {$_.SID.Value -eq $account.Sid.Value})) {
@@ -103,8 +110,9 @@ function New-ProtectedStateRoot([string]$Path, [string]$Sid) {
             'ContainerInherit,ObjectInherit', 'None', 'Allow'))
     }
     $sidObject = [Security.Principal.SecurityIdentifier]::new($Sid)
+    $rootRights = if ($InstallProduction) {'ReadAndExecute,CreateFiles'} else {'ReadAndExecute,Write'}
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-        $sidObject, 'ReadAndExecute,Write', 'None', 'None', 'Allow'))
+        $sidObject, $rootRights, 'None', 'None', 'Allow'))
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
         $sidObject, 'Modify', 'ContainerInherit,ObjectInherit', 'InheritOnly', 'Allow'))
     $item = [IO.Directory]::CreateDirectory($Path, $acl)
@@ -241,18 +249,21 @@ targets = _strict_phase_json(_read_initial_phase_input(targets_file))
 if shared_targets_digest(targets) != targets_sha:
     raise ValueError("preload target snapshot differs")
 tag = root.name.rsplit("-", 1)[-1]
+production = root.name.startswith("TeamUpR9SixProd-")
+profile = "PROD" if production else "TEST"
 pipe = "teamup-r9-six-" + tag
 public = root / "public"
 client = public / "client"
 preload = public / "preload"
 shared = {
-    "deployment_id": "DEP-SIX-TEST-" + tag,
-    "state_root": str(root / ("six-test-" + tag)),
+    "deployment_id": f"DEP-SIX-{profile}-" + tag,
+    "state_root": str(root / (f"six-{profile.lower()}-" + tag)),
     "coordinator_pipe": r"\\.\pipe" + "\\" + pipe,
     "service_sid": service_sid,
     "service_sid_mode": "token_user",
     "pipe_io_timeout_sec": 5,
     "shared_ledger_test": True,
+    "production_mode": production,
 }
 
 def write(relative, value):
@@ -312,7 +323,8 @@ function New-BridgeCertificate([string]$Destination) {
         $env:OPENSSL_CONF = 'req.cnf'
         $now = [DateTime]::UtcNow
         $before = $now.AddMinutes(-2).ToString('yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture) + 'Z'
-        $after = $now.AddMinutes(180).ToString('yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture) + 'Z'
+        $expiry = if ($InstallProduction) {$now.AddDays(365)} else {$now.AddMinutes(180)}
+        $after = $expiry.ToString('yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture) + 'Z'
         & (Join-Path $bin 'openssl.exe') req -config 'req.cnf' -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc `
             -not_before $before -not_after $after -subj '/CN=127.0.0.1' `
             -addext 'basicConstraints=critical,CA:FALSE' -addext 'keyUsage=critical,digitalSignature' `
@@ -334,7 +346,8 @@ if ($manifestHash -ne $ManifestSha256) {
     throw 'Manifest pin does not match.'
 }
 $pins = [Text.Encoding]::UTF8.GetString($manifestBytes) | ConvertFrom-Json
-if ($pins.tag -ne $Tag -or $pins.desktopSid -ne $desktopSid) {
+if ($pins.tag -ne $Tag -or $pins.desktopSid -ne $desktopSid -or
+    ($InstallProduction.IsPresent -ne ($pins.production -eq $true))) {
     throw 'Manifest does not match this desktop and Windows session.'
 }
 $runtimeSha = '53E11437B29D1852B73B9E39D7839C4E0A915E7B0BD96AAD04396027C6241669'
@@ -374,6 +387,8 @@ $keysKnownAbsent = $false
 $deploymentPublished = $false
 $servicePhase = ''
 $signedAccepted = $false
+$productionInstalled = $false
+$productionServices = [System.Collections.Generic.List[string]]::new()
 $bridgeStopped = $false
 $startupError = $null
 $cleanupErrors = [System.Collections.Generic.List[string]]::new()
@@ -423,10 +438,10 @@ try {
     }
     New-ProtectedDirectory (Join-Path $root 'package') @{$serviceSid='ReadAndExecute'}
     New-ProtectedDirectory (Join-Path $root 'signer-package') @{$signerSid='ReadAndExecute'}
-    New-ProtectedStateRoot (Join-Path $root ('six-test-' + $Tag)) $serviceSid
+    New-ProtectedStateRoot (Join-Path $root $stateName) $serviceSid
     # The bootstrap coordinator verifies the real namespace ACL before creating its database.
-    New-ProtectedDirectory (Join-Path $root ('six-test-' + $Tag + '\real')) @{$serviceSid='Modify'}
-    New-ProtectedDirectory (Join-Path $root ('six-test-' + $Tag + '\codex-summary')) @{$serviceSid='Modify'}
+    New-ProtectedDirectory (Join-Path $root ($stateName + '\real')) @{$serviceSid='Modify'}
+    New-ProtectedDirectory (Join-Path $root ($stateName + '\codex-summary')) @{$serviceSid='Modify'}
     New-ProtectedDirectory (Join-Path $root 'signer-config') @{$signerSid='ReadAndExecute'}
     New-ProtectedDirectory (Join-Path $root 'signer-output') @{$signerSid='Modify'}
     New-ProtectedDirectory (Join-Path $root 'diagnostics') @{$serviceSid='ReadAndExecute';$signerSid='ReadAndExecute'}
@@ -443,7 +458,13 @@ try {
     $package = Join-Path $root 'package'
     $signerPackage = Join-Path $root 'signer-package'
     $client = Join-Path $root 'public\client'
-    foreach ($destination in @($package,$signerPackage,$client)) {
+    $packages = @($package,$signerPackage,$client)
+    if ($InstallProduction) {
+        $approvalPackage = Join-Path $root 'approval-package'
+        New-ProtectedDirectory $approvalPackage
+        $packages += $approvalPackage
+    }
+    foreach ($destination in $packages) {
         Expand-SafeArchive (Join-Path $prep 'candidate.zip') $destination
         Expand-SafeArchive (Join-Path $prep 'runtime.zip') $destination 'runtime/'
         Set-TrustedOwner $destination
@@ -452,13 +473,16 @@ try {
     Write-Host ('Preload five host configurations from ' + (Join-Path $root 'public\preload'))
     Write-Host 'Install DSH disabled and import Antigravity. Register the raw Kimi Work manifest with the official personal-market command.'
     Write-Host 'OpenCode and Kimi Code are prepared separately.'
-    $preloadDeadline = [DateTime]::UtcNow.AddMinutes(180)
-    if (-not (Test-PilotConfirmation 'Type START after host preparation is complete (Esc to stop).' 'START' $preloadDeadline)) {
-        throw 'Pilot stopped before live startup.'
+    if (-not $InstallProduction) {
+        $preloadDeadline = [DateTime]::UtcNow.AddMinutes(180)
+        if (-not (Test-PilotConfirmation 'Type START after host preparation is complete (Esc to stop).' 'START' $preloadDeadline)) {
+            throw 'Pilot stopped before live startup.'
+        }
     }
-    $expires = (Get-Date).AddMinutes(180)
     foreach ($account in @($serviceAccount,$signerAccount)) {
-        Set-LocalUser -SID $account.Account.Sid -AccountExpires $expires
+        if (-not $InstallProduction) {
+            Set-LocalUser -SID $account.Account.Sid -AccountExpires ((Get-Date).AddMinutes(180))
+        }
         Enable-LocalUser -SID $account.Account.Sid
     }
     $pilotDeadline = [DateTime]::UtcNow.AddMinutes(150)
@@ -482,7 +506,7 @@ try {
     }
     Set-TrustedOwner (Join-Path $root 'worktree-main')
     Set-TrustedOwner (Join-Path $root 'staging.git')
-    $state = Join-Path $root ('six-test-' + $Tag)
+    $state = Join-Path $root $stateName
     foreach ($role in @('dsh','opencode','kimiwork','kimicode','antigravity')) {
         $file = [IO.File]::Open((Join-Path $state ('proof-' + $role + '.sqlite3')),
             [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
@@ -507,6 +531,28 @@ try {
     $deploymentPublished = $published.ok -eq $true
     if (-not $deploymentPublished) { throw 'Shared configuration did not publish.' }
     $public = Join-Path $root 'public'
+    if ($InstallProduction) {
+        $installHelper = [IO.File]::ReadAllText(
+            (Join-Path $install 'scripts\TeamUpProductionInstall.ps1'), [Text.Encoding]::UTF8)
+        . ([scriptblock]::Create($installHelper))
+        New-TeamUpWindowsService 'TeamUpCoordinator' $package 'coordinator' $serviceAccount
+        New-TeamUpWindowsService 'TeamUpSigner' $signerPackage 'signer' $signerAccount
+        $null = Invoke-TeamUpSc @('start','TeamUpCoordinator')
+        Wait-TeamUpWindowsService 'TeamUpCoordinator' 'Running'
+        Wait-Pipe $true
+        $null = Invoke-Helper @($helper,'enroll-bootstrap','--config-dir',$private)
+        $null = Invoke-TeamUpSc @('stop','TeamUpCoordinator')
+        Wait-TeamUpWindowsService 'TeamUpCoordinator' 'Stopped'
+        Wait-Pipe $false
+        $null = Invoke-Helper @($helper,'stage-transition','--config-dir',$private)
+        $null = Invoke-Helper @($helper,'switch-transition','--config-dir',$private)
+        $prepKey = Join-Path $prep 'tls\dsh-bridge.key'
+        if (Test-Path -LiteralPath $prepKey) { throw 'Staged TLS key remains' }
+        New-TeamUpApprovalTask $approvalPackage $public
+        $productionInstalled = $true
+        Write-Host "Team up installed at $root. Start TeamUpCoordinator and TeamUpSigner after the five clients are installed."
+        return
+    }
     $ui = Join-Path $install 'scripts\approval_window.py'
     $window = Start-Process -FilePath $python -ArgumentList @('-I','-S','-B', ('"' + $ui + '"'),
         '--config-dir', ('"' + $public + '"'),'window','--same-desktop-high') -WorkingDirectory $install -WindowStyle Hidden -PassThru
@@ -608,6 +654,16 @@ try {
 } catch {
     $startupError = $_
 } finally {
+    if (-not $productionInstalled) {
+    foreach ($name in $productionServices) {
+        try {
+            if ((Get-Service -Name $name).Status -ne 'Stopped') {
+                $null = Invoke-TeamUpSc @('stop',$name)
+                Wait-TeamUpWindowsService $name 'Stopped'
+            }
+            $null = Invoke-TeamUpSc @('delete',$name)
+        } catch { $cleanupErrors.Add("Team up production service cleanup needs verification: $name") }
+    }
     if ($deploymentPublished) {
         try { Stop-Bridge $bridgePort; $bridgeStopped = $true }
         catch { $cleanupErrors.Add('DSH bridge shutdown requires review. Disable the pilot component in DSH.') }
@@ -660,6 +716,7 @@ try {
         }
     }
     foreach ($failure in $cleanupErrors) { Write-Warning $failure }
+    }
 }
 if ($startupError) { throw $startupError }
 if ($cleanupErrors.Count -gt 0) { throw 'Pilot cleanup requires review. The protected test root is preserved.' }

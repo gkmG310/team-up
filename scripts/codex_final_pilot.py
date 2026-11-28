@@ -282,7 +282,7 @@ def shared_sign_once(c, task_id, journal_dir):
     The launcher must load and authenticate the descriptor itself. This function
     is not a CLI entry point and does not create accounts, keys, or permissions.
     """
-    from trisession.admin_auth import verify_protected_path
+    from trisession.admin_auth import SIX_DEPLOYMENT_RE, verify_protected_path
 
     token = get_current_windows_token_identity()
     directory = Path(journal_dir)
@@ -296,8 +296,8 @@ def shared_sign_once(c, task_id, journal_dir):
     public_key = str(c.get('keyPublic') or '')
     if (not re.fullmatch(r'[a-f0-9]{128}', public_key)
             or hashlib.sha256(bytes.fromhex(public_key)).hexdigest() != c.get('fingerprint')
-            or not re.fullmatch(r'DEP-SIX-TEST-[a-f0-9]{8}', str(c.get('deploymentId') or ''))
-            or c.get('ledgerId') != 'LEDGER-SIX-TEST-' + c['deploymentId'][-8:]
+            or not SIX_DEPLOYMENT_RE.fullmatch(str(c.get('deploymentId') or ''))
+            or c.get('ledgerId') != c['deploymentId'].replace("DEP-", "LEDGER-", 1)
             or c.get('keyName') != 'teamup-codex-acceptor-' + c['deploymentId'][-8:]):
         raise ValueError('shared signer descriptor does not match the current deployment')
 
@@ -307,6 +307,9 @@ def shared_sign_once(c, task_id, journal_dir):
     intent = readback()
     if isinstance(intent, dict) and intent.get('ok') is True and intent.get('state') == 'pending_human_approval':
         return {'state': 'pending_human_approval', 'requestId': intent.get('requestId')}
+    if (c['deploymentId'].startswith('DEP-SIX-PROD-') and isinstance(intent, dict)
+            and intent.get('code') in ('approval_rejected', 'approval_expired')):
+        return {'state': intent['code']}
     if (not isinstance(intent, dict) or intent.get('ok') is not True
             or intent.get('state') not in ('approved', 'historical_committed')):
         return {'state': 'needs_verification'}
@@ -539,7 +542,7 @@ if __name__ == "__main__":
         identity = get_current_windows_token_identity()
         signer_dir = root / 'signer-output'
         if (not root.is_absolute() or root.parent.resolve() != Path('C:/ProgramData').resolve()
-                or not re.fullmatch(r'TeamUpR9SixTest-[a-f0-9]{8}', root.name)
+                or not re.fullmatch(r'TeamUpR9Six(?:Test|Prod)-[a-f0-9]{8}', root.name)
                 or not identity.identity_complete or identity.source != 'windows_process_token'
                 or identity.integrity_level != 'Medium' or identity.elevated is not False
                 or identity.is_admin is not False or identity.admin_group_present or identity.ui_access is not False

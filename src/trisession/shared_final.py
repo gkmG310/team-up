@@ -117,13 +117,14 @@ def build_shared_final_card(summary, *, now=None):
     the summary from a protected live ledger and protect the resulting decision.
     """
     import math
+    from .admin_auth import SIX_DEPLOYMENT_RE
     now = time.time() if now is None else now
     keys = {'deployment_id', 'ledger_id', 'task_id', 'binding_generation', 'control_generation', 'material_sha256',
             'session_digest', 'evidence_sha256', 'expires_at', 'branches'}
     if not isinstance(summary, dict) or set(summary) != keys:
         raise ValueError('shared final summary is incomplete')
-    match = re.fullmatch(r'DEP-SIX-TEST-([a-f0-9]{8})', str(summary['deployment_id']))
-    if (not match or summary['ledger_id'] != 'LEDGER-SIX-TEST-' + match.group(1)
+    match = SIX_DEPLOYMENT_RE.fullmatch(str(summary['deployment_id']))
+    if (not match or summary['ledger_id'] != summary['deployment_id'].replace("DEP-", "LEDGER-", 1)
             or not isinstance(summary['task_id'], str)
             or not re.fullmatch(r'T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}', summary['task_id'])
             or not isinstance(summary['binding_generation'], str)

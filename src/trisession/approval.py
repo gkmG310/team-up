@@ -35,10 +35,10 @@ def require_client_token(token: Any, expected_sid: str) -> None:
         raise denied("approval_identity_denied", "审批通道需要已登记的非提权 Windows 用户")
 
 
-def require_medium_dsh(token: Any, sid: str, session_id: int, *, no_ui_access: bool = False) -> None:
+def require_medium_dsh(token: Any, sid: str, session_id: int | None, *, no_ui_access: bool = False) -> None:
     from .admin_auth import AdminTokenContext, BUILTIN_ADMINS_SID
 
-    if (not sid or not isinstance(token, AdminTokenContext)
+    if (not sid or type(session_id) is not int or session_id <= 0 or not isinstance(token, AdminTokenContext)
             or token.source != "windows_named_pipe_client_token" or not token.identity_complete
             or token.user_sid != sid or token.elevated is not False or token.is_admin is not False
             or token.integrity_level != "Medium" or token.session_id != session_id
@@ -590,13 +590,26 @@ class ApprovalQueue:
             return intent
 
 def register_connection(server: Any, *, connection_id: str, credential_sha: str,
-                        _shared_preflight: bool = False, _after_insert: Any = None) -> dict[str, Any]:
+                        _shared_preflight: bool = False, _after_insert: Any = None,
+                        _production_startup: bool = False) -> dict[str, Any]:
     """Register once from the administrator-only coordinator method."""
     if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", connection_id)
             or not re.fullmatch(r"[0-9a-f]{64}", credential_sha)):
         raise denied("approval_connection_invalid", "连接登记须指定标识与凭证 SHA-256")
     service = server.service
-    if _shared_preflight:
+    if _production_startup:
+        endpoint = server.endpoint
+        binding = service.binding(server.endpoint_id) or {}
+        if (getattr(service, "_production_mode", False) is not True or service.source != "real"
+                or not service._coordinator_service or _shared_preflight or _after_insert
+                or server.endpoint_id not in ("dsh", "opencode") or endpoint.get("hostType") != server.endpoint_id
+                or endpoint.get("sessionKey") != server.endpoint_id or binding.get("revoked_at")
+                or binding.get("transport") != "mcp-claim" or not binding.get("generation")
+                or any(not binding.get(k) or binding[k] != endpoint.get(ek)
+                       for k, ek in (("host", "host"), ("session_id", "sessionId"),
+                                     ("account", "account"), ("workspace", "workspace")))):
+            raise denied("approval_connection_invalid", "常驻连接登记与受保护安装不符")
+    elif _shared_preflight:
         endpoint = server.endpoint
         binding = service.binding('opencode') or {}
         if (not getattr(service, '_shared_ledger_test', False) or service.source != 'real'
@@ -621,7 +634,12 @@ def register_connection(server: Any, *, connection_id: str, credential_sha: str,
         if (conn.execute("PRAGMA call_proofs.journal_mode").fetchone()[0] != "delete"
                 or int(conn.execute("PRAGMA call_proofs.synchronous").fetchone()[0]) < 2):
             raise denied("proof_store_invalid", "证明库必须使用 DELETE 日志")
-        if _shared_preflight:
+        if _production_startup:
+            row = conn.execute("SELECT generation,revoked_at FROM bindings WHERE role=?",
+                               (server.endpoint_id,)).fetchone()
+            if not row or str(row[0]) != generation or row[1]:
+                raise denied("mcp_binding_unverified", "常驻登记期间绑定发生变化")
+        elif _shared_preflight:
             row = conn.execute('SELECT revoked_at,verified,generation,transport FROM bindings WHERE role=?',
                                ('opencode',)).fetchone()
             if not row or (str(row[0] or ''), str(row[1] or ''), str(row[2] or ''), row[3]) != ('', '0', generation, 'mcp-claim'):
@@ -653,12 +671,23 @@ def register_connection(server: Any, *, connection_id: str, credential_sha: str,
         if _shared_preflight and (conn.execute('SELECT 1 FROM call_proofs.proofs LIMIT 1').fetchone()
                                   or conn.execute('SELECT 1 FROM call_proofs.trusted_connections LIMIT 1').fetchone()):
             raise denied('proof_store_invalid', '共享预登记需要全新空证明库')
+        identity = (server.endpoint_id, server.expected_conv_digest,
+                    server.endpoint["allowedClientSids"][0], generation, "", credential_sha)
+        persistent = getattr(service, "_production_mode", False) is True
+        if _production_startup:
+            row = conn.execute(
+                "SELECT endpoint_id,conv_digest,client_sid,binding_generation,revoked_at,credential_sha256 "
+                "FROM call_proofs.trusted_connections WHERE connection_id=?", (connection_id,)).fetchone()
+            if row is not None:
+                if tuple(row) != identity:
+                    raise denied("approval_connection_invalid", "持久连接与保护记录不符或已撤销")
+                conn.execute("COMMIT")
+                return {"ok": True, "connectionId": connection_id, "bindingGeneration": generation}
         try:
             conn.execute(
                 "INSERT INTO call_proofs.trusted_connections (connection_id,endpoint_id,conv_digest,client_sid,"
                 "binding_generation,revoked_at,expires_at,credential_sha256) VALUES (?,?,?,?,?,?,?,?)",
-                (connection_id, server.endpoint_id, server.expected_conv_digest,
-                 server.endpoint["allowedClientSids"][0], generation, "", time.time() + 3600, credential_sha),
+                (connection_id, *identity[:-1], 253402300799.0 if persistent else time.time() + 3600, credential_sha),
             )
         except sqlite3.IntegrityError as exc:
             raise denied("approval_connection_exists", "连接编号已登记，必须使用新编号") from exc
