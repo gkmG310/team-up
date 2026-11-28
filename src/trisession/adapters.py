@@ -16,8 +16,12 @@ HostBridge 协议（v1，仅回环）：
 from __future__ import annotations
 
 import hashlib
+import hmac
+import http.client
 import json
 import os
+import re
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -305,9 +309,27 @@ class SyntheticAdapter(Adapter):
 # ---------------------------------------------------------------------------
 
 class HostBridgeAdapter(Adapter):
-    def __init__(self, role: str, config_dir: Path):
+    def __init__(self, role: str, config_dir: Path, *, require_tls: bool = False):
         self.role = role
         self.config_dir = Path(config_dir)
+        self.require_tls = require_tls
+
+    def _tls_config(self, manifest: dict[str, Any]) -> tuple[str, int, Path, str]:
+        parsed = urlparse(str(manifest.get("base_url") or ""))
+        pin = manifest.get("expected_cert_sha256")
+        cert = manifest.get("tls_cert_file")
+        if (parsed.scheme != "https" or parsed.hostname != "127.0.0.1" or not parsed.port
+                or parsed.username or parsed.password or parsed.path not in ("", "/")
+                or parsed.query or parsed.fragment or not isinstance(pin, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", pin) or not isinstance(cert, str) or not cert):
+            raise ValueError("shared DSH requires pinned loopback TLS")
+        path = Path(cert)
+        if not path.is_absolute():
+            path = self.config_dir / path
+        path = path.resolve(strict=True)
+        if not path.is_relative_to(self.config_dir.resolve()) or not path.is_file():
+            raise ValueError("TLS certificate is outside the protected configuration")
+        return parsed.hostname, parsed.port, path, pin
 
     def _manifest(self) -> dict[str, Any]:
         path = self.config_dir / f"{self.role}.bridge.json"
@@ -335,6 +357,11 @@ class HostBridgeAdapter(Adapter):
         base = str(manifest.get("base_url") or "").strip()
         if base and not self._loopback(base):
             gaps.append(f"{self.role} 桥接地址不是允许的回环端点")
+        if self.require_tls:
+            try:
+                self._tls_config(manifest)
+            except (OSError, ValueError):
+                gaps.append(f"{self.role} 共享试点缺少受保护的固定 TLS 证书")
         return gaps
 
     def _token(self) -> str:
@@ -380,6 +407,40 @@ class HostBridgeAdapter(Adapter):
             return {"error": "no_base_url"}
         if not self._loopback(base):
             return {"error": "bridge_not_loopback", "detail": "桥接地址必须是回环地址"}
+        if self.require_tls:
+            try:
+                host, port, cert, pin = self._tls_config(manifest)
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.minimum_version = ssl.TLSVersion.TLSv1_3
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_REQUIRED
+                context.load_verify_locations(cafile=str(cert))
+            except (OSError, ValueError, ssl.SSLError):
+                return {"error": "bridge_tls_config_invalid"}
+            token = self._token()
+            if not token:
+                return {"error": "missing_token"}
+            class PinnedConnection(http.client.HTTPSConnection):
+                def connect(self):
+                    super().connect()
+                    peer = self.sock.getpeercert(binary_form=True) if self.sock else None
+                    if not peer or not hmac.compare_digest(hashlib.sha256(peer).hexdigest(), pin):
+                        self.close()
+                        raise ssl.SSLError("bridge_tls_pin_mismatch")
+            conn = PinnedConnection(host, port, timeout=BRIDGE_TIMEOUT, context=context)
+            try:
+                conn.connect()
+                data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+                conn.request(method, path, body=data, headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+                response = conn.getresponse()
+                raw = response.read()
+                if response.status >= 400:
+                    return {"error": f"http_{response.status}", "detail": raw.decode("utf-8", "replace")[:300]}
+                return json.loads(raw.decode("utf-8"))
+            except (ssl.SSLError, OSError, http.client.HTTPException, ValueError) as exc:
+                return {"error": "bridge_tls_unverified", "detail": str(exc)[:300]}
+            finally:
+                conn.close()
         token = self._token()
         if not token:
             return {"error": "missing_token"}
@@ -438,6 +499,27 @@ class HostBridgeAdapter(Adapter):
                         gaps.append(f"{self.role} 桥接回报 {field} 与绑定不一致")
         return gaps
 
+    def probe_live_health(self, binding: dict[str, Any]) -> list[str]:
+        """Read one DSH target through pinned TLS without assuming prior verification."""
+        if self.role != 'dsh' or self.require_tls is not True or not isinstance(binding, dict):
+            return ['DSH 固定 TLS 或目标绑定不可用']
+        gaps = self._manifest_gaps()
+        if gaps:
+            return gaps
+        manifest = self._manifest()
+        fields = ('host', 'account', 'workspace', 'session_id', 'host_version')
+        if any(not binding.get(k) or manifest.get(k) != binding[k] for k in fields):
+            return ['DSH 桥配置与固定目标不一致']
+        health = self._request('GET', '/health', require_switch=False)
+        if (not isinstance(health, dict) or health.get('error')
+                or any(health.get(k) != binding[k] for k in fields)):
+            return ['DSH 实时健康回读与固定目标不一致']
+        native = health.get('target_state_readback')
+        if (not isinstance(native, dict) or native.get('confirmed') is not True
+                or type(native.get('running')) is not bool or native.get('session_id') != binding['session_id']):
+            return ['DSH 原生目标状态未确认']
+        return []
+
     def worktree_idle(self, binding: dict[str, Any]) -> bool:
         if self._manifest_gaps():
             return False
@@ -449,7 +531,8 @@ class HostBridgeAdapter(Adapter):
             return False
         native = health.get("target_state_readback")
         return (isinstance(native, dict) and native.get("confirmed") is True
-                and native.get("running") is False)
+                and native.get("running") is False
+                and (not self.require_tls or native.get("session_id") == binding.get("session_id")))
 
     @staticmethod
     def _normalize_opencode_dispatch(envelope: dict[str, Any],
@@ -730,6 +813,7 @@ class Registry:
         self.root = Path(root)
         self.config_dir = Path(config_dir)
         self.mode = mode
+        self.require_dsh_tls = False
         self._cache: dict[tuple[str, str], Adapter] = {}
         self.harnesses = load_harnesses(self.config_dir)
 
@@ -744,6 +828,10 @@ class Registry:
 
     def _get(self, harness: str, session_key: str) -> Adapter:
         key = (harness, session_key)
+        shared_dsh = self.require_dsh_tls and (str(harness).casefold() == "dsh" or str(session_key).casefold() == "dsh")
+        if shared_dsh and (harness != "dsh" or session_key != "dsh" or self.mode != "native"
+                           or self.transport(harness) != "bridge"):
+            raise ValueError("shared DSH requires its exact authenticated native bridge identity")
         if key not in self._cache:
             transport = self.transport(harness)
             if transport == "self":
@@ -753,8 +841,14 @@ class Registry:
             elif transport == "antigravity-wake":
                 self._cache[key] = AntigravityWakeAdapter(session_key, self.root, self.config_dir)
             else:
-                self._cache[key] = HostBridgeAdapter(session_key, self.config_dir)
-        return self._cache[key]
+                self._cache[key] = HostBridgeAdapter(session_key, self.config_dir,
+                                                     require_tls=self.require_dsh_tls and harness == "dsh")
+        adapter = self._cache[key]
+        if shared_dsh:
+            if not isinstance(adapter, HostBridgeAdapter):
+                raise ValueError("shared DSH adapter cache is not an authenticated bridge")
+            adapter.require_tls = True
+        return adapter
 
     def probe(self, harness: str, session_key: str, binding: dict[str, Any]) -> list[str]:
         adapter = self._get(harness, session_key)

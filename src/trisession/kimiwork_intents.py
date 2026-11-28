@@ -19,13 +19,14 @@ import sqlite3
 import time
 
 from .mcp_server import EndpointError, ToolServer
+from .approval import MESSAGE_TOOLS
 
 
 WRITE_TOOLS = frozenset({"trisession_claim_task", "trisession_submit_result"})
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _CALL = re.compile(r"[\w.:/-]{1,192}\Z")
 _RESULTS = frozenset({"worktree_root", "branch", "commit_sha", "artifact_digest",
-                      "claim_receipt", "handback_receipt", "approval_request_id", "content_sha256"})
+                      "claim_receipt", "handback_receipt", "approval_request_id", "content_sha256", "message_id"})
 _TERMINAL = frozenset({"executed", "denied", "expired", "rejected"})
 
 
@@ -50,7 +51,7 @@ def _unique_json(pairs):
 
 
 def _arguments(tool: str, args: dict) -> tuple[str, str]:
-    if tool not in WRITE_TOOLS:
+    if tool not in WRITE_TOOLS | MESSAGE_TOOLS:
         raise IntentError("tool_out_of_scope")
     try:
         ToolServer._check_schema(None, tool, args)
@@ -200,7 +201,7 @@ class IntentLedger:
             db.execute("UPDATE kwi_pre SET state='revoked' WHERE endpoint=? AND state='pre_registered'",
                        (binding.endpoint,))
             rows = db.execute("SELECT * FROM kwi_intent WHERE endpoint=? AND state IN "
-                              "('received_unverified','awaiting_human_approval')", (binding.endpoint,)).fetchall()
+                              "('received_unverified','awaiting_human_approval','awaiting_coordinator_link')", (binding.endpoint,)).fetchall()
             for row in rows:
                 self._finish(db, row, "rejected", "stale_binding_epoch")
 
@@ -260,7 +261,7 @@ class IntentLedger:
                        "AND state='received_unverified' AND expires<=?", (endpoint, now))
             # No approval UI, business writer or pre-proof is consulted on this path.
             live = db.execute("SELECT count(*) FROM kwi_intent WHERE endpoint=? AND state IN "
-                              "('received_unverified','awaiting_human_approval') AND expires>?",
+                              "('received_unverified','awaiting_human_approval','awaiting_coordinator_link') AND expires>?",
                               (endpoint, now)).fetchone()[0]
             if live >= 64:
                 raise IntentError("pending_intent_limit")
@@ -350,9 +351,11 @@ class IntentLedger:
                 nonce = secrets.token_hex(32)
                 db.execute("UPDATE kwi_pre SET state='paired' WHERE endpoint=? AND call_id=?",
                            (binding.endpoint, call_id))
-                db.execute("UPDATE kwi_intent SET state='awaiting_human_approval', call_id=?, session=?, "
+                next_state = ("awaiting_coordinator_link" if tool in MESSAGE_TOOLS and evidence != "registered"
+                              else "awaiting_human_approval")
+                db.execute("UPDATE kwi_intent SET state=?, call_id=?, session=?, "
                            "attempt=?, nonce=?, displayed_digest=?, expires=?, hook_evidence=? WHERE id=?",
-                           (call_id, binding.session_digest, attempt, nonce, shown, now + 150, evidence, row["id"]))
+                           (next_state, call_id, binding.session_digest, attempt, nonce, shown, now + 150, evidence, row["id"]))
         if missing:
             raise IntentError("missing_pre_proof")
         return {"intent_id": row["id"], "nonce": nonce, "displayed_digest": shown,
@@ -368,7 +371,8 @@ class IntentLedger:
             db.execute("UPDATE kwi_pre SET state='aborted_tool_error' WHERE endpoint=? AND call_id=? "
                        "AND epoch=? AND state='pre_registered'", (binding.endpoint, call_id, binding.epoch))
             row = db.execute("SELECT * FROM kwi_intent WHERE endpoint=? AND epoch=? AND call_id=? "
-                             "AND state='awaiting_human_approval'", (binding.endpoint, binding.epoch, call_id)).fetchone()
+                             "AND state IN ('awaiting_human_approval','awaiting_coordinator_link')",
+                             (binding.endpoint, binding.epoch, call_id)).fetchone()
             if row:
                 db.execute("UPDATE kwi_pre SET state='aborted_tool_error' WHERE endpoint=? AND call_id=? AND epoch=?",
                            (binding.endpoint, call_id, binding.epoch))
@@ -423,7 +427,9 @@ class IntentLedger:
                                   (intent_id,)).fetchone()
             if previous and previous[0] == request_id:
                 return
-            if (previous or row["state"] != "awaiting_human_approval" or row["expires"] <= self.clock()):
+            required_state = ("awaiting_coordinator_link" if row["tool"] in MESSAGE_TOOLS
+                              and row["hook_evidence"] != "registered" else "awaiting_human_approval")
+            if (previous or row["state"] != required_state or row["expires"] <= self.clock()):
                 raise IntentError("approval_link_unavailable")
             if queue is not server.service._approval_queue:
                 raise IntentError("approval_card_unverified")
@@ -488,6 +494,10 @@ class IntentLedger:
                     if not re.fullmatch(r"CLM-[0-9a-f]{20}", committed["receipt_id"]):
                         raise IntentError("coordinator_receipt_invalid")
                     result["claim_receipt"] = committed["receipt_id"]
+                elif row["tool"] in MESSAGE_TOOLS:
+                    if not re.fullmatch(r"M-[0-9a-f]{32}", committed["receipt_id"]):
+                        raise IntentError("coordinator_receipt_invalid")
+                    result["message_id"] = committed["receipt_id"]
                 else:
                     if not re.fullmatch(r"R-[0-9a-f]{16}", committed["receipt_id"]):
                         raise IntentError("coordinator_receipt_invalid")
@@ -539,7 +549,7 @@ class IntentLedger:
             now = self.clock()
             db.execute("UPDATE kwi_intent SET state='expired', args='{}' WHERE "
                        "state='received_unverified' AND expires<=?", (now,))
-            rows = db.execute("SELECT * FROM kwi_intent WHERE state='awaiting_human_approval' "
+            rows = db.execute("SELECT * FROM kwi_intent WHERE state IN ('awaiting_human_approval','awaiting_coordinator_link') "
                               "AND expires<=?", (now,)).fetchall()
             for row in rows:
                 self._finish(db, row, "expired", "approval_timeout")

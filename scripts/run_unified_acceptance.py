@@ -62,6 +62,7 @@ def command_list(work: Path, python: str, electron: str) -> dict[str, list[str]]
         "four": [python, "-B", "tests/run_acceptance.py", str(work / "ledger")],
         "six": [python, "-B", "tests/run_six_acceptance.py", str(work / "ledger")],
         "seven": [python, "-B", "tests/run_seven_acceptance.py", str(work / "seven")],
+        "mvp": [python, "-B", "tests/run_seven_acceptance.py", str(work / "mvp"), "--mvp"],
         "scenarios": [python, "-B", "tests/scenario_acceptance.py", str(work / "scenario-copy")],
         "window": [python, "-B", "tests/window_acceptance.py", str(work / "ledger")],
         "window-timing": [python, "-B", "tests/window_timing.py", str(work / "window-timing")],
@@ -70,6 +71,8 @@ def command_list(work: Path, python: str, electron: str) -> dict[str, list[str]]
         "dsh": [electron, "tests/dsh_lifecycle.mjs", str(work / "dsh")],
         "dsh-windows": [electron, "tests/dsh_windows.mjs", str(work / "dsh")],
         "dsh-approval": [electron, "tests/dsh_approval.mjs", str(ROOT), str(work / "dsh-approval"), python],
+        "dsh-shared": [electron, "tests/dsh_approval.mjs", str(ROOT), str(work / "dsh-shared"), python, "shared"],
+        "opencode-shared": [electron, "tests/opencode_shared_registration.mjs"],
         "final": [python, "-B", "scripts/run_unified_acceptance.py", "--final", "--work", str(work)],
     }
 
@@ -92,7 +95,7 @@ def execute(label: str, argv: list[str], work: Path, env: dict[str, str],
     out, err = (evidence / f"{label}.{stream}.log" for stream in ("stdout", "stderr"))
     timeout = 900 if label in ("unittest", "scenarios") else 150
     child_env = dict(env)
-    if label in ("dsh", "dsh-windows", "dsh-approval"):
+    if label in ("dsh", "dsh-windows", "dsh-approval", "dsh-shared", "opencode-shared"):
         child_env["ELECTRON_RUN_AS_NODE"] = "1"
     started = datetime.now(timezone.utc).isoformat()
     timed_out = False
@@ -160,8 +163,10 @@ def summarize_results(work: Path, data: dict) -> dict:
     files = {
         "four": ledger / "acceptance-result.json", "six": ledger / "six-result.json",
         "seven": work / "seven/evidence/seven-result.json",
+        "mvp": work / "mvp/evidence/mvp-result.json",
         "dsh": dsh / "dsh-lifecycle-result.json", "dshWindows": dsh / "dsh-windows-result.json",
         "dshApproval": work / "dsh-approval/result.json",
+        "dshShared": work / "dsh-shared/result.json",
         "scenarios": work / "scenario-copy/scenarios-result.json",
         "window": ledger / "window-result.json",
         "windowTiming": work / "window-timing/evidence/window-timing.json",
@@ -175,14 +180,30 @@ def summarize_results(work: Path, data: dict) -> dict:
                                 or len(result["roles"]) != 7 or result["concurrentClaims"] != 6
                                 or result["readback"]["finalAccepts"] != 1):
             raise ValueError("seven-participant acceptance lacks required scope or evidence")
+        if name == "mvp" and (result["source"] != "synthetic" or result["hostCalls"] != 0
+                              or set(result["roles"]) != {"codex", "dsh", "kimiwork", "kimicode", "opencode", "antigravity"}
+                              or len(result["roles"]) != 6 or result["concurrentClaims"] != 5
+                              or result["readback"]["finalAccepts"] != 1 or result["readback"]["messages"] != 6):
+            raise ValueError("six-host MVP acceptance lacks required scope or evidence")
         if name == "dshApproval" and (
             result.get("scope") != "isolated_official_pipeline_with_synthetic_host_and_approval"
+            or result.get("shared") is not False
             or any(type(result.get(key)) is not int or result[key] != count for key, count in (
                 ("wrongSessionCalls", 0), ("deniedPolicyCalls", 0), ("list", 1),
                 ("claim", 1), ("submit", 1), ("submitRecovered", 1),
             ))
         ):
             raise ValueError("DSH approval acceptance lacks required scope or counts")
+        if name == "dshShared" and (
+            result.get("scope") != "isolated_official_pipeline_with_synthetic_host_and_approval"
+            or result.get("shared") is not True
+            or any(type(result.get(key)) is not int or result[key] != count for key, count in (
+                ("wrongSessionCalls", 0), ("deniedPolicyCalls", 0), ("list", 1), ("claim", 1),
+                ("submit", 1), ("submitRecovered", 1), ("message", 1),
+                ("messageRecovered", 1), ("wrongSessionMessageCalls", 0),
+            ))
+        ):
+            raise ValueError("DSH shared acceptance lacks required scope or counts")
         if name == "windowTiming" and (result["cards"] != 7 or result["narrow"]["cards"] != 7
                                        or len(result["updates"]) != 3
                                        or any(change["seconds"] > 5 for change in result["updates"])

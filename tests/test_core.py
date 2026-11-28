@@ -703,6 +703,16 @@ class CoreTest(unittest.TestCase):
             self.service.answer_message(task_id=first, msg_id=msg_id, from_role="dsh", body="重复回答")
         self.assertEqual(ctx2.exception.code, "already_answered")
 
+    def test_answered_message_id_prefix_does_not_block_another_question(self) -> None:
+        task = self.new_task()
+        self.service.dispatch(task_id=task)
+        for mid in ("M-a", "M-abc"):
+            self.service.send_message(task_id=task, from_role="codex", to_role="dsh",
+                                      kind="question", body=mid, msg_id=mid)
+        self.service.answer_message(task_id=task, msg_id="M-abc", from_role="dsh", body="first")
+        second = self.service.answer_message(task_id=task, msg_id="M-a", from_role="dsh", body="second")
+        self.assertTrue(second["ok"])
+
     def test_review_retry_returns_duplicate(self) -> None:
         task = self.new_task()
         self.service.dispatch(task_id=task)

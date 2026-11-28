@@ -10,14 +10,19 @@ from .kimiwork_intents import (
     WRITE_TOOLS, IntentError, _arguments, _unique_json, receipt_bytes, shared_receipt_stub,
 )
 from .mcp_server import TOOLS, serve_stdio
+from .approval import MESSAGE_TOOLS
 
 
 PLUGIN_NAME = "teamup-kw"
 SERVER_NAME = "tasks"
 KIMI_CODE_PLUGIN_NAME = "tu-kc-r9"
 RECEIPT_TOOL = "trisession_get_intent_result"
+INBOX_TOOL = "trisession_read_inbox"
+VERIFY_TOOL = "trisession_list_tasks"
 PIPE_OPS = {
     ("PreToolUse", RECEIPT_TOOL): "kimiwork_receipt",
+    ("PreToolUse", INBOX_TOOL): "kimiwork_inbox",
+    ("PreToolUse", VERIFY_TOOL): "kimiwork_verify_binding",
     ("PreToolUse", "write"): "kimiwork_pre",
     ("PostToolUse", "write"): "kimiwork_post",
     ("PostToolUseFailure", "write"): "kimiwork_failure",
@@ -50,25 +55,26 @@ def qualified_name(name: str, *, market: str | None = None) -> str:
     return f"{raw[:63 - len(suffix)]}_{suffix}"
 
 
-def hook_tools(market: str | None, *, host: str = "kimiwork") -> dict[str, str]:
+def hook_tools(market: str | None, *, host: str = "kimiwork", shared: bool = False) -> dict[str, str]:
+    enabled = WRITE_TOOLS | MESSAGE_TOOLS | {INBOX_TOOL, VERIFY_TOOL} if shared else WRITE_TOOLS
     if host == "kimicode":
         return {f"mcp__plugin-{KIMI_CODE_PLUGIN_NAME}_{SERVER_NAME}__{name}": name
-                for name in (*sorted(WRITE_TOOLS), RECEIPT_TOOL)}
-    return {qualified_name(name, market=market): name for name in (*sorted(WRITE_TOOLS), RECEIPT_TOOL)}
+                for name in (*sorted(enabled), RECEIPT_TOOL)}
+    return {qualified_name(name, market=market): name for name in (*sorted(enabled), RECEIPT_TOOL)}
 
 
 HOOK_TOOLS = hook_tools(None)
 
 
-def hook_matcher(*, read: bool, market: str | None = None, host: str = "kimiwork") -> str:
-    names = [re.escape(public) for public, name in hook_tools(market, host=host).items()
-             if (name == RECEIPT_TOOL) == read]
+def hook_matcher(*, read: bool, market: str | None = None, host: str = "kimiwork", shared: bool = False) -> str:
+    names = [re.escape(public) for public, name in hook_tools(market, host=host, shared=shared).items()
+             if (name in (RECEIPT_TOOL, INBOX_TOOL, VERIFY_TOOL)) == read]
     return "^(?:" + "|".join(names) + ")$"
 
 
 
 def plugin_manifest(runtime: Path, python: Path, pipe: str, expected_sid: str,
-                    *, market: str | None = None, host: str = "kimiwork") -> dict:
+                    *, market: str | None = None, host: str = "kimiwork", shared: bool = False) -> dict:
     """Build the plugin manifest for a dedicated TokenUser service account."""
     # Kimi Work interprets the hook command through a shell. Keep shell syntax
     # out of deployment inputs, while allowing spaces and Unicode in paths.
@@ -81,6 +87,8 @@ def plugin_manifest(runtime: Path, python: Path, pipe: str, expected_sid: str,
         raise ValueError("invalid Kimi Work deployment arguments")
     entry = str(runtime / "scripts" / "kimiwork_bridge_entry.py")
     common = ["--pipe", pipe, "--service-sid", expected_sid]
+    if shared:
+        common.append("--shared-ledger")
     if host == "kimicode":
         common.extend(("--host", host))
     hook_args = [*common, "--market", market] if market else common
@@ -98,9 +106,9 @@ def plugin_manifest(runtime: Path, python: Path, pipe: str, expected_sid: str,
             "args": ["/d", "/c", "call", str(python), "-I", "-B", entry, "stdio", *common],
         }},
         "hooks": [
-            {"event": "PreToolUse", "matcher": hook_matcher(read=True, market=market, host=host),
+            {"event": "PreToolUse", "matcher": hook_matcher(read=True, market=market, host=host, shared=shared),
              "command": hook_command, "timeout": 5},
-            *({"event": stage, "matcher": hook_matcher(read=False, market=market, host=host),
+            *({"event": stage, "matcher": hook_matcher(read=False, market=market, host=host, shared=shared),
                "command": hook_command, "timeout": 5}
               for stage in ("PreToolUse", "PostToolUse", "PostToolUseFailure")),
         ],
@@ -111,11 +119,11 @@ def veto(reply: dict) -> dict:
                                    "permissionDecisionReason": receipt_bytes(reply).decode("utf-8")}}
 
 
-def route_hook(event: dict, request, *, market: str | None = None, host: str = "kimiwork") -> dict:
+def route_hook(event: dict, request, *, market: str | None = None, host: str = "kimiwork", shared: bool = False) -> dict:
     """Only the host hook stdin contributes session identity and native invocation ID."""
     stage = event.get("hook_event_name")
     public = event.get("tool_name")
-    name = hook_tools(market, host=host).get(public) if isinstance(public, str) else None
+    name = hook_tools(market, host=host, shared=shared).get(public) if isinstance(public, str) else None
     if name is None:
         return {}
     session = event.get("session_id")
@@ -125,7 +133,7 @@ def route_hook(event: dict, request, *, market: str | None = None, host: str = "
             or len(session) > 256 or not isinstance(call_id, str) or not call_id
             or len(call_id) > 192 or not isinstance(args, dict)):
         return veto(FALLBACK) if stage == "PreToolUse" else {}
-    op = PIPE_OPS.get((stage, name if name == RECEIPT_TOOL else "write"))
+    op = PIPE_OPS.get((stage, name if name in (RECEIPT_TOOL, INBOX_TOOL, VERIFY_TOOL) else "write"))
     if op is None:
         return {}
     if name == RECEIPT_TOOL:
@@ -150,7 +158,7 @@ def route_hook(event: dict, request, *, market: str | None = None, host: str = "
         outcome = request(fields)
         if outcome.get("ok") is not True:
             return veto(FALLBACK) if stage == "PreToolUse" else {}
-        if name == RECEIPT_TOOL:
+        if name in (RECEIPT_TOOL, INBOX_TOOL, VERIFY_TOOL):
             hook = outcome.get("hook")
             specific = hook.get("hookSpecificOutput") if isinstance(hook, dict) else None
             if (not isinstance(specific, dict) or specific.get("hookEventName") != "PreToolUse"
@@ -172,14 +180,21 @@ class SharedMcp:
     """The shared stdio path has no receipt reader or approval methods."""
     tools = [*TOOLS_BY_NAME.values(), RECEIPT_SPEC]
 
-    def __init__(self, request, *, linked=False):
+    def __init__(self, request, *, linked=False, shared=False):
         self.request = request
         self.linked = linked
+        self.enabled = WRITE_TOOLS | MESSAGE_TOOLS if shared else WRITE_TOOLS
+        self.tools = [*[tool for tool in TOOLS if tool["name"] in self.enabled or shared and tool["name"] in (INBOX_TOOL, VERIFY_TOOL)], RECEIPT_SPEC]
+        if shared:
+            self.tools = [{**tool, 'inputSchema': {**tool['inputSchema'], 'properties': {
+                **tool['inputSchema'].get('properties', {}),
+                'teamup_binding_challenge': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'},
+            }}} if tool['name'] == VERIFY_TOOL else tool for tool in self.tools]
         if linked:
             self.tools = [
                 {**tool, "inputSchema": {**tool["inputSchema"], "properties": {
                     **tool["inputSchema"]["properties"], "teamup_native_link": {"type": "string"},
-                }}} if tool["name"] in WRITE_TOOLS else tool for tool in self.tools
+                }}} if tool["name"] in self.enabled else tool for tool in self.tools
             ]
 
     def observe(self, _method):
@@ -189,9 +204,9 @@ class SharedMcp:
         return {"ok": False, "code": "approval_unavailable"}
 
     def call(self, name, arguments, **_ignored_meta):
-        if name == RECEIPT_TOOL:
+        if name in (RECEIPT_TOOL, INBOX_TOOL, VERIFY_TOOL):
             result = shared_receipt_stub()
-        elif name in WRITE_TOOLS:
+        elif name in self.enabled:
             result = FALLBACK
             try:
                 wire = {"op": "kimiwork_stage", "tool_name": name, "tool_args": arguments}
@@ -221,10 +236,12 @@ class SharedMcp:
                 "isError": result.get("status") == "rejected"}
 
 
-def pipe_transport(pipe: str, expected_sid: str):
+def pipe_transport(pipe: str, expected_sid: str, *, endpoint_id: str = ""):
     from .admin_auth import call_admin_pipe
 
     def request(payload):
+        if endpoint_id:
+            payload = {**payload, "endpoint_id": endpoint_id}
         return call_admin_pipe(pipe, payload, timeout_sec=3,
                                expected_server_sid=expected_sid, expected_server_mode="token_user",
                                require_server_identity=True)
@@ -241,18 +258,19 @@ def main() -> int:
     parser.add_argument("--service-sid", required=True)
     parser.add_argument("--market")
     parser.add_argument("--host", choices=("kimiwork", "kimicode"), default="kimiwork")
+    parser.add_argument("--shared-ledger", action="store_true")
     args = parser.parse_args()
     if args.market is not None and (args.host != "kimiwork" or not re.fullmatch(r"teamup-kw-r9-[a-f0-9]{8}", args.market)):
         parser.error("invalid Kimi Work pilot market")
-    request = pipe_transport(args.pipe, args.service_sid)
+    request = pipe_transport(args.pipe, args.service_sid, endpoint_id=args.host)
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
     if args.mode == "stdio":
-        return serve_stdio(SharedMcp(request))
+        return serve_stdio(SharedMcp(request, shared=args.shared_ledger))
     raw = sys.stdin.read(128_001)
     try:
         event = json.loads(raw, object_pairs_hook=_unique_json) if len(raw) <= 128_000 else None
-        result = route_hook(event, request, market=args.market, host=args.host) if isinstance(event, dict) else veto(FALLBACK)
+        result = route_hook(event, request, market=args.market, host=args.host, shared=args.shared_ledger) if isinstance(event, dict) else veto(FALLBACK)
     except (UnicodeError, ValueError, RecursionError):
         result = veto(FALLBACK)
     print(json.dumps(result, ensure_ascii=False))

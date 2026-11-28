@@ -435,21 +435,33 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
             return None, "DSH 未提权试点须登记会话 SID、Windows 会话编号及独立审批/服务主体"
     if high_desktop and (not limited_dsh_sid or approval_client_sid != limited_dsh_sid):
         return None, "当前桌面高完整性审批须登记同一 DSH 用户与当前 Windows 会话"
+    shared_ledger_test = raw.get("shared_ledger_test", False)
+    if type(shared_ledger_test) is not bool or (
+            shared_ledger_test and (not high_desktop or not acceptor_client_sid or not approval_client_sid)):
+        return None, "同账本试点需要独立签发主体和当前桌面审批"
+    shared_targets_sha256 = raw.get("shared_targets_sha256", "")
+    if (shared_ledger_test or shared_targets_sha256) and (not isinstance(shared_targets_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", shared_targets_sha256)):
+        return None, "同账本目标元数据摘要无效"
     kimiwork_manual = raw.get("kimiwork_manual")
     if "kimiwork_manual" in raw:
         fields = {"key_name", "public_key_hex", "connection_id", "connection_proof"}
+        if shared_ledger_test:
+            fields.update(("session_sha256", "host_version"))
         if (not high_desktop or not isinstance(kimiwork_manual, dict)
                 or set(kimiwork_manual) != fields
                 or not all(isinstance(kimiwork_manual[field], str) for field in fields)
                 or not re.fullmatch(r"teamup-kimiwork-receipt-[A-Za-z0-9_-]{1,48}", kimiwork_manual["key_name"])
                 or not re.fullmatch(r"[0-9a-f]{128}", kimiwork_manual["public_key_hex"])
                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", kimiwork_manual["connection_id"])
-                or not _SHA256_RE.fullmatch(kimiwork_manual["connection_proof"])):
+                or not _SHA256_RE.fullmatch(kimiwork_manual["connection_proof"])
+                or shared_ledger_test and (not _SHA256_RE.fullmatch(kimiwork_manual["session_sha256"])
+                                          or kimiwork_manual["host_version"] != "3.2.29.38")):
             return None, "Kimi Work 手动试点登记无效"
     kimicode_manual = raw.get("kimicode_manual")
     if "kimicode_manual" in raw:
         fields = {"key_name", "public_key_hex", "connection_id", "connection_proof", "session_sha256", "host_version"}
-        if (not high_desktop or kimiwork_manual is not None or not isinstance(kimicode_manual, dict)
+        if (not high_desktop or (not shared_ledger_test and kimiwork_manual is not None) or not isinstance(kimicode_manual, dict)
                 or set(kimicode_manual) != fields
                 or not all(isinstance(kimicode_manual[field], str) for field in fields)
                 or not re.fullmatch(r"teamup-kimicode-receipt-[A-Za-z0-9_-]{1,48}", kimicode_manual["key_name"])
@@ -462,7 +474,8 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
     antigravity_manual = raw.get("antigravity_manual")
     if "antigravity_manual" in raw:
         fields = {"key_name", "public_key_hex", "connection_id", "connection_proof", "session_sha256", "host_version"}
-        if (not high_desktop or kimiwork_manual is not None or kimicode_manual is not None or not isinstance(antigravity_manual, dict)
+        if (not high_desktop or (not shared_ledger_test and (kimiwork_manual is not None or kimicode_manual is not None))
+                or not isinstance(antigravity_manual, dict)
                 or set(antigravity_manual) != fields
                 or not all(isinstance(antigravity_manual[field], str) for field in fields)
                 or not re.fullmatch(r"teamup-antigravity-receipt-[A-Za-z0-9_-]{1,48}", antigravity_manual["key_name"])
@@ -474,13 +487,23 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
             return None, "Antigravity 手动试点登记无效"
     opencode_pilot = raw.get("opencode_pilot")
     if "opencode_pilot" in raw:
-        if (not high_desktop or kimiwork_manual is not None or kimicode_manual is not None or antigravity_manual is not None
+        if (not high_desktop or (not shared_ledger_test and any((kimiwork_manual, kimicode_manual, antigravity_manual)))
                 or not isinstance(opencode_pilot, dict)
                 or set(opencode_pilot) != {"session_sha256", "host_version"}
                 or not isinstance(opencode_pilot["session_sha256"], str)
                 or not _SHA256_RE.fullmatch(opencode_pilot["session_sha256"])
                 or opencode_pilot["host_version"] != "2.4.2"):
             return None, "OpenCode 保护试点登记无效"
+    if shared_ledger_test:
+        if (not re.fullmatch(r"DEP-SIX-TEST-[a-f0-9]{8}", dep_id)
+                or ledger_id != dep_id.replace("DEP-", "LEDGER-", 1)
+                or not state_root_path.name.startswith("six-test-")):
+            return None, "同账本试点必须使用独立测试部署和账本"
+        if any(host is None for host in (kimiwork_manual, kimicode_manual, antigravity_manual, opencode_pilot)):
+            return None, "同账本试点必须完整登记手动端和 OpenCode"
+        for field in ("connection_id", "connection_proof", "key_name", "public_key_hex"):
+            if len({host[field] for host in (kimiwork_manual, kimicode_manual, antigravity_manual)}) != 3:
+                return None, "宿主的连接或签发材料不能共用"
     if service_sid_mode not in ALLOWED_SERVICE_SID_MODES:
         return None, f"受控部署配置 service_sid_mode 非法（仅允许 {', '.join(ALLOWED_SERVICE_SID_MODES)}）"
     if service_sid and not _SID_RE.fullmatch(service_sid):
@@ -543,6 +566,14 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
             "acceptor_session_sha256": acceptor_session,
             "stop_observer": observer,
         }
+    if shared_ledger_test:
+        allowed = {str(x).strip().lower() for x in (raw.get("allowed_material_fingerprints") or [])}
+        codex_roots = [item for item in normalized_issuers.values() if item.get("acceptor_p256")
+                       and item.get("acceptor_session_sha256") and "codex" in item["allowed_roles"]]
+        if (len(codex_roots) != 1 or codex_roots[0]["fingerprint_sha256"] not in allowed
+                or hashlib.sha256(bytes.fromhex(codex_roots[0]["acceptor_p256"])).hexdigest()
+                != codex_roots[0]["fingerprint_sha256"]):
+            return None, "同账本试点必须登记唯一且材料匹配的 Codex 独立终验签发根"
     return {
         "deployment_id": dep_id,
         "ledger_instance_id": ledger_id,
@@ -550,6 +581,8 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
         "kimiwork_manual": kimiwork_manual,
         "kimicode_manual": kimicode_manual,
         "antigravity_manual": antigravity_manual,
+        "shared_ledger_test": shared_ledger_test,
+        "shared_targets_sha256": shared_targets_sha256,
         "opencode_pilot": opencode_pilot,
         "state_root_raw": state_root,
         "state_root": str(Path(os.path.realpath(state_root))),
@@ -968,6 +1001,7 @@ def sign_operation_grant(
     material_sha256: str = "",
     session_digest: str = "",
     deployment_id: str = "",
+    args_sha256: str = "",
     nonce: str = "",
     ttl_seconds: float = 60.0,
     issued_at: float | None = None,
@@ -993,6 +1027,10 @@ def sign_operation_grant(
         payload["session_digest"] = str(session_digest).strip().lower()
     if str(deployment_id or "").strip():
         payload["deployment_id"] = str(deployment_id).strip()
+    if args_sha256:
+        if not re.fullmatch(r'[a-f0-9]{64}', args_sha256):
+            raise ValueError('invalid operation argument digest')
+        payload['args_sha256'] = args_sha256
     sig = hmac.new(
         secret.encode("utf-8"),
         canonical_json(payload).encode("utf-8"),

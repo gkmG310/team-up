@@ -16,6 +16,7 @@ const protectedTools = new Map([
   ['trisession_claim_task', 'claim_mcp_task'],
   ['trisession_submit_result', 'submit_mcp_result'],
   ['trisession_read_inbox', 'read_mcp_inbox'],
+  ['trisession_send_message', 'send_mcp_message'],
 ])
 
 function protectedClient(options) {
@@ -196,6 +197,7 @@ export default {
     const registry = await ctx.tool.transform((editor) => {
       for (const tool of manifest.tools) {
         if (real && !protectedTools.has(tool.name)) continue
+        if (real && tool.name === 'trisession_send_message' && options.sharedLedgerPilot !== true) continue
         editor.add({
           name: tool.name,
           description: tool.description,

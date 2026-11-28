@@ -6,6 +6,7 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,7 +23,7 @@ sys.path.insert(0, str(INSTALL / "src"))
 from trisession import cli
 from trisession.adapters import build_registry
 from trisession.admin_auth import call_admin_pipe, canonical_json, get_current_windows_token_identity, sign_operation_grant
-from trisession.core import Service, canonical_identity, digest
+from trisession.core import Service, DomainError, canonical_identity, digest
 from trisession.intent_signing import EnrolledReceiptSigner, verify_receipt
 
 ISSUER = "codex-independent-pilot"
@@ -40,6 +41,107 @@ def write(p, value):
         json.dump(value, f, indent=2, ensure_ascii=True)
 
 
+def journaled_shared_sign(journal_dir, request_id, statement, *, sign_once, verify_signature,
+                          submit_once, readback, verify_journal=None):
+    """At-most-once signing/submission for one protected shared acceptance.
+
+    Caller must validate the signer token, the directory ACL and its ancestors,
+    and the live statement before entering.  A started operation with unknown
+    outcome is never repeated.  Files are retained for explicit recovery.
+    """
+    from trisession.lifecycle import _exclusive_lock_handle
+
+    directory = Path(journal_dir)
+    if (not directory.is_absolute() or not directory.is_dir()
+            or not isinstance(request_id, str) or not re.fullmatch(r'final-[a-f0-9]{24}', request_id)
+            or not isinstance(statement, dict) or not re.fullmatch(r'[a-f0-9]{32}', str(statement.get('nonce', '')))):
+        raise ValueError('invalid protected signer journal input')
+    payload = canonical_json(statement).encode('utf-8')
+    statement_hash = hashlib.sha256(payload).hexdigest()
+    nonce_hash = hashlib.sha256(statement['nonce'].encode('ascii')).hexdigest()
+    path = directory / ('sign-journal-' + request_id + '.json')
+    lock = directory / ('sign-journal-' + request_id + '.lock')
+
+    def publish(value, *, create=False):
+        raw = canonical_json(value).encode('utf-8')
+        target = path if create else directory / (path.name + '.' + secrets.token_hex(12) + '.tmp')
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if not create:
+            os.replace(target, path)
+        if verify_journal is not None and not verify_journal(path):
+            raise PermissionError('signer journal file is not protected')
+
+    def status():
+        result = readback()
+        if not isinstance(result, dict) or result.get('ok') is not True:
+            return 'unknown'
+        if (result.get('state') == 'historical_committed' and result.get('requestId') == request_id
+                and result.get('consumedNonceSha256') == nonce_hash):
+            return 'committed'
+        if (result.get('state') == 'approved' and result.get('requestId') == request_id
+                and result.get('statement') == statement):
+            return 'uncommitted'
+        return 'unknown'
+
+    with _exclusive_lock_handle(lock):
+        if not path.exists():
+            current = status()
+            if current == 'committed':
+                return {'state': 'historical_committed'}
+            if current != 'uncommitted':
+                return {'state': 'needs_verification'}
+            if (type(statement.get('expires_at')) not in (int, float) or not math.isfinite(statement['expires_at'])
+                    or time.time() >= statement['expires_at']):
+                return {'state': 'approval_expired'}
+            data = {'version': 1, 'request_id': request_id, 'statement_sha256': statement_hash,
+                    'nonce_sha256': nonce_hash, 'state': 'signing'}
+            publish(data, create=True)
+            signature = sign_once(payload)
+            if not isinstance(signature, str) or not verify_signature(payload, signature):
+                raise ValueError('signer result could not be verified')
+            data = {**data, 'state': 'signed', 'statement': statement,
+                    'signature': signature, 'submission': 'not_started'}
+            publish(data)
+        else:
+            if verify_journal is not None and not verify_journal(path):
+                raise PermissionError('signer journal file is not protected')
+            data = json.loads(path.read_text(encoding='utf-8'))
+            if (not isinstance(data, dict) or data.get('version') != 1 or data.get('request_id') != request_id
+                    or data.get('statement_sha256') != statement_hash or data.get('nonce_sha256') != nonce_hash):
+                raise ValueError('signer journal does not match the frozen statement')
+        if data.get('state') == 'signing':
+            return {'state': 'sign_outcome_unknown'}
+        if (data.get('state') not in ('signed', 'submitted') or not isinstance(data.get('signature'), str)
+                or data.get('statement') != statement):
+            raise ValueError('signer journal state is invalid')
+        if not verify_signature(payload, data['signature']):
+            raise ValueError('saved signature could not be verified')
+        current = status()
+        if current == 'committed':
+            if data['state'] != 'submitted':
+                publish({**data, 'state': 'submitted', 'submission': 'finished'})
+            return {'state': 'historical_committed'}
+        if current != 'uncommitted':
+            return {'state': 'needs_verification'}
+        if data['state'] == 'submitted' or data.get('submission') != 'not_started':
+            return {'state': 'needs_verification'}
+        if (type(statement.get('expires_at')) not in (int, float) or not math.isfinite(statement['expires_at'])
+                or time.time() >= statement['expires_at']):
+            return {'state': 'approval_expired'}
+        # Persist before the external call: a lost response must never trigger resend.
+        data = {**data, 'submission': 'started'}
+        publish(data)
+        submit_once({**statement, 'signature': data['signature']})
+        if status() != 'committed':
+            return {'state': 'needs_verification'}
+        publish({**data, 'state': 'submitted', 'submission': 'finished'})
+        return {'state': 'historical_committed'}
+
+
 def protected_write(p, value):
     """Publish a completed High IL decision with an Administrators group owner."""
     temp = p.with_name(p.name + "." + secrets.token_hex(8) + ".tmp")
@@ -55,6 +157,10 @@ def protected_write(p, value):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+from trisession.shared_final import (shared_final_summary_from_snapshot, build_shared_final_card,
+                                   verify_shared_final_decision)
 
 
 def launch_paths(root, public):
@@ -167,6 +273,92 @@ def seed(root, public):
 def call(c, payload):
     return call_admin_pipe(c["pipe"], payload, timeout_sec=3,
                            expected_server_sid=c["coordinatorSid"], require_server_identity=True)
+
+
+def shared_sign_once(c, task_id, journal_dir):
+    """Execute one shared final grant using a caller-verified protected descriptor.
+
+    The launcher must load and authenticate the descriptor itself. This function
+    is not a CLI entry point and does not create accounts, keys, or permissions.
+    """
+    from trisession.admin_auth import verify_protected_path
+
+    token = get_current_windows_token_identity()
+    directory = Path(journal_dir)
+    if (not isinstance(c, dict) or not isinstance(task_id, str) or not task_id or len(task_id) > 128
+            or not token.identity_complete or token.source != 'windows_process_token'
+            or token.user_sid != c.get('signerSid') or token.integrity_level != 'Medium'
+            or token.elevated is not False or token.is_admin is not False or token.admin_group_present
+            or token.ui_access is not False
+            or not verify_protected_path(directory, service_sid=c.get('signerSid', ''), private=True, exact_trust=True)):
+        raise PermissionError('shared signer identity or journal directory is unverified')
+    public_key = str(c.get('keyPublic') or '')
+    if (not re.fullmatch(r'[a-f0-9]{128}', public_key)
+            or hashlib.sha256(bytes.fromhex(public_key)).hexdigest() != c.get('fingerprint')
+            or not re.fullmatch(r'DEP-SIX-TEST-[a-f0-9]{8}', str(c.get('deploymentId') or ''))
+            or c.get('ledgerId') != 'LEDGER-SIX-TEST-' + c['deploymentId'][-8:]
+            or c.get('keyName') != 'teamup-codex-acceptor-' + c['deploymentId'][-8:]):
+        raise ValueError('shared signer descriptor does not match the current deployment')
+
+    def readback():
+        return call(c, {'op': 'accept_intent', 'args': {'task_id': task_id}})
+
+    intent = readback()
+    if isinstance(intent, dict) and intent.get('ok') is True and intent.get('state') == 'pending_human_approval':
+        return {'state': 'pending_human_approval', 'requestId': intent.get('requestId')}
+    if (not isinstance(intent, dict) or intent.get('ok') is not True
+            or intent.get('state') not in ('approved', 'historical_committed')):
+        return {'state': 'needs_verification'}
+    request_id = intent.get('requestId')
+    if not isinstance(request_id, str) or not re.fullmatch(r'final-[a-f0-9]{24}', request_id):
+        raise ValueError('shared signer request ID is invalid')
+    statement = intent.get('statement')
+    if intent['state'] == 'historical_committed':
+        path = directory / ('sign-journal-' + request_id + '.json')
+        if not path.is_file() or not verify_protected_path(path, service_sid=c['signerSid'], private=True, exact_trust=True):
+            return {'state': 'needs_verification'}
+        statement = read(path).get('statement')
+    if (not isinstance(statement, dict) or statement.get('issuer_id') != 'codex-independent'
+            or statement.get('role') != 'codex' or statement.get('action') != 'accept_task'
+            or statement.get('task_id') != task_id or statement.get('deployment_id') != c['deploymentId']
+            or statement.get('ledger_id') != c['ledgerId'] or statement.get('root_generation') != 1
+            or statement.get('material_sha256') != c['fingerprint']
+            or statement.get('session_digest') != c.get('sessionDigest')):
+        raise ValueError('shared signing statement differs from the enrolled identity')
+
+    def sign_once(payload):
+        with EnrolledReceiptSigner(c['keyName'], expected_service_sid=c['signerSid'],
+                                   expected_public_key_hex=public_key, machine_key=True, endpoint_id='codex') as key:
+            return key.sign(payload)
+
+    def submit_once(grant):
+        return call(c, {'op': 'accept_task', 'args': {'task_id': task_id, 'actor': 'codex',
+                                                     'acceptor_grant': grant}, 'grant': grant})
+
+    return journaled_shared_sign(directory, request_id, statement, sign_once=sign_once,
+                                 verify_signature=lambda payload, sig: verify_receipt(public_key, payload, sig),
+                                 submit_once=submit_once, readback=readback,
+                                 verify_journal=lambda path: verify_protected_path(
+                                     path, service_sid=c['signerSid'], private=True, exact_trust=True))
+
+
+def load_shared_signer_descriptor(root: Path, signer_sid: str) -> dict:
+    """The signer can write its journal but cannot modify its own trust descriptor."""
+    from trisession.admin_auth import (verify_protected_path, _path_access_is_protected,
+                                      _TRUSTED_INSTALL_OWNERS, _MODIFY_RIGHTS)
+    root = Path(root)
+    config_dir = root / 'signer-config'
+    config = config_dir / 'connection.json'
+    anchors = set(_TRUSTED_INSTALL_OWNERS)
+    if (not verify_protected_path(config, service_sid=signer_sid, private=True, exact_trust=True)
+            or not _path_access_is_protected(config, anchors, _MODIFY_RIGHTS)
+            or any(not _path_access_is_protected(path, anchors, _MODIFY_RIGHTS, include_inherited_targets=True)
+                   for path in (root, config_dir))):
+        raise PermissionError('shared signer descriptor or parent is writable by an untrusted identity')
+    descriptor = read(config)
+    if not isinstance(descriptor, dict) or descriptor.get('signerSid') != signer_sid:
+        raise PermissionError('shared signer descriptor identity differs')
+    return descriptor
 
 
 def enroll(root, public):
@@ -338,7 +530,44 @@ def verify(root, public, destination):
 
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
-    if mode == "prepare":
+    if mode in ('shared-sign', 'shared-sign-wait', 'shared-reapply'):
+        from trisession.admin_auth import verify_protected_path
+        if len(args) not in ((2, 3) if mode == 'shared-reapply' else (2,)):
+            raise SystemExit('shared signer requires a protected root and task ID')
+        root, task_id = Path(args[0]), args[1]
+        identity = get_current_windows_token_identity()
+        signer_dir = root / 'signer-output'
+        if (not root.is_absolute() or root.parent.resolve() != Path('C:/ProgramData').resolve()
+                or not re.fullmatch(r'TeamUpR9SixTest-[a-f0-9]{8}', root.name)
+                or not identity.identity_complete or identity.source != 'windows_process_token'
+                or identity.integrity_level != 'Medium' or identity.elevated is not False
+                or identity.is_admin is not False or identity.admin_group_present or identity.ui_access is not False
+                or not verify_protected_path(signer_dir, service_sid=identity.user_sid, private=True, exact_trust=True)):
+            raise PermissionError('shared signer protected entry is unavailable')
+        descriptor = load_shared_signer_descriptor(root, identity.user_sid)
+        if mode == 'shared-sign':
+            result = shared_sign_once(descriptor, task_id, signer_dir)
+        elif mode == 'shared-sign-wait':
+            deadline = time.monotonic() + 125
+            while True:
+                result = shared_sign_once(descriptor, task_id, signer_dir)
+                if result.get('state') != 'pending_human_approval' or time.monotonic() >= deadline:
+                    break
+                time.sleep(1)
+            print(json.dumps(result, ensure_ascii=True))
+            raise SystemExit(0 if result.get('state') == 'historical_committed' else 2)
+        else:
+            fields = {'task_id': task_id, 'reapply': True}
+            if len(args) == 3:
+                if not re.fullmatch(r'final-[a-f0-9]{24}', args[2]):
+                    raise ValueError('invalid final request ID')
+                fields['abandon_request_id'] = args[2]
+            result = call(descriptor, {'op': 'accept_intent', 'args': fields})
+            if not isinstance(result, dict) or result.get('state') != 'pending_human_approval':
+                raise RuntimeError('shared reapplication was not prepared')
+            result = {'state': result['state'], 'requestId': result.get('requestId')}
+        print(json.dumps(result, ensure_ascii=True))
+    elif mode == "prepare":
         prepare(*(Path(x) for x in args[:3]),*args[3:])
     elif mode == "window":
         root = Path(args[0])

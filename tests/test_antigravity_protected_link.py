@@ -16,6 +16,54 @@ BINDING = Binding("antigravity", 1, "1" * 64)
 
 
 class AntigravityProtectedLinkTests(unittest.TestCase):
+    def test_shared_binding_probe_is_hook_only(self):
+        calls = []
+        event = {'conversationId': '11111111-1111-1111-1111-111111111111', 'stepIdx': 3,
+                 'workspacePaths': [], 'toolCall': {'name': 'call_mcp_tool', 'id': 'call-1', 'args': {
+                     'ServerName': 'teamupagr9pilot_tasks', 'ToolName': 'trisession_list_tasks', 'Arguments': {}}}}
+        def request(req):
+            calls.append(req)
+            return {'ok': True, 'hook': {'hookSpecificOutput': {'permissionDecision': 'deny',
+                                                                 'permissionDecisionReason': '{}'}}}
+        self.assertTrue(SharedMcp(request, linked=True, shared=True).call('trisession_list_tasks', {})['isError'])
+        self.assertEqual(calls, [])
+        self.assertEqual(route_hook(event, 'pre', request, shared=True)['decision'], 'deny')
+        self.assertEqual(calls[0]['op'], 'kimiwork_verify_binding')
+        event['workspacePaths'] = ['unexpected']
+        self.assertEqual(route_hook(event, 'pre', request, shared=True)['decision'], 'deny')
+        self.assertEqual(len(calls), 1)
+
+    def test_shared_message_retains_one_time_native_link(self):
+        calls = []
+        args = {"taskId": "T-SYNTHETIC-001", "toRole": "codex", "kind": "question", "body": "fixture"}
+        event = {"conversationId": "11111111-1111-1111-1111-111111111111", "stepIdx": 44, "workspacePaths": [],
+                 "toolCall": {"name": "call_mcp_tool", "id": "native-A", "args": {
+                     "ServerName": "teamupagr9pilot_tasks", "ToolName": "trisession_send_message", "Arguments": args}}}
+        def request(payload):
+            calls.append(payload)
+            return {"ok": True, "native_link": LINK}
+        wire = route_hook(event, "pre", request, shared=True)["overwrite"]["Arguments"]
+        SharedMcp(request, linked=True, shared=True).call("trisession_send_message", wire)
+        event["toolCall"]["args"]["Arguments"] = wire
+        route_hook(event, "post", request, shared=True)
+        self.assertEqual([row["op"] for row in calls], ["kimiwork_pre", "kimiwork_stage", "kimiwork_post"])
+        self.assertEqual(calls[0]["host_call_id"], calls[2]["host_call_id"])
+        self.assertTrue(all(row["tool_args"] == args for row in calls))
+
+    def test_shared_inbox_uses_scoped_hook_not_shared_mcp(self):
+        calls = []
+        event = {"conversationId": "11111111-1111-1111-1111-111111111111", "stepIdx": 44, "workspacePaths": [],
+                 "toolCall": {"name": "call_mcp_tool", "id": "native-A", "args": {
+                     "ServerName": "teamupagr9pilot_tasks", "ToolName": "trisession_read_inbox", "Arguments": TASK}}}
+        def request(payload):
+            calls.append(payload)
+            return {"ok": True, "hook": {"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "{}"}}}
+        self.assertTrue(SharedMcp(request, linked=True, shared=True).call("trisession_read_inbox", TASK)["isError"])
+        self.assertEqual(calls, [])
+        self.assertEqual(route_hook(event, "pre", request, shared=True)["decision"], "deny")
+        self.assertEqual(calls[0]["op"], "kimiwork_inbox")
+        self.assertEqual(calls[0]["host_call_id"], "44:native-A")
+
     def test_staging_is_exact_one_time_and_post_is_bound_to_native_call(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "ledger.sqlite"

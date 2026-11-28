@@ -1,5 +1,6 @@
 """Exercise the Kimi Work adapter with a simulated protected coordinator."""
 import json
+import hashlib
 import re
 from pathlib import Path
 import subprocess
@@ -28,6 +29,74 @@ def host_event(stage, tool, args, *, session="synthetic-target", call="host-1", 
 
 
 class KimiWorkBridgeTests(unittest.TestCase):
+    def test_shared_binding_probe_is_hook_only_and_fails_closed(self):
+        for host in ('kimiwork', 'kimicode'):
+            with self.subTest(host=host):
+                calls = []
+                name = next(k for k, v in hook_tools(None, host=host, shared=True).items()
+                            if v == 'trisession_list_tasks')
+                event = {'hook_event_name': 'PreToolUse', 'tool_name': name, 'session_id': 'target',
+                         'tool_call_id': 'call-1', 'tool_input': {}, 'cwd': str(Path.cwd())}
+                def request(req):
+                    calls.append(req)
+                    return {'ok': True, 'hook': {'hookSpecificOutput': {'hookEventName': 'PreToolUse',
+                            'permissionDecision': 'deny', 'permissionDecisionReason': '{"status":"binding_verified"}'}}}
+                response = route_hook(event, request, host=host, shared=True)
+                self.assertEqual(response['hookSpecificOutput']['permissionDecision'], 'deny')
+                self.assertEqual(calls[0]['op'], 'kimiwork_verify_binding')
+                calls.clear()
+                self.assertTrue(SharedMcp(request, shared=True).call('trisession_list_tasks', {})['isError'])
+                self.assertEqual(calls, [])
+                self.assertEqual(route_hook(event, lambda _: {'ok': False}, host=host, shared=True)
+                                 ['hookSpecificOutput']['permissionDecision'], 'deny')
+
+    def test_shared_message_correlates_kimi_pre_stage_post(self):
+        args = {"taskId": "T-1", "toRole": "codex", "kind": "question", "body": "fixture"}
+        for host in ("kimiwork", "kimicode"):
+            with self.subTest(host=host):
+                calls = []
+                name = next(key for key, value in hook_tools(None, host=host, shared=True).items()
+                            if value == "trisession_send_message")
+                staged = {"intent_id": INTENT, "status": "intent_received_pending_verification",
+                          "tool": "trisession_send_message", "args_sha256": hashlib.sha256(receipt_bytes(args)).hexdigest(),
+                          "next_action": "Call trisession_get_intent_result with this intent_id."}
+                def request(req):
+                    calls.append(req)
+                    return {"ok": True, "intent": staged} if req["op"] == "kimiwork_stage" else {"ok": True}
+                event = {"hook_event_name": "PreToolUse", "tool_name": name, "session_id": "session-a",
+                         "tool_call_id": "call-a", "tool_input": args, "cwd": str(Path.cwd())}
+                self.assertEqual(route_hook(event, request, host=host, shared=True), {})
+                result = SharedMcp(request, shared=True).call("trisession_send_message", args)
+                event.update(hook_event_name="PostToolUse", tool_output=result["content"][0]["text"])
+                self.assertEqual(route_hook(event, request, host=host, shared=True), {})
+                self.assertEqual([entry["op"] for entry in calls], ["kimiwork_pre", "kimiwork_stage", "kimiwork_post"])
+                self.assertEqual(calls[0]["host_call_id"], calls[2]["host_call_id"])
+
+    def test_shared_inbox_requires_host_hook_for_both_kimi_hosts(self):
+        for host in ("kimiwork", "kimicode"):
+            with self.subTest(host=host):
+                names = hook_tools(None, host=host, shared=True)
+                self.assertEqual(len(names), 6)
+                self.assertEqual(len(set(names)), 6)
+                if host == "kimiwork":
+                    self.assertTrue(all(len(name) <= 64 for name in names))
+                calls = []
+                shared = SharedMcp(lambda req: calls.append(req) or {"ok": False}, shared=True)
+                self.assertTrue(shared.call("trisession_read_inbox", {"taskId": "T-1"})["isError"])
+                self.assertEqual(calls, [])
+                public = next(key for key, value in hook_tools(None, host=host, shared=True).items()
+                              if value == "trisession_read_inbox")
+                event = {"hook_event_name": "PreToolUse", "tool_name": public, "session_id": "session-a",
+                         "tool_call_id": "call-a", "tool_input": {"taskId": "T-1"}, "cwd": str(Path.cwd())}
+                def request(req):
+                    calls.append(req)
+                    return {"ok": True, "hook": {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                            "permissionDecision": "deny", "permissionDecisionReason": "{}"}}}
+                result = route_hook(event, request, host=host, shared=True)
+                self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertEqual(calls[0]["op"], "kimiwork_inbox")
+                self.assertEqual(calls[0]["session_id"], "session-a")
+
     def test_shared_receipt_does_not_send_a_pipe_request(self):
         def no_request(_):
             self.fail("shared receipt accessed the pipe")

@@ -30,6 +30,56 @@ INBOX = "trisession_read_inbox"
 
 
 class DshApprovalPolicyTests(unittest.TestCase):
+    def test_shared_message_auto_proof_is_scoped_and_idempotent(self):
+        requested = self.request(CLAIM, "claim-before-message")
+        self.assertEqual(self.approve(requested["requestId"])["state"], "approved")
+        claim = self.dispatch(CLAIM, self.args, self.status(requested["requestId"]))
+        self.assertTrue(claim["ok"], claim)
+        self.service._shared_ledger_test = True
+        self.addCleanup(setattr, self.service, "_shared_ledger_test", False)
+        args = {"taskId": self.task, "toRole": "codex", "kind": "question", "body": "same"}
+        with patch.object(self.service, "_approval_deployment_matches", return_value=True):
+            before = self.counts()
+            bad_target = self.request("trisession_send_message", "bad-target", {**args, "toRole": "missing"})
+            self.assertFalse(bad_target["ok"])
+            self.assertEqual(self.counts(), before)
+            first = self.request("trisession_send_message", "send-a", args)
+            self.assertEqual(first.get("state"), "issued", first)
+            self.assertEqual(self.call("approval_pending", self.approver)["requests"], [])
+            def deliver(ticket, body=args):
+                return self.call("send_mcp_message", self.host, **self.connection,
+                                 tool_name="trisession_send_message", tool_args=body,
+                                 proof_nonce=ticket.get("proofNonce", ""),
+                                 approval_request_id=ticket["requestId"])
+            one = deliver(first)
+            self.assertTrue(one["ok"], one)
+            replay = self.request("trisession_send_message", "send-a", args)
+            self.assertEqual(replay.get("state"), "committed", replay)
+            self.assertEqual(self.status(first["requestId"])["state"], "committed")
+            server = self.service._approval_queue.intents[first["requestId"]].server
+            readback = ApprovalQueue.read_committed_business_receipt(
+                server, request_id=first["requestId"], connection_id=CONNECTION, connection_proof=CREDENTIAL,
+                generation=str(self.service.binding("dsh")["generation"]), task_id=self.task, attempt=1,
+                host_call_id="send-a", tool="trisession_send_message", args_sha=digest(args))
+            self.assertEqual(readback["receipt_id"], replay["receiptId"])
+            self.assertFalse(deliver(first)["ok"])
+            changed = self.request("trisession_send_message", "send-a", {**args, "body": "changed"})
+            self.assertFalse(changed["ok"])
+            second = self.request("trisession_send_message", "send-b", args)
+            self.assertEqual(second.get("state"), "issued", second)
+            self.assertTrue(deliver(second)["ok"])
+            self.assertEqual(len(self.service.store.rows("messages", task_id=self.task)), 2)
+            with closing(sqlite3.connect(self.proofs)) as db:
+                rows = db.execute("SELECT approval_mode, used, approval_receipt_id FROM proofs "
+                                  "WHERE tool_name='trisession_send_message'").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(mode == "hook_message" and used == 1 and receipt.startswith("M-")
+                                for mode, used, receipt in rows))
+            with self.service.store.connect() as db:
+                db.execute("UPDATE bindings SET generation=CAST(generation AS INTEGER)+1 WHERE role='codex'")
+            self.assertFalse(self.status(first["requestId"])["ok"])
+            self.assertEqual(len(self.service.store.rows("messages", task_id=self.task)), 2)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

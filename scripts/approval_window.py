@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import math
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 import sys
+import time
 
 INSTALL_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALL_ROOT / "src"))
@@ -73,6 +75,35 @@ class MouseApproval:
         return pressed is not None and pressed == card_key
 
 
+def approval_details_viewed(card, visible_end: float) -> bool:
+    """Six-branch final cards require the details to be scrollable to the end."""
+    return not card.get('branches') or visible_end >= 0.999
+
+
+def validated_pending_cards(result, *, now=None):
+    """Treat malformed successful replies as unavailable, never retain old cards."""
+    if not isinstance(result, dict) or result.get('ok') is not True or not isinstance(result.get('requests'), list):
+        raise ValueError('invalid pending response')
+    cards = result['requests']
+    now = time.time() if now is None else now
+    seen = set()
+    for card in cards:
+        if not isinstance(card, dict):
+            raise ValueError('invalid pending card')
+        strings = ('requestId', 'displayedDigest', 'host', 'sessionDigest', 'tool', 'taskId', 'bindingGeneration', 'argsSha')
+        if (any(not isinstance(card.get(k), str) or not card[k] or len(card[k]) > 256 for k in strings)
+                or card['requestId'] in seen
+                or type(card.get('attempt')) is not int
+                or type(card.get('expiresAt')) not in (int, float)
+                or not math.isfinite(card['expiresAt']) or not now < card['expiresAt'] <= now + 86400
+                or not isinstance(card.get('artifacts', []), list)
+                or any(not isinstance(item, dict) or not isinstance(item.get('name'), str)
+                       or not isinstance(item.get('sha256'), str) for item in card.get('artifacts', []))):
+            raise ValueError('invalid pending card fields')
+        seen.add(card['requestId'])
+    return cards
+
+
 def run_window(call) -> int:
     import tkinter as tk
     from tkinter import ttk
@@ -88,8 +119,13 @@ def run_window(call) -> int:
     ttk.Label(frame, textvariable=feedback).pack(anchor=tk.W)
     entries = tk.Listbox(frame, height=5, exportselection=False)
     entries.pack(fill=tk.X, pady=(8, 8))
-    body = tk.Text(frame, height=11, wrap=tk.CHAR, state=tk.DISABLED)
-    body.pack(expand=True, fill=tk.BOTH)
+    details = ttk.Frame(frame)
+    details.pack(expand=True, fill=tk.BOTH)
+    body = tk.Text(details, height=11, wrap=tk.CHAR, state=tk.DISABLED)
+    scroll = ttk.Scrollbar(details, orient=tk.VERTICAL, command=body.yview)
+    body.configure(yscrollcommand=scroll.set)
+    scroll.pack(side=tk.RIGHT, fill=tk.Y)
+    body.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
     cards: list[dict] = []
     actions = ttk.Frame(frame)
     actions.pack(fill=tk.X, pady=(8, 0))
@@ -115,35 +151,68 @@ def run_window(call) -> int:
             ]
             if card.get("runNo") is not None:
                 fields += [("交回批次", card["runNo"]), ("领取回执", card["claimReceiptId"])]
+            if card.get("deploymentId") and card.get("ledgerId"):
+                fields += [("部署", card["deploymentId"]), ("账本", card["ledgerId"])]
+            if card.get("controlGeneration") is not None and card.get("signerFingerprint"):
+                fields += [("主控代次", card["controlGeneration"]), ("签发公钥摘要", card["signerFingerprint"])]
             if card.get("hostCompletion") == "not_verified":
                 fields.append(("宿主完成", "未核实"))
             body.insert(tk.END, "\n".join(f"{label}  {value}" for label, value in fields))
             for item in card.get("artifacts", []):
-                body.insert(tk.END, f"\n工件  {item['name']}  {item['sha256']}")
+                label = '主控分支' if item['name'] == 'codex' and not item['sha256'] else '工件'
+                body.insert(tk.END, f"\n{label}  {item['name']}  {item['sha256']}")
+                if item.get("attempt") is not None:
+                    body.insert(tk.END, f"  尝试 {item['attempt']}")
+                if item.get("commit"):
+                    body.insert(tk.END, f"\n  commit  {item['commit']}")
+                if item.get("handback"):
+                    body.insert(tk.END, f"\n  交回  {item['handback']}  评审  {item.get('review', '')}")
         body.configure(state=tk.DISABLED)
         reject.configure(state=tk.NORMAL if card else tk.DISABLED)
         approve.configure(relief="raised" if card else "flat",
                           foreground="#15252b" if card else "#6b7377")
 
     def refresh():
-        cards.clear()
-        entries.delete(0, tk.END)
         try:
             result = call("approval_pending")
-            if result.get("ok"):
-                cards.extend(result["requests"])
+            if isinstance(result, dict) and result.get("ok") is True:
+                updated = validated_pending_cards(result)
+                status.set(f"待确认 {len(updated)} 项")
+                if updated == cards:
+                    return
+                previous = selected()
+                previous_key = (previous['requestId'], previous['displayedDigest']) if previous else None
+                previous_scroll = body.yview()[0]
+                cards[:] = updated
+                entries.delete(0, tk.END)
                 for card in cards:
                     entries.insert(tk.END, f"{card['taskId']}  ·  {card['tool']}  ·  a{card['attempt']}")
-                status.set(f"待确认 {len(cards)} 项")
+                for index, card in enumerate(cards):
+                    if (card['requestId'], card['displayedDigest']) == previous_key:
+                        entries.selection_set(index)
+                        break
+                show()
+                if previous_key and displayed_key == previous_key:
+                    body.yview_moveto(previous_scroll)
             else:
                 status.set("无法读取待审卡")
-        except (OSError, ValueError):
+                cards.clear()
+                entries.delete(0, tk.END)
+                mouse.cancel()
+                show()
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
             status.set("无法验证或连接协调器")
-        show()
+            cards.clear()
+            entries.delete(0, tk.END)
+            mouse.cancel()
+            show()
 
     def decide(decision: str):
         card = selected()
         if card is None:
+            return
+        if decision == "approve" and not approval_details_viewed(card, body.yview()[1]):
+            feedback.set("请先滚动查看完整分支摘要")
             return
         binding = {"request_id": card["requestId"], "displayed_digest": card["displayedDigest"]}
         try:
@@ -188,14 +257,7 @@ def run_window(call) -> int:
     app.bind("<Unmap>", lambda _event: mouse.cancel())
     entries.bind("<<ListboxSelect>>", show)
     def poll():
-        previous = selected()
-        previous_id = previous["requestId"] if previous else None
         refresh()
-        for index, item in enumerate(cards):
-            if item["requestId"] == previous_id:
-                entries.selection_set(index)
-                break
-        show()
         app.after(1500, poll)
 
     entries.focus_set()

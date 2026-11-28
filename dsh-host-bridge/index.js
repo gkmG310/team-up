@@ -1,11 +1,12 @@
-import { createServer } from 'node:http'
+import { createServer as createHttpServer } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import {
   readFileSync, mkdirSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, statSync, existsSync,
 } from 'node:fs'
-import { dirname, basename } from 'node:path'
+import { dirname, basename, win32 } from 'node:path'
 import { timingSafeEqual, createHash, randomBytes } from 'node:crypto'
 
-export const inject = ['sessionController']
+export const inject = ['sessionController', 'sessions', 'agents']
 
 // R10: 回执只能来自宿主原生消息读回；prompt 的 accepted 只代表“已受理”。
 // 状态词表：pending（仅落盘登记，绝不外发）/ queued（原生 inbox 仍在等）/
@@ -949,7 +950,21 @@ export function apply(ctx, config) {
     })
   }
 
-  const server = createServer(async (req, res) => {
+  const tlsRequired = config.tls_required === true
+  const stopFile = typeof config.lifecycle_stop_file === 'string' ? config.lifecycle_stop_file : ''
+  const expires = config.lifecycle_expires_at
+  const boundedPilot = tlsRequired && stopFile !== '' && Number.isFinite(expires)
+  if (stopFile && (!boundedPilot || expires <= Date.now() || expires > Date.now() + 45 * 60_000 || existsSync(stopFile))) {
+    throw new Error('bridge_lifecycle_invalid')
+  }
+  let stopped = false
+  const expired = () => boundedPilot && (Date.now() >= expires || existsSync(stopFile))
+  const certFile = String(config.tls_cert_file || '')
+  const keyFile = String(config.tls_key_file || '')
+  if (tlsRequired && (!certFile || !keyFile)) throw new Error('bridge_tls_required')
+  if (!tlsRequired && (certFile || keyFile)) throw new Error('bridge_tls_mode_invalid')
+  const listener = async (req, res) => {
+    if (stopped || expired()) { json(res, 503, { error: 'bridge_lifecycle_closed' }); return }
     const url = new URL(req.url || '/', `http://127.0.0.1:${port}`)
     if (!auth(req.headers.authorization, token)) {
       json(res, 401, { error: 'unauthorized' })
@@ -957,18 +972,33 @@ export function apply(ctx, config) {
     }
     try {
       if (req.method === 'GET' && url.pathname === '/health') {
+        const liveTarget = () => {
+          const session = ctx?.sessions?.get?.(sessionId)
+          const agent = ctx?.agents?.get?.(sessionId)
+          const cwd = session?.header?.cwd
+          if (!session || !agent || agent.session !== session || session.id !== sessionId
+              || session.header?.id !== sessionId || typeof cwd !== 'string'
+              || !win32.isAbsolute(cwd) || !win32.isAbsolute(workspace)
+              || win32.resolve(cwd).toLowerCase() !== win32.resolve(workspace).toLowerCase()) return null
+          return { session, agent }
+        }
+        const before = liveTarget()
         const stateResult = await readControllerState()
+        const after = liveTarget()
         const stateValue = stateResult.ok && stateResult.value && typeof stateResult.value === 'object' ? stateResult.value : null
         const nativeStateConfirmed = typeof stateValue?.running === 'boolean'
           && (!('sessionId' in stateValue) || stateValue.sessionId === sessionId)
+        const nativeIdentityConfirmed = Boolean(before && after && before.session === after.session
+          && before.agent === after.agent && stateValue?.active === true)
         let lockPresent = false
         try { statSync(lockPath); lockPresent = true } catch { lockPresent = false }
         json(res, 200, {
           host, account, workspace, session_id: sessionId, host_version: hostVersion,
           running: Boolean(stateValue && stateValue.running),
           target_state_readback: {
-            confirmed: nativeStateConfirmed,
-            running: nativeStateConfirmed ? stateValue.running : null,
+            confirmed: nativeStateConfirmed && (!tlsRequired || nativeIdentityConfirmed),
+            running: nativeStateConfirmed && (!tlsRequired || nativeIdentityConfirmed) ? stateValue.running : null,
+            session_id: nativeStateConfirmed && nativeIdentityConfirmed ? before.session.id : null,
           },
           capabilities: ['deliver', 'readback', 'stop'],
           readback: capabilityReport(),
@@ -1009,7 +1039,7 @@ export function apply(ctx, config) {
       }
 
       if (req.method === 'POST' && url.pathname === '/deliver') {
-        if (process.env.TRISESSION_ALLOW_REAL_DELIVERY !== '1') {
+        if (process.env.TRISESSION_ALLOW_REAL_DELIVERY !== '1' && !(boundedPilot && config.allow_real_delivery === true)) {
           json(res, 403, { error: 'real_delivery_disabled' })
           return
         }
@@ -1183,6 +1213,7 @@ export function apply(ctx, config) {
           }
           let accepted = false
           try {
+            if (stopped || expired()) throw new Error('bridge_lifecycle_closed')
             const result = await controller().prompt({
               sessionId, requestId: deliveryId, mode: 'queue',
               content: [{ type: 'text', text: promptText(envelope, deliveryId, taskId, attemptNo) }],
@@ -1314,11 +1345,23 @@ export function apply(ctx, config) {
     } catch (error) {
       json(res, 500, { error: 'bridge_error', detail: clip(error && error.message || error, 300) })
     }
-  })
+  }
+  const server = tlsRequired
+    ? createHttpsServer({ cert: readFileSync(certFile), key: readFileSync(keyFile), minVersion: 'TLSv1.3' }, listener)
+    : createHttpServer(listener)
 
   ctx.effect(() => {
+    const close = () => {
+      stopped = true
+      clearInterval(timer)
+      return new Promise((resolve) => {
+        server.close(() => resolve())
+        server.closeAllConnections?.()
+      })
+    }
+    const timer = boundedPilot ? setInterval(() => { if (expired()) void close() }, 250) : null
     server.listen(port, '127.0.0.1')
-    return () => new Promise((resolve) => server.close(() => resolve()))
+    return close
   })
 }
 

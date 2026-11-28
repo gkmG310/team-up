@@ -1,0 +1,201 @@
+"""Read-only shared final evidence and approval value validation."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+
+from .admin_auth import canonical_json
+from .core import Service, DomainError, canonical_identity, digest
+
+HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_id, now=None,
+                                       _internal_write_transaction=False):
+    """Read the display rows and digest in one existing read-only transaction.
+
+    The caller must independently validate the protected database path and
+    transaction. The final acceptance transaction remains authoritative.
+    """
+    now = time.time() if now is None else now
+    if (not conn.in_transaction or (conn.execute('PRAGMA query_only').fetchone()[0] != 1
+                                    and _internal_write_transaction is not True)):
+        raise ValueError('shared final summary requires a read-only transaction')
+    meta = conn.execute('SELECT deployment_id,ledger_instance_id FROM ledger_meta WHERE id=1').fetchone()
+    task = conn.execute('SELECT source,cancel_state,acceptance_state,plan_json FROM tasks WHERE task_id=?', (task_id,)).fetchone()
+    plan = conn.execute('SELECT confirmed FROM plan_confirmations WHERE task_id=?', (task_id,)).fetchone()
+    root = conn.execute('SELECT token_sha256,public_session_sha256,generation,revoked_at,issuer_id FROM acceptor_trust_root WHERE id=1').fetchone()
+    binding = conn.execute("SELECT host,session_id,generation,transport,revoked_at FROM bindings WHERE role='codex'").fetchone()
+    control = conn.execute('SELECT generation FROM control_state WHERE id=1').fetchone()
+    active = conn.execute("SELECT 1 FROM messages WHERE task_id=? AND state IN ('queued','delivering','unknown') LIMIT 1", (task_id,)).fetchone()
+    if (not meta or tuple(meta) != (deployment_id, ledger_id) or not task or task[0] != 'real'
+            or (task[1] or 'none') != 'none' or task[2] == 'accepted'
+            or not plan or type(plan[0]) is not int or plan[0] != 1 or active
+            or not root or root[2] != 1 or root[3] or root[4] != 'codex-independent'
+            or not binding or not binding[2] or binding[3] != 'self' or binding[4]
+            or not control or type(control[0]) is not int or control[0] < 1):
+        raise ValueError('shared final task is not ready')
+    host, session = canonical_identity(binding[0], binding[1])
+    if digest({'host': host, 'session_id': session}) != root[1]:
+        raise ValueError('shared final codex binding differs from enrolled root')
+    try:
+        plan_entries = Service.normalize_plan(json.loads(task[3]))
+        Service._require_six_host_plan(plan_entries)
+    except (TypeError, ValueError, KeyError, DomainError) as exc:
+        raise ValueError('shared final plan is invalid') from exc
+    rows = conn.execute(
+        'SELECT b.role,b.status,b.review_state,b.handback_state,b.current_attempt,a.state,a.worktree_json '
+        'FROM branches b LEFT JOIN attempts a ON a.task_id=b.task_id AND a.role=b.role '
+        'AND a.attempt_no=b.current_attempt WHERE b.task_id=? ORDER BY b.role', (task_id,),
+    ).fetchall()
+    roles = {'codex', 'dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity'}
+    if len(rows) != 6 or {row[0] for row in rows} != roles:
+        raise ValueError('shared final branches are incomplete')
+    branches = []
+    for role, status, review_state, handback_state, attempt, attempt_state, worktree_json in rows:
+        if (status, review_state, handback_state, attempt_state) != ('reviewed', 'accepted', 'final', 'handed_back'):
+            raise ValueError('shared final branch is not ready')
+        try:
+            attempt_no = int(attempt)
+        except (ValueError, TypeError) as exc:
+            raise ValueError('shared final attempt is invalid') from exc
+        handback = conn.execute(
+            "SELECT receipt_id,artifacts_json,evidence_json,assertions_json,refs,content_sha256 "
+            "FROM receipts WHERE task_id=? AND role=? AND attempt_no=? "
+            "AND kind='handback' AND state='accepted' ORDER BY created_at DESC,receipt_id DESC LIMIT 1",
+            (task_id, role, str(attempt_no)),
+        ).fetchone()
+        review = conn.execute(
+            "SELECT receipt_id FROM receipts WHERE task_id=? AND role=? AND attempt_no=? AND handback_id=? "
+            "AND kind='review' AND state='accepted' ORDER BY created_at DESC,receipt_id DESC LIMIT 1",
+            (task_id, role, str(attempt_no), handback[0] if handback else ''),
+        ).fetchone()
+        if not handback or not review:
+            raise ValueError('shared final receipt is missing')
+        commit, artifact = '', ''
+        try:
+            artifacts = json.loads(handback[1] or '[]')
+            evidence = json.loads(handback[2] or '[]')
+            assertions = json.loads(handback[3] or '[]')
+            refs = json.loads(handback[4] or '{}')
+            if (not isinstance(artifacts, list) or not isinstance(evidence, list)
+                    or not isinstance(assertions, list) or not isinstance(refs, dict)
+                    or digest({'evidence': evidence, 'artifacts': artifacts, 'assertions': assertions,
+                               'refs': refs}) != handback[5]):
+                raise ValueError('receipt content digest mismatch')
+            if role != 'codex':
+                worktree = json.loads(worktree_json or '{}')
+                if not isinstance(worktree, dict) or not isinstance(artifacts, list) or len(artifacts) != 1:
+                    raise ValueError('invalid artifact set')
+                if refs.get('worktree') != worktree:
+                    raise ValueError('worktree reference mismatch')
+                commit, artifact = worktree.get('commit', ''), artifacts[0]['sha256']
+        except (TypeError, ValueError, KeyError) as exc:
+            raise ValueError('shared final artifact evidence is invalid') from exc
+        branches.append({'role': role, 'attempt': attempt_no, 'handback_id': handback[0],
+                         'review_id': review[0], 'commit_sha': commit, 'artifact_sha256': artifact})
+    summary = {'deployment_id': deployment_id, 'ledger_id': ledger_id, 'task_id': task_id,
+               'binding_generation': str(binding[2]), 'control_generation': control[0],
+               'material_sha256': root[0], 'session_digest': root[1],
+               'evidence_sha256': Service._acceptance_evidence_digest(conn, task_id),
+               'expires_at': now + 180, 'branches': branches}
+    build_shared_final_card(summary, now=now)
+    return summary
+
+
+def build_shared_final_card(summary, *, now=None):
+    """Create a six-branch approval card from an independently read snapshot.
+
+    This is a value validator, not an approval issuer; the caller must obtain
+    the summary from a protected live ledger and protect the resulting decision.
+    """
+    import math
+    now = time.time() if now is None else now
+    keys = {'deployment_id', 'ledger_id', 'task_id', 'binding_generation', 'control_generation', 'material_sha256',
+            'session_digest', 'evidence_sha256', 'expires_at', 'branches'}
+    if not isinstance(summary, dict) or set(summary) != keys:
+        raise ValueError('shared final summary is incomplete')
+    match = re.fullmatch(r'DEP-SIX-TEST-([a-f0-9]{8})', str(summary['deployment_id']))
+    if (not match or summary['ledger_id'] != 'LEDGER-SIX-TEST-' + match.group(1)
+            or not isinstance(summary['task_id'], str)
+            or not re.fullmatch(r'T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}', summary['task_id'])
+            or not isinstance(summary['binding_generation'], str)
+            or not re.fullmatch(r'[1-9][0-9]*', summary['binding_generation'])
+            or type(summary['control_generation']) is not int or summary['control_generation'] < 1
+            or not all(isinstance(summary[k], str) and HEX.fullmatch(summary[k]) for k in ('session_digest', 'evidence_sha256', 'material_sha256'))
+            or type(summary['expires_at']) not in (int, float) or not math.isfinite(summary['expires_at'])
+            or not now < summary['expires_at'] <= now + 300
+            or not isinstance(summary['branches'], list) or len(summary['branches']) != 6):
+        raise ValueError('shared final scope is invalid')
+    roles = {'codex', 'dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity'}
+    items = []
+    for branch in summary['branches']:
+        if (not isinstance(branch, dict)
+                or set(branch) != {'role', 'attempt', 'handback_id', 'review_id', 'commit_sha', 'artifact_sha256'}
+                or not isinstance(branch['role'], str) or branch['role'] not in roles
+                or type(branch['attempt']) is not int or branch['attempt'] < 1
+                or any(not isinstance(branch[k], str) or not 0 < len(branch[k]) <= 128 for k in ('handback_id', 'review_id'))):
+            raise ValueError('shared final branch is invalid')
+        if branch['role'] != 'codex':
+            if (not isinstance(branch['commit_sha'], str) or not re.fullmatch(r'(?:[a-f0-9]{40}|[a-f0-9]{64})', branch['commit_sha'])
+                    or not isinstance(branch['artifact_sha256'], str) or not HEX.fullmatch(branch['artifact_sha256'])):
+                raise ValueError('shared final artifact is invalid')
+        elif branch['commit_sha'] != '' or branch['artifact_sha256'] != '':
+            raise ValueError('codex final summary must not invent a worktree')
+        items.append(dict(branch))
+    if {item['role'] for item in items} != roles:
+        raise ValueError('shared final branch roles are incomplete')
+    items.sort(key=lambda item: item['role'])
+    card = {'requestId': 'final-' + sha(canonical_json(summary).encode())[:24],
+            'host': 'Codex', 'sessionDigest': summary['session_digest'][:16], 'tool': 'accept_task',
+            'taskId': summary['task_id'], 'attempt': 0, 'bindingGeneration': summary['binding_generation'],
+            'argsSha': summary['evidence_sha256'], 'expiresAt': summary['expires_at'],
+            'deploymentId': summary['deployment_id'], 'ledgerId': summary['ledger_id'],
+            'controlGeneration': summary['control_generation'], 'signerFingerprint': summary['material_sha256'],
+            'branches': items,
+            'artifacts': [{'name': item['role'], 'attempt': item['attempt'], 'sha256': item['artifact_sha256'],
+                           'commit': item['commit_sha'], 'handback': item['handback_id'],
+                           'review': item['review_id']} for item in items]}
+    card['displayedDigest'] = sha(canonical_json(card).encode())
+    return card
+
+
+def verify_shared_final_decision(decision, statement, *, now=None):
+    """Check values only; caller must authenticate and consume approval exactly once."""
+    import math
+    now = time.time() if now is None else now
+    if (not isinstance(decision, dict) or set(decision) != {'state', 'decisionAt', 'summary', 'card'}
+            or decision['state'] != 'approved' or type(decision['decisionAt']) not in (int, float)
+            or not math.isfinite(decision['decisionAt']) or decision['decisionAt'] > now
+            or not isinstance(statement, dict)
+            or set(statement) != {'issuer_id', 'role', 'action', 'deployment_id', 'ledger_id', 'task_id',
+                                  'binding_generation', 'control_generation', 'root_generation', 'nonce',
+                                  'issued_at', 'expires_at', 'material_sha256', 'session_digest', 'evidence_sha256'}):
+        raise PermissionError('shared final approval is absent or invalid')
+    try:
+        card = build_shared_final_card(decision['summary'], now=now)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise PermissionError('shared final summary is invalid') from exc
+    if (decision['card'] != card or decision['decisionAt'] >= card['expiresAt']
+            or statement.get('issuer_id') != 'codex-independent'
+            or statement.get('role') != 'codex' or statement.get('action') != 'accept_task'
+            or statement.get('deployment_id') != card['deploymentId'] or statement.get('ledger_id') != card['ledgerId']
+            or statement.get('task_id') != card['taskId'] or statement.get('binding_generation') != card['bindingGeneration']
+            or statement.get('session_digest') != decision['summary']['session_digest']
+            or statement.get('evidence_sha256') != card['argsSha']
+            or type(statement.get('control_generation')) is not int
+            or statement['control_generation'] != card['controlGeneration']
+            or statement.get('material_sha256') != card['signerFingerprint']
+            or type(statement.get('root_generation')) is not int or statement['root_generation'] != 1
+            or not isinstance(statement.get('nonce'), str) or not re.fullmatch(r'[a-f0-9]{32}', statement['nonce'])
+            or type(statement.get('issued_at')) not in (int, float) or type(statement.get('expires_at')) not in (int, float)
+            or not math.isfinite(statement['issued_at']) or not math.isfinite(statement['expires_at'])
+            or not decision['decisionAt'] <= statement['issued_at'] <= now < statement['expires_at']
+            or statement['expires_at'] - statement['issued_at'] > 60):
+        raise PermissionError('shared final decision does not match the live statement')

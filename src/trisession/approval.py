@@ -14,6 +14,7 @@ from .core import DomainError, EXIT_BLOCKED, digest, safe_file_digest
 
 WRITE_TOOLS = frozenset({"trisession_claim_task", "trisession_submit_result"})
 READ_TOOLS = frozenset({"trisession_list_tasks", "trisession_read_inbox"})
+MESSAGE_TOOLS = frozenset({"trisession_send_message"})
 PENDING_SECONDS = 120
 LIVENESS_SECONDS = 12
 PROOF_SECONDS = 30
@@ -67,7 +68,7 @@ def require_approver(token: Any, sid: str, dsh_session: int | None,
 
 
 def permitted_tool(name: str, arguments: dict[str, Any]) -> None:
-    if name not in WRITE_TOOLS | READ_TOOLS:
+    if name not in WRITE_TOOLS | READ_TOOLS | MESSAGE_TOOLS:
         raise denied("approval_tool_disabled", "DSH 审批试点未开放该工具")
     if not arguments.get("taskId") or arguments.get("includeArchived"):
         raise denied("approval_task_scope", "试点须指定任务且禁止读取历史收件箱")
@@ -136,6 +137,7 @@ class Intent:
     nonce: str = ""
     proof_expires: float = 0
     durable_link_guard: Any = None
+    human_confirmed: bool = False
 
     def response(self, *, reveal_proof: bool = False) -> dict[str, Any]:
         result = {"ok": True, "requestId": self.request_id, "state": self.state}
@@ -177,14 +179,22 @@ class ApprovalQueue:
         task = args["taskId"]
         branch = server.service._mcp_branch(task, server.endpoint)
         role = branch["role"]
+        if tool in MESSAGE_TOOLS:
+            if not server.service._shared_ledger_test:
+                raise denied("approval_tool_disabled", "跨端消息仅在同账本试点开放")
+            sender = server.service._message_scope(task, branch)
+            target = server.service.branch(task, str(args.get("toRole") or ""))
+            recipient = server.service._message_scope(task, target)
+            if (not sender or sender["endpointId"] != server.endpoint_id or not recipient
+                    or branch.get("pause_state") == "pending" or target.get("pause_state") == "pending"):
+                raise denied("message_scope_denied", "消息双方须属于当前冻结尝试")
         with server.service.store.connect() as conn:
             scope, attempt = snapshot(conn, task, role)
         if tool in WRITE_TOOLS:
             live = server.service.attempt(task, role, attempt) if attempt > 0 else None
-            manual = (server.endpoint.get("hostType") == server.service._manual_hook_endpoint()
-                      and server.service._kimiwork_runtime is not None)
-            if manual:
-                eligible = server.service._kimiwork_runtime.matches_attempt(server, binding, live, tool)
+            runtime = server.service._manual_runtime_for(server.endpoint_id)
+            if runtime is not None:
+                eligible = server._protected_manual and runtime.matches_attempt(server, binding, live, tool)
             else:
                 states = ("delivered", "handed_back")
                 if server.endpoint.get("hostType") == "opencode" and tool == "trisession_submit_result":
@@ -208,6 +218,14 @@ class ApprovalQueue:
             if stored[3] != tool or stored[4] != sha:
                 raise denied("approval_call_changed", "同一调用编号已绑定不同审批材料")
             if stored[5]:
+                if tool in MESSAGE_TOOLS:
+                    verified = self.read_committed_business_receipt(
+                        server, request_id=request_id, connection_id=connection_id,
+                        connection_proof=connection_proof, generation=generation, task_id=task,
+                        attempt=attempt, host_call_id=call_id, tool=tool, args_sha=sha,
+                    )
+                    if not verified:
+                        raise denied("approval_receipt_unverified", "已消费消息证明无法读回")
                 return self.committed(request_id, stored)
             if previous is None:
                 return {"ok": True, "requestId": request_id, "state": "expired"}
@@ -235,7 +253,13 @@ class ApprovalQueue:
         intent = Intent(request_id, call_id, server, connection_id, connection_proof,
                         tool, args, role, scope, card, now + PENDING_SECONDS, now, self.registration(server))
         self.intents[request_id] = intent
-        if tool in READ_TOOLS:
+        if (tool in MESSAGE_TOOLS and getattr(server, "_protected_manual", False)
+                and hook_evidence == "registered"):
+            pass  # Existing timeout exception requires a real human decision.
+        elif tool in MESSAGE_TOOLS and getattr(server, "_protected_manual", False):
+            # The host intent must be durably linked before the proof exists.
+            intent.state = "approved"
+        elif tool in READ_TOOLS | MESSAGE_TOOLS:
             self.issue(intent)
         return self._proof_response(intent)
 
@@ -261,7 +285,7 @@ class ApprovalQueue:
     def stored_proof(server: Any, request_id: str, connection_id: str, generation: str):
         with closing(sqlite3.connect(server.proof_db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
             return conn.execute(
-                "SELECT task_id,attempt_no,approval_receipt_id,tool_name,args_sha,used FROM proofs "
+                "SELECT task_id,attempt_no,approval_receipt_id,tool_name,args_sha,used,host_call_id FROM proofs "
                 "WHERE approval_request_id=? AND connection_id=? AND binding_generation=? AND conv_digest=?",
                 (request_id, connection_id, generation, server.expected_conv_digest),
             ).fetchone()
@@ -279,7 +303,7 @@ class ApprovalQueue:
     ) -> dict[str, Any] | None:
         """Read exactly one used proof and its accepted receipt in one read-only snapshot."""
         service = server.service
-        if type(attempt) is not int or attempt < 1 or tool not in WRITE_TOOLS:
+        if type(attempt) is not int or attempt < 1 or tool not in WRITE_TOOLS | MESSAGE_TOOLS:
             raise denied("approval_receipt_scope", "回执查询范围无效")
         binding = service._mcp_binding(server.endpoint)
         if str(binding["generation"]) != generation:
@@ -309,10 +333,30 @@ class ApprovalQueue:
                 "SELECT approval_receipt_id FROM call_proofs.proofs WHERE approval_request_id=? "
                 "AND connection_id=? AND binding_generation=? AND conv_digest=? AND host_call_id=? "
                 "AND task_id=? AND attempt_no=? AND tool_name=? AND args_sha=? "
-                "AND approval_mode='human_confirmed' AND used=1", args,
+                "AND approval_mode IN (?,?) AND used=1",
+                (*args, "hook_message" if tool in MESSAGE_TOOLS else "human_confirmed",
+                 "human_confirmed_message" if tool in MESSAGE_TOOLS else "human_confirmed"),
             ).fetchall()
             if not proof:
                 return None
+            if tool in MESSAGE_TOOLS:
+                if len(proof) != 1 or not proof[0][0]:
+                    raise denied("approval_receipt_unverified", "消息证明缺少唯一回执")
+                msg = conn.execute(
+                    "SELECT from_role,to_role,from_scope,to_scope,state FROM messages "
+                    "WHERE msg_id=? AND task_id=?", (proof[0][0], task_id),
+                ).fetchone()
+                if not msg or msg[0] != current[0][0] or msg[4] != "delivered":
+                    raise denied("approval_receipt_unverified", "消息没有唯一有效的发送回执")
+                from .core import canonical
+                sender = service._message_scope(task_id, service.branch(task_id, msg[0]))
+                recipient = service._message_scope(task_id, service.branch(task_id, msg[1]))
+                if (not sender or not recipient or msg[2] != canonical(sender) or msg[3] != canonical(recipient)):
+                    raise denied("approval_receipt_scope", "消息参与方的当前绑定已变化")
+                return {"request_id": request_id, "task_id": task_id, "attempt_id": attempt,
+                        "endpoint": server.endpoint_id, "session_digest": server.expected_conv_digest,
+                        "binding_generation": generation, "tool_name": tool, "host_call_id": host_call_id,
+                        "args_sha256": args_sha, "receipt_id": proof[0][0], "decision": "executed"}
             kind = "claim" if tool == "trisession_claim_task" else "handback"
             if len(proof) != 1 or not proof[0][0]:
                 raise denied("approval_receipt_unverified", "已消费审批缺少唯一业务回执")
@@ -375,6 +419,14 @@ class ApprovalQueue:
         # A committed receipt can be read without replaying the tool, including after restart.
         row = self.stored_proof(server, request_id, connection_id, generation)
         if row and row[5]:
+            if row[3] in MESSAGE_TOOLS:
+                verified = self.read_committed_business_receipt(
+                    server, request_id=request_id, connection_id=connection_id,
+                    connection_proof=connection_proof, generation=generation, task_id=row[0],
+                    attempt=row[1], host_call_id=row[6], tool=row[3], args_sha=row[4],
+                )
+                if not verified:
+                    raise denied("approval_receipt_unverified", "已消费消息证明无法读回")
             return self.committed(request_id, row)
         if (intent is None or intent.server.endpoint_id != server.endpoint_id
                 or intent.connection_id != connection_id or generation != intent.card["bindingGeneration"]):
@@ -410,6 +462,7 @@ class ApprovalQueue:
                 self.connection(intent.server, intent.connection_id, intent.connection_proof,
                                 intent.card["bindingGeneration"])
                 # Issue only when the original guarded call comes back to collect.
+                intent.human_confirmed = True
                 intent.state = "approved"
         return intent.response()
 
@@ -463,6 +516,9 @@ class ApprovalQueue:
         server, card = intent.server, intent.card
         if intent.tool in WRITE_TOOLS and intent.state != "approved":
             raise denied("approval_decision_required", "尚未完成该操作的人工批准")
+        if intent.tool in MESSAGE_TOOLS and getattr(server, "_protected_manual", False):
+            if intent.state != "approved" or (card.get("hostCompletion") == "not_verified" and not intent.human_confirmed):
+                raise denied("approval_decision_required", "宿主完成状态未确认，消息须经人工批准")
         proof_db, ledger = server.proof_db.resolve(), server.service.store.db_path.resolve()
         if proof_db.stat().st_dev != ledger.stat().st_dev or proof_db.samefile(ledger):
             raise denied("proof_store_invalid", "证明库必须是与账本同卷的独立文件")
@@ -489,7 +545,9 @@ class ApprovalQueue:
                 "approval_mode, approval_request_id, host_call_id) VALUES (?,?,?,?,?,?,0,?,?,?,?,NULL,?,?,?)",
                 (nonce, card["sessionDigest"], intent.tool, card["argsSha"], now, expires,
                  intent.connection_id, card["bindingGeneration"], card["taskId"], card["attempt"],
-                 "human_confirmed" if intent.tool in WRITE_TOOLS else "hook_readonly",
+                 ("human_confirmed" if intent.tool in WRITE_TOOLS else
+                  ("human_confirmed_message" if intent.human_confirmed else "hook_message")
+                  if intent.tool in MESSAGE_TOOLS else "hook_readonly"),
                  intent.request_id, intent.call_id),
             )
             conn.execute("COMMIT")
@@ -498,9 +556,11 @@ class ApprovalQueue:
     @staticmethod
     @contextmanager
     def _durable_link(intent: Intent):
-        guard = intent.durable_link_guard if intent.tool in WRITE_TOOLS else None
+        protected_manual = getattr(intent.server, "_protected_manual", False)
+        guarded_tool = intent.tool in WRITE_TOOLS or (intent.tool in MESSAGE_TOOLS and protected_manual)
+        guard = intent.durable_link_guard if guarded_tool else None
         if guard is None:
-            if intent.tool in WRITE_TOOLS and (intent.server.endpoint.get("hostType") in ("kimiwork", "kimicode") or getattr(intent.server, "_protected_manual", False)):
+            if guarded_tool and (intent.server.endpoint.get("hostType") in ("kimiwork", "kimicode") or protected_manual):
                 raise denied("approval_link_required", "原会话审批必须先持久关联原意图")
             yield
             return
@@ -529,13 +589,28 @@ class ApprovalQueue:
         with self._durable_link(intent):
             return intent
 
-def register_connection(server: Any, *, connection_id: str, credential_sha: str) -> dict[str, Any]:
+def register_connection(server: Any, *, connection_id: str, credential_sha: str,
+                        _shared_preflight: bool = False, _after_insert: Any = None) -> dict[str, Any]:
     """Register once from the administrator-only coordinator method."""
     if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", connection_id)
             or not re.fullmatch(r"[0-9a-f]{64}", credential_sha)):
         raise denied("approval_connection_invalid", "连接登记须指定标识与凭证 SHA-256")
     service = server.service
-    binding = service._mcp_binding(server.endpoint)
+    if _shared_preflight:
+        endpoint = server.endpoint
+        binding = service.binding('opencode') or {}
+        if (not getattr(service, '_shared_ledger_test', False) or service.source != 'real'
+                or server.endpoint_id != 'opencode' or endpoint.get('hostType') != 'opencode'
+                or endpoint.get('sessionKey') != 'opencode' or not service._opencode_matches(binding)
+                or str(binding.get('verified') or '') != '0' or binding.get('revoked_at')
+                or any(not binding.get(k) or binding.get(k) != endpoint.get(ek)
+                       for k, ek in (('host', 'host'), ('session_id', 'sessionId'),
+                                     ('account', 'account'), ('workspace', 'workspace')))
+                or service.store.rows('attempts', role='opencode')
+                or any(int(b.get('current_attempt') or 0) for b in service.store.rows('branches', session_key='opencode'))):
+            raise denied('mcp_binding_unverified', '预登记只允许未使用的固定共享端点')
+    else:
+        binding = service._mcp_binding(server.endpoint)
     proof_db, ledger = server.proof_db.resolve(), service.store.db_path.resolve()
     if proof_db.stat().st_dev != ledger.stat().st_dev or proof_db.samefile(ledger):
         raise denied("proof_store_invalid", "证明库必须是与账本同卷的独立文件")
@@ -546,7 +621,13 @@ def register_connection(server: Any, *, connection_id: str, credential_sha: str)
         if (conn.execute("PRAGMA call_proofs.journal_mode").fetchone()[0] != "delete"
                 or int(conn.execute("PRAGMA call_proofs.synchronous").fetchone()[0]) < 2):
             raise denied("proof_store_invalid", "证明库必须使用 DELETE 日志")
-        service._assert_binding_active_in_tx(conn, server.endpoint["sessionKey"], generation)
+        if _shared_preflight:
+            row = conn.execute('SELECT revoked_at,verified,generation,transport FROM bindings WHERE role=?',
+                               ('opencode',)).fetchone()
+            if not row or (str(row[0] or ''), str(row[1] or ''), str(row[2] or ''), row[3]) != ('', '0', generation, 'mcp-claim'):
+                raise denied('mcp_binding_unverified', '预登记期间绑定状态发生变化')
+        else:
+            service._assert_binding_active_in_tx(conn, server.endpoint["sessionKey"], generation)
         conn.execute(
             "CREATE TABLE IF NOT EXISTS call_proofs.proofs (nonce TEXT PRIMARY KEY, "
             "conv_digest TEXT NOT NULL, tool_name TEXT NOT NULL, args_sha TEXT NOT NULL, "
@@ -569,6 +650,9 @@ def register_connection(server: Any, *, connection_id: str, credential_sha: str)
             "binding_generation TEXT NOT NULL, revoked_at TEXT NOT NULL, expires_at REAL NOT NULL, "
             "credential_sha256 TEXT NOT NULL)"
         )
+        if _shared_preflight and (conn.execute('SELECT 1 FROM call_proofs.proofs LIMIT 1').fetchone()
+                                  or conn.execute('SELECT 1 FROM call_proofs.trusted_connections LIMIT 1').fetchone()):
+            raise denied('proof_store_invalid', '共享预登记需要全新空证明库')
         try:
             conn.execute(
                 "INSERT INTO call_proofs.trusted_connections (connection_id,endpoint_id,conv_digest,client_sid,"
@@ -578,5 +662,9 @@ def register_connection(server: Any, *, connection_id: str, credential_sha: str)
             )
         except sqlite3.IntegrityError as exc:
             raise denied("approval_connection_exists", "连接编号已登记，必须使用新编号") from exc
+        if _after_insert is not None:
+            if (not getattr(service, '_shared_ledger_test', False) or not callable(_after_insert)):
+                raise denied('approval_connection_invalid', '连接登记事务回调无效')
+            _after_insert(conn)
         conn.execute("COMMIT")
     return {"ok": True, "connectionId": connection_id, "bindingGeneration": generation}

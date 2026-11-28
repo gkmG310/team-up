@@ -21,6 +21,23 @@ def endpoint(config: Path, *, host="kimi-work-desktop", session="kw1"):
 
 
 class RepairBindingMessageTest(unittest.TestCase):
+    def test_message_call_identity_distinguishes_equal_text_and_rejects_changed_replay(self):
+        with tempfile.TemporaryDirectory() as raw:
+            service, _, task, ep, _ = self._setup(Path(raw))
+            def send(call, body="same"):
+                return service.send_mcp_message(endpoint=ep, task_id=task, to_role="codex",
+                                                kind="question", body=body, _verified_call_id=call)
+            first = send("a" * 64)
+            replay = send("a" * 64)
+            second = send("b" * 64)
+            self.assertTrue(replay["duplicate"])
+            self.assertEqual(first["message"]["msg_id"], replay["message"]["msg_id"])
+            self.assertNotEqual(first["message"]["msg_id"], second["message"]["msg_id"])
+            with self.assertRaises(DomainError) as err:
+                send("a" * 64, "changed")
+            self.assertEqual(err.exception.code, "message_conflict")
+            self.assertEqual(len(service.store.rows("messages", task_id=task)), 2)
+
     def _setup(self, root: Path):
         config = root / "config"
         write_registration(config)

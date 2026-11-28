@@ -131,7 +131,7 @@ def readback(root: Path, task: str, paused_task: str, artifact_dir: Path,
                 "published": 1}
 
 
-def main(work: Path) -> None:
+def main(work: Path, *, mvp: bool = False) -> None:
     if work.exists() and (not work.is_dir() or any(work.iterdir())):
         raise ValueError("seven acceptance requires an empty work directory")
     run_id = os.environ["TRISESSION_RUN_ID"]
@@ -139,9 +139,12 @@ def main(work: Path) -> None:
     evidence.mkdir(parents=True)
     service = Service(root, build_registry(root, config, mode="synthetic"), source="synthetic")
     plan = json.loads((CAND / "fixtures" / "plan-seven.example.json").read_text(encoding="utf-8"))
+    if mvp:
+        plan["participants"] = [entry for entry in plan["participants"] if entry["participant"] != "zcode"]
     roles = [entry["participant"] for entry in plan["participants"]]
     external = [role for role in roles if role != "codex"]
-    assert set(roles) == {"codex", "dsh", "kimicode", "kimiwork", "opencode", "zcode", "antigravity"}
+    assert set(roles) == ({"codex", "dsh", "kimicode", "kimiwork", "opencode", "antigravity"}
+                          if mvp else {"codex", "dsh", "kimicode", "kimiwork", "opencode", "zcode", "antigravity"})
     for role in roles:
         host, session, harness, transport = BINDINGS[role]
         service.bind(**binding_payload(role, host, session, harness, transport))
@@ -189,7 +192,7 @@ def main(work: Path) -> None:
             assert replay["duplicate"] and replay["claimReceiptId"] == claims[role]
         peer_messages = [
             exchange(clients, task, "dsh", "kimicode"),
-            exchange(clients, task, "opencode", "zcode"),
+            exchange(clients, task, "opencode", "antigravity" if mvp else "zcode"),
             exchange(clients, task, "antigravity", "kimiwork"),
         ]
         wrong = clients["antigravity_other"]
@@ -254,7 +257,8 @@ def main(work: Path) -> None:
     assert calls and all(call.get("runId") == run_id for call in calls)
     protocol = {method: sum(call["method"] == method for call in calls)
                 for method in ("initialize", "tools/list", "tools/call")}
-    assert protocol == {"initialize": 7, "tools/list": 7, "tools/call": 65}, protocol
+    assert protocol == ({"initialize": 6, "tools/list": 6, "tools/call": 57} if mvp else
+                        {"initialize": 7, "tools/list": 7, "tools/call": 65}), protocol
     report = {"ok": True, "runId": run_id, "source": "synthetic", "hostCalls": 0,
               "roles": roles, "concurrentClaims": len(claims), "peerMessages": peer_messages,
               "wrongSession": {"claim": denied_claim, "submit": denied_submit},
@@ -262,9 +266,11 @@ def main(work: Path) -> None:
               "observer": protocol,
               "readback": readback(root, task, paused_task, artifact_dir, roles, receipts)}
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
-    (evidence / "seven-result.json").write_text(rendered + "\n", encoding="utf-8")
+    (evidence / ("mvp-result.json" if mvp else "seven-result.json")).write_text(rendered + "\n", encoding="utf-8")
     print(rendered)
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--mvp"):
+        raise SystemExit("usage: run_seven_acceptance.py WORK [--mvp]")
+    main(Path(sys.argv[1]).resolve(), mvp=sys.argv[2:] == ["--mvp"])

@@ -146,6 +146,19 @@ def handle_wake(service, req, caller):
             server, _, _, _ = service._load_coordinator_mcp_tool(
                 "list_mcp_tasks", {"op": "list_mcp_tasks", "endpoint_id": "opencode", "tool_args": {}}, caller,
             )
+            candidate = service.binding('opencode') or {}
+            preflight_health = (op == 'opencode_health' and getattr(service, '_shared_ledger_test', False)
+                                and str(candidate.get('verified') or '') == '0')
+            if preflight_health:
+                if (not service._opencode_matches(candidate) or candidate.get('revoked_at')
+                        or req['session_id'] != candidate.get('session_id')
+                        or req['host_version'] != candidate.get('host_version')
+                        or req['running'] is not False):
+                    return {'ok': False, 'code': 'opencode_host_mismatch'}
+                ApprovalQueue.connection(server, req['connection_id'], req['connection_proof'],
+                                         candidate['generation'])
+                service._verify_shared_live_binding('opencode', server.endpoint,
+                                                    method='protected-opencode-health-callback')
             binding = service._mcp_binding(server.endpoint)
             if req["session_id"] != binding["session_id"] or req["host_version"] != binding["host_version"]:
                 return {"ok": False, "code": "opencode_host_mismatch"}

@@ -28,9 +28,14 @@ class Client:
 
     def call(self, name, arguments, *, connection_id, connection_proof, proof_nonce, approval_request_id):
         self.observe("tools/call", name)
-        result = self.test.dispatch(name, arguments, {"requestId": approval_request_id, "proofNonce": proof_nonce},
-                                    connection_proof=connection_proof)
-        if name == fixture.SUBMIT and result.get("ok"):
+        if name == "trisession_send_message":
+            result = self.test.call("send_mcp_message", self.test.host, **self.test.connection,
+                                    tool_name=name, tool_args=arguments, proof_nonce=proof_nonce,
+                                    approval_request_id=approval_request_id)
+        else:
+            result = self.test.dispatch(name, arguments, {"requestId": approval_request_id, "proofNonce": proof_nonce},
+                                        connection_proof=connection_proof)
+        if name in (fixture.SUBMIT, "trisession_send_message") and result.get("ok"):
             # Simulate the pipe losing its response after a real ledger commit.
             return {"isError": True, "content": [{"type": "text", "text": "fixture lost response"}],
                     "_meta": {"errorCode": "coordinator_result_unknown"}}
@@ -41,6 +46,13 @@ if __name__ == "__main__":
     test = fixture.DshApprovalPolicyTests()
     try:
         test.setUp()
+        if len(sys.argv) > 2 and sys.argv[2] == "shared":
+            from unittest.mock import patch
+            test.service._shared_ledger_test = True
+            test.addCleanup(setattr, test.service, "_shared_ledger_test", False)
+            mock = patch.object(test.service, "_approval_deployment_matches", return_value=True)
+            mock.start()
+            test.addCleanup(mock.stop)
         info = Path(sys.argv[1])
         artifact = test.root / "pilot-fixture.txt"
         artifact.write_bytes(b"DSH pilot fixture")

@@ -1,0 +1,230 @@
+"""Synthetic durable step tests; no real host calls or Windows tokens."""
+import sqlite3
+import json
+import tempfile
+from pathlib import Path
+from datetime import datetime, timezone
+import unittest
+from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from contextlib import closing
+
+from trisession import shared_pilot_steps as steps
+from trisession.core import Service
+from trisession.admin_auth import AdminTokenContext
+
+
+class SharedPilotStepTests(unittest.TestCase):
+    def test_opencode_preregistration_requires_empty_store_and_unverified_target(self):
+        from trisession.approval import register_connection
+        from trisession.core import DomainError
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger, proof = root / 'ledger.sqlite', root / 'proof.sqlite'
+            proof.touch()
+            with closing(sqlite3.connect(ledger)) as db:
+                db.execute('CREATE TABLE bindings(role TEXT, revoked_at TEXT, verified TEXT, generation TEXT, transport TEXT)')
+                db.execute("INSERT INTO bindings VALUES('opencode','','0','1','mcp-claim')")
+                db.commit()
+            binding = {'harness': 'opencode', 'host': 'opencode-desktop', 'session_id': 'target',
+                       'account': 'fixture', 'workspace': 'fixture', 'generation': '1', 'verified': '0'}
+            endpoint = {'endpointId': 'opencode', 'hostType': 'opencode', 'sessionKey': 'opencode',
+                        'host': binding['host'], 'sessionId': 'target', 'account': 'fixture',
+                        'workspace': 'fixture', 'allowedClientSids': ['S-1-5-21-1']}
+            service = Mock(source='real', _shared_ledger_test=True)
+            service.binding.return_value = binding
+            service._opencode_matches.return_value = True
+            service.store.db_path = ledger
+            service.store.rows.return_value = []
+            service.store.connect.side_effect = lambda: closing(sqlite3.connect(ledger, uri=True))
+            server = SimpleNamespace(service=service, endpoint=endpoint, endpoint_id='opencode',
+                                     expected_conv_digest='a'*64, proof_db=proof)
+            def reject_commit(_conn):
+                raise RuntimeError('injected before commit')
+            with self.assertRaisesRegex(RuntimeError, 'injected'):
+                register_connection(server, connection_id='OC-'+'1'*24, credential_sha='b'*64,
+                                    _shared_preflight=True, _after_insert=reject_commit)
+            with closing(sqlite3.connect(proof)) as db:
+                table = db.execute("SELECT 1 FROM sqlite_master WHERE name='trusted_connections'").fetchone()
+                if table:
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM trusted_connections').fetchone()[0], 0)
+            result = register_connection(server, connection_id='OC-'+'1'*24, credential_sha='b'*64,
+                                         _shared_preflight=True)
+            self.assertEqual(result['bindingGeneration'], '1')
+            with closing(sqlite3.connect(proof)) as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM proofs').fetchone()[0], 0)
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM trusted_connections').fetchone()[0], 1)
+            with self.assertRaises(DomainError):
+                register_connection(server, connection_id='OC-'+'2'*24, credential_sha='c'*64,
+                                    _shared_preflight=True)
+            binding['session_id'] = 'other'
+            with self.assertRaises(DomainError):
+                register_connection(server, connection_id='OC-'+'3'*24, credential_sha='d'*64,
+                                    _shared_preflight=True)
+
+    def setUp(self):
+        self.db = sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
+        steps.ensure_tables(self.db)
+        self.db.commit()
+
+    def begin(self, step='s1', action='dispatch', args=None):
+        return steps.begin(self.db, step_id=step, task_id='T-test', action=action,
+                           args={'roles': ['dsh']} if args is None else args)
+
+    def test_unknown_replay_and_overlapping_dispatch_are_not_resent(self):
+        self.db.execute('BEGIN IMMEDIATE')
+        first = self.begin()
+        self.db.commit()
+        self.db.execute('BEGIN IMMEDIATE')
+        self.assertEqual(self.begin()['state'], 'unknown')
+        self.assertFalse(self.begin()['new'])
+        with self.assertRaisesRegex(ValueError, 'step_args_changed'):
+            self.begin(args={'roles': ['opencode']})
+        with self.assertRaisesRegex(PermissionError, 'dispatch_already_reserved'):
+            self.begin(step='s2')
+        steps.finish(self.db, step_id='s1', fingerprint=first['argsSha256'],
+                     state='committed', result={'ok': True})
+        self.db.commit()
+        self.db.execute('BEGIN IMMEDIATE')
+        self.assertEqual(self.begin()['state'], 'committed')
+        with self.assertRaises(PermissionError):
+            self.begin(step='s3')
+        self.db.rollback()
+
+    def test_failed_preparation_rolls_back_role_reservation(self):
+        self.db.execute('BEGIN IMMEDIATE')
+        self.begin()
+        self.db.rollback()
+        self.db.execute('BEGIN IMMEDIATE')
+        self.assertTrue(self.begin(step='s2')['new'])
+        self.db.rollback()
+
+    def test_untrusted_or_modified_schema_is_rejected(self):
+        self.db.execute('CREATE TRIGGER injected AFTER INSERT ON shared_pilot_steps BEGIN SELECT 1; END')
+        with self.assertRaises(PermissionError):
+            steps.ensure_tables(self.db)
+
+    def test_high_only_dispatch_unknown_never_reinvokes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            svc = Service(Path(directory))
+            svc._shared_ledger_test = True
+            desk = 'S-1-5-21-1000-1000-1000-1001'
+            svc._approval_sid = svc._medium_dsh_sid = desk
+            svc._approval_desktop_mode = 'same_desktop_high'
+            svc._medium_dsh_session = 1
+            svc._approval_queue = Mock()
+            secret = 'secret-for-synthetic-step'
+            import hashlib
+            dep = {'trusted_issuers': {'shared-setup': {'key_material': secret,
+                    'fingerprint_sha256': hashlib.sha256(secret.encode()).hexdigest(), 'allowed_roles': ['codex']}},
+                   'ledger_instance_id': 'synthetic', 'deployment_id': 'synthetic',
+                   'attempt_worktree': {'pilot_base': 'a' * 40}}
+            svc._load_deployment = Mock(return_value=(dep, ''))
+            svc._approval_deployment_matches = Mock(return_value=True)
+            real_rows = svc.store.rows
+            svc.store.rows = lambda table, **kw: ([{'task_id': 'T-test', 'source': 'real'}]
+                                                   if table == 'tasks' else real_rows(table, **kw))
+            svc.plan = Mock(return_value=[])
+            svc._require_six_host_plan = Mock()
+            svc._read_live_control_state = Mock(return_value=('codex', 1))
+            svc._controller_binding_problem = Mock(return_value=('', ''))
+            svc.binding = Mock(return_value={'generation': 1, 'verified': '1',
+                                             'verified_at': datetime.now(timezone.utc).isoformat()})
+            def dispatch(**_kwargs):
+                svc._verify_controller_operation_grant(None, 'codex', 1, '派发', task_id='T-test')
+                return {'ok': True, 'delivery': 'unknown'}
+            svc.dispatch = Mock(side_effect=dispatch)
+            medium = AdminTokenContext(desk, False, False, 'Medium', 'windows_named_pipe_client_token',
+                                       session_id=1, identity_complete=True, admin_group_present=True,
+                                       admin_group_enabled=False, admin_group_deny_only=True, ui_access=False)
+            high = AdminTokenContext(desk, True, True, 'High', 'windows_named_pipe_client_token',
+                                     session_id=1, identity_complete=True, admin_group_present=True,
+                                     admin_group_enabled=True, admin_group_deny_only=False, ui_access=False)
+            req = {'op': 'shared_pilot_step', 'step_id': 'one', 'task_id': 'T-test',
+                   'action': 'dispatch', 'payload': {'roles': ['codex']}}
+            self.assertEqual(svc.handle_coordinator_pipe_request(req, medium)['code'], 'approval_high_token_required')
+            external = {**req, 'payload': {'roles': ['dsh']}}
+            self.assertEqual(svc.handle_coordinator_pipe_request(external, high)['code'], 'worktree_dispatch_not_ready')
+            self.assertEqual(svc.dispatch.call_count, 0)
+            self.assertEqual(svc.handle_coordinator_pipe_request(req, high)['state'], 'unknown')
+            self.assertEqual(svc.handle_coordinator_pipe_request(req, high)['state'], 'unknown')
+            changed = {**req, 'payload': {'roles': ['codex', 'codex']}}
+            self.assertEqual(svc.handle_coordinator_pipe_request(changed, high)['code'], 'step_args_changed')
+            self.assertEqual(svc.handle_coordinator_pipe_request({**req, 'step_id': 'two'}, high)['code'],
+                             'dispatch_already_reserved')
+            self.assertEqual(svc.dispatch.call_count, 1)
+            self.assertIsNone(svc._active_operation_grant)
+            isolated = {**req, 'step_id': 'dsh', 'payload': {'roles': ['dsh'],
+                        'isolated_retry': {'expected_attempt': 0, 'base': 'a' * 40}}}
+            svc._worktree_policy = Mock(return_value=({'staging_repo': directory}, None))
+            saved_binding = svc.binding.return_value
+            svc.binding.return_value = {**saved_binding, 'verified': '0'}
+            self.assertEqual(svc.handle_coordinator_pipe_request(isolated, high)['code'], 'mcp_binding_unverified')
+            with svc.store.connect() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM shared_pilot_steps WHERE step_id='dsh'").fetchone()[0], 0)
+            svc.binding.return_value = saved_binding
+            with patch('trisession.attempt_worktree._git', return_value=b'b' * 40):
+                self.assertEqual(svc.handle_coordinator_pipe_request(isolated, high)['code'], 'worktree_base_mismatch')
+            with patch('trisession.attempt_worktree._git', return_value=b'a' * 40):
+                self.assertEqual(svc.handle_coordinator_pipe_request(isolated, high)['state'], 'unknown')
+                self.assertEqual(svc.handle_coordinator_pipe_request(isolated, high)['state'], 'unknown')
+            with patch('trisession.attempt_worktree._git', return_value=b'b' * 40):
+                self.assertEqual(svc.handle_coordinator_pipe_request(isolated, high)['state'], 'unknown')
+            self.assertEqual(svc.dispatch.call_count, 2)
+            def manual_dispatch(**_kwargs):
+                svc._verify_controller_operation_grant(None, 'codex', 1, '派发', task_id='T-test')
+                return {'ok': True, 'outcomes': [{'role': 'kimiwork', 'attempt': 1, 'code': 'manual_awaiting_claim'}]}
+            svc.dispatch.side_effect = manual_dispatch
+            manual = {**req, 'step_id': 'kw', 'payload': {'roles': ['kimiwork'], 'isolated_retry':
+                      {'expected_attempt': 0, 'base': 'a' * 40, 'manual_wake': True}}}
+            with patch('trisession.attempt_worktree._git', return_value=b'a' * 40):
+                observed = svc.handle_coordinator_pipe_request(manual, high)
+            self.assertEqual(observed['result']['phase'], 'manual_awaiting_claim')
+            self.assertFalse(observed['result']['wakeConfirmed'])
+            self.assertFalse(observed['result']['claimConfirmed'])
+            svc._shared_ledger_test = False
+            self.assertEqual(svc.handle_coordinator_pipe_request(req, high)['code'], 'approval_endpoint_disabled')
+
+    def test_coordinator_summary_uses_five_current_reviewed_handbacks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            svc = Service(Path(directory))
+            summary_dir = Path(directory) / 'codex-summary'
+            summary_dir.mkdir()
+            svc.branch = Mock(side_effect=lambda task, role: {'status': 'reviewed', 'review_state': 'accepted',
+                'handback_state': 'final', 'current_attempt': '1'})
+            svc.attempt = Mock(side_effect=lambda task, role, number: {'state': 'delivered' if role == 'codex' else 'handed_back',
+                'worktree_json': json.dumps({'commit': 'a' * 40})})
+            svc.binding = Mock(return_value={'transport': 'self'})
+            svc._same_attempt_target = Mock(return_value=True)
+            def receipt(task, role, kind, state):
+                return {'attempt_no': '1', 'receipt_id': ('R-' if kind == 'handback' else 'V-') + role,
+                        'handback_id': 'R-' + role, 'artifacts_json': json.dumps([{'sha256': 'b' * 64}])}
+            svc._latest_receipt = Mock(side_effect=receipt)
+            svc._assert_pinned_worktree = Mock()
+            svc._historical_digest_gaps = Mock(return_value=[])
+            svc._historical_artifact_gaps = Mock(return_value=[])
+            svc.handback = Mock(return_value={'ok': True})
+            with patch('trisession.admin_auth.verify_protected_path', return_value=True):
+                svc._shared_codex_handback('T-20261128-123456-abcdef', 1, 'summary1',
+                                           {'state_root': directory, 'service_sid': 'synthetic'})
+            request = svc.handback.call_args.kwargs
+            self.assertEqual(request['actor'], 'coordinator')
+            path = Path(request['artifacts'][0]['path'])
+            report = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(report['origin'], 'coordinator_aggregate_not_codex_session')
+            self.assertEqual(len(report['branches']), 5)
+            self.assertEqual({part['role'] for part in report['branches']},
+                             {'dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity'})
+            self.assertEqual(report['branches'][0]['handback'], 'R-dsh')
+            self.assertEqual(svc._assert_pinned_worktree.call_count, 5)
+            svc._latest_receipt.side_effect = lambda task, role, kind, state: None if role == 'opencode' else receipt(task, role, kind, state)
+            with patch('trisession.admin_auth.verify_protected_path', return_value=True), self.assertRaises(Exception):
+                svc._shared_codex_handback('T-20261128-123456-abcdef', 1, 'summary2',
+                                           {'state_root': directory, 'service_sid': 'synthetic'})
+            self.assertEqual(len(list(summary_dir.iterdir())), 1)
+            self.assertEqual(svc.handback.call_count, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

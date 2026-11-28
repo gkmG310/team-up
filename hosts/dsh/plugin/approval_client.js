@@ -58,6 +58,17 @@ export async function mountApprovalClient(ctx, mcp, factory, moduleUrl, rawNames
       }
       requestId = decision?.requestId || requestId
       assertLive(exec)
+      if (decision?.ok && decision.state === 'committed' && decision.tool === name && decision.receiptId) {
+        const result = { ok: true, taskId: decision.taskId, attempt: decision.attempt, recovered: true,
+          state: name === 'trisession_claim_task' ? 'claimed' :
+            name === 'trisession_send_message' ? 'inbox_committed' : 'accepted' }
+        if (name === 'trisession_claim_task') result.claimReceiptId = decision.receiptId
+        else if (name === 'trisession_submit_result') result.receiptId = decision.receiptId
+        else if (name === 'trisession_send_message') result.messageId = decision.receiptId
+        else throw new Error('approval_delivery_unknown:' + requestId)
+        outstanding.delete(requestId)
+        return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }
+      }
       if (!decision?.ok || decision.state !== 'issued'
           || !/^[0-9a-f]{64}$/.test(requestId)
           || !/^[A-Za-z0-9_-]{1,128}$/.test(decision.proofNonce || '')) {
@@ -88,10 +99,12 @@ export async function mountApprovalClient(ctx, mcp, factory, moduleUrl, rawNames
         if (readback?.ok && readback.state === 'committed' && readback.tool === name) {
           const result = {
             ok: true, taskId: readback.taskId, attempt: readback.attempt,
-            state: name === 'trisession_claim_task' ? 'claimed' : 'accepted', recovered: true,
+            state: name === 'trisession_claim_task' ? 'claimed' :
+              name === 'trisession_send_message' ? 'inbox_committed' : 'accepted', recovered: true,
           }
           if (name === 'trisession_claim_task' && readback.receiptId) result.claimReceiptId = readback.receiptId
           else if (name === 'trisession_submit_result' && readback.receiptId) result.receiptId = readback.receiptId
+          else if (name === 'trisession_send_message' && readback.receiptId) result.messageId = readback.receiptId
           else throw new Error('approval_delivery_unknown:' + requestId)
           return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }
         }

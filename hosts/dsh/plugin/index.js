@@ -58,6 +58,8 @@ export async function apply(ctx, config) {
   const targetSessionId = String(config?.targetSessionId || '').trim()
   const mcp = config?.mcp
   const approvalPilot = config?.approvalPilot === true
+  const sharedLedgerPilot = config?.sharedLedgerPilot === true
+  if (sharedLedgerPilot && !approvalPilot) throw new Error('shared_pilot_requires_approval_guard')
   const serverName = String(mcp?.serverName || '').trim()
   const beforeSend = config?.hooks?.beforeSend
   const afterDispatch = config?.hooks?.afterDispatch
@@ -71,7 +73,7 @@ export async function apply(ctx, config) {
     throw new Error('server_name_config_mismatch')
   }
   const allRaw = loadManifest(config)
-  const requiredRaw = approvalPilot ? allRaw.filter((name) => name !== 'trisession_send_message') : allRaw
+  const requiredRaw = approvalPilot && !sharedLedgerPilot ? allRaw.filter((name) => name !== 'trisession_send_message') : allRaw
   if (approvalPilot && (beforeSend || afterDispatch)) throw new Error('approval_test_hook_forbidden')
   const expected = new Set(requiredRaw.map((raw) => publicName(serverName, raw)))
   if (expected.size !== requiredRaw.length) throw new Error('expected_tool_set_invalid')

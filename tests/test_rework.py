@@ -5,12 +5,14 @@ import hashlib
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import urllib.request
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -70,6 +72,117 @@ class ReworkCoreTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_confirm_plan_proof_failure_rolls_back_business_write(self) -> None:
+        proof_path = self.root / "separate-proof.sqlite3"
+        with closing(sqlite3.connect(proof_path)) as conn:
+            conn.execute("CREATE TABLE proof_fixture (id INTEGER PRIMARY KEY)")
+            conn.commit()
+
+        def failing_proof(conn):
+            self.assertEqual(conn.execute("SELECT confirmed FROM plan_confirmations WHERE task_id=?", (self.task,)).fetchone()[0], 1)
+            conn.execute("ATTACH DATABASE ? AS proof_fixture_db", (str(proof_path),))
+            conn.execute("INSERT INTO proof_fixture_db.proof_fixture(id) VALUES (1)")
+            raise RuntimeError("synthetic proof failure")
+
+        with self.assertRaisesRegex(RuntimeError, "synthetic proof failure"):
+            with self.service._with_proof_consumer(failing_proof):
+                self.service.confirm_plan(task_id=self.task, expected_version=1)
+        with self.service.store.connect() as conn:
+            self.assertIsNone(conn.execute("SELECT confirmed FROM plan_confirmations WHERE task_id=?", (self.task,)).fetchone())
+        with closing(sqlite3.connect(proof_path)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM proof_fixture").fetchone()[0], 0)
+
+        def successful_proof(conn):
+            self.assertEqual(conn.execute("SELECT confirmed FROM plan_confirmations WHERE task_id=?", (self.task,)).fetchone()[0], 1)
+            conn.execute("ATTACH DATABASE ? AS proof_fixture_db", (str(proof_path),))
+            conn.execute("INSERT INTO proof_fixture_db.proof_fixture(id) VALUES (1)")
+
+        with self.service._with_proof_consumer(successful_proof):
+            self.assertTrue(self.service.confirm_plan(task_id=self.task, expected_version=1)["confirmed"])
+        with self.service.store.connect() as conn:
+            self.assertEqual(conn.execute("SELECT confirmed FROM plan_confirmations WHERE task_id=?", (self.task,)).fetchone()[0], 1)
+        with closing(sqlite3.connect(proof_path)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM proof_fixture").fetchone()[0], 1)
+
+    def test_shared_create_and_dispatch_reject_wrong_role_scope_before_writes(self) -> None:
+        from scripts.six_host_shared_pilot import make_test_plan
+        self.service._shared_ledger_test = True
+        before = self.service.store.last_seq()
+        bad = make_test_plan()
+        next(row for row in bad if row["participant"] == "dsh")["harness"] = "DSH"
+        with self.assertRaises(DomainError) as creation:
+            self.service.create_task(title="scope fixture", plan=bad, allow_multiple=True)
+        self.assertEqual(creation.exception.code, "bad_plan")
+        with self.assertRaises(DomainError) as unconfirmed:
+            self.service.create_task(title="scope fixture", plan=make_test_plan(), allow_multiple=True)
+        self.assertEqual(unconfirmed.exception.code, "plan_confirmation_required")
+        with self.assertRaises(DomainError) as dispatch:
+            self.service.dispatch(task_id=self.task, roles=["dsh"])
+        self.assertEqual(dispatch.exception.code, "bad_plan")
+        self.assertEqual(self.service.store.last_seq(), before)
+
+    def test_six_completed_branches_can_prepare_shared_acceptance_statement(self) -> None:
+        import base64
+        from trisession.admin_auth import canonical_json
+        from scripts.six_host_shared_pilot import make_test_plan
+        from trisession.admin_auth import AdminTokenContext
+        from trisession.core import digest
+
+        root = self.root / "six-positive"
+        svc = Service(root, build_registry(root, mode="synthetic"), source="synthetic")
+        roles = [row["participant"] for row in make_test_plan()]
+        for role in roles:
+            host = "codex-desktop" if role == "codex" else role + "-synthetic"
+            sid = "c1" if role == "codex" else role + "-session"
+            svc.bind(role=role, harness=role, host=host, session_id=sid, account="fixture",
+                     workspace="fixture-" + role, host_version="fixture",
+                     transport="self" if role == "codex" else "synthetic",
+                     evidence=evidence(sid, host), verified=True)
+        task = svc.create_task(title="six positive", plan=make_test_plan(), require_plan_confirm=True)["task"]["task_id"]
+        svc.confirm_plan(task_id=task, expected_version=1)
+        svc.dispatch(task_id=task)
+        for role in roles:
+            receipt = do_handback(svc, task, role)["receipt"]
+            svc.review(task_id=task, role=role, decision="accept", attempt_no=1, handback_id=receipt["receipt_id"])
+
+        cfg = self.root / "six-controlled"
+        _, _, ledger_id = SourceIsolationTest._setup_real_deployment(root, cfg)
+        dep_path = cfg / "deployment.json"
+        dep = json.loads(dep_path.read_text(encoding="utf-8"))
+        # Published NIST P-256 generator, used here only as an isolated public-key fixture.
+        pub = ("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+               "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+        fingerprint = hashlib.sha256(bytes.fromhex(pub)).hexdigest()
+        dep["trusted_issuers"]["rework-issuer"]["acceptor_p256"] = pub
+        dep["trusted_issuers"]["rework-issuer"]["acceptor_session_sha256"] = digest({"host": "codex-desktop", "session_id": "c1"})
+        dep["allowed_material_fingerprints"].append(fingerprint)
+        signer_sid = "S-1-5-21-100-200-300-1100"
+        dep["acceptor_client_sid"] = signer_sid
+        dep_path.write_text(json.dumps(dep), encoding="utf-8")
+        controlled = Service(root, svc.adapters, deployment_config=dep_path)
+        admin = AdminTokenContext("S-1-5-21-100-200-300-500", True, True, "High", "test_fixture")
+        controlled.enroll_acceptor_trust_root(token_sha256=fingerprint, issuer_id="rework-issuer",
+            deployment_id=dep["deployment_id"], ledger_instance_id=ledger_id,
+            request_id="SIX-POSITIVE", caller_token=admin)
+        controlled._shared_ledger_test = True
+        signer = AdminTokenContext(signer_sid, False, False, "Medium", "windows_named_pipe_client_token", identity_complete=True)
+        before = controlled.store.last_seq()
+        result = controlled.handle_coordinator_pipe_request({"op": "accept_intent", "args": {"task_id": task}}, signer)
+        self.assertTrue(result.get("ok"), result)
+        statement = result["statement"]
+        self.assertEqual(statement["task_id"], task)
+        self.assertEqual(statement["deployment_id"], dep["deployment_id"])
+        self.assertEqual(statement["ledger_id"], ledger_id)
+        self.assertEqual(statement["session_digest"], dep["trusted_issuers"]["rework-issuer"]["acceptor_session_sha256"])
+        self.assertEqual(statement["binding_generation"], controlled.binding("codex")["generation"])
+        self.assertEqual(statement["control_generation"], controlled._read_live_control_state()[1])
+        self.assertEqual(statement["root_generation"], controlled.acceptor_trust_root()["generation"])
+        with controlled.store.connect() as conn:
+            self.assertEqual(statement["evidence_sha256"], controlled._acceptance_evidence_digest(conn, task))
+            self.assertEqual({r[0] for r in conn.execute("SELECT role FROM branches WHERE task_id=?", (task,))}, set(roles))
+        self.assertEqual(base64.b64decode(result["canonical_b64"]), canonical_json(statement).encode("utf-8"))
+        self.assertEqual(controlled.store.last_seq(), before)
 
     def test_handback_without_assertions_is_needs_verification(self) -> None:
         with self.assertRaises(DomainError) as ctx:
@@ -286,6 +399,39 @@ try {
             denied_scope = controlled.handle_coordinator_pipe_request({"op": op, "args": {"task_id": self.task}},
                                                                       signer_token)
             self.assertEqual(denied_scope["code"], "acceptor_signer_scope")
+        # A shared six-host test must never inherit the legacy missing-plan bypass.
+        controlled._shared_ledger_test = True
+        self.assertFalse(controlled._plan_confirmed(self.task))
+        no_plan = controlled.handle_coordinator_pipe_request(intent_req, signer_token)
+        self.assertEqual(no_plan["code"], "accept_intent_not_ready")
+        self.assertEqual(controlled.store.last_seq(), before_events)
+        # Corrupt isolated fixture only: truthy values other than integer 1 are not confirmation.
+        for malformed in (2, "invalid"):
+            with controlled.store.connect() as conn:
+                conn.execute("INSERT INTO plan_confirmations(task_id, confirmed) VALUES (?, ?)", (self.task, malformed))
+                conn.commit()
+            denied = controlled.handle_coordinator_pipe_request(intent_req, signer_token)
+            self.assertEqual(denied["code"], "accept_intent_not_ready")
+            self.assertFalse(controlled._plan_confirmed(self.task))
+            with controlled.store.connect() as conn:
+                conn.execute("DELETE FROM plan_confirmations WHERE task_id=?", (self.task,))
+                conn.commit()
+        # Corrupt only the isolated fixture: a valid six-role plan with fewer
+        # or mismatched persisted branches cannot receive a six-host grant.
+        from scripts.six_host_shared_pilot import make_test_plan
+        with controlled.store.connect() as conn:
+            original_plan = conn.execute("SELECT plan_json FROM tasks WHERE task_id=?", (self.task,)).fetchone()[0]
+            conn.execute("INSERT INTO plan_confirmations(task_id, confirmed) VALUES (?, 1)", (self.task,))
+            conn.execute("UPDATE tasks SET plan_json=? WHERE task_id=?", (json.dumps(make_test_plan()), self.task))
+            conn.commit()
+        missing_roles = controlled.handle_coordinator_pipe_request(intent_req, signer_token)
+        self.assertEqual(missing_roles["code"], "accept_intent_not_ready")
+        self.assertNotIn("statement", missing_roles)
+        with controlled.store.connect() as conn:
+            conn.execute("DELETE FROM plan_confirmations WHERE task_id=?", (self.task,))
+            conn.execute("UPDATE tasks SET plan_json=? WHERE task_id=?", (original_plan, self.task))
+            conn.commit()
+        controlled._shared_ledger_test = False
         intent = controlled.handle_coordinator_pipe_request(intent_req, signer_token)
         self.assertTrue(intent["ok"], intent)
         statement = intent["statement"]
@@ -347,6 +493,24 @@ try {
         unauthorized = controlled.handle_coordinator_pipe_request(accept_req, admin)
         self.assertEqual(unauthorized["code"], "acceptor_signer_unauthorized")
         self.assertEqual(controlled.store.last_seq(), before_events)
+        # Model the shared gate at the commit boundary, after all earlier checks.
+        # The legacy fixture intentionally has no plan-confirmation row.
+        original_record = controlled._record
+        def shared_at_commit(event, *args, **kwargs):
+            if event != "task.accepted":
+                return original_record(event, *args, **kwargs)
+            controlled._shared_ledger_test = True
+            try:
+                return original_record(event, *args, **kwargs)
+            finally:
+                controlled._shared_ledger_test = False
+        controlled._record = shared_at_commit
+        denied_commit = controlled.handle_coordinator_pipe_request(accept_req, signer_token)
+        self.assertEqual(denied_commit["code"], "plan_unconfirmed")
+        self.assertEqual(controlled.store.last_seq(), before_events)
+        with controlled.store.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM consumed_grants").fetchone()[0], 0)
+        controlled._record = original_record
         accepted = controlled.handle_coordinator_pipe_request(accept_req, signer_token)
         self.assertTrue(accepted.get("applied"), accepted)
         self.assertEqual(set(accepted), {"ok", "applied", "duplicate", "task_id", "grant_sha256"})

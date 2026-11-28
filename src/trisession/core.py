@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import hmac
 import ctypes
 import sqlite3
 import tempfile
@@ -17,7 +18,7 @@ import threading
 import unicodedata
 import time
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
@@ -272,6 +273,10 @@ class Store:
         self.source = source
         self.root = Path(root) / source
         self.read_only = read_only
+        self._lifecycle_guard = None
+        self._lifecycle_connection = None
+        self._lifecycle_close_failed = None
+        self._lifecycle_opening = threading.local()
         self._lock_owner = threading.local()
         if create and not read_only:
             self.root.mkdir(parents=True, exist_ok=True)
@@ -286,6 +291,8 @@ class Store:
 
         Windows 用 msvcrt 字节锁，其余平台用 flock；等待上限 30 秒。
         """
+        if self._lifecycle_guard is not None and not self._lifecycle_guard():
+            raise DomainError("shared_lifecycle_unlocked", "共享账本生命周期已结束", exit_code=EXIT_BLOCKED)
         if getattr(self._lock_owner, "active", False):
             yield
             return
@@ -312,6 +319,8 @@ class Store:
                     if time.monotonic() > deadline:
                         raise DomainError("lock_timeout", "等待其它进程释放状态锁超时", exit_code=EXIT_BLOCKED)
                     time.sleep(0.05)
+            if self._lifecycle_guard is not None and not self._lifecycle_guard():
+                raise DomainError("shared_lifecycle_unlocked", "等待状态锁期间生命周期已结束", exit_code=EXIT_BLOCKED)
             self._lock_owner.active = True
             yield
         finally:
@@ -332,28 +341,48 @@ class Store:
             os.close(fd)
 
     def _open(self) -> sqlite3.Connection:
-        if self.read_only:
-            uri = f"file:{self.db_path.as_posix()}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)
+        if self._lifecycle_connection is not None and not getattr(self._lifecycle_opening, "active", False):
+            raise DomainError("shared_lifecycle_unlocked", "共享账本连接必须经生命周期登记", exit_code=EXIT_BLOCKED)
+        if self._lifecycle_guard is not None and not self._lifecycle_guard():
+            raise DomainError("shared_lifecycle_unlocked", "共享账本生命周期已结束", exit_code=EXIT_BLOCKED)
+        uri = f"file:{self.db_path.as_posix()}?mode=ro" if self.read_only else self.db_path.resolve().as_uri()
+        conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)
+        try:
             conn.row_factory = sqlite3.Row
+            # 用 DELETE 日志而非 WAL，避免只读看板创建辅助文件。
+            if not self.read_only:
+                conn.execute("PRAGMA journal_mode=DELETE")
             conn.execute("PRAGMA busy_timeout=5000")
+            if not self.read_only:
+                conn.execute("PRAGMA synchronous=FULL")
             return conn
-        conn = sqlite3.connect(self.db_path.resolve().as_uri(), uri=True, isolation_level=None, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        # 用 DELETE 日志而非 WAL：只读看板打开已有库时不会创建 -wal/-shm 或更新其 mtime。
-        conn.execute("PRAGMA journal_mode=DELETE")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA synchronous=FULL")
-        return conn
+        except BaseException:
+            try:
+                conn.close()
+            except BaseException:
+                if self._lifecycle_close_failed is not None:
+                    self._lifecycle_close_failed()
+            raise
 
     @contextmanager
     def connect(self):
         """每次操作独立连接，用完即关（Windows 上避免文件句柄滞留）。"""
-        conn = self._open()
-        try:
-            yield conn
-        finally:
-            conn.close()
+        scope = self._lifecycle_connection() if self._lifecycle_connection is not None else nullcontext()
+        with scope:
+            self._lifecycle_opening.active = True
+            try:
+                conn = self._open()
+            finally:
+                self._lifecycle_opening.active = False
+            try:
+                yield conn
+            finally:
+                try:
+                    conn.close()
+                except BaseException:
+                    if self._lifecycle_close_failed is not None:
+                        self._lifecycle_close_failed()
+                    raise
 
     def _init_db(self) -> None:
         with self.connect() as conn:
@@ -407,7 +436,7 @@ class Store:
 
     def record(self, etype: str, *, rows: dict[str, Any], task_id: str | None = None,
                role: str | None = None, actor: str | None = None,
-               before_commit: Any = None, after_apply: Any = None) -> int:
+               before_commit: Any = None, after_apply: Any = None, after_event: Any = None) -> int:
         payload = canonical(rows)
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -418,11 +447,14 @@ class Store:
                     "INSERT INTO events(ts, type, task_id, role, actor, payload) VALUES(?,?,?,?,?,?)",
                     (utcnow(), etype, task_id, role, actor, payload),
                 )
+                event_seq = int(cur.lastrowid)
                 self.apply_rows(conn, rows)
                 if after_apply is not None:
                     after_apply(conn)
+                if after_event is not None:
+                    after_event(conn, event_seq)
                 conn.execute("COMMIT")
-                return int(cur.lastrowid)
+                return event_seq
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -502,6 +534,7 @@ class Service:
             if trusted_config_owners is not None else None
         )
         self._deployment_config_path: Path | None = None
+        shared_lifecycle = None
         if deployment_config:
             self._deployment_config_path = Path(deployment_config)
         elif self.source != "real" and os.environ.get("TRISESSION_DEPLOYMENT_CONFIG", "").strip():
@@ -541,7 +574,18 @@ class Service:
             )
             if not ok_src:
                 raise DomainError(src_code, src_msg, exit_code=EXIT_BLOCKED)
+            if str(dep_pre.get("deployment_id") or "").startswith("DEP-SIX-TEST-"):
+                from .lifecycle import (capture_coordinator_lifecycle, coordinator_lifecycle_is_live,
+                                        coordinator_lifecycle_connection, poison_coordinator_lifecycle)
+                shared_lifecycle = capture_coordinator_lifecycle(dep_pre, require_phase=True)
+                if shared_lifecycle is None:
+                    raise DomainError("shared_lifecycle_unlocked", "共享账本要求持有当前进程的生命周期锁",
+                                      exit_code=EXIT_BLOCKED)
         self.store = Store(self.root, source=source, create=create, read_only=read_only)
+        if shared_lifecycle is not None:
+            self.store._lifecycle_guard = lambda: coordinator_lifecycle_is_live(dep_pre, shared_lifecycle)
+            self.store._lifecycle_connection = lambda: coordinator_lifecycle_connection(dep_pre, shared_lifecycle)
+            self.store._lifecycle_close_failed = lambda: poison_coordinator_lifecycle(shared_lifecycle)
         if adapters is None:
             from .adapters import build_registry
 
@@ -564,10 +608,24 @@ class Service:
         self._medium_dsh_session = None
         self._approval_queue = None
         self._kimiwork_runtime = None
+        self._manual_runtimes = {}
+        self._shared_ledger_test = False
+        self._shared_setup_active = False
+        self._shared_pilot_step_context = None
+        self._shared_targets_sha256 = ""
+        self._shared_identity = None
         self._opencode_pilot = None
         self._opencode_health = None
         if self.source == "real" and not self.read_only:
             self._opencode_pilot = dep_pre.get("opencode_pilot")
+            self._shared_ledger_test = dep_pre.get("shared_ledger_test") is True
+            if self._shared_ledger_test:
+                if not hasattr(self.adapters, "require_dsh_tls"):
+                    raise DomainError("shared_dsh_tls_unavailable", "共享试点要求 DSH 受认证桥接", exit_code=EXIT_BLOCKED)
+                self.adapters.require_dsh_tls = True
+                self._shared_targets_sha256 = dep_pre["shared_targets_sha256"]
+                self._shared_identity = tuple(dep_pre.get(k) for k in (
+                    "deployment_id", "ledger_instance_id", "service_sid", "acceptor_client_sid"))
             self._approval_sid = str(dep_pre.get("approval_client_sid") or "")
             self._approval_desktop_mode = dep_pre["approval_desktop_mode"]
             self._medium_dsh_sid = str(dep_pre.get("dsh_medium_client_sid") or "")
@@ -617,6 +675,11 @@ class Service:
         return load_deployment_config(self._deployment_config_path)
 
     def _ensure_control_tables(self, conn: sqlite3.Connection) -> None:
+        if getattr(self, '_shared_ledger_test', False):
+            from .shared_final_approvals import ensure_table
+            from .shared_pilot_steps import ensure_tables
+            ensure_table(conn)
+            ensure_tables(conn)
         conn.execute(
             "CREATE TABLE IF NOT EXISTS control_state ("
             "id INTEGER PRIMARY KEY CHECK (id = 1), "
@@ -1078,6 +1141,7 @@ class Service:
         "确认取消停写": "cancel_stop",
         "确认取消": "cancel_confirm",
         "派发": "dispatch",
+        "协调汇总交回": "codex_handback",
         "标记超时": "timeout",
         "确认恢复/停写": "stop_confirm",
         "评审/验收": "review",
@@ -1110,7 +1174,7 @@ class Service:
     _TASK_SCOPED_ACTIONS: frozenset[str] = frozenset({
         "confirm_plan", "update_scope", "update_candidate",
         "cancel_request", "cancel_stop", "cancel_confirm",
-        "dispatch", "timeout", "stop_confirm", "review", "record_wake",
+        "dispatch", "timeout", "stop_confirm", "review", "record_wake", "codex_handback",
     })
     _GLOBAL_ACTIONS: frozenset[str] = frozenset({
         "create_task", "bind", "revoke_binding", "switch_controller",
@@ -1184,6 +1248,16 @@ class Service:
                 f"未识别的主控写操作动作：{action}",
                 exit_code=EXIT_BLOCKED,
             )
+        if self._shared_ledger_test and grant.get("issuer_id") == "shared-setup":
+            ctx = getattr(self, '_shared_pilot_step_context', None)
+            setup_allowed = self._shared_setup_active is True and expected_act in ("bind", "create_task")
+            step_allowed = (isinstance(ctx, dict) and expected_act in ('confirm_plan', 'dispatch', 'review', 'codex_handback')
+                            and ctx.get('action') == expected_act and ctx.get('task_id') == str(task_id or '')
+                            and hmac.compare_digest(str(grant.get('args_sha256') or ''), str(ctx.get('args_sha256') or ''))
+                            and re.fullmatch(r'[a-f0-9]{64}', str(ctx.get('args_sha256') or '')) is not None)
+            if not setup_allowed and not step_allowed:
+                raise DomainError("shared_setup_scope_denied", "初始化签发者仅可执行当前受控步骤",
+                                  exit_code=EXIT_BLOCKED)
         eff_task_id = str(task_id or "").strip()
         is_task_scoped = expected_act in self._TASK_SCOPED_ACTIONS
         if is_task_scoped and not eff_task_id:
@@ -1199,6 +1273,8 @@ class Service:
             expected_role=live_role,
             expected_action=expected_act,
             expected_ledger_id=dep["ledger_instance_id"],
+            expected_deployment_id=(dep['deployment_id'] if self._shared_ledger_test
+                                    and isinstance(getattr(self, '_shared_pilot_step_context', None), dict) else ''),
             expected_control_gen=live_gen,
             expected_binding_gen=None if (allow_unready_bind and expected_act == "bind") else binding_gen,
             expected_task_id=eff_task_id if is_task_scoped else "",
@@ -1700,9 +1776,10 @@ class Service:
         "approval_status": {"category": "approval", "enabled": True, "auth": "pilot_endpoint", "task_scoped": True},
         "approval_pending": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
         "approval_decide": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
+        "shared_pilot_step": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
         "approval_register": {"category": "approval", "enabled": True, "auth": "windows_elevated_admin_token", "task_scoped": False},
         **{op: {"category": "kimiwork", "enabled": True, "auth": "registered_kimiwork_medium_token", "task_scoped": True}
-           for op in ("kimiwork_stage", "kimiwork_pre", "kimiwork_post", "kimiwork_failure", "kimiwork_receipt")},
+           for op in ("kimiwork_stage", "kimiwork_pre", "kimiwork_post", "kimiwork_failure", "kimiwork_receipt", "kimiwork_inbox", "kimiwork_verify_binding")},
         **{op: {"category": "opencode", "enabled": True, "auth": "registered_opencode_medium_token", "task_scoped": True}
            for op in ("opencode_health", "opencode_take_wake", "opencode_complete_wake")},
         # 主控写操作（15 类）：单次签名主控授权 + 主控代次/绑定代次/任务作用域
@@ -1894,9 +1971,10 @@ class Service:
                 exit_code=EXIT_BLOCKED,
             )
         endpoint_id = str(req.get("endpoint_id") or "").strip()
-        expected_host = (self._manual_hook_endpoint() if kimiwork_internal else
+        runtime = self._manual_runtime_for(endpoint_id) if kimiwork_internal else None
+        expected_host = (endpoint_id if runtime else "" if kimiwork_internal else
                          "opencode" if endpoint_id == "opencode" and self._opencode_enabled() else "dsh")
-        if kimiwork_internal and (not expected_host or endpoint_id != expected_host):
+        if kimiwork_internal and runtime is None:
             raise DomainError("approval_endpoint_disabled", "原会话钩子受保护端点未启用", exit_code=EXIT_BLOCKED)
         if self._approval_queue is not None and endpoint_id != expected_host:
             raise DomainError("approval_endpoint_disabled", "当前受保护部署未登记该审批端点", exit_code=EXIT_BLOCKED)
@@ -2113,7 +2191,7 @@ class Service:
                 expected_conv_digest=server_conv_digest,
                 _coordinator_service=self,
                 _caller_token=caller_token,
-                _kimiwork_runtime=self._kimiwork_runtime if kimiwork_internal else None,
+                _kimiwork_runtime=runtime,
             )
         except EndpointError as exc:
             raise DomainError(exc.code, str(exc), exit_code=EXIT_BLOCKED) from exc
@@ -2147,7 +2225,432 @@ class Service:
                 and str(deployment.get("dsh_medium_client_sid") or "") == self._medium_dsh_sid
                 and deployment.get("dsh_windows_session_id") == self._medium_dsh_session
                 and deployment.get("opencode_pilot") == getattr(self, "_opencode_pilot", None)
-                and (self._kimiwork_runtime is None or self._kimiwork_runtime.matches_deployment(deployment)))
+                and (deployment.get("shared_ledger_test") is True) == getattr(self, "_shared_ledger_test", False)
+                and (not getattr(self, "_shared_ledger_test", False)
+                     or deployment.get("shared_targets_sha256") == getattr(self, "_shared_targets_sha256", ""))
+                and (not getattr(self, "_shared_ledger_test", False) or tuple(deployment.get(k) for k in (
+                    "deployment_id", "ledger_instance_id", "service_sid", "acceptor_client_sid")) == self._shared_identity)
+                and (self._kimiwork_runtime is None or self._kimiwork_runtime.matches_deployment(deployment))
+                and (not getattr(self, "_shared_ledger_test", False) or (
+                    self._manual_runtimes.keys() == {"kimiwork", "kimicode", "antigravity"}
+                    and all(r.matches_deployment(deployment) for r in self._manual_runtimes.values()))))
+
+    def _verify_shared_live_binding(self, role: str, endpoint: dict[str, Any], *, method: str,
+                                    readback: bool = False) -> dict[str, Any]:
+        """Upgrade only a pinned, unattempted shared binding after its scoped callback."""
+        from .admin_auth import sign_operation_grant
+
+        methods = {'dsh': 'tls13-pinned-dsh-health', 'opencode': 'protected-opencode-health-callback',
+                   'kimiwork': 'protected-original-session-hook', 'kimicode': 'protected-original-session-hook',
+                   'antigravity': 'protected-original-session-hook'}
+        hosts = {'dsh': 'dsh-desktop', 'opencode': 'opencode-desktop', 'kimiwork': 'kimi-work-desktop',
+                 'kimicode': 'kimi-code-desktop', 'antigravity': 'antigravity-desktop'}
+        if (not self._shared_ledger_test or self.source != 'real' or role not in methods
+                or methods[role] != method or not isinstance(endpoint, dict)):
+            raise DomainError('mcp_binding_unverified', '实时绑定核验入口不可用', exit_code=EXIT_BLOCKED)
+        with self.store.lock(), self.op_lock:
+            deployment, _ = self._load_deployment()
+            if not self._approval_deployment_matches(deployment):
+                raise DomainError('approval_unavailable', '共享试点配置已变化', exit_code=EXIT_BLOCKED)
+            binding = self.binding(role) or {}
+            if readback and str(binding.get('verified') or '') != '1':
+                raise DomainError('mcp_binding_unverified', '只读回执要求已验证绑定', exit_code=EXIT_BLOCKED)
+            active_attempts = (any(int(branch.get('current_attempt') or 0) != 0
+                                   for branch in self.store.rows('branches', session_key=role))
+                               or bool(self.store.rows('attempts', role=role)))
+            if (endpoint.get('endpointId') != role or endpoint.get('hostType') != role
+                    or endpoint.get('sessionKey') != role or binding.get('harness') != role
+                    or binding.get('host') != hosts[role] or binding.get('transport') != 'mcp-claim'
+                    or binding.get('revoked_at') or not binding.get('generation')
+                    or any(str(binding.get(k) or '') != str(endpoint.get(ek) or '') or not binding.get(k)
+                           for k, ek in (('host', 'host'), ('session_id', 'sessionId'),
+                                         ('account', 'account'), ('workspace', 'workspace')))
+                    or (active_attempts and not readback)):
+                raise DomainError('mcp_binding_unverified', '绑定身份已变化或已有尝试', exit_code=EXIT_BLOCKED)
+            expires = parse_timestamp(str(binding.get('valid_until') or ''))
+            if expires is not None and datetime.now(timezone.utc) > expires:
+                raise DomainError('mcp_binding_expired', '绑定已过期', exit_code=EXIT_BLOCKED)
+            cfg = (deployment.get('opencode_pilot') if role == 'opencode'
+                   else deployment.get(role + '_manual') if role != 'dsh' else None)
+            if role != 'dsh' and (not isinstance(cfg, dict)
+                    or cfg.get('host_version') != binding.get('host_version')
+                    or cfg.get('session_sha256') != hashlib.sha256(binding['session_id'].encode('utf-8')).hexdigest()):
+                raise DomainError('mcp_binding_unverified', '宿主版本或会话摘要不一致', exit_code=EXIT_BLOCKED)
+            if role == 'dsh' and binding.get('host_version') != '0.2.2-rc.5':
+                raise DomainError('mcp_binding_unverified', 'DSH 版本不匹配', exit_code=EXIT_BLOCKED)
+            if json.loads(binding.get('affected_json') or '[]') or binding.get('blocked_reason'):
+                raise DomainError('mcp_binding_unverified', '绑定存在待处理变更', exit_code=EXIT_BLOCKED)
+            if str(binding.get('verified') or '') == '1':
+                return {'ok': True, 'state': 'binding_verified', 'endpoint': role, 'hostCompletion': 'not_verified'}
+            if str(binding.get('verified') or '') != '0':
+                raise DomainError('mcp_binding_unverified', '绑定状态无效', exit_code=EXIT_BLOCKED)
+            issuer = (deployment.get('trusted_issuers') or {}).get('shared-setup') or {}
+            secret = issuer.get('key_material')
+            if (not isinstance(secret, str) or not secret or
+                    hashlib.sha256(secret.encode()).hexdigest() != issuer.get('fingerprint_sha256')):
+                raise DomainError('approval_unavailable', '共享签发配置无效', exit_code=EXIT_BLOCKED)
+            live_role, generation = self._read_live_control_state()
+            if live_role != 'codex' or self._shared_setup_active or self._active_operation_grant is not None:
+                raise DomainError('shared_setup_scope_denied', '实时绑定核验无法进入受控作用域', exit_code=EXIT_BLOCKED)
+            grant = sign_operation_grant(secret=secret, issuer_id='shared-setup', role='codex', action='bind',
+                                         ledger_id=deployment['ledger_instance_id'], deployment_id=deployment['deployment_id'],
+                                         control_generation=generation,
+                                         binding_generation=str((self.binding('codex') or {}).get('generation') or '0'))
+            evidence = {'method': method, 'checked_at': utcnow(), 'host_version': binding['host_version'],
+                        'host': binding['host'], 'session_id': binding['session_id'],
+                        'verificationStage': 'scoped_callback', 'hostCompletion': 'not_verified'}
+            self._shared_setup_active = True
+            self.set_operation_grant(grant)
+            try:
+                result = self.bind(role=role, harness=binding['harness'], host=binding['host'],
+                    session_id=binding['session_id'], title=binding.get('title') or '', account=binding['account'],
+                    workspace=binding['workspace'], host_version=binding['host_version'], transport=binding['transport'],
+                    evidence=evidence, verified=True, evidence_path=binding.get('evidence_path') or '',
+                    capabilities=json.loads(binding.get('capabilities_json') or '[]'),
+                    manifest_hash=binding.get('manifest_hash') or '', valid_until=binding.get('valid_until') or '', actor='codex')
+            finally:
+                self.set_operation_grant(None)
+                self._shared_setup_active = False
+            row = result.get('binding') or {}
+            if row.get('verified') != '1' or str(row.get('generation')) != str(binding['generation']):
+                raise DomainError('mcp_binding_unverified', '实时绑定核验未保持原代次', exit_code=EXIT_BLOCKED)
+            return {'ok': True, 'state': 'binding_verified', 'endpoint': role, 'hostCompletion': 'not_verified'}
+
+    def _shared_codex_handback(self, task_id: str, attempt_no: int, step_id: str,
+                               deployment: dict[str, Any]) -> dict[str, Any]:
+        """Aggregate five actual reviewed handbacks; identify the coordinator as author."""
+        from .admin_auth import verify_protected_path
+
+        if (not re.fullmatch(r'T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}', task_id)
+                or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}', step_id)):
+            raise DomainError('bad_handback', '汇总任务或步骤标识无效', exit_code=EXIT_USAGE)
+        own = self.branch(task_id, 'codex')
+        own_attempt = self.attempt(task_id, 'codex', attempt_no)
+        binding = self.binding(own.get('session_key') or 'codex') or {}
+        if (int(own.get('current_attempt') or 0) != attempt_no or own_attempt.get('state') not in ('delivered', 'claimed')
+                or binding.get('transport') != 'self' or not self._same_attempt_target(own_attempt, binding)):
+            raise DomainError('stale_attempt', 'Codex 当前尝试或绑定不可交回', exit_code=EXIT_BLOCKED)
+        parts = []
+        for role in ('dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity'):
+            branch = self.branch(task_id, role)
+            if (branch.get('status'), branch.get('review_state'), branch.get('handback_state')) != ('reviewed', 'accepted', 'final'):
+                raise DomainError('branches_not_accepted', '五个执行端尚未完成评审', exit_code=EXIT_BLOCKED)
+            number = int(branch.get('current_attempt') or 0)
+            attempt = self.attempt(task_id, role, number)
+            hb = self._latest_receipt(task_id, role, 'handback', 'accepted')
+            review = self._latest_receipt(task_id, role, 'review', 'accepted')
+            if (not hb or not review or str(hb.get('attempt_no')) != str(number)
+                    or str(review.get('attempt_no')) != str(number)
+                    or review.get('handback_id') != hb.get('receipt_id') or attempt.get('state') != 'handed_back'):
+                raise DomainError('branches_not_accepted', '执行端交回和评审不匹配', exit_code=EXIT_BLOCKED)
+            self._assert_pinned_worktree(attempt, hb)
+            if self._historical_digest_gaps(hb) or self._historical_artifact_gaps(hb):
+                raise DomainError('needs_verification', '执行端历史证据或工件待核', exit_code=EXIT_BLOCKED)
+            meta, artifacts = json.loads(attempt.get('worktree_json') or '{}'), json.loads(hb.get('artifacts_json') or '[]')
+            if (not isinstance(meta, dict) or not re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', str(meta.get('commit') or ''))
+                    or not isinstance(artifacts, list) or len(artifacts) != 1 or not isinstance(artifacts[0], dict)
+                    or not re.fullmatch(r'[a-f0-9]{64}', str(artifacts[0].get('sha256') or ''))):
+                raise DomainError('needs_verification', '执行端提交或工件摘要无效', exit_code=EXIT_BLOCKED)
+            parts.append({'role': role, 'attempt': number, 'handback': hb['receipt_id'],
+                          'review': review['receipt_id'], 'commit': meta['commit'],
+                          'artifact_sha256': artifacts[0]['sha256']})
+        directory = Path(str(deployment.get('state_root') or '')) / 'codex-summary'
+        if not verify_protected_path(directory, service_sid=deployment.get('service_sid', ''), private=True, exact_trust=True):
+            raise DomainError('summary_root_unverified', '隔离汇总目录未通过保护校验', exit_code=EXIT_BLOCKED)
+        body = canonical({'task_id': task_id, 'origin': 'coordinator_aggregate_not_codex_session',
+                          'branches': parts}).encode('utf-8')
+        path = directory / (task_id + '-' + step_id + '.json')
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+        with os.fdopen(fd, 'wb') as out:
+            out.write(body)
+            out.flush()
+            os.fsync(out.fileno())
+        checksum = hashlib.sha256(body).hexdigest()
+        return self.handback(task_id=task_id, role='codex', attempt_no=attempt_no, handback_state='final',
+                             summary='协调器汇总五端已评审交回；不声称来自 Codex 原会话', run_no=1,
+                             assertions=[{'name': 'five_reviewed_handbacks', 'passed': True}],
+                             evidence=[{'name': 'coordinator_summary', 'path': str(path), 'sha256': checksum}],
+                             artifacts=[{'name': 'coordinator_summary', 'path': str(path), 'sha256': checksum}],
+                             authorized_roots=[str(directory)], actor='coordinator')
+
+    def _execute_shared_pilot_step(self, req: dict[str, Any], deployment: dict[str, Any]) -> dict[str, Any]:
+        """High-only isolated pilot operation; an unknown result is never resent."""
+        from .admin_auth import sign_operation_grant, canonical_json
+        from . import shared_pilot_steps as steps
+
+        if set(req) != {'op', 'step_id', 'task_id', 'action', 'payload'} or not isinstance(req.get('payload'), dict):
+            return {'ok': False, 'code': 'approval_bad_request'}
+        action, task_id, step_id = req.get('action'), req.get('task_id'), req.get('step_id')
+        payload = json.loads(canonical(req['payload']))
+        if isinstance(step_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,96}', step_id):
+            with self.store.connect() as conn:
+                table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_pilot_steps'").fetchone()
+                row = conn.execute('SELECT task_id,action,args_sha256,state,result_json FROM shared_pilot_steps WHERE step_id=?',
+                                   (step_id,)).fetchone() if table else None
+                fingerprint = hashlib.sha256(canonical_json({'task_id': task_id, 'action': action,
+                                                               'args': payload}).encode('utf-8')).hexdigest()
+                if row:
+                    if tuple(row[:3]) != (task_id, action, fingerprint):
+                        return {'ok': False, 'code': 'step_args_changed'}
+                    return {'ok': row[3] == 'committed', 'state': row[3], 'stepId': step_id,
+                            'result': json.loads(row[4])}
+        if action == 'discover_task':
+            valid = payload == {} and task_id == ''
+        elif action == 'task_status':
+            valid = payload == {}
+        elif action == 'binding_status':
+            valid = set(payload) == {'role'} and payload['role'] in ('dsh', 'opencode', 'kimiwork', 'kimicode', 'antigravity')
+        elif action == 'issue_binding_challenge':
+            valid = set(payload) == {'role'} and payload['role'] in ('kimiwork', 'kimicode', 'antigravity')
+        elif action in ('register_opencode', 'register_dsh'):
+            valid = (set(payload) == {'connection_id', 'credential_sha'}
+                     and isinstance(payload.get('connection_id'), str)
+                     and re.fullmatch((r'OC-' if action == 'register_opencode' else r'DSH-') + r'[a-f0-9]{24}', payload['connection_id']) is not None
+                     and isinstance(payload.get('credential_sha'), str)
+                     and re.fullmatch(r'[a-f0-9]{64}', payload['credential_sha']) is not None)
+        elif action == 'verify_binding':
+            valid = payload == {'role': 'dsh'}
+        elif action == 'confirm_plan':
+            valid = (set(payload) <= {'expected_version', 'expected_digest'} and bool(payload)
+                     and ('expected_version' not in payload or type(payload['expected_version']) is int)
+                     and ('expected_digest' not in payload or isinstance(payload['expected_digest'], str)))
+        elif action == 'dispatch':
+            roles = payload.get('roles')
+            valid = isinstance(roles, list) and len(roles) == 1 and isinstance(roles[0], str)
+            if valid and roles[0] == 'codex':
+                valid = set(payload) == {'roles'}
+            elif valid:
+                spec = payload.get('isolated_retry')
+                if not isinstance(spec, dict):
+                    return {'ok': False, 'code': 'worktree_dispatch_not_ready'}
+                manual = roles[0] in ('kimiwork', 'kimicode', 'antigravity')
+                required = {'expected_attempt', 'base'} | ({'manual_wake'} if manual else set())
+                valid = (roles[0] in ('dsh', 'opencode', 'kimiwork', 'kimicode', 'antigravity')
+                         and set(payload) == {'roles', 'isolated_retry'} and isinstance(spec, dict)
+                         and set(spec) == required and type(spec.get('expected_attempt')) is int
+                         and spec['expected_attempt'] == 0 and isinstance(spec.get('base'), str)
+                         and re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', spec['base']) is not None
+                         and (not manual or spec.get('manual_wake') is True))
+        elif action == 'review':
+            valid = (set(payload) <= {'role', 'decision', 'note', 'attempt_no', 'handback_id'}
+                     and {'role', 'decision', 'attempt_no', 'handback_id'} <= set(payload)
+                     and payload['role'] in ('codex', 'dsh', 'kimiwork', 'kimicode', 'opencode', 'antigravity')
+                     and payload['decision'] in ('accept', 'reject') and type(payload['attempt_no']) is int
+                     and isinstance(payload['handback_id'], str) and isinstance(payload.get('note', ''), str))
+        elif action == 'codex_handback':
+            valid = (set(payload) == {'attempt_no'} and type(payload.get('attempt_no')) is int
+                     and payload['attempt_no'] > 0)
+        else:
+            valid = False
+        if not valid:
+            return {'ok': False, 'code': 'approval_bad_request'}
+        with self.store.lock(), self.op_lock:
+            tasks = self.store.rows('tasks')
+            if action == 'discover_task':
+                if len(tasks) != 1 or tasks[0].get('source') != 'real':
+                    return {'ok': False, 'code': 'shared_task_mismatch'}
+                self._require_six_host_plan(self.plan(tasks[0]['task_id']))
+                return {'ok': True, 'taskId': tasks[0]['task_id']}
+            if len(tasks) != 1 or tasks[0].get('task_id') != task_id or tasks[0].get('source') != 'real':
+                return {'ok': False, 'code': 'shared_task_mismatch'}
+            self._require_six_host_plan(self.plan(task_id))
+            if action == 'task_status':
+                branches = []
+                for branch in self.store.rows('branches', task_id=task_id):
+                    receipt = self._latest_receipt(task_id, branch['role'], 'handback', 'accepted')
+                    branches.append({'role': branch['role'], 'status': branch['status'],
+                                     'attempt': int(branch.get('current_attempt') or 0),
+                                     'handback': branch.get('handback_state') or '',
+                                     'review': branch.get('review_state') or '',
+                                     'handbackId': receipt['receipt_id'] if receipt else ''})
+                delivered = {row['msg_id']: row for row in self.store.rows('messages', task_id=task_id)
+                             if row['state'] == 'delivered'}
+                exchanges = set()
+                for answer in delivered.values():
+                    if answer['kind'] != 'answer' or answer['from_role'] == answer['to_role']:
+                        continue
+                    refs = json.loads(answer['refs'] or '[]')
+                    question = delivered.get(refs[0][len('reply-to:'):]) if refs and refs[0].startswith('reply-to:') else None
+                    if (question and question['kind'] == 'question'
+                            and (question['from_role'], question['to_role']) == (answer['to_role'], answer['from_role'])):
+                        exchanges.add(question['msg_id'])
+                return {'ok': True, 'taskId': task_id, 'planConfirmed': self._plan_confirmed(task_id),
+                        'branches': branches, 'deliveredExchangeCount': len(exchanges)}
+            if action == 'binding_status':
+                binding = self.binding(payload['role']) or {}
+                verified_at = parse_timestamp(str(binding.get('verified_at') or ''))
+                current = (str(binding.get('verified') or '') == '1' and not binding.get('revoked_at')
+                           and verified_at is not None
+                           and datetime.now(timezone.utc) - verified_at <= timedelta(hours=24))
+                return {'ok': True, 'role': payload['role'], 'verified': current,
+                        'bindingGeneration': str(binding.get('generation') or '')}
+            if action in ('verify_binding', 'register_opencode', 'register_dsh'):
+                from .admin_auth import get_current_windows_token_identity
+                endpoint_id = 'opencode' if action == 'register_opencode' else 'dsh'
+                server, _, _, _ = self._load_coordinator_mcp_tool(
+                    'list_mcp_tasks', {'op': 'list_mcp_tasks', 'endpoint_id': endpoint_id, 'tool_args': {}},
+                    get_current_windows_token_identity(), approval_setup=True)
+                if action == 'verify_binding':
+                    adapter = self.adapters._get('dsh', 'dsh')
+                    probe = getattr(adapter, 'probe_live_health', None)
+                    if not callable(probe) or probe(self.binding('dsh') or {}):
+                        return {'ok': False, 'code': 'mcp_binding_unverified'}
+            if action == 'dispatch' and payload['roles'][0] != 'codex':
+                from .attempt_worktree import _git
+                target = self.binding(payload['roles'][0]) or {}
+                verified_at = parse_timestamp(str(target.get('verified_at') or ''))
+                if (str(target.get('verified') or '') != '1' or target.get('revoked_at') or verified_at is None
+                        or datetime.now(timezone.utc) - verified_at > timedelta(hours=24)):
+                    return {'ok': False, 'code': 'mcp_binding_unverified'}
+                frozen_base = (deployment.get('attempt_worktree') or {}).get('pilot_base')
+                if not isinstance(frozen_base, str) or not re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', frozen_base):
+                    return {'ok': False, 'code': 'worktree_base_unpinned'}
+                policy, _ = self._worktree_policy(payload['isolated_retry'])
+                base = _git(Path(policy['staging_repo']), 'rev-parse', '--verify',
+                            'refs/heads/pilot-base').decode('ascii').strip()
+                if (not hmac.compare_digest(base, frozen_base)
+                        or not hmac.compare_digest(payload['isolated_retry']['base'], frozen_base)):
+                    return {'ok': False, 'code': 'worktree_base_mismatch'}
+            role, generation = self._read_live_control_state()
+            if role != 'codex' or self._controller_binding_problem(role)[0]:
+                return {'ok': False, 'code': 'controller_binding_required'}
+            issuer = (deployment.get('trusted_issuers') or {}).get('shared-setup') or {}
+            secret = issuer.get('key_material')
+            if (not isinstance(secret, str) or not secret or
+                    hashlib.sha256(secret.encode()).hexdigest() != issuer.get('fingerprint_sha256')):
+                return {'ok': False, 'code': 'approval_unavailable'}
+            try:
+                with self.store.connect() as conn:
+                    conn.execute('BEGIN IMMEDIATE')
+                    self._ensure_control_tables(conn)
+                    record = steps.begin(conn, step_id=step_id, task_id=task_id, action=action, args=payload)
+                    conn.execute('COMMIT')
+            except ValueError as exc:
+                return {'ok': False, 'code': 'step_args_changed' if str(exc) == 'step_args_changed' else 'approval_bad_request'}
+            except PermissionError:
+                return {'ok': False, 'code': 'dispatch_already_reserved'}
+            if not record['new']:
+                return {'ok': record['state'] == 'committed', 'state': record['state'],
+                        'stepId': step_id, 'result': record['result']}
+            if action == 'verify_binding':
+                safe = {'ok': True, 'taskId': task_id, 'action': action, 'role': 'dsh'}
+                if str((self.binding('dsh') or {}).get('verified') or '') != '0':
+                    return {'ok': False, 'state': 'unknown', 'stepId': step_id}
+                def finish_verification(conn):
+                    steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'],
+                                 state='committed', result=safe)
+                with self._with_proof_consumer(finish_verification):
+                    self._verify_shared_live_binding('dsh', server.endpoint, method='tls13-pinned-dsh-health')
+                return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
+            if action in ('register_opencode', 'register_dsh'):
+                from .approval import register_connection
+                endpoint_id = 'opencode' if action == 'register_opencode' else 'dsh'
+                safe = {'ok': True, 'taskId': task_id, 'action': action,
+                        'bindingGeneration': str((self.binding(endpoint_id) or {}).get('generation') or '')}
+                def finish_registration(conn):
+                    steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'], state='committed', result=safe)
+                register_connection(server, connection_id=payload['connection_id'],
+                                    credential_sha=payload['credential_sha'], _shared_preflight=action == 'register_opencode',
+                                    _after_insert=finish_registration)
+                return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
+            if action == 'issue_binding_challenge':
+                import secrets
+                role = payload['role']
+                target = self.binding(role) or {}
+                if (str(target.get('verified') or '') != '0' or target.get('revoked_at')
+                        or self.store.rows('attempts', role=role)
+                        or any(int(b.get('current_attempt') or 0) for b in self.store.rows('branches', session_key=role))):
+                    return {'ok': False, 'state': 'unknown', 'stepId': step_id}
+                challenge = secrets.token_hex(32)
+                expires = time.time() + 120
+                safe = {'ok': True, 'taskId': task_id, 'action': action, 'role': role,
+                        'challenge': challenge, 'expiresAt': expires}
+                with self.store.connect() as conn:
+                    conn.execute('BEGIN IMMEDIATE')
+                    conn.execute('CREATE TABLE IF NOT EXISTS shared_binding_challenges ('
+                                 'role TEXT PRIMARY KEY, deployment_id TEXT NOT NULL, ledger_id TEXT NOT NULL, '
+                                 'generation TEXT NOT NULL, challenge_sha TEXT NOT NULL, expires_at REAL NOT NULL, '
+                                 'call_id TEXT NOT NULL, signed_json TEXT NOT NULL, used INTEGER NOT NULL)')
+                    previous = conn.execute('SELECT expires_at,used FROM shared_binding_challenges WHERE role=?', (role,)).fetchone()
+                    if previous and (previous[1] or previous[0] > time.time()):
+                        raise DomainError('binding_challenge_active', '已有有效的会话核验挑战', exit_code=EXIT_BLOCKED)
+                    conn.execute('DELETE FROM shared_binding_challenges WHERE role=?', (role,))
+                    conn.execute('INSERT INTO shared_binding_challenges VALUES(?,?,?,?,?,?,?,?,?)',
+                                 (role, deployment['deployment_id'], deployment['ledger_instance_id'],
+                                  str(target['generation']), hashlib.sha256(challenge.encode('ascii')).hexdigest(),
+                                  expires, '', '', 0))
+                    steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'], state='committed', result=safe)
+                    conn.execute('COMMIT')
+                return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
+            binding_generation = str((self.binding('codex') or {}).get('generation') or '0')
+            grant = sign_operation_grant(secret=secret, issuer_id='shared-setup', role='codex', action=action,
+                                         ledger_id=deployment['ledger_instance_id'],
+                                         deployment_id=deployment['deployment_id'], control_generation=generation,
+                                         binding_generation=binding_generation, task_id=task_id,
+                                         args_sha256=record['argsSha256'])
+            self._shared_pilot_step_context = {'action': action, 'task_id': task_id, 'args_sha256': record['argsSha256']}
+            self.set_operation_grant(grant)
+            safe = {'ok': True, 'taskId': task_id, 'action': action}
+            if action == 'codex_handback':
+                safe.update(origin='coordinator_aggregate_not_codex_session', attempt=payload['attempt_no'])
+
+            def finish_in_business_transaction(conn):
+                outcome, detail = 'committed', safe
+                if action in ('review', 'codex_handback'):
+                    event = conn.execute('SELECT type FROM events WHERE task_id=? AND role=? ORDER BY seq DESC LIMIT 1',
+                                         (task_id, payload['role'] if action == 'review' else 'codex')).fetchone()
+                    expected_events = (('review.recorded', 'review.artifact_drift') if action == 'review'
+                                       else ('handback.received', 'handback.needs_verification'))
+                    if not event or event[0] not in expected_events:
+                        raise PermissionError('shared operation outcome was not recorded')
+                    if event[0] in ('review.artifact_drift', 'handback.needs_verification'):
+                        outcome, detail = 'rejected', {'ok': False, 'code': 'artifact_drift'}
+                steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'], state=outcome, result=detail)
+
+            try:
+                if action in ('confirm_plan', 'review', 'codex_handback'):
+                    if self._pending_proof_consumer is not None:
+                        raise PermissionError('another operation proof is active')
+                    guard = (lambda conn: self._assert_live_controller_in_tx(conn, '协调汇总交回', task_id=task_id)) if action == 'codex_handback' else None
+                    with self._with_proof_consumer(finish_in_business_transaction, state_guard=guard):
+                        if action == 'codex_handback':
+                            result = self._shared_codex_handback(task_id, payload['attempt_no'], step_id, deployment)
+                        else:
+                            result = getattr(self, action)(task_id=task_id, actor='codex', **payload)
+                else:
+                    result = getattr(self, action)(task_id=task_id, actor='codex', **payload)
+            finally:
+                self.set_operation_grant(None)
+                self._shared_pilot_step_context = None
+            if not isinstance(result, dict):
+                return {'ok': False, 'state': 'unknown', 'stepId': step_id}
+            if action == 'dispatch':
+                outcomes = result.get('outcomes')
+                item = outcomes[0] if isinstance(outcomes, list) and len(outcomes) == 1 and isinstance(outcomes[0], dict) else {}
+                phase = item.get('code') if item.get('code') in ('manual_awaiting_claim', 'opencode_wake_pending') else 'awaiting_readback'
+                safe.update(role=payload['roles'][0], phase=phase, wakeConfirmed=False, claimConfirmed=False)
+                if type(item.get('attempt')) is int and item['attempt'] > 0:
+                    safe['attempt'] = item['attempt']
+                if isinstance(item.get('delivery_id'), str) and item['delivery_id']:
+                    safe['deliveryIdSha256'] = hashlib.sha256(item['delivery_id'].encode()).hexdigest()
+            if action == 'dispatch' and (not result.get('ok') or re.search(r'"(?:unknown|queued|unsure)"', canonical(result))):
+                safe['phase'] = 'unknown'
+                with self.store.connect() as conn:
+                    conn.execute('BEGIN IMMEDIATE')
+                    steps.note_unknown(conn, step_id=step_id, fingerprint=record['argsSha256'], result=safe)
+                    conn.execute('COMMIT')
+                return {'ok': False, 'state': 'unknown', 'stepId': step_id, 'result': safe}
+            if not result.get('ok'):
+                return {'ok': False, 'state': 'unknown', 'stepId': step_id}
+            with self.store.connect() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                current = conn.execute('SELECT state,result_json FROM shared_pilot_steps WHERE step_id=?', (step_id,)).fetchone()
+                if current and current[0] == 'unknown':
+                    steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'], state='committed', result=safe)
+                elif not current or current[0] != 'committed':
+                    raise PermissionError('shared step outcome is not committed')
+                conn.execute('COMMIT')
+            return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
 
     def _handle_approval(self, op: str, req: dict[str, Any], caller: Any) -> dict[str, Any]:
         from .admin_auth import AdminTokenContext
@@ -2161,6 +2664,12 @@ class Service:
                 if (queue is None or deployment is None
                         or not self._approval_deployment_matches(deployment)):
                     raise denied("approval_unavailable", "本机尚未启用该审批试点")
+                if op == 'shared_pilot_step':
+                    if not self._shared_ledger_test:
+                        raise denied('approval_endpoint_disabled', '仅共享试点允许此入口')
+                    require_approver(caller, self._approval_sid, self._medium_dsh_session,
+                                     desktop_mode=self._approval_desktop_mode)
+                    return self._execute_shared_pilot_step(req, deployment)
                 allowed = {
                     "approval_pending": set(),
                     "approval_decide": {"request_id", "displayed_digest", "decision"},
@@ -2178,12 +2687,35 @@ class Service:
                     require_approver(caller, self._approval_sid, self._medium_dsh_session,
                                      desktop_mode=self._approval_desktop_mode)
                     if op == "approval_pending":
-                        return queue.pending()
+                        result = queue.pending()
+                        if self._shared_ledger_test:
+                            from .shared_final_approvals import pending_cards
+                            with self.store.connect() as conn:
+                                conn.execute('PRAGMA query_only=ON')
+                                conn.execute('BEGIN')
+                                result['requests'].extend(pending_cards(conn))
+                        return result
+                    if self._shared_ledger_test and req['request_id'].startswith('final-'):
+                        from .shared_final_approvals import decide as decide_final, decision_status
+                        with self.store.connect() as conn:
+                            if req['decision'] == 'status':
+                                conn.execute('PRAGMA query_only=ON')
+                                conn.execute('BEGIN')
+                                return {'state': decision_status(conn, req['request_id'], req['displayed_digest'])}
+                            conn.execute('BEGIN IMMEDIATE')
+                            state = decide_final(conn, req['request_id'], req['displayed_digest'], req['decision'])
+                            conn.execute('COMMIT')
+                            return {'state': state}
                     intent = queue.intents.get(req["request_id"])
-                    if intent is not None and intent.server.endpoint_id in ("kimiwork", "kimicode", self._manual_hook_endpoint()):
-                        if intent.server.endpoint_id != self._manual_hook_endpoint():
+                    if intent is not None:
+                        endpoint = intent.server.endpoint_id
+                        runtime = self._manual_runtime_for(endpoint)
+                        if runtime is not None:
+                            if not intent.server._protected_manual:
+                                raise denied("approval_endpoint_disabled", "原会话钩子受保护端点未启用")
+                            return runtime.decide(req, intent)
+                        if endpoint in ("kimiwork", "kimicode", "antigravity"):
                             raise denied("approval_endpoint_disabled", "原会话钩子受保护端点未启用")
-                        return self._kimiwork_runtime.decide(req, intent)
                     server = None
                     if intent is not None and intent.state == "pending" and req["decision"] == "approve":
                         server, _, _, _ = self._load_coordinator_mcp_tool(
@@ -2199,6 +2731,8 @@ class Service:
                     "trisession_claim_task": "claim_mcp_task", "trisession_submit_result": "submit_mcp_result",
                     "trisession_list_tasks": "list_mcp_tasks", "trisession_read_inbox": "read_mcp_inbox",
                 }
+                if self._shared_ledger_test:
+                    mapped["trisession_send_message"] = "send_mcp_message"
                 registration = op == "approval_register"
                 tool = req["tool_name"] if op == "approval_request" else "trisession_list_tasks"
                 args = req["tool_args"] if op == "approval_request" else {}
@@ -2238,6 +2772,8 @@ class Service:
                 "code": str(matrix_entry.get("disabled_code") or "raw_pipe_op_disabled"),
                 "error": str(matrix_entry.get("reason") or f"协调器已关闭原始管道操作：{op}"),
             }
+        if op == 'shared_pilot_step' and not self._shared_ledger_test:
+            return {'ok': False, 'code': 'approval_endpoint_disabled'}
         if matrix_entry["category"] == "opencode":
             from .opencode_pilot import handle_wake
 
@@ -2245,9 +2781,17 @@ class Service:
                 return {"ok": False, "code": "approval_endpoint_disabled"}
             return handle_wake(self, req, caller_token)
         if matrix_entry["category"] == "kimiwork":
-            if self._kimiwork_runtime is None or req.get("op") != op:
+            requested = req.get("endpoint_id")
+            if requested is None and not self._shared_ledger_test:
+                requested = self._manual_hook_endpoint()
+            runtime = self._manual_runtime_for(requested)
+            if runtime is None or req.get("op") != op:
                 return {"ok": False, "code": "approval_endpoint_disabled"}
-            return self._kimiwork_runtime.handle(req, caller_token)
+            deployment, _ = self._load_deployment()
+            if self._shared_ledger_test and not self._approval_deployment_matches(deployment):
+                return {"ok": False, "code": "approval_unavailable"}
+            wire = {key: value for key, value in req.items() if key != "endpoint_id"}
+            return runtime.handle(wire, caller_token)
         if self._medium_dsh_sid:
             from .admin_auth import AdminTokenContext
             if (not isinstance(caller_token, AdminTokenContext) or not caller_token.identity_complete
@@ -2256,21 +2800,30 @@ class Service:
             if caller_token.user_sid == self._medium_dsh_sid:
                 allowed = ("list_mcp_tasks", "read_mcp_inbox", "claim_mcp_task", "submit_mcp_result",
                            "approval_request", "approval_status")
+                if getattr(self, "_shared_ledger_test", False):
+                    allowed += ("send_mcp_message",)
                 high_decision_path = (
                     getattr(self, "_approval_desktop_mode", "separate_session") == "same_desktop_high"
-                    and op in ("approval_pending", "approval_decide")
+                    and (op in ("approval_pending", "approval_decide") or
+                         (op == 'shared_pilot_step' and self._shared_ledger_test))
                 )
                 if op not in allowed and not high_decision_path:
                     return {"ok": False, "code": "approval_dsh_scope_denied", "error": "指定 DSH SID 只允许专用调用"}
         if matrix_entry["category"] == "approval":
-            if self._kimiwork_runtime is not None:
+            if self._kimiwork_runtime is not None or getattr(self, "_manual_runtimes", None):
                 with self.store.lock():
                     return self._handle_approval(op, req, caller_token)
             return self._handle_approval(op, req, caller_token)
         if self.source == "real" and op in ("accept_intent", "accept_task"):
             approval_dep, _ = self._load_deployment()
             if self._approval_sid or (approval_dep or {}).get("approval_client_sid"):
-                return {"ok": False, "code": "approval_accept_disabled", "error": "第①项试点不开放终验"}
+                if (not self._shared_ledger_test or not approval_dep
+                        or not self._approval_deployment_matches(approval_dep)):
+                    return {"ok": False, "code": "approval_accept_disabled", "error": "第①项试点不开放终验"}
+                try:
+                    self._require_acceptor_signer(approval_dep, caller_token)
+                except DomainError as exc:
+                    return exc.as_dict()
         if self._approval_sid:
             if (getattr(caller_token, "user_sid", None) == self._approval_sid
                     and self._approval_desktop_mode != "same_desktop_high"):
@@ -2297,8 +2850,19 @@ class Service:
         if category == "readonly":
             try:
                 if op == "accept_intent":
-                    if set(args) != {"task_id"} or not isinstance(args["task_id"], str):
+                    if (set(args) not in ({"task_id"}, {"task_id", "reapply"},
+                                          {"task_id", "reapply", "abandon_request_id"})
+                            or not isinstance(args["task_id"], str)
+                            or ("reapply" in args and args["reapply"] is not True)
+                            or ("abandon_request_id" in args and
+                                (not isinstance(args["abandon_request_id"], str) or
+                                 not re.fullmatch(r"final-[a-f0-9]{24}", args["abandon_request_id"])))):
                         raise DomainError("bad_accept_intent", "终验签发材料只接受指定任务 ID", exit_code=EXIT_USAGE)
+                    if self.source == 'real' and self._shared_ledger_test:
+                        return self._shared_final_intent(args['task_id'], caller_token, reapply=args.get('reapply', False),
+                                                         abandon_request_id=args.get('abandon_request_id', ''))
+                    if 'reapply' in args:
+                        raise DomainError("bad_accept_intent", "仅共享试点支持重新申请", exit_code=EXIT_USAGE)
                     return self._public_acceptor_intent(args["task_id"], caller_token)
                 if op == "status":
                     dep_st, _ = self._load_deployment()
@@ -2817,9 +3381,114 @@ class Service:
             raise DomainError("acceptor_signer_unauthorized", "终验签发只允许登记的独立 Windows 签发账号",
                               exit_code=EXIT_BLOCKED)
 
-    def _public_acceptor_intent(self, task_id: str, caller_token: Any) -> dict[str, Any]:
+    def _shared_final_intent(self, task_id: str, caller_token: Any, *, reapply: bool = False,
+                             abandon_request_id: str = '') -> dict[str, Any]:
+        """Prepare a persisted card or return its single frozen statement."""
+        import base64
+        from . import shared_final_approvals as gate
+        from .shared_final import shared_final_summary_from_snapshot
+
+        dep, why = self._load_deployment()
+        if not dep or not self._approval_deployment_matches(dep):
+            raise DomainError('approval_unavailable', '共享终验部署不可用', exit_code=EXIT_BLOCKED)
+        self._require_acceptor_signer(dep, caller_token)
+        if not isinstance(task_id, str) or not task_id or len(task_id) > 128:
+            raise DomainError('bad_accept_intent', '终验任务 ID 无效', exit_code=EXIT_USAGE)
+        try:
+            # A lost response is recovered from the committed event; never sign again.
+            with self.store.connect() as read_conn:
+                read_conn.execute('PRAGMA query_only=ON')
+                read_conn.execute('BEGIN')
+                task = read_conn.execute('SELECT acceptance_state FROM tasks WHERE task_id=?', (task_id,)).fetchone()
+                if task and task[0] == 'accepted':
+                    rows = read_conn.execute(
+                        "SELECT request_id,card_json,consumed_nonce FROM final_acceptance_approvals "
+                        "WHERE task_id=? AND used=1 AND result_kind='accepted'", (task_id,),
+                    ).fetchall()
+                    if len(rows) != 1:
+                        return {'ok': False, 'state': 'needs_verification'}
+                    request_id, card_json, consumed_nonce = rows[0]
+                    card = json.loads(card_json)
+                    state = gate.decision_status(read_conn, request_id, card['displayedDigest'])
+                    if state != 'committed':
+                        return {'ok': False, 'state': 'needs_verification'}
+                    return {'ok': True, 'state': 'historical_committed', 'currentVerification': 'needs_verification',
+                            'requestId': request_id,
+                            'consumedNonceSha256': hashlib.sha256(consumed_nonce.encode('utf-8')).hexdigest()}
+            with self.store.lock(), self.op_lock, self.store.connect() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                self._ensure_control_tables(conn)
+                now = time.time()
+                if reapply:
+                    latest = conn.execute(
+                        'SELECT request_id,state,expires_at,statement_expires_at,used '
+                        'FROM final_acceptance_approvals WHERE task_id=? ORDER BY created_at DESC LIMIT 1',
+                        (task_id,),
+                    ).fetchone()
+                    explicit_abandon = bool(latest and abandon_request_id and latest[0] == abandon_request_id
+                                            and latest[1] == 'approved' and latest[3] is not None)
+                    if abandon_request_id and not explicit_abandon:
+                        raise PermissionError('final approval to abandon does not match')
+                    if (not latest or latest[4] or not (explicit_abandon or
+                            latest[1] == 'rejected' or
+                            (latest[1] in ('pending', 'approved') and latest[2] <= now) or
+                            (latest[1] == 'approved' and latest[3] is not None and latest[3] <= now))):
+                        raise PermissionError('final approval cannot be explicitly renewed')
+                    if latest[1] in ('pending', 'approved'):
+                        changed = conn.execute("UPDATE final_acceptance_approvals SET state='stale' "
+                                               "WHERE request_id=? AND used=0 AND state=?",
+                                               (latest[0], latest[1]))
+                        if changed.rowcount != 1:
+                            raise PermissionError('final approval changed before renewal')
+                active = conn.execute(
+                    "SELECT request_id,summary_json,card_json,state,expires_at,statement_json "
+                    "FROM final_acceptance_approvals WHERE task_id=? AND state IN ('pending','approved') "
+                    "AND used=0 AND expires_at>? ORDER BY created_at DESC", (task_id, now),
+                ).fetchall()
+                if len(active) > 1:
+                    raise PermissionError('multiple active final approvals')
+                if active:
+                    request_id, summary_json, card_json, state, _, statement_json = active[0]
+                    try:
+                        current = gate._same_live_summary(conn, json.loads(summary_json), now) == json.loads(card_json)
+                    except (ValueError, PermissionError):
+                        current = False
+                    if current and state == 'pending':
+                        conn.execute('COMMIT')
+                        return {'ok': True, 'state': 'pending_human_approval', 'requestId': request_id}
+                    if current and state == 'approved':
+                        if statement_json:
+                            statement = json.loads(statement_json)
+                        else:
+                            statement = self._public_acceptor_intent(task_id, caller_token, _shared_internal=True,
+                                                                     _conn_override=conn)['statement']
+                        statement = gate.freeze_statement(conn, request_id, statement)
+                        conn.execute('COMMIT')
+                        return {'ok': True, 'state': 'approved', 'requestId': request_id, 'statement': statement,
+                                'canonical_b64': base64.b64encode(canonical(statement).encode('utf-8')).decode('ascii')}
+                elif not reapply:
+                    latest = conn.execute('SELECT state,expires_at FROM final_acceptance_approvals '
+                                          'WHERE task_id=? AND used=0 ORDER BY created_at DESC LIMIT 1', (task_id,)).fetchone()
+                    if latest and (latest[0] == 'rejected' or (latest[0] in ('pending', 'approved') and latest[1] <= now)):
+                        conn.execute('COMMIT')
+                        return {'ok': False, 'code': 'approval_rejected' if latest[0] == 'rejected' else 'approval_expired'}
+                summary = shared_final_summary_from_snapshot(conn, task_id, deployment_id=dep['deployment_id'],
+                                                              ledger_id=dep['ledger_instance_id'], now=now,
+                                                              _internal_write_transaction=True)
+                card = gate.prepare(conn, summary)
+                conn.execute('COMMIT')
+                return {'ok': True, 'state': 'pending_human_approval', 'requestId': card['requestId']}
+        except (sqlite3.Error, OSError, ValueError, PermissionError, KeyError, TypeError) as exc:
+            raise DomainError('approval_decision_required', '共享终验审批或账本快照未通过核验', exit_code=EXIT_BLOCKED) from exc
+
+    def _public_acceptor_intent(self, task_id: str, caller_token: Any, *,
+                                _shared_internal: bool = False, _conn_override=None) -> dict[str, Any]:
         """Read one task's signing statement; final live checks remain in accept_task."""
         import base64
+
+        if self.source == "real" and self._shared_ledger_test and not _shared_internal:
+            raise DomainError("shared_codex_origin_not_ready", "六端原会话终验证明尚未接入，拒绝签发陈述",
+                              exit_code=EXIT_BLOCKED)
 
         dep, why = self._load_deployment()
         if dep is None:
@@ -2827,9 +3496,19 @@ class Service:
         self._require_acceptor_signer(dep, caller_token)
         if not task_id or len(task_id) > 128:
             raise DomainError("bad_accept_intent", "任务 ID 为空或过长", exit_code=EXIT_USAGE)
-        with self.store.connect() as conn:
-            conn.execute("PRAGMA query_only=ON")
-            conn.execute("BEGIN")
+        if self.source == 'real' and self._shared_ledger_test and _shared_internal:
+            if _conn_override is None or not _conn_override.in_transaction:
+                raise DomainError('approval_decision_required', '共享签发必须在审批事务内执行', exit_code=EXIT_BLOCKED)
+            matches = _conn_override.execute(
+                "SELECT request_id FROM final_acceptance_approvals WHERE task_id=? AND state='approved' "
+                "AND used=0 AND expires_at>?", (task_id, time.time()),
+            ).fetchall()
+            if len(matches) != 1:
+                raise DomainError('approval_decision_required', '缺少唯一有效的终验人工批准', exit_code=EXIT_BLOCKED)
+        with (nullcontext(_conn_override) if _conn_override is not None else self.store.connect()) as conn:
+            if _conn_override is None:
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("BEGIN")
             root = conn.execute(
                 "SELECT token_sha256, generation, issuer_id, deployment_id, ledger_instance_id, "
                 "public_session_sha256, revoked_at, valid_until FROM acceptor_trust_root WHERE id = 1"
@@ -2857,7 +3536,7 @@ class Service:
             self._assert_binding_active_in_tx(conn, "codex", str(binding[2]))
             control = conn.execute("SELECT generation FROM control_state WHERE id = 1").fetchone()
             task = conn.execute(
-                "SELECT source, cancel_state, acceptance_state FROM tasks WHERE task_id = ?", (task_id,),
+                "SELECT source, cancel_state, acceptance_state, plan_json FROM tasks WHERE task_id = ?", (task_id,),
             ).fetchone()
             plan = conn.execute("SELECT confirmed FROM plan_confirmations WHERE task_id = ?", (task_id,)).fetchone()
             branches = conn.execute(
@@ -2870,11 +3549,22 @@ class Service:
                 (task_id,),
             ).fetchone()
             if (not control or not task or task[0] != self.source or (task[1] or "none") != "none"
-                    or task[2] == "accepted" or (plan is not None and not plan[0]) or unresolved
+                    or task[2] == "accepted" or (plan is not None and not plan[0])
+                    or (self._shared_ledger_test and (plan is None or type(plan[0]) is not int or plan[0] != 1)) or unresolved
                     or not branches or any(tuple(row) != ("reviewed", "accepted", "final", "handed_back")
                                            for row in branches)):
                 raise DomainError("accept_intent_not_ready", "任务或现行评审尚未达到终验签发条件",
                                   exit_code=EXIT_BLOCKED)
+            if self._shared_ledger_test:
+                try:
+                    plan_entries = self.normalize_plan(json.loads(task[3]))
+                    self._require_six_host_plan(plan_entries)
+                    roles = conn.execute("SELECT role FROM branches WHERE task_id=?", (task_id,)).fetchall()
+                    if len(roles) != 6 or {row[0] for row in roles} != {row["participant"] for row in plan_entries}:
+                        raise ValueError("incomplete shared branches")
+                except (TypeError, ValueError, DomainError):
+                    raise DomainError("accept_intent_not_ready", "六端计划或分支不完整，拒绝终验签发",
+                                      exit_code=EXIT_BLOCKED) from None
             now = time.time()
             statement = {
                 "issuer_id": root[2], "role": "codex", "action": "accept_task",
@@ -2899,7 +3589,7 @@ class Service:
         pipe_caller_token: Any = None,
         task_id: str = "",
         consume_nonce: bool = False,
-    ) -> None:
+    ) -> str | None:
         """在提交事务边界内核验独立 Codex 终验信任根及本次任务全代次授权（不信任通用 bindings.manifest_hash）。"""
         import hmac
 
@@ -3056,6 +3746,17 @@ class Service:
             )
             if not ok:
                 raise DomainError("codex_identity_unverified", gmsg, exit_code=EXIT_BLOCKED)
+            approval_request_id = ''
+            if self.source == 'real' and self._shared_ledger_test:
+                from .shared_final_approvals import verify_candidate, consume
+                statement = {key: value for key, value in acceptor_grant.items() if key != 'signature'}
+                try:
+                    approval_request_id = verify_candidate(conn, statement)
+                    if consume_nonce:
+                        consume(conn, approval_request_id, statement)
+                except (PermissionError, ValueError, KeyError, sqlite3.Error) as exc:
+                    raise DomainError('approval_decision_required', '终验人工批准缺失、过期或与当前证据不符',
+                                      exit_code=EXIT_BLOCKED) from exc
             if acceptor_token.strip() and expected_hash:
                 tok_h = hashlib.sha256(acceptor_token.strip().encode("utf-8")).hexdigest().lower()
                 if not hmac.compare_digest(tok_h, expected_hash):
@@ -3072,7 +3773,7 @@ class Service:
                         "VALUES (?, 'accept_task', 'codex', ?, ?)",
                         (nonce, utcnow(), proof_json),
                     )
-            return
+            return approval_request_id or None
         # 若使用令牌凭证模式：仅纯合成无部署夹具允许静态凭证路径
         supplied_tok = (acceptor_token or os.environ.get("TRISESSION_CODEX_ACCEPT_TOKEN", "")).strip()
         if not expected_hash or not supplied_tok:
@@ -3164,6 +3865,8 @@ class Service:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 self._assert_live_controller_in_tx(conn, "确认执行计划", task_id=task_id)
+                if self._pending_op_state_guard is not None:
+                    self._pending_op_state_guard(conn)
                 row = conn.execute(
                     "SELECT plan_version, plan_digest FROM plan_confirmations WHERE task_id = ?",
                     (task_id,),
@@ -3189,6 +3892,8 @@ class Service:
                     "plan_digest=excluded.plan_digest",
                     (task_id, eff, utcnow(), cur_ver, cur_dig),
                 )
+                if self._pending_proof_consumer is not None:
+                    self._pending_proof_consumer(conn)
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -3200,16 +3905,18 @@ class Service:
 
     def _plan_confirmed(self, task_id: str) -> bool:
         if not self.store.db_path.exists():
-            return True
+            return not self._shared_ledger_test
         with self.store.connect() as conn:
             row = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='plan_confirmations'"
             ).fetchone()
             if not row:
-                return True
+                return not self._shared_ledger_test
             got = conn.execute(
                 "SELECT confirmed FROM plan_confirmations WHERE task_id = ?", (task_id,),
             ).fetchone()
+            if self._shared_ledger_test:
+                return got is not None and type(got[0]) is int and got[0] == 1
             return True if got is None else bool(got[0])
 
     # ---- 基础 ----
@@ -3238,7 +3945,7 @@ class Service:
                 role: str | None = None, actor: str | None = None,
                 check_controller: bool = False, extra_tx: Any = None,
                 allow_unready_bind: bool = False,
-                consume_proof: bool = True) -> int:
+                consume_proof: bool = True, after_event: Any = None) -> int:
         state_guard = getattr(self, "_pending_op_state_guard", None)
         proof_cb = self._pending_proof_consumer if consume_proof else None
 
@@ -3256,7 +3963,7 @@ class Service:
         cb_before = _before_commit if (check_controller or state_guard is not None or extra_tx is not None) else None
         return self.store.record(etype, rows=rows, task_id=task_id, role=role,
                                  actor=actor or self.control_role,
-                                 before_commit=cb_before, after_apply=proof_cb)
+                                 before_commit=cb_before, after_apply=proof_cb, after_event=after_event)
 
     def _branch_put(self, task_id: str, role: str, **changes: Any) -> dict[str, Any]:
         row = dict(self.branch(task_id, role))
@@ -3835,6 +4542,13 @@ class Service:
         runtime = self._kimiwork_runtime
         return getattr(runtime, "endpoint_id", "kimiwork") if runtime is not None else ""
 
+    def _manual_runtime_for(self, endpoint: Any):
+        if not isinstance(endpoint, str) or not endpoint:
+            return None
+        if self._shared_ledger_test:
+            return self._manual_runtimes.get(endpoint)
+        return self._kimiwork_runtime if endpoint == self._manual_hook_endpoint() else None
+
     def _opencode_enabled(self) -> bool:
         return (self.source == "real" and self._coordinator_service and
                 self._approval_queue is not None and getattr(self, "_opencode_pilot", None) is not None
@@ -3924,6 +4638,79 @@ class Service:
         return (attempt["dispatch_id"] == dispatch_id
                 and attempt["delivery_id"] == f"DEL-{digest({'dispatch': dispatch_id})[:24]}"
                 and self._same_attempt_target(attempt, binding))
+
+    @staticmethod
+    def _attach_shared_proof_for_acceptance(conn, path: Path) -> str:
+        """Keep a rollback-journal read lock until the acceptance transaction ends."""
+        if not conn.in_transaction:
+            raise DomainError("proof_transaction_required", "终验证明必须在事务内检查", exit_code=EXIT_BLOCKED)
+        actual = path.resolve(strict=True)
+        databases = conn.execute("PRAGMA database_list").fetchall()
+        for _, alias, filename in databases:
+            if filename and Path(filename).samefile(actual):
+                if not str(alias).startswith("shared_proof_"):
+                    raise DomainError("proof_store_invalid", "证明库不得与账本重合", exit_code=EXIT_BLOCKED)
+                if conn.execute(f"PRAGMA {alias}.journal_mode").fetchone()[0].lower() != "delete":
+                    raise DomainError("proof_store_invalid", "终验证明库必须使用 DELETE 日志", exit_code=EXIT_BLOCKED)
+                if int(conn.execute(f"PRAGMA {alias}.synchronous").fetchone()[0]) < 2:
+                    raise DomainError("proof_store_invalid", "终验证明库必须使用 FULL 同步", exit_code=EXIT_BLOCKED)
+                return str(alias)
+        alias = f"shared_proof_{sum(str(row[1]).startswith('shared_proof_') for row in databases)}"
+        conn.execute(f"ATTACH DATABASE ? AS {alias}", (actual.as_uri() + "?mode=ro",))
+        if conn.execute(f"PRAGMA {alias}.journal_mode").fetchone()[0].lower() != "delete":
+            raise DomainError("proof_store_invalid", "终验证明库必须使用 DELETE 日志", exit_code=EXIT_BLOCKED)
+        if int(conn.execute(f"PRAGMA {alias}.synchronous").fetchone()[0]) < 2:
+            raise DomainError("proof_store_invalid", "终验证明库必须使用 FULL 同步", exit_code=EXIT_BLOCKED)
+        return alias
+
+    def _verify_shared_handback(self, conn, task_id, role, binding, attempt, receipt) -> None:
+        """Recheck the shared test ledger's protected approval, binding and sealed commit."""
+        from .admin_auth import get_current_windows_token_identity
+
+        deployment, _ = self._load_deployment()
+        if not self._shared_ledger_test or not self._approval_deployment_matches(deployment):
+            raise DomainError("approval_unavailable", "同账本试点部署已变化", exit_code=EXIT_BLOCKED)
+        if (role not in ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
+                or binding.get("harness") != role or binding.get("transport") != "mcp-claim"
+                or attempt["state"] != "handed_back" or not self._same_attempt_target(attempt, binding)):
+            raise DomainError("branches_not_accepted", "交回与原宿主绑定不一致", exit_code=EXIT_BLOCKED)
+        manual = self._manual_runtime_for(role)
+        mode = json.loads(attempt.get("worktree_json") or "{}").get("dispatch_mode")
+        if (manual and mode != "manual_wake"
+                or not manual and (not self._native_mcp_dispatch(attempt, binding)
+                                   or (role == "opencode" and mode != "opencode_native"))):
+            raise DomainError("branches_not_accepted", "交回缺少该端的真实派工证据", exit_code=EXIT_BLOCKED)
+        server, _, _, _ = self._load_coordinator_mcp_tool(
+            "list_mcp_tasks", {"endpoint_id": role, "tool_args": {}},
+            get_current_windows_token_identity(), approval_setup=True, kimiwork_internal=manual is not None,
+        )
+        if (server.endpoint["sessionKey"] != role or server.endpoint.get("hostType") != role
+                or not self._same_attempt_target(attempt, self._mcp_binding(server.endpoint))):
+            raise DomainError("branches_not_accepted", "终验端点归属变化", exit_code=EXIT_BLOCKED)
+        claim = conn.execute(
+            "SELECT * FROM receipts WHERE task_id=? AND role=? AND attempt_no=? AND kind='claim' AND state='accepted'",
+            (task_id, role, attempt["attempt_no"]),
+        ).fetchall()
+        if len(claim) != 1 or not self._claim_matches(dict(claim[0]), task_id, attempt, server.endpoint, binding):
+            raise DomainError("branches_not_accepted", "交回缺少同一当前尝试的领取", exit_code=EXIT_BLOCKED)
+        try:
+            alias = self._attach_shared_proof_for_acceptance(conn, server.proof_db)
+            for tool, receipt_id in (("trisession_claim_task", claim[0]["receipt_id"]),
+                                     ("trisession_submit_result", receipt["receipt_id"])):
+                uses = conn.execute(
+                    f"SELECT 1 FROM {alias}.proofs WHERE task_id=? AND attempt_no=? AND binding_generation=? "
+                    "AND lower(conv_digest)=? AND approval_receipt_id=? AND tool_name=? AND used=1 "
+                    "AND approval_mode='human_confirmed' AND length(approval_request_id)>0 AND length(host_call_id)>0",
+                    (task_id, int(attempt["attempt_no"]), str(attempt["binding_generation"]),
+                     server.expected_conv_digest, receipt_id, tool),
+                ).fetchall()
+                if len(uses) != 1:
+                    raise DomainError("branches_not_accepted", "领取或交回缺少独立批准证据", exit_code=EXIT_BLOCKED)
+            self._assert_pinned_worktree(attempt, receipt)
+            workspace, acl, frozen = self._manual_worktree_acl(attempt)
+            acl.verify(workspace, writable=False, expected_root=frozen)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            raise DomainError("branches_not_accepted", "交回批准或工作树收权待核", exit_code=EXIT_BLOCKED) from error
 
     def _claim_matches(self, row: dict[str, Any] | None, task_id: str,
                        attempt: dict[str, Any] | None, endpoint: dict[str, Any],
@@ -4312,7 +5099,8 @@ class Service:
                     )
             self._ensure_control_tables(conn)
             prow = conn.execute("SELECT confirmed FROM plan_confirmations WHERE task_id = ?", (task_id,)).fetchone()
-            if prow is not None and not bool(prow[0]):
+            if ((prow is not None and not bool(prow[0]))
+                    or (self._shared_ledger_test and (prow is None or type(prow[0]) is not int or prow[0] != 1))):
                 raise DomainError("plan_unconfirmed", "事务提交前检测到计划尚未确认，禁止 MCP 领单", exit_code=EXIT_BLOCKED)
             locks_tx = self._unconfirmed_write_locks(
                 workspace=ws_cur, exclude_task_id=task_id, same_task_role=branch["role"], conn_override=conn
@@ -4420,6 +5208,14 @@ class Service:
                 "receipt": receipt, "readback": readback}
 
     # ---- 任务 ----
+    @staticmethod
+    def _require_six_host_plan(entries: list[dict[str, Any]]) -> None:
+        expected = {"codex", "dsh", "kimiwork", "kimicode", "opencode", "antigravity"}
+        if (len(entries) != 6 or {row.get("participant") for row in entries} != expected
+                or any(row.get("participant") != row.get("harness")
+                       or row.get("participant") != row.get("session") for row in entries)):
+            raise DomainError("bad_plan", "共享试点必须使用六个精确对应的角色、Harness 和会话", exit_code=EXIT_BLOCKED)
+
     # ---- MCP 消息/收件箱（发送身份由 endpoint 绑定推导） ----
     def _message_scope(self, task_id: str, branch: dict[str, Any]) -> dict[str, Any] | None:
         role = str(branch["role"])
@@ -4438,9 +5234,15 @@ class Service:
         attempt = self.attempt(task_id, role, no)
         if not self._same_attempt_target(attempt, binding):
             return None
+        if (self._shared_ledger_test and self._manual_runtime_for(binding.get("harness")) is not None
+                and json.loads(attempt.get("worktree_json") or "{}").get("dispatch_mode") == "manual_wake"
+                and attempt.get("state") not in ("claimed", "handed_back")):
+            return None
         endpoint = ""
         claim = self.store.row("receipts", receipt_id=str(attempt.get("delivery_id") or ""))
-        if self._native_mcp_dispatch(attempt, binding):
+        if self._native_mcp_dispatch(attempt, binding) or (
+                self._shared_ledger_test and self._manual_runtime_for(binding.get("harness")) is not None
+                and json.loads(attempt.get("worktree_json") or "{}").get("dispatch_mode") == "manual_wake"):
             claim = self._attempt_receipt(task_id, role, no, "claim", "accepted")
         if claim and claim.get("kind") == "claim" and claim.get("state") == "accepted":
             frozen = json.loads(claim.get("refs") or "{}")
@@ -4470,7 +5272,7 @@ class Service:
     def send_mcp_message(self, *, endpoint: dict[str, Any], task_id: str, to_role: str,
                          kind: str, body: str, reply_to: str = "",
                          refs: Iterable[str] = (),
-                         expected_binding_generation: str = "") -> dict[str, Any]:
+                         expected_binding_generation: str = "", _verified_call_id: str = "") -> dict[str, Any]:
         binding = self._mcp_binding(endpoint)
         skey = str(endpoint["sessionKey"])
         exp_gen = expected_binding_generation or str(binding.get("generation") or "0")
@@ -4495,6 +5297,11 @@ class Service:
                               exit_code=EXIT_USAGE)
         scopes = (canonical(sender), canonical(recipient))
         from_role = str(branch["role"])
+        if _verified_call_id and not re.fullmatch(r"[0-9a-f]{64}", _verified_call_id):
+            raise DomainError("message_call_invalid", "消息调用身份无效", exit_code=EXIT_BLOCKED)
+        message_id = ("M-" + digest({"endpoint": endpoint["endpointId"], "task": task_id,
+                                     "attempt": sender["attempt"], "generation": exp_gen,
+                                     "call": _verified_call_id})[:32]) if _verified_call_id else ""
         target_binding = self.binding(str(target.get("session_key") or to_role)) or {}
         sender_guard = self._delivery_destination_guard(
             task_id, from_role, sender["attempt"], binding, sender["host"], sender["sessionId"],
@@ -4515,13 +5322,31 @@ class Service:
         if reply_to:
             result = self.answer_message(task_id=task_id, msg_id=reply_to, from_role=from_role,
                                          body=body, refs=refs, pull_scopes=scopes,
-                                         extra_tx=tx_guard)
+                                         msg_id_new=message_id, extra_tx=tx_guard)
             message = result.get("reply")
         else:
             result = self.send_message(task_id=task_id, from_role=from_role,
                                        to_role=to_role, kind=kind, body=body, refs=refs,
-                                       pull_scopes=scopes, extra_tx=tx_guard)
+                                       msg_id=message_id, pull_scopes=scopes, extra_tx=tx_guard)
             message = result.get("message")
+        if result.get("duplicate") and _verified_call_id and self._pending_proof_consumer is not None:
+            # A replay cannot return an old receipt after either participant is rebound.
+            # Consume its proof only in the transaction that rechecks both scopes.
+            with self.store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    tx_guard(conn)
+                    current = conn.execute(
+                        "SELECT state,from_scope,to_scope FROM messages WHERE msg_id=? AND task_id=?",
+                        (message_id, task_id),
+                    ).fetchone()
+                    if not current or tuple(current) != ("delivered", *scopes):
+                        raise DomainError("message_scope_denied", "旧消息的接收范围已变化", exit_code=EXIT_BLOCKED)
+                    self._pending_proof_consumer(conn)
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
         return {"ok": result.get("ok", False), "fromRole": from_role, "toRole": to_role,
                 "duplicate": bool(result.get("duplicate")), "code": result.get("code"),
                 "message": self._visible_mcp_message(message)}
@@ -4585,6 +5410,10 @@ class Service:
                 raise DomainError("active_task_exists",
                                   f"首版只支持一条主任务，当前活动任务：{active[0]['task_id']}")
         plan_entries = self.normalize_plan(plan)
+        if self._shared_ledger_test:
+            self._require_six_host_plan(plan_entries)
+            if require_plan_confirm is not True:
+                raise DomainError("plan_confirmation_required", "共享试点必须显式要求确认计划", exit_code=EXIT_BLOCKED)
         plan_workspaces: list[str] = []
         for entry in plan_entries:
             b_ws = str((self.binding(entry["session"]) or {}).get("workspace") or "").strip()
@@ -4997,7 +5826,7 @@ class Service:
         task_id = task["task_id"]
         keys = {"expected_attempt", "base"}
         manual_wake = isinstance(spec, dict) and spec.get("manual_wake") is True
-        if manual_wake and (self.source == "synthetic" or self._kimiwork_runtime is not None):
+        if manual_wake and (self.source == "synthetic" or self._kimiwork_runtime is not None or self._manual_runtimes):
             keys.add("manual_wake")
         if self.source == "synthetic":
             keys.update(("staging_repo", "worktree_parent", "main_repo"))
@@ -5028,13 +5857,16 @@ class Service:
               or branch.get("status") in ("handed_back", "reviewed", "cancelled")):
             raise DomainError("worktree_retry_not_applicable", "当前尝试没有可保留的旧写锁", exit_code=EXIT_BLOCKED)
         if manual_wake and self.source == "real":
-            endpoint = self._kimiwork_runtime.server(self._service_token, setup=True).endpoint
-            binding = self._mcp_binding(endpoint)
             session_key = branch["session_key"]
             harness = branch["harness"]
+            runtime = self._manual_runtime_for(harness)
+            if runtime is None:
+                raise DomainError("manual_worktree_scope", "手动端点未登记", exit_code=EXIT_BLOCKED)
+            endpoint = runtime.server(self._service_token, setup=True).endpoint
+            binding = self._mcp_binding(endpoint)
             gaps = [] if (self._mcp_branch(task_id, endpoint)["role"] == role
                           and session_key == endpoint["sessionKey"]
-                          and harness == binding.get("harness") == self._manual_hook_endpoint()) else ["wrong manual endpoint"]
+                          and harness == endpoint["endpointId"] == binding.get("harness")) else ["wrong manual endpoint"]
         else:
             session_key = branch.get("session_key") or role
             harness = branch.get("harness") or role
@@ -5047,8 +5879,8 @@ class Service:
                 binding, gaps, session_key, harness = self._binding_problem(task_id, role)
         if gaps or not binding or (old and not self._same_attempt_target(old, binding)):
             raise DomainError("worktree_binding_stale", "原宿主绑定不可用或已变更", exit_code=EXIT_BLOCKED)
-        manual_endpoint = "kimiwork" if self.source == "synthetic" else self._manual_hook_endpoint()
-        if manual_wake and (harness != manual_endpoint or old_no != 0):
+        manual_allowed = harness == "kimiwork" if self.source == "synthetic" else self._manual_runtime_for(harness) is not None
+        if manual_wake and (not manual_allowed or old_no != 0):
             raise DomainError("manual_worktree_scope", "手动工作树只开放已登记端点的首次尝试", exit_code=EXIT_BLOCKED)
         if self.source == "real" and not manual_wake and not self._uses_mcp_dispatch(binding):
             raise DomainError("worktree_host_unsupported", "现有真实适配器尚无独立重试验证", exit_code=EXIT_BLOCKED)
@@ -5251,7 +6083,7 @@ class Service:
     @_serialized
     def recover_manual_worktrees(self) -> dict[str, int]:
         """Recover interrupted ACL activation conservatively; never issue proof or grant access."""
-        if self.source != "synthetic" and self._kimiwork_runtime is None:
+        if self.source != "synthetic" and self._kimiwork_runtime is None and not self._manual_runtimes:
             raise DomainError("manual_recovery_unavailable", "手动领取恢复仅在隔离验收启用", exit_code=EXIT_BLOCKED)
         held = sealed = 0
         for attempt in self.store.rows("attempts"):
@@ -5284,9 +6116,9 @@ class Service:
     def _claim_manual_worktree(self, task_id: str, branch: dict[str, Any], attempt: dict[str, Any],
                                endpoint: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
         native = endpoint.get("hostType") == "opencode"
-        manual_endpoint = "kimiwork" if self.source == "synthetic" else self._manual_hook_endpoint()
-        eligible = (self._native_mcp_dispatch(attempt, binding) if native else bool(manual_endpoint)
-                    and endpoint.get("hostType") == manual_endpoint)
+        manual_host = endpoint.get("hostType")
+        manual = manual_host == "kimiwork" if self.source == "synthetic" else self._manual_runtime_for(manual_host) is not None
+        eligible = self._native_mcp_dispatch(attempt, binding) if native else manual
         expected = "delivered" if native else "manual_awaiting_claim"
         if not eligible or not self._same_attempt_target(attempt, binding):
             raise DomainError("manual_claim_unavailable", "独立工作树领取入口未放行", exit_code=EXIT_BLOCKED)
@@ -5354,9 +6186,9 @@ class Service:
     def _read_manual_worktree(self, *, endpoint: dict[str, Any], task_id: str, attempt_no: int,
                               receipt_id: str, generation: str) -> str:
         """Read current workspace for a trusted, independently checked committed claim."""
-        manual_endpoint = "kimiwork" if self.source == "synthetic" else self._manual_hook_endpoint()
-        if (not manual_endpoint or endpoint.get("hostType") != manual_endpoint
-                or type(attempt_no) is not int or attempt_no < 1):
+        manual_host = endpoint.get("hostType")
+        manual = manual_host == "kimiwork" if self.source == "synthetic" else self._manual_runtime_for(manual_host) is not None
+        if not manual or type(attempt_no) is not int or attempt_no < 1:
             raise DomainError("manual_workspace_unavailable", "未开放手动工作树读回", exit_code=EXIT_BLOCKED)
         binding = self._mcp_binding(endpoint)
         branch = self._mcp_branch(task_id, endpoint)
@@ -5471,6 +6303,8 @@ class Service:
                  isolated_retry: dict[str, Any] | None = None) -> dict[str, Any]:
         actor = self._resolve_controller_actor(actor, "派发", task_id=task_id)
         task = self.task(task_id)
+        if self._shared_ledger_test:
+            self._require_six_host_plan(self.plan(task_id))
         participants = self.participants(task_id)
         role_list = list(roles) if roles is not None else participants
         if not role_list:
@@ -6753,7 +7587,11 @@ class Service:
             evidence=evidence_list, artifacts=artifacts_list, run_no=int(run_no),
             message_refs=message_refs_list)
         rid = receipt_id.strip() or f"R-{payload_sha[:16]}"
-        if actor != role:
+        coordinator_codex = (self._shared_ledger_test and role == 'codex' and actor == 'coordinator'
+                             and isinstance(self._shared_pilot_step_context, dict)
+                             and self._shared_pilot_step_context.get('action') == 'codex_handback'
+                             and self._shared_pilot_step_context.get('task_id') == task_id)
+        if actor != role and not coordinator_codex:
             self._reject_receipt(task_id=task_id, role=role, attempt_no=attempt_no, rid=rid,
                                  payload_sha=payload_sha, detail="发送身份与分支角色不一致", actor=actor or self.control_role)
             raise DomainError("actor_mismatch", f"{role} 的交回必须由 {role} 发起")
@@ -7332,12 +8170,26 @@ class Service:
         # 无论当前主控是 Codex 还是 Antigravity，真实模式、轮换主控或已配置独立终验信任根时，
         # 均强制核验独立 acceptor_trust_root（与通用 bindings.manifest_hash 彻底分权）。
         with self.store.connect() as conn_check:
-            self._verify_acceptor_trust_root_in_tx(
+            if self.source == 'real' and self._shared_ledger_test:
+                conn_check.execute('BEGIN')
+            final_approval_id = self._verify_acceptor_trust_root_in_tx(
                 conn_check, live_role=live_role, live_gen=live_gen,
                 acceptor_token=acceptor_token,
                 acceptor_grant=eff_grant, task_id=task_id, consume_nonce=False,
                 pipe_caller_token=pipe_caller_token,
             )
+        def final_event_row(task_row, kind):
+            if self.source != 'real' or not self._shared_ledger_test:
+                return task_row, None
+            if not final_approval_id or not isinstance(eff_grant, dict):
+                raise DomainError('approval_decision_required', '共享终验缺少本次批准', exit_code=EXIT_BLOCKED)
+            nonce = str(eff_grant.get('nonce') or '')
+            stamped = {**task_row, '_final_approval': {'request_id': final_approval_id,
+                       'nonce_sha256': hashlib.sha256(nonce.encode('utf-8')).hexdigest()}}
+            def link(conn, event_seq):
+                from .shared_final_approvals import link_result
+                link_result(conn, final_approval_id, event_seq, task_id=task_id, kind=kind)
+            return stamped, link
         if live_role != "codex" or self.source == "real":
             codex_binding = self.binding("codex") or {}
             err_code = "codex_identity_unverified" if live_role != "codex" else "only_codex"
@@ -7421,18 +8273,22 @@ class Service:
                 got_ctrl = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
                 tx_live_role = str(got_ctrl[0]).strip().lower() if got_ctrl else live_role
                 tx_live_gen = int(got_ctrl[1]) if got_ctrl else live_gen
-                self._verify_acceptor_trust_root_in_tx(
+                approval_id = self._verify_acceptor_trust_root_in_tx(
                     conn, live_role=tx_live_role, live_gen=tx_live_gen,
                     acceptor_token=acceptor_token,
-                    acceptor_grant=eff_grant, task_id=task_id, consume_nonce=False,
+                    acceptor_grant=eff_grant, task_id=task_id,
+                    consume_nonce=self.source == "real" and self._shared_ledger_test,
                     pipe_caller_token=pipe_caller_token,
                 )
+                if self.source == "real" and self._shared_ledger_test and approval_id != final_approval_id:
+                    raise DomainError("approval_decision_required", "终验批准已变更", exit_code=EXIT_BLOCKED)
 
+            event_row, event_link = final_event_row(row, "drift")
             self._record("task.artifact_drift",
-                         rows={"receipts": superseded, "tasks": row,
+                         rows={"receipts": superseded, "tasks": event_row,
                                "branches": reset_branches},
                          task_id=task_id, actor=actor or self.control_role,
-                         extra_tx=_drift_tx_guard)
+                         extra_tx=_drift_tx_guard, after_event=event_link)
             raise DomainError("artifact_drift", "最终验收前工件内容变化，旧评审失效",
                               exit_code=EXIT_BLOCKED, gaps=drift)
         if self._cancel_locked(task):
@@ -7463,15 +8319,26 @@ class Service:
         if active_messages:
             gaps.append(f"仍有 {len(active_messages)} 条消息未送达/未读回，不能验收")
         if self.source == "real":
-            for entry in self.plan(task_id):
+            entries = self.plan(task_id)
+            if self._shared_ledger_test:
+                expected = {"codex", "dsh", "kimiwork", "kimicode", "opencode", "antigravity"}
+                if len(entries) != 6 or {entry["participant"] for entry in entries} != expected:
+                    gaps.append("同账本试点必须覆盖六个指定角色")
+            for entry in entries:
                 binding = self.binding(entry["session"]) or {}
-                if self._is_controller(entry["participant"]) or (
+                if (not self._shared_ledger_test and self._is_controller(entry["participant"])) or (
                     entry["participant"] == "codex"
                     and entry["session"] == "codex"
                     and binding.get("transport") == "self"
                     and not str(binding.get("revoked_at") or "").strip()
                 ):
                     continue
+                if self._shared_ledger_test:
+                    if (entry["participant"] != entry["harness"] or entry["session"] != entry["harness"]
+                            or entry["harness"] not in ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
+                            or binding.get("transport") != "mcp-claim"):
+                        gaps.append(f"{entry['participant']} 不属于已登记的同账本试点端点")
+                    continue  # Approval and sealed-worktree evidence is checked in the commit transaction.
                 bridge_binding = binding.get("transport") in ("bridge", "antigravity-wake")
                 if entry["harness"] == "dsh" and binding.get("transport") == "mcp-claim":
                     branch = self.branch(task_id, entry["participant"])
@@ -7498,13 +8365,23 @@ class Service:
             if trow and str(trow[2] or "") == "accepted":
                 raise DomainError("already_accepted", "事务提交前检测到任务已完成终验，拒绝重复写入", exit_code=EXIT_BLOCKED)
             prow = conn.execute("SELECT confirmed FROM plan_confirmations WHERE task_id = ?", (task_id,)).fetchone()
-            if prow is not None and not bool(prow[0]):
+            if ((prow is not None and not bool(prow[0]))
+                    or (self._shared_ledger_test and (prow is None or type(prow[0]) is not int or prow[0] != 1))):
                 raise DomainError("plan_unconfirmed", "事务提交前检测到任务计划尚未确认，拒绝终验", exit_code=EXIT_BLOCKED)
             # 同事务实时复核所有分支评审状态、当前尝试冻结目标与绑定一致性，以及无未完结消息
             tx_branches = conn.execute(
                 "SELECT role, status, review_state, current_attempt, session_key, handback_state "
                 "FROM branches WHERE task_id = ?", (task_id,),
             ).fetchall()
+            if self._shared_ledger_test:
+                expected = {"codex", "dsh", "kimiwork", "kimicode", "opencode", "antigravity"}
+                plan_row = conn.execute("SELECT plan_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                tx_plan = self.normalize_plan(json.loads(plan_row[0])) if plan_row and plan_row[0] else []
+                if (len(tx_branches) != 6 or {row[0] for row in tx_branches} != expected
+                        or len(tx_plan) != 6 or {row["participant"] for row in tx_plan} != expected
+                        or any(row["participant"] != row["harness"] or row["participant"] != row["session"]
+                               for row in tx_plan)):
+                    raise DomainError("branches_not_accepted", "事务中六端计划或分支不完整", exit_code=EXIT_BLOCKED)
             for tb in tx_branches:
                 if str(tb[1] or "") != "reviewed" or str(tb[2] or "") != "accepted" or str(tb[5] or "") != "final":
                     raise DomainError("branches_not_accepted", f"事务提交前分支 {tb[0]} 状态已变化，拒绝终验", exit_code=EXIT_BLOCKED)
@@ -7540,7 +8417,16 @@ class Service:
                     if receipt is None:
                         raise DomainError("branches_not_accepted", "事务提交前找不到当前评审对应的交回", exit_code=EXIT_BLOCKED)
                     pinned = dict(receipt)
-                    if ta[4]:
+                    if self._shared_ledger_test and tb[0] != "codex":
+                        attempt_row = conn.execute(
+                            "SELECT * FROM attempts WHERE task_id=? AND role=? AND attempt_no=?",
+                            (task_id, tb[0], att_no_tx),
+                        ).fetchone()
+                        bound_row = conn.execute("SELECT * FROM bindings WHERE role=?", (skey_tx,)).fetchone()
+                        if not attempt_row or not bound_row:
+                            raise DomainError("branches_not_accepted", "终验端点或尝试缺失", exit_code=EXIT_BLOCKED)
+                        self._verify_shared_handback(conn, task_id, tb[0], dict(bound_row), dict(attempt_row), pinned)
+                    elif ta[4]:
                         attempt_row = self.attempt(task_id, tb[0], int(att_no_tx))
                         self._assert_pinned_worktree(attempt_row, pinned)
                     byte_gaps = self._historical_digest_gaps(pinned) + self._receipt_artifact_drift(tb[0], pinned)
@@ -7556,15 +8442,18 @@ class Service:
             got_ctrl = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
             tx_live_role = str(got_ctrl[0]).strip().lower() if got_ctrl else live_role
             tx_live_gen = int(got_ctrl[1]) if got_ctrl else live_gen
-            self._verify_acceptor_trust_root_in_tx(
+            approval_id = self._verify_acceptor_trust_root_in_tx(
                 conn, live_role=tx_live_role, live_gen=tx_live_gen,
                 acceptor_token=acceptor_token,
                 acceptor_grant=eff_grant, task_id=task_id, consume_nonce=True,
                 pipe_caller_token=pipe_caller_token,
             )
+            if self.source == "real" and self._shared_ledger_test and approval_id != final_approval_id:
+                raise DomainError("approval_decision_required", "终验批准已变更", exit_code=EXIT_BLOCKED)
 
-        self._record("task.accepted", rows={"tasks": row}, task_id=task_id, actor=actor or self.control_role,
-                     extra_tx=_accept_tx_guard)
+        event_row, event_link = final_event_row(row, "accepted")
+        self._record("task.accepted", rows={"tasks": event_row}, task_id=task_id, actor=actor or self.control_role,
+                     extra_tx=_accept_tx_guard, after_event=event_link)
         return {"ok": True, "applied": True, "task": row}
 
     # ---- 消息 ----
@@ -7674,7 +8563,7 @@ class Service:
                                   "消息目标会话与当前绑定不一致，旧消息只能留档",
                                   exit_code=EXIT_BLOCKED)
             for message in self.store.rows("messages", task_id=task_id):
-                if ref in (message["refs"] or ""):
+                if ref in json.loads(message["refs"] or "[]"):
                     raise DomainError("already_answered",
                                       f"消息 {original_id} 已被回答", exit_code=EXIT_BLOCKED)
         payload = {"task_id": task_id, "from": from_role, "to": to_role,
@@ -7687,7 +8576,8 @@ class Service:
         if existing:
             if (existing["body"] != body or existing["to_role"] != to_role
                     or existing["from_role"] != from_role or existing["kind"] != kind
-                    or existing["task_id"] != task_id or existing["refs"] != canonical(ref_list)):
+                    or existing["task_id"] != task_id or existing["refs"] != canonical(ref_list)
+                    or (pull_scopes and (existing.get("from_scope"), existing.get("to_scope")) != pull_scopes)):
                 raise DomainError("message_conflict", f"消息 ID {mid} 已存在且内容不同")
             delivered = existing["state"] == "delivered"
             return {"ok": delivered, "applied": False, "duplicate": True,
@@ -7836,6 +8726,7 @@ class Service:
                        pull_scopes: tuple[str, str] | None = None,
                        extra_tx: Any = None) -> dict[str, Any]:
         self._check_pending_op_guard_now()
+        refs = tuple(refs)
         original = self.store.row("messages", msg_id=msg_id)
         if not original:
             raise DomainError("message_not_found", f"消息不存在：{msg_id}")
@@ -7874,10 +8765,11 @@ class Service:
 
         marker = f"reply-to:{msg_id}"
         existing_answers = [m for m in self.store.rows("messages", task_id=task_id)
-                            if marker in (m["refs"] or "")]
+                            if marker in json.loads(m["refs"] or "[]")]
         for message in existing_answers:
             if (message["from_role"] == from_role and message["kind"] == "answer"
-                    and message["body"] == body):
+                    and message["body"] == body and (not msg_id_new or message["msg_id"] == msg_id_new)
+                    and json.loads(message["refs"] or "[]") == [marker] + list(refs)):
                 if pull_scopes and (message.get("from_scope"), message.get("to_scope")) != pull_scopes:
                     raise DomainError("stale_message", "旧答复只留档", exit_code=EXIT_BLOCKED)
                 return {"ok": message["state"] == "delivered", "applied": False,

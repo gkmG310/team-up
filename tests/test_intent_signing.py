@@ -18,6 +18,16 @@ from trisession.kimiwork_intents import Binding, IntentLedger, receipt_bytes
 
 
 class IntentSigningTests(unittest.TestCase):
+    def test_shared_acceptor_name_is_limited_to_codex_and_fixed_tag(self):
+        values = {'expected_service_sid': 'S-1-5-21-1-2-3-1001', 'expected_public_key_hex': 'a'*128,
+                  'machine_key': True}
+        name = 'teamup-codex-acceptor-1234abcd'
+        self.assertEqual(EnrolledReceiptSigner(name, endpoint_id='codex', **values).key_name, name)
+        for endpoint, candidate in [('kimiwork', name), ('codex', name + '-extra'),
+                                    ('codex', 'teamup-codex-acceptor-ABCDEF12')]:
+            with self.assertRaises(ValueError):
+                EnrolledReceiptSigner(candidate, endpoint_id=endpoint, **values)
+
     @unittest.skipUnless(os.name == "nt", "requires Windows CNG")
     def test_exact_receipt_bytes_verify_after_ephemeral_key_closes(self):
         payload = '{"decision":"executed","tool":"领取"}'.encode("utf-8")

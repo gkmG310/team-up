@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -404,7 +405,7 @@ def _is_readonly_db(args: argparse.Namespace) -> bool:
 
 
 class App:
-    def __init__(self, args: argparse.Namespace):
+    def __init__(self, args: argparse.Namespace, *, _locked_shared_deployment: dict | None = None):
         self.args = args
         if args.command == "accept-intent" and args.source != "real":
             raise DomainError("acceptor_pipe_required", "终验待签陈述只通过真实受保护协调器提供", exit_code=EXIT_BLOCKED)
@@ -444,10 +445,26 @@ class App:
                         f"真实模式启动受保护协调器服务失败：缺少可验证部署配置（{dep_err}）",
                         exit_code=EXIT_BLOCKED,
                     )
+                if str(dep.get("deployment_id") or "").startswith("DEP-SIX-TEST-"):
+                    if args.command != "coordinator-serve":
+                        raise DomainError("shared_daemon_unavailable", "共享试点只允许唯一协调器入口",
+                                          exit_code=EXIT_BLOCKED)
+                    if _locked_shared_deployment is None or dep != _locked_shared_deployment:
+                        raise DomainError("shared_lifecycle_unlocked", "共享协调器必须持有当前部署的生命周期锁",
+                                          exit_code=EXIT_BLOCKED)
                 if str(dep.get("coordinator_pipe") or "").casefold() != args.pipe_name.casefold():
                     raise DomainError("coordinator_pipe_untrusted", "服务管道必须与受控部署一致", exit_code=EXIT_BLOCKED)
                 if set(getattr(args, "allow_client_sid", ())) - set(dep["allowed_mcp_client_sids"]):
                     raise DomainError("coordinator_clients_untrusted", "启动参数不能扩大客户端白名单", exit_code=EXIT_BLOCKED)
+                if args.command == "coordinator-serve" and dep.get("shared_ledger_test") is True:
+                    from scripts.six_host_shared_pilot import preflight_shared_filesystem, verify_enrolled_root
+
+                    try:
+                        verify_enrolled_root(dep)
+                        preflight_shared_filesystem(dep, self.config)
+                    except (OSError, ValueError, TypeError, KeyError, RuntimeError, PermissionError) as exc:
+                        raise DomainError("shared_preflight_unverified", "六端目标或只读账本未核实，拒绝初始化协调器",
+                                          exit_code=EXIT_BLOCKED) from exc
                 # 绝不在 service_sid 校验通过前建目录：目录创建延后至 Service.__init__ 验权通过后的 Store.__init__
                 self.service = Service(
                     self.root, self.registry, source="real",
@@ -1038,9 +1055,17 @@ class App:
             io_timeout_sec=float((dep or {}).get("pipe_io_timeout_sec") or 10.0),
         )
         srv.start()
+        is_six_pilot = (self.args.source == "real" and str(dep.get("deployment_id") or "").startswith("DEP-SIX-TEST-"))
         try:
             while srv._thread and srv._thread.is_alive():
                 srv._thread.join(timeout=0.5)
+                if is_six_pilot:
+                    from .admin_auth import verify_protected_path
+                    phase = "shared" if dep.get("shared_ledger_test") is True else "bootstrap"
+                    stop = self.config / (phase + ".stop")
+                    if stop.exists() and verify_protected_path(stop, service_sid=owner_sid,
+                                                               private=True, exact_trust=True):
+                        break
         except KeyboardInterrupt:
             pass
         finally:
@@ -1089,15 +1114,30 @@ class App:
                     "无法为已登记账号提供服务进程与令牌的只读身份查询",
                     exit_code=EXIT_BLOCKED,
                 ) from exc
-        if any(dep.get(host + "_manual") is not None for host in ("kimiwork", "kimicode", "antigravity")):
-            import sqlite3
-            from .kimiwork_coordinator import KimiWorkCoordinator
+        if self.args.source == "real" and dep.get("shared_ledger_test") is True:
+            from scripts.six_host_shared_pilot import preflight_shared_ledger
 
             try:
-                self.service._kimiwork_runtime = KimiWorkCoordinator(self.service, dep)
-                self.service.recover_manual_worktrees()
+                preflight_shared_ledger(self.service, dep, self.config)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError, PermissionError) as exc:
+                raise DomainError("shared_preflight_unverified", "六端目标或账本状态未核实，拒绝恢复工作树或打开管道",
+                                  exit_code=EXIT_BLOCKED) from exc
+        if any(dep.get(host + "_manual") is not None for host in ("kimiwork", "kimicode", "antigravity")):
+            import sqlite3
+            from .kimiwork_coordinator import initialize_manual_runtimes
+
+            try:
+                initialize_manual_runtimes(self.service, dep)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 raise DomainError("kimiwork_startup_unverified", "签名身份或手动工作树恢复未核实",
+                                  exit_code=EXIT_BLOCKED) from exc
+        if self.args.source == "real" and dep.get("shared_ledger_test") is True:
+            from scripts.six_host_shared_pilot import seed_or_check_shared_ledger
+
+            try:
+                seed_or_check_shared_ledger(self.service, dep, self.config)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError, PermissionError) as exc:
+                raise DomainError("shared_seed_unverified", "六端静态初始化未核实或存在部分状态，保留现场并拒绝打开管道",
                                   exit_code=EXIT_BLOCKED) from exc
         srv = AdminPipeServer(
             self.args.pipe_name,
@@ -1106,6 +1146,13 @@ class App:
             owner_sid=owner_sid,
             io_timeout_sec=float((dep or {}).get("pipe_io_timeout_sec") or 10.0),
         )
+        if self.args.source == "real" and str(dep.get("deployment_id") or "").startswith("DEP-SIX-TEST-"):
+            from .lifecycle import register_shutdown_check
+
+            register_shutdown_check(dep, lambda: (getattr(srv, "_thread", None) is None
+                                      or not srv._thread.is_alive())
+                                     and not getattr(srv, "_initial_handle", None)
+                                     and not getattr(srv, "_stop_event", None))
         srv.start()
         try:
             while srv._thread and srv._thread.is_alive():
@@ -1180,7 +1227,33 @@ class App:
         return {"ok": True, **result}, 0
 
 
-def main(argv: list[str] | None = None) -> int:
+@contextmanager
+def _shared_lifecycle_for_args(args, expected_deployment=None, expected_config_sha256=""):
+    if args.source == "real" and args.command == "coordinator-serve":
+        from .admin_auth import load_deployment_config
+        from .lifecycle import coordinator_lifecycle, authorize_coordinator_phase
+
+        config_dir = Path(args.config_dir) if args.config_dir else default_config()
+        dep, _ = load_deployment_config(config_dir / "deployment.json")
+        if expected_deployment is not None and dep != expected_deployment:
+            raise PermissionError("coordinator deployment differs from the requested phase")
+        if dep and str(dep.get("deployment_id") or "").startswith("DEP-SIX-TEST-"):
+            if not isinstance(expected_deployment, dict) or dep != expected_deployment:
+                raise PermissionError("shared coordinator requires the exact phase deployment")
+            with coordinator_lifecycle(dep, config_dir):
+                reloaded, _ = load_deployment_config(config_dir / "deployment.json")
+                if reloaded != dep or reloaded != expected_deployment:
+                    raise PermissionError("shared deployment changed during lifecycle acquisition")
+                authorize_coordinator_phase(reloaded, config_dir,
+                                            expected_phase="shared" if reloaded.get("shared_ledger_test") else "bootstrap",
+                                            expected_config_sha256=expected_config_sha256)
+                yield dep
+            return
+    yield None
+
+
+def main(argv: list[str] | None = None, *, _expected_shared_deployment=None,
+         _expected_shared_config_sha256="") -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
     except Exception:
@@ -1188,12 +1261,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        app = App(args)
-        payload, code = app.run()
-        if args.command == "board-serve":
+        with _shared_lifecycle_for_args(args, _expected_shared_deployment, _expected_shared_config_sha256) as locked_deployment:
+            app = App(args, _locked_shared_deployment=locked_deployment)
+            payload, code = app.run()
+            if args.command == "board-serve":
+                return code
+            emit(payload)
             return code
-        emit(payload)
-        return code
     except DomainError as exc:
         emit(exc.as_dict())
         return exc.exit_code

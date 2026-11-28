@@ -107,8 +107,7 @@ class ToolServer:
             raise EndpointError("bad_source_mode", "真实来源不能配 synthetic 适配器")
         isolated_manual = (endpoint_id in ("kimiwork", "kimicode", "antigravity") and _coordinator_service is not None
                            and _kimiwork_runtime is not None
-                           and _coordinator_service._kimiwork_runtime is _kimiwork_runtime
-                           and endpoint_id == _coordinator_service._manual_hook_endpoint())
+                           and _coordinator_service._manual_runtime_for(endpoint_id) is _kimiwork_runtime)
         self._protected_manual = isolated_manual
         if source == "real" and not isolated_manual and os.environ.get("TRISESSION_ALLOW_REAL_DELIVERY") != "1":
             raise EndpointError("real_delivery_blocked",
@@ -454,10 +453,12 @@ class ToolServer:
             ]
             params: list[Any] = [self.expected_conv_digest, name, args_sha, now, now]
             if intent is not None:
-                from .approval import WRITE_TOOLS
+                from .approval import WRITE_TOOLS, MESSAGE_TOOLS
 
                 clauses.extend(("approval_mode = ?", "approval_request_id COLLATE BINARY = ?"))
-                params.extend(("human_confirmed" if name in WRITE_TOOLS else "hook_readonly", approval_request_id))
+                params.extend(("human_confirmed" if name in WRITE_TOOLS else
+                               ("human_confirmed_message" if intent.human_confirmed else "hook_message")
+                               if name in MESSAGE_TOOLS else "hook_readonly", approval_request_id))
             branch_role = ""
             expected_attempt = None
             if self.source == "real":
@@ -512,6 +513,14 @@ class ToolServer:
                     raise EndpointError("proof_denied", "逐调用证明绑定的尝试与当前任务不符")
 
         state: dict[str, Any] = {"consumed": False}
+        if (name == "trisession_send_message" and self.source == "real"
+                and self.service._shared_ledger_test and intent is None):
+            raise EndpointError("proof_denied", "同账本消息必须绑定已验证的宿主调用")
+        if (name == "trisession_send_message" and intent is not None
+                and self.service._shared_ledger_test):
+            # The request ID is derived server-side from the registered endpoint,
+            # connection, generation and native host call ID; never trust model args.
+            state["message_call_id"] = intent.request_id
         if intent is not None:
             state["artifact_guard"] = queue.hold_artifacts(intent)
 
@@ -583,7 +592,7 @@ class ToolServer:
                 if cur.rowcount != 1:
                     raise DomainError("proof_denied", "逐调用证明在提交边界已被消费、已过期或归属发生变化")
                 if intent is not None:
-                    from .approval import WRITE_TOOLS
+                    from .approval import WRITE_TOOLS, MESSAGE_TOOLS
 
                     if name in WRITE_TOOLS:
                         kind = "claim" if name == "trisession_claim_task" else "handback"
@@ -597,6 +606,20 @@ class ToolServer:
                             raise DomainError("approval_receipt_missing", "无法将审批唯一绑定到有效业务回执")
                         tx_conn.execute("UPDATE call_proofs.proofs SET approval_receipt_id=? WHERE nonce COLLATE BINARY=?",
                                         (receipt[0][0], matched_nonce))
+                    elif name in MESSAGE_TOOLS:
+                        from .core import digest
+                        mid = "M-" + digest({"endpoint": self.endpoint_id, "task": req_task,
+                                             "attempt": actual_attempt, "generation": expected_gen,
+                                             "call": intent.request_id})[:32]
+                        rows = tx_conn.execute(
+                            "SELECT msg_id FROM messages WHERE msg_id=? AND task_id=? AND from_role=? "
+                            "AND to_role=? AND state='delivered'", (mid, req_task, branch_role,
+                                                                       arguments.get("toRole")),
+                        ).fetchall()
+                        if len(rows) != 1:
+                            raise DomainError("approval_receipt_missing", "无法将证明唯一绑定到已送达消息")
+                        tx_conn.execute("UPDATE call_proofs.proofs SET approval_receipt_id=? WHERE nonce COLLATE BINARY=?",
+                                        (mid, matched_nonce))
                 state["consumed"] = True
             except EndpointError as exc:
                 raise DomainError(exc.code, exc.message) from exc
@@ -663,7 +686,9 @@ class ToolServer:
 
             with consume_state.get("artifact_guard", nullcontext()):
                 with self.service._with_proof_consumer(consume_cb, state_guard=check_attempt):
-                    result = self._dispatch_tool_locked(name, arguments, expected_binding_generation=expected_gen)
+                    result = self._dispatch_tool_locked(
+                        name, arguments, expected_binding_generation=expected_gen,
+                        message_call_id=consume_state.get("message_call_id", ""))
                 # 只读工具或幂等无写入成功返回：二次复核绑定未撤销/未换绑后消费证明；若已失效则拒绝且不返回正文、证明消费 0
                 if not result.get("isError") and consume_cb is not None and not consume_state["consumed"]:
                     with self.service.store.connect() as chk_conn:
@@ -748,7 +773,7 @@ class ToolServer:
             return {"ok": False, "code": "approval_transport_unavailable"}
 
     def _dispatch_tool_locked(self, name: str, arguments: dict[str, Any],
-                              *, expected_binding_generation: str = "") -> dict[str, Any]:
+                              *, expected_binding_generation: str = "", message_call_id: str = "") -> dict[str, Any]:
             if name == "trisession_list_tasks":
                 rows = self.service.list_mcp_tasks(
                     endpoint=self.endpoint, task_id=arguments.get("taskId") or None)
@@ -780,7 +805,7 @@ class ToolServer:
                     endpoint=self.endpoint, task_id=task_id, to_role=to_role,
                     kind=kind, body=str(arguments.get("body") or ""), reply_to=reply_to,
                     refs=arguments.get("refs") or [],
-                    expected_binding_generation=expected_binding_generation)
+                    expected_binding_generation=expected_binding_generation, _verified_call_id=message_call_id)
                 if not result.get("ok"):
                     return self._error(str(result.get("code") or "message_not_delivered"), "消息未确认送达")
                 return {"content": [{"type": "text",
