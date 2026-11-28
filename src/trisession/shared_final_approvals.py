@@ -12,7 +12,10 @@ import sqlite3
 import time
 
 from .admin_auth import canonical_json
-from .shared_final import build_shared_final_card, shared_final_summary_from_snapshot, verify_shared_final_decision
+from .shared_final import (
+    FINAL_APPROVAL_TTL_SECONDS, build_shared_final_card, shared_final_summary_from_snapshot,
+    verify_shared_final_decision,
+)
 
 
 _SCHEMA = ('CREATE TABLE IF NOT EXISTS final_acceptance_approvals ('
@@ -55,7 +58,7 @@ def _install_clock(conn, clock) -> None:
 
 def _same_live_summary(conn, summary, now):
     live = shared_final_summary_from_snapshot(conn, summary['task_id'], deployment_id=summary['deployment_id'],
-                                              ledger_id=summary['ledger_id'], now=summary['expires_at'] - 180,
+                                              ledger_id=summary['ledger_id'], now=summary['expires_at'] - FINAL_APPROVAL_TTL_SECONDS,
                                               _internal_write_transaction=True)
     if live != summary:
         raise PermissionError('final approval snapshot changed')

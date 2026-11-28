@@ -2562,7 +2562,7 @@ class Service:
                         or any(int(b.get('current_attempt') or 0) for b in self.store.rows('branches', session_key=role))):
                     return {'ok': False, 'state': 'unknown', 'stepId': step_id}
                 challenge = secrets.token_hex(32)
-                expires = time.time() + 120
+                expires = time.time() + 600
                 safe = {'ok': True, 'taskId': task_id, 'action': action, 'role': role,
                         'challenge': challenge, 'expiresAt': expires}
                 with self.store.connect() as conn:

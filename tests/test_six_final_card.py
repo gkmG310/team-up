@@ -58,6 +58,7 @@ class SharedFinalCardTests(unittest.TestCase):
             shared_final_summary_from_snapshot(conn, task, deployment_id=dep, ledger_id=ledger, now=1000)
         conn.execute('BEGIN')
         summary = shared_final_summary_from_snapshot(conn, task, deployment_id=dep, ledger_id=ledger, now=1000)
+        self.assertEqual(summary['expires_at'], 1600)
         self.assertEqual(len(build_shared_final_card(summary, now=1000)['branches']), 6)
         conn.execute('ROLLBACK')
         conn.execute('PRAGMA query_only=OFF')
@@ -67,6 +68,8 @@ class SharedFinalCardTests(unittest.TestCase):
         write_summary = shared_final_summary_from_snapshot(conn, task, deployment_id=dep, ledger_id=ledger,
                                                           now=1000, _internal_write_transaction=True)
         card = approval_gate.prepare(conn, write_summary, now=1000)
+        self.assertEqual(approval_gate.pending_cards(conn, now=1599), [card])
+        self.assertEqual(approval_gate.pending_cards(conn, now=1600), [])
         self.assertEqual(approval_gate.decide(conn, card['requestId'], card['displayedDigest'], 'approve', now=1001), 'approved')
         statement = {'issuer_id': 'codex-independent', 'role': 'codex', 'action': 'accept_task',
                      'deployment_id': dep, 'ledger_id': ledger, 'task_id': task, 'binding_generation': '1',

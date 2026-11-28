@@ -13,7 +13,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from trisession.shared_final import build_shared_final_card
+from trisession.shared_final import FINAL_APPROVAL_TTL_SECONDS, build_shared_final_card
 from trisession import shared_final_approvals as gate
 from trisession.core import Service
 from trisession.core import DomainError, canonical_identity, digest
@@ -371,7 +371,7 @@ try {
             service._load_deployment = unittest.mock.Mock(return_value=({'ok': True}, ''))
             service._approval_deployment_matches = unittest.mock.Mock(return_value=True)
             now = time.time()
-            summary = {**self.summary, 'expires_at': now + 180}
+            summary = {**self.summary, 'expires_at': now + FINAL_APPROVAL_TTL_SECONDS}
             with service.store.connect() as db:
                 service._ensure_control_tables(db)
                 db.execute('BEGIN IMMEDIATE')
@@ -413,7 +413,7 @@ try {
                                      session_id=1, identity_complete=True, admin_group_present=True,
                                      admin_group_enabled=True, admin_group_deny_only=False, ui_access=False)
             def summary(_conn, _task, **kw):
-                return {**self.summary, 'expires_at': kw['now'] + 180}
+                return {**self.summary, 'expires_at': kw['now'] + FINAL_APPROVAL_TTL_SECONDS}
             def make_statement(*args, **kwargs):
                 now = time.time()
                 return {'statement': {**self.statement, 'issued_at': now, 'expires_at': now + 60}}

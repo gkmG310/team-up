@@ -25,6 +25,7 @@ from trisession.adapters import build_registry
 from trisession.admin_auth import call_admin_pipe, canonical_json, get_current_windows_token_identity, sign_operation_grant
 from trisession.core import Service, DomainError, canonical_identity, digest
 from trisession.intent_signing import EnrolledReceiptSigner, verify_receipt
+from trisession.shared_final import FINAL_APPROVAL_TTL_SECONDS
 
 ISSUER = "codex-independent-pilot"
 SEED = "pilot-controller-setup"
@@ -548,7 +549,7 @@ if __name__ == "__main__":
         if mode == 'shared-sign':
             result = shared_sign_once(descriptor, task_id, signer_dir)
         elif mode == 'shared-sign-wait':
-            deadline = time.monotonic() + 125
+            deadline = time.monotonic() + FINAL_APPROVAL_TTL_SECONDS
             while True:
                 result = shared_sign_once(descriptor, task_id, signer_dir)
                 if result.get('state') != 'pending_human_approval' or time.monotonic() >= deadline:

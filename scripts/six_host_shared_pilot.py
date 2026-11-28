@@ -1245,7 +1245,7 @@ def make_shared_publication(assembled: dict, *, root: Path, dsh_port: int, dsh_c
     bridge = make_dsh_bridge_material(shared, endpoints['dsh'], credentials['dsh'], root=root,
                                       port=dsh_port, cert_sha256=dsh_cert_sha256)
     bridge['client']['bridge'].update(lifecycle_stop_file=str(root / 'public/dsh-runtime/stop'),
-                                      lifecycle_expires_at=int((time.time() + 30 * 60) * 1000))
+                                      lifecycle_expires_at=int((time.time() + 180 * 60) * 1000))
     native_regs = assembled['registrations']
     for role in ('dsh', 'opencode'):
         expected = {'id': credentials[role]['connectionId'],

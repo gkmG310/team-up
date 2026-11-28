@@ -73,7 +73,7 @@ function Expand-SafeArchive([string]$Archive, [string]$Destination, [string]$Pre
 
 function New-PilotAccount([string]$Name) {
     $password = ConvertTo-SecureString ('Tu9!' + [guid]::NewGuid().ToString('N') + 'aZ!') -AsPlainText -Force
-    $account = New-LocalUser -Name $Name -Password $password -AccountExpires ((Get-Date).AddMinutes(35))
+    $account = New-LocalUser -Name $Name -Password $password -Disabled -AccountExpires ((Get-Date).AddMinutes(240))
     try {
         $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
         if (-not (Get-LocalGroupMember -SID $users | Where-Object {$_.SID.Value -eq $account.Sid.Value})) {
@@ -139,9 +139,12 @@ function Start-ProtectedWorker($Account, [string]$Area, [string]$Arguments) {
         $Account.Credential.GetNetworkCredential().Password, $binary, $Arguments, $location)
 }
 
-function Wait-Pipe([bool]$Present, [int]$TimeoutSeconds = 30) {
+function Wait-Pipe([bool]$Present, [int]$TimeoutSeconds = 30, $Coordinator = $null) {
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     do {
+        if ($Present -and $Coordinator -and $Coordinator.HasExited) {
+            throw "$servicePhase coordinator exited before opening the pipe (exit $($Coordinator.ExitCode))."
+        }
         $found = [IO.Directory]::GetFiles('\\.\pipe\') -contains $pipe
         if ($found -eq $Present) { return }
         Start-Sleep -Milliseconds 200
@@ -169,7 +172,7 @@ function Stop-Bridge([int]$Port) {
         $tcp = [Net.Sockets.TcpClient]::new()
         try {
             $connection = $tcp.BeginConnect([Net.IPAddress]::Loopback, $Port, $null, $null)
-            if (-not $connection.AsyncWaitHandle.WaitOne(300)) { throw 'Bridge port could not be checked.' }
+            if (-not $connection.AsyncWaitHandle.WaitOne(3000)) { throw 'Bridge port could not be checked.' }
             try { $tcp.EndConnect($connection) }
             catch {
                 if ($_.Exception.GetBaseException().SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused) { return }
@@ -182,20 +185,28 @@ function Stop-Bridge([int]$Port) {
 }
 
 function Invoke-SharedStep([string]$TaskId, [string]$Action, [hashtable]$Payload) {
+    if ([DateTime]::UtcNow -ge $pilotDeadline) { throw 'Pilot execution window expired.' }
     $id = 'step-' + [guid]::NewGuid().ToString('N')
     $path = Join-Path $prep ($id + '.json')
     Write-HighRequest $path @{op='shared_pilot_step';step_id=$id;task_id=$TaskId;action=$Action;payload=$Payload}
     return (Invoke-Helper @($helper,'pilot-step','--config-dir',$private,'--step-file',$path)).state
 }
 
-function Test-PilotConfirmation([string]$Prompt, [string]$Expected) {
+function Test-PilotConfirmation([string]$Prompt, [string]$Expected, [DateTime]$Deadline = $pilotDeadline) {
     Write-Host $Prompt
     if ([Console]::IsInputRedirected) { throw 'A local interactive desktop console is required.' }
     $inputText = ''
-    while ([DateTime]::UtcNow -lt $pilotDeadline -and -not $service.HasExited -and -not $window.HasExited) {
+    while ([DateTime]::UtcNow -lt $Deadline -and (-not $service -or -not $service.HasExited) -and
+           (-not $window -or -not $window.HasExited)) {
         if (-not [Console]::KeyAvailable) { Start-Sleep -Milliseconds 200; continue }
         $key = [Console]::ReadKey($true)
-        if ($key.Key -eq [ConsoleKey]::Enter) { Write-Host ''; return $inputText -ceq $Expected }
+        if ($key.Key -eq [ConsoleKey]::Enter) {
+            Write-Host ''
+            if ($inputText -ceq $Expected) { return $true }
+            $inputText = ''
+            Write-Host $Prompt
+            continue
+        }
         if ($key.Key -eq [ConsoleKey]::Escape) { Write-Host ''; return $false }
         if ($key.Key -eq [ConsoleKey]::Backspace -and $inputText.Length) {
             $inputText = $inputText.Substring(0, $inputText.Length - 1)
@@ -207,6 +218,67 @@ function Test-PilotConfirmation([string]$Prompt, [string]$Expected) {
         }
     }
     return $false
+}
+
+function Publish-PreloadClients {
+    $entry = Join-Path $install 'preload-clients.py'
+    [IO.File]::WriteAllText($entry, @'
+import json
+from pathlib import Path
+import sys
+
+install = Path(__file__).resolve().parent
+sys.path[:0] = [str(install), str(install / "src")]
+from scripts.six_host_shared_pilot import (
+    _read_initial_phase_input, _strict_phase_json, make_dsh_shared_plugin,
+    make_kimi_plugin_manifests, make_opencode_client_config, shared_targets_digest,
+)
+from trisession.antigravity_bridge import plugin_files
+
+root, targets_file = map(Path, sys.argv[1:3])
+targets_sha, service_sid = sys.argv[3:5]
+targets = _strict_phase_json(_read_initial_phase_input(targets_file))
+if shared_targets_digest(targets) != targets_sha:
+    raise ValueError("preload target snapshot differs")
+tag = root.name.rsplit("-", 1)[-1]
+pipe = "teamup-r9-six-" + tag
+public = root / "public"
+client = public / "client"
+preload = public / "preload"
+shared = {
+    "deployment_id": "DEP-SIX-TEST-" + tag,
+    "state_root": str(root / ("six-test-" + tag)),
+    "coordinator_pipe": r"\\.\pipe" + "\\" + pipe,
+    "service_sid": service_sid,
+    "service_sid_mode": "token_user",
+    "pipe_io_timeout_sec": 5,
+    "shared_ledger_test": True,
+}
+
+def write(relative, value):
+    data = value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    with (preload / relative).open("xb") as stream:
+        stream.write(data)
+
+target = targets["opencode"]
+endpoint = {field: target[field] for field in ("host", "sessionId", "workspace", "account")}
+endpoint["endpointId"] = "opencode"
+write("opencode-config.json", make_opencode_client_config(shared, endpoint, target, root=root))
+docs = make_kimi_plugin_manifests(shared, root=root)
+write("kimicode/kimi.plugin.json", docs["kimicode"])
+# The native personal market registers this raw manifest. GUI ZIP conversion
+# rewrites the stdio launcher and drops the tasks service from registration.
+write("kimiwork/kimi.plugin.json", docs["kimiwork"])
+for name, value in plugin_files(client, client / "runtime/python.exe", pipe, service_sid, shared=True).items():
+    write("teamupagr9pilot/" + name, value)
+write("dsh-shared-plugin.tgz", make_dsh_shared_plugin(tag=tag,
+    config_path=public / "dsh-shared-config.json", install=install))
+print('{"ok": true}')
+'@, [Text.UTF8Encoding]::new($false))
+    Set-TrustedOwner $entry
+    $published = Invoke-Helper @($entry,$root,$preflightTargetFile,$preflight.targetsSha256,$serviceSid)
+    if (-not $published.ok) { throw 'The five preload artifacts were not generated.' }
+    Set-TrustedOwner (Join-Path $root 'public\preload')
 }
 
 function New-BridgeCertificate([string]$Destination) {
@@ -240,7 +312,7 @@ function New-BridgeCertificate([string]$Destination) {
         $env:OPENSSL_CONF = 'req.cnf'
         $now = [DateTime]::UtcNow
         $before = $now.AddMinutes(-2).ToString('yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture) + 'Z'
-        $after = $now.AddMinutes(45).ToString('yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture) + 'Z'
+        $after = $now.AddMinutes(180).ToString('yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture) + 'Z'
         & (Join-Path $bin 'openssl.exe') req -config 'req.cnf' -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc `
             -not_before $before -not_after $after -subj '/CN=127.0.0.1' `
             -addext 'basicConstraints=critical,CA:FALSE' -addext 'keyUsage=critical,digitalSignature' `
@@ -303,6 +375,7 @@ $deploymentPublished = $false
 $servicePhase = ''
 $signedAccepted = $false
 $bridgeStopped = $false
+$startupError = $null
 $cleanupErrors = [System.Collections.Generic.List[string]]::new()
 try {
     New-ProtectedDirectory $prep
@@ -323,6 +396,7 @@ try {
                (Test-Path -LiteralPath $helper -PathType Leaf) -and
                (Test-Path -LiteralPath $keyTool -PathType Leaf))) { throw 'Pinned candidate dependencies are missing.' }
     $preflightRequest = Join-Path $prep 'preflight-request.json'
+    $preflightTargetFile = Join-Path $prep 'preflight-targets.json'
     Write-HighRequest $preflightRequest @{
         paths=$pins.targetPaths; test_root=$root; codex_workspace=$pins.codexWorkspace; codex_evidence=$pins.codexEvidence
     }
@@ -331,13 +405,18 @@ try {
         throw 'Pinned desktop target preflight failed.'
     }
     New-ProtectedDirectory $root
-    $pilotDeadline = [DateTime]::UtcNow.AddMinutes(28)
     $serviceAccount = New-PilotAccount $serviceName
     $signerAccount = New-PilotAccount $signerName
     $serviceSid = $serviceAccount.Account.Sid.Value
     $signerSid = $signerAccount.Account.Sid.Value
     Add-Traversal $root $serviceSid
     Add-Traversal $root $signerSid
+    # Public clients verify the owner/DACL of each ancestor in their descriptor path.
+    $rootAcl = Get-Acl -LiteralPath $root
+    $rootAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        [Security.Principal.SecurityIdentifier]::new($desktopSid),
+        'ReadAttributes,ReadPermissions,Traverse', 'None', 'None', 'Allow'))
+    Set-Acl -LiteralPath $root -AclObject $rootAcl
     foreach ($folder in @('private','private\mcp','worktree-main','staging.git','attempts')) {
         $rights = if ($folder -in @('worktree-main','staging.git','attempts')) {'Modify'} else {'ReadAndExecute'}
         New-ProtectedDirectory (Join-Path $root $folder) @{$serviceSid=$rights}
@@ -345,13 +424,16 @@ try {
     New-ProtectedDirectory (Join-Path $root 'package') @{$serviceSid='ReadAndExecute'}
     New-ProtectedDirectory (Join-Path $root 'signer-package') @{$signerSid='ReadAndExecute'}
     New-ProtectedStateRoot (Join-Path $root ('six-test-' + $Tag)) $serviceSid
+    # The bootstrap coordinator verifies the real namespace ACL before creating its database.
+    New-ProtectedDirectory (Join-Path $root ('six-test-' + $Tag + '\real')) @{$serviceSid='Modify'}
     New-ProtectedDirectory (Join-Path $root ('six-test-' + $Tag + '\codex-summary')) @{$serviceSid='Modify'}
     New-ProtectedDirectory (Join-Path $root 'signer-config') @{$signerSid='ReadAndExecute'}
     New-ProtectedDirectory (Join-Path $root 'signer-output') @{$signerSid='Modify'}
     New-ProtectedDirectory (Join-Path $root 'diagnostics') @{$serviceSid='ReadAndExecute';$signerSid='ReadAndExecute'}
     foreach ($folder in @('public','public\mcp','public\plugins','public\plugins\kimiwork',
                           'public\plugins\kimicode','public\plugins\antigravity',
-                          'public\plugins\antigravity\teamupagr9pilot','public\client')) {
+                          'public\plugins\antigravity\teamupagr9pilot','public\client','public\preload',
+                          'public\preload\kimicode','public\preload\kimiwork','public\preload\teamupagr9pilot')) {
         New-ProtectedDirectory (Join-Path $root $folder) @{
             $serviceSid='ReadAndExecute';$signerSid='ReadAndExecute';$desktopSid='ReadAndExecute'
         }
@@ -366,6 +448,20 @@ try {
         Expand-SafeArchive (Join-Path $prep 'runtime.zip') $destination 'runtime/'
         Set-TrustedOwner $destination
     }
+    Publish-PreloadClients
+    Write-Host ('Preload five host configurations from ' + (Join-Path $root 'public\preload'))
+    Write-Host 'Install DSH disabled and import Antigravity. Register the raw Kimi Work manifest with the official personal-market command.'
+    Write-Host 'OpenCode and Kimi Code are prepared separately.'
+    $preloadDeadline = [DateTime]::UtcNow.AddMinutes(180)
+    if (-not (Test-PilotConfirmation 'Type START after host preparation is complete (Esc to stop).' 'START' $preloadDeadline)) {
+        throw 'Pilot stopped before live startup.'
+    }
+    $expires = (Get-Date).AddMinutes(180)
+    foreach ($account in @($serviceAccount,$signerAccount)) {
+        Set-LocalUser -SID $account.Account.Sid -AccountExpires $expires
+        Enable-LocalUser -SID $account.Account.Sid
+    }
+    $pilotDeadline = [DateTime]::UtcNow.AddMinutes(150)
     foreach ($name in $keyNames) {
         $exists = Invoke-Helper @($keyTool,'absent',$name)
         if ($exists.exists -ne $false) { throw 'A pilot key already exists; tag must not be reused.' }
@@ -401,7 +497,7 @@ try {
     try { $socket.Start(); $bridgePort = $socket.LocalEndpoint.Port } finally { $socket.Stop() }
     $request = Join-Path $prep 'deployment-request.json'
     Write-HighRequest $request @{
-        targets_file=(Join-Path $prep 'preflight-targets.json'); targets_sha256=$preflight.targetsSha256
+        targets_file=$preflightTargetFile; targets_sha256=$preflight.targetsSha256
         service_sid=$serviceSid; signer_sid=$signerSid; desktop_sid=$desktopSid; desktop_session=$desktopSession
         codex_public_key=$publicKeys.codex; pilot_base=$base.pilotBase; dsh_port=$bridgePort
         dsh_cert_sha256=$tls.certificateSha256
@@ -419,7 +515,7 @@ try {
     $workerArgs = '-I -S -B "' + $worker + '"'
     $service = Start-ProtectedWorker $serviceAccount 'bootstrap' ($workerArgs + ' bootstrap --config-dir "' + $private + '"')
     $servicePhase = 'bootstrap'
-    Wait-Pipe $true
+    Wait-Pipe $true -Coordinator $service
     $null = Invoke-Helper @($helper,'enroll-bootstrap','--config-dir',$private)
     Stop-Coordinator $service 'bootstrap'
     Wait-Pipe $false
@@ -427,17 +523,15 @@ try {
     $null = Invoke-Helper @($helper,'switch-transition','--config-dir',$private)
     $service = Start-ProtectedWorker $serviceAccount 'shared' ($workerArgs + ' shared --config-dir "' + $private + '"')
     $servicePhase = 'shared'
-    Wait-Pipe $true
+    Wait-Pipe $true -Coordinator $service
     if ($service.HasExited -or $window.HasExited) { throw 'Shared coordinator or approval window exited.' }
     $taskId = (Invoke-SharedStep '' 'discover_task' @{}).taskId
     if ($taskId -notmatch '^T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$') { throw 'Shared task was not confirmed.' }
     $regs = Get-Content -LiteralPath (Join-Path $private 'native-registrations.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $null = Invoke-SharedStep $taskId 'register_opencode' @{connection_id=$regs.opencode.id;credential_sha=$regs.opencode.sha256}
     $null = Invoke-SharedStep $taskId 'confirm_plan' @{expected_version=1}
-    Write-Host "Task $taskId. Load the five pilot configurations in $public and open the original test sessions."
-    Write-Host 'DSH: dsh-shared-plugin.tgz. OpenCode: opencode-config.json. Kimi Work: plugins\kimiwork\teamup-kw-r9.zip.'
-    Write-Host 'Kimi Code: plugins\kimicode. Antigravity: plugins\antigravity\teamupagr9pilot.'
-    if (-not (Test-PilotConfirmation 'Type READY after the five plugins are loaded (Esc to stop).' 'READY')) {
+    Write-Host "Task $taskId. Coordinator is live. Enable the DSH pilot component, refresh the preloaded hosts, and open the original test sessions."
+    if (-not (Test-PilotConfirmation 'Type READY after DSH and OpenCode are connected (Esc to stop).' 'READY')) {
         throw 'Pilot stopped before host verification.'
     }
     $null = Invoke-SharedStep $taskId 'verify_binding' @{role='dsh'}
@@ -450,17 +544,25 @@ try {
     } while ([DateTime]::UtcNow -lt $deadline -and -not $service.HasExited)
     if (-not $observed.verified) { throw 'OpenCode original session health did not verify.' }
     foreach ($role in @('kimiwork','kimicode','antigravity')) {
-        if (-not (Test-PilotConfirmation "Type READY when the original $role session is open." 'READY')) {
-            throw 'Pilot stopped before host verification.'
-        }
-        $binding = (Invoke-SharedStep $taskId 'issue_binding_challenge' @{role=$role}).result
-        Write-Host "In $role call trisession_list_tasks once with {""teamup_binding_challenge"":""$($binding.challenge)""}."
-        $deadline = [DateTime]::UtcNow.AddSeconds(115)
-        do {
+        $prompt = "Type READY when the original $role session has loaded the Team up tools."
+        for ($round = 0; $round -lt 2; $round++) {
+            if (-not (Test-PilotConfirmation $prompt 'READY')) {
+                throw 'Pilot stopped before host verification.'
+            }
             $observed = Invoke-SharedStep $taskId 'binding_status' @{role=$role}
             if ($observed.verified) { break }
-            Start-Sleep -Seconds 2
-        } while ([DateTime]::UtcNow -lt $deadline -and -not $service.HasExited)
+            $binding = (Invoke-SharedStep $taskId 'issue_binding_challenge' @{role=$role}).result
+            Write-Host "In $role call trisession_list_tasks once with {""teamup_binding_challenge"":""$($binding.challenge)""}."
+            $expires = [DateTimeOffset]::FromUnixTimeSeconds([long][Math]::Ceiling($binding.expiresAt)).UtcDateTime
+            $deadline = if ($expires -lt $pilotDeadline) { $expires } else { $pilotDeadline }
+            do {
+                $observed = Invoke-SharedStep $taskId 'binding_status' @{role=$role}
+                if ($observed.verified) { break }
+                Start-Sleep -Seconds 2
+            } while ([DateTime]::UtcNow -lt $deadline -and -not $service.HasExited)
+            if ($observed.verified) { break }
+            $prompt = "$role challenge expired. Reload its tools, then type READY for one fresh challenge on this task (Esc to stop)."
+        }
         if (-not $observed.verified) { throw "$role original session did not verify before the challenge expired." }
     }
     $null = Invoke-SharedStep $taskId 'dispatch' @{roles=@('codex')}
@@ -493,9 +595,18 @@ try {
     }
     $signScript = Join-Path $signerPackage 'scripts\codex_final_pilot.py'
     Write-Host 'Inspect the six-branch final card in the existing approval window.'
+    if ([DateTime]::UtcNow -ge $pilotDeadline) { throw 'Pilot execution window expired.' }
     $signer = Start-ProtectedWorker $signerAccount 'signer' ('-I -S -B "' + $signScript + '" shared-sign-wait "' + $root + '" "' + $taskId + '"')
-    if (-not $signer.WaitForExit(145000) -or $signer.ExitCode -ne 0) { throw 'Independent acceptance did not commit.' }
+    $signWaitMs = [int][Math]::Max(0, [Math]::Min(600000, ($pilotDeadline - [DateTime]::UtcNow).TotalMilliseconds))
+    if (-not $signer.WaitForExit($signWaitMs)) {
+        # Leave startup and the final response a bounded exit allowance without extending approval expiry.
+        $exitWaitMs = [int][Math]::Max(0, [Math]::Min(5000, ($pilotDeadline - [DateTime]::UtcNow).TotalMilliseconds))
+        if (-not $signer.WaitForExit($exitWaitMs)) { throw 'Independent acceptance did not exit within the trial window.' }
+    }
+    if ($signer.ExitCode -ne 0) { throw 'Independent acceptance did not commit.' }
     $signedAccepted = $true
+} catch {
+    $startupError = $_
 } finally {
     if ($deploymentPublished) {
         try { Stop-Bridge $bridgePort; $bridgeStopped = $true }
@@ -549,6 +660,7 @@ try {
         }
     }
     foreach ($failure in $cleanupErrors) { Write-Warning $failure }
-    if ($cleanupErrors.Count -gt 0) { throw 'Pilot cleanup requires review. The protected test root is preserved.' }
 }
+if ($startupError) { throw $startupError }
+if ($cleanupErrors.Count -gt 0) { throw 'Pilot cleanup requires review. The protected test root is preserved.' }
 if ($signedAccepted) { Write-Host "Shared pilot acceptance committed. Evidence is under $root\diagnostics." }

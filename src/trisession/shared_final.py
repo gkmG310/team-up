@@ -10,6 +10,7 @@ from .admin_auth import canonical_json
 from .core import Service, DomainError, canonical_identity, digest
 
 HEX = re.compile(r"[0-9a-f]{64}")
+FINAL_APPROVAL_TTL_SECONDS = 600
 
 
 def sha(data):
@@ -104,7 +105,7 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
                'binding_generation': str(binding[2]), 'control_generation': control[0],
                'material_sha256': root[0], 'session_digest': root[1],
                'evidence_sha256': Service._acceptance_evidence_digest(conn, task_id),
-               'expires_at': now + 180, 'branches': branches}
+               'expires_at': now + FINAL_APPROVAL_TTL_SECONDS, 'branches': branches}
     build_shared_final_card(summary, now=now)
     return summary
 
@@ -130,7 +131,7 @@ def build_shared_final_card(summary, *, now=None):
             or type(summary['control_generation']) is not int or summary['control_generation'] < 1
             or not all(isinstance(summary[k], str) and HEX.fullmatch(summary[k]) for k in ('session_digest', 'evidence_sha256', 'material_sha256'))
             or type(summary['expires_at']) not in (int, float) or not math.isfinite(summary['expires_at'])
-            or not now < summary['expires_at'] <= now + 300
+            or not now < summary['expires_at'] <= now + FINAL_APPROVAL_TTL_SECONDS
             or not isinstance(summary['branches'], list) or len(summary['branches']) != 6):
         raise ValueError('shared final scope is invalid')
     roles = {'codex', 'dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity'}
