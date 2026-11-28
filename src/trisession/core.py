@@ -1811,6 +1811,8 @@ class Service:
         "send_message": {"category": "disabled", "enabled": False, "auth": "disabled", "disabled_code": "raw_pipe_op_disabled", "reason": "跨端消息必须经受控 MCP send_mcp_message 通道执行，禁止原始管道 send_message"},
         # 只读状态查询（1 类，仅限管理员/服务 SID，脱敏输出不含跨端消息明文正文）
         "status": {"category": "readonly", "enabled": True, "auth": "admin_or_service_sid_redacted", "task_scoped": "optional"},
+        "board_snapshot": {"category": "readonly", "enabled": True,
+                           "auth": "registered_medium_desktop_public_snapshot", "task_scoped": False},
     }
 
     @classmethod
@@ -2772,6 +2774,33 @@ class Service:
         except (sqlite3.Error, OSError, ValueError, TypeError):
             return {"ok": False, "code": "approval_storage_unavailable", "error": "审批材料或受保护存储不可用"}
 
+    def _shared_board_snapshot(self, req: dict[str, Any], caller_token: Any) -> dict[str, Any]:
+        from .approval import require_medium_dsh
+        from .kimi_contract import to_kimi_2_2
+        from .snapshot import build_shared_snapshot
+
+        if self.source != "real" or not self._shared_ledger_test or not self._coordinator_service:
+            return {"ok": False, "code": "board_snapshot_unavailable"}
+        if set(req) != {"op", "deployment_id"} or req["op"] != "board_snapshot":
+            return {"ok": False, "code": "board_bad_request"}
+        try:
+            require_medium_dsh(caller_token, self._medium_dsh_sid, self._medium_dsh_session, no_ui_access=True)
+        except DomainError:
+            return {"ok": False, "code": "board_identity_denied"}
+        try:
+            with self.op_lock:
+                deployment, _ = self._load_deployment()
+                if (not deployment or deployment.get("deployment_id") != req["deployment_id"]
+                        or not self._approval_deployment_matches(deployment)
+                        or not self.store._lifecycle_guard or not self.store._lifecycle_guard()):
+                    return {"ok": False, "code": "board_snapshot_unavailable"}
+                view = Service(self.root, self.adapters, create=False, source=self.source, read_only=True,
+                               deployment_config=self._deployment_config_path)
+                snapshot = to_kimi_2_2(build_shared_snapshot(view))
+        except (DomainError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+            return {"ok": False, "code": "board_snapshot_unavailable"}
+        return {"ok": True, "deploymentId": deployment["deployment_id"], "snapshot": snapshot}
+
     def handle_coordinator_pipe_request(self, req: dict[str, Any], caller_token: Any) -> dict[str, Any]:
         """受保护协调器唯一写入进程命名管道分发：按完整授权矩阵默认拒绝未登记操作，统一承载受控业务、权威 MCP 与提权管理操作。"""
         op = str(req.get("op") or "").strip().lower()
@@ -2786,6 +2815,8 @@ class Service:
             }
         if op == 'shared_pilot_step' and not self._shared_ledger_test:
             return {'ok': False, 'code': 'approval_endpoint_disabled'}
+        if op == "board_snapshot":
+            return self._shared_board_snapshot(req, caller_token)
         if matrix_entry["category"] == "opencode":
             from .opencode_pilot import handle_wake
 

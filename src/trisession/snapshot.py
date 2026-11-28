@@ -14,13 +14,17 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .core import ROLE_TITLES, Service, digest_file, valid_sha256
+from .core import ROLE_TITLES, Service, digest_file, utcnow, valid_sha256
 
 CONTRACT_VERSION = "2.1.0"
 CONTRACT_STATUS = "frozen-for-codex-review"
 
 ROLE_NAMES = {"codex": "Codex", "dsh": "DSH", "kimi": "Kimi Code"}
 ROLE_SHORT = {"codex": "C", "dsh": "D", "kimi": "K"}
+SHARED_ROLE_NAMES = {
+    "codex": "Codex", "dsh": "DSH", "opencode": "OpenCode",
+    "kimiwork": "Kimi Work", "kimicode": "Kimi Code", "antigravity": "Antigravity",
+}
 ROLE_HARNESS = {"codex": "codex", "dsh": "dsh", "kimi": "kimi-code"}
 ROLE_ROLE = {"codex": "派工与合并", "dsh": "原会话并行执行、提问、交回",
              "kimi": "原会话并行执行、回复问题、交回证据"}
@@ -111,8 +115,10 @@ def _session_ref(role: str) -> str:
     return _public_ref("REF", f"SESSION-{role}")
 
 
-def _file_verification(path_value: str, registered: str) -> dict[str, str]:
+def _file_verification(path_value: str, registered: str, *, verify_files: bool) -> dict[str, str]:
     registered_status = "verified" if valid_sha256(registered) else "missing"
+    if not verify_files:
+        return {"registeredStatus": registered_status, "currentStatus": "unknown", "comparisonStatus": "unknown"}
     current_status = "unknown"
     if not path_value:
         current_status = "missing"
@@ -133,7 +139,7 @@ def _file_verification(path_value: str, registered: str) -> dict[str, str]:
             "comparisonStatus": comparison}
 
 
-def _artifacts_public(items: list[Any]) -> list[dict[str, Any]]:
+def _artifacts_public(items: list[Any], *, verify_files: bool) -> list[dict[str, Any]]:
     """公开工件投影：只给伪标识与核验状态，不输出完整 SHA-256/路径。"""
     out: list[dict[str, Any]] = []
     for index, item in enumerate(items):
@@ -144,11 +150,11 @@ def _artifacts_public(items: list[Any]) -> list[dict[str, Any]]:
         public_ref = _public_ref("ART", artifact_id)
         out.append({"id": public_ref, "name": name, "publicRef": public_ref,
                     "verification": _file_verification(
-                        str(item.get("path") or ""), str(item.get("sha256") or ""))})
+                        str(item.get("path") or ""), str(item.get("sha256") or ""), verify_files=verify_files)})
     return out
 
 
-def _evidence_public(items: list[Any]) -> list[dict[str, Any]]:
+def _evidence_public(items: list[Any], *, verify_files: bool) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for index, item in enumerate(items):
         if not isinstance(item, dict):
@@ -156,15 +162,14 @@ def _evidence_public(items: list[Any]) -> list[dict[str, Any]]:
         path_value = str(item.get("path") or "")
         out.append({"publicRef": _public_ref("EVD", path_value or index),
                     "verification": _file_verification(
-                        path_value, str(item.get("sha256") or ""))})
+                        path_value, str(item.get("sha256") or ""), verify_files=verify_files)})
     return out
 
 
-def _public_hash_status(artifacts: list[Any], evidence: list[Any],
+def _public_hash_status(artifacts: list[dict[str, Any]], evidence: list[dict[str, Any]],
                         registered: str) -> dict[str, Any]:
     registered_status = "verified" if valid_sha256(registered) else "missing"
-    checks = [item["verification"] for item in
-              _artifacts_public(artifacts) + _evidence_public(evidence)]
+    checks = [item["verification"] for item in artifacts + evidence]
     if not checks:
         current_status, comparison = "missing", "unknown"
     elif all(item.get("comparisonStatus") == "match" for item in checks):
@@ -176,9 +181,8 @@ def _public_hash_status(artifacts: list[Any], evidence: list[Any],
     return {"registeredStatus": registered_status,
             "currentStatus": current_status,
             "comparisonStatus": comparison,
-            "artifactRefs": {item["id"]: item["publicRef"]
-                             for item in _artifacts_public(artifacts)},
-            "evidenceRefs": [item["publicRef"] for item in _evidence_public(evidence)]}
+            "artifactRefs": {item["id"]: item["publicRef"] for item in artifacts},
+            "evidenceRefs": [item["publicRef"] for item in evidence]}
 
 
 def _receipt_hash(receipt: dict[str, Any], artifacts: list[Any],
@@ -323,7 +327,8 @@ def _messages(service: Service, task_id: str) -> list[dict[str, Any]]:
 
 
 def _agents(service: Service, task_id: str, plan: list[dict[str, str]],
-            branches: dict[str, dict[str, Any]], messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            branches: dict[str, dict[str, Any]], messages: list[dict[str, Any]],
+            *, verify_files: bool) -> list[dict[str, Any]]:
     agents: list[dict[str, Any]] = []
     for entry in plan:
         role = entry["participant"]
@@ -336,8 +341,8 @@ def _agents(service: Service, task_id: str, plan: list[dict[str, str]],
         if receipt_id:
             receipt = service.store.row("receipts", receipt_id=receipt_id) or {}
             evidence_raw = _parse_list(receipt.get("evidence_json")) + _nested_evidence(receipt)
-            public_artifacts = _artifacts_public(artifacts_raw)
-            public_evidence = _evidence_public(evidence_raw)
+            public_artifacts = _artifacts_public(artifacts_raw, verify_files=verify_files)
+            public_evidence = _evidence_public(evidence_raw, verify_files=verify_files)
             receipt_ref = _public_ref("RCP", receipt_id)
             returned = {
                 "id": receipt_ref,
@@ -351,7 +356,7 @@ def _agents(service: Service, task_id: str, plan: list[dict[str, str]],
                 "evidenceOnly": not public_artifacts and bool(public_evidence),
             }
             returned["receiptHash"] = _public_hash_status(
-                artifacts_raw, evidence_raw, str(receipt.get("content_sha256") or ""))
+                public_artifacts, public_evidence, str(receipt.get("content_sha256") or ""))
             returned["verification"] = {
                 "registeredStatus": returned["receiptHash"]["registeredStatus"],
                 "currentStatus": returned["receiptHash"]["currentStatus"],
@@ -381,12 +386,12 @@ def _agents(service: Service, task_id: str, plan: list[dict[str, str]],
         for review in reviews:
             accepted_artifacts = _artifacts_public(
                 _parse_list((service.store.row("receipts", receipt_id=review.get("handback_id"))
-                             or {}).get("artifacts_json")))
+                             or {}).get("artifacts_json")), verify_files=verify_files)
             accepted_receipt = (service.store.row("receipts", receipt_id=review.get("handback_id"))
                                 or {})
             accepted_evidence = _evidence_public(
                 _parse_list(accepted_receipt.get("evidence_json")) +
-                _nested_evidence(accepted_receipt))
+                _nested_evidence(accepted_receipt), verify_files=verify_files)
             acceptance_ref = _public_ref("ACC", review["receipt_id"])
             handback_ref = _public_ref("RCP", str(review.get("handback_id") or ""))
             acceptances.append({
@@ -406,10 +411,10 @@ def _agents(service: Service, task_id: str, plan: list[dict[str, str]],
                 "evidenceRefs": [item["publicRef"] for item in accepted_evidence],
                 "verification": {
                     "registeredStatus": "verified",
-                    "currentStatus": ("verified" if all(
+                    "currentStatus": ("verified" if verify_files and all(
                         (item.get("verification") or {}).get("comparisonStatus") == "match"
                         for item in accepted_artifacts + accepted_evidence) else "unknown"),
-                    "comparisonStatus": ("match" if all(
+                    "comparisonStatus": ("match" if verify_files and all(
                         (item.get("verification") or {}).get("comparisonStatus") == "match"
                         for item in accepted_artifacts + accepted_evidence) else "unknown"),
                     "artifactRefs": [item["publicRef"] for item in accepted_artifacts],
@@ -670,7 +675,7 @@ def _is_public_ref(value: str) -> bool:
 
 
 def _pseudo_ref(value: str, prefix: str = "REF") -> str:
-    if value in ("codex", "dsh", "kimi", "kimi-work"):
+    if value in SHARED_ROLE_NAMES or value in ("kimi", "kimi-work"):
         return value
     return f"{prefix}-{_hex(value)[:8].upper()}"
 
@@ -733,7 +738,41 @@ def build_snapshot(service: Service, task_id: str | None = None) -> dict[str, An
     return publicize_snapshot(_build_snapshot_inner(service, task_id))
 
 
-def _build_snapshot_inner(service: Service, task_id: str | None = None) -> dict[str, Any]:
+def build_shared_snapshot(service: Service) -> dict[str, Any]:
+    """Project shared-ledger status without copying user-authored display text."""
+    snapshot = _build_snapshot_inner(service, verify_files=False)
+    snapshot["snapshotAt"] = utcnow()
+    task = snapshot["task"]
+    agents = snapshot["agents"]
+    if task["id"] == "no-task":
+        return publicize_snapshot(snapshot)
+    if len(agents) != len(SHARED_ROLE_NAMES) or {agent["id"] for agent in agents} != set(SHARED_ROLE_NAMES):
+        raise ValueError("shared board requires the six registered roles")
+
+    task.update(title="六端协作任务", goal="")
+    pause = task["pause"]
+    if pause["pauseActive"]:
+        pause["pauseReason"] = "暂停保锁，详情请到受控工作台查看"
+        pause["pauseRoleName"] = SHARED_ROLE_NAMES.get(pause["pauseRole"], "执行端")
+    for agent in agents:
+        role = agent["id"]
+        name = SHARED_ROLE_NAMES[role]
+        agent.update(name=name, sessionTitle=name, harness=role,
+                     role="协调与终验" if role == "codex" else "执行与交回")
+        agent["assignment"].update(sessionKey=role,
+                                   writeScope="scope:merge" if role == "codex" else "scope:branch")
+    snapshot["pilot"]["sessions"] = dict(SHARED_ROLE_NAMES)
+    for exception in snapshot["exceptions"]:
+        stop = exception["stop"]
+        if stop["state"] != "confirmed":
+            continue
+        # Stop evidence can carry host-authored subtask fields. The board shows
+        # the verified state. Full evidence stays in the protected coordinator.
+        exception["stop"] = {"state": "confirmed"}
+    return publicize_snapshot(snapshot)
+
+
+def _build_snapshot_inner(service: Service, task_id: str | None = None, *, verify_files: bool = True) -> dict[str, Any]:
     task = service.task(task_id) if task_id else (service.store.rows("tasks") or [None])[-1]
     source = {"kind": "synthetic" if service.source == "synthetic" else "native-bridge",
               "snapshotId": "SN-NONE", "origin": "trisession-state",
@@ -756,11 +795,14 @@ def _build_snapshot_inner(service: Service, task_id: str | None = None) -> dict[
     branches = {b["role"]: b for b in service.store.rows("branches", task_id=task_id)}
     history_gaps: list[str] = []
     if task.get("status") == "accepted":
-        try:
-            collected = service.collect(task_id)
-            history_gaps = [str(g) for g in collected.get("gaps") or []]
-        except Exception:
-            history_gaps = ["历史汇总读取失败"]
+        if not verify_files:
+            history_gaps = ["看板展示历史登记，当前工件请到协调器核验"]
+        else:
+            try:
+                collected = service.collect(task_id)
+                history_gaps = [str(g) for g in collected.get("gaps") or []]
+            except Exception:
+                history_gaps = ["历史汇总读取失败"]
     # The public board reports the evidence category without exposing local paths.
     history_reasons = []
     for gap in (part.lower() for reason in history_gaps for part in reason.split("；")):
@@ -781,7 +823,7 @@ def _build_snapshot_inner(service: Service, task_id: str | None = None) -> dict[
                "receiptRequired": task.get("status") == "accepted",
                "collectReady": not history_gaps}
     messages = _messages(service, task_id)
-    agents = _agents(service, task_id, plan, branches, messages)
+    agents = _agents(service, task_id, plan, branches, messages, verify_files=verify_files)
     # The read-only board has static bindings but no current live-connection observation.
     source = {"kind": "synthetic" if service.source == "synthetic" else "native-bridge",
               "snapshotId": f"SN-{task_id}-{service.store.last_seq()}",

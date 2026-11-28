@@ -24,7 +24,7 @@ import urllib.request
 import html as _html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 WINDOW_DIR = Path(__file__).resolve().parent
 VENDOR = WINDOW_DIR / "vendor"
@@ -204,12 +204,14 @@ def page_html(snapshot: dict[str, Any] | None, *, offline: bool, last_ok: str,
 
 class WindowState:
     def __init__(self, board_url: str, token: str, task: str, refresh: int,
-                 contract: str = "2.1"):
+                 contract: str = "2.1", *, snapshot_reader: Callable[[], dict[str, Any]] | None = None):
         self.board_url = board_url
         self.token = token
         self.task = task
         self.refresh = refresh
         self.contract = contract
+        self.snapshot_reader = snapshot_reader
+        self.next_read = 0.0
         self.cache: dict[str, Any] | None = None
         self.last_ok = ""
         self.offline = False
@@ -217,14 +219,19 @@ class WindowState:
 
     def snapshot(self) -> tuple[dict[str, Any] | None, bool, str]:
         with self.lock:
+            if self.snapshot_reader is not None and time.monotonic() < self.next_read:
+                return self.cache, self.offline, self.last_ok
             try:
-                value = fetch_snapshot(self.board_url, self.token, self.task,
-                                       timeout=2.0, contract=self.contract)
+                value = (self.snapshot_reader() if self.snapshot_reader is not None else
+                         fetch_snapshot(self.board_url, self.token, self.task,
+                                        timeout=2.0, contract=self.contract))
                 self.cache = value
                 self.last_ok = time.strftime("%H:%M:%S")
                 self.offline = False
             except (urllib.error.URLError, OSError, ValueError, KeyError):
                 self.offline = True
+            if self.snapshot_reader is not None:
+                self.next_read = time.monotonic() + self.refresh
             return self.cache, self.offline, self.last_ok
 
 

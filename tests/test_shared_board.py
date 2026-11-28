@@ -1,0 +1,151 @@
+"""Shared board projection and transport without launching a desktop host."""
+from __future__ import annotations
+
+from dataclasses import replace
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+from threading import Thread
+import unittest
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from scripts.six_host_shared_pilot import make_test_plan
+from trisession.admin_auth import AdminTokenContext
+from trisession.core import Service
+
+
+def load_window():
+    spec = importlib.util.spec_from_file_location(
+        "shared_kimi_board_test", Path(__file__).resolve().parents[1] / "window" / "kimi_board.py")
+    window = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(window)
+    return window
+
+
+class SharedBoardTests(unittest.TestCase):
+    def test_only_registered_medium_desktop_can_read_redacted_six_role_view(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            service = Service(root)
+            private_text = "private-board-credential C:/private/workspace"
+            plan = make_test_plan()
+            for role in [part["participant"] for part in plan]:
+                service.bind(role=role, harness=role, host=role + "-desktop", session_id="private-session-" + role,
+                             title=private_text, account="test", workspace=str(root), transport="self")
+            task = service.create_task(title=private_text, scope=private_text, plan=plan)["task"]["task_id"]
+            artifact = root / "private-artifact.txt"
+            artifact.write_text("private content", encoding="utf-8")
+            branch = {**service.branch(task, "dsh"), "current_attempt": 1, "status": "handed_back"}
+            receipt = {"receipt_id": "R-f123456789012345", "task_id": task, "role": "dsh", "attempt_no": 1,
+                       "kind": "handback", "state": "accepted", "content_sha256": "b" * 64,
+                       "created_at": "2025-01-02T00:01:00+00:00",
+                       "artifacts_json": json.dumps([{"path": str(artifact), "sha256": "a" * 64}])}
+            task_row = {**service.task(task), "updated_at": "2025-01-02T00:00:00+00:00"}
+            service.store.record("fixture", rows={"branches": branch, "receipts": receipt, "tasks": task_row})
+            (root / "synthetic").rename(root / "real")
+            ledger = root / "real" / "hub.sqlite3"
+            before = ledger.read_bytes()
+            service.source = "real"
+            service._coordinator_service = service._shared_ledger_test = True
+            service._medium_dsh_sid = "S-1-5-21-100-100-100-500"
+            service._medium_dsh_session = 1
+            service._approval_deployment_matches = Mock(return_value=True)
+            service._load_deployment = Mock(return_value=({"deployment_id": "shared-test"}, ""))
+            service.store._lifecycle_guard = Mock(return_value=True)
+            token = AdminTokenContext(service._medium_dsh_sid, False, False, "Medium",
+                                      "windows_named_pipe_client_token", session_id=1, identity_complete=True,
+                                      admin_group_present=True, admin_group_enabled=False,
+                                      admin_group_deny_only=True, ui_access=False)
+            request = {"op": "board_snapshot", "deployment_id": "shared-test"}
+            with patch("trisession.snapshot.digest_file", side_effect=AssertionError("board must not hash artifacts")):
+                response = service.handle_coordinator_pipe_request(request, token)
+            self.assertTrue(response["ok"], response)
+            snapshot = response["snapshot"]
+            self.assertEqual({agent["id"] for agent in snapshot["agents"]},
+                             {"codex", "dsh", "opencode", "kimiwork", "kimicode", "antigravity"})
+            self.assertFalse(snapshot["source"]["connectedToNativeSessions"])
+            returned = next(agent for agent in snapshot["agents"] if agent["id"] == "dsh")["receipts"][0]
+            self.assertEqual(returned["verification"]["comparisonStatus"], "unknown")
+            self.assertGreater(snapshot["snapshotAt"], returned["time"])
+            self.assertEqual(snapshot["task"]["updatedAt"], task_row["updated_at"])
+            wire = json.dumps(snapshot)
+            for marker in (task, "private-board-credential", "C:/private/workspace", "private-session-"):
+                self.assertNotIn(marker, wire)
+            for wrong in (None, replace(token, session_id=2), replace(token, integrity_level="High", elevated=True),
+                          replace(token, user_sid="S-1-5-21-100-100-100-501"), replace(token, ui_access=True)):
+                self.assertEqual(service.handle_coordinator_pipe_request(request, wrong)["code"], "board_identity_denied")
+            self.assertEqual(service.handle_coordinator_pipe_request({**request, "task_id": task}, token)["code"],
+                             "board_bad_request")
+            self.assertEqual(service.handle_coordinator_pipe_request({**request, "deployment_id": "wrong"}, token)["code"],
+                             "board_snapshot_unavailable")
+            service.store._lifecycle_guard.return_value = False
+            self.assertEqual(service.handle_coordinator_pipe_request(request, token)["code"], "board_snapshot_unavailable")
+            self.assertEqual(ledger.read_bytes(), before)
+
+    def test_medium_board_pins_pipe_identity_and_rejects_high_client(self):
+        window = load_window()
+        token = AdminTokenContext("S-1-5-21-100-100-100-500", False, False, "Medium",
+                                  "windows_process_token", identity_complete=True, ui_access=False)
+        descriptor = {"coordinator_pipe": r"\\.\pipe\test-board", "deployment_id": "shared-test",
+                      "service_sid": "S-1-5-21-100-100-100-123", "service_sid_mode": "token_user",
+                      "pipe_io_timeout_sec": 5}
+        response = {"ok": True, "deploymentId": "shared-test", "snapshot": {"contractVersion": "2.2.0"}}
+        with patch.object(window, "get_current_windows_token_identity", return_value=token) as identity, \
+             patch.object(window, "load_coordinator_client", return_value=descriptor), \
+             patch.object(window, "call_admin_pipe", return_value=response) as pipe:
+            read = window._shared_reader(Path("fixture"))
+            self.assertEqual(read(), response["snapshot"])
+            self.assertEqual(pipe.call_args.args[1], {"op": "board_snapshot", "deployment_id": "shared-test"})
+            self.assertEqual(pipe.call_args.kwargs["expected_server_sid"], descriptor["service_sid"])
+            self.assertIs(pipe.call_args.kwargs["require_server_identity"], True)
+            pipe.return_value = {**response, "deploymentId": "wrong"}
+            with self.assertRaises(ValueError):
+                read()
+            identity.return_value = replace(token, elevated=True, integrity_level="High")
+            with self.assertRaises(ValueError):
+                window._shared_reader(Path("fixture"))
+
+    def test_shared_renderer_injects_snapshot_with_no_browser_api_or_writes(self):
+        window = load_window()
+        reader = Mock(return_value={"task": {"id": "TASK-11223344"}, "contractVersion": "2.2.0"})
+        state = window.WindowState("", "backend-only-token", "", 0, snapshot_reader=reader)
+        server = window.ThreadingHTTPServer(("127.0.0.1", 0), window.make_handler(state, False, shared=True))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with urlopen(base + "/", timeout=5) as response:
+            html = response.read().decode("utf-8")
+            self.assertIn("connect-src 'none'", response.headers["Content-Security-Policy"])
+            self.assertIn("connect-src 'none'", html)
+            self.assertIn('src="snapshot.js"', html)
+            self.assertNotIn('src="window-status.js"', html)
+            self.assertNotIn("离线 Demo", html)
+        with urlopen(base + "/app.js", timeout=5) as response:
+            self.assertIn('"opencode": "OpenCode"', response.read().decode("utf-8"))
+        with urlopen(base + "/snapshot.js", timeout=5) as response:
+            first = response.read().decode("utf-8")
+        reader.side_effect = OSError("coordinator offline")
+        with urlopen(base + "/snapshot.js", timeout=5) as response:
+            stale = response.read().decode("utf-8")
+        self.assertIn('"online": true', first)
+        self.assertIn('"stale": true', stale)
+        self.assertIn("TASK-11223344", stale)
+        self.assertNotIn("backend-only-token", first + stale + html)
+        self.assertNotIn("fetch(", first + stale)
+        for request, code in ((base + "/api/board/snapshot", 404), (base + "/window-status.js", 404),
+                              (Request(base + "/", data=b"{}", method="POST"), 501),
+                              (Request(base + "/", headers={"Host": "unexpected.example"}), 400)):
+            with self.assertRaises(HTTPError) as error:
+                urlopen(request, timeout=5)
+            self.assertEqual(error.exception.code, code)
+        self.assertEqual(reader.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

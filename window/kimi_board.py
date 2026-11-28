@@ -9,23 +9,42 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import threading
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+WINDOW_DIR = Path(__file__).resolve().parent
+sys.path[:0] = [str(WINDOW_DIR.parent / "src"), str(WINDOW_DIR)]
+
 from trisession.adapters import build_registry
+from trisession.admin_auth import call_admin_pipe, get_current_windows_token_identity, load_coordinator_client
 from trisession.core import Service
 from trisession.kimi_contract import to_kimi_2_2
-from trisession.snapshot import build_snapshot
+from trisession.snapshot import SHARED_ROLE_NAMES, build_snapshot
 
-import sys
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 from board_window import WindowState
 
-WINDOW_DIR = Path(__file__).resolve().parent
 VENDOR = WINDOW_DIR / "kimi_vendor"
+SHARED_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+              "font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+SHARED_REFRESH_SECONDS = 8
+SHARED_ASSETS = {"styles.css", "app.js", "dsh-adapter.js", "public-projection.js"}
+SHARED_STATUS_JS = """
+(() => {
+  const host = document.querySelector(".header-actions");
+  if (!host) return;
+  const meta = window.SANYUAN_WINDOW_META;
+  const badge = document.createElement("span");
+  badge.id = "window-health";
+  badge.setAttribute("role", "status");
+  badge.className = "status-badge " + (meta.online ? "status-delivered" : "status-needs-verification");
+  badge.textContent = meta.online ? "在线 · " + meta.lastSuccessAt :
+      (meta.lastSuccessAt ? "离线 · 最后快照 " + meta.lastSuccessAt : "离线 · 暂无快照");
+  host.prepend(badge);
+})();
+"""
 
 
 _DEMO_CACHE: dict[str, Any] | None = None
@@ -56,7 +75,7 @@ def _demo_snapshot() -> dict[str, Any]:
         return _DEMO_CACHE
 
 
-def make_handler(state: WindowState | None, demo: bool):
+def make_handler(state: WindowState | None, demo: bool, *, shared: bool = False):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -66,6 +85,10 @@ def make_handler(state: WindowState | None, demo: bool):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if shared:
+                self.send_header("Content-Security-Policy", SHARED_CSP)
+                self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
 
@@ -76,20 +99,33 @@ def make_handler(state: WindowState | None, demo: bool):
             return snapshot, not offline, last_ok
 
         def do_GET(self) -> None:  # noqa: N802
+            if shared and self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+                self._send(400, b"bad host", "text/plain; charset=utf-8")
+                return
             path = self.path.split("?")[0]
             if path in ("/", "/index.html"):
-                self._send(200, (VENDOR / "index.html").read_bytes(), "text/html; charset=utf-8")
+                page = (VENDOR / "index.html").read_bytes()
+                if shared:
+                    page = page.replace(b"connect-src 'self'", b"connect-src 'none'")
+                    page = page.replace(b'<script defer src="window-status.js"></script>',
+                                        f'<meta http-equiv="refresh" content="{SHARED_REFRESH_SECONDS}">'.encode("ascii"))
+                    page = page.replace("三原协作 · 进度窗".encode(), "Team up · 六端看板".encode())
+                    page = page.replace("只读设计 · 不连接原会话".encode(), "只读看板 · 同账本快照".encode())
+                    page = page.replace("离线 Demo · 无网络请求".encode(), "批准请到 Team up 人工确认窗".encode())
+                    page = page.replace("请启用 JavaScript 以读取本地合成样例；本页面不会联网。".encode(),
+                                        "请启用 JavaScript 以读取本地只读快照。".encode())
+                self._send(200, page, "text/html; charset=utf-8")
                 return
             if path == "/snapshot.js":
                 value, online, last_ok = self._snapshot()
                 meta = {"online": bool(online), "stale": not bool(online),
                         "lastSuccessAt": last_ok}
-                body = ("window.SANYUAN_WINDOW_META = " + json.dumps(meta, ensure_ascii=False)
-                        + ";\nwindow.SANYUAN_SAMPLE = " + json.dumps(value, ensure_ascii=False)
-                        + ";\n").encode("utf-8")
+                body = ("window.SANYUAN_WINDOW_META = " + json.dumps(meta)
+                        + ";\nwindow.SANYUAN_SAMPLE = " + json.dumps(value)
+                        + ";\n" + (SHARED_STATUS_JS if shared else "")).encode("utf-8")
                 self._send(200, body, "text/javascript; charset=utf-8")
                 return
-            if path == "/api/board/snapshot":
+            if path == "/api/board/snapshot" and not shared:
                 value, online, last_ok = self._snapshot()
                 if value is None:
                     self._send(503, json.dumps({"ok": False, "online": False,
@@ -105,15 +141,50 @@ def make_handler(state: WindowState | None, demo: bool):
                 return
             name = path.lstrip("/")
             target = VENDOR / name
-            if target.is_file() and target.parent == VENDOR:
+            if (not shared or name in SHARED_ASSETS) and target.is_file() and target.parent == VENDOR:
                 suffix = target.suffix
                 content_type = ("text/javascript" if suffix == ".js" else
                                 "text/css" if suffix == ".css" else "application/octet-stream")
-                self._send(200, target.read_bytes(), content_type + "; charset=utf-8")
+                body = target.read_bytes()
+                if shared and name == "app.js":
+                    names = json.dumps({**SHARED_ROLE_NAMES, "kimi": "Kimi Code", "all": "六端"})
+                    prior = '{ codex: "Codex", dsh: "DSH", kimi: "Kimi Code", all: "三端" }'.encode()
+                    if body.count(prior) != 1:
+                        self._send(503, b"board asset incompatible", "text/plain; charset=utf-8")
+                        return
+                    body = body.replace(prior, names.encode("ascii"), 1)
+                self._send(200, body, content_type + "; charset=utf-8")
                 return
             self._send(404, b"not found", "text/plain; charset=utf-8")
 
     return Handler
+
+
+def _shared_reader(config_dir: Path):
+    token = get_current_windows_token_identity()
+    if (token.source != "windows_process_token" or not token.identity_complete
+            or token.integrity_level != "Medium" or token.elevated is not False
+            or token.is_admin is not False or token.ui_access is not False):
+        raise ValueError("共享看板必须从普通权限的 Windows 桌面启动")
+    descriptor = load_coordinator_client(config_dir)
+    if descriptor is None:
+        raise ValueError("缺少受保护的协调器连接描述")
+
+    def read() -> dict[str, Any]:
+        result = call_admin_pipe(
+            descriptor["coordinator_pipe"],
+            {"op": "board_snapshot", "deployment_id": descriptor["deployment_id"]},
+            expected_server_sid=descriptor["service_sid"], expected_server_mode=descriptor["service_sid_mode"],
+            require_server_identity=True, timeout_sec=min(2.0, descriptor["pipe_io_timeout_sec"]),
+        )
+        if result.get("ok") is not True or result.get("deploymentId") != descriptor["deployment_id"]:
+            raise ValueError("共享看板不可用")
+        snapshot = result.get("snapshot")
+        if not isinstance(snapshot, dict) or snapshot.get("contractVersion") != "2.2.0":
+            raise ValueError("共享看板契约不匹配")
+        return snapshot
+
+    return read
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -123,14 +194,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--task", default="")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--demo", action="store_true")
+    parser.add_argument("--shared-config-dir", type=Path)
     args = parser.parse_args(argv)
-    if not args.demo and not args.token:
+    shared = args.shared_config_dir is not None
+    if shared and (args.demo or args.task):
+        parser.error("共享看板使用当前任务")
+    if not shared and not args.demo and not args.token:
         parser.error("实时窗口需要 TRISESSION_BOARD_TOKEN")
-    state = None if args.demo else WindowState(args.board_url, args.token, args.task, 2,
-                                               contract="2.2")
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state, args.demo))
+    if shared:
+        try:
+            state = WindowState("", "", "", SHARED_REFRESH_SECONDS, contract="2.2",
+                                snapshot_reader=_shared_reader(args.shared_config_dir))
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        state = None if args.demo else WindowState(args.board_url, args.token, args.task, 2, contract="2.2")
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state, args.demo, shared=shared))
     server.daemon_threads = True
-    print(f"Kimi 只读窗: http://127.0.0.1:{args.port}/", flush=True)
+    print(f"Kimi 只读窗: http://127.0.0.1:{server.server_port}/", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
