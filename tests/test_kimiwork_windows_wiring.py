@@ -215,6 +215,8 @@ class KimiWorkWindowsWiringTests(unittest.TestCase):
                 runtime.config.update(host_version="fixture", session_sha256=sha256(session.encode()).hexdigest())
                 service._shared_ledger_test = True
                 service._manual_runtimes = {"kimiwork": runtime}
+                with service.store.connect() as db:
+                    service._ensure_control_tables(db)
                 with patch.object(service, "_approval_deployment_matches", return_value=True):
                     args = {"taskId": task, "toRole": "codex", "kind": "question", "body": "fixture message"}
                     runtime.ledger._hook_evidence = Mock(return_value="host_completed")

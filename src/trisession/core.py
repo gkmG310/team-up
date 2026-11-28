@@ -2688,14 +2688,14 @@ class Service:
                                      desktop_mode=self._approval_desktop_mode)
                     if op == "approval_pending":
                         result = queue.pending()
-                        if self._shared_ledger_test:
+                        if getattr(self, '_shared_ledger_test', False):
                             from .shared_final_approvals import pending_cards
                             with self.store.connect() as conn:
                                 conn.execute('PRAGMA query_only=ON')
                                 conn.execute('BEGIN')
                                 result['requests'].extend(pending_cards(conn))
                         return result
-                    if self._shared_ledger_test and req['request_id'].startswith('final-'):
+                    if getattr(self, '_shared_ledger_test', False) and req['request_id'].startswith('final-'):
                         from .shared_final_approvals import decide as decide_final, decision_status
                         with self.store.connect() as conn:
                             if req['decision'] == 'status':

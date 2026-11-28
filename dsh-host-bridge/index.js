@@ -998,7 +998,7 @@ export function apply(ctx, config) {
           target_state_readback: {
             confirmed: nativeStateConfirmed && (!tlsRequired || nativeIdentityConfirmed),
             running: nativeStateConfirmed && (!tlsRequired || nativeIdentityConfirmed) ? stateValue.running : null,
-            session_id: nativeStateConfirmed && nativeIdentityConfirmed ? before.session.id : null,
+            ...(tlsRequired ? { session_id: nativeStateConfirmed && nativeIdentityConfirmed ? before.session.id : null } : {}),
           },
           capabilities: ['deliver', 'readback', 'stop'],
           readback: capabilityReport(),

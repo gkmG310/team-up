@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import unittest
@@ -188,6 +189,8 @@ class SchedulerTests(unittest.TestCase):
     def test_ccswitch_readonly_quota_sync(self) -> None:
         from contextlib import closing
         import sqlite3
+        today = datetime.now(timezone.utc).date()
+        since = today - timedelta(days=7)
 
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "cc-switch.db"
@@ -202,13 +205,13 @@ class SchedulerTests(unittest.TestCase):
                     conn.executemany(
                         "INSERT INTO usage_daily_rollups VALUES (?, ?, ?, ?)",
                         [
-                            ("2026-11-20", "codex", 100, 90.0),
-                            ("2026-11-21", "dsh", 50, 25.0),
-                            ("2026-11-22", "kimi", 30, 7.0),
-                            ("2026-10-01", "codex", 500, 999.0),  # before since_date -> ignored
+                            ((today - timedelta(days=3)).isoformat(), "codex", 100, 90.0),
+                            ((today - timedelta(days=2)).isoformat(), "dsh", 50, 25.0),
+                            ((today - timedelta(days=1)).isoformat(), "kimi", 30, 7.0),
+                            ((since - timedelta(days=1)).isoformat(), "codex", 500, 999.0),
                         ],
                     )
-            res = sync_quotas_from_ccswitch(db, qpath, since_date="2026-11-01")
+            res = sync_quotas_from_ccswitch(db, qpath, since_date=since.isoformat())
             self.assertAlmostEqual(res["quotas"]["codex"], 0.10, places=3)
             self.assertAlmostEqual(res["quotas"]["dsh"], 0.75, places=3)
             self.assertAlmostEqual(res["quotas"]["kimicode"], 0.50, places=3)

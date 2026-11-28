@@ -37,6 +37,8 @@ class DshApprovalPolicyTests(unittest.TestCase):
         self.assertTrue(claim["ok"], claim)
         self.service._shared_ledger_test = True
         self.addCleanup(setattr, self.service, "_shared_ledger_test", False)
+        with self.service.store.connect() as db:
+            self.service._ensure_control_tables(db)
         args = {"taskId": self.task, "toRole": "codex", "kind": "question", "body": "same"}
         with patch.object(self.service, "_approval_deployment_matches", return_value=True):
             before = self.counts()

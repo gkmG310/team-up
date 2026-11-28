@@ -344,17 +344,17 @@ except lc.LifecycleLockRetained:
                 proc.stdout.close()
                 proc.stderr.close()
 
-    def test_shared_real_final_acceptance_fails_closed_until_origin_is_wired(self):
+    def test_shared_real_final_acceptance_rejects_raw_statement_and_unsigned_accept(self):
         from trisession.core import Service, DomainError
         with tempfile.TemporaryDirectory() as directory:
             service = Service(Path(directory))
             service.source = 'real'
             service._shared_ledger_test = True
-            for call in (lambda: service._public_acceptor_intent('T-test', None),
-                         lambda: service.accept_task(task_id='T-test')):
+            for call, expected in ((lambda: service._public_acceptor_intent('T-test', None), 'shared_codex_origin_not_ready'),
+                                   (lambda: service.accept_task(task_id='T-test'), 'codex_identity_unverified')):
                 with self.assertRaises(DomainError) as result:
                     call()
-                self.assertEqual(result.exception.code, 'shared_codex_origin_not_ready')
+                self.assertEqual(result.exception.code, expected)
 
     def test_store_cannot_escape_or_reuse_later_lifecycle(self):
         import trisession.lifecycle as lc
