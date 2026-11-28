@@ -483,6 +483,35 @@ with patch('trisession.lifecycle.transition_lifecycle',side_effect=lock), \
         self.assertEqual(getattr(denied.exception, "code", ""), "shared_preflight_unverified")
         self.assertEqual(order, [])
 
+    def test_coordinator_serve_reads_the_protected_phase_stop_file(self):
+        from trisession.cli import App
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory)
+            for shared, phase in ((False, 'bootstrap'), (True, 'shared')):
+                with self.subTest(phase=phase):
+                    dep = {'deployment_id': 'DEP-SIX-TEST-01234567', 'service_sid': 'S-1-5-21-1-2-3-1001',
+                           'allowed_admin_sids': ['S-1-5-18'], 'allowed_mcp_client_sids': [],
+                           'shared_ledger_test': shared}
+                    stop = config / (phase + '.stop')
+                    stop.touch()
+                    service = SimpleNamespace(_load_deployment=lambda: (dep, ''), handle_coordinator_pipe_request=Mock())
+                    app = SimpleNamespace(service=service, args=SimpleNamespace(source='real', pipe_name='fixture'),
+                                          config=config)
+                    server = Mock()
+                    server._thread.is_alive.side_effect = [True, False]
+                    with patch('trisession.admin_auth.AdminPipeServer', return_value=server), \
+                         patch('trisession.admin_auth.grant_coordinator_identity_queries'), \
+                         patch('trisession.lifecycle.register_shutdown_check'), \
+                         patch('scripts.six_host_shared_pilot.preflight_shared_ledger'), \
+                         patch('scripts.six_host_shared_pilot.seed_or_check_shared_ledger'), \
+                         patch('trisession.admin_auth.verify_protected_path', return_value=True) as check, \
+                         patch('trisession.admin_auth._path_access_is_protected', return_value=True):
+                        self.assertEqual(App.cmd_coordinator_serve(app)[1], 0)
+                    check.assert_called_once_with(stop, service_sid=dep['service_sid'], private=True, exact_trust=True)
+                    server.stop.assert_called_once_with()
+                    self.assertEqual(server._thread.is_alive.call_count, 1)
+
     def test_seed_creates_only_unverified_bindings_and_unconfirmed_plan(self):
         from trisession.adapters import build_registry
         with tempfile.TemporaryDirectory() as directory:

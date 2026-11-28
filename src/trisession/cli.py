@@ -1055,17 +1055,9 @@ class App:
             io_timeout_sec=float((dep or {}).get("pipe_io_timeout_sec") or 10.0),
         )
         srv.start()
-        is_six_pilot = (self.args.source == "real" and str(dep.get("deployment_id") or "").startswith("DEP-SIX-TEST-"))
         try:
             while srv._thread and srv._thread.is_alive():
                 srv._thread.join(timeout=0.5)
-                if is_six_pilot:
-                    from .admin_auth import verify_protected_path
-                    phase = "shared" if dep.get("shared_ledger_test") is True else "bootstrap"
-                    stop = self.config / (phase + ".stop")
-                    if stop.exists() and verify_protected_path(stop, service_sid=owner_sid,
-                                                               private=True, exact_trust=True):
-                        break
         except KeyboardInterrupt:
             pass
         finally:
@@ -1146,17 +1138,26 @@ class App:
             owner_sid=owner_sid,
             io_timeout_sec=float((dep or {}).get("pipe_io_timeout_sec") or 10.0),
         )
-        if self.args.source == "real" and str(dep.get("deployment_id") or "").startswith("DEP-SIX-TEST-"):
+        is_six_pilot = self.args.source == "real" and str(dep.get("deployment_id") or "").startswith("DEP-SIX-TEST-")
+        if is_six_pilot:
             from .lifecycle import register_shutdown_check
 
             register_shutdown_check(dep, lambda: (getattr(srv, "_thread", None) is None
                                       or not srv._thread.is_alive())
                                      and not getattr(srv, "_initial_handle", None)
                                      and not getattr(srv, "_stop_event", None))
+        phase = "shared" if dep.get("shared_ledger_test") is True else "bootstrap"
+        stop = self.config / (phase + ".stop") if is_six_pilot else None
         srv.start()
         try:
             while srv._thread and srv._thread.is_alive():
                 srv._thread.join(timeout=0.5)
+                if stop is not None and stop.is_file():
+                    from .admin_auth import _MODIFY_RIGHTS, _path_access_is_protected, verify_protected_path
+
+                    if (verify_protected_path(stop, service_sid=owner_sid, private=True, exact_trust=True)
+                            and _path_access_is_protected(stop, {"S-1-5-18", "S-1-5-32-544"}, _MODIFY_RIGHTS)):
+                        break
         except KeyboardInterrupt:
             pass
         finally:
