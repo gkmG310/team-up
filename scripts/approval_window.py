@@ -175,7 +175,7 @@ def run_window(call) -> int:
                 draft = card["draft"]
                 fields.extend((("任务标题", draft["title"]), ("任务范围", draft["scope"]),
                                ("预授权", "各执行端仅限当前任务的第一次领取和交回。终验另行批准。"),
-                               ("宿主证据", "原会话自动领取和交回须取得宿主完成证明。")))
+                               ("宿主证据", "原会话只有登记证据时，领单或交回会另请人工批准。")))
                 fields.extend((step["participant"], step["task_role"]) for step in draft["plan"])
             body.insert(tk.END, "\n".join(f"{label}  {value}" for label, value in fields))
             for item in card.get("artifacts", []):
@@ -185,8 +185,10 @@ def run_window(call) -> int:
                     body.insert(tk.END, f"  尝试 {item['attempt']}")
                 if item.get("commit"):
                     body.insert(tk.END, f"\n  commit  {item['commit']}")
-                if item.get("approvalMode") == "policy_preauthorized":
-                    body.insert(tk.END, "\n  授权  任务预授权（policy_preauthorized）")
+                mode = {"policy_preauthorized": "任务预授权", "human_confirmed": "人工确认",
+                        "mixed": "任务预授权和人工确认"}.get(item.get("approvalMode"))
+                if mode:
+                    body.insert(tk.END, f"\n  授权  {mode}")
                 if item.get("handback"):
                     body.insert(tk.END, f"\n  交回  {item['handback']}  评审  {item.get('review', '')}")
         body.configure(state=tk.DISABLED)

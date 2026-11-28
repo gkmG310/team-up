@@ -535,6 +535,7 @@ try {
         $installHelper = [IO.File]::ReadAllText(
             (Join-Path $install 'scripts\TeamUpProductionInstall.ps1'), [Text.Encoding]::UTF8)
         . ([scriptblock]::Create($installHelper))
+        Confirm-TeamUpProductionPolicy $private
         New-TeamUpWindowsService 'TeamUpCoordinator' $package 'coordinator' $serviceAccount
         New-TeamUpWindowsService 'TeamUpSigner' $signerPackage 'signer' $signerAccount
         $null = Invoke-TeamUpSc @('start','TeamUpCoordinator')

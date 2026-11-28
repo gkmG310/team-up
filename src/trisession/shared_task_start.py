@@ -11,6 +11,7 @@ import unicodedata
 from .core import DomainError, EXIT_BLOCKED, canonical, digest, parse_timestamp, utcnow
 
 ROLES = ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
+MANUAL_ROLES = ("kimiwork", "kimicode", "antigravity")
 TOOLS = ("trisession_claim_task", "trisession_submit_result")
 DRAFT_ID = re.compile(r"start-[a-f0-9]{32}")
 DRAFT_SECONDS = 600
@@ -34,7 +35,12 @@ def ensure_tables(conn):
                  "revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)))")
     conn.execute("CREATE TABLE IF NOT EXISTS task_policy_uses ("
                  "task_id TEXT NOT NULL, role TEXT NOT NULL, tool TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE, "
+                 "approval_mode TEXT NOT NULL DEFAULT 'policy_preauthorized' "
+                 "CHECK(approval_mode IN ('policy_preauthorized','human_confirmed')), "
                  "PRIMARY KEY(task_id,role,tool))")
+    if "approval_mode" not in {col[1] for col in conn.execute("PRAGMA table_info(task_policy_uses)")}:
+        conn.execute("ALTER TABLE task_policy_uses ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'policy_preauthorized' "
+                     "CHECK(approval_mode IN ('policy_preauthorized','human_confirmed'))")
 
 
 def _denied(code="task_start_scope_denied"):
@@ -222,11 +228,11 @@ def require_policy(conn, service, task_id, role, tool, attempt):
         raise _denied("task_preauthorization_required")
 
 
-def require_use(conn, service, task_id, role, tool, attempt, request_id):
+def require_use(conn, service, task_id, role, tool, attempt, request_id, approval_mode):
     require_policy(conn, service, task_id, role, tool, attempt)
-    row = conn.execute("SELECT request_id FROM task_policy_uses WHERE task_id=? AND role=? AND tool=?",
+    row = conn.execute("SELECT request_id,approval_mode FROM task_policy_uses WHERE task_id=? AND role=? AND tool=?",
                        (task_id, role, tool)).fetchone()
-    if not row or row[0] != request_id:
+    if not row or tuple(row) != (request_id, approval_mode):
         raise _denied("task_preauthorization_required")
 
 
@@ -268,32 +274,29 @@ def advance(service, deployment):
             request = {"op": "shared_pilot_step", "action": action, "task_id": task_id, "payload": payload,
                        "step_id": "-".join(("run", task_id, action, role)) + suffix}
             try:
-                service._execute_shared_pilot_step(request, deployment)
+                return service._execute_shared_pilot_step(request, deployment)
             except DomainError:
                 # An already reserved operation is held by its persisted step state.
-                return
+                return {}
 
         for role in ("codex", *ROLES):
             branch = branches[role]
-            if int(branch["current_attempt"] or 0) != 0:
-                continue
             payload = {"roles": [role]}
             if role != "codex":
                 binding = service.binding(role) or {}
                 if role == "dsh" and not _binding_fresh(binding):
                     epoch = digest([binding.get("generation"), binding.get("verified_at")])[:16]
                     step("verify_binding", role, {"role": role}, "-" + epoch)
-                    return
+                    continue
                 if not _binding_fresh(binding):
                     continue
-                # Automatic drivers must be enrolled before these roles get a worktree.
-                if role in ("kimicode", "antigravity"):
-                    continue
                 payload["isolated_retry"] = {"expected_attempt": 0, "base": deployment["attempt_worktree"]["pilot_base"]}
-                if role == "kimiwork":
+                if role in MANUAL_ROLES:
                     payload["isolated_retry"]["manual_wake"] = True
-            step("dispatch", role, payload)
-            return
+            if int(branch["current_attempt"] or 0) == 0:
+                result = step("dispatch", role, payload)
+                if result.get("code") != "worktree_session_busy":
+                    return
         for role in (*ROLES, "codex"):
             branch = branches[role]
             if branch["review_state"] == "accepted":

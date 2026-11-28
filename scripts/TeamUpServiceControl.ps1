@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('Start','Stop','Status')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Start','Stop','Status','Board')][string]$Action,
     [Parameter(Mandatory)][string]$Root
 )
 $ErrorActionPreference = 'Stop'
@@ -74,7 +74,35 @@ public static class TeamUpServiceStatus {
         throw ('Shutdown or worktree revocation is unverified for ' + $Name)
     }
 }
-if ($Action -eq 'Start') {
+$boardRoot = Join-Path $full 'public\client'
+$boardPython = Join-Path $boardRoot 'runtime\python.exe'
+$boardArgs = '-I -S -B "' + (Join-Path $boardRoot 'window\kimi_board.py') +
+    '" --shared-config-dir "' + (Join-Path $full 'public') + '" --detach-console'
+$desktopSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+function Get-TeamUpBoard {
+    Get-CimInstance Win32_Process -Filter "Name='python.exe' AND SessionId=$desktopSession" |
+        Where-Object { $_.ExecutablePath -ieq $boardPython -and $_.CommandLine -and
+            $_.CommandLine.EndsWith(' ' + $boardArgs, [StringComparison]::OrdinalIgnoreCase) }
+}
+function Start-TeamUpBoard {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($desktopSession -lt 1 -or
+        [Security.Principal.WindowsPrincipal]::new($identity).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Start the read-only board from the ordinary desktop PowerShell.'
+    }
+    if (-not (Get-TeamUpBoard)) {
+        $board = Start-Process -FilePath $boardPython -ArgumentList $boardArgs -WorkingDirectory $boardRoot -WindowStyle Hidden -PassThru
+        try {
+            if ($board.WaitForExit(500)) { throw ('Read-only board exited with code ' + $board.ExitCode) }
+        } finally { $board.Dispose() }
+    }
+    Write-Host 'Kimi read-only board: http://127.0.0.1:8766/'
+}
+if ($Action -eq 'Board') {
+    Start-TeamUpBoard
+    return
+} elseif ($Action -eq 'Start') {
     $startedHere = @()
     try {
         foreach ($unit in $units) {
@@ -98,8 +126,19 @@ if ($Action -eq 'Start') {
         }
         throw
     }
+    try { Start-TeamUpBoard }
+    catch { Write-Warning ('Read-only board launch failed: ' + $_.Exception.Message) }
 } elseif ($Action -eq 'Stop') {
     $failures = @()
+    try {
+        foreach ($board in @(Get-TeamUpBoard)) {
+            $process = Get-Process -Id $board.ProcessId -ErrorAction SilentlyContinue
+            if ($process -and $process.Path -ieq $boardPython -and $process.SessionId -eq $desktopSession -and
+                [Math]::Abs(($process.StartTime - $board.CreationDate).TotalMilliseconds) -le 1) {
+                $process | Stop-Process -ErrorAction Stop
+            }
+        }
+    } catch { $failures += $_.Exception.Message }
     foreach ($name in @('TeamUpSigner','TeamUpCoordinator')) {
         try {
             Set-TeamUpState 'stop' $name 'Stopped'

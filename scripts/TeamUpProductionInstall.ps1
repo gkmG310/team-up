@@ -1,4 +1,15 @@
 # Sourced only by the pinned, elevated shared launcher.
+function Confirm-TeamUpProductionPolicy([string]$PrivateConfig) {
+    $policy = [IO.File]::ReadAllText((Join-Path $PrivateConfig 'deployment.shared.input.json'),
+        [Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($policy.production_mode -isnot [bool] -or -not $policy.production_mode -or
+        $policy.production_task_preauth -isnot [bool] -or -not $policy.production_task_preauth -or
+        $policy.approval_desktop_mode -cne 'same_desktop_high' -or
+        $policy.approval_client_sid -cne $desktopSid) {
+        throw 'Protected production task-start policy is missing or invalid.'
+    }
+}
+
 function Grant-TeamUpServiceLogon([Security.Principal.SecurityIdentifier]$Sid) {
     if (-not ('TeamUpServiceAccountRights' -as [type])) {
         Add-Type -TypeDefinition @'

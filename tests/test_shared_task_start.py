@@ -136,14 +136,31 @@ class SharedTaskStartTests(unittest.TestCase):
         server = Mock()
         server._protected_manual = True
         server.service = self.service
+        server.endpoint_id = "kimiwork"
+        server.expected_conv_digest = "b" * 64
+        server.endpoint = {"host": "kimi-work-desktop", "hostType": "kimiwork"}
         server._check_schema.side_effect = lambda _name, args: args
         self.service._mcp_binding = Mock(return_value={"generation": "1"})
         self.service._mcp_branch = Mock(return_value={"role": "kimiwork"})
+        self.service._manual_runtime_for = Mock()
+        self.service._manual_runtime_for.return_value.matches_attempt.return_value = True
+        self.service._plan_confirmed = Mock(return_value=True)
+        self.service.attempt = Mock(return_value={})
+        self.service._attempt_receipt = Mock(return_value={"receipt_id": "claim"})
+        self.service._claim_matches = Mock(return_value=True)
         queue = self.service._approval_queue
-        with patch.object(queue, "connection"), patch("trisession.approval.snapshot", return_value=("scope", 1)):
+        with patch.object(queue, "connection"), patch("trisession.approval.snapshot", return_value=("scope", 1)), \
+             patch.object(queue, "stored_proof", return_value=None), patch.object(queue, "registration"), \
+             patch("trisession.approval.artifact_summary", return_value=[]), \
+             patch("trisession.shared_task_start.require_policy"), patch.object(queue, "issue") as issue:
             for tool in WRITE_TOOLS:
-                with self.assertRaises(DomainError) as error:
-                    queue.request(server, tool=tool, args={"taskId": "fixture"}, call_id="same-call",
-                                  connection_id="fixture", connection_proof="fixture", hook_evidence="registered")
-                self.assertEqual(error.exception.code, "host_completion_unverified")
-        self.assertEqual(queue.intents, {})
+                args = {"taskId": "fixture", **({"claimReceiptId": "claim"} if tool.endswith("result") else {})}
+                result = queue.request(server, tool=tool, args=args, call_id="registered-" + tool,
+                                       connection_id="fixture", connection_proof="fixture", hook_evidence="registered")
+                intent = queue.intents[result["requestId"]]
+                self.assertEqual(result["state"], "pending")
+                self.assertEqual(intent.card["hostCompletion"], "not_verified")
+                self.assertTrue(intent.task_start_authorized)
+                self.assertFalse(intent.policy_preauthorized)
+                self.assertFalse(intent.human_confirmed)
+            issue.assert_not_called()

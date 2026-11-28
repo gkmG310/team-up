@@ -591,12 +591,13 @@ class ToolServer:
                     from .approval import WRITE_TOOLS, MESSAGE_TOOLS
 
                     if name in WRITE_TOOLS:
-                        if intent.policy_preauthorized:
+                        if intent.task_start_authorized:
                             from .shared_task_start import require_policy
                             require_policy(tx_conn, self.service, req_task, branch_role, name, actual_attempt)
                             if tx_conn.execute(
-                                "INSERT OR IGNORE INTO task_policy_uses VALUES (?,?,?,?)",
-                                (req_task, branch_role, name, intent.request_id),
+                                "INSERT OR IGNORE INTO task_policy_uses(task_id,role,tool,request_id,approval_mode)"
+                                " VALUES (?,?,?,?,?)",
+                                (req_task, branch_role, name, intent.request_id, intent.approval_mode()),
                             ).rowcount != 1:
                                 raise DomainError("task_preauthorization_spent", "该动作的任务预授权已消费")
                         kind = "claim" if name == "trisession_claim_task" else "handback"

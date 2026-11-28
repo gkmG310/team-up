@@ -39,7 +39,7 @@ class ProductionSessionTests(unittest.TestCase):
             self.assertTrue(parsed, error)
             self.assertIsNone(parsed["dsh_windows_session_id"])
             self.assertTrue(parsed["production_mode"])
-            self.assertFalse(parsed["production_task_preauth"])
+            self.assertTrue(parsed["production_task_preauth"])
             for change in ({"dsh_windows_session_id": 42}, {"production_mode": False},
                            {"ledger_instance_id": "LEDGER-SIX-TEST-3a801cb0"},
                            {"state_root": str(location / "six-test-3a801cb0")}):

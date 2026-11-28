@@ -195,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--demo", action="store_true")
     parser.add_argument("--shared-config-dir", type=Path)
+    parser.add_argument("--detach-console", action="store_true")
     args = parser.parse_args(argv)
     shared = args.shared_config_dir is not None
     if shared and (args.demo or args.task):
@@ -211,7 +212,11 @@ def main(argv: list[str] | None = None) -> int:
         state = None if args.demo else WindowState(args.board_url, args.token, args.task, 2, contract="2.2")
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state, args.demo, shared=shared))
     server.daemon_threads = True
-    print(f"Kimi 只读窗: http://127.0.0.1:{server.server_port}/", flush=True)
+    if args.detach_console and shared and os.name == "nt":
+        import ctypes
+        ctypes.windll.kernel32.FreeConsole()
+    else:
+        print(f"Kimi 只读窗: http://127.0.0.1:{server.server_port}/", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

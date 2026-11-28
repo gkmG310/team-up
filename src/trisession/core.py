@@ -4859,17 +4859,17 @@ class Service:
             for tool, receipt_id in (("trisession_claim_task", claim[0]["receipt_id"]),
                                      ("trisession_submit_result", receipt["receipt_id"])):
                 uses = conn.execute(
-                    f"SELECT approval_request_id FROM {alias}.proofs WHERE task_id=? AND attempt_no=? AND binding_generation=? "
+                    f"SELECT approval_request_id,approval_mode FROM {alias}.proofs WHERE task_id=? AND attempt_no=? AND binding_generation=? "
                     "AND lower(conv_digest)=? AND approval_receipt_id=? AND tool_name=? AND used=1 "
-                    "AND approval_mode=? AND length(approval_request_id)>0 AND length(host_call_id)>0",
+                    "AND approval_mode IN (?,?) AND length(approval_request_id)>0 AND length(host_call_id)>0",
                     (task_id, int(attempt["attempt_no"]), str(attempt["binding_generation"]),
                      server.expected_conv_digest, receipt_id, tool,
-                     "policy_preauthorized" if policy else "human_confirmed"),
+                     "human_confirmed", "policy_preauthorized" if policy else "human_confirmed"),
                 ).fetchall()
                 if len(uses) != 1:
                     raise DomainError("branches_not_accepted", "领取或交回缺少独立批准证据", exit_code=EXIT_BLOCKED)
                 if policy:
-                    require_use(conn, self, task_id, role, tool, int(attempt["attempt_no"]), uses[0][0])
+                    require_use(conn, self, task_id, role, tool, int(attempt["attempt_no"]), *uses[0])
             self._assert_pinned_worktree(attempt, receipt)
             workspace, acl, frozen = self._manual_worktree_acl(attempt)
             acl.verify(workspace, writable=False, expected_root=frozen)

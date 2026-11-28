@@ -139,6 +139,7 @@ class Intent:
     durable_link_guard: Any = None
     human_confirmed: bool = False
     policy_preauthorized: bool = False
+    task_start_authorized: bool = False
 
     def approval_mode(self) -> str:
         if self.tool in WRITE_TOOLS:
@@ -200,10 +201,11 @@ class ApprovalQueue:
                 raise denied("message_scope_denied", "消息双方须属于当前冻结尝试")
         with server.service.store.connect() as conn:
             scope, attempt = snapshot(conn, task, role)
-        policy = tool in WRITE_TOOLS and getattr(server.service, "_production_task_preauth", False) is True
+        task_start = tool in WRITE_TOOLS and getattr(server.service, "_production_task_preauth", False) is True
         manual = getattr(server, "_protected_manual", False)
+        policy = task_start and (not manual or hook_evidence == "host_completed")
         if (getattr(server.service, "_production_task_preauth", False) is True and manual
-                and (policy or tool in MESSAGE_TOOLS) and hook_evidence != "host_completed"):
+                and (task_start or tool in MESSAGE_TOOLS) and hook_evidence not in ("host_completed", "registered")):
             raise denied("host_completion_unverified", "自动执行需要可信的宿主调用完成证明")
         if tool in WRITE_TOOLS:
             live = server.service.attempt(task, role, attempt) if attempt > 0 else None
@@ -233,7 +235,7 @@ class ApprovalQueue:
             if stored[3] != tool or stored[4] != sha:
                 raise denied("approval_call_changed", "同一调用编号已绑定不同审批材料")
             if stored[5]:
-                if tool in MESSAGE_TOOLS or policy:
+                if tool in MESSAGE_TOOLS or task_start:
                     verified = self.read_committed_business_receipt(
                         server, request_id=request_id, connection_id=connection_id,
                         connection_proof=connection_proof, generation=generation, task_id=task,
@@ -267,15 +269,17 @@ class ApprovalQueue:
         card["displayedDigest"] = digest(card)
         intent = Intent(request_id, call_id, server, connection_id, connection_proof,
                         tool, args, role, scope, card, now + PENDING_SECONDS, now, self.registration(server))
-        if policy:
+        if task_start:
             from .shared_task_start import require_policy
             with server.service.store.connect() as conn:
                 require_policy(conn, server.service, task, role, tool, attempt)
                 if conn.execute("SELECT 1 FROM task_policy_uses WHERE task_id=? AND role=? AND tool=?",
                                 (task, role, tool)).fetchone():
                     raise denied("task_preauthorization_spent", "同一分支已消费该动作的预授权")
-            intent.policy_preauthorized = True
-            intent.state = "approved"
+            intent.task_start_authorized = True
+            if policy:
+                intent.policy_preauthorized = True
+                intent.state = "approved"
         self.intents[request_id] = intent
         if policy and not manual:
             self.issue(intent)
@@ -386,9 +390,9 @@ class ApprovalQueue:
             kind = "claim" if tool == "trisession_claim_task" else "handback"
             if len(proof) != 1 or not proof[0][0]:
                 raise denied("approval_receipt_unverified", "已消费审批缺少唯一业务回执")
-            if proof[0][1] == "policy_preauthorized":
-                from .shared_task_start import require_use
-                require_use(conn, service, task_id, current[0][0], tool, attempt, request_id)
+            from .shared_task_start import has_policy, require_use
+            if proof[0][1] == "policy_preauthorized" or has_policy(conn, task_id):
+                require_use(conn, service, task_id, current[0][0], tool, attempt, request_id, proof[0][1])
             receipt = conn.execute(
                 "SELECT r.receipt_id,r.refs,r.content_sha256,a.worktree_json,a.state,a.write_state "
                 "FROM receipts r JOIN attempts a ON a.task_id=r.task_id AND a.role=r.role "
@@ -545,7 +549,8 @@ class ApprovalQueue:
     def issue(self, intent: Intent) -> None:
         server, card = intent.server, intent.card
         if (intent.tool in WRITE_TOOLS and (intent.state != "approved"
-                or (intent.policy_preauthorized and intent.human_confirmed))):
+                or (intent.policy_preauthorized and intent.human_confirmed)
+                or (intent.task_start_authorized and not (intent.policy_preauthorized or intent.human_confirmed)))):
             raise denied("approval_decision_required", "尚未确认该操作的授权")
         if intent.tool in MESSAGE_TOOLS and getattr(server, "_protected_manual", False):
             if intent.state != "approved" or (card.get("hostCompletion") == "not_verified" and not intent.human_confirmed):
@@ -562,7 +567,7 @@ class ApprovalQueue:
                 raise denied("proof_store_invalid", "证明库必须使用 DELETE 日志")
             conn.execute("UPDATE call_proofs.proofs SET used=used WHERE 0")
             self.assert_snapshot(conn, intent)
-            if intent.policy_preauthorized:
+            if intent.task_start_authorized:
                 from .shared_task_start import require_policy
                 require_policy(conn, server.service, card["taskId"], intent.role, intent.tool, card["attempt"])
             now = time.time()
