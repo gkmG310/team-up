@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -1166,6 +1167,7 @@ class App:
 
             advance_tasks = advance
         srv.start()
+        last_advance_error = None
         try:
             if service_control is not None:
                 service_control[1]()
@@ -1174,7 +1176,15 @@ class App:
                 if service_control is not None and service_control[0].is_set():
                     break
                 if advance_tasks is not None and srv._thread.is_alive():
-                    advance_tasks(self.service, dep)
+                    try:
+                        advance_tasks(self.service, dep)
+                    except (DomainError, OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+                        error_type = type(exc).__name__
+                        if error_type != last_advance_error:
+                            print(f"Production task advancement failed ({error_type}).", file=sys.stderr)
+                        last_advance_error = error_type
+                    else:
+                        last_advance_error = None
                 if stop is not None and stop.is_file():
                     from .admin_auth import _MODIFY_RIGHTS, _path_access_is_protected, verify_protected_path
 

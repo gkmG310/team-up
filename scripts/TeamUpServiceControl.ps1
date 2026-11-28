@@ -91,13 +91,27 @@ function Start-TeamUpBoard {
             [Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'Start the read-only board from the ordinary desktop PowerShell.'
     }
-    if (-not (Get-TeamUpBoard)) {
+    $existing = @(Get-TeamUpBoard)
+    if ($existing.Count -gt 1) { throw 'Multiple Team up boards are running.' }
+    if ($existing.Count -eq 1) {
+        $board = [Diagnostics.Process]::GetProcessById($existing[0].ProcessId)
+    } else {
         $board = Start-Process -FilePath $boardPython -ArgumentList $boardArgs -WorkingDirectory $boardRoot -WindowStyle Hidden -PassThru
-        try {
-            if ($board.WaitForExit(500)) { throw ('Read-only board exited with code ' + $board.ExitCode) }
-        } finally { $board.Dispose() }
     }
-    Write-Host 'Kimi read-only board: http://127.0.0.1:8766/'
+    try {
+        $netstat = Join-Path $env:SystemRoot 'System32\netstat.exe'
+        $listener = '^\s*TCP\s+127\.0\.0\.1:8766\s+0\.0\.0\.0:0\s+\S+\s+' + $board.Id + '\s*$'
+        $ready = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            if ($board.HasExited) { throw ('Read-only board exited with code ' + $board.ExitCode) }
+            if ((& $netstat -ano -p TCP | Where-Object { $_ -match $listener }) -and -not $board.HasExited) {
+                Write-Host 'Kimi read-only board: http://127.0.0.1:8766/'
+                return
+            }
+            Start-Sleep -Milliseconds 100
+        } while ($ready.ElapsedMilliseconds -lt 3000)
+        throw 'Read-only board did not listen on 127.0.0.1:8766 within 3 seconds.'
+    } finally { $board.Dispose() }
 }
 if ($Action -eq 'Board') {
     Start-TeamUpBoard

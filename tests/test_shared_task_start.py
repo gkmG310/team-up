@@ -1,5 +1,7 @@
 """SQLite start transaction tests. Windows caller tokens are synthetic."""
 from dataclasses import replace
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -64,6 +66,63 @@ class SharedTaskStartTests(unittest.TestCase):
             {"op": "approval_decide", "request_id": card["requestId"],
              "displayed_digest": card["displayedDigest"], "decision": decision, **change}, token or self.high)
 
+    def test_propose_cli_accepts_powershell_bom_and_normalizes_hex_id(self):
+        from scripts import approval_window
+
+        proposal = {key: value for key, value in self.draft.items() if key != "op"}
+        proposal["request_id"] = "start-" + "C" * 32
+        draft_file = self.service.root / "draft.json"
+        draft_file.write_bytes(json.dumps(proposal).encode("utf-8-sig"))
+        descriptor = {"coordinator_pipe": "fixture", "pipe_io_timeout_sec": 1,
+                      "service_sid": self.sid, "service_sid_mode": "token_user"}
+        with patch("sys.argv", ["approval_window.py", "--config-dir", str(self.service.root),
+                                "propose", str(draft_file)]), \
+             patch.object(approval_window, "load_coordinator_client", return_value=descriptor), \
+             patch.object(approval_window, "call_admin_pipe",
+                          side_effect=lambda _pipe, request, **_: self.service.handle_coordinator_pipe_request(
+                              request, self.medium)), \
+             patch("builtins.print") as output:
+            self.assertEqual(approval_window.main(), 0)
+        self.assertEqual(json.loads(output.call_args.args[0])["requestId"], self.draft["request_id"])
+        self.assertEqual(self.propose()["state"], "pending")
+        with self.service.store.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM shared_task_drafts").fetchone()[0], 1)
+
+    def test_high_can_issue_taskless_manual_challenge_and_renew_only_after_expiry(self):
+        issuer = self.deployment["trusted_issuers"]["shared-setup"]
+        issuer["fingerprint_sha256"] = hashlib.sha256(issuer["key_material"].encode()).hexdigest()
+        with self.service.store.connect() as conn:
+            conn.execute("INSERT INTO bindings(role,generation,transport,revoked_at,harness,host,session_id,verified) "
+                         "VALUES ('kimiwork','1','mcp-claim','','kimiwork','kimi-work-desktop','manual-fixture','0')")
+        request = {"op": "shared_pilot_step", "step_id": "bind-first", "task_id": "",
+                   "action": "issue_binding_challenge", "payload": {"role": "kimiwork"}}
+        self.assertFalse(self.service.handle_coordinator_pipe_request(request, self.medium)["ok"])
+        initial = self.service.handle_coordinator_pipe_request(request, self.high)
+        self.assertTrue(initial["ok"], initial)
+        self.assertRegex(initial["result"]["challenge"], r"^[a-f0-9]{64}$")
+        self.assertEqual(self.service.store.rows("tasks"), [])
+        renew = {**request, "step_id": "bind-renew"}
+        self.assertEqual(self.service.handle_coordinator_pipe_request(renew, self.high)["code"],
+                         "binding_challenge_active")
+        with self.service.store.connect() as conn:
+            conn.execute("UPDATE bindings SET verified='1', verified_at=? WHERE role='kimiwork'", (start.utcnow(),))
+            conn.execute("UPDATE shared_binding_challenges SET expires_at=0")
+        self.assertEqual(self.service.handle_coordinator_pipe_request(renew, self.high)["code"],
+                         "binding_already_verified")
+        with self.service.store.connect() as conn:
+            conn.execute("UPDATE bindings SET verified_at='2020-01-01T00:00:00Z' WHERE role='kimiwork'")
+        original_rows = self.service.store.rows
+        with patch.object(self.service.store, "rows") as rows:
+            rows.side_effect = lambda table, **kw: (
+                [{"write_state": "writing", "stop_state": "", "children_stop_state": ""}]
+                if table == "attempts" and kw == {"role": "kimiwork"} else original_rows(table, **kw))
+            self.assertEqual(self.service.handle_coordinator_pipe_request(renew, self.high)["code"],
+                             "binding_challenge_write_locked")
+        refreshed = self.service.handle_coordinator_pipe_request(renew, self.high)
+        self.assertTrue(refreshed["ok"], refreshed)
+        self.assertNotEqual(refreshed["result"]["challenge"], initial["result"]["challenge"])
+        self.assertEqual(self.service.binding("kimiwork")["generation"], "1")
+
     def test_medium_can_only_stage_and_high_approval_commits_once(self):
         pending = self.propose()
         self.assertEqual(pending["state"], "pending")
@@ -124,6 +183,19 @@ class SharedTaskStartTests(unittest.TestCase):
             step.reset_mock()
             start.advance(self.service, self.deployment)
             step.assert_not_called()
+
+    def test_scheduler_continues_after_one_role_fails_before_dispatch_reservation(self):
+        self.assertTrue(self.propose()["ok"])
+        self.assertEqual(self.decide(self.card())["state"], "committed")
+        self.deployment["attempt_worktree"] = {"pilot_base": "a" * 40}
+        binding = {"verified": "1", "verified_at": start.utcnow()}
+        with patch.object(self.service, "binding", return_value=binding), \
+             patch.object(self.service, "_execute_shared_pilot_step",
+                          side_effect=({"ok": False, "code": "worktree_session_busy"},
+                                       OSError("host unavailable"), {"ok": True, "state": "committed"})) as step:
+            start.advance(self.service, self.deployment)
+        self.assertEqual([call.args[0]["payload"]["roles"] for call in step.call_args_list],
+                         [["codex"], ["dsh"], ["opencode"]])
 
     def test_policy_mode_does_not_claim_human_confirmation(self):
         for tool in WRITE_TOOLS:

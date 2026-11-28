@@ -13,7 +13,7 @@ from .core import DomainError, EXIT_BLOCKED, canonical, digest, parse_timestamp,
 ROLES = ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
 MANUAL_ROLES = ("kimiwork", "kimicode", "antigravity")
 TOOLS = ("trisession_claim_task", "trisession_submit_result")
-DRAFT_ID = re.compile(r"start-[a-f0-9]{32}")
+DRAFT_ID = re.compile(r"start-[A-Fa-f0-9]{32}")
 DRAFT_SECONDS = 600
 
 
@@ -78,7 +78,8 @@ def propose(service, deployment, request, session):
     summary = {"title": title, "scope": scope, "plan": plan}
     now = time.time()
     args_sha = digest(summary)
-    card = {"requestId": request["request_id"], "taskId": request["request_id"], "tool": "start_task",
+    request_id = request["request_id"].lower()
+    card = {"requestId": request_id, "taskId": request_id, "tool": "start_task",
             "host": "Team up", "sessionDigest": digest(["desktop", session]), "attempt": 0,
             "bindingGeneration": str(binding["generation"]), "controlGeneration": generation,
             "deploymentId": deployment["deployment_id"], "ledgerId": deployment["ledger_instance_id"],
@@ -245,6 +246,11 @@ def advance(service, deployment):
     """Advance at most one step from the High-approved plan."""
     if not enabled(service, deployment) or service._current_desktop_session() is None:
         return
+
+    def blocked_step(conn, task_id):
+        return conn.execute("SELECT 1 FROM shared_pilot_steps WHERE task_id=? AND state<>'committed' "
+                            "AND action IN ('dispatch','review','codex_handback') LIMIT 1", (task_id,)).fetchone()
+
     with service.store.lock(), service.op_lock:
         live, _ = service._load_deployment()
         if live != deployment or service._current_desktop_session() is None:
@@ -262,9 +268,7 @@ def advance(service, deployment):
                 _require_approved_plan(conn, service, deployment, task_id)
             except DomainError:
                 return
-            blocked = conn.execute("SELECT 1 FROM shared_pilot_steps WHERE task_id=? AND state<>'committed' "
-                                   "AND action IN ('dispatch','review','codex_handback') LIMIT 1", (task_id,)).fetchone()
-            if blocked:
+            if blocked_step(conn, task_id):
                 return
         branches = {branch["role"]: branch for branch in service.store.rows("branches", task_id=task_id)}
         if set(branches) != {"codex", *ROLES} or any(service.branch_pause_reason(branch) for branch in branches.values()):
@@ -275,7 +279,7 @@ def advance(service, deployment):
                        "step_id": "-".join(("run", task_id, action, role)) + suffix}
             try:
                 return service._execute_shared_pilot_step(request, deployment)
-            except DomainError:
+            except (DomainError, OSError):
                 # An already reserved operation is held by its persisted step state.
                 return {}
 
@@ -295,8 +299,11 @@ def advance(service, deployment):
                     payload["isolated_retry"]["manual_wake"] = True
             if int(branch["current_attempt"] or 0) == 0:
                 result = step("dispatch", role, payload)
-                if result.get("code") != "worktree_session_busy":
+                if result.get("ok") or result.get("state") in ("unknown", "rejected"):
                     return
+                with service.store.connect() as conn:
+                    if blocked_step(conn, task_id):
+                        return
         for role in (*ROLES, "codex"):
             branch = branches[role]
             if branch["review_state"] == "accepted":

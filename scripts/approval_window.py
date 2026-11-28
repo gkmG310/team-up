@@ -7,8 +7,10 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
+from uuid import uuid4
 
 INSTALL_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALL_ROOT / "src"))
@@ -35,7 +37,7 @@ def main() -> int:
         print("缺少受保护的协调器连接描述", file=sys.stderr)
         return 2
 
-    def call(op: str, **values: str):
+    def call(op: str, **values):
         return call_admin_pipe(
             descriptor["coordinator_pipe"], {"op": op, **values},
             timeout_sec=min(3.0, descriptor["pipe_io_timeout_sec"]),
@@ -51,7 +53,7 @@ def main() -> int:
         return 0 if result.get("ok") else 2
     if args.command == "propose":
         with args.draft.open("rb") as stream:
-            draft = json.loads(stream.read(65537))
+            draft = json.loads(stream.read(65537).decode("utf-8-sig"))
         if not isinstance(draft, dict) or set(draft) != {"request_id", "title", "scope", "plan"}:
             raise ValueError("任务草案字段不符")
         result = call("propose_task", **draft)
@@ -70,7 +72,8 @@ def main() -> int:
     if args.detach_console and os.name == "nt":
         import ctypes
         ctypes.windll.kernel32.FreeConsole()
-    return run_window(call)
+    return run_window(call, manual_binding=args.same_desktop_high
+                      and descriptor.get("deployment_id", "").startswith("DEP-SIX-PROD-"))
 
 
 class MouseApproval:
@@ -118,7 +121,7 @@ def validated_pending_cards(result, *, now=None):
     return cards
 
 
-def run_window(call) -> int:
+def run_window(call, *, manual_binding=False) -> int:
     import tkinter as tk
     from tkinter import ttk
 
@@ -145,6 +148,9 @@ def run_window(call) -> int:
     actions.pack(fill=tk.X, pady=(8, 0))
     mouse = MouseApproval()
     displayed_key = None
+    challenge_text = ""
+    challenge_expires = 0
+    copy = None
 
     def selected():
         indices = entries.curselection()
@@ -154,6 +160,7 @@ def run_window(call) -> int:
         nonlocal displayed_key
         card = selected()
         displayed_key = (card["requestId"], card["displayedDigest"]) if card else None
+        show_challenge = card is None and challenge_text and challenge_expires > time.time()
         body.configure(state=tk.NORMAL)
         body.delete("1.0", tk.END)
         if card:
@@ -191,7 +198,11 @@ def run_window(call) -> int:
                     body.insert(tk.END, f"\n  授权  {mode}")
                 if item.get("handback"):
                     body.insert(tk.END, f"\n  交回  {item['handback']}  评审  {item.get('review', '')}")
+        elif show_challenge:
+            body.insert(tk.END, challenge_text)
         body.configure(state=tk.DISABLED)
+        if copy is not None:
+            copy.configure(state=tk.NORMAL if show_challenge else tk.DISABLED)
         reject.configure(state=tk.NORMAL if card else tk.DISABLED)
         approve.configure(relief="raised" if card else "flat",
                           foreground="#15252b" if card else "#6b7377")
@@ -203,6 +214,8 @@ def run_window(call) -> int:
                 updated = validated_pending_cards(result)
                 status.set(f"待确认 {len(updated)} 项")
                 if updated == cards:
+                    if challenge_text and challenge_expires <= time.time() and selected() is None:
+                        show()
                     return
                 previous = selected()
                 previous_key = (previous['requestId'], previous['displayedDigest']) if previous else None
@@ -261,6 +274,45 @@ def run_window(call) -> int:
     approve = tk.Label(actions, text="批准本次", padx=16, pady=6,
                        borderwidth=1, takefocus=False, highlightthickness=0)
     approve.pack(side=tk.RIGHT)
+
+    if manual_binding:
+        def issue_binding_challenge(role, name):
+            nonlocal challenge_text, challenge_expires
+            mouse.cancel()
+            entries.selection_clear(0, tk.END)
+            try:
+                reply = call("shared_pilot_step", step_id="bind-" + uuid4().hex, task_id="",
+                             action="issue_binding_challenge", payload={"role": role})
+                result = reply.get("result") or {}
+                value, expires = result.get("challenge"), result.get("expiresAt")
+                if (reply.get("ok") is True and reply.get("state") == "committed"
+                        and result.get("action") == "issue_binding_challenge" and result.get("role") == role
+                        and isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                        and type(expires) in (int, float) and math.isfinite(expires) and time.time() < expires):
+                    challenge_text = json.dumps({"teamup_binding_challenge": value}, separators=(",", ":"))
+                    challenge_expires = expires
+                    feedback.set(f"{name} · 请在已登记的原会话调用一次 trisession_list_tasks")
+                else:
+                    reason = {"binding_already_verified": "绑定仍有效", "binding_challenge_active": "已有未过期的挑战",
+                              "binding_challenge_write_locked": "仍有写入尝试，暂不能续验"}.get(
+                                  reply.get("code"), "未能签发挑战")
+                    feedback.set(f"{name} · {reason}")
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+                feedback.set("无法验证或连接协调器")
+            show()
+
+        def copy_challenge():
+            if selected() is None and challenge_text and challenge_expires > time.time():
+                app.clipboard_clear()
+                app.clipboard_append(challenge_text)
+
+        binding_controls = ttk.LabelFrame(frame, text="绑定手动端")
+        binding_controls.pack(fill=tk.X, before=actions)
+        for role, name in (("kimiwork", "Kimi Work"), ("kimicode", "Kimi Code"), ("antigravity", "Antigravity")):
+            ttk.Button(binding_controls, text=name,
+                       command=lambda r=role, n=name: issue_binding_challenge(r, n)).pack(side=tk.LEFT)
+        copy = ttk.Button(binding_controls, text="复制参数", command=copy_challenge, state=tk.DISABLED)
+        copy.pack(side=tk.RIGHT)
 
     def card_key():
         card = selected()

@@ -762,13 +762,9 @@ def build_shared_snapshot(service: Service) -> dict[str, Any]:
         agent["assignment"].update(sessionKey=role,
                                    writeScope="scope:merge" if role == "codex" else "scope:branch")
     snapshot["pilot"]["sessions"] = dict(SHARED_ROLE_NAMES)
-    for exception in snapshot["exceptions"]:
-        stop = exception["stop"]
-        if stop["state"] != "confirmed":
-            continue
-        # Stop evidence can carry host-authored subtask fields. The board shows
-        # the verified state. Full evidence stays in the protected coordinator.
-        exception["stop"] = {"state": "confirmed"}
+    # The vendor panel cannot display a confirmed stop without its private evidence.
+    snapshot["exceptions"] = [item for item in snapshot["exceptions"]
+                              if item["stop"]["state"] != "confirmed"]
     return publicize_snapshot(snapshot)
 
 

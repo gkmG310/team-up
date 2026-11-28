@@ -608,7 +608,7 @@ class Service:
         self._medium_dsh_session = None
         self._production_mode = False
         self._production_task_preauth = False
-        self._desktop_anchor: tuple[int, float] | None = None
+        self._desktop_anchor: int | None = None
         self._approval_queue = None
         self._kimiwork_runtime = None
         self._manual_runtimes = {}
@@ -2404,6 +2404,7 @@ class Service:
             return {'ok': False, 'code': 'approval_bad_request'}
         action, task_id, step_id = req.get('action'), req.get('task_id'), req.get('step_id')
         payload = json.loads(canonical(req['payload']))
+        production_challenge = self._production_mode and action == 'issue_binding_challenge'
         if isinstance(step_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,96}', step_id):
             with self.store.connect() as conn:
                 table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_pilot_steps'").fetchone()
@@ -2475,9 +2476,10 @@ class Service:
                     return {'ok': False, 'code': 'shared_task_mismatch'}
                 self._require_six_host_plan(self.plan(tasks[0]['task_id']))
                 return {'ok': True, 'taskId': tasks[0]['task_id']}
-            if len(tasks) != 1 or tasks[0].get('task_id') != task_id or tasks[0].get('source') != 'real':
-                return {'ok': False, 'code': 'shared_task_mismatch'}
-            self._require_six_host_plan(self.plan(task_id))
+            if not (production_challenge and task_id == ''):
+                if len(tasks) != 1 or tasks[0].get('task_id') != task_id or tasks[0].get('source') != 'real':
+                    return {'ok': False, 'code': 'shared_task_mismatch'}
+                self._require_six_host_plan(self.plan(task_id))
             if action == 'task_status':
                 branches = []
                 for branch in self.store.rows('branches', task_id=task_id):
@@ -2551,12 +2553,57 @@ class Service:
             if (not isinstance(secret, str) or not secret or
                     hashlib.sha256(secret.encode()).hexdigest() != issuer.get('fingerprint_sha256')):
                 return {'ok': False, 'code': 'approval_unavailable'}
+            if action == 'issue_binding_challenge':
+                target = self.binding(payload['role']) or {}
+                verified = target.get('verified')
+                checked = parse_timestamp(str(target.get('verified_at') or ''))
+                attempts = self.store.rows('attempts', role=payload['role'])
+                if (not target.get('generation') or target.get('revoked_at')
+                        or verified not in (('0', '1') if production_challenge else ('0',))):
+                    return {'ok': False, 'code': 'mcp_binding_unverified'}
+                if production_challenge:
+                    if any(a['write_state'] == 'writing' and
+                           (a['stop_state'], a['children_stop_state']) != ('confirmed', 'confirmed') for a in attempts):
+                        return {'ok': False, 'code': 'binding_challenge_write_locked'}
+                    if verified == '1' and checked and datetime.now(timezone.utc) - checked <= timedelta(hours=24):
+                        return {'ok': False, 'code': 'binding_already_verified'}
+                elif attempts or any(int(b.get('current_attempt') or 0)
+                                     for b in self.store.rows('branches', session_key=payload['role'])):
+                    return {'ok': False, 'code': 'mcp_binding_unverified'}
             try:
                 with self.store.connect() as conn:
                     conn.execute('BEGIN IMMEDIATE')
                     self._ensure_control_tables(conn)
                     record = steps.begin(conn, step_id=step_id, task_id=task_id, action=action, args=payload)
-                    conn.execute('COMMIT')
+                    if action != 'issue_binding_challenge':
+                        conn.execute('COMMIT')
+                    elif not record['new']:
+                        return {'ok': record['state'] == 'committed', 'state': record['state'],
+                                'stepId': step_id, 'result': record['result']}
+                    else:
+                        import secrets
+
+                        role = payload['role']
+                        challenge = secrets.token_hex(32)
+                        now = time.time()
+                        safe = {'ok': True, 'taskId': task_id, 'action': action, 'role': role,
+                                'challenge': challenge, 'expiresAt': now + 600}
+                        conn.execute('CREATE TABLE IF NOT EXISTS shared_binding_challenges ('
+                                     'role TEXT PRIMARY KEY, deployment_id TEXT NOT NULL, ledger_id TEXT NOT NULL, '
+                                     'generation TEXT NOT NULL, challenge_sha TEXT NOT NULL, expires_at REAL NOT NULL, '
+                                     'call_id TEXT NOT NULL, signed_json TEXT NOT NULL, used INTEGER NOT NULL)')
+                        previous = conn.execute('SELECT expires_at,used FROM shared_binding_challenges WHERE role=?',
+                                                (role,)).fetchone()
+                        if previous and (previous[0] > now or (previous[1] and not production_challenge)):
+                            return {'ok': False, 'code': 'binding_challenge_active'}
+                        conn.execute('DELETE FROM shared_binding_challenges WHERE role=?', (role,))
+                        conn.execute('INSERT INTO shared_binding_challenges VALUES(?,?,?,?,?,?,?,?,?)',
+                                     (role, deployment['deployment_id'], deployment['ledger_instance_id'],
+                                      str(target['generation']), hashlib.sha256(challenge.encode('ascii')).hexdigest(),
+                                      safe['expiresAt'], '', '', 0))
+                        steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'], state='committed', result=safe)
+                        conn.execute('COMMIT')
+                        return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
             except ValueError as exc:
                 return {'ok': False, 'code': 'step_args_changed' if str(exc) == 'step_args_changed' else 'approval_bad_request'}
             except PermissionError:
@@ -2585,37 +2632,6 @@ class Service:
                 register_connection(server, connection_id=payload['connection_id'],
                                     credential_sha=payload['credential_sha'], _shared_preflight=action == 'register_opencode',
                                     _after_insert=finish_registration)
-                return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
-            if action == 'issue_binding_challenge':
-                import secrets
-                role = payload['role']
-                target = self.binding(role) or {}
-                allowed_verification = ('0', '1') if self._production_mode else ('0',)
-                if (str(target.get('verified') or '') not in allowed_verification or target.get('revoked_at')
-                        or (not self._production_mode and (self.store.rows('attempts', role=role)
-                            or any(int(b.get('current_attempt') or 0)
-                                   for b in self.store.rows('branches', session_key=role))))):
-                    return {'ok': False, 'state': 'unknown', 'stepId': step_id}
-                challenge = secrets.token_hex(32)
-                expires = time.time() + 600
-                safe = {'ok': True, 'taskId': task_id, 'action': action, 'role': role,
-                        'challenge': challenge, 'expiresAt': expires}
-                with self.store.connect() as conn:
-                    conn.execute('BEGIN IMMEDIATE')
-                    conn.execute('CREATE TABLE IF NOT EXISTS shared_binding_challenges ('
-                                 'role TEXT PRIMARY KEY, deployment_id TEXT NOT NULL, ledger_id TEXT NOT NULL, '
-                                 'generation TEXT NOT NULL, challenge_sha TEXT NOT NULL, expires_at REAL NOT NULL, '
-                                 'call_id TEXT NOT NULL, signed_json TEXT NOT NULL, used INTEGER NOT NULL)')
-                    previous = conn.execute('SELECT expires_at,used FROM shared_binding_challenges WHERE role=?', (role,)).fetchone()
-                    if previous and (previous[0] > time.time() or (previous[1] and not self._production_mode)):
-                        raise DomainError('binding_challenge_active', '已有有效的会话核验挑战', exit_code=EXIT_BLOCKED)
-                    conn.execute('DELETE FROM shared_binding_challenges WHERE role=?', (role,))
-                    conn.execute('INSERT INTO shared_binding_challenges VALUES(?,?,?,?,?,?,?,?,?)',
-                                 (role, deployment['deployment_id'], deployment['ledger_instance_id'],
-                                  str(target['generation']), hashlib.sha256(challenge.encode('ascii')).hexdigest(),
-                                  expires, '', '', 0))
-                    steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'], state='committed', result=safe)
-                    conn.execute('COMMIT')
                 return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
             binding_generation = str((self.binding('codex') or {}).get('generation') or '0')
             grant = sign_operation_grant(secret=secret, issuer_id='shared-setup', role='codex', action=action,
@@ -2699,8 +2715,9 @@ class Service:
         from .admin_auth import active_console_session_id
 
         anchor = self._desktop_anchor
-        if anchor and time.monotonic() < anchor[1] and active_console_session_id() == anchor[0]:
-            return anchor[0]
+        if anchor and active_console_session_id() == anchor:
+            return anchor
+        self._desktop_anchor = None
         return None
 
     def _handle_approval(self, op: str, req: dict[str, Any], caller: Any) -> dict[str, Any]:
@@ -2764,7 +2781,7 @@ class Service:
                                 if starts_enabled:
                                     result['requests'].extend(shared_task_start.pending(conn, desktop_session))
                         if production and result.get("ok") is True:
-                            self._desktop_anchor = (desktop_session, time.monotonic() + 20)
+                            self._desktop_anchor = desktop_session
                         return result
                     if req["request_id"].startswith("start-"):
                         if not starts_enabled:
@@ -2839,6 +2856,7 @@ class Service:
             return {"ok": False, "code": "approval_storage_unavailable", "error": "审批材料或受保护存储不可用"}
 
     def _shared_board_snapshot(self, req: dict[str, Any], caller_token: Any) -> dict[str, Any]:
+        from .admin_auth import active_console_session_id
         from .approval import require_medium_dsh
         from .kimi_contract import to_kimi_2_2
         from .snapshot import build_shared_snapshot
@@ -2848,7 +2866,8 @@ class Service:
         if set(req) != {"op", "deployment_id"} or req["op"] != "board_snapshot":
             return {"ok": False, "code": "board_bad_request"}
         try:
-            require_medium_dsh(caller_token, self._medium_dsh_sid, self._current_desktop_session(), no_ui_access=True)
+            session = active_console_session_id() if self._production_mode else self._current_desktop_session()
+            require_medium_dsh(caller_token, self._medium_dsh_sid, session, no_ui_access=True)
         except DomainError:
             return {"ok": False, "code": "board_identity_denied"}
         try:

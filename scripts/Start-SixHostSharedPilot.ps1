@@ -371,6 +371,14 @@ if ($desktopSession -lt 1 -or -not ([Security.Principal.WindowsPrincipal]::new($
         [Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run once as the original elevated interactive desktop user.'
 }
+if ($InstallProduction) {
+    $scheduler = New-Object -ComObject 'Schedule.Service'
+    $scheduler.Connect()
+    if ((Get-Service | Where-Object { $_.Name -in @('TeamUpCoordinator', 'TeamUpSigner') }) -or
+        ($scheduler.GetFolder('\').GetTasks(1) | Where-Object { $_.Name -eq 'TeamUpApproval' })) {
+        throw 'Production installation already exists (TeamUpCoordinator, TeamUpSigner or TeamUpApproval).'
+    }
+}
 if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $prep) -or
     (Get-LocalUser -Name $serviceName -ErrorAction SilentlyContinue) -or
     (Get-LocalUser -Name $signerName -ErrorAction SilentlyContinue) -or

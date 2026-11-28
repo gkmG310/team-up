@@ -35,7 +35,8 @@ def begin(conn: sqlite3.Connection, *, step_id: str, task_id: str, action: str, 
     if not conn.in_transaction or conn.execute('PRAGMA query_only').fetchone()[0]:
         raise ValueError('shared step requires a write transaction')
     if (not isinstance(step_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}', step_id)
-            or not isinstance(task_id, str) or not 0 < len(task_id) <= 128
+            or not isinstance(task_id, str) or len(task_id) > 128
+            or (not task_id and action != 'issue_binding_challenge')
             or action not in ('confirm_plan', 'dispatch', 'review', 'codex_handback', 'verify_binding', 'register_opencode', 'register_dsh', 'issue_binding_challenge')
             or not isinstance(args, dict)):
         raise ValueError('invalid shared step')

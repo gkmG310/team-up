@@ -50,7 +50,7 @@ class ProductionSessionTests(unittest.TestCase):
             self.assertNotIn("production_task_preauth", bootstrap)
             self.assertEqual(bootstrap["ledger_instance_id"], config["ledger_instance_id"])
 
-    def test_only_high_poll_anchors_the_active_desktop_and_expiry_revokes_medium(self):
+    def test_high_poll_anchors_until_the_physical_console_changes(self):
         with tempfile.TemporaryDirectory() as raw:
             service = Service(Path(raw))
             sid = "S-1-5-21-100-100-100-500"
@@ -78,12 +78,17 @@ class ProductionSessionTests(unittest.TestCase):
                 self.assertIsNone(service._current_desktop_session())
                 self.assertTrue(service._handle_approval("approval_pending", request, high)["ok"])
                 require_medium_dsh(medium, sid, service._current_desktop_session(), no_ui_access=True)
+                clock.return_value = 121
+                self.assertEqual(service._current_desktop_session(), 5)
                 console.return_value = 6
                 self.assertIsNone(service._current_desktop_session())
+                console.return_value = 5
+                self.assertIsNone(service._current_desktop_session())
+                console.return_value = 6
                 self.assertTrue(service._handle_approval("approval_pending", request, replace(high, session_id=6))["ok"])
                 with self.assertRaises(DomainError):
                     require_medium_dsh(medium, sid, service._current_desktop_session(), no_ui_access=True)
-                clock.return_value = 121
+                console.return_value = None
                 self.assertIsNone(service._current_desktop_session())
 
     def test_signer_skips_rejected_or_expired_cards_and_reads_committed_state(self):

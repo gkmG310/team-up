@@ -26,6 +26,33 @@ def load_window():
 
 
 class SharedBoardTests(unittest.TestCase):
+    def test_production_board_uses_active_console_without_a_high_window(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            service = Service(root)
+            (root / "synthetic").rename(root / "real")
+            service.source = "real"
+            service._coordinator_service = service._shared_ledger_test = service._production_mode = True
+            service._medium_dsh_sid = "S-1-5-21-100-100-100-500"
+            service._approval_deployment_matches = Mock(return_value=True)
+            service._load_deployment = Mock(return_value=({"deployment_id": "DEP-SIX-PROD-01234567"}, ""))
+            service.store._lifecycle_guard = Mock(return_value=True)
+            token = AdminTokenContext(service._medium_dsh_sid, False, False, "Medium",
+                                      "windows_named_pipe_client_token", session_id=5, identity_complete=True,
+                                      admin_group_present=True, admin_group_enabled=False,
+                                      admin_group_deny_only=True, ui_access=False)
+            request = {"op": "board_snapshot", "deployment_id": "DEP-SIX-PROD-01234567"}
+            with patch("trisession.admin_auth.active_console_session_id", return_value=5) as console:
+                response = service.handle_coordinator_pipe_request(request, token)
+                self.assertTrue(response["ok"], response)
+                self.assertIsNone(service._desktop_anchor)
+                self.assertEqual(service.handle_coordinator_pipe_request(
+                    request, replace(token, ui_access=True))["code"], "board_identity_denied")
+                for session in (6, None):
+                    console.return_value = session
+                    self.assertEqual(service.handle_coordinator_pipe_request(request, token)["code"],
+                                     "board_identity_denied")
+
     def test_only_registered_medium_desktop_can_read_redacted_six_role_view(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
