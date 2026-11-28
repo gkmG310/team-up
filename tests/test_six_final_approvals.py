@@ -159,6 +159,9 @@ class SharedFinalApprovalTests(unittest.TestCase):
             high = AdminTokenContext(desk, True, True, 'High', 'windows_named_pipe_client_token',
                 session_id=1, identity_complete=True, admin_group_present=True,
                 admin_group_enabled=True, admin_group_deny_only=False, ui_access=False)
+            summary_root = root / 'codex-summary'
+            summary_root.mkdir()
+            summary_identity = svc._require_workspace_physical_identity(str(summary_root))
             with svc.store.connect() as db:
                 svc._ensure_control_tables(db)
                 db.execute("INSERT INTO ledger_meta(id,deployment_id,ledger_instance_id,initialized_at) VALUES(1,?,?,'fixture') "
@@ -169,6 +172,10 @@ class SharedFinalApprovalTests(unittest.TestCase):
                            (fingerprint, 'codex-independent', dep_id, ledger, session_sha))
                 db.execute("UPDATE tasks SET source='real' WHERE task_id=?", (task,))
                 db.execute("UPDATE bindings SET transport='mcp-claim' WHERE role<>'codex'")
+                db.execute("UPDATE attempts SET target_workspace=?,target_workspace_real=?,target_workspace_dev=?,"
+                           "target_workspace_ino=? WHERE task_id=? AND role='codex'",
+                           (str(summary_root), summary_identity['realPath'], str(summary_identity['device']),
+                            str(summary_identity['inode']), task))
                 for role in roles[1:]:
                     worktree = {'commit': 'a' * 40}
                     db.execute('UPDATE attempts SET worktree_json=? WHERE task_id=? AND role=?',
@@ -181,7 +188,6 @@ class SharedFinalApprovalTests(unittest.TestCase):
                                       'assertions': json.loads(hb['assertions_json']), 'refs': refs})
                     db.execute('UPDATE receipts SET refs=?,content_sha256=? WHERE receipt_id=?',
                                (json.dumps(refs), content, hb['receipt_id']))
-            (root / 'codex-summary').mkdir()
             with patch('trisession.admin_auth.verify_protected_path', return_value=True), \
                  patch.object(svc, '_assert_pinned_worktree'):
                 summary_step = {'op': 'shared_pilot_step', 'step_id': 'codex-summary-1', 'task_id': task,

@@ -2316,11 +2316,18 @@ class Service:
                 raise DomainError('mcp_binding_unverified', '实时绑定核验未保持原代次', exit_code=EXIT_BLOCKED)
             return {'ok': True, 'state': 'binding_verified', 'endpoint': role, 'hostCompletion': 'not_verified'}
 
+    @staticmethod
+    def _shared_codex_summary_root(deployment: dict[str, Any]) -> Path:
+        from .admin_auth import verify_protected_path
+
+        directory = Path(deployment['state_root']) / 'codex-summary'
+        if not verify_protected_path(directory, service_sid=deployment['service_sid'], private=True, exact_trust=True):
+            raise DomainError('summary_root_unverified', '隔离汇总目录未通过保护校验', exit_code=EXIT_BLOCKED)
+        return directory
+
     def _shared_codex_handback(self, task_id: str, attempt_no: int, step_id: str,
                                deployment: dict[str, Any]) -> dict[str, Any]:
         """Aggregate five actual reviewed handbacks; identify the coordinator as author."""
-        from .admin_auth import verify_protected_path
-
         if (not re.fullmatch(r'T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}', task_id)
                 or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}', step_id)):
             raise DomainError('bad_handback', '汇总任务或步骤标识无效', exit_code=EXIT_USAGE)
@@ -2354,11 +2361,10 @@ class Service:
             parts.append({'role': role, 'attempt': number, 'handback': hb['receipt_id'],
                           'review': review['receipt_id'], 'commit': meta['commit'],
                           'artifact_sha256': artifacts[0]['sha256']})
-        directory = Path(str(deployment.get('state_root') or '')) / 'codex-summary'
-        if not verify_protected_path(directory, service_sid=deployment.get('service_sid', ''), private=True, exact_trust=True):
-            raise DomainError('summary_root_unverified', '隔离汇总目录未通过保护校验', exit_code=EXIT_BLOCKED)
         body = canonical({'task_id': task_id, 'origin': 'coordinator_aggregate_not_codex_session',
                           'branches': parts}).encode('utf-8')
+        directory = self._shared_codex_summary_root(deployment)
+        self._assert_frozen_workspace_identity(own_attempt, str(directory))
         path = directory / (task_id + '-' + step_id + '.json')
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
         with os.fdopen(fd, 'wb') as out:
@@ -2608,6 +2614,8 @@ class Service:
                 steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'], state=outcome, result=detail)
 
             try:
+                if action == 'dispatch' and payload['roles'] == ['codex']:
+                    self._shared_pilot_step_context['codex_summary_root'] = str(self._shared_codex_summary_root(deployment))
                 if action in ('confirm_plan', 'review', 'codex_handback'):
                     if self._pending_proof_consumer is not None:
                         raise PermissionError('another operation proof is active')
@@ -2635,11 +2643,15 @@ class Service:
                     safe['deliveryIdSha256'] = hashlib.sha256(item['delivery_id'].encode()).hexdigest()
             if action == 'dispatch' and (not result.get('ok') or re.search(r'"(?:unknown|queued|unsure)"', canonical(result))):
                 safe['phase'] = 'unknown'
+                code = item.get('code', '')
+                if isinstance(code, str) and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', code):
+                    safe['code'] = code
                 with self.store.connect() as conn:
                     conn.execute('BEGIN IMMEDIATE')
                     steps.note_unknown(conn, step_id=step_id, fingerprint=record['argsSha256'], result=safe)
                     conn.execute('COMMIT')
-                return {'ok': False, 'state': 'unknown', 'stepId': step_id, 'result': safe}
+                return {'ok': False, 'state': 'unknown', 'stepId': step_id, 'result': safe,
+                        **({'code': safe['code']} if 'code' in safe else {})}
             if not result.get('ok'):
                 return {'ok': False, 'state': 'unknown', 'stepId': step_id}
             with self.store.connect() as conn:
@@ -6439,6 +6451,11 @@ class Service:
             formal_delivery_id = f"DEL-{digest({'dispatch': dispatch_id})[:24]}"
             now = utcnow()
             target_ws = str(binding.get("workspace") or "")
+            step_context = self._shared_pilot_step_context
+            if (self._shared_ledger_test and role == 'codex' and binding.get('transport') == 'self'
+                    and isinstance(step_context, dict) and step_context.get('action') == 'dispatch'
+                    and step_context.get('task_id') == task_id):
+                target_ws = step_context['codex_summary_root']
             try:
                 ws_phys = self._require_workspace_physical_identity(target_ws)
             except DomainError as exc:
@@ -6528,7 +6545,7 @@ class Service:
                 "title": branch["title"],
                 "harness": harness, "session_key": session_key,
                 "host": binding["host"], "session_id": binding["session_id"],
-                "account": binding.get("account", ""), "workspace": binding.get("workspace", ""),
+                "account": binding.get("account", ""), "workspace": target_ws,
                 "host_version": binding.get("host_version", ""),
                 "transport": binding.get("transport", "synthetic"),
                 "capabilities": json.loads(binding.get("capabilities_json") or "[]"),
@@ -7626,8 +7643,10 @@ class Service:
         def _hb_tx_guard(conn: sqlite3.Connection) -> None:
             if expected_binding_generation:
                 self._assert_binding_active_in_tx(conn, skey_hb, expected_binding_generation)
+            if coordinator_codex:
+                self._assert_frozen_workspace_identity(isolated_attempt, isolated_attempt["target_workspace"])
 
-        hb_guard = _hb_tx_guard if expected_binding_generation else None
+        hb_guard = _hb_tx_guard if expected_binding_generation or coordinator_codex else None
         if not self._plan_confirmed(task_id):
             raise DomainError("plan_unconfirmed", "任务计划尚未确认（或范围已变更待重审），禁止交回",
                               exit_code=EXIT_BLOCKED)

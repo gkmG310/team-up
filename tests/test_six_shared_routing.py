@@ -1249,7 +1249,10 @@ with patch('trisession.lifecycle.transition_lifecycle',side_effect=lock), \
                 self.assertEqual(set(archive.getnames()), {'package/index.js', 'package/package.json',
                     'package/cordis.patch.yml', 'package/guard.js', 'package/approval_client.js', 'package/bridge.js'})
                 self.assertIn(b"'sessions','agents'", archive.extractfile('package/index.js').read())
-            publication = make_shared_publication(result, root=root, dsh_port=32123, dsh_cert_sha256='a'*64)
+            with patch('scripts.six_host_shared_pilot.time.time', return_value=1000):
+                publication = make_shared_publication(result, root=root, dsh_port=32123, dsh_cert_sha256='a'*64)
+            self.assertEqual(publication['public']['dsh-shared-config.json']['bridge']['lifecycle_expires_at'],
+                             (1000 + 180 * 60) * 1000)
             self.assertEqual(publication['signer']['connection.json'], result['signer_descriptor'])
             self.assertEqual(publication['private']['native-registrations.json'], result['registrations'])
             self.assertNotIn('trusted_issuers', publication['public']['coordinator-client.json'])

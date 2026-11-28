@@ -131,6 +131,7 @@ class SharedPilotStepTests(unittest.TestCase):
             svc._controller_binding_problem = Mock(return_value=('', ''))
             svc.binding = Mock(return_value={'generation': 1, 'verified': '1',
                                              'verified_at': datetime.now(timezone.utc).isoformat()})
+            svc._shared_codex_summary_root = Mock(return_value=Path(directory))
             def dispatch(**_kwargs):
                 svc._verify_controller_operation_grant(None, 'codex', 1, '派发', task_id='T-test')
                 return {'ok': True, 'delivery': 'unknown'}
@@ -186,15 +187,49 @@ class SharedPilotStepTests(unittest.TestCase):
             svc._shared_ledger_test = False
             self.assertEqual(svc.handle_coordinator_pipe_request(req, high)['code'], 'approval_endpoint_disabled')
 
+    def test_codex_dispatch_freezes_summary_root_without_opening_desktop_workspace(self):
+        from scripts.six_host_shared_pilot import make_test_plan
+        from trisession.core import DomainError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            svc = Service(root)
+            summary = root / 'codex-summary'
+            summary.mkdir()
+            desktop = root / 'desktop-original'
+            svc.bind(role='codex', harness='codex', host='codex-desktop', session_id='codex-original',
+                     account='desktop', workspace=str(desktop), transport='self')
+            task = svc.create_task(title='Shared test', plan=make_test_plan())['task']['task_id']
+            svc.confirm_plan(task_id=task, expected_version=1)
+            svc._shared_ledger_test = True
+            require_identity = svc._require_workspace_physical_identity
+
+            def identity(workspace):
+                if workspace == str(desktop):
+                    raise DomainError('workspace_physical_identity_unverified', 'Service cannot open desktop workspace')
+                return require_identity(workspace)
+
+            svc._require_workspace_physical_identity = Mock(side_effect=identity)
+            svc._shared_pilot_step_context = {'action': 'dispatch', 'task_id': task, 'codex_summary_root': str(summary)}
+            result = svc.dispatch(task_id=task, roles=['codex'], actor='codex')
+            self.assertTrue(result['ok'], result)
+            attempt = svc.attempt(task, 'codex', 1)
+            self.assertEqual(attempt['target_workspace'], str(summary))
+            self.assertEqual(svc.binding('codex')['workspace'], str(desktop))
+            self.assertNotIn(str(desktop), [call.args[0] for call in svc._require_workspace_physical_identity.call_args_list])
+            svc._assert_frozen_workspace_identity(attempt, str(summary))
+
     def test_coordinator_summary_uses_five_current_reviewed_handbacks(self):
         with tempfile.TemporaryDirectory() as directory:
             svc = Service(Path(directory))
             summary_dir = Path(directory) / 'codex-summary'
             summary_dir.mkdir()
+            physical = svc._require_workspace_physical_identity(str(summary_dir))
             svc.branch = Mock(side_effect=lambda task, role: {'status': 'reviewed', 'review_state': 'accepted',
                 'handback_state': 'final', 'current_attempt': '1'})
             svc.attempt = Mock(side_effect=lambda task, role, number: {'state': 'delivered' if role == 'codex' else 'handed_back',
-                'worktree_json': json.dumps({'commit': 'a' * 40})})
+                'worktree_json': json.dumps({'commit': 'a' * 40}), 'target_workspace_real': physical['realPath'],
+                'target_workspace_dev': str(physical['device']), 'target_workspace_ino': str(physical['inode'])})
             svc.binding = Mock(return_value={'transport': 'self'})
             svc._same_attempt_target = Mock(return_value=True)
             def receipt(task, role, kind, state):

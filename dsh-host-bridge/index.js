@@ -25,6 +25,7 @@ const EXPOSED_STATES = new Set(['queued', 'submitted', 'unknown'])
 const DEFAULT_LOCK_TIMEOUT_MS = 5000
 const DEFAULT_LOCK_STALE_MS = 60000
 const REGISTRATION_FAILURE_TTL_MS = 120000
+const SHARED_PILOT_LIFECYCLE_MAX_MS = 180 * 60_000
 const LEDGER_READ_ERROR_CODES = new Set([
   'state_file_not_configured',
   'ledger_missing_after_initialization',
@@ -954,7 +955,8 @@ export function apply(ctx, config) {
   const stopFile = typeof config.lifecycle_stop_file === 'string' ? config.lifecycle_stop_file : ''
   const expires = config.lifecycle_expires_at
   const boundedPilot = tlsRequired && stopFile !== '' && Number.isFinite(expires)
-  if (stopFile && (!boundedPilot || expires <= Date.now() || expires > Date.now() + 45 * 60_000 || existsSync(stopFile))) {
+  if (stopFile && (!boundedPilot || expires <= Date.now()
+      || expires > Date.now() + SHARED_PILOT_LIFECYCLE_MAX_MS || existsSync(stopFile))) {
     throw new Error('bridge_lifecycle_invalid')
   }
   let stopped = false
