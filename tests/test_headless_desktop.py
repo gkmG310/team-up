@@ -26,7 +26,7 @@ class HeadlessDesktopTests(unittest.TestCase):
             for role, readback, mode, output in (
                 ("antigravity", {"status": "SUCCESS", "conversation_id": "ag-session"}, "--sandbox", "json"),
                 ("kimicode", [{"role": "assistant", "content": "Done"},
-                             {"type": "session.resume_hint", "session_id": "kc-session"}], "--auto", "stream-json"),
+                             {"type": "session.resume_hint", "session_id": "kc-session"}], "--prompt", "stream-json"),
             ):
                 with self.subTest(role=role):
                     cli = root / desktop.CLI_PATHS[role]
@@ -42,6 +42,7 @@ class HeadlessDesktopTests(unittest.TestCase):
                         argv, cwd = process.call_args.args
                         self.assertEqual((argv[0], cwd), (str(cli), worktree))
                         self.assertIn(mode, argv)
+                        self.assertNotIn("--auto", argv)
                         self.assertTrue(argv[2].startswith("Non-interactive Team up job approved"))
                         self.assertIn("Do not ask clarifying questions", argv[2])
                         self.assertEqual(argv[argv.index("--output-format") + 1], output)

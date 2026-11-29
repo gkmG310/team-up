@@ -41,7 +41,7 @@ def command(role, executable, workspace, run):
     if role == "antigravity":
         return [str(executable), "--print", prompt, "--mode", "accept-edits", "--sandbox",
                 "--disable-slash-commands", "--output-format", "json", "--add-dir", str(workspace)]
-    return [str(executable), "--prompt", prompt, "--auto", "--output-format", "stream-json",
+    return [str(executable), "--prompt", prompt, "--output-format", "stream-json",
             "--add-dir", str(workspace)]
 
 
