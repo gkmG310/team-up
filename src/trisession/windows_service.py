@@ -3,8 +3,16 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from enum import IntEnum
 from threading import Event, Lock
 from typing import Callable
+
+
+class ServiceExit(IntEnum):
+    WORKER_IDENTITY_REJECTED = 51
+    WORKER_PATH_REJECTED = 52
+    INSTALL_CONFIGURATION_REJECTED = 53
+    DRIVER_ACCESS_DENIED = 54
 
 
 def run_service(name: str, worker: Callable[[Event, Callable[[], None]], int]) -> int:
@@ -81,10 +89,11 @@ def run_service(name: str, worker: Callable[[Event, Callable[[], None]], int]) -
             report(start_pending)
             if argument_count != 1:
                 # SCM start permissions do not authorize overriding service arguments.
-                raise PermissionError("unexpected service arguments")
-            result = worker(stop, ready)
+                result = 5
+            else:
+                result = worker(stop, ready)
         except PermissionError:
-            result = 5  # ERROR_ACCESS_DENIED, reported as a service-specific exit code.
+            result = ServiceExit.DRIVER_ACCESS_DENIED
         except Exception:
             result = 1
         finally:

@@ -44,18 +44,26 @@ class ProductionSessionTests(unittest.TestCase):
 
         api.StartServiceCtrlDispatcherW.side_effect = dispatch
         api.SetServiceStatus.side_effect = report
+        cases = (({}, 0), ({"elevated": True}, 0), ({"integrity_level": "Medium"}, 0),
+                 ({"elevated": True, "is_admin": True}, 51),
+                 ({"elevated": True, "admin_group_present": True}, 51),
+                 ({"elevated": True, "integrity_level": "Medium"}, 51),
+                 ({"session_id": 1}, 51), ({"ui_access": True}, 51), ({}, 52), ({}, 53), ({}, 54))
         for role, folder in (("coordinator", "package"), ("signer", "signer-package")):
-            for change in ({}, {"integrity_level": "Medium"}, {"elevated": True}, {"is_admin": True},
-                           {"admin_group_present": True}, {"session_id": 1}, {"ui_access": True}):
-                good = not change or "integrity_level" in change
-                with self.subTest(role=role, change=change):
+            actual_driver = getattr(shared_service, role)
+            for change, code in cases:
+                with self.subTest(role=role, change=change, exit_code=code):
                     statuses.clear()
 
                     def token_after_registration():
                         self.assertEqual(statuses, [(2, 0, 0)])
                         return replace(high, **change)
 
-                    def worker(_root, _stop, ready):
+                    def worker(root, stop, ready):
+                        if code == 53:
+                            return actual_driver(root, stop, ready)
+                        if code == 54:
+                            raise PermissionError("fixture driver access denied")
                         ready()
                         return 0
 
@@ -63,21 +71,25 @@ class ProductionSessionTests(unittest.TestCase):
                          patch("sys.argv", ["shared_service.py", role, "--root", str(root)]), \
                          patch.object(shared_service, "PACKAGE", (root / folder).resolve()), \
                          patch.object(shared_service, "get_current_windows_token_identity", side_effect=token_after_registration), \
-                         patch.object(shared_service, "verify_protected_path", return_value=True), \
+                         patch.object(shared_service, "verify_protected_path", return_value=code != 52), \
+                         patch.object(shared_service, "load_deployment_config", return_value=(None, "")), \
+                         patch("scripts.codex_final_pilot.load_shared_signer_descriptor",
+                               side_effect=PermissionError), \
                          patch.object(shared_service, role, side_effect=worker) as driver:
-                        self.assertEqual(shared_service.main(), 0 if good else 5)
-                        self.assertEqual(driver.call_count, int(good))
-                    self.assertEqual(statuses, [(2, 0, 0), (4, 0, 0), (1, 0, 0)] if good
-                                     else [(2, 0, 0), (1, 1066, 5)])
+                        self.assertEqual(shared_service.main(), code)
+                        self.assertEqual(driver.call_count, int(code not in (51, 52)))
+                    self.assertEqual(statuses, [(2, 0, 0), (4, 0, 0), (1, 0, 0)] if code == 0
+                                     else [(2, 0, 0), (1, 1066, code)])
 
     def test_high_worker_identity_is_limited_to_expected_production_session_zero_token(self):
         sid = "S-1-5-21-100-100-100-1002"
-        token = AdminTokenContext(sid, False, False, "High", "windows_named_pipe_client_token",
+        token = AdminTokenContext(sid, True, False, "High", "windows_named_pipe_client_token",
                                   identity_complete=True, session_id=0, ui_access=False)
         production = {"production_mode": True, "acceptor_client_sid": sid}
         Service._require_acceptor_signer(production, token)
-        Service._require_acceptor_signer(production, replace(token, integrity_level="Medium"))
-        for change in ({"user_sid": "S-1-5-18"}, {"elevated": True}, {"is_admin": True},
+        Service._require_acceptor_signer(production, replace(token, elevated=False))
+        Service._require_acceptor_signer(production, replace(token, integrity_level="Medium", elevated=False))
+        for change in ({"user_sid": "S-1-5-18"}, {"integrity_level": "Medium"}, {"is_admin": True},
                        {"admin_group_present": True}, {"session_id": 1}, {"ui_access": True},
                        {"integrity_level": "System"}):
             with self.subTest(change=change), self.assertRaises(DomainError):
@@ -120,7 +132,7 @@ class ProductionSessionTests(unittest.TestCase):
             self.assertEqual(bootstrap["ledger_instance_id"], config["ledger_instance_id"])
             private = location / "private"
             private.mkdir(parents=True)
-            coordinator = AdminTokenContext(account(1001), False, False, "High", "windows_process_token",
+            coordinator = AdminTokenContext(account(1001), True, False, "High", "windows_process_token",
                                             identity_complete=True, session_id=0, ui_access=False)
             with patch("trisession.admin_auth.verify_protected_path", return_value=True), \
                  patch("trisession.admin_auth.get_current_windows_token_identity", return_value=coordinator) as identity, \

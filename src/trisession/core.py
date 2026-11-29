@@ -3504,15 +3504,17 @@ class Service:
         from .admin_auth import AdminTokenContext, matches_service_worker_identity
 
         expected_sid = dep.get("acceptor_client_sid")
-        if (not expected_sid or not isinstance(caller_token, AdminTokenContext)
-                or caller_token.source != "windows_named_pipe_client_token"
-                or caller_token.user_sid != expected_sid or not caller_token.identity_complete
-                or caller_token.admin_group_present or caller_token.is_admin or caller_token.elevated
-                or (dep.get("production_mode") is True
-                    and not matches_service_worker_identity(caller_token, expected_sid, production=True,
-                                                            source="windows_named_pipe_client_token"))):
-            raise DomainError("acceptor_signer_unauthorized", "终验签发只允许登记的独立 Windows 签发账号",
-                              exit_code=EXIT_BLOCKED)
+        source = "windows_named_pipe_client_token"
+        if isinstance(caller_token, AdminTokenContext):
+            if dep.get("production_mode") is True:
+                if matches_service_worker_identity(caller_token, expected_sid, production=True, source=source):
+                    return
+            elif (expected_sid and caller_token.source == source and caller_token.user_sid == expected_sid
+                  and caller_token.identity_complete and not (caller_token.admin_group_present
+                                                             or caller_token.is_admin or caller_token.elevated)):
+                return
+        raise DomainError("acceptor_signer_unauthorized", "终验签发只允许登记的独立 Windows 签发账号",
+                          exit_code=EXIT_BLOCKED)
 
     def _production_accept_ready(self, req: dict[str, Any], caller_token: Any) -> dict[str, Any]:
         from .shared_final import shared_final_summary_from_snapshot

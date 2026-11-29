@@ -11,7 +11,7 @@ sys.path[:0] = [str(PACKAGE), str(PACKAGE / "src")]
 
 from trisession.admin_auth import (get_current_windows_token_identity, load_deployment_config,
                                  matches_service_worker_identity, verify_protected_path)
-from trisession.windows_service import run_service
+from trisession.windows_service import ServiceExit, run_service
 
 
 def coordinator(root: Path, stop, ready) -> int:
@@ -19,10 +19,13 @@ def coordinator(root: Path, stop, ready) -> int:
 
     config = root / "private"
     config_file = config / "deployment.json"
-    deployment, _ = load_deployment_config(config_file)
-    if not deployment or deployment.get("production_mode") is not True:
-        raise PermissionError("installed production configuration is required")
-    raw = _strict_phase_json(config_file.read_bytes())
+    try:
+        deployment, _ = load_deployment_config(config_file)
+        if not deployment or deployment.get("production_mode") is not True:
+            return ServiceExit.INSTALL_CONFIGURATION_REJECTED
+        raw = _strict_phase_json(config_file.read_bytes())
+    except (OSError, ValueError):
+        return ServiceExit.INSTALL_CONFIGURATION_REJECTED
     driver = run_shared_coordinator if deployment["shared_ledger_test"] else run_bootstrap_coordinator
     return driver(raw, config_dir=config, service_control=(stop, ready))
 
@@ -31,10 +34,13 @@ def signer(root: Path, stop, ready) -> int:
     from scripts.codex_final_pilot import call, load_shared_signer_descriptor, read, shared_sign_once
 
     token = get_current_windows_token_identity()
-    descriptor = load_shared_signer_descriptor(root, token.user_sid)
+    try:
+        descriptor = load_shared_signer_descriptor(root, token.user_sid)
+    except (OSError, ValueError):
+        return ServiceExit.INSTALL_CONFIGURATION_REJECTED
     tag = root.name.rsplit("-", 1)[-1]
     if descriptor.get("deploymentId") != "DEP-SIX-PROD-" + tag:
-        raise PermissionError("production signer descriptor does not match its install")
+        return ServiceExit.INSTALL_CONFIGURATION_REJECTED
     journal_dir = root / "signer-output"
     if not verify_protected_path(journal_dir, service_sid=token.user_sid, private=True, exact_trust=True):
         raise PermissionError("production signer journal directory is unverified")
@@ -88,13 +94,17 @@ def main() -> int:
 
     def worker(stop, ready):
         token = get_current_windows_token_identity()
-        if (not root.is_absolute() or root.parent.resolve() != Path("C:/ProgramData").resolve()
-                or not re.fullmatch(r"TeamUpR9SixProd-[a-f0-9]{8}", root.name)
-                or PACKAGE != (root / package_name).resolve()
-                or not matches_service_worker_identity(token, token.user_sid, production=True)
-                or not verify_protected_path(Path(__file__).resolve(), service_sid=token.user_sid,
-                                             private=True, exact_trust=True)):
-            raise PermissionError("protected noninteractive production service identity is required")
+        if not matches_service_worker_identity(token, token.user_sid, production=True):
+            return ServiceExit.WORKER_IDENTITY_REJECTED
+        try:
+            if (not root.is_absolute() or root.parent.resolve() != Path("C:/ProgramData").resolve()
+                    or not re.fullmatch(r"TeamUpR9SixProd-[a-f0-9]{8}", root.name)
+                    or PACKAGE != (root / package_name).resolve()
+                    or not verify_protected_path(Path(__file__).resolve(), service_sid=token.user_sid,
+                                                 private=True, exact_trust=True)):
+                return ServiceExit.WORKER_PATH_REJECTED
+        except (OSError, RuntimeError):
+            return ServiceExit.WORKER_PATH_REJECTED
         driver = coordinator if is_coordinator else signer
         return driver(root, stop, ready)
 

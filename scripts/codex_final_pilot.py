@@ -330,7 +330,8 @@ def shared_sign_once(c, task_id, journal_dir):
 
     def sign_once(payload):
         with EnrolledReceiptSigner(c['keyName'], expected_service_sid=c['signerSid'],
-                                   expected_public_key_hex=public_key, machine_key=True, endpoint_id='codex') as key:
+                                   expected_public_key_hex=public_key, machine_key=True, endpoint_id='codex',
+                                   production_service=c['deploymentId'].startswith('DEP-SIX-PROD-')) as key:
             return key.sign(payload)
 
     def submit_once(grant):

@@ -8,7 +8,8 @@ from hmac import compare_digest
 import os
 import re
 
-from .admin_auth import _ADVAPI32, _sid_to_string, _verify_p256_signature, get_current_windows_token_identity
+from .admin_auth import (_ADVAPI32, _sid_to_string, _verify_p256_signature, get_current_windows_token_identity,
+                         matches_service_worker_identity)
 from .worktree_acl import _entries
 
 
@@ -191,19 +192,21 @@ class EnrolledReceiptSigner:
     """Open an enrolled non-exportable key in its configured scope."""
 
     def __init__(self, key_name: str, *, expected_service_sid: str, expected_public_key_hex: str,
-                 machine_key: bool = False, endpoint_id: str = "kimiwork"):
+                 machine_key: bool = False, endpoint_id: str = "kimiwork", production_service: bool = False):
         valid_name = (isinstance(key_name, str) and (
             re.fullmatch(rf"teamup-{endpoint_id}-receipt-[A-Za-z0-9_-]{{1,48}}", key_name)
             or endpoint_id == 'codex' and re.fullmatch(r'teamup-codex-acceptor-[a-f0-9]{8}', key_name)))
         if (endpoint_id not in ("kimiwork", "kimicode", "antigravity", "codex") or not valid_name
                 or not isinstance(expected_service_sid, str) or not re.fullmatch(r"S-1-5-21(?:-\d+){4}", expected_service_sid)
                 or not isinstance(expected_public_key_hex, str) or not _HEX_PAIR.fullmatch(expected_public_key_hex)
-                or not isinstance(machine_key, bool) or (machine_key and expected_service_sid.endswith("-500"))):
+                or not isinstance(machine_key, bool) or (machine_key and expected_service_sid.endswith("-500"))
+                or not isinstance(production_service, bool) or (production_service and not machine_key)):
             raise ValueError("invalid receipt signer enrollment")
         self.key_name = key_name
         self.expected_service_sid = expected_service_sid
         self.expected_public_key_hex = expected_public_key_hex.lower()
         self.machine_key = machine_key
+        self.production_service = production_service
         self._api = None
         self._provider = ctypes.c_void_p()
         self._key = ctypes.c_void_p()
@@ -240,7 +243,10 @@ class EnrolledReceiptSigner:
         token = get_current_windows_token_identity()
         if not token.identity_complete or token.user_sid != self.expected_service_sid:
             raise PermissionError("receipt signer requires the enrolled service account")
-        if self.machine_key and (token.elevated or token.admin_group_present):
+        if self.production_service:
+            if not matches_service_worker_identity(token, self.expected_service_sid, production=True):
+                raise PermissionError("machine receipt key requires the dedicated production service token")
+        elif self.machine_key and (token.elevated or token.admin_group_present):
             raise PermissionError("machine receipt key requires the non-administrator service token")
         self._api = _configure_key_storage()
         try:

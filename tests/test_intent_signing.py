@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from uuid import uuid4
 from trisession.intent_signing import (
     EnrolledReceiptSigner, EphemeralReceiptSigner, _assert_machine_key_permissions, verify_receipt,
 )
-from trisession.admin_auth import _ADVAPI32, _K32, get_current_windows_token_identity
+from trisession.admin_auth import AdminTokenContext, _ADVAPI32, _K32, get_current_windows_token_identity
 from trisession.kimiwork_intents import Binding, IntentLedger, receipt_bytes
 
 
@@ -102,6 +103,31 @@ class IntentSigningTests(unittest.TestCase):
             with self.assertRaises(PermissionError), key:
                 self.fail("wrong account reached signer")
             provider.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows CNG")
+    def test_production_machine_key_opens_only_for_matching_session_zero_worker(self):
+        sid = "S-1-5-21-1-2-3-1000"
+        token = AdminTokenContext(sid, True, False, "High", "windows_process_token",
+                                  identity_complete=True, session_id=0, ui_access=False)
+        enrollment = {"expected_service_sid": sid, "expected_public_key_hex": "a" * 128, "machine_key": True}
+        name = "teamup-kimiwork-receipt-fixture"
+        for production, current, passes in (
+            (True, token, True),
+            (True, replace(token, session_id=1), False),
+            (True, replace(token, is_admin=True, admin_group_present=True), False),
+            (False, token, False),
+        ):
+            with self.subTest(production=production, current=current), \
+                 patch("trisession.intent_signing.get_current_windows_token_identity", return_value=current), \
+                 patch("trisession.intent_signing._configure_key_storage", side_effect=OSError("fixture CNG")) as provider:
+                signer = EnrolledReceiptSigner(name, production_service=production, **enrollment)
+                if passes:
+                    with self.assertRaisesRegex(OSError, "fixture CNG"), signer:
+                        self.fail("fixture CNG must stop before opening a key")
+                else:
+                    with self.assertRaises(PermissionError), signer:
+                        self.fail("unexpectedly reached CNG")
+                self.assertEqual(provider.call_count, int(passes))
 
     @unittest.skipUnless(os.name == "nt", "requires Windows CNG")
     def test_enrolled_pins_public_key_and_rejects_exportable_policy(self):

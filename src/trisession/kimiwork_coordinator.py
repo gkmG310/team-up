@@ -66,6 +66,7 @@ class KimiWorkCoordinator:
         self.key = EnrolledReceiptSigner(
             self.config["key_name"], expected_service_sid=self.service_sid,
             expected_public_key_hex=self.config["public_key_hex"], machine_key=True, endpoint_id=self.endpoint_id,
+            production_service=deployment.get("production_mode") is True,
         )
         with self.key:
             pass
