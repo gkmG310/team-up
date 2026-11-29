@@ -92,6 +92,7 @@ def _result_diagnostic(result):
 _PUBLIC_DIAGNOSTIC_CODES = frozenset(
     {"headless_" + reason for reasons in _RESULT_REASONS.values() for reason in reasons if reason != "completed"}
     | {"headless_claim_unverified", "headless_seal_unverified", "headless_diff_unverified",
+       "headless_no_project_changes",
        "headless_handback_unverified", "headless_result_overdue", "headless_launch_failed",
        "headless_cli_failed", "headless_coordinator_interrupted"}
     | {f"{role}_headless_{suffix}" for role in ROLES for suffix in ("bridge_unavailable", "dispatch_unverified")}
@@ -141,8 +142,7 @@ def _record(service, attempt, lease, event):
 
 def _run_tool(service, runtime, server, attempt, lease, tool, args):
     queue = service._approval_queue
-    credentials = {"connection_id": runtime.config["connection_id"],
-                   "connection_proof": runtime.config["connection_proof"]}
+    credentials = runtime.credentials()
     runtime._register_initial_connection(server)
     call_id = f"cli-{lease['run']}-{tool}"
     ticket = queue.request(server, tool=tool, args=args, call_id=call_id,
@@ -270,7 +270,8 @@ def _finish(service, runtime, caller, attempt, lease, result):
         new = _git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", ".", worktree=root, metadata=directory)
         changed = sorted({item.decode("utf-8") for item in (modified + new).split(b"\0") if item})
         if not changed:
-            raise DomainError("headless_no_project_changes", "无头执行未产生工作树差异", exit_code=EXIT_BLOCKED)
+            stage = "headless_no_project_changes"
+            raise DomainError(stage, "无头执行未产生工作树差异", exit_code=EXIT_BLOCKED)
         service._check_exclusive_paths(task_id, role, [{"path": str(root / item)} for item in changed], str(root))
         stage = "headless_handback_unverified"
         sealed = {**lease, "state": "finished", "result": result, "pathsSha256": digest(changed)}

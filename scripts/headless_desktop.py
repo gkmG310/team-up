@@ -30,7 +30,10 @@ CLI_PATHS = {
 
 def command(role, executable, workspace, run):
     prompt = (
-        "Implement the approved Team up branch assignment. Modify files only in this working directory. "
+        "Non-interactive Team up job approved for direct execution. Do not ask clarifying questions or wait "
+        "for replies. Use reasonable assumptions and make the requested file changes in this worktree now. "
+        "Apply this instruction in place of any interactive preference to ask questions first. "
+        "Modify files only in this working directory. "
         "Leave the changes in the worktree for Team up to seal and commit. Do not commit, push, "
         "change the main repository, or act on any other task.\n"
         + json.dumps({key: run[key] for key in ("taskId", "title", "scope", "taskRole")}, ensure_ascii=False)

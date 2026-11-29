@@ -19,6 +19,27 @@ from trisession.admin_auth import (  # noqa: E402
 )
 
 
+MAX_TASK_DRAFT_BYTES = 65536
+
+
+def submit_task_draft(call, raw):
+    if not raw or len(raw) > MAX_TASK_DRAFT_BYTES:
+        raise ValueError("任务草案大小无效")
+
+    def unique_fields(pairs):
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError("任务草案字段重复")
+            fields[key] = value
+        return fields
+
+    draft = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields)
+    required = {"request_id", "title", "scope", "plan"}
+    if not isinstance(draft, dict) or not required <= draft.keys() <= required | {"baseCommit"}:
+        raise ValueError("任务草案字段不符")
+    return call("propose_task", **draft)
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config-dir", type=Path, required=True)
@@ -53,11 +74,8 @@ def main() -> int:
         return 0 if result.get("ok") else 2
     if args.command == "propose":
         with args.draft.open("rb") as stream:
-            draft = json.loads(stream.read(65537).decode("utf-8-sig"))
-        required = {"request_id", "title", "scope", "plan"}
-        if not isinstance(draft, dict) or not required <= set(draft) or set(draft) - required - {"baseCommit"}:
-            raise ValueError("任务草案字段不符")
-        result = call("propose_task", **draft)
+            raw = stream.read(MAX_TASK_DRAFT_BYTES + 1)
+        result = submit_task_draft(call, raw)
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get("ok") else 2
 
@@ -95,7 +113,7 @@ class MouseApproval:
 
 def approval_details_viewed(card, visible_end: float) -> bool:
     """Require the full task draft or final summary to be viewed."""
-    return not (card.get('branches') or card.get('draft')) or visible_end >= 0.999
+    return not (card.get('branches') or card.get('draft') or card.get('rebind')) or visible_end >= 0.999
 
 
 def validated_pending_cards(result, *, now=None):
@@ -181,6 +199,10 @@ def run_window(call, *, manual_binding=False) -> int:
                 fields += [("主控代次", card["controlGeneration"]), ("签发公钥摘要", card["signerFingerprint"])]
             if card.get("hostCompletion") == "not_verified":
                 fields.append(("宿主完成", "未核实"))
+            if card.get("rebind"):
+                change = card["rebind"]
+                fields.extend((("执行端", change["role"]), ("旧会话", change["oldSession"]),
+                               ("新会话", change["newSession"]), ("新代次", change["newGeneration"])))
             if card.get("draft"):
                 draft = card["draft"]
                 policy = card.get("approvalPolicy", "default")
@@ -275,7 +297,8 @@ def run_window(call, *, manual_binding=False) -> int:
         refresh()
         feedback.set({"approved": "已批准，等待该次调用领取凭证",
                       "issued": "该次调用已领取凭证", "rejected": "本次已拒绝",
-                      "committed": "已建单并确认计划" if card.get("draft") else "本次操作已记账，请在原会话查回执",
+                      "committed": ("已完成会话换绑" if card.get("rebind") else "已建单并确认计划"
+                                    if card.get("draft") else "本次操作已记账，请在原会话查回执"),
                       "needs_verification": "结果待核，请在原会话查同一请求"}.get(
             result.get("state"), "审批未生效，请核对最新待审卡"))
 
@@ -316,24 +339,37 @@ def run_window(call, *, manual_binding=False) -> int:
         app.bind("<FocusOut>", lambda _event: policy_mouse.cancel(), add="+")
         app.bind("<Unmap>", lambda _event: policy_mouse.cancel(), add="+")
 
-        def issue_binding_challenge(role, name):
+        def issue_binding_challenge(role, name, *, rebind=False):
             nonlocal challenge_text, challenge_expires
             mouse.cancel()
             entries.selection_clear(0, tk.END)
             try:
-                reply = call("shared_pilot_step", step_id="bind-" + uuid4().hex, task_id="",
-                             action="issue_binding_challenge", payload={"role": role})
-                result = reply.get("result") or {}
+                if rebind:
+                    reply = call("rebind_session", role=role)
+                    result = reply
+                    expected_state = "challenged"
+                else:
+                    reply = call("shared_pilot_step", step_id="bind-" + uuid4().hex, task_id="",
+                                 action="issue_binding_challenge", payload={"role": role})
+                    result = reply.get("result") or {}
+                    expected_state = "committed"
+                    if result.get("action") != "issue_binding_challenge":
+                        result = {}
                 value, expires = result.get("challenge"), result.get("expiresAt")
-                if (reply.get("ok") is True and reply.get("state") == "committed"
-                        and result.get("action") == "issue_binding_challenge" and result.get("role") == role
+                if (reply.get("ok") is True and reply.get("state") == expected_state
+                        and result.get("role") == role
                         and isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
                         and type(expires) in (int, float) and math.isfinite(expires) and time.time() < expires):
-                    challenge_text = json.dumps({"teamup_binding_challenge": value}, separators=(",", ":"))
+                    argument = "teamup_rebind_challenge" if rebind else "teamup_binding_challenge"
+                    challenge_text = json.dumps({argument: value}, separators=(",", ":"))
                     challenge_expires = expires
-                    feedback.set(f"{name} · 请在已登记的原会话调用一次 trisession_list_tasks")
+                    where = "干净的新会话" if rebind else "已登记的原会话"
+                    feedback.set(f"{name} · 请在{where}调用一次 trisession_list_tasks")
                 else:
                     reason = {"binding_already_verified": "绑定仍有效", "binding_challenge_active": "已有未过期的挑战",
+                              "rebind_write_locked": "仍有未确认停写的尝试",
+                              "rebind_active_attempt": "任务已有尝试，请先完成或确认取消",
+                              "rebind_in_progress": "已有未过期的换绑请求",
                               "binding_challenge_write_locked": "仍有写入尝试，暂不能续验"}.get(
                                   reply.get("code"), "未能签发挑战")
                     feedback.set(f"{name} · {reason}")
@@ -348,10 +384,14 @@ def run_window(call, *, manual_binding=False) -> int:
 
         binding_controls = ttk.LabelFrame(frame, text="绑定手动端")
         binding_controls.pack(fill=tk.X, before=actions)
+        rebind_controls = ttk.LabelFrame(frame, text="更换手动会话")
+        rebind_controls.pack(fill=tk.X, before=actions)
         for role, name in (("kimiwork", "Kimi Work"), ("kimicode", "Kimi Code"), ("antigravity", "Antigravity")):
             ttk.Button(binding_controls, text=name,
                        command=lambda r=role, n=name: issue_binding_challenge(r, n)).pack(side=tk.LEFT)
-        copy = ttk.Button(binding_controls, text="复制参数", command=copy_challenge, state=tk.DISABLED)
+            ttk.Button(rebind_controls, text=name,
+                       command=lambda r=role, n=name: issue_binding_challenge(r, n, rebind=True)).pack(side=tk.LEFT)
+        copy = ttk.Button(actions, text="复制参数", command=copy_challenge, state=tk.DISABLED)
         copy.pack(side=tk.RIGHT)
 
     def card_key():

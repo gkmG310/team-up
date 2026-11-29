@@ -459,7 +459,7 @@
     section.setAttribute("aria-labelledby", "actions-title");
     const validList = Array.isArray(data.userActions);
     const actions = validList ? data.userActions : [];
-    const heading = sectionHeading("需要你处理", "shield-alert", "审批与恢复请回到原应用", validList ? actions.length : "待核");
+    const heading = sectionHeading("需要你处理", "shield-alert", "审批请到 Team up 人工确认窗", validList ? actions.length : "待核");
     heading.querySelector("h2").id = "actions-title";
     section.append(heading);
     if (!validList) {
@@ -1010,7 +1010,7 @@
         }
       });
     });
-    const heading = sectionHeading(data.publicProjection ? "异常提醒" : "异常演示", "alert-triangle", data.publicProjection ? "只读状态；回原应用核对" : "独立样例，不属于主任务", exceptions.length);
+    const heading = sectionHeading(data.publicProjection ? "异常提醒" : "异常演示", "alert-triangle", data.publicProjection ? "查看本轮异常与核对进度" : "独立样例，不属于主任务", exceptions.length);
     heading.querySelector("h2").id = "exceptions-title";
     section.append(heading);
     if (exceptions.length) {
@@ -1048,20 +1048,21 @@
     const button = document.getElementById("toggle-details");
     const announcer = document.getElementById("announcer");
     const sync = () => {
-      const details = [...document.querySelectorAll("details")];
+      const details = [...document.querySelectorAll("#teamup-task-view details")];
       const allOpen = details.length > 0 && details.every((item) => item.open);
       button.dataset.allOpen = String(allOpen);
       button.querySelector("span").textContent = allOpen ? "收起详情" : "展开详情";
     };
     document.addEventListener("toggle", sync, true);
     button.addEventListener("click", () => {
-      const details = [...document.querySelectorAll("details")];
+      const details = [...document.querySelectorAll("#teamup-task-view details")];
       const shouldOpen = details.some((item) => !item.open);
       details.forEach((item) => { item.open = shouldOpen; });
       sync();
       announcer.textContent = shouldOpen ? "已展开全部详情" : "已收起全部详情";
     });
     sync();
+    return sync;
   }
 
   function render(data) {
@@ -1074,25 +1075,51 @@
     renderContractCases(data);
     renderExceptions(data);
     renderLegend();
-    setupDetailsToggle();
   }
 
-  const sample = window.SANYUAN_SAMPLE;
-  const versionAllowed = sample && ((sample.contractVersion === "2.2.0" && ["candidate-awaiting-dsh-confirmation", "frozen-awaiting-dsh-confirmation"].includes(sample.contractStatus)) || (sample.contractVersion === "2.0.0" && sample.contractStatus === "frozen-for-dsh-handoff"));
-  const nativeSource = sample && sample.source && sample.source.kind === "native-bridge" && sample.synthetic === false && typeof sample.source.connectedToNativeSessions === "boolean" && (sample.source.testFixture !== true || sample.source.connectedToNativeSessions === false);
-  const syntheticSource = sample && sample.source && sample.source.kind === "synthetic" && sample.synthetic === true && sample.source.connectedToNativeSessions === false;
-  const sourceAllowed = Boolean(nativeSource || syntheticSource) && (sample.source.testFixture === undefined || typeof sample.source.testFixture === "boolean");
-  if (!versionAllowed || !sourceAllowed) {
-    document.getElementById("main").replaceChildren(element("p", "fatal-message", "只读快照缺失或契约不兼容，无法展示；请核对版本与来源。"));
-    return;
+  const view = document.getElementById("teamup-task-view");
+  const syncDetails = setupDetailsToggle();
+
+  function showSnapshotError(message) {
+    view.querySelector(".fatal-message")?.remove();
+    [...view.children].forEach((node) => node.replaceChildren());
+    view.prepend(element("p", "fatal-message", message));
+    syncDetails();
   }
-  const publicMode = sample.publicProjection === true || sample.source.kind === "native-bridge" || sample.source.origin === "trisession-state";
-  const projector = window.SANYUAN_PUBLIC_PROJECTION;
-  if (publicMode && (!projector || typeof projector.projectPublicSnapshot !== "function")) {
-    document.getElementById("main").replaceChildren(element("p", "fatal-message", "公开投影组件缺失，无法安全展示快照。"));
-    return;
+
+  function refreshSnapshot() {
+    const sample = window.SANYUAN_SAMPLE;
+    const versionAllowed = sample && ((sample.contractVersion === "2.2.0" && ["candidate-awaiting-dsh-confirmation", "frozen-awaiting-dsh-confirmation"].includes(sample.contractStatus)) || (sample.contractVersion === "2.0.0" && sample.contractStatus === "frozen-for-dsh-handoff"));
+    const nativeSource = sample && sample.source && sample.source.kind === "native-bridge" && sample.synthetic === false && typeof sample.source.connectedToNativeSessions === "boolean" && (sample.source.testFixture !== true || sample.source.connectedToNativeSessions === false);
+    const syntheticSource = sample && sample.source && sample.source.kind === "synthetic" && sample.synthetic === true && sample.source.connectedToNativeSessions === false;
+    const sourceAllowed = Boolean(nativeSource || syntheticSource) && (sample.source.testFixture === undefined || typeof sample.source.testFixture === "boolean");
+    if (!versionAllowed || !sourceAllowed) {
+      showSnapshotError("只读快照缺失或契约不兼容，无法展示；请核对版本与来源。");
+      return;
+    }
+    const publicMode = sample.publicProjection === true || sample.source.kind === "native-bridge" || sample.source.origin === "trisession-state";
+    const projector = window.SANYUAN_PUBLIC_PROJECTION;
+    if (publicMode && (!projector || typeof projector.projectPublicSnapshot !== "function")) {
+      showSnapshotError("公开投影组件缺失，无法安全展示快照。");
+      return;
+    }
+    view.querySelectorAll(".fatal-message").forEach((node) => node.remove());
+    const open = new Map([...view.querySelectorAll("details[data-detail-key]")]
+      .map((details) => [details.dataset.detailKey, details.open]));
+    const focus = document.activeElement;
+    const focusedDetail = focus?.tagName === "SUMMARY" && view.contains(focus)
+      ? focus.closest("details[data-detail-key]")?.dataset.detailKey : null;
+    [...view.children].forEach((node) => node.replaceChildren());
+    publicProjectionActive = publicMode;
+    render(publicMode ? projector.projectPublicSnapshot(sample) : sample);
+    view.querySelectorAll("details[data-detail-key]").forEach((details) => {
+      if (open.has(details.dataset.detailKey)) details.open = open.get(details.dataset.detailKey);
+      if (details.dataset.detailKey === focusedDetail) details.querySelector("summary")?.focus({ preventScroll: true });
+    });
+    syncDetails();
+    guardSourceBadge(sample);
   }
-  publicProjectionActive = publicMode;
-  render(publicMode ? projector.projectPublicSnapshot(sample) : sample);
-  guardSourceBadge(sample);
+
+  refreshSnapshot();
+  window.addEventListener("teamup:snapshot", refreshSnapshot);
 })();

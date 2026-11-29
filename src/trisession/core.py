@@ -1785,6 +1785,8 @@ class Service:
         "approval_pending": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
         "approval_set_policy": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
         "propose_task": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
+        "task_draft_status": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
+        "rebind_session": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
         "approval_decide": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
         "shared_pilot_step": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
         "approval_register": {"category": "approval", "enabled": True, "auth": "windows_elevated_admin_token", "task_scoped": False},
@@ -2210,6 +2212,18 @@ class Service:
             )
         except EndpointError as exc:
             raise DomainError(exc.code, str(exc), exit_code=EXIT_BLOCKED) from exc
+        if runtime and dep and dep.get("production_mode") is True:
+            from .shared_rebind import effective_session_sha
+
+            binding = self.binding(endpoint_id)
+            installed = srv.endpoint.get("sessionId") or ""
+            pin = hashlib.sha256(installed.encode("utf-8")).hexdigest()
+            effective = effective_session_sha(self, dep, endpoint_id, binding)
+            if pin != (dep.get(endpoint_id + "_manual") or {}).get("session_sha256") or not effective:
+                raise DomainError("mcp_binding_unverified", "端点会话登记或换绑记录不符", exit_code=EXIT_BLOCKED)
+            if effective != pin:
+                srv.endpoint["sessionId"] = srv.expected_session_id = binding["session_id"]
+                srv.endpoint["expectedConvDigest"] = srv.expected_conv_digest = effective[:12]
         return srv, expected_tool, tool_args, connection_id
 
     def _handle_coordinator_mcp_tool(self, op: str, req: dict[str, Any], caller_token: Any = None) -> dict[str, Any]:
@@ -2293,9 +2307,15 @@ class Service:
                 raise DomainError('mcp_binding_expired', '绑定已过期', exit_code=EXIT_BLOCKED)
             cfg = (deployment.get('opencode_pilot') if role == 'opencode'
                    else deployment.get(role + '_manual') if role != 'dsh' else None)
+            if role in ("kimiwork", "kimicode", "antigravity") and deployment.get("production_mode") is True:
+                from .shared_rebind import effective_session_sha
+
+                session_sha = effective_session_sha(self, deployment, role, binding)
+            else:
+                session_sha = cfg.get("session_sha256") if isinstance(cfg, dict) else None
             if role != 'dsh' and (not isinstance(cfg, dict)
                     or cfg.get('host_version') != binding.get('host_version')
-                    or cfg.get('session_sha256') != hashlib.sha256(binding['session_id'].encode('utf-8')).hexdigest()):
+                    or session_sha != hashlib.sha256(binding['session_id'].encode('utf-8')).hexdigest()):
                 raise DomainError('mcp_binding_unverified', '宿主版本或会话摘要不一致', exit_code=EXIT_BLOCKED)
             if role == 'dsh' and binding.get('host_version') != '0.2.2-rc.5':
                 raise DomainError('mcp_binding_unverified', 'DSH 版本不匹配', exit_code=EXIT_BLOCKED)
@@ -2734,7 +2754,7 @@ class Service:
         from .admin_auth import AdminTokenContext
         from .approval import denied, register_connection, require_approver, require_medium_dsh
         from .mcp_server import EndpointError
-        from . import shared_task_start
+        from . import shared_rebind, shared_task_start
 
         try:
             with self.op_lock:
@@ -2755,12 +2775,21 @@ class Service:
                         shared_task_start.set_approval_policy(conn, req["policy"])
                         conn.execute("COMMIT")
                     return {"ok": True, "approvalPolicy": req["policy"]}
-                if op == "propose_task":
+                if op in ("propose_task", "task_draft_status"):
                     if not starts_enabled:
                         raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
                     session = self._current_desktop_session()
                     require_medium_dsh(caller, self._medium_dsh_sid, session, no_ui_access=True)
+                    if op == "task_draft_status":
+                        return shared_task_start.draft_status(self, req, session)
                     return shared_task_start.propose(self, deployment, req, session)
+                if op == "rebind_session":
+                    if not starts_enabled:
+                        raise denied("rebind_endpoint_unavailable", "当前部署未启用会话换绑")
+                    session = self._current_desktop_session()
+                    require_approver(caller, self._approval_sid, session,
+                                     desktop_mode=self._approval_desktop_mode)
+                    return shared_rebind.issue(self, deployment, req, session)
                 if op == 'shared_pilot_step':
                     if not self._shared_ledger_test:
                         raise denied('approval_endpoint_disabled', '仅共享试点允许此入口')
@@ -2800,10 +2829,15 @@ class Service:
                                 result['requests'].extend(pending_cards(conn))
                                 if starts_enabled:
                                     result['requests'].extend(shared_task_start.pending(conn, desktop_session))
+                                    result['requests'].extend(shared_rebind.pending(conn, desktop_session))
                                     result['approvalPolicy'] = shared_task_start.approval_policy(conn)
                         if production and result.get("ok") is True:
                             self._desktop_anchor = desktop_session
                         return result
+                    if req["request_id"].startswith("rebind-"):
+                        if not starts_enabled:
+                            raise denied("rebind_endpoint_unavailable", "当前部署未启用会话换绑")
+                        return shared_rebind.decide(self, deployment, req, caller)
                     if req["request_id"].startswith("start-"):
                         if not starts_enabled:
                             raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
@@ -2956,10 +2990,10 @@ class Service:
                 if getattr(self, "_shared_ledger_test", False):
                     allowed += ("send_mcp_message",)
                 if getattr(self, "_production_task_preauth", False):
-                    allowed += ("propose_task",)
+                    allowed += ("propose_task", "task_draft_status")
                 high_decision_path = (
                     getattr(self, "_approval_desktop_mode", "separate_session") == "same_desktop_high"
-                    and (op in ("approval_pending", "approval_decide", "approval_set_policy") or
+                    and (op in ("approval_pending", "approval_decide", "approval_set_policy", "rebind_session") or
                          (op == 'shared_pilot_step' and self._shared_ledger_test))
                 )
                 if op not in allowed and not high_decision_path:

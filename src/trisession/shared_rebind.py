@@ -1,0 +1,243 @@
+"""High-confirmed, one-use manual session replacement."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import time
+
+from .core import DomainError, EXIT_BLOCKED, canonical, canonical_identity, digest, utcnow
+from .shared_task_start import MANUAL_ROLES
+
+TIMEOUT = 600
+SESSION = re.compile(r"[A-Za-z0-9._:-]{1,256}")
+REQUEST = re.compile(r"rebind-[a-f0-9]{32}")
+
+
+def _denied(code="rebind_scope_denied"):
+    return DomainError(code, "当前会话换绑请求无法验证", exit_code=EXIT_BLOCKED)
+
+
+def _session_sha(session):
+    return hashlib.sha256(session.encode("utf-8")).hexdigest()
+
+
+def _configured_sha(deployment, role):
+    return (deployment.get(role + "_manual") or {}).get("session_sha256")
+
+
+def _table(conn):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_session_rebinds'").fetchone()
+
+
+def committed(conn, deployment, role, binding):
+    """Return the protected authority for an effective session and generation."""
+    if (deployment.get("production_mode") is not True or role not in MANUAL_ROLES
+            or not binding or not _table(conn)):
+        return None
+    row = conn.execute(
+        "SELECT request_id FROM shared_session_rebinds WHERE state='committed' AND role=? "
+        "AND deployment_id=? AND ledger_id=? AND installed_session_sha=? AND target_id=? AND generation=?",
+        (role, deployment["deployment_id"], deployment["ledger_instance_id"], _configured_sha(deployment, role),
+         binding["session_id"], str(int(binding["generation"]) - 1)),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def effective_session_sha(service, deployment, role, binding):
+    pin = _configured_sha(deployment, role)
+    session = (binding or {}).get("session_id")
+    if not session:
+        return None
+    session_sha = _session_sha(session)
+    if session_sha == pin:
+        return pin
+    if deployment.get("production_mode") is True:
+        with service.store.connect() as conn:
+            if committed(conn, deployment, role, binding):
+                return session_sha
+    return None
+
+
+def _unlocked(service, role):
+    # Reuse the global, cross-namespace physical stop check also used by bind().
+    if service._unconfirmed_write_locks(binding_session_key=role):
+        raise _denied("rebind_write_locked")
+    # A live production plan is limited to its first attempt. Rebinding a
+    # previously dispatched branch would strand it without another dispatch.
+    with service.store.connect() as conn:
+        active = conn.execute(
+            "SELECT 1 FROM attempts a JOIN tasks t ON t.task_id=a.task_id "
+            "JOIN branches b ON b.task_id=a.task_id AND b.role=a.role "
+            "WHERE b.session_key=? AND t.status NOT IN ('accepted','cancelled') LIMIT 1", (role,)
+        ).fetchone()
+    if active:
+        raise _denied("rebind_active_attempt")
+
+
+def issue(service, deployment, request, desktop_session):
+    if set(request) != {"op", "role"} or not isinstance(request["role"], str):
+        raise _denied("rebind_bad_request")
+    role = request["role"]
+    if role not in MANUAL_ROLES or service._manual_runtime_for(role) is None:
+        raise _denied("rebind_endpoint_unavailable")
+    binding = service.binding(role)
+    if (not binding or binding["revoked_at"] or not binding.get("generation")
+            or not effective_session_sha(service, deployment, role, binding)):
+        raise _denied()
+    _unlocked(service, role)
+    request_id, challenge = "rebind-" + secrets.token_hex(16), secrets.token_hex(32)
+    now = time.time()
+    expires_at = now + TIMEOUT
+    with service.store.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS shared_session_rebinds ("
+            "request_id TEXT PRIMARY KEY, role TEXT NOT NULL, deployment_id TEXT NOT NULL, ledger_id TEXT NOT NULL, "
+            "installed_session_sha TEXT NOT NULL, generation TEXT NOT NULL, prior_id TEXT NOT NULL, "
+            "challenge_sha TEXT NOT NULL UNIQUE, desktop_session INTEGER NOT NULL, expires_at REAL NOT NULL, "
+            "state TEXT NOT NULL CHECK(state IN ('challenged','pending','rejected','committed')), target_id TEXT, card_json TEXT)"
+        )
+        if conn.execute("SELECT 1 FROM shared_session_rebinds WHERE role=? AND expires_at>? "
+                        "AND desktop_session=? AND state IN ('challenged','pending')",
+                        (role, now, desktop_session)).fetchone():
+            raise _denied("rebind_in_progress")
+        conn.execute("INSERT INTO shared_session_rebinds VALUES (?,?,?,?,?,?,?,?,?,?,'challenged',NULL,NULL)", (
+            request_id, role, deployment["deployment_id"], deployment["ledger_instance_id"],
+            _configured_sha(deployment, role), binding["generation"], binding["session_id"],
+            _session_sha(challenge), desktop_session, expires_at))
+        conn.execute("COMMIT")
+    return {"ok": True, "state": "challenged", "requestId": request_id, "role": role,
+            "challenge": challenge, "expiresAt": expires_at}
+
+
+def _matches(row, deployment, role, desktop_session, binding):
+    return (row is not None and binding is not None and not binding["revoked_at"]
+            and row["role"] == role and row["desktop_session"] == desktop_session
+            and row["deployment_id"] == deployment["deployment_id"]
+            and row["ledger_id"] == deployment["ledger_instance_id"]
+            and row["installed_session_sha"] == _configured_sha(deployment, role)
+            and row["generation"] == binding["generation"] and row["prior_id"] == binding["session_id"])
+
+
+def capture(service, deployment, role, session, challenge, desktop_session):
+    """Consume the new session's challenge without changing the live binding."""
+    if (role not in MANUAL_ROLES or not isinstance(session, str) or not SESSION.fullmatch(session)
+            or not isinstance(challenge, str) or not re.fullmatch(r"[a-f0-9]{64}", challenge)):
+        raise _denied("rebind_proof_invalid")
+    _unlocked(service, role)
+    binding = service.binding(role)
+    live_role, generation = service._read_live_control_state()
+    target_identity = canonical_identity((binding or {}).get("host"), session)
+    if (live_role != "codex" or not binding or session == binding["session_id"]
+            or any(canonical_identity(other["host"], other["session_id"]) == target_identity
+                   for other in service.store.rows("bindings"))):
+        raise _denied("rebind_proof_invalid")
+    with service.store.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = (conn.execute("SELECT * FROM shared_session_rebinds WHERE challenge_sha=?",
+                            (_session_sha(challenge),)).fetchone() if _table(conn) else None)
+        if (not _matches(row, deployment, role, desktop_session, binding)
+                or row["state"] != "challenged" or row["expires_at"] <= time.time()
+                or conn.execute("SELECT 1 FROM shared_session_rebinds WHERE role=? AND state='committed' "
+                                "AND (prior_id=? OR target_id=?)", (role, session, session)).fetchone()
+                or conn.execute("SELECT 1 FROM attempts WHERE target_host=? AND target_session_id=?",
+                                (binding["host"], session)).fetchone()):
+            raise _denied("rebind_proof_invalid")
+        detail = {"role": role, "oldSession": binding["session_id"], "newSession": session,
+                  "newGeneration": str(int(binding["generation"]) + 1)}
+        card = {"requestId": row["request_id"], "taskId": row["request_id"], "tool": "rebind_session",
+                "host": binding["host"], "sessionDigest": _session_sha(session),
+                "attempt": 0, "bindingGeneration": binding["generation"], "controlGeneration": generation,
+                "argsSha": digest(detail), "expiresAt": row["expires_at"], "artifacts": [],
+                "deploymentId": row["deployment_id"], "ledgerId": row["ledger_id"], "rebind": detail}
+        card["displayedDigest"] = digest(card)
+        if conn.execute("UPDATE shared_session_rebinds SET state='pending',target_id=?,card_json=? "
+                        "WHERE request_id=? AND state='challenged' AND expires_at>?",
+                        (session, canonical(card), row["request_id"], time.time())).rowcount != 1:
+            raise _denied("rebind_proof_invalid")
+        conn.execute("COMMIT")
+    return {"status": "pending_high_approval", "requestId": row["request_id"]}
+
+
+def pending(conn, desktop_session):
+    if not _table(conn):
+        return []
+    return [json.loads(row[0]) for row in conn.execute(
+        "SELECT card_json FROM shared_session_rebinds WHERE desktop_session=? AND state='pending' "
+        "AND expires_at>? ORDER BY expires_at", (desktop_session, time.time()))]
+
+
+def decide(service, deployment, request, caller):
+    from .admin_auth import sign_operation_grant
+
+    request_id, decision = request["request_id"], request["decision"]
+    if not REQUEST.fullmatch(request_id) or decision not in ("status", "reject", "approve"):
+        raise _denied("rebind_bad_request")
+    with service.store.connect() as conn:
+        row = (conn.execute("SELECT * FROM shared_session_rebinds WHERE request_id=?", (request_id,)).fetchone()
+               if _table(conn) else None)
+    if not row or row["desktop_session"] != caller.session_id or row["state"] == "challenged":
+        raise _denied()
+    card = json.loads(row["card_json"])
+    displayed = card.pop("displayedDigest")
+    if not hmac.compare_digest(displayed, request["displayed_digest"]) or displayed != digest(card):
+        raise _denied("rebind_card_changed")
+    state = "expired" if row["state"] == "pending" and row["expires_at"] <= time.time() else row["state"]
+    if state != "pending" or decision == "status":
+        return {"ok": True, "state": state}
+    if decision == "reject":
+        with service.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("UPDATE shared_session_rebinds SET state='rejected' WHERE request_id=? "
+                            "AND state='pending' AND expires_at>? AND card_json=?",
+                            (request_id, time.time(), row["card_json"])).rowcount != 1:
+                raise _denied()
+            conn.execute("COMMIT")
+        return {"ok": True, "state": "rejected"}
+
+    role = row["role"]
+    binding = service.binding(role)
+    controller, generation = service._read_live_control_state()
+    if (not _matches(row, deployment, role, caller.session_id, binding) or controller != "codex"
+            or card["controlGeneration"] != generation or card["rebind"]["newSession"] != row["target_id"]
+            or service._shared_setup_active or service._active_operation_grant is not None
+            or service._pending_proof_consumer is not None):
+        raise _denied()
+    _unlocked(service, role)
+    issuer = (deployment.get("trusted_issuers") or {}).get("shared-setup") or {}
+    secret = issuer.get("key_material")
+    if not isinstance(secret, str) or not secret or _session_sha(secret) != issuer.get("fingerprint_sha256"):
+        raise _denied()
+    grant = sign_operation_grant(secret=secret, issuer_id="shared-setup", role="codex", action="bind",
+                                 ledger_id=row["ledger_id"], deployment_id=row["deployment_id"],
+                                 control_generation=generation,
+                                 binding_generation=str((service.binding("codex") or {}).get("generation") or "0"))
+    evidence = {"method": "protected-session-rebind", "checked_at": utcnow(), "host_version": binding["host_version"],
+                "host": binding["host"], "session_id": row["target_id"]}
+
+    def commit(conn):
+        # The binding event and consumed High card must be committed together.
+        updated = conn.execute("SELECT session_id,generation,verified FROM bindings WHERE role=?", (role,)).fetchone()
+        if (not updated or tuple(updated) != (row["target_id"], card["rebind"]["newGeneration"], "1")
+                or service._current_desktop_session() != caller.session_id
+                or conn.execute("UPDATE shared_session_rebinds SET state='committed' WHERE request_id=? "
+                                "AND state='pending' AND expires_at>? AND card_json=?",
+                                (request_id, time.time(), row["card_json"])).rowcount != 1):
+            raise _denied()
+
+    service._shared_setup_active = True
+    service.set_operation_grant(grant)
+    try:
+        with service._with_proof_consumer(commit):
+            service.bind(role=role, harness=binding["harness"], host=binding["host"], session_id=row["target_id"],
+                         account=binding["account"], workspace=binding["workspace"], host_version=binding["host_version"],
+                         transport=binding["transport"], evidence=evidence, verified=True,
+                         capabilities=json.loads(binding.get("capabilities_json") or "[]"),
+                         manifest_hash=binding.get("manifest_hash") or "", actor="codex")
+    finally:
+        service.set_operation_grant(None)
+        service._shared_setup_active = False
+    return {"ok": True, "state": "committed", "bindingGeneration": card["rebind"]["newGeneration"]}

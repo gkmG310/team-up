@@ -111,7 +111,7 @@ class KimiWorkCoordinator:
                            "kimiwork": "kimi-work-desktop"}[self.endpoint_id]
             if (binding.get("harness") != self.endpoint_id or binding.get("host") != native_host
                     or binding.get("host_version") != self.config["host_version"]
-                    or hashlib.sha256(binding["session_id"].encode("utf-8")).hexdigest() != self.config["session_sha256"]):
+                    or hashlib.sha256(binding["session_id"].encode("utf-8")).hexdigest() != self.session_sha(binding)):
                 raise IntentError("binding_unverified")
         return server
 
@@ -140,9 +140,36 @@ class KimiWorkCoordinator:
     def _resolve_for_post(self, _db, tool, args):
         return self._attempt(self.server(None, setup=True), tool, args)
 
+    def session_sha(self, binding):
+        if not (self.shared_ledger and getattr(self.service, "_production_mode", False) is True):
+            return self.config["session_sha256"]
+        from .shared_rebind import effective_session_sha
+
+        deployment, _ = self.service._load_deployment()
+        return effective_session_sha(self.service, deployment or {}, self.endpoint_id, binding)
+
+    def credentials(self):
+        initial = {key: self.config[key] for key in ("connection_id", "connection_proof")}
+        if not (self.shared_ledger and getattr(self.service, "_production_mode", False) is True):
+            return initial
+        from .shared_rebind import committed
+
+        deployment, _ = self.service._load_deployment()
+        binding = self.service.binding(self.endpoint_id)
+        with self.service.store.connect() as conn:
+            request = committed(conn, deployment or {}, self.endpoint_id, binding)
+        if not request:
+            return initial
+        # Secrets stay inside the coordinator. Derive a new stable credential
+        # after restart; the old proof store entries retain their former epoch.
+        proof = hmac.new(initial["connection_proof"].encode("ascii"), request.encode("ascii"),
+                         hashlib.sha256).hexdigest()
+        return {"connection_id": request, "connection_proof": proof}
+
     def _register_initial_connection(self, server):
-        # A configured connection is enrolled once. Expiry and revocation stay effective.
-        connection_id = self.config["connection_id"]
+        # A configured generation is enrolled once. Expiry and revocation stay effective.
+        credentials = self.credentials()
+        connection_id = credentials["connection_id"]
         with closing(sqlite3.connect(server.proof_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             table = db.execute("SELECT 1 FROM sqlite_master WHERE name='trusted_connections'").fetchone()
             exists = table and db.execute(
@@ -150,7 +177,7 @@ class KimiWorkCoordinator:
             ).fetchone()
         if not exists:
             register_connection(server, connection_id=connection_id, credential_sha=hashlib.sha256(
-                self.config["connection_proof"].encode("ascii")).hexdigest())
+                credentials["connection_proof"].encode("ascii")).hexdigest())
 
     def _binding(self, server):
         row = self.service._mcp_binding(server.endpoint)
@@ -184,13 +211,38 @@ class KimiWorkCoordinator:
                     require_medium_dsh(caller, self.desktop_sid, self.service._current_desktop_session(), no_ui_access=True)
                 if op == 'kimiwork_verify_binding':
                     session, call_id = req['session_id'], req['host_call_id']
+                    from . import shared_rebind, shared_task_start
+
+                    binding = self.service.binding(self.endpoint_id) or {}
+                    if set(req['tool_args']) == {'teamup_rebind_challenge'}:
+                        deployment, _ = self.service._load_deployment()
+                        if (not production or not self.shared_ledger or req['tool_name'] != VERIFY_TOOL
+                                or not deployment or not shared_task_start.enabled(self.service, deployment)
+                                or not isinstance(call_id, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,160}', call_id)):
+                            raise IntentError('receipt_scope_unverified')
+                        server, _, _, _ = self.service._load_coordinator_mcp_tool(
+                            'list_mcp_tasks', {'op': 'list_mcp_tasks', 'endpoint_id': self.endpoint_id, 'tool_args': {}},
+                            caller, kimiwork_internal=True)
+                        if self.endpoint_id == 'kimicode':
+                            cwd = req['host_cwd']
+                            if (not isinstance(cwd, str) or not Path(cwd).is_absolute()
+                                    or Path(cwd).resolve(strict=True) != Path(server.endpoint['workspace']).resolve(strict=True)):
+                                raise IntentError('receipt_scope_unverified')
+                        if self.endpoint_id == 'antigravity' and (
+                            not isinstance(session, str) or not re.fullmatch(r'[a-f0-9-]{36}', session)
+                        ):
+                            raise IntentError('receipt_scope_unverified')
+                        payload = shared_rebind.capture(self.service, deployment, self.endpoint_id, session,
+                                                        req['tool_args']['teamup_rebind_challenge'], desktop_session)
+                        return {'ok': True, 'hook': veto(payload)}
                     challenge = req['tool_args'].get('teamup_binding_challenge')
+                    session_sha = self.session_sha(binding)
                     if (not self.shared_ledger or req['tool_name'] != VERIFY_TOOL
                             or set(req['tool_args']) != {'teamup_binding_challenge'}
                             or not isinstance(challenge, str) or not re.fullmatch(r'[a-f0-9]{64}', challenge)
                             or not isinstance(session, str) or not 0 < len(session) <= 256
-                            or not hmac.compare_digest(hashlib.sha256(session.encode('utf-8')).hexdigest(),
-                                                       self.config['session_sha256'])
+                            or not session_sha or not hmac.compare_digest(
+                                hashlib.sha256(session.encode('utf-8')).hexdigest(), session_sha)
                             or not isinstance(call_id, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,160}', call_id)):
                         raise IntentError('receipt_scope_unverified')
                     server, _, _, _ = self.service._load_coordinator_mcp_tool(
@@ -224,7 +276,7 @@ class KimiWorkCoordinator:
                                     'status': 'binding_verified', 'endpoint': self.endpoint_id,
                                     'deployment_id': row[0], 'ledger_id': row[1], 'binding_generation': row[2],
                                     'challenge_sha256': challenge_sha, 'expires_at': row[4],
-                                    'session_digest': self.config['session_sha256'], 'tool_call_id': call_id,
+                                    'session_digest': session_sha, 'tool_call_id': call_id,
                                 }.items())
                                 or not verify_receipt(self.config['public_key_hex'], receipt_bytes(saved['receipt']), saved.get('signature'))):
                             raise IntentError('binding_challenge_invalid')
@@ -234,7 +286,7 @@ class KimiWorkCoordinator:
                     payload = {'status': 'binding_verified', 'endpoint': self.endpoint_id,
                                'deployment_id': row[0], 'ledger_id': row[1], 'binding_generation': row[2],
                                'challenge_sha256': challenge_sha, 'expires_at': row[4], 'issued_at': time.time(),
-                               'session_digest': self.config['session_sha256'], 'tool_call_id': call_id,
+                               'session_digest': session_sha, 'tool_call_id': call_id,
                                'hostCompletion': 'not_verified'}
                     signed = {'receipt': payload, 'signature': self._sign(receipt_bytes(payload))}
                     if not verify_receipt(self.config['public_key_hex'], receipt_bytes(payload), signed['signature']):
@@ -281,13 +333,11 @@ class KimiWorkCoordinator:
                     attempt = self._attempt(server, tool, args)
                     self._register_initial_connection(server)
                     ticket = self.queue.request(server, tool=tool, args=args, call_id=call_id,
-                                                connection_id=self.config["connection_id"],
-                                                connection_proof=self.config["connection_proof"])
+                                                **self.credentials())
                     if ticket.get("state") != "issued":
                         raise IntentError("receipt_scope_unverified")
-                    result = server.call(tool, args, connection_id=self.config["connection_id"],
-                                         connection_proof=self.config["connection_proof"],
-                                         proof_nonce=ticket["proofNonce"], approval_request_id=ticket["requestId"])
+                    result = server.call(tool, args, proof_nonce=ticket["proofNonce"],
+                                         approval_request_id=ticket["requestId"], **self.credentials())
                     data = result.get("structuredContent")
                     if result.get("isError") or not isinstance(data, dict) or not isinstance(data.get("messages"), list):
                         raise IntentError("receipt_scope_unverified")
@@ -321,8 +371,7 @@ class KimiWorkCoordinator:
                     self._register_initial_connection(server)
                     card = self.queue.request(
                         server, tool=tool, args=args, call_id=call_id,
-                        connection_id=self.config["connection_id"], connection_proof=self.config["connection_proof"],
-                        hook_evidence=ticket["hook_evidence"],
+                        hook_evidence=ticket["hook_evidence"], **self.credentials(),
                     )
                     if tool in WRITE_TOOLS and card.get("state") == "approved":
                         current = self.queue.intents[card["requestId"]]
@@ -435,7 +484,7 @@ class KimiWorkCoordinator:
                     return {"status": "needs_verification", "reason_code": "approval_state_lost"}
             return result
         result = self.ledger.reconcile_coordinator_receipt(binding, intent_id, server,
-                                                          connection_proof=self.config["connection_proof"])
+                                                          connection_proof=self.credentials()["connection_proof"])
         receipt = result.get("receipt") or {}
         claim = receipt.get("claim_receipt")
         if claim:

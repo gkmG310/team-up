@@ -1,10 +1,12 @@
 """Shared board projection and transport without launching a desktop host."""
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import replace
 import importlib.util
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 from threading import Thread
 import unittest
@@ -41,10 +43,21 @@ class SharedBoardTests(unittest.TestCase):
                                       "windows_named_pipe_client_token", session_id=5, identity_complete=True,
                                       admin_group_present=True, admin_group_enabled=False,
                                       admin_group_deny_only=True, ui_access=False)
+            with closing(sqlite3.connect(root / "real" / "hub.sqlite3")) as conn, conn:
+                conn.execute(
+                    "INSERT INTO bindings(role,session_id,generation,verified,verified_at) VALUES(?,?,?,?,?)",
+                    ("antigravity", "private-host-session", "2", "1", "2000-01-01T00:00:00+00:00"),
+                )
             request = {"op": "board_snapshot", "deployment_id": "DEP-SIX-PROD-01234567"}
             with patch("trisession.admin_auth.active_console_session_id", return_value=5) as console:
                 response = service.handle_coordinator_pipe_request(request, token)
                 self.assertTrue(response["ok"], response)
+                bindings = response["snapshot"]["bindingSessions"]
+                self.assertEqual(len(bindings), 6)
+                ag = next(row for row in bindings if row["id"] == "antigravity")
+                self.assertEqual((ag["state"], ag["generation"], ag["bindingMode"]), ("expired", "2", "manual"))
+                self.assertRegex(ag["sessionRef"], r"^SN-[A-F0-9]{8}$")
+                self.assertNotIn("private-host-session", json.dumps(response))
                 self.assertIsNone(service._desktop_anchor)
                 self.assertEqual(service.handle_coordinator_pipe_request(
                     request, replace(token, ui_access=True))["code"], "board_identity_denied")

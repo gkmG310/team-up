@@ -167,6 +167,7 @@ class SixProductionFlowTests(unittest.TestCase):
                     runtime = svc._manual_runtimes[role]
                     runtime.server.side_effect = lambda *_a, ref=server, **_kw: copy(ref)
                     runtime.config = credentials[role]
+                    runtime.credentials.return_value = credentials[role]
 
             acl = Mock()
 

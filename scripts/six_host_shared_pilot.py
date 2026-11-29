@@ -1076,12 +1076,15 @@ def _read_shared_preflight(shared: dict, config_dir: Path, *, ledger_path: Path 
     ledger = Path(ledger_path) if ledger_path is not None else Path(shared["state_root"]) / "real" / "hub.sqlite3"
     if not verify_protected_path(ledger, service_sid=shared["service_sid"], private=True, exact_trust=True):
         raise PermissionError("shared bootstrap ledger is not protected")
+    from trisession.shared_rebind import committed
+
     with closing(sqlite3.connect(ledger.resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         tasks = [dict(row) for row in db.execute("SELECT task_id,source,plan_json FROM tasks")]
         bindings = [dict(row) for row in db.execute("SELECT * FROM bindings")]
+        rebound_roles = {row["role"] for row in bindings if committed(db, shared, row["role"], row)}
         if not tasks and not bindings:
             _assert_no_orphan_business_state(db)
     if not tasks and not bindings:
@@ -1097,8 +1100,9 @@ def _read_shared_preflight(shared: dict, config_dir: Path, *, ledger_path: Path 
     for row in bindings:
         role = row["role"]
         target = targets[role]
-        checks = {"session_id": "sessionId", "host": "host", "workspace": "workspace",
-                  "account": "account", "host_version": "hostVersion"}
+        checks = {"host": "host", "workspace": "workspace", "account": "account", "host_version": "hostVersion"}
+        if role not in rebound_roles:
+            checks["session_id"] = "sessionId"
         if (row.get("harness") != role or row.get("transport") != ("self" if role == "codex" else "mcp-claim")
                 or row.get("revoked_at") or any(row.get(key) != target.get(value) for key, value in checks.items())):
             raise RuntimeError("shared binding changed; preserve state")

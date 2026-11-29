@@ -1,14 +1,15 @@
 """Kimi R2 只读进度窗的 DSH 适配入口。
 
 同一后端投影 → `kimi_contract.to_kimi_2_2` → Kimi R2 窗口。
-窗口只读；不发起网络请求（CSP connect-src none），服务端可以 live 拉取后端或在
-demo 模式使用本机合成服务。
+共享工作台只允许本机同源的草案提交和状态查询。审批留在 High IL 窗。
+其余模式使用只读后端快照或本机合成服务。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -17,34 +18,51 @@ from pathlib import Path
 from typing import Any
 
 WINDOW_DIR = Path(__file__).resolve().parent
-sys.path[:0] = [str(WINDOW_DIR.parent / "src"), str(WINDOW_DIR)]
+sys.path[:0] = [str(WINDOW_DIR.parent / "src"), str(WINDOW_DIR), str(WINDOW_DIR.parent / "scripts")]
 
 from trisession.adapters import build_registry
 from trisession.admin_auth import call_admin_pipe, get_current_windows_token_identity, load_coordinator_client
 from trisession.core import Service
 from trisession.kimi_contract import to_kimi_2_2
+from trisession.shared_task_start import DRAFT_ID
 from trisession.snapshot import SHARED_ROLE_NAMES, build_snapshot
 
+from approval_window import MAX_TASK_DRAFT_BYTES, submit_task_draft
 from board_window import WindowState
 
 VENDOR = WINDOW_DIR / "kimi_vendor"
 SHARED_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
               "font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+WORKBENCH_CSP = SHARED_CSP.replace("connect-src 'none'", "connect-src 'self'")
+DRAFT_STATUS_PATH = "/api/drafts/status"
+DRAFT_PROPOSE_PATH = "/api/drafts/propose"
+DRAFT_STATES = {"pending", "expired", "rejected", "committed"}
+DRAFT_ERRORS = {
+    "bad_task_draft": 400,
+    "worktree_base_mismatch": 409,
+    "task_draft_changed": 409,
+    "approval_queue_full": 409,
+    "task_draft_not_found": 404,
+    "task_start_disabled": 503,
+}
 SHARED_REFRESH_SECONDS = 8
 SHARED_PIPE_TIMEOUT_SECONDS = 5
-SHARED_ASSETS = {"styles.css", "app.js", "dsh-adapter.js", "public-projection.js"}
+SHARED_ASSETS = {"styles.css", "app.js", "dsh-adapter.js", "public-projection.js", "workbench.js"}
 SHARED_STATUS_JS = """
 (() => {
   const host = document.querySelector(".header-actions");
   if (!host) return;
   const meta = window.SANYUAN_WINDOW_META;
-  const badge = document.createElement("span");
-  badge.id = "window-health";
-  badge.setAttribute("role", "status");
+  let badge = document.getElementById("window-health");
+  if (!badge) {
+    badge = document.createElement("span");
+    badge.id = "window-health";
+    badge.setAttribute("role", "status");
+    host.prepend(badge);
+  }
   badge.className = "status-badge " + (meta.online ? "status-delivered" : "status-needs-verification");
   badge.textContent = meta.online ? "在线 · " + meta.lastSuccessAt :
       (meta.lastSuccessAt ? "离线 · 最后快照 " + meta.lastSuccessAt : "离线 · 暂无快照");
-  host.prepend(badge);
 })();
 """
 
@@ -77,7 +95,8 @@ def _demo_snapshot() -> dict[str, Any]:
         return _DEMO_CACHE
 
 
-def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *, shared: bool = False):
+def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *,
+                 shared: bool = False, draft_call=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -88,7 +107,7 @@ def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *, s
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             if shared:
-                self.send_header("Content-Security-Policy", SHARED_CSP)
+                self.send_header("Content-Security-Policy", WORKBENCH_CSP if draft_call is not None else SHARED_CSP)
                 self.send_header("Cross-Origin-Resource-Policy", "same-origin")
                 self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
@@ -100,17 +119,129 @@ def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *, s
             snapshot, offline, last_ok = state.snapshot() if state else (None, True, "")
             return snapshot, not offline, last_ok
 
+        def _draft_json(self, status, body):
+            self._send(status, json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8")
+
+        def _draft_error(self, status, code):
+            self._draft_json(status, {"ok": False, "code": code})
+
+        def _local_host(self):
+            return (self.client_address[0] == "127.0.0.1"
+                    and self.headers.get_all("Host") == [f"127.0.0.1:{self.server.server_port}"])
+
+        def _draft_origin(self, *, browser_read=False):
+            if not self._local_host():
+                return False
+            expected = f"http://127.0.0.1:{self.server.server_port}"
+            origins = self.headers.get_all("Origin")
+            site = self.headers.get_all("Sec-Fetch-Site")
+            if site is not None and site != ["same-origin"]:
+                return False
+            if origins is not None:
+                return origins == [expected]
+            return browser_read and site == ["same-origin"]
+
+        def _draft_result(self, result, *, submit=False):
+            if not isinstance(result, dict):
+                self._draft_error(503, "draft_unavailable")
+                return
+            if result.get("ok") is not True:
+                code = result.get("code")
+                if isinstance(code, str) and code in DRAFT_ERRORS:
+                    self._draft_error(DRAFT_ERRORS[code], code)
+                else:
+                    self._draft_error(503, "draft_unavailable")
+                return
+            request_id, state = result.get("requestId"), result.get("state")
+            if (not isinstance(request_id, str) or not DRAFT_ID.fullmatch(request_id)
+                    or not isinstance(state, str) or state not in DRAFT_STATES):
+                self._draft_error(503, "draft_unavailable")
+                return
+            body = {"ok": True, "requestId": request_id, "state": state}
+            if state == "committed":
+                task_id = result.get("taskId")
+                if not isinstance(task_id, str) or not re.fullmatch(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", task_id):
+                    self._draft_error(503, "draft_unavailable")
+                    return
+                body["taskId"] = task_id
+            self._draft_json(202 if submit and state == "pending" else 200, body)
+
+        def _draft_status(self, query):
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "draft_origin_denied")
+                return
+            field, _, request_id = query.partition("=")
+            if field != "request_id" or not DRAFT_ID.fullmatch(request_id):
+                self._draft_error(400, "bad_task_draft")
+                return
+            try:
+                result = draft_call("task_draft_status", request_id=request_id)
+            except (OSError, ValueError, RuntimeError):
+                self._draft_error(503, "draft_unavailable")
+                return
+            self._draft_result(result)
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not shared or draft_call is None:
+                self.send_error(501)
+                return
+            if self.path != DRAFT_PROPOSE_PATH:
+                self._draft_error(404, "not_found")
+                return
+            if not self._draft_origin():
+                self._draft_error(403, "draft_origin_denied")
+                return
+            types = self.headers.get_all("Content-Type", [])
+            if len(types) != 1 or self.headers.get_content_type() != "application/json":
+                self._draft_error(415, "draft_json_required")
+                return
+            lengths = self.headers.get_all("Content-Length", [])
+            if (self.headers.get_all("Transfer-Encoding") is not None
+                    or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,5}", lengths[0])):
+                self._draft_error(400, "bad_task_draft")
+                return
+            size = int(lengths[0])
+            if size > MAX_TASK_DRAFT_BYTES:
+                self._draft_error(413, "draft_too_large")
+                return
+            self.connection.settimeout(SHARED_PIPE_TIMEOUT_SECONDS)
+            try:
+                raw = self.rfile.read(size)
+            except OSError:
+                self._draft_error(400, "bad_task_draft")
+                return
+            if len(raw) != size:
+                self._draft_error(400, "bad_task_draft")
+                return
+            try:
+                result = submit_task_draft(draft_call, raw)
+            except (ValueError, RecursionError):
+                self._draft_error(400, "bad_task_draft")
+                return
+            except (OSError, RuntimeError):
+                self._draft_error(503, "draft_unavailable")
+                return
+            self._draft_result(result, submit=True)
+
         def do_GET(self) -> None:  # noqa: N802
-            if shared and self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+            if shared and not self._local_host():
                 self._send(400, b"bad host", "text/plain; charset=utf-8")
                 return
-            path = self.path.split("?")[0]
+            path, _, query = self.path.partition("?")
+            if path == DRAFT_STATUS_PATH and shared and draft_call is not None:
+                self._draft_status(query)
+                return
             if path in ("/", "/index.html"):
                 page = (VENDOR / "index.html").read_bytes()
                 if shared:
-                    page = page.replace(b"connect-src 'self'", b"connect-src 'none'")
-                    page = page.replace(b'<script defer src="window-status.js"></script>',
-                                        f'<meta http-equiv="refresh" content="{SHARED_REFRESH_SECONDS}">'.encode("ascii"))
+                    if draft_call is None:
+                        page = page.replace(b"connect-src 'self'", b"connect-src 'none'")
+                        refresh = f'<meta http-equiv="refresh" content="{SHARED_REFRESH_SECONDS}">'.encode("ascii")
+                    else:
+                        page = page.replace(b"connect-src 'none'", b"connect-src 'self'")
+                        refresh = b'<script defer src="workbench.js"></script>'
+                    page = page.replace(b'<script defer src="window-status.js"></script>', refresh)
                     page = page.replace("三原协作 · 进度窗".encode(), "Team up · 六端看板".encode())
                     page = page.replace("只读设计 · 不连接原会话".encode(), "只读看板 · 同账本快照".encode())
                     page = page.replace("离线 Demo · 无网络请求".encode(), "批准请到 Team up 人工确认窗".encode())
@@ -151,10 +282,8 @@ def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *, s
                 if shared and name == "app.js":
                     names = json.dumps({**SHARED_ROLE_NAMES, "kimi": "Kimi Code", "all": "六端"})
                     prior = '{ codex: "Codex", dsh: "DSH", kimi: "Kimi Code", all: "三端" }'.encode()
-                    if body.count(prior) != 1:
-                        self._send(503, b"board asset incompatible", "text/plain; charset=utf-8")
-                        return
-                    body = body.replace(prior, names.encode("ascii"), 1)
+                    if body.count(prior) == 1:
+                        body = body.replace(prior, names.encode("ascii"), 1)
                 self._send(200, body, content_type + "; charset=utf-8")
                 return
             self._send(404, b"not found", "text/plain; charset=utf-8")
@@ -190,7 +319,7 @@ class SharedWindowState:
             stop.wait(self.refresh)
 
 
-def _shared_reader(config_dir: Path):
+def _shared_channel(config_dir: Path):
     token = get_current_windows_token_identity()
     if (token.source != "windows_process_token" or not token.identity_complete
             or token.integrity_level != "Medium" or token.elevated is not False
@@ -200,13 +329,21 @@ def _shared_reader(config_dir: Path):
     if descriptor is None:
         raise ValueError("缺少受保护的协调器连接描述")
 
-    def read() -> dict[str, Any]:
-        result = call_admin_pipe(
-            descriptor["coordinator_pipe"],
-            {"op": "board_snapshot", "deployment_id": descriptor["deployment_id"]},
+    def call(op, **values):
+        return call_admin_pipe(
+            descriptor["coordinator_pipe"], {"op": op, **values},
             expected_server_sid=descriptor["service_sid"], expected_server_mode=descriptor["service_sid_mode"],
             require_server_identity=True, timeout_sec=min(SHARED_PIPE_TIMEOUT_SECONDS, descriptor["pipe_io_timeout_sec"]),
         )
+
+    return descriptor, call
+
+
+def _shared_reader(config_dir: Path, *, channel=None):
+    descriptor, call = channel or _shared_channel(config_dir)
+
+    def read() -> dict[str, Any]:
+        result = call("board_snapshot", deployment_id=descriptor["deployment_id"])
         if (not isinstance(result, dict) or result.get("ok") is not True
                 or result.get("deploymentId") != descriptor["deployment_id"]):
             raise ValueError("共享看板不可用")
@@ -233,14 +370,19 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("共享看板使用当前任务")
     if not shared and not args.demo and not args.token:
         parser.error("实时窗口需要 TRISESSION_BOARD_TOKEN")
+    draft_call = None
     if shared:
         try:
-            state = SharedWindowState(_shared_reader(args.shared_config_dir))
+            channel = _shared_channel(args.shared_config_dir)
+            state = SharedWindowState(_shared_reader(args.shared_config_dir, channel=channel))
+            if channel[0]["deployment_id"].startswith("DEP-SIX-PROD-"):
+                draft_call = channel[1]
         except ValueError as exc:
             parser.error(str(exc))
     else:
         state = None if args.demo else WindowState(args.board_url, args.token, args.task, 2, contract="2.2")
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state, args.demo, shared=shared))
+    handler = make_handler(state, args.demo, shared=shared, draft_call=draft_call)
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
     server.daemon_threads = True
     if args.detach_console and shared and os.name == "nt":
         import ctypes

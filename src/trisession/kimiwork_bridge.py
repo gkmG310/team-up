@@ -190,6 +190,7 @@ class SharedMcp:
             self.tools = [{**tool, 'inputSchema': {**tool['inputSchema'], 'properties': {
                 **tool['inputSchema'].get('properties', {}),
                 'teamup_binding_challenge': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'},
+                'teamup_rebind_challenge': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'},
             }}} if tool['name'] == VERIFY_TOOL else tool for tool in self.tools]
         if linked:
             self.tools = [

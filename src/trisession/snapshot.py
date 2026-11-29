@@ -627,6 +627,7 @@ _DYNAMIC_MAPS = {"artifactRefs", "artifactVerifications", "evidenceVerifications
                  "sessions", "expectedSubtaskIds", "artifactHashes"}
 _PUBLIC_KEYS = {
     "approvalPolicy", "wakeDiagnostic", "reasonCode", "win32Error",
+    "bindingSessions", "generation", "verifiedUntil", "bindingMode",
     "contractVersion", "contractStatus", "synthetic", "scenarioId", "snapshotAt",
     "source", "pilot", "backendMissingForProduction", "task", "agents", "userActions",
     "messages", "contractCases", "exceptions", "extensionScenario", "publicProjection",
@@ -756,6 +757,28 @@ def build_shared_snapshot(service: Service, *, production: bool = False) -> dict
 
         with service.store.connect() as conn:
             snapshot["approvalPolicy"] = approval_policy(conn)
+        now = datetime.now(timezone.utc)
+        sessions = []
+        for role in SHARED_ROLE_NAMES:
+            binding = service.binding(role) or {}
+            identity = binding.get("session_id") or ""
+            checked = parse_timestamp(str(binding.get("verified_at") or ""))
+            expiry = checked + timedelta(hours=24) if checked else None
+            configured = parse_timestamp(str(binding.get("valid_until") or ""))
+            if expiry and configured:
+                expiry = min(expiry, configured)
+            state = "unbound"
+            if identity and not binding.get("revoked_at"):
+                if binding.get("verified") != "1" or not expiry:
+                    state = "unverified"
+                else:
+                    state = "verified" if expiry > now else "expired"
+            sessions.append({"id": role, "name": SHARED_ROLE_NAMES[role], "state": state,
+                             "bindingMode": "manual" if role in ("kimiwork", "kimicode", "antigravity") else "managed",
+                             "sessionRef": _public_ref("SN", identity) if identity else "",
+                             "generation": str(binding.get("generation") or ""),
+                             "verifiedUntil": expiry.isoformat(timespec="seconds") if expiry else ""})
+        snapshot["bindingSessions"] = sessions
     task = snapshot["task"]
     agents = snapshot["agents"]
     if task["id"] == "no-task":

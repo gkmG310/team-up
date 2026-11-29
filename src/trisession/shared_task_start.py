@@ -140,6 +140,23 @@ def propose(service, deployment, request, session):
     return {"ok": True, "requestId": card["requestId"], "state": "pending"}
 
 
+def draft_status(service, request, session):
+    if (set(request) != {"op", "request_id"} or not isinstance(request["request_id"], str)
+            or not DRAFT_ID.fullmatch(request["request_id"])):
+        raise _denied("bad_task_draft")
+    ref = request["request_id"].lower()
+    with service.store.connect() as conn:
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                              "AND name='shared_task_drafts'").fetchone()
+        row = (conn.execute("SELECT expires_at,state,task_id FROM shared_task_drafts "
+                            "WHERE request_id=? AND desktop_session=?", (ref, session)).fetchone() if exists else None)
+    if row is None:
+        raise _denied("task_draft_not_found")
+    state = "expired" if row[1] == "pending" and row[0] <= time.time() else row[1]
+    return {"ok": True, "requestId": ref, "state": state,
+            **({"taskId": row[2]} if row[2] else {})}
+
+
 def pending(conn, session):
     return [json.loads(row[0]) for row in conn.execute(
         "SELECT card_json FROM shared_task_drafts WHERE state='pending' AND expires_at>? "

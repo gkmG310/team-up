@@ -128,7 +128,7 @@ function Start-TeamUpBoard {
         do {
             if ($board.HasExited) { throw ('Read-only board exited with code ' + $board.ExitCode) }
             if ((& $netstat -ano -p TCP | Where-Object { $_ -match $listener }) -and -not $board.HasExited) {
-                Write-Host 'Kimi read-only board: http://127.0.0.1:8766/'
+                Write-Host 'Team up workbench: http://127.0.0.1:8766/'
                 return
             }
             Start-Sleep -Milliseconds 100

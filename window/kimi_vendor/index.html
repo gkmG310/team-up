@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
-  <title>三原协作 · 进度窗</title>
+  <title>Team up · 工作台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="styles.css">
   <script defer src="snapshot.js"></script>
@@ -42,9 +42,9 @@
 
   <div class="app-shell">
     <header class="app-header">
-      <div class="brand" aria-label="三原协作进度窗">
+      <div class="brand" aria-label="Team up 工作台">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span class="brand-copy"><strong>三原协作</strong><span>进度窗 · 只读</span></span>
+        <span class="brand-copy"><strong>Team up</strong><span>工作台</span></span>
       </div>
       <div class="header-actions">
         <span class="synthetic-badge">合成演示 · 未连接原会话</span>
@@ -56,6 +56,40 @@
     </header>
 
     <main id="main" tabindex="-1">
+      <div id="teamup-workbench" class="workbench-grid" hidden>
+        <aside class="card workbench-panel" aria-labelledby="teamup-sessions-title">
+          <h2 id="teamup-sessions-title">会话</h2>
+          <ul id="teamup-sessions" class="workbench-sessions"></ul>
+          <details class="workbench-hint">
+            <summary>绑定与换绑</summary>
+            <ol>
+              <li>在 Team up 人工确认窗选择手动端，复制挑战参数。</li>
+              <li>在目标新会话调用 trisession_list_tasks，带上挑战参数。</li>
+              <li>回人工确认窗核对新会话并批准换绑。</li>
+            </ol>
+          </details>
+        </aside>
+        <section class="card workbench-panel" aria-labelledby="teamup-draft-title">
+          <h2 id="teamup-draft-title">任务草案</h2>
+          <form id="teamup-draft">
+            <label>标题<input id="draft-title" required maxlength="160" autocomplete="off"></label>
+            <label>目标与范围<textarea id="draft-scope" required maxlength="2400" rows="3"></textarea></label>
+            <fieldset class="draft-roles">
+              <legend>端点分工</legend>
+              <div id="draft-roles"></div>
+            </fieldset>
+            <details class="workbench-preview">
+              <summary>交接预览</summary>
+              <pre id="draft-preview"></pre>
+            </details>
+            <div class="draft-submit">
+              <button class="button workbench-primary" type="submit">提交草案</button>
+              <p id="draft-status" role="status" aria-live="polite"></p>
+            </div>
+          </form>
+        </section>
+      </div>
+      <div id="teamup-task-view">
       <div class="snapshot-bar" id="snapshot-bar"></div>
       <div id="current-task"></div>
       <div id="user-actions"></div>
@@ -65,11 +99,12 @@
       <div id="contract-cases"></div>
       <div id="exceptions"></div>
       <div id="status-legend"></div>
+      </div>
     </main>
 
     <footer class="app-footer">
-      <span><svg class="icon" aria-hidden="true"><use href="#icon-lock-keyhole"></use></svg>只读设计 · 不连接原会话</span>
-      <span>离线 Demo · 无网络请求</span>
+      <span><svg class="icon" aria-hidden="true"><use href="#icon-lock-keyhole"></use></svg>审批请到 Team up 人工确认窗</span>
+      <span>本机工作台</span>
     </footer>
   </div>
 
