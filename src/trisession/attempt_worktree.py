@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import subprocess
+import unicodedata
 
 
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -113,9 +114,27 @@ def _commit(repo: Path, oid: str) -> str:
 
 
 def _safe_tree(repo: Path, commit: str) -> None:
+    paths: dict[str, tuple[str, bool]] = {}
     for entry in _git(repo, "ls-tree", "-r", "-z", commit).split(b"\0"):
-        if entry and not entry.startswith((b"100644 blob ", b"100755 blob ")):
+        if not entry:
+            continue
+        if not entry.startswith((b"100644 blob ", b"100755 blob ")):
             raise ValueError("staging worktree cannot contain links or Git submodules")
+        if os.name != "nt":
+            continue
+        _, path = entry.split(b"\t", 1)
+        parts = path.decode("utf-8").split("/")
+        for index, part in enumerate(parts, 1):
+            if (not part or part in (".", "..") or part.endswith((" ", ".")) or part.casefold() == ".git"
+                    or re.search(r'[<>:"\\|?*\x00-\x1f]', part)
+                    or re.fullmatch(r"(?i)(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])", part.split(".", 1)[0].rstrip())):
+                raise ValueError("staging tree contains an invalid Windows path")
+            name = "/".join(parts[:index])
+            key = unicodedata.normalize("NFC", name).casefold()
+            item = (name, index == len(parts))
+            if key in paths and paths[key] != item:
+                raise ValueError("staging tree contains colliding Windows paths")
+            paths[key] = item
 
 
 def create_worktree(repo: Path, root: Path, branch: str, base: str) -> None:

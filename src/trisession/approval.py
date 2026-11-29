@@ -203,7 +203,7 @@ class ApprovalQueue:
             scope, attempt = snapshot(conn, task, role)
         task_start = tool in WRITE_TOOLS and getattr(server.service, "_production_task_preauth", False) is True
         manual = getattr(server, "_protected_manual", False)
-        policy = task_start and (not manual or hook_evidence == "host_completed")
+        policy = False
         if (getattr(server.service, "_production_task_preauth", False) is True and manual
                 and (task_start or tool in MESSAGE_TOOLS) and hook_evidence not in ("host_completed", "registered")):
             raise denied("host_completion_unverified", "自动执行需要可信的宿主调用完成证明")
@@ -272,10 +272,12 @@ class ApprovalQueue:
         if task_start:
             from .shared_task_start import require_policy
             with server.service.store.connect() as conn:
-                require_policy(conn, server.service, task, role, tool, attempt)
+                mode = require_policy(conn, server.service, task, role, tool, attempt)
                 if conn.execute("SELECT 1 FROM task_policy_uses WHERE task_id=? AND role=? AND tool=?",
                                 (task, role, tool)).fetchone():
                     raise denied("task_preauthorization_spent", "同一分支已消费该动作的预授权")
+            policy = (mode != "strict" and (not manual or hook_evidence == "host_completed"
+                                           or (mode in ("auto", "turbo") and hook_evidence == "registered")))
             intent.task_start_authorized = True
             if policy:
                 intent.policy_preauthorized = True

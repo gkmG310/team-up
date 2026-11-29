@@ -17,6 +17,12 @@ from trisession.mcp_server import ToolServer
 
 class SixProductionFlowTests(unittest.TestCase):
     def test_five_policy_handbacks_and_two_high_approval_cards(self):
+        self.run_flow(start.ROLES)
+
+    def test_subset_policy_handbacks_and_two_high_approval_cards(self):
+        self.run_flow(("opencode", "kimicode"))
+
+    def run_flow(self, executors):
         fixture = start_fixture.SharedTaskStartTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -30,7 +36,8 @@ class SixProductionFlowTests(unittest.TestCase):
         (config / "mcp").mkdir(parents=True)
         summary = parent / "codex-summary"
         summary.mkdir()
-        roles = ("codex", *start.ROLES)
+        roles = ("codex", *executors)
+        fixture.draft["plan"] = {role: fixture.draft["plan"][role] for role in roles}
         manual = {"kimiwork", "kimicode", "antigravity"}
         public = "ab" * 64
         fingerprint = hashlib.sha256(bytes.fromhex(public)).hexdigest()
@@ -63,7 +70,7 @@ class SixProductionFlowTests(unittest.TestCase):
             db.execute("UPDATE bindings SET workspace=?,account='fixture' WHERE role='codex'", (str(summary),))
             db.execute("UPDATE acceptor_trust_root SET token_sha256=?,public_session_sha256=? WHERE id=1",
                        (fingerprint, session_sha))
-            for role in start.ROLES:
+            for role in executors:
                 workspace = workspaces[role] = parent / role
                 workspace.mkdir()
                 db.execute("INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
@@ -109,7 +116,7 @@ class SixProductionFlowTests(unittest.TestCase):
         servers = {}
         credentials = {}
         with patch.dict("os.environ", {"TRISESSION_ALLOW_REAL_DELIVERY": "1"}):
-            for role in start.ROLES:
+            for role in executors:
                 binding = svc.binding(role)
                 proof = parent / f"proof-{role}.sqlite3"
                 proof.touch()
@@ -138,7 +145,8 @@ class SixProductionFlowTests(unittest.TestCase):
             def call(role, tool, args):
                 server = servers[role]
                 ticket = svc._approval_queue.request(server, tool=tool, args=args, call_id=role + "-" + tool,
-                                                     hook_evidence="host_completed", **credentials[role])
+                                                     hook_evidence="registered" if role in manual else "host_completed",
+                                                     **credentials[role])
                 intent = svc._approval_queue.intents[ticket["requestId"]]
                 if role in manual:
                     self.assertEqual(ticket["state"], "approved", ticket)
@@ -165,7 +173,7 @@ class SixProductionFlowTests(unittest.TestCase):
                               (Path(attempt["target_workspace"]), acl, None)), \
                  patch("trisession.admin_auth.verify_protected_path", return_value=True), \
                  patch("trisession.admin_auth._verify_p256_signature", return_value=True):
-                for role in start.ROLES:
+                for role in executors:
                     claim = call(role, "trisession_claim_task", {"taskId": task})
                     artifact = workspaces[role] / "artifact.txt"
                     artifact.write_text(f"isolated fixture for {role}", encoding="utf-8")
@@ -185,7 +193,7 @@ class SixProductionFlowTests(unittest.TestCase):
                     start.advance(svc, dep)
                 self.assertEqual({branch["review_state"] for branch in svc.store.rows("branches", task_id=task)},
                                  {"accepted"})
-                self.assertEqual(acl.seal.call_count, 5)
+                self.assertEqual(acl.seal.call_count, len(executors))
 
                 intent_request = {"op": "accept_intent", "args": {"task_id": task}}
                 pending = svc.handle_coordinator_pipe_request(intent_request, signer)
@@ -194,7 +202,7 @@ class SixProductionFlowTests(unittest.TestCase):
                 final = fixture.card()
                 self.assertEqual(final["tool"], "accept_task")
                 self.assertEqual({row["name"] for row in final["artifacts"] if
-                                  row.get("approvalMode") == "policy_preauthorized"}, set(start.ROLES))
+                                  row.get("approvalMode") == "policy_preauthorized"}, set(executors))
                 self.assertFalse(fixture.decide(final, token=fixture.medium)["ok"])
                 self.assertEqual(fixture.decide(final).get("state"), "approved")
                 intent = svc.handle_coordinator_pipe_request(intent_request, signer)
@@ -206,5 +214,6 @@ class SixProductionFlowTests(unittest.TestCase):
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, signer)["ok"])
         self.assertEqual(svc.task(task)["acceptance_state"], "accepted")
         with svc.store.connect() as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM task_policy_uses WHERE task_id=?", (task,)).fetchone()[0], 10)
+            self.assertEqual(db.execute("SELECT count(*) FROM task_policy_uses WHERE task_id=?", (task,)).fetchone()[0],
+                             2 * len(executors))
             self.assertEqual(db.execute("SELECT sum(used) FROM final_acceptance_approvals").fetchone()[0], 1)

@@ -1093,7 +1093,7 @@ def _read_shared_preflight(shared: dict, config_dir: Path, *, ledger_path: Path 
             or {row.get("role") for row in bindings} != expected):
         raise RuntimeError("shared ledger initialization is partial; preserve state")
     for task in tasks:
-        Service._require_six_host_plan(Service.normalize_plan(json.loads(task["plan_json"])))
+        Service._require_six_host_plan(Service.normalize_plan(json.loads(task["plan_json"])), allow_subset=production)
     for row in bindings:
         role = row["role"]
         target = targets[role]
@@ -1460,8 +1460,32 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
             'ledgerId': assembled['shared']['ledger_instance_id'], 'targetsSha256': request['targets_sha256']}
 
 
-def prepare_shared_base(root: Path, service_sid: str) -> dict:
-    """Create one protected synthetic Git baseline, before any host is started."""
+def import_project_baseline(main: Path, staging: Path, bundle: Path, base: str) -> None:
+    from scripts.kimiwork_pilot import git
+    from trisession.attempt_worktree import _commit, _safe_tree
+
+    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base):
+        raise ValueError("project baseline requires a full commit ID")
+    if any(main.iterdir()) or any(staging.iterdir()):
+        raise FileExistsError("project baseline requires empty destinations")
+    object_format = "sha1" if len(base) == 40 else "sha256"
+    git(staging, "init", "--bare", "--quiet", "--template=", f"--object-format={object_format}")
+    git(staging, "bundle", "unbundle", str(bundle))
+    _commit(staging, base)
+    _safe_tree(staging, base)
+    git(staging, "update-ref", "refs/heads/pilot-base", base)
+    git(staging, "fsck", "--strict", "--no-reflogs", base)
+    git(main, "init", "--quiet", "--template=", f"--object-format={object_format}")
+    git(main, "bundle", "unbundle", str(bundle))
+    git(main, "-c", "core.protectNTFS=true", "-c", "core.symlinks=false",
+        "checkout", "--quiet", "--detach", base)
+    if git(main, "rev-parse", "HEAD") != base or git(main, "status", "--porcelain=v1", "--untracked-files=all"):
+        raise RuntimeError("imported project worktree differs from the approved baseline")
+
+
+def prepare_shared_base(root: Path, service_sid: str, *, project_bundle: Path | None = None,
+                        project_commit: str = "") -> dict:
+    """Import the pinned project in production and keep the isolated test fixture."""
     from trisession.admin_auth import get_current_windows_token_identity, verify_protected_path
     from scripts.kimiwork_pilot import git, seed_staging
     from trisession.attempt_worktree import _git_binary
@@ -1486,6 +1510,13 @@ def prepare_shared_base(root: Path, service_sid: str) -> dict:
         raise PermissionError('Git executable is not protected')
     if any(main.iterdir()) or any(staging.iterdir()):
         raise FileExistsError('shared baseline must start from empty directories')
+    if profile[1] == "Prod":
+        if (project_bundle is None or not project_bundle.is_absolute()
+                or project_bundle != root.with_name("TeamUpR9SixProdPrep-" + profile[2]) / "project.bundle"
+                or not verify_protected_path(project_bundle, service_sid=service_sid, private=True, exact_trust=True)):
+            raise PermissionError("production project bundle is not protected")
+        import_project_baseline(main, staging, project_bundle, project_commit)
+        return {"ok": True, "pilotBase": project_commit}
     git(main, 'init', '--quiet', '--template=')
     with (main / 'README.txt').open('xb') as stream:
         stream.write(b'Team up isolated six-host pilot\n')
@@ -1851,6 +1882,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--step-json", default="")
     parser.add_argument("--step-file", type=Path)
     parser.add_argument("--service-sid", default="")
+    parser.add_argument("--project-bundle", type=Path)
+    parser.add_argument("--project-commit", default="")
     args = parser.parse_args(argv)
     def step_request() -> dict:
         if args.step_file is not None:
@@ -1873,7 +1906,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == 'seed-base':
         if args.config_dir.name != 'private':
             raise ValueError('shared configuration directory is invalid')
-        result = prepare_shared_base(args.config_dir.parent, args.service_sid)
+        result = prepare_shared_base(args.config_dir.parent, args.service_sid, project_bundle=args.project_bundle,
+                                     project_commit=args.project_commit)
         print(json.dumps(result))
         return 0
     if args.action == 'publish-tls':

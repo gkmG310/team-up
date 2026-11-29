@@ -171,6 +171,7 @@ class KimiWorkBridgeTests(unittest.TestCase):
         runtime = Path.cwd() / "synthetic runtime"
         python = Path(sys.executable)
         manifest = plugin_manifest(runtime, python, "fixture", "S-1-5-21-1-2-3-1001")
+        self.assertEqual(manifest["interface"]["category"], "Productivity")
         stdio = manifest["mcpServers"]["tasks"]
         self.assertEqual("cmd.exe", stdio["command"])
         self.assertEqual(["/d", "/c", "call", str(python), "-I", "-B",

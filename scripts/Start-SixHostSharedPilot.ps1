@@ -356,8 +356,17 @@ if ($pins.tag -ne $Tag -or $pins.desktopSid -ne $desktopSid -or
     throw 'Manifest does not match this desktop and Windows session.'
 }
 $runtimeSha = '53E11437B29D1852B73B9E39D7839C4E0A915E7B0BD96AAD04396027C6241669'
+$bundleFiles = @('candidate.zip','LabLauncher.R9.dll','Start-SixHostSharedPilot.ps1')
+if ($InstallProduction) {
+    if ($pins.projectCommit -cnotmatch '^([a-f0-9]{40}|[a-f0-9]{64})$' -or
+        -not [IO.Path]::IsPathRooted([string]$pins.projectRepository) -or
+        $pins.files.'project.bundle' -notmatch '^[a-fA-F0-9]{64}$') {
+        throw 'The production manifest must pin a project repository, commit and Git bundle.'
+    }
+    $bundleFiles += 'project.bundle'
+}
 if ($ValidateOnly) {
-    foreach ($name in @('candidate.zip','LabLauncher.R9.dll','Start-SixHostSharedPilot.ps1')) {
+    foreach ($name in $bundleFiles) {
         if ((Get-FileHash -LiteralPath (Join-Path $Bundle $name)).Hash -ne $pins.files.$name) {
             throw ('Bundle pin mismatch: ' + $name)
         }
@@ -409,6 +418,9 @@ try {
     New-ProtectedDirectory $prep
     Copy-Pinned (Join-Path $Bundle 'candidate.zip') (Join-Path $prep 'candidate.zip') $pins.files.'candidate.zip'
     Copy-Pinned (Join-Path $Bundle 'LabLauncher.R9.dll') (Join-Path $prep 'LabLauncher.R9.dll') $pins.files.'LabLauncher.R9.dll'
+    if ($InstallProduction) {
+        Copy-Pinned (Join-Path $Bundle 'project.bundle') (Join-Path $prep 'project.bundle') $pins.files.'project.bundle'
+    }
     Copy-Pinned $RuntimeArchive (Join-Path $prep 'runtime.zip') $runtimeSha
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -513,7 +525,11 @@ try {
         $publicKeys[$role] = $created.public
     }
     $private = Join-Path $root 'private'
-    $base = Invoke-Helper @($helper,'seed-base','--config-dir',$private,'--service-sid',$serviceSid)
+    $seedArgs = @($helper,'seed-base','--config-dir',$private,'--service-sid',$serviceSid)
+    if ($InstallProduction) {
+        $seedArgs += @('--project-bundle',(Join-Path $prep 'project.bundle'),'--project-commit',$pins.projectCommit)
+    }
+    $base = Invoke-Helper $seedArgs
     if (-not $base.ok -or $base.pilotBase -notmatch '^([a-f0-9]{40}|[a-f0-9]{64})$') {
         throw 'Protected Git baseline did not verify.'
     }

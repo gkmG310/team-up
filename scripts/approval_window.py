@@ -54,7 +54,8 @@ def main() -> int:
     if args.command == "propose":
         with args.draft.open("rb") as stream:
             draft = json.loads(stream.read(65537).decode("utf-8-sig"))
-        if not isinstance(draft, dict) or set(draft) != {"request_id", "title", "scope", "plan"}:
+        required = {"request_id", "title", "scope", "plan"}
+        if not isinstance(draft, dict) or not required <= set(draft) or set(draft) - required - {"baseCommit"}:
             raise ValueError("任务草案字段不符")
         result = call("propose_task", **draft)
         print(json.dumps(result, ensure_ascii=False))
@@ -133,6 +134,8 @@ def run_window(call, *, manual_binding=False) -> int:
     status = tk.StringVar(value="等待读取")
     ttk.Label(frame, textvariable=status).pack(anchor=tk.W)
     feedback = tk.StringVar()
+    policies = {"strict": "严格审查", "default": "默认", "auto": "Auto", "turbo": "Turbo 极速"}
+    current_policy = tk.StringVar()
     ttk.Label(frame, textvariable=feedback).pack(anchor=tk.W)
     entries = tk.Listbox(frame, height=5, exportselection=False)
     entries.pack(fill=tk.X, pady=(8, 8))
@@ -180,10 +183,15 @@ def run_window(call, *, manual_binding=False) -> int:
                 fields.append(("宿主完成", "未核实"))
             if card.get("draft"):
                 draft = card["draft"]
+                policy = card.get("approvalPolicy", "default")
                 fields.extend((("任务标题", draft["title"]), ("任务范围", draft["scope"]),
+                               ("审批策略", policies.get(policy, "待验证")),
                                ("预授权", "各执行端仅限当前任务的第一次领取和交回。终验另行批准。"),
-                               ("宿主证据", "原会话只有登记证据时，领单或交回会另请人工批准。")))
+                               ("宿主证据", "本单已配对的登记证据可使用预授权。"
+                                if policy in ("auto", "turbo") else "原会话只有登记证据时另请人工批准。")))
                 fields.extend((step["participant"], step["task_role"]) for step in draft["plan"])
+                if card.get("baseCommit"):
+                    fields.append(("Git 基线", card["baseCommit"]))
             body.insert(tk.END, "\n".join(f"{label}  {value}" for label, value in fields))
             for item in card.get("artifacts", []):
                 label = '主控分支' if item['name'] == 'codex' and not item['sha256'] else '工件'
@@ -213,6 +221,8 @@ def run_window(call, *, manual_binding=False) -> int:
             if isinstance(result, dict) and result.get("ok") is True:
                 updated = validated_pending_cards(result)
                 status.set(f"待确认 {len(updated)} 项")
+                if manual_binding:
+                    current_policy.set("当前 " + policies.get(result.get("approvalPolicy"), "待验证"))
                 if updated == cards:
                     if challenge_text and challenge_expires <= time.time() and selected() is None:
                         show()
@@ -276,6 +286,34 @@ def run_window(call, *, manual_binding=False) -> int:
     approve.pack(side=tk.RIGHT)
 
     if manual_binding:
+        policy_controls = ttk.Frame(frame)
+        policy_controls.pack(fill=tk.X, before=actions)
+        ttk.Label(policy_controls, textvariable=current_policy).pack(side=tk.LEFT, padx=(0, 10))
+        policy_mouse = MouseApproval()
+
+        def set_policy(event, policy, widget):
+            inside = 0 <= event.x < widget.winfo_width() and 0 <= event.y < widget.winfo_height()
+            if not policy_mouse.release(policy if inside else None):
+                return
+            try:
+                reply = call("approval_set_policy", policy=policy)
+                if reply.get("ok") is True and reply.get("approvalPolicy") == policy:
+                    current_policy.set("当前 " + policies[policy])
+                    feedback.set("策略已保存，适用于随后提出的新任务。")
+                else:
+                    feedback.set("当前审批策略未修改")
+            except (OSError, ValueError, TypeError):
+                feedback.set("无法验证或连接协调器")
+
+        for policy, title in policies.items():
+            label = tk.Label(policy_controls, text=title, relief="raised", padx=8, takefocus=False)
+            label.pack(side=tk.LEFT, padx=(0, 4))
+            label.bind("<ButtonPress-1>", lambda _event, p=policy: policy_mouse.press(p))
+            label.bind("<ButtonRelease-1>", lambda event, p=policy, widget=label: set_policy(event, p, widget))
+            label.bind("<Leave>", lambda _event: policy_mouse.cancel())
+        app.bind("<FocusOut>", lambda _event: policy_mouse.cancel(), add="+")
+        app.bind("<Unmap>", lambda _event: policy_mouse.cancel(), add="+")
+
         def issue_binding_challenge(role, name):
             nonlocal challenge_text, challenge_expires
             mouse.cancel()
@@ -329,8 +367,8 @@ def run_window(call, *, manual_binding=False) -> int:
     approve.bind("<ButtonRelease-1>", on_release)
     approve.bind("<Leave>", lambda _event: mouse.cancel())
     approve.bind("<KeyPress>", lambda _event: "break")
-    app.bind("<FocusOut>", lambda _event: mouse.cancel())
-    app.bind("<Unmap>", lambda _event: mouse.cancel())
+    app.bind("<FocusOut>", lambda _event: mouse.cancel(), add="+")
+    app.bind("<Unmap>", lambda _event: mouse.cancel(), add="+")
     entries.bind("<<ListboxSelect>>", show)
     def poll():
         refresh()

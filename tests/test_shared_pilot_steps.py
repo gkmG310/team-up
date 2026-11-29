@@ -222,6 +222,7 @@ class SharedPilotStepTests(unittest.TestCase):
     def test_coordinator_summary_uses_five_current_reviewed_handbacks(self):
         with tempfile.TemporaryDirectory() as directory:
             svc = Service(Path(directory))
+            svc.participants = Mock(return_value=["codex", "dsh", "opencode", "kimiwork", "kimicode", "antigravity"])
             summary_dir = Path(directory) / 'codex-summary'
             summary_dir.mkdir()
             physical = svc._require_workspace_physical_identity(str(summary_dir))

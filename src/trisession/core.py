@@ -1783,6 +1783,7 @@ class Service:
         "approval_request": {"category": "approval", "enabled": True, "auth": "pilot_endpoint", "task_scoped": True},
         "approval_status": {"category": "approval", "enabled": True, "auth": "pilot_endpoint", "task_scoped": True},
         "approval_pending": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
+        "approval_set_policy": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
         "propose_task": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "approval_decide": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
         "shared_pilot_step": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
@@ -2343,7 +2344,7 @@ class Service:
 
     def _shared_codex_handback(self, task_id: str, attempt_no: int, step_id: str,
                                deployment: dict[str, Any]) -> dict[str, Any]:
-        """Aggregate five actual reviewed handbacks; identify the coordinator as author."""
+        """Aggregate the selected executors' reviewed handbacks."""
         if (not re.fullmatch(r'T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}', task_id)
                 or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}', step_id)):
             raise DomainError('bad_handback', '汇总任务或步骤标识无效', exit_code=EXIT_USAGE)
@@ -2354,10 +2355,13 @@ class Service:
                 or binding.get('transport') != 'self' or not self._same_attempt_target(own_attempt, binding)):
             raise DomainError('stale_attempt', 'Codex 当前尝试或绑定不可交回', exit_code=EXIT_BLOCKED)
         parts = []
+        participants = set(self.participants(task_id))
         for role in ('dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity'):
+            if role not in participants:
+                continue
             branch = self.branch(task_id, role)
             if (branch.get('status'), branch.get('review_state'), branch.get('handback_state')) != ('reviewed', 'accepted', 'final'):
-                raise DomainError('branches_not_accepted', '五个执行端尚未完成评审', exit_code=EXIT_BLOCKED)
+                raise DomainError('branches_not_accepted', '所选执行端尚未完成评审', exit_code=EXIT_BLOCKED)
             number = int(branch.get('current_attempt') or 0)
             attempt = self.attempt(task_id, role, number)
             hb = self._latest_receipt(task_id, role, 'handback', 'accepted')
@@ -2474,12 +2478,12 @@ class Service:
             if action == 'discover_task':
                 if len(tasks) != 1 or tasks[0].get('source') != 'real':
                     return {'ok': False, 'code': 'shared_task_mismatch'}
-                self._require_six_host_plan(self.plan(tasks[0]['task_id']))
+                self._require_six_host_plan(self.plan(tasks[0]['task_id']), allow_subset=self._production_mode)
                 return {'ok': True, 'taskId': tasks[0]['task_id']}
             if not (production_challenge and task_id == ''):
                 if len(tasks) != 1 or tasks[0].get('task_id') != task_id or tasks[0].get('source') != 'real':
                     return {'ok': False, 'code': 'shared_task_mismatch'}
-                self._require_six_host_plan(self.plan(task_id))
+                self._require_six_host_plan(self.plan(task_id), allow_subset=self._production_mode)
             if action == 'task_status':
                 branches = []
                 for branch in self.store.rows('branches', task_id=task_id):
@@ -2735,6 +2739,16 @@ class Service:
                     raise denied("approval_unavailable", "本机尚未启用该审批试点")
                 starts_enabled = shared_task_start.enabled(self, deployment)
                 production = getattr(self, "_production_mode", False)
+                if op == "approval_set_policy":
+                    if not starts_enabled or set(req) != {"op", "policy"} or not isinstance(req["policy"], str):
+                        raise denied("approval_bad_request", "生产审批策略请求无效")
+                    require_approver(caller, self._approval_sid, self._current_desktop_session(),
+                                     desktop_mode=self._approval_desktop_mode)
+                    with self.store.connect() as conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        shared_task_start.set_approval_policy(conn, req["policy"])
+                        conn.execute("COMMIT")
+                    return {"ok": True, "approvalPolicy": req["policy"]}
                 if op == "propose_task":
                     if not starts_enabled:
                         raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
@@ -2780,6 +2794,7 @@ class Service:
                                 result['requests'].extend(pending_cards(conn))
                                 if starts_enabled:
                                     result['requests'].extend(shared_task_start.pending(conn, desktop_session))
+                                    result['approvalPolicy'] = shared_task_start.approval_policy(conn)
                         if production and result.get("ok") is True:
                             self._desktop_anchor = desktop_session
                         return result
@@ -2879,7 +2894,7 @@ class Service:
                     return {"ok": False, "code": "board_snapshot_unavailable"}
                 view = Service(self.root, self.adapters, create=False, source=self.source, read_only=True,
                                deployment_config=self._deployment_config_path)
-                snapshot = to_kimi_2_2(build_shared_snapshot(view))
+                snapshot = to_kimi_2_2(build_shared_snapshot(view, production=self._production_mode))
         except (DomainError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             return {"ok": False, "code": "board_snapshot_unavailable"}
         return {"ok": True, "deploymentId": deployment["deployment_id"], "snapshot": snapshot}
@@ -2934,7 +2949,7 @@ class Service:
                     allowed += ("propose_task",)
                 high_decision_path = (
                     getattr(self, "_approval_desktop_mode", "separate_session") == "same_desktop_high"
-                    and (op in ("approval_pending", "approval_decide") or
+                    and (op in ("approval_pending", "approval_decide", "approval_set_policy") or
                          (op == 'shared_pilot_step' and self._shared_ledger_test))
                 )
                 if op not in allowed and not high_decision_path:
@@ -3546,7 +3561,8 @@ class Service:
                     "AND (a.request_id IS NULL OR (a.state IN ('pending','approved') AND a.expires_at>? "
                     "AND (a.statement_expires_at IS NULL OR a.statement_expires_at>?))) "
                     "AND (SELECT count(*) FROM branches b WHERE b.task_id=t.task_id "
-                    "AND b.status='reviewed' AND b.review_state='accepted' AND b.handback_state='final')=6 "
+                    "AND b.status='reviewed' AND b.review_state='accepted' AND b.handback_state='final')="
+                    "(SELECT count(*) FROM branches b WHERE b.task_id=t.task_id) "
                     "ORDER BY t.task_id LIMIT 1", (now, now),
                 ).fetchone()
                 if row:
@@ -3738,9 +3754,9 @@ class Service:
             if self._shared_ledger_test:
                 try:
                     plan_entries = self.normalize_plan(json.loads(task[3]))
-                    self._require_six_host_plan(plan_entries)
+                    self._require_six_host_plan(plan_entries, allow_subset=self._production_mode)
                     roles = conn.execute("SELECT role FROM branches WHERE task_id=?", (task_id,)).fetchall()
-                    if len(roles) != 6 or {row[0] for row in roles} != {row["participant"] for row in plan_entries}:
+                    if len(roles) != len(plan_entries) or {row[0] for row in roles} != {row["participant"] for row in plan_entries}:
                         raise ValueError("incomplete shared branches")
                 except (TypeError, ValueError, DomainError):
                     raise DomainError("accept_intent_not_ready", "六端计划或分支不完整，拒绝终验签发",
@@ -5394,12 +5410,16 @@ class Service:
 
     # ---- 任务 ----
     @staticmethod
-    def _require_six_host_plan(entries: list[dict[str, Any]]) -> None:
-        expected = {"codex", "dsh", "kimiwork", "kimicode", "opencode", "antigravity"}
-        if (len(entries) != 6 or {row.get("participant") for row in entries} != expected
+    def _require_six_host_plan(entries: list[dict[str, Any]], *, allow_subset: bool = False) -> None:
+        from .shared_task_start import ROLES
+
+        expected = {"codex", *ROLES}
+        participants = {row.get("participant") for row in entries}
+        if (len(entries) != len(participants) or "codex" not in participants or len(participants) < 2
+                or not participants <= expected or (not allow_subset and participants != expected)
                 or any(row.get("participant") != row.get("harness")
                        or row.get("participant") != row.get("session") for row in entries)):
-            raise DomainError("bad_plan", "共享试点必须使用六个精确对应的角色、Harness 和会话", exit_code=EXIT_BLOCKED)
+            raise DomainError("bad_plan", "同账本计划须使用精确对应的角色、Harness 和会话", exit_code=EXIT_BLOCKED)
 
     # ---- MCP 消息/收件箱（发送身份由 endpoint 绑定推导） ----
     def _message_scope(self, task_id: str, branch: dict[str, Any]) -> dict[str, Any] | None:
@@ -5596,7 +5616,7 @@ class Service:
                                   f"首版只支持一条主任务，当前活动任务：{active[0]['task_id']}")
         plan_entries = self.normalize_plan(plan)
         if self._shared_ledger_test:
-            self._require_six_host_plan(plan_entries)
+            self._require_six_host_plan(plan_entries, allow_subset=self._production_mode)
             if require_plan_confirm is not True:
                 raise DomainError("plan_confirmation_required", "共享试点必须显式要求确认计划", exit_code=EXIT_BLOCKED)
         plan_workspaces: list[str] = []
@@ -6489,7 +6509,7 @@ class Service:
         actor = self._resolve_controller_actor(actor, "派发", task_id=task_id)
         task = self.task(task_id)
         if self._shared_ledger_test:
-            self._require_six_host_plan(self.plan(task_id))
+            self._require_six_host_plan(self.plan(task_id), allow_subset=self._production_mode)
         participants = self.participants(task_id)
         role_list = list(roles) if roles is not None else participants
         if not role_list:
@@ -8513,9 +8533,10 @@ class Service:
         if self.source == "real":
             entries = self.plan(task_id)
             if self._shared_ledger_test:
-                expected = {"codex", "dsh", "kimiwork", "kimicode", "opencode", "antigravity"}
-                if len(entries) != 6 or {entry["participant"] for entry in entries} != expected:
-                    gaps.append("同账本试点必须覆盖六个指定角色")
+                try:
+                    self._require_six_host_plan(entries, allow_subset=self._production_mode)
+                except DomainError:
+                    gaps.append("同账本计划角色无效")
             for entry in entries:
                 binding = self.binding(entry["session"]) or {}
                 if (not self._shared_ledger_test and self._is_controller(entry["participant"])) or (
@@ -8566,14 +8587,12 @@ class Service:
                 "FROM branches WHERE task_id = ?", (task_id,),
             ).fetchall()
             if self._shared_ledger_test:
-                expected = {"codex", "dsh", "kimiwork", "kimicode", "opencode", "antigravity"}
                 plan_row = conn.execute("SELECT plan_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 tx_plan = self.normalize_plan(json.loads(plan_row[0])) if plan_row and plan_row[0] else []
-                if (len(tx_branches) != 6 or {row[0] for row in tx_branches} != expected
-                        or len(tx_plan) != 6 or {row["participant"] for row in tx_plan} != expected
-                        or any(row["participant"] != row["harness"] or row["participant"] != row["session"]
-                               for row in tx_plan)):
-                    raise DomainError("branches_not_accepted", "事务中六端计划或分支不完整", exit_code=EXIT_BLOCKED)
+                self._require_six_host_plan(tx_plan, allow_subset=self._production_mode)
+                if (len(tx_branches) != len(tx_plan)
+                        or {row[0] for row in tx_branches} != {row["participant"] for row in tx_plan}):
+                    raise DomainError("branches_not_accepted", "事务中计划或分支不完整", exit_code=EXIT_BLOCKED)
             for tb in tx_branches:
                 if str(tb[1] or "") != "reviewed" or str(tb[2] or "") != "accepted" or str(tb[5] or "") != "final":
                     raise DomainError("branches_not_accepted", f"事务提交前分支 {tb[0]} 状态已变化，拒绝终验", exit_code=EXIT_BLOCKED)

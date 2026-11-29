@@ -47,7 +47,7 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
         raise ValueError('shared final codex binding differs from enrolled root')
     try:
         plan_entries = Service.normalize_plan(json.loads(task[3]))
-        Service._require_six_host_plan(plan_entries)
+        Service._require_six_host_plan(plan_entries, allow_subset=deployment_id.startswith('DEP-SIX-PROD-'))
     except (TypeError, ValueError, KeyError, DomainError) as exc:
         raise ValueError('shared final plan is invalid') from exc
     rows = conn.execute(
@@ -55,8 +55,8 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
         'FROM branches b LEFT JOIN attempts a ON a.task_id=b.task_id AND a.role=b.role '
         'AND a.attempt_no=b.current_attempt WHERE b.task_id=? ORDER BY b.role', (task_id,),
     ).fetchall()
-    roles = {'codex', 'dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity'}
-    if len(rows) != 6 or {row[0] for row in rows} != roles:
+    roles = {row['participant'] for row in plan_entries}
+    if len(rows) != len(roles) or {row[0] for row in rows} != roles:
         raise ValueError('shared final branches are incomplete')
     from .shared_task_start import TOOLS, has_policy
     policy = deployment_id.startswith('DEP-SIX-PROD-') and has_policy(conn, task_id)
@@ -142,7 +142,8 @@ def build_shared_final_card(summary, *, now=None):
             or not all(isinstance(summary[k], str) and HEX.fullmatch(summary[k]) for k in ('session_digest', 'evidence_sha256', 'material_sha256'))
             or type(summary['expires_at']) not in (int, float) or not math.isfinite(summary['expires_at'])
             or not now < summary['expires_at'] <= now + FINAL_APPROVAL_TTL_SECONDS
-            or not isinstance(summary['branches'], list) or len(summary['branches']) != 6):
+            or not isinstance(summary['branches'], list)
+            or not (2 <= len(summary['branches']) <= 6 if match[1] == 'PROD' else len(summary['branches']) == 6)):
         raise ValueError('shared final scope is invalid')
     roles = {'codex', 'dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity'}
     items = []
@@ -163,7 +164,9 @@ def build_shared_final_card(summary, *, now=None):
         elif branch['commit_sha'] != '' or branch['artifact_sha256'] != '':
             raise ValueError('codex final summary must not invent a worktree')
         items.append(dict(branch))
-    if {item['role'] for item in items} != roles:
+    actual_roles = {item['role'] for item in items}
+    if ('codex' not in actual_roles or len(actual_roles) != len(items)
+            or (match[1] != 'PROD' and actual_roles != roles)):
         raise ValueError('shared final branch roles are incomplete')
     items.sort(key=lambda item: item['role'])
     card = {'requestId': 'final-' + sha(canonical_json(summary).encode())[:24],

@@ -204,7 +204,36 @@ class SharedTaskStartTests(unittest.TestCase):
             self.assertFalse(intent.human_confirmed)
             self.assertEqual(intent.approval_mode(), "policy_preauthorized")
 
-    def test_registration_alone_cannot_issue_production_manual_write_proof(self):
+    def test_policy_change_requires_high_token_and_frozen_plan_preserves_original_strategy(self):
+        self.deployment["attempt_worktree"] = {"pilot_base": "a" * 40}
+        self.assertFalse(self.service.handle_coordinator_pipe_request(
+            {"op": "approval_set_policy", "policy": "strict"}, self.medium)["ok"])
+        self.draft["plan"] = {"codex": "Review", "kimiwork": "Execute"}
+        self.draft["baseCommit"] = "b" * 40
+        self.assertEqual(self.propose()["code"], "worktree_base_mismatch")
+        self.draft["baseCommit"] = "a" * 40
+        self.assertTrue(self.propose()["ok"])
+        card = self.card()
+        self.assertEqual(card["approvalPolicy"], "auto")
+        self.assertEqual(card["baseCommit"], self.draft["baseCommit"])
+        for policy in start.APPROVAL_POLICIES:
+            result = self.service.handle_coordinator_pipe_request(
+                {"op": "approval_set_policy", "policy": policy}, self.high)
+            self.assertEqual(result, {"ok": True, "approvalPolicy": policy})
+        self.assertFalse(self.service.handle_coordinator_pipe_request(
+            {"op": "approval_set_policy", "policy": "skip"}, self.high)["ok"])
+        committed = self.decide(card)
+        task = committed["taskId"]
+        tool = "trisession_claim_task"
+        with self.service.store.connect() as conn:
+            conn.execute("UPDATE branches SET current_attempt='1' WHERE task_id=? AND role='kimiwork'", (task,))
+            self.assertEqual(start.approval_policy(conn), "turbo")
+            self.assertEqual(start.require_policy(conn, self.service, task, "kimiwork", tool, 1), "auto")
+            for role, name, attempt in (("dsh", tool, 1), ("kimiwork", tool, 2), ("kimiwork", "accept_task", 1)):
+                with self.assertRaises(DomainError):
+                    start.require_policy(conn, self.service, task, role, name, attempt)
+
+    def test_registered_hook_policy_obeys_selected_mode(self):
         server = Mock()
         server._protected_manual = True
         server.service = self.service
@@ -224,15 +253,18 @@ class SharedTaskStartTests(unittest.TestCase):
         with patch.object(queue, "connection"), patch("trisession.approval.snapshot", return_value=("scope", 1)), \
              patch.object(queue, "stored_proof", return_value=None), patch.object(queue, "registration"), \
              patch("trisession.approval.artifact_summary", return_value=[]), \
-             patch("trisession.shared_task_start.require_policy"), patch.object(queue, "issue") as issue:
-            for tool in WRITE_TOOLS:
-                args = {"taskId": "fixture", **({"claimReceiptId": "claim"} if tool.endswith("result") else {})}
-                result = queue.request(server, tool=tool, args=args, call_id="registered-" + tool,
-                                       connection_id="fixture", connection_proof="fixture", hook_evidence="registered")
-                intent = queue.intents[result["requestId"]]
-                self.assertEqual(result["state"], "pending")
-                self.assertEqual(intent.card["hostCompletion"], "not_verified")
-                self.assertTrue(intent.task_start_authorized)
-                self.assertFalse(intent.policy_preauthorized)
-                self.assertFalse(intent.human_confirmed)
+             patch("trisession.shared_task_start.require_policy") as policy, patch.object(queue, "issue") as issue:
+            for mode in start.APPROVAL_POLICIES:
+                policy.return_value = mode
+                for tool in WRITE_TOOLS:
+                    args = {"taskId": "fixture", **({"claimReceiptId": "claim"} if tool.endswith("result") else {})}
+                    result = queue.request(server, tool=tool, args=args, call_id=f"registered-{mode}-{tool}",
+                                           connection_id="fixture", connection_proof="fixture", hook_evidence="registered")
+                    intent = queue.intents[result["requestId"]]
+                    auto = mode in ("auto", "turbo")
+                    self.assertEqual(result["state"], "approved" if auto else "pending")
+                    self.assertEqual(intent.card["hostCompletion"], "not_verified")
+                    self.assertTrue(intent.task_start_authorized)
+                    self.assertEqual(intent.policy_preauthorized, auto)
+                    self.assertFalse(intent.human_confirmed)
             issue.assert_not_called()

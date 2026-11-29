@@ -98,7 +98,8 @@ def plugin_manifest(runtime: Path, python: Path, pipe: str, expected_sid: str,
         "version": "0.3.2",
         "description": "Team up Kimi Code 原会话试点" if host == "kimicode" else "Team up Kimi Work 原会话试点",
         "interface": {"displayName": "Team up · Kimi Code 试点" if host == "kimicode" else "Team up 试点",
-                      "shortDescription": "原会话任务协作"},
+                      "shortDescription": "原会话任务协作",
+                      "category": "Productivity"},
         "mcpServers": {SERVER_NAME: {
             # Kimi Work accepts a PATH command or a plugin-relative executable.
             # cmd.exe invokes the protected Python image without PATH lookup for Python.

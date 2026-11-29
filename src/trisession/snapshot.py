@@ -9,12 +9,13 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timedelta, timezone
 import json
 import re
 from pathlib import Path
 from typing import Any
 
-from .core import ROLE_TITLES, Service, digest_file, utcnow, valid_sha256
+from .core import ROLE_TITLES, Service, digest_file, parse_timestamp, utcnow, valid_sha256
 
 CONTRACT_VERSION = "2.1.0"
 CONTRACT_STATUS = "frozen-for-codex-review"
@@ -625,6 +626,7 @@ _ID_FIELDS = {"id", "taskId", "attemptId", "receiptId", "messageId", "currentAtt
 _DYNAMIC_MAPS = {"artifactRefs", "artifactVerifications", "evidenceVerifications",
                  "sessions", "expectedSubtaskIds", "artifactHashes"}
 _PUBLIC_KEYS = {
+    "approvalPolicy", "wakeDiagnostic",
     "contractVersion", "contractStatus", "synthetic", "scenarioId", "snapshotAt",
     "source", "pilot", "backendMissingForProduction", "task", "agents", "userActions",
     "messages", "contractCases", "exceptions", "extensionScenario", "publicProjection",
@@ -738,18 +740,25 @@ def build_snapshot(service: Service, task_id: str | None = None) -> dict[str, An
     return publicize_snapshot(_build_snapshot_inner(service, task_id))
 
 
-def build_shared_snapshot(service: Service) -> dict[str, Any]:
+def build_shared_snapshot(service: Service, *, production: bool = False) -> dict[str, Any]:
     """Project shared-ledger status without copying user-authored display text."""
     snapshot = _build_snapshot_inner(service, verify_files=False)
     snapshot["snapshotAt"] = utcnow()
+    if production:
+        from .shared_task_start import approval_policy
+
+        with service.store.connect() as conn:
+            snapshot["approvalPolicy"] = approval_policy(conn)
     task = snapshot["task"]
     agents = snapshot["agents"]
     if task["id"] == "no-task":
         return publicize_snapshot(snapshot)
-    if len(agents) != len(SHARED_ROLE_NAMES) or {agent["id"] for agent in agents} != set(SHARED_ROLE_NAMES):
-        raise ValueError("shared board requires the six registered roles")
+    roles = {agent["id"] for agent in agents}
+    if (len(agents) != len(roles) or not roles <= SHARED_ROLE_NAMES.keys() or "codex" not in roles
+            or len(roles) < 2 or (not production and roles != SHARED_ROLE_NAMES.keys())):
+        raise ValueError("shared board roles differ from the registered plan")
 
-    task.update(title="六端协作任务", goal="")
+    task.update(title="协作任务" if production else "六端协作任务", goal="")
     pause = task["pause"]
     if pause["pauseActive"]:
         pause["pauseReason"] = "暂停保锁，详情请到受控工作台查看"
@@ -761,7 +770,24 @@ def build_shared_snapshot(service: Service) -> dict[str, Any]:
                      role="协调与终验" if role == "codex" else "执行与交回")
         agent["assignment"].update(sessionKey=role,
                                    writeScope="scope:merge" if role == "codex" else "scope:branch")
-    snapshot["pilot"]["sessions"] = dict(SHARED_ROLE_NAMES)
+        if production and role in ("dsh", "opencode"):
+            task_id = snapshot["scenarioId"]
+            branch = service.branch(task_id, role)
+            diagnostic = str(branch.get("blocker") or "")
+            attempt_no = int(branch.get("current_attempt") or 0)
+            if attempt_no:
+                attempt = service.attempt(task_id, role, attempt_no)
+                state = attempt.get("state") if attempt else None
+                checked = parse_timestamp(attempt.get("updated_at") or "") if attempt else None
+                if state in ("unknown", "blocked", "failed"):
+                    diagnostic = f"{role}_wake_{state}"
+                elif state == "delivering" and checked and datetime.now(timezone.utc) - checked > timedelta(seconds=60):
+                    diagnostic = f"{role}_wake_receipt_overdue"
+            if diagnostic in {f"{role}_{suffix}" for suffix in (
+                    "health_unverified", "idle_unverified", "wake_preflight_failed",
+                    "wake_unknown", "wake_blocked", "wake_failed", "wake_receipt_overdue")}:
+                agent["activity"] = {"state": "needs-verification", "wakeDiagnostic": diagnostic}
+    snapshot["pilot"]["sessions"] = {role: name for role, name in SHARED_ROLE_NAMES.items() if role in roles}
     # The vendor panel cannot display a confirmed stop without its private evidence.
     snapshot["exceptions"] = [item for item in snapshot["exceptions"]
                               if item["stop"]["state"] != "confirmed"]
