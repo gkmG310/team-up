@@ -56,36 +56,50 @@ def session_id(role, output):
 
 
 def run_job(role, pin, root, run, stop):
-    stdout, stderr, code, native_id = b"", b"", 1, None
+    stdout, stderr, code, native_id = b"", b"", 0, None
+    reason, win_error = "worktree_identity", None
     try:
         workspace = Path(run["workspace"])
-        identity = directory_physical_identity(str(workspace))
         if (workspace.parent != root / "attempts" or not re.fullmatch(r"[a-f0-9]{32}", workspace.name)
-                or not identity["exists"] or identity["hasReparseAncestor"]
-                or Path(identity["realPath"]) != workspace
                 or not HEX.fullmatch(run["id"])):
+            raise ValueError("worktree is outside the registered parent")
+        parent = directory_physical_identity(str(workspace.parent))
+        identity = directory_physical_identity(str(workspace))
+        if (not parent.get("ok") or parent.get("hasReparseAncestor")
+                or Path(parent["realPath"]) != workspace.parent
+                or not identity.get("ok") or identity.get("hasReparseAncestor")
+                or Path(identity["realPath"]) != workspace
+                or run["workspaceIdentity"] != [str(identity["dev"]), str(identity["ino"])]):
             raise ValueError("worktree identity unavailable")
+        reason = "cli_pin"
         cli = Path(pin["path"])
         if (cli != Path.home() / CLI_PATHS[role] or cli.resolve(strict=True) != cli
                 or hashlib.sha256(cli.read_bytes()).hexdigest() != pin["sha256"]):
             raise ValueError("desktop CLI pin does not match")
-        result = run_headless_process(command(role, cli, workspace, run), workspace, timeout=RUN_TIMEOUT,
-                                      cancelled=stop.is_set)
+        reason = "prompt_invalid"
+        argv = command(role, cli, workspace, run)
+        reason = "spawn_error"
+        result = run_headless_process(argv, workspace, timeout=RUN_TIMEOUT, cancelled=stop.is_set)
         stdout, stderr, code = result.stdout, result.stderr, result.exit_code
-        outcome = {"timeout": "timed_out", "cancelled": "cancelled", "output_limit": "output_limit",
-                   "exited": "cli_failed"}[result.status]
-        if result.status == "exited" and code == 0:
+        if result.status == "exited":
+            outcome, reason = "cli_failed", "cli_exit" if code else "output_parse"
+        else:
+            outcome = reason = {"timeout": "timed_out", "cancelled": "cancelled",
+                                "output_limit": "output_limit"}[result.status]
+        if outcome == "cli_failed" and code == 0:
             try:
                 native_id = session_id(role, stdout.decode("utf-8"))
             except (UnicodeError, ValueError):
                 pass
             if isinstance(native_id, str) and 0 < len(native_id) <= 256:
-                outcome = "completed"
-    except (KeyError, OSError, TypeError, ValueError):
+                outcome, reason = "completed", "completed"
+    except (KeyError, OSError, TypeError, ValueError) as exc:
         outcome = "launch_failed"
-    return {"outcome": outcome, "exitCode": code,
+        win_error = getattr(exc, "winerror", None)
+    return {"outcome": outcome, "reasonCode": reason, "exitCode": code,
             "outputSha256": hashlib.sha256(len(stdout).to_bytes(8, "big") + stdout + stderr).hexdigest(),
-            "sessionSha256": hashlib.sha256(native_id.encode()).hexdigest() if outcome == "completed" else ""}
+            "sessionSha256": hashlib.sha256(native_id.encode()).hexdigest() if outcome == "completed" else "",
+            **({"win32Error": win_error} if type(win_error) is int and 0 < win_error < 2**32 else {})}
 
 
 def main():

@@ -380,6 +380,8 @@ def advance(service, deployment):
                     else:
                         diagnostic = f"{role}_wake_preflight_failed"
                     note_wake_problem(role, diagnostic)
+                if role in getattr(service, "_headless_runner_roles", ()) and policy != "strict" and not result.get("ok"):
+                    note_wake_problem(role, f"{role}_headless_dispatch_unverified")
                 if result.get("state") in ("unknown", "rejected") or (result.get("ok") and policy != "turbo"):
                     return
                 with service.store.connect() as conn:

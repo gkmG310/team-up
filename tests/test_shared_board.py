@@ -135,6 +135,26 @@ class SharedBoardTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 window._shared_reader(Path("fixture"))
 
+    def test_shared_poller_retains_cache_and_recovers_on_next_read(self):
+        window = load_window()
+        first, latest = {"snapshotAt": 1}, {"snapshotAt": 2}
+        reader = Mock(side_effect=[first, ConnectionError("pipe busy"), TypeError("malformed reply"), latest])
+        state = window.SharedWindowState(reader)
+        observed = []
+
+        class ControlledWait:
+            def is_set(self):
+                return len(observed) >= 4
+
+            def wait(self, _seconds):
+                observed.append(state.snapshot())
+
+        state.poll(ControlledWait())
+        self.assertEqual(observed[0][:2], (first, False))
+        for stale in observed[1:3]:
+            self.assertEqual(stale, (first, True, observed[0][2]))
+        self.assertEqual(observed[-1][:2], (latest, False))
+
     def test_shared_renderer_injects_snapshot_with_no_browser_api_or_writes(self):
         window = load_window()
         reader = Mock(return_value={"task": {"id": "TASK-11223344"}, "contractVersion": "2.2.0"})

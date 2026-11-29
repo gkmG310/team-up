@@ -49,15 +49,71 @@ def _is_headless(attempt):
     return json.loads(attempt.get("worktree_json") or "{}").get("execution_origin") == "headless_cli"
 
 
+_RESULT_REASONS = {
+    "completed": {"completed"},
+    "timed_out": {"timed_out"},
+    "cancelled": {"cancelled"},
+    "output_limit": {"output_limit"},
+    "cli_failed": {"cli_exit", "output_parse"},
+    "launch_failed": {"worktree_identity", "cli_pin", "prompt_invalid", "spawn_error"},
+}
+
+
 def _result_valid(result):
-    return (isinstance(result, dict) and set(result) == {"outcome", "exitCode", "outputSha256", "sessionSha256"}
-            and result["outcome"] in OUTCOMES and type(result["exitCode"]) is int
-            and 0 <= result["exitCode"] < 2**32
-            and isinstance(result["outputSha256"], str) and HEX.fullmatch(result["outputSha256"]) is not None
-            and isinstance(result["sessionSha256"], str) and (result["sessionSha256"] == ""
-                 or HEX.fullmatch(result["sessionSha256"]) is not None)
-            and (result["outcome"] != "completed" or
-                 (result["exitCode"] == 0 and bool(result["sessionSha256"]))))
+    if not isinstance(result, dict):
+        return False
+    required = {"outcome", "exitCode", "outputSha256", "sessionSha256"}
+    if not required <= result.keys() <= required | {"reasonCode", "win32Error"}:
+        return False
+    outcome, code = result["outcome"], result["exitCode"]
+    if (not isinstance(outcome, str) or outcome not in OUTCOMES
+            or type(code) is not int or not 0 <= code < 2**32
+            or not isinstance(result["outputSha256"], str) or not HEX.fullmatch(result["outputSha256"])
+            or not isinstance(result["sessionSha256"], str)):
+        return False
+    native = result["sessionSha256"]
+    reason = result.get("reasonCode")
+    if "reasonCode" in result and (not isinstance(reason, str) or reason not in _RESULT_REASONS[outcome]):
+        return False
+    if "win32Error" in result and (outcome != "launch_failed" or "reasonCode" not in result
+            or type(result["win32Error"]) is not int or not 0 < result["win32Error"] < 2**32):
+        return False
+    if outcome == "completed":
+        return code == 0 and HEX.fullmatch(native) is not None
+    return native == "" and (reason != "cli_exit" or code != 0) and (reason != "output_parse" or code == 0)
+
+
+def _result_diagnostic(result):
+    reason = result.get("reasonCode", result["outcome"])
+    code = f"headless_cli_exit_{result['exitCode']}" if reason == "cli_exit" else "headless_" + reason
+    return {"reasonCode": code, **({"win32Error": result["win32Error"]} if "win32Error" in result else {})}
+
+
+_PUBLIC_DIAGNOSTIC_CODES = frozenset(
+    {"headless_" + reason for reasons in _RESULT_REASONS.values() for reason in reasons if reason != "completed"}
+    | {"headless_claim_unverified", "headless_seal_unverified", "headless_diff_unverified",
+       "headless_handback_unverified", "headless_result_overdue", "headless_launch_failed",
+       "headless_cli_failed", "headless_coordinator_interrupted"}
+    | {f"{role}_headless_{suffix}" for role in ROLES for suffix in ("bridge_unavailable", "dispatch_unverified")}
+)
+
+
+def public_reason(code):
+    return isinstance(code, str) and (
+        code in _PUBLIC_DIAGNOSTIC_CODES or bool(re.fullmatch(r"headless_cli_exit_[1-9][0-9]{0,9}", code))
+    )
+
+
+def public_diagnostic(role, blocker, delivery):
+    if role not in ROLES or not public_reason(blocker):
+        return None
+    diagnostic = {"reasonCode": blocker}
+    saved = delivery.get("diagnostic")
+    if isinstance(saved, dict) and saved.get("reasonCode") == blocker:
+        error = saved.get("win32Error")
+        if type(error) is int and 0 < error < 2**32:
+            diagnostic["win32Error"] = error
+    return diagnostic
 
 
 def require_completed(attempt):
@@ -139,7 +195,9 @@ def _payload(service, attempt, lease):
     task_id, role = attempt["task_id"], attempt["role"]
     task, branch = service.task(task_id), service.branch(task_id, role)
     return {"ok": True, "run": {"id": lease["run"], "taskId": task_id,
-                                 "workspace": attempt["target_workspace"], "title": task["title"],
+                                 "workspace": attempt["target_workspace"],
+                                 "workspaceIdentity": [attempt["target_workspace_dev"], attempt["target_workspace_ino"]],
+                                 "title": task["title"],
                                  "scope": task["scope"], "taskRole": branch["task_role"]}}
 
 
@@ -179,7 +237,10 @@ def _take(service, deployment, role, runtime, caller, run_id):
                 raise ValueError("headless worktree was not activated")
         except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error):
             live = service.attempt(task_id, role, 1)
-            service._hold_manual_worktree(live, reason_code="headless_claim_unverified")
+            diagnostic = {"reasonCode": "headless_claim_unverified"}
+            live = _record(service, live, {**lease, "state": "failed", "diagnostic": diagnostic},
+                           "headless.claim_failed")
+            service._hold_manual_worktree(live, reason_code=diagnostic["reasonCode"])
             raise
         return _payload(service, attempt, lease)
     return {"ok": True, "run": None}
@@ -190,14 +251,18 @@ def _finish(service, runtime, caller, attempt, lease, result):
 
     task_id, role = attempt["task_id"], attempt["role"]
     if result["outcome"] != "completed":
-        attempt = _record(service, attempt, {**lease, "state": "failed", "result": result}, "headless.job_failed")
-        service._hold_manual_worktree(attempt, reason_code="headless_" + result["outcome"])
-        return {"ok": True, "state": "blocked", "code": "headless_" + result["outcome"]}
+        diagnostic = _result_diagnostic(result)
+        attempt = _record(service, attempt, {**lease, "state": "failed", "result": result, "diagnostic": diagnostic},
+                          "headless.job_failed")
+        service._hold_manual_worktree(attempt, reason_code=diagnostic["reasonCode"])
+        return {"ok": True, "state": "blocked", "code": diagnostic["reasonCode"]}
+    stage = "headless_seal_unverified"
     try:
         meta = service._worktree_validate(attempt, at_base=True)
         root, acl, frozen = service._manual_worktree_acl(attempt)
         acl.seal(root, require_no_write_handles=True, expected_root=frozen)
         acl.verify(root, writable=False, expected_root=frozen)
+        stage = "headless_diff_unverified"
         _verify_tree_paths(root)
         repo = Path(meta["staging_repo"])
         directory = _worktree_metadata(repo, root, meta["branch"], meta["base"], meta["base"])
@@ -207,6 +272,7 @@ def _finish(service, runtime, caller, attempt, lease, result):
         if not changed:
             raise DomainError("headless_no_project_changes", "无头执行未产生工作树差异", exit_code=EXIT_BLOCKED)
         service._check_exclusive_paths(task_id, role, [{"path": str(root / item)} for item in changed], str(root))
+        stage = "headless_handback_unverified"
         sealed = {**lease, "state": "finished", "result": result, "pathsSha256": digest(changed)}
         attempt = _record(service, attempt, sealed, "headless.job_completed")
         artifact = root / pin_material(attempt)[0]
@@ -229,7 +295,9 @@ def _finish(service, runtime, caller, attempt, lease, result):
     except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error):
         latest = service.attempt(task_id, role, 1)
         if latest and latest["state"] != "handed_back":
-            service._hold_manual_worktree(latest, reason_code="headless_handback_unverified")
+            latest = _record(service, latest, {**_lease(latest), "state": "failed", "result": result,
+                                               "diagnostic": {"reasonCode": stage}}, "headless.handback_failed")
+            service._hold_manual_worktree(latest, reason_code=stage)
         raise
 
 

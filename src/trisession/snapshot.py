@@ -626,7 +626,7 @@ _ID_FIELDS = {"id", "taskId", "attemptId", "receiptId", "messageId", "currentAtt
 _DYNAMIC_MAPS = {"artifactRefs", "artifactVerifications", "evidenceVerifications",
                  "sessions", "expectedSubtaskIds", "artifactHashes"}
 _PUBLIC_KEYS = {
-    "approvalPolicy", "wakeDiagnostic",
+    "approvalPolicy", "wakeDiagnostic", "reasonCode", "win32Error",
     "contractVersion", "contractStatus", "synthetic", "scenarioId", "snapshotAt",
     "source", "pilot", "backendMissingForProduction", "task", "agents", "userActions",
     "messages", "contractCases", "exceptions", "extensionScenario", "publicProjection",
@@ -691,6 +691,13 @@ def _publicize(value: Any, aliases: dict[str, str], key: str = "") -> Any:
             if _DIGEST_PATTERN.fullmatch(child_key):
                 child_key = "REDACTED-KEY"
             if not dynamic and child_key not in _PUBLIC_KEYS:
+                continue
+            if child_key == "reasonCode":
+                from .headless_coordinator import public_reason
+
+                if not public_reason(item):
+                    continue
+            if child_key == "win32Error" and (type(item) is not int or not 0 < item < 2**32):
                 continue
             if dynamic and not _is_public_ref(child_key):
                 if child_key not in aliases:
@@ -788,13 +795,27 @@ def build_shared_snapshot(service: Service, *, production: bool = False) -> dict
                     "wake_unknown", "wake_blocked", "wake_failed", "wake_receipt_overdue")}:
                 agent["activity"] = {"state": "needs-verification", "wakeDiagnostic": diagnostic}
         if production and role in ("antigravity", "kimicode"):
-            diagnostic = str(service.branch(snapshot["scenarioId"], role).get("blocker") or "")
-            if diagnostic == f"{role}_headless_bridge_unavailable" or diagnostic in {
-                "headless_result_overdue", "headless_claim_unverified", "headless_handback_unverified",
-                "headless_coordinator_interrupted", "headless_timed_out", "headless_cancelled",
-                "headless_output_limit", "headless_cli_failed", "headless_launch_failed",
-            }:
-                agent["activity"] = {"state": "needs-verification", "wakeDiagnostic": diagnostic}
+            from .headless_coordinator import public_diagnostic
+
+            task_id = snapshot["scenarioId"]
+            branch = service.branch(task_id, role)
+            number = int(branch.get("current_attempt") or 0)
+            attempt = service.attempt(task_id, role, number) if number else None
+            try:
+                delivery = json.loads((attempt or {}).get("native_delivery_json") or "{}")
+            except (TypeError, ValueError):
+                delivery = None
+            diagnostic = public_diagnostic(role, branch.get("blocker") or "",
+                                           delivery if isinstance(delivery, dict) else {})
+            if diagnostic:
+                code = diagnostic["reasonCode"]
+                agent["activity"].update(state="needs-verification", wakeDiagnostic=code, **diagnostic)
+                for action in snapshot["userActions"]:
+                    if action.get("agentId") == role and action.get("type") in ("blocked", "verification"):
+                        action.update(title="无头执行待核", instruction=code, **diagnostic)
+                for item in snapshot["exceptions"]:
+                    if item.get("agentId") == role and item.get("type") == "delivery-unknown":
+                        item.update(title="无头执行待核", summary=code, **diagnostic)
     snapshot["pilot"]["sessions"] = {role: name for role, name in SHARED_ROLE_NAMES.items() if role in roles}
     # The vendor panel cannot display a confirmed stop without its private evidence.
     snapshot["exceptions"] = [item for item in snapshot["exceptions"]

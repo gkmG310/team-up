@@ -98,10 +98,10 @@ function New-PilotAccount([string]$Name) {
     return [pscustomobject]@{Account=$account; Credential=[PSCredential]::new($Name,$password)}
 }
 
-function Add-Traversal([string]$Path, [string]$Sid) {
+function Add-Traversal([string]$Path, [string]$Sid, [string]$Rights = 'ReadAndExecute') {
     $acl = Get-Acl -LiteralPath $Path
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-        [Security.Principal.SecurityIdentifier]::new($Sid), 'ReadAndExecute', 'None', 'None', 'Allow'))
+        [Security.Principal.SecurityIdentifier]::new($Sid), $Rights, 'None', 'None', 'Allow'))
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
@@ -468,15 +468,13 @@ try {
     Add-Traversal $root $serviceSid
     Add-Traversal $root $signerSid
     # Public clients verify the owner/DACL of each ancestor in their descriptor path.
-    $rootAcl = Get-Acl -LiteralPath $root
-    $rootAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-        [Security.Principal.SecurityIdentifier]::new($desktopSid),
-        'ReadAttributes,ReadPermissions,Traverse', 'None', 'None', 'Allow'))
-    Set-Acl -LiteralPath $root -AclObject $rootAcl
+    $desktopTraversal = 'ReadAttributes,ReadPermissions,Traverse'
+    Add-Traversal $root $desktopSid $desktopTraversal
     foreach ($folder in @('private','private\mcp','worktree-main','staging.git','attempts')) {
         $rights = if ($folder -in @('worktree-main','staging.git','attempts')) {'Modify'} else {'ReadAndExecute'}
         New-ProtectedDirectory (Join-Path $root $folder) @{$serviceSid=$rights}
     }
+    if ($InstallProduction) { Add-Traversal (Join-Path $root 'attempts') $desktopSid $desktopTraversal }
     New-ProtectedDirectory (Join-Path $root 'package') @{$serviceSid='ReadAndExecute'}
     New-ProtectedDirectory (Join-Path $root 'signer-package') @{$signerSid='ReadAndExecute'}
     New-ProtectedStateRoot (Join-Path $root $stateName) $serviceSid

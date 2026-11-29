@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,6 +31,7 @@ VENDOR = WINDOW_DIR / "kimi_vendor"
 SHARED_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
               "font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 SHARED_REFRESH_SECONDS = 8
+SHARED_PIPE_TIMEOUT_SECONDS = 5
 SHARED_ASSETS = {"styles.css", "app.js", "dsh-adapter.js", "public-projection.js"}
 SHARED_STATUS_JS = """
 (() => {
@@ -75,7 +77,7 @@ def _demo_snapshot() -> dict[str, Any]:
         return _DEMO_CACHE
 
 
-def make_handler(state: WindowState | None, demo: bool, *, shared: bool = False):
+def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *, shared: bool = False):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -160,6 +162,34 @@ def make_handler(state: WindowState | None, demo: bool, *, shared: bool = False)
     return Handler
 
 
+
+class SharedWindowState:
+    """Refresh the read-only cache independently of browser requests."""
+
+    def __init__(self, reader, refresh=SHARED_REFRESH_SECONDS):
+        self.reader = reader
+        self.refresh = refresh
+        self._value = (None, True, "")
+        self._lock = threading.Lock()
+
+    def snapshot(self):
+        with self._lock:
+            return self._value
+
+    def poll(self, stop):
+        while not stop.is_set():
+            try:
+                snapshot = self.reader()
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                with self._lock:
+                    cached, _, last_ok = self._value
+                    self._value = (cached, True, last_ok)
+            else:
+                with self._lock:
+                    self._value = (snapshot, False, time.strftime("%H:%M:%S"))
+            stop.wait(self.refresh)
+
+
 def _shared_reader(config_dir: Path):
     token = get_current_windows_token_identity()
     if (token.source != "windows_process_token" or not token.identity_complete
@@ -175,9 +205,10 @@ def _shared_reader(config_dir: Path):
             descriptor["coordinator_pipe"],
             {"op": "board_snapshot", "deployment_id": descriptor["deployment_id"]},
             expected_server_sid=descriptor["service_sid"], expected_server_mode=descriptor["service_sid_mode"],
-            require_server_identity=True, timeout_sec=min(2.0, descriptor["pipe_io_timeout_sec"]),
+            require_server_identity=True, timeout_sec=min(SHARED_PIPE_TIMEOUT_SECONDS, descriptor["pipe_io_timeout_sec"]),
         )
-        if result.get("ok") is not True or result.get("deploymentId") != descriptor["deployment_id"]:
+        if (not isinstance(result, dict) or result.get("ok") is not True
+                or result.get("deploymentId") != descriptor["deployment_id"]):
             raise ValueError("共享看板不可用")
         snapshot = result.get("snapshot")
         if not isinstance(snapshot, dict) or snapshot.get("contractVersion") != "2.2.0":
@@ -204,8 +235,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("实时窗口需要 TRISESSION_BOARD_TOKEN")
     if shared:
         try:
-            state = WindowState("", "", "", SHARED_REFRESH_SECONDS, contract="2.2",
-                                snapshot_reader=_shared_reader(args.shared_config_dir))
+            state = SharedWindowState(_shared_reader(args.shared_config_dir))
         except ValueError as exc:
             parser.error(str(exc))
     else:
@@ -217,12 +247,19 @@ def main(argv: list[str] | None = None) -> int:
         ctypes.windll.kernel32.FreeConsole()
     else:
         print(f"Kimi 只读窗: http://127.0.0.1:{server.server_port}/", flush=True)
+    stop = threading.Event()
+    poller = threading.Thread(target=state.poll, args=(stop,), daemon=True) if shared else None
+    if poller:
+        poller.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop.set()
         server.server_close()
+        if poller:
+            poller.join(SHARED_PIPE_TIMEOUT_SECONDS + 1)
     return 0
 
 
