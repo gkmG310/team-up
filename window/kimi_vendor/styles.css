@@ -394,9 +394,12 @@ main { padding: 16px 0 32px; }
 .synthetic-badge[hidden] { display: none; }
 .workbench-panel { padding: 16px; min-width: 0; }
 .workbench-panel h2 { margin-bottom: 12px; }
+.workbench-notification { margin-bottom: 8px; }
 .workbench-sessions { display: grid; }
 .workbench-session { min-width: 0; padding: 10px 0; border-top: 1px solid var(--line); }
 .workbench-session-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 8px; }
+.workbench-runtime { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.workbench-runtime .status-badge { padding: 0 5px; font-size: 11px; }
 .workbench-binding, .workbench-session-meta, .workbench-hint { font-size: 12px; color: var(--ink-secondary); }
 .workbench-session-meta, .workbench-session-error { display: block; overflow-wrap: anywhere; }
 .workbench-session-ref { display: inline-block; padding: 2px 6px; border-radius: var(--radius-small); background: var(--surface-subtle); color: var(--ink-secondary); font-size: 12px; overflow-wrap: anywhere; }

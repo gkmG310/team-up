@@ -228,7 +228,11 @@ class SixProductionFlowTests(unittest.TestCase):
                         run_id = take["run"]["id"]
                         self.assertTrue(broker("headless_status", runId=run_id)["active"])
                         self.assertEqual(broker("headless_take", runId=run_id), take)
-                        self.assertIsNone(broker("headless_take", runId=digest(role + "-different"))["run"])
+                        waiting = broker("headless_take", runId=digest(role + "-different"))
+                        self.assertEqual(waiting, {"ok": True, "run": None, "waitSeconds": 5})
+                        with patch("trisession.headless_coordinator._active", return_value=False):
+                            self.assertEqual(broker("headless_status", runId=run_id),
+                                             {"ok": True, "active": False})
                         readback = {"outcome": "completed", "exitCode": 0,
                                     "outputSha256": digest("output"), "sessionSha256": digest("cli-session")}
                         self.assertEqual(broker("headless_finish", runId=run_id,

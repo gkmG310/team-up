@@ -18,6 +18,8 @@ from .shared_task_start import _binding_fresh, _require_approved_plan, enabled
 
 ROLES = ("antigravity", "kimicode")
 RUN_TIMEOUT = 1800
+IDLE_WAIT_SECONDS = 5
+RUNNER_FRESH_SECONDS = 15
 HEX = re.compile(r"[a-f0-9]{64}")
 OUTCOMES = ("completed", "timed_out", "cancelled", "output_limit", "cli_failed", "launch_failed")
 
@@ -38,6 +40,16 @@ def initialize(service, deployment, config_dir):
     service._headless_runner_credential_sha = record["credentialSha256"]
     service._headless_runner_roles = ROLES
     service._headless_runner_live = {}
+
+
+def runner_online(service, role):
+    heartbeat = getattr(service, "_headless_runner_live", {}).get(role, -float("inf"))
+    return time.monotonic() - heartbeat <= RUNNER_FRESH_SECONDS
+
+
+def public_runner_states(service):
+    return {role: "sleeping" for role in getattr(service, "_headless_runner_roles", ())
+            if runner_online(service, role)}
 
 
 def _lease(attempt):
@@ -94,7 +106,8 @@ _PUBLIC_DIAGNOSTIC_CODES = frozenset(
     | {"headless_claim_unverified", "headless_seal_unverified", "headless_diff_unverified",
        "headless_no_project_changes",
        "headless_handback_unverified", "headless_result_overdue", "headless_launch_failed",
-       "headless_cli_failed", "headless_coordinator_interrupted"}
+       "headless_cli_failed", "headless_coordinator_interrupted", "headless_interrupted_hold",
+       "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout"}
     | {f"{role}_headless_{suffix}" for role in ROLES for suffix in ("bridge_unavailable", "dispatch_unverified")}
 )
 
@@ -243,7 +256,7 @@ def _take(service, deployment, role, runtime, caller, run_id):
             service._hold_manual_worktree(live, reason_code=diagnostic["reasonCode"])
             raise
         return _payload(service, attempt, lease)
-    return {"ok": True, "run": None}
+    return {"ok": True, "run": None, "waitSeconds": IDLE_WAIT_SECONDS}
 
 
 def _finish(service, runtime, caller, attempt, lease, result):
@@ -293,7 +306,10 @@ def _finish(service, runtime, caller, attempt, lease, result):
                             "artifacts": [item], "evidence": [item],
                             "assertions": [{"name": "Managed CLI exit and scoped Git changes verified", "passed": True}]})
         return {"ok": True, "state": stored["state"], "receiptId": stored["receiptId"]}
-    except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error):
+    except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error) as exc:
+        if isinstance(exc, DomainError) and exc.code in {
+                "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout"}:
+            stage = exc.code
         latest = service.attempt(task_id, role, 1)
         if latest and latest["state"] != "handed_back":
             latest = _record(service, latest, {**_lease(latest), "state": "failed", "result": result,
@@ -340,13 +356,34 @@ def handle(service, req, caller):
                     if receipt:
                         return {"ok": True, "state": "accepted", "receiptId": receipt["receipt_id"]}
                     break
+                if attempt["state"] == "needs_verification" and lease["state"] == "failed":
+                    outcome = lease.get("result")
+                    diagnostic = lease.get("diagnostic")
+                    code = diagnostic.get("reasonCode") if isinstance(diagnostic, dict) else None
+                    if not _result_valid(outcome) or not public_reason(code):
+                        break
+                    if op == "headless_finish" and req["result"] != outcome:
+                        return {"ok": False, "code": "headless_result_changed"}
+                    return {"ok": True, "state": "blocked", "code": code}
                 if (attempt["state"] != "claimed" or lease["state"] != "issued"
-                        or lease["deadline"] <= time.time() or not _active(service, deployment, attempt)):
+                        or lease["deadline"] <= time.time()):
                     break
+                try:
+                    active = _active(service, deployment, attempt)
+                except DomainError:
+                    active = False
                 if op == "headless_status":
-                    return {"ok": True, "active": True}
+                    if active:
+                        service._headless_runner_live[role] = time.monotonic()
+                    return {"ok": True, "active": active}
                 if not _result_valid(req["result"]):
                     return {"ok": False, "code": "headless_result_unverified"}
+                if not active:
+                    code = "headless_interrupted_hold"
+                    held = _record(service, attempt, {**lease, "state": "failed", "result": req["result"],
+                                                     "diagnostic": {"reasonCode": code}}, "headless.job_held")
+                    service._hold_manual_worktree(held, reason_code=code)
+                    return {"ok": True, "state": "blocked", "code": code}
                 return _finish(service, runtime, caller, attempt, lease, req["result"])
             return {"ok": False, "code": "headless_run_stale"}
     except (DomainError, EndpointError, IntentError) as error:

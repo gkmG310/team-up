@@ -322,7 +322,7 @@ def advance(service, deployment):
         if live != deployment:
             return
         if getattr(service, "_headless_runner_roles", ()):
-            from .headless_coordinator import expire
+            from .headless_coordinator import expire, runner_online
 
             expire(service)
         if service._current_desktop_session() is None:
@@ -369,7 +369,7 @@ def advance(service, deployment):
                 if int(branch["current_attempt"] or 0) == 0 and role in getattr(service, "_headless_runner_roles", ()):
                     if policy != "strict" and (
                         not _binding_fresh(binding)
-                        or time.monotonic() - service._headless_runner_live.get(role, -float("inf")) > 15
+                        or not runner_online(service, role)
                     ):
                         note_wake_problem(role, f"{role}_headless_bridge_unavailable")
                         continue

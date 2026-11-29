@@ -148,6 +148,7 @@ class ToolServer:
         self._expected_server_sid = ""
         self._expected_server_mode = "token_user"
         self._pipe_timeout_sec = 10.0
+        production = source == "real" and bool(getattr(_coordinator_service, "_production_mode", False))
         if source == "real" and not self._is_coordinator_internal:
             from .admin_auth import load_coordinator_client
 
@@ -159,6 +160,7 @@ class ToolServer:
                 self._expected_server_sid = client["service_sid"]
                 self._expected_server_mode = client["service_sid_mode"]
                 self._pipe_timeout_sec = client["pipe_io_timeout_sec"]
+                production = client["deployment_id"].startswith("DEP-SIX-PROD-")
         if self._is_coordinator_internal:
             self.service = _coordinator_service  # type: ignore[assignment]
         elif source == "real":
@@ -174,6 +176,13 @@ class ToolServer:
             self.service = Service(root, build_registry(root / source, config_dir, mode=mode),
                                    source=source)
         self.source = source
+        self.tools = TOOLS
+        if production:
+            from .orchestration_primitives import scoped_tools
+
+            permitted = scoped_tools(self.endpoint_id, TOOL_NAMES)
+            self.tools = [tool for tool in TOOLS if tool["name"] in permitted]
+        self._tool_names = {tool["name"] for tool in self.tools}
 
     def observe(self, method: str, tool: str = "") -> None:
         """Append an entry before business authorization; synthetic evidence only."""
@@ -638,7 +647,7 @@ class ToolServer:
         self.observe("tools/call", name)
         try:
             arguments = self._check_schema(name, arguments)
-            if name not in TOOL_NAMES:
+            if name not in getattr(self, "_tool_names", TOOL_NAMES):
                 return self._error("tool_unknown", f"未知工具：{name}")
             # 经受保护协调器管道转发时：绝不在客户端抢本地 hub.global.lock，也绝不在客户端自审 proof/endpoint；
             # 统一交给协调器唯一写入服务进程从受保护本地 config 加载注册、核验逐调用 proof 与 roots 后落盘。

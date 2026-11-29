@@ -18,7 +18,7 @@ from trisession.admin_auth import (
     active_console_session_id, call_admin_pipe, directory_physical_identity,
     get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
 )
-from trisession.headless_coordinator import HEX, ROLES, RUN_TIMEOUT
+from trisession.headless_coordinator import HEX, IDLE_WAIT_SECONDS, ROLES, RUN_TIMEOUT
 from trisession.headless_job import run_headless_process
 
 
@@ -135,6 +135,7 @@ def main():
 
     running = {}
     requests = {}
+    idle_until = {}
     with ThreadPoolExecutor(max_workers=len(ROLES)) as workers:
         try:
             while caller.session_id == active_console_session_id():
@@ -151,6 +152,8 @@ def main():
                             if response and not response.get("active"):
                                 stop.set()
                         continue
+                    if idle_until.get(role, 0) > time.monotonic():
+                        continue
                     if role not in requests:
                         requests[role] = secrets.token_hex(32)
                     response = call(role, "headless_take", runId=requests[role])
@@ -161,7 +164,12 @@ def main():
                         running[role] = (run["id"], result, stop)
                     elif response:
                         del requests[role]
-                time.sleep(1)
+                        wait = response.get("waitSeconds")
+                        if (response.get("ok") is True and run is None and type(wait) is int
+                                and 1 <= wait <= IDLE_WAIT_SECONDS):
+                            idle_until[role] = time.monotonic() + wait
+                wake = min((idle_until.get(role, 0) for role in ROLES if role not in running), default=0)
+                time.sleep(max(1, min(IDLE_WAIT_SECONDS, wake - time.monotonic())) if not running else 1)
         finally:
             for _, _, stop in running.values():
                 stop.set()

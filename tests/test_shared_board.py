@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 from threading import Thread
+import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -39,11 +40,18 @@ class SharedBoardTests(unittest.TestCase):
             service._approval_deployment_matches = Mock(return_value=True)
             service._load_deployment = Mock(return_value=({"deployment_id": "DEP-SIX-PROD-01234567"}, ""))
             service.store._lifecycle_guard = Mock(return_value=True)
+            service._headless_runner_roles = ("antigravity", "kimicode")
+            service._headless_runner_live = {"antigravity": time.monotonic(), "kimicode": time.monotonic() - 30}
             token = AdminTokenContext(service._medium_dsh_sid, False, False, "Medium",
                                       "windows_named_pipe_client_token", session_id=5, identity_complete=True,
                                       admin_group_present=True, admin_group_enabled=False,
                                       admin_group_deny_only=True, ui_access=False)
             with closing(sqlite3.connect(root / "real" / "hub.sqlite3")) as conn, conn:
+                from trisession.shared_task_start import ensure_tables
+
+                ensure_tables(conn)
+                conn.execute("INSERT INTO shared_task_drafts VALUES (?,?,?,?,?,'pending',NULL)",
+                             ("private-request", "private-digest", '{"scope":"private-scope"}', 5, time.time() + 60))
                 conn.execute(
                     "INSERT INTO bindings(role,session_id,generation,verified,verified_at) VALUES(?,?,?,?,?)",
                     ("antigravity", "private-host-session", "2", "1", "2000-01-01T00:00:00+00:00"),
@@ -58,6 +66,11 @@ class SharedBoardTests(unittest.TestCase):
                 self.assertEqual((ag["state"], ag["generation"], ag["bindingMode"]), ("expired", "2", "manual"))
                 self.assertRegex(ag["sessionRef"], r"^SN-[A-F0-9]{8}$")
                 self.assertNotIn("private-host-session", json.dumps(response))
+                self.assertEqual(response["snapshot"]["stardust"], {
+                    "sessions": {"antigravity": {"sleep": "sleeping"}}, "notification": "pending_approval",
+                })
+                self.assertNotIn("private-request", json.dumps(response))
+                self.assertNotIn("private-scope", json.dumps(response))
                 self.assertIsNone(service._desktop_anchor)
                 self.assertEqual(service.handle_coordinator_pipe_request(
                     request, replace(token, ui_access=True))["code"], "board_identity_denied")

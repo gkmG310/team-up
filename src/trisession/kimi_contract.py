@@ -101,6 +101,7 @@ def to_kimi_2_2(snapshot: dict[str, Any]) -> dict[str, Any]:
         "snapshotAt": snapshot.get("snapshotAt"),
         **({"approvalPolicy": snapshot["approvalPolicy"]} if "approvalPolicy" in snapshot else {}),
         **({"bindingSessions": snapshot["bindingSessions"]} if "bindingSessions" in snapshot else {}),
+        **{key: snapshot[key] for key in ("stardust", "notificationCard", "orchestration") if key in snapshot},
         "source": {
             "kind": "native-bridge" if native_source else "synthetic",
             "origin": "trisession-state" if native_source else "offline-fixture",

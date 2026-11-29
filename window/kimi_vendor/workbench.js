@@ -6,6 +6,22 @@
   ];
   const modes = { strict: "严格审查", default: "默认", auto: "Auto", turbo: "Turbo 极速" };
   const bindingStates = { verified: "已验证", expired: "验证过期", unverified: "待验证", unbound: "未绑定" };
+  const sleepStates = {
+    sleeping: ["休眠中", "waiting-context"],
+    ready: ["待唤醒", "pending-receipt"],
+    working: ["运行中", "executing"],
+  };
+  const hookStates = {
+    pending: ["钩子待验证", "needs-verification"],
+    passed: ["钩子通过", "codex-accepted"],
+    failed: ["钩子失败", "blocked"],
+    skipped: ["钩子已跳过", "pending-receipt"],
+  };
+  const notificationStates = {
+    pending_approval: ["待人工审批", "pending-approval"],
+    blocked: ["任务受阻", "blocked"],
+    completed: ["任务完成", "codex-accepted"],
+  };
   const board = document.getElementById("teamup-workbench");
   if (!board) return;
   board.hidden = false;
@@ -22,6 +38,7 @@
   const diffLoad = document.getElementById("diff-load");
   const diffStatus = document.getElementById("diff-status");
   const diffResults = document.getElementById("diff-results");
+  const notification = document.getElementById("teamup-notification");
   const fields = new Map();
   const policy = document.createElement("span");
   policy.className = "status-badge status-awaiting-approval";
@@ -43,6 +60,11 @@
     if (className) item.className = className;
     return item;
   };
+  function stateBadge(states, value) {
+    if (typeof value !== "string" || !Object.hasOwn(states, value)) return null;
+    const [label, tone] = states[value];
+    return node("span", label, "status-badge status-" + tone);
+  }
   for (const [role, name] of roles) {
     const label = node("label", name);
     const input = document.createElement("textarea");
@@ -75,8 +97,15 @@
     ].join("\n\n");
   }
 
-  function updateSessions() {
+  function updateSessions(loaded = true) {
     const snapshot = window.SANYUAN_SAMPLE || {};
+    const live = loaded && window.SANYUAN_WINDOW_META?.stale !== true;
+    const stardust = live ? snapshot.stardust : null;
+    const notice = stateBadge(notificationStates, stardust?.notification);
+    if (notification.textContent !== (notice?.textContent || "")) {
+      notification.replaceChildren(...(notice ? [notice] : []));
+    }
+    notification.hidden = !notice;
     const mode = modes[snapshot.approvalPolicy];
     policy.textContent = mode ? "审批 · " + mode : "";
     policy.hidden = !mode;
@@ -101,6 +130,13 @@
       }
       if (Number.isFinite(expiry)) {
         row.append(node("span", "有效至 " + new Date(expiry).toLocaleString("zh-CN", { hour12: false }), "workbench-session-meta"));
+      }
+      const runtime = stardust?.sessions?.[role];
+      const badges = [stateBadge(sleepStates, runtime?.sleep), stateBadge(hookStates, runtime?.hooks)].filter(Boolean);
+      if (badges.length) {
+        const chips = node("div", "", "workbench-runtime");
+        chips.append(...badges);
+        row.append(chips);
       }
       const reason = agent?.activity?.reasonCode;
       if (typeof reason === "string" && /^headless_[a-z0-9_]{1,64}$/.test(reason)) {
@@ -306,8 +342,8 @@
     const script = document.createElement("script");
     const finish = (loaded) => {
       script.remove();
+      updateSessions(loaded);
       if (loaded) {
-        updateSessions();
         window.dispatchEvent(new Event("teamup:snapshot"));
       }
       void readDraftStatus();

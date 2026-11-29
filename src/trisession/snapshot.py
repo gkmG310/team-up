@@ -748,7 +748,8 @@ def build_snapshot(service: Service, task_id: str | None = None) -> dict[str, An
     return publicize_snapshot(_build_snapshot_inner(service, task_id))
 
 
-def build_shared_snapshot(service: Service, *, production: bool = False) -> dict[str, Any]:
+def build_shared_snapshot(service: Service, *, production: bool = False,
+                          runner_states=None, awaiting_approval=False) -> dict[str, Any]:
     """Project shared-ledger status without copying user-authored display text."""
     snapshot = _build_snapshot_inner(service, verify_files=False)
     snapshot["snapshotAt"] = utcnow()
@@ -782,7 +783,10 @@ def build_shared_snapshot(service: Service, *, production: bool = False) -> dict
     task = snapshot["task"]
     agents = snapshot["agents"]
     if task["id"] == "no-task":
-        return publicize_snapshot(snapshot)
+        public = publicize_snapshot(snapshot)
+        if production:
+            _add_production_status(public, {}, runner_states, awaiting_approval)
+        return public
     roles = {agent["id"] for agent in agents}
     if (len(agents) != len(roles) or not roles <= SHARED_ROLE_NAMES.keys() or "codex" not in roles
             or len(roles) < 2 or (not production and roles != SHARED_ROLE_NAMES.keys())):
@@ -793,6 +797,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False) -> dict
     if pause["pauseActive"]:
         pause["pauseReason"] = "暂停保锁，详情请到受控工作台查看"
         pause["pauseRoleName"] = SHARED_ROLE_NAMES.get(pause["pauseRole"], "执行端")
+    attempts = {}
     for agent in agents:
         role = agent["id"]
         name = SHARED_ROLE_NAMES[role]
@@ -800,15 +805,16 @@ def build_shared_snapshot(service: Service, *, production: bool = False) -> dict
                      role="协调与终验" if role == "codex" else "执行与交回")
         agent["assignment"].update(sessionKey=role,
                                    writeScope="scope:merge" if role == "codex" else "scope:branch")
+        if production and role != "codex":
+            branch = service.branch(snapshot["scenarioId"], role)
+            number = int(branch.get("current_attempt") or 0)
+            attempts[role] = (branch, service.attempt(snapshot["scenarioId"], role, number) if number else None)
         if production and role in ("dsh", "opencode"):
-            task_id = snapshot["scenarioId"]
-            branch = service.branch(task_id, role)
+            branch, attempt = attempts[role]
             diagnostic = str(branch.get("blocker") or "")
-            attempt_no = int(branch.get("current_attempt") or 0)
-            if attempt_no:
-                attempt = service.attempt(task_id, role, attempt_no)
-                state = attempt.get("state") if attempt else None
-                checked = parse_timestamp(attempt.get("updated_at") or "") if attempt else None
+            if attempt:
+                state = attempt.get("state")
+                checked = parse_timestamp(attempt.get("updated_at") or "")
                 if state in ("unknown", "blocked", "failed"):
                     diagnostic = f"{role}_wake_{state}"
                 elif state == "delivering" and checked and datetime.now(timezone.utc) - checked > timedelta(seconds=60):
@@ -820,10 +826,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False) -> dict
         if production and role in ("antigravity", "kimicode"):
             from .headless_coordinator import public_diagnostic
 
-            task_id = snapshot["scenarioId"]
-            branch = service.branch(task_id, role)
-            number = int(branch.get("current_attempt") or 0)
-            attempt = service.attempt(task_id, role, number) if number else None
+            branch, attempt = attempts[role]
             try:
                 delivery = json.loads((attempt or {}).get("native_delivery_json") or "{}")
             except (TypeError, ValueError):
@@ -843,7 +846,49 @@ def build_shared_snapshot(service: Service, *, production: bool = False) -> dict
     # The vendor panel cannot display a confirmed stop without its private evidence.
     snapshot["exceptions"] = [item for item in snapshot["exceptions"]
                               if item["stop"]["state"] != "confirmed"]
-    return publicize_snapshot(snapshot)
+    public = publicize_snapshot(snapshot)
+    if production:
+        _add_production_status(public, attempts, runner_states, awaiting_approval)
+    return public
+
+
+def _add_production_status(public, attempts, runner_states, awaiting_approval):
+    from .im_notify import notification_cards
+    from .mcp_server import TOOL_NAMES
+    from .orchestration_primitives import advisor, committee, handoff
+
+    states = {role: {"sleep": "sleeping"} for role, state in (runner_states or {}).items()
+              if role in ("kimicode", "antigravity") and state == "sleeping"}
+    for role, (branch, attempt) in attempts.items():
+        try:
+            meta = json.loads((attempt or {}).get("worktree_json") or "{}")
+            delivery = json.loads((attempt or {}).get("native_delivery_json") or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(meta, dict) or not isinstance(delivery, dict):
+            continue
+        if role in states and meta.get("execution_origin") == "headless_cli":
+            if attempt.get("state") == "claimed" and delivery.get("state") == "issued":
+                states[role]["sleep"] = "working"
+            elif attempt.get("state") == "manual_awaiting_claim" and not delivery:
+                states[role]["sleep"] = "ready"
+        hook = meta.get("verificationHooks")
+        if branch.get("blocker") in ("verify_hook_failed", "verify_hook_timeout", "verify_hook_config_invalid"):
+            states.setdefault(role, {})["hooks"] = "failed"
+        elif attempt and attempt.get("state") == "handed_back" and meta.get("commit"):
+            checked = isinstance(hook, dict) and hook.get("state") == "passed"
+            states.setdefault(role, {})["hooks"] = "passed" if checked else "skipped"
+    cards = notification_cards(public, awaiting_approval=awaiting_approval)
+    public["stardust"] = {"sessions": states, **({"notification": cards[0]["kind"]} if cards else {})}
+    if cards:
+        public["notificationCard"] = cards[0]
+    if attempts:
+        roles = tuple(attempts)
+        public["orchestration"] = {
+            "handoff": handoff(public, "codex"),
+            "advisor": advisor(public, roles[0], TOOL_NAMES),
+            **({"committee": committee(public, {role: TOOL_NAMES for role in roles[:3]})} if len(roles) > 1 else {}),
+        }
 
 
 def _build_snapshot_inner(service: Service, task_id: str | None = None, *, verify_files: bool = True) -> dict[str, Any]:

@@ -1,16 +1,16 @@
 {
-  "design": "team-up-m3-workbench",
+  "design": "team-up-m4-workbench",
   "designManifestSha256": "44B4D09A9FF34B6A8B9D161E96F1BD4D12ADD6F4688636BD2D30978B8D12F742",
   "contractVersion": "2.2.0",
   "files": {
     "app.js": "5AFE3C6BC3C8CA8F14366BBB1E3674390AB5B197B17E208F99CADD8F6E603F7D",
     "dsh-adapter.js": "102049C9CD619994FC32B2B845DB1BD868E9C101C15A97D31BA3440F0BB4D6E1",
-    "index.html": "00AA1168CE70D7238C2FE515B7BCDA2651191139D523E7EC3FD1D08D4B3C254D",
+    "index.html": "6D1F4060AA9DBE0F3B5BC938B59727B02A7A0D190345BD0357BB14C7DE5046D3",
     "public-projection.js": "B9698EA1FDF9B7BED744F9B8E3584828A23C639191606468DA70E926F434E241",
-    "styles.css": "1864AB5A6DCFC28EB764C8F1876E419EB0C1A10892F8017C821A2B405C559BA2",
+    "styles.css": "2BC60D4DC413E38322DEF7C9E7C225DDD906355083B013735BF014205FA38162",
     "window-status.js": "C7C3721180DF2172DDC8A1CB38CE08740DA60CA5A21DE9043E84C8E267800676",
-    "workbench.js": "D05E169F169784B830F4C9F1066C2ADA130506AD617F3DCE0AF695569D94DADA"
+    "workbench.js": "27E1F48A3AD13F4FCECC1B48A418B1331AF43E8AFB80DCBC8FBE6C7977937575"
   },
   "note": "Kimi R2 read-only window integrated through trisession.kimi_contract; backend DSH 2.1 projection adapted at window boundary.",
-  "integration": "Team up local draft suggestions, sealed redacted worktree diffs and Kimi R2 snapshot projection"
+  "integration": "Team up local drafts, sealed redacted worktree diffs and Stardust status"
 }

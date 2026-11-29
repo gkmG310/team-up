@@ -2954,7 +2954,20 @@ class Service:
                     with view.store.connect() as conn:
                         conn.execute("BEGIN")
                         return read_sealed_diff(self, conn, req["task_ref"], req["role"])
-                snapshot = to_kimi_2_2(build_shared_snapshot(view, production=self._production_mode))
+                awaiting_approval = False
+                runner_states = {}
+                if self._production_mode:
+                    from .headless_coordinator import public_runner_states
+                    from .im_notify import approval_waiting
+
+                    runner_states = public_runner_states(self)
+                    with view.store.connect() as conn:
+                        conn.execute("PRAGMA query_only=ON")
+                        conn.execute("BEGIN")
+                        awaiting_approval = approval_waiting(conn, session, self._approval_queue)
+                snapshot = to_kimi_2_2(build_shared_snapshot(
+                    view, production=self._production_mode, runner_states=runner_states,
+                    awaiting_approval=awaiting_approval))
         except (DomainError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             return {"ok": False, "code": unavailable}
         return {"ok": True, "deploymentId": deployment["deployment_id"], "snapshot": snapshot}
@@ -6558,6 +6571,7 @@ class Service:
 
     def _pin_attempt_worktree(self, attempt: dict[str, Any], items: Iterable[dict[str, Any]]) -> dict[str, Any]:
         from .attempt_worktree import pin_worktree, pinned_file_sha256
+        from .verify_hooks import VerifyHookError, verify_handback
 
         meta = self._worktree_validate(attempt)
         root = Path(attempt["target_workspace"])
@@ -6586,7 +6600,10 @@ class Service:
                 if broker_receipt not in {path for path, _ in files}:
                     raise ValueError("headless handback must reference the broker receipt")
 
+            hook_summary = None
+
             def verify(commit: str, changed: list[str]) -> None:
+                nonlocal hook_summary
                 if broker_receipt and (broker_receipt not in changed or
                                        digest(sorted(set(changed) - {broker_receipt})) != paths_sha):
                     raise ValueError("fixed commit does not match the headless job diff")
@@ -6595,9 +6612,18 @@ class Service:
                 for rel, expected in files:
                     if not expected or pinned_file_sha256(repo, commit, rel) != expected:
                         raise ValueError("固定提交的文件字节与已核验工件或证据不一致")
+                if self._production_mode and self._shared_ledger_test:
+                    hook_summary = verify_handback(repo, meta["base"], commit,
+                                                   [path for path in changed if path != broker_receipt])
 
             commit = pin_worktree(repo, root, meta["branch"], meta["base"], verify=verify, broker_receipt=broker_receipt)
-            return {**meta, "commit": commit}
+            return {**meta, "commit": commit, **({"verificationHooks": hook_summary} if hook_summary else {})}
+        except VerifyHookError as exc:
+            task_id, role = attempt["task_id"], attempt["role"]
+            self._record("handback.verify_hook_blocked",
+                         rows={"branches": self._branch_put(task_id, role, status="blocked", blocker=exc.code)},
+                         task_id=task_id, role=role, actor=self.control_role, consume_proof=False)
+            raise DomainError(exc.code, "项目验证钩子未通过，工作树保留待核", exit_code=EXIT_BLOCKED) from None
         except (OSError, ValueError) as exc:
             raise DomainError("worktree_pin_blocked", str(exc), exit_code=EXIT_BLOCKED) from exc
 
