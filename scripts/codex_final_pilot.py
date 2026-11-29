@@ -22,7 +22,8 @@ sys.path.insert(0, str(INSTALL / "src"))
 
 from trisession import cli
 from trisession.adapters import build_registry
-from trisession.admin_auth import call_admin_pipe, canonical_json, get_current_windows_token_identity, sign_operation_grant
+from trisession.admin_auth import (call_admin_pipe, canonical_json, get_current_windows_token_identity,
+                                 matches_service_worker_identity, sign_operation_grant)
 from trisession.core import Service, DomainError, canonical_identity, digest
 from trisession.intent_signing import EnrolledReceiptSigner, verify_receipt
 from trisession.shared_final import FINAL_APPROVAL_TTL_SECONDS
@@ -215,8 +216,7 @@ def seed(root, public):
     target = read(private / "target.json")
     c = read(conn)
     token = get_current_windows_token_identity()
-    if (not token.identity_complete or token.user_sid != c["coordinatorSid"]
-            or token.elevated or token.admin_group_present or token.integrity_level != "Medium"):
+    if not matches_service_worker_identity(token, c["coordinatorSid"], production=False):
         raise PermissionError("coordinator token does not match")
     os.environ.pop("TRISESSION_ALLOW_REAL_DELIVERY", None)
     srv = Service(state, build_registry(state, private, mode="native"), source="real", coordinator_service=True)
@@ -287,10 +287,8 @@ def shared_sign_once(c, task_id, journal_dir):
     token = get_current_windows_token_identity()
     directory = Path(journal_dir)
     if (not isinstance(c, dict) or not isinstance(task_id, str) or not task_id or len(task_id) > 128
-            or not token.identity_complete or token.source != 'windows_process_token'
-            or token.user_sid != c.get('signerSid') or token.integrity_level != 'Medium'
-            or token.elevated is not False or token.is_admin is not False or token.admin_group_present
-            or token.ui_access is not False
+            or not matches_service_worker_identity(token, c.get('signerSid', ''),
+                                                   production=str(c.get('deploymentId', '')).startswith('DEP-SIX-PROD-'))
             or not verify_protected_path(directory, service_sid=c.get('signerSid', ''), private=True, exact_trust=True)):
         raise PermissionError('shared signer identity or journal directory is unverified')
     public_key = str(c.get('keyPublic') or '')
@@ -441,8 +439,7 @@ def sign(root, public):
     ready = read(public / "ready" / "ready.json")
     d = read(root / "decisions" / "decision.json")
     token = get_current_windows_token_identity()
-    if (not token.identity_complete or token.user_sid != c["signerSid"] or token.identity_complete is not True
-            or token.elevated or token.admin_group_present or token.integrity_level != "Medium"):
+    if not matches_service_worker_identity(token, c["signerSid"], production=False):
         raise PermissionError("independent signer token does not match")
     case, card = d["readback"], d["card"]
     if (d["state"] != "approved" or not d["decisionAt"] <= time.time() < card["expiresAt"]
@@ -543,9 +540,8 @@ if __name__ == "__main__":
         signer_dir = root / 'signer-output'
         if (not root.is_absolute() or root.parent.resolve() != Path('C:/ProgramData').resolve()
                 or not re.fullmatch(r'TeamUpR9Six(?:Test|Prod)-[a-f0-9]{8}', root.name)
-                or not identity.identity_complete or identity.source != 'windows_process_token'
-                or identity.integrity_level != 'Medium' or identity.elevated is not False
-                or identity.is_admin is not False or identity.admin_group_present or identity.ui_access is not False
+                or not matches_service_worker_identity(identity, identity.user_sid,
+                                                       production=root.name.startswith('TeamUpR9SixProd-'))
                 or not verify_protected_path(signer_dir, service_sid=identity.user_sid, private=True, exact_trust=True)):
             raise PermissionError('shared signer protected entry is unavailable')
         descriptor = load_shared_signer_descriptor(root, identity.user_sid)

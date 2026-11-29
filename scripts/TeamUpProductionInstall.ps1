@@ -83,7 +83,19 @@ function Wait-TeamUpWindowsService([string]$Name, [string]$ExpectedState) {
     $controller = Get-Service -Name $Name
     try {
         $state = [ServiceProcess.ServiceControllerStatus]$ExpectedState
-        $controller.WaitForStatus($state, [TimeSpan]::FromSeconds(45))
+        if ($state -eq [ServiceProcess.ServiceControllerStatus]::Running) {
+            $deadline = [Diagnostics.Stopwatch]::StartNew()
+            while ($controller.Status -ne $state -and $deadline.Elapsed.TotalSeconds -lt 45) {
+                if ($controller.Status -eq 'Stopped') {
+                    $status = Invoke-TeamUpSc @('query', $Name)
+                    throw ("Team up service stopped during startup: " + $Name + "`n" + ($status -join "`n"))
+                }
+                Start-Sleep -Milliseconds 200
+                $controller.Refresh()
+            }
+        } else {
+            $controller.WaitForStatus($state, [TimeSpan]::FromSeconds(45))
+        }
         $controller.Refresh()
         if ($controller.Status -ne $state) { throw 'Team up service state differs' }
     } finally { $controller.Dispose() }

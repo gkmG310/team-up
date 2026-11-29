@@ -297,6 +297,7 @@ def transition_lifecycle(deployment: dict, config_dir: Path, *, desktop_sid: str
 @contextmanager
 def coordinator_lifecycle(deployment: dict, config_dir: Path):
     """Authenticate service and hold the protected lock before opening its ledger."""
+    from .admin_auth import matches_service_worker_identity
     from .worktree_acl import _read_acl
     dep_id = deployment.get("deployment_id", "")
     sid = deployment.get("service_sid", "")
@@ -312,10 +313,7 @@ def coordinator_lifecycle(deployment: dict, config_dir: Path):
             or root.parent.parent.resolve() != Path("C:/ProgramData").resolve()
             or config_dir != root.parent / "private"
             or config_dir != Path(deployment.get("protected_config_root", ""))
-            or not token.identity_complete or token.source != "windows_process_token"
-            or token.user_sid != sid or token.integrity_level != "Medium"
-            or token.elevated is not False or token.is_admin is not False
-            or token.admin_group_present or token.ui_access is not False):
+            or not matches_service_worker_identity(token, sid, production=match[1] == "PROD")):
         raise PermissionError("shared coordinator token or deployment is invalid")
     for path in (root, config_dir, config_dir / "deployment.json"):
         if not verify_protected_path(path, service_sid=sid, private=True, exact_trust=True):

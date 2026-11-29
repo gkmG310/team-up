@@ -83,6 +83,8 @@ def run_service(name: str, worker: Callable[[Event, Callable[[], None]], int]) -
                 # SCM start permissions do not authorize overriding service arguments.
                 raise PermissionError("unexpected service arguments")
             result = worker(stop, ready)
+        except PermissionError:
+            result = 5  # ERROR_ACCESS_DENIED, reported as a service-specific exit code.
         except Exception:
             result = 1
         finally:

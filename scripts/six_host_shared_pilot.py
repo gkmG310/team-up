@@ -1545,7 +1545,8 @@ def publish_dsh_tls(root: Path, prep: Path, *, desktop_sid: str, service_sid: st
 def run_bootstrap_coordinator(bootstrap: dict, *, config_dir: Path, service_control=None) -> int:
     """Run phase one only under the dedicated non-elevated service identity."""
     from trisession import cli
-    from trisession.admin_auth import get_current_windows_token_identity, load_deployment_config, verify_protected_path
+    from trisession.admin_auth import (get_current_windows_token_identity, load_deployment_config,
+                                     matches_service_worker_identity, verify_protected_path)
     os.environ.pop("TRISESSION_ALLOW_REAL_DELIVERY", None)
     config_dir = Path(config_dir)
     if (not config_dir.is_absolute() or config_dir != Path(bootstrap.get("protected_config_root", ""))
@@ -1561,9 +1562,8 @@ def run_bootstrap_coordinator(bootstrap: dict, *, config_dir: Path, service_cont
             or any(field in bootstrap for field in ("approval_client_sid", "dsh_medium_client_sid", "kimiwork_manual",
                                                      "kimicode_manual", "antigravity_manual", "opencode_pilot"))
             or any(loaded[key] != bootstrap[key] for key in ("deployment_id", "ledger_instance_id", "service_sid", "coordinator_pipe"))
-            or not caller.identity_complete or caller.source != "windows_process_token" or caller.user_sid != bootstrap["service_sid"]
-            or caller.integrity_level != "Medium" or caller.elevated is not False
-            or caller.is_admin is not False or caller.admin_group_present or caller.ui_access is not False):
+            or not matches_service_worker_identity(caller, bootstrap["service_sid"],
+                                                   production=loaded.get("production_mode") is True)):
         raise PermissionError("bootstrap coordinator identity or deployment is invalid: " + str(error or "mismatch"))
     return cli.main(["--source", "real", "--mode", "native", "--config-dir", str(config_dir),
                      "--state-dir", bootstrap["state_root"], "coordinator-serve",
@@ -1579,7 +1579,8 @@ def run_shared_coordinator(shared: dict, *, config_dir: Path, service_control=No
     and must confirm the bootstrap process and pipe are gone before switching.
     """
     from trisession import cli
-    from trisession.admin_auth import get_current_windows_token_identity, load_deployment_config, verify_protected_path
+    from trisession.admin_auth import (get_current_windows_token_identity, load_deployment_config,
+                                     matches_service_worker_identity, verify_protected_path)
     os.environ.pop("TRISESSION_ALLOW_REAL_DELIVERY", None)
     config_dir = Path(config_dir)
     if (not config_dir.is_absolute() or config_dir != Path(shared.get("protected_config_root", ""))
@@ -1593,9 +1594,8 @@ def run_shared_coordinator(shared: dict, *, config_dir: Path, service_control=No
     make_coordinator_descriptor(shared)
     if (not loaded or raw != shared or loaded.get("shared_ledger_test") is not True
             or any(loaded[key] != shared[key] for key in ("deployment_id", "ledger_instance_id", "service_sid", "coordinator_pipe"))
-            or not caller.identity_complete or caller.source != "windows_process_token" or caller.user_sid != shared["service_sid"]
-            or caller.integrity_level != "Medium" or caller.elevated is not False
-            or caller.is_admin is not False or caller.admin_group_present or caller.ui_access is not False):
+            or not matches_service_worker_identity(caller, shared["service_sid"],
+                                                   production=loaded.get("production_mode") is True)):
         raise PermissionError("shared coordinator identity or deployment is invalid: " + str(error or "mismatch"))
     # CLI acquires the lifetime lock before inspecting the enrolled root/ledger.
     # Confine the opt-in to this worker and do not inherit an old external value.
@@ -1972,12 +1972,12 @@ def main(argv: list[str] | None = None) -> int:
                     _stop_transition_sentinel(sentinel)
         print(json.dumps({'ok': True, 'state': result}))
         return 0
+    from trisession.admin_auth import matches_service_worker_identity
+
     if (not config_dir.is_absolute() or config_dir.name != "private"
             or root.parent.resolve() != _PROGRAM_DATA.resolve()
             or not profile
-            or not caller.identity_complete or caller.source != "windows_process_token"
-            or caller.integrity_level != "Medium" or caller.elevated is not False
-            or caller.is_admin is not False or caller.admin_group_present or caller.ui_access is not False
+            or not matches_service_worker_identity(caller, caller.user_sid, production=profile[1] == "Prod")
             or not verify_protected_path(config_dir / "deployment.json", service_sid=caller.user_sid,
                                          private=True, exact_trust=True)):
         raise PermissionError("coordinator entry identity or protected path is invalid")

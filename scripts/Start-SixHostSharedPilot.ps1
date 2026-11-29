@@ -87,7 +87,12 @@ function New-PilotAccount([string]$Name) {
             Add-LocalGroupMember -SID $users -Member $account
         }
     } catch {
-        try { Disable-LocalUser -SID $account.Sid } catch { Write-Warning 'New pilot account disable failed.' }
+        if ($InstallProduction) {
+            try { Remove-LocalUser -SID $account.Sid }
+            catch { Write-Warning ('New production account remains disabled and needs cleanup: ' + $account.Name) }
+        } else {
+            try { Disable-LocalUser -SID $account.Sid } catch { Write-Warning 'New pilot account disable failed.' }
+        }
         throw
     }
     return [pscustomobject]@{Account=$account; Credential=[PSCredential]::new($Name,$password)}
@@ -666,7 +671,10 @@ try {
     if (-not $productionInstalled) {
     foreach ($name in $productionServices) {
         try {
-            if ((Get-Service -Name $name).Status -ne 'Stopped') {
+            $controller = Get-Service -Name $name
+            try { $running = $controller.Status -ne 'Stopped' }
+            finally { $controller.Dispose() }
+            if ($running) {
                 $null = Invoke-TeamUpSc @('stop',$name)
                 Wait-TeamUpWindowsService $name 'Stopped'
             }
@@ -716,12 +724,33 @@ try {
             } catch { $cleanupErrors.Add('Pilot key cleanup failed: ' + $name) }
         }
     }
+    $productionServicesRemoved = $false
+    if ($InstallProduction) {
+        try {
+            $productionServicesRemoved = -not (Get-Service | Where-Object { $_.Name -in $productionServices })
+        } catch { $cleanupErrors.Add('Production service removal could not be confirmed.') }
+    }
     foreach ($entry in @($serviceAccount,$signerAccount)) {
         if ($entry) {
             try {
                 Disable-LocalUser -SID $entry.Account.Sid
                 if ((Get-LocalUser -SID $entry.Account.Sid).Enabled) { throw 'Pilot account remains enabled.' }
-            } catch { $cleanupErrors.Add('Pilot account disable failed.') }
+                if ($InstallProduction) {
+                    if (-not $productionServicesRemoved) { throw 'Production services still present or unverified.' }
+                    Remove-LocalUser -SID $entry.Account.Sid
+                    if (Get-LocalUser | Where-Object { $_.SID -eq $entry.Account.Sid }) {
+                        throw 'Production account remains.'
+                    }
+                }
+            } catch { $cleanupErrors.Add("Account rollback requires review: $($entry.Account.Name)") }
+        }
+    }
+    if ($InstallProduction) {
+        foreach ($path in @($root, $prep)) {
+            if (Test-Path -LiteralPath $path) {
+                Write-Warning ('Incomplete production directory preserved for diagnostics: ' + $path +
+                    '. Remove the verified failed directory before retrying this tag, or use a new frozen bundle.')
+            }
         }
     }
     foreach ($failure in $cleanupErrors) { Write-Warning $failure }

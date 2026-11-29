@@ -1,6 +1,8 @@
 """Persistent shared deployment identity, without Windows service registration."""
 from dataclasses import replace
 from contextlib import closing, nullcontext
+import ctypes
+from ctypes import wintypes
 import json
 from pathlib import Path
 import sqlite3
@@ -9,13 +11,80 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from scripts.six_host_shared_pilot import make_bootstrap_policy, make_coordinator_descriptor, make_policy
-from trisession.admin_auth import AdminTokenContext, load_deployment_config
+from scripts.six_host_shared_pilot import (make_bootstrap_policy, make_coordinator_descriptor, make_policy,
+                                          run_bootstrap_coordinator, run_shared_coordinator)
+from trisession.admin_auth import AdminTokenContext, load_deployment_config, matches_service_worker_identity
 from trisession.approval import require_medium_dsh
 from trisession.core import DomainError, Service
 
 
 class ProductionSessionTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(ctypes, "WINFUNCTYPE"), "requires Windows ctypes callbacks")
+    def test_scm_reports_start_pending_before_preflight_and_stops_cleanly_on_rejection(self):
+        from scripts import shared_service
+
+        root = Path("C:/ProgramData/TeamUpR9SixProd-3a801cb0")
+        sid = "S-1-5-21-100-100-100-1002"
+        high = AdminTokenContext(sid, False, False, "High", "windows_process_token",
+                                 identity_complete=True, session_id=0, ui_access=False)
+        statuses = []
+        api = Mock()
+        api.RegisterServiceCtrlHandlerExW.return_value = 123
+
+        def dispatch(table):
+            self.assertEqual(statuses, [])
+            table[0].main(1, None)
+            return True
+
+        def report(handle, pointer):
+            self.assertEqual(handle, 123)
+            row = tuple(ctypes.cast(pointer, ctypes.POINTER(wintypes.DWORD * 7)).contents)
+            statuses.append((row[1], row[3], row[4]))
+            return True
+
+        api.StartServiceCtrlDispatcherW.side_effect = dispatch
+        api.SetServiceStatus.side_effect = report
+        for role, folder in (("coordinator", "package"), ("signer", "signer-package")):
+            for change in ({}, {"integrity_level": "Medium"}, {"elevated": True}, {"is_admin": True},
+                           {"admin_group_present": True}, {"session_id": 1}, {"ui_access": True}):
+                good = not change or "integrity_level" in change
+                with self.subTest(role=role, change=change):
+                    statuses.clear()
+
+                    def token_after_registration():
+                        self.assertEqual(statuses, [(2, 0, 0)])
+                        return replace(high, **change)
+
+                    def worker(_root, _stop, ready):
+                        ready()
+                        return 0
+
+                    with patch("trisession.admin_auth._ADVAPI32", api), \
+                         patch("sys.argv", ["shared_service.py", role, "--root", str(root)]), \
+                         patch.object(shared_service, "PACKAGE", (root / folder).resolve()), \
+                         patch.object(shared_service, "get_current_windows_token_identity", side_effect=token_after_registration), \
+                         patch.object(shared_service, "verify_protected_path", return_value=True), \
+                         patch.object(shared_service, role, side_effect=worker) as driver:
+                        self.assertEqual(shared_service.main(), 0 if good else 5)
+                        self.assertEqual(driver.call_count, int(good))
+                    self.assertEqual(statuses, [(2, 0, 0), (4, 0, 0), (1, 0, 0)] if good
+                                     else [(2, 0, 0), (1, 1066, 5)])
+
+    def test_high_worker_identity_is_limited_to_expected_production_session_zero_token(self):
+        sid = "S-1-5-21-100-100-100-1002"
+        token = AdminTokenContext(sid, False, False, "High", "windows_named_pipe_client_token",
+                                  identity_complete=True, session_id=0, ui_access=False)
+        production = {"production_mode": True, "acceptor_client_sid": sid}
+        Service._require_acceptor_signer(production, token)
+        Service._require_acceptor_signer(production, replace(token, integrity_level="Medium"))
+        for change in ({"user_sid": "S-1-5-18"}, {"elevated": True}, {"is_admin": True},
+                       {"admin_group_present": True}, {"session_id": 1}, {"ui_access": True},
+                       {"integrity_level": "System"}):
+            with self.subTest(change=change), self.assertRaises(DomainError):
+                Service._require_acceptor_signer(production, replace(token, **change))
+        self.assertFalse(matches_service_worker_identity(
+            replace(token, source="windows_process_token"), sid, production=False))
+
     def test_production_configuration_has_separate_ledger_and_no_static_session(self):
         def account(number):
             return f"S-1-5-21-100-100-100-{number}"
@@ -49,6 +118,21 @@ class ProductionSessionTests(unittest.TestCase):
                                               elevated_desktop_sid=account(500))
             self.assertNotIn("production_task_preauth", bootstrap)
             self.assertEqual(bootstrap["ledger_instance_id"], config["ledger_instance_id"])
+            private = location / "private"
+            private.mkdir(parents=True)
+            coordinator = AdminTokenContext(account(1001), False, False, "High", "windows_process_token",
+                                            identity_complete=True, session_id=0, ui_access=False)
+            with patch("trisession.admin_auth.verify_protected_path", return_value=True), \
+                 patch("trisession.admin_auth.get_current_windows_token_identity", return_value=coordinator) as identity, \
+                 patch("trisession.cli.main", return_value=0) as cli:
+                for driver, policy in ((run_bootstrap_coordinator, bootstrap), (run_shared_coordinator, config)):
+                    (private / "deployment.json").write_text(json.dumps(policy), encoding="utf-8")
+                    self.assertEqual(driver(policy, config_dir=private), 0)
+                    identity.return_value = replace(coordinator, session_id=1)
+                    with self.assertRaises(PermissionError):
+                        driver(policy, config_dir=private)
+                    identity.return_value = coordinator
+                self.assertEqual(cli.call_count, 2)
 
     def test_high_poll_anchors_until_the_physical_console_changes(self):
         with tempfile.TemporaryDirectory() as raw:

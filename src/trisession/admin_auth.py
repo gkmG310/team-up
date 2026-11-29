@@ -1532,6 +1532,16 @@ def grant_coordinator_identity_queries(allowed_sids: list[str]) -> None:
         _K32.CloseHandle(token)
 
 
+def matches_service_worker_identity(token: AdminTokenContext, expected_sid: str, *, production: bool,
+                                    source: str = "windows_process_token") -> bool:
+    """Authenticate a dedicated worker. High IL is valid only in production Session 0."""
+    return bool(expected_sid and token.user_sid == expected_sid and token.identity_complete
+                and token.source == source and token.elevated is False and token.is_admin is False
+                and token.admin_group_present is False and token.ui_access is False
+                and (token.session_id == 0 and token.integrity_level in ("Medium", "High")
+                     if production else token.integrity_level == "Medium"))
+
+
 def verify_pipe_server_identity(
     server_tok: AdminTokenContext | None,
     *,

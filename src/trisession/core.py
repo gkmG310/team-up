@@ -3501,7 +3501,7 @@ class Service:
 
     @staticmethod
     def _require_acceptor_signer(dep: dict[str, Any], caller_token: Any) -> None:
-        from .admin_auth import AdminTokenContext
+        from .admin_auth import AdminTokenContext, matches_service_worker_identity
 
         expected_sid = dep.get("acceptor_client_sid")
         if (not expected_sid or not isinstance(caller_token, AdminTokenContext)
@@ -3509,8 +3509,8 @@ class Service:
                 or caller_token.user_sid != expected_sid or not caller_token.identity_complete
                 or caller_token.admin_group_present or caller_token.is_admin or caller_token.elevated
                 or (dep.get("production_mode") is True
-                    and (caller_token.session_id != 0 or caller_token.integrity_level != "Medium"
-                         or caller_token.ui_access is not False))):
+                    and not matches_service_worker_identity(caller_token, expected_sid, production=True,
+                                                            source="windows_named_pipe_client_token"))):
             raise DomainError("acceptor_signer_unauthorized", "终验签发只允许登记的独立 Windows 签发账号",
                               exit_code=EXIT_BLOCKED)
 

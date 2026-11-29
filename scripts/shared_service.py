@@ -9,7 +9,8 @@ import sys
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PACKAGE), str(PACKAGE / "src")]
 
-from trisession.admin_auth import get_current_windows_token_identity, load_deployment_config, verify_protected_path
+from trisession.admin_auth import (get_current_windows_token_identity, load_deployment_config,
+                                 matches_service_worker_identity, verify_protected_path)
 from trisession.windows_service import run_service
 
 
@@ -82,20 +83,22 @@ def main() -> int:
     parser.add_argument("--root", type=Path, required=True)
     args = parser.parse_args()
     root = args.root
-    package_name = "package" if args.worker == "coordinator" else "signer-package"
-    token = get_current_windows_token_identity()
-    if (not root.is_absolute() or root.parent.resolve() != Path("C:/ProgramData").resolve()
-            or not re.fullmatch(r"TeamUpR9SixProd-[a-f0-9]{8}", root.name)
-            or PACKAGE != (root / package_name).resolve()
-            or not token.identity_complete or token.source != "windows_process_token" or token.session_id != 0
-            or token.elevated is not False or token.is_admin is not False or token.integrity_level != "Medium"
-            or token.admin_group_present or token.ui_access is not False
-            or not verify_protected_path(Path(__file__).resolve(), service_sid=token.user_sid,
-                                         private=True, exact_trust=True)):
-        raise PermissionError("protected noninteractive production service identity is required")
-    if args.worker == "coordinator":
-        return run_service("TeamUpCoordinator", lambda stop, ready: coordinator(root, stop, ready))
-    return run_service("TeamUpSigner", lambda stop, ready: signer(root, stop, ready))
+    is_coordinator = args.worker == "coordinator"
+    package_name = "package" if is_coordinator else "signer-package"
+
+    def worker(stop, ready):
+        token = get_current_windows_token_identity()
+        if (not root.is_absolute() or root.parent.resolve() != Path("C:/ProgramData").resolve()
+                or not re.fullmatch(r"TeamUpR9SixProd-[a-f0-9]{8}", root.name)
+                or PACKAGE != (root / package_name).resolve()
+                or not matches_service_worker_identity(token, token.user_sid, production=True)
+                or not verify_protected_path(Path(__file__).resolve(), service_sid=token.user_sid,
+                                             private=True, exact_trust=True)):
+            raise PermissionError("protected noninteractive production service identity is required")
+        driver = coordinator if is_coordinator else signer
+        return driver(root, stop, ready)
+
+    return run_service("TeamUpCoordinator" if is_coordinator else "TeamUpSigner", worker)
 
 
 if __name__ == "__main__":
