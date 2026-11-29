@@ -61,6 +61,23 @@ class AttemptWorktreeGitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pinned object"):
             validate_worktree(self.repo, self.tree, self.branch, self.base, commit=commit)
 
+    def test_ignored_broker_receipt_has_exact_fixed_diff(self) -> None:
+        create_worktree(self.repo, self.tree, self.branch, self.base)
+        (self.tree / ".gitignore").write_bytes(b"*.json\n")
+        (self.tree / "tracked.txt").write_bytes(b"changed\n")
+        receipt = "teamup-headless-" + "a" * 20 + ".json"
+        (self.tree / receipt).write_bytes(b'{"origin":"headless_cli_job"}\n')
+        (self.tree / "ignored-private-output.json").write_bytes(b"exclude\n")
+
+        def verify(commit, changes):
+            self.assertEqual(set(changes), {".gitignore", "tracked.txt", receipt})
+            self.assertEqual(pinned_file_sha256(self.repo, commit, receipt), sha256(
+                (self.tree / receipt).read_bytes()).hexdigest())
+
+        pin_worktree(self.repo, self.tree, self.branch, self.base, verify=verify, broker_receipt=receipt)
+        with self.assertRaisesRegex(ValueError, "invalid broker receipt"):
+            pin_worktree(self.repo, self.tree, self.branch, self.base, broker_receipt="../protected.json")
+
     def test_pointer_replacement_and_hardlink_stopped(self) -> None:
         create_worktree(self.repo, self.tree, self.branch, self.base)
         pointer = self.tree / ".git"

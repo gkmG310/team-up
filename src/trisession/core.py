@@ -1792,6 +1792,8 @@ class Service:
            for op in ("kimiwork_stage", "kimiwork_pre", "kimiwork_post", "kimiwork_failure", "kimiwork_receipt", "kimiwork_inbox", "kimiwork_verify_binding")},
         **{op: {"category": "opencode", "enabled": True, "auth": "registered_opencode_medium_token", "task_scoped": True}
            for op in ("opencode_health", "opencode_take_wake", "opencode_complete_wake")},
+        **{op: {"category": "headless", "enabled": True, "auth": "registered_desktop_cli_broker", "task_scoped": True}
+           for op in ("headless_take", "headless_status", "headless_finish")},
         # 主控写操作（15 类）：单次签名主控授权 + 主控代次/绑定代次/任务作用域
         "bind": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": False},
         "revoke_binding": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": False},
@@ -2260,8 +2262,10 @@ class Service:
                    'antigravity': 'protected-original-session-hook'}
         hosts = {'dsh': 'dsh-desktop', 'opencode': 'opencode-desktop', 'kimiwork': 'kimi-work-desktop',
                  'kimicode': 'kimi-code-desktop', 'antigravity': 'antigravity-desktop'}
+        headless = (method == 'protected-desktop-cli-broker' and self._production_mode
+                    and role in getattr(self, '_headless_runner_roles', ()))
         if (not self._shared_ledger_test or self.source != 'real' or role not in methods
-                or methods[role] != method or not isinstance(endpoint, dict)):
+                or (not headless and methods[role] != method) or not isinstance(endpoint, dict)):
             raise DomainError('mcp_binding_unverified', '实时绑定核验入口不可用', exit_code=EXIT_BLOCKED)
         with self.store.lock(), self.op_lock:
             deployment, _ = self._load_deployment()
@@ -2569,7 +2573,9 @@ class Service:
                     if any(a['write_state'] == 'writing' and
                            (a['stop_state'], a['children_stop_state']) != ('confirmed', 'confirmed') for a in attempts):
                         return {'ok': False, 'code': 'binding_challenge_write_locked'}
-                    if verified == '1' and checked and datetime.now(timezone.utc) - checked <= timedelta(hours=24):
+                    if (verified == '1' and checked and datetime.now(timezone.utc) - checked <= timedelta(hours=24)
+                            and json.loads(target.get('evidence_json') or '{}').get('method')
+                            != 'protected-desktop-cli-broker'):
                         return {'ok': False, 'code': 'binding_already_verified'}
                 elif attempts or any(int(b.get('current_attempt') or 0)
                                      for b in self.store.rows('branches', session_key=payload['role'])):
@@ -2915,6 +2921,10 @@ class Service:
             return {'ok': False, 'code': 'approval_endpoint_disabled'}
         if op == "board_snapshot":
             return self._shared_board_snapshot(req, caller_token)
+        if matrix_entry["category"] == "headless":
+            from .headless_coordinator import handle
+
+            return handle(self, req, caller_token)
         if op == "accept_ready":
             return self._production_accept_ready(req, caller_token)
         if matrix_entry["category"] == "opencode":
@@ -4871,7 +4881,12 @@ class Service:
                 or attempt["state"] != "handed_back" or not self._same_attempt_target(attempt, binding)):
             raise DomainError("branches_not_accepted", "交回与原宿主绑定不一致", exit_code=EXIT_BLOCKED)
         manual = self._manual_runtime_for(role)
-        mode = json.loads(attempt.get("worktree_json") or "{}").get("dispatch_mode")
+        metadata = json.loads(attempt.get("worktree_json") or "{}")
+        mode = metadata.get("dispatch_mode")
+        if metadata.get("execution_origin") == "headless_cli":
+            from .headless_coordinator import require_completed
+
+            require_completed(attempt)
         if (manual and mode != "manual_wake"
                 or not manual and (not self._native_mcp_dispatch(attempt, binding)
                                    or (role == "opencode" and mode != "opencode_native"))):
@@ -6144,6 +6159,14 @@ class Service:
                     "host_workspace": binding.get("workspace", ""), "old_attempt": old_no}
             if manual_wake:
                 meta["dispatch_mode"] = "manual_wake"
+                if harness in getattr(self, "_headless_runner_roles", ()):
+                    from .shared_task_start import _require_approved_plan
+
+                    deployment, _ = self._load_deployment()
+                    with self.store.connect() as conn:
+                        _, policy_mode = _require_approved_plan(conn, self, deployment, task_id)
+                    if policy_mode != "strict":
+                        meta["execution_origin"] = "headless_cli"
             elif opencode_wake:
                 meta["dispatch_mode"] = "opencode_native"
             row = self.store.row("attempts", task_id=task_id, role=role, attempt_no=str(no))
@@ -6265,7 +6288,7 @@ class Service:
         frozen = int(attempt["target_workspace_dev"]), int(attempt["target_workspace_ino"])
         return root, acl, frozen
 
-    def _hold_manual_worktree(self, attempt: dict[str, Any]) -> bool:
+    def _hold_manual_worktree(self, attempt: dict[str, Any], *, reason_code: str = "") -> bool:
         """Seal only the verified directory. In either case persist an unknown write lock."""
         try:
             root, acl, frozen = self._manual_worktree_acl(attempt)
@@ -6280,7 +6303,7 @@ class Service:
                               detail=reason, updated_at=utcnow())
         rows = {"attempts": frozen_attempt}
         if str(self.branch(task_id, role)["current_attempt"]) == str(attempt["attempt_no"]):
-            rows["branches"] = self._branch_put(task_id, role, status="blocked", blocker=reason)
+            rows["branches"] = self._branch_put(task_id, role, status="blocked", blocker=reason_code or reason)
         self.store.record("worktree.manual_held", rows=rows, task_id=task_id, role=role, actor=self.control_role)
         return sealed
 
@@ -6296,6 +6319,11 @@ class Service:
             if phase not in ("manual_awaiting_claim", "claim_activating", "claimed"):
                 continue
             if json.loads(attempt.get("worktree_json") or "{}").get("dispatch_mode") != "manual_wake":
+                continue
+            if (json.loads(attempt["worktree_json"]).get("execution_origin") == "headless_cli"
+                    and (phase != "manual_awaiting_claim" or attempt.get("native_delivery_json") not in ("", "{}"))):
+                sealed += int(self._hold_manual_worktree(attempt, reason_code="headless_coordinator_interrupted"))
+                held += 1
                 continue
             if phase in ("manual_awaiting_claim", "claimed"):
                 try:
@@ -6483,14 +6511,25 @@ class Service:
                     files.append((rel, item.get("sha256")))
             if acl:
                 acl.seal(root, require_no_write_handles=True)
+            broker_receipt, paths_sha = "", ""
+            if meta.get("execution_origin") == "headless_cli":
+                from .headless_coordinator import pin_material
+
+                broker_receipt, paths_sha = pin_material(attempt)
+                if broker_receipt not in {path for path, _ in files}:
+                    raise ValueError("headless handback must reference the broker receipt")
+
             def verify(commit: str, changed: list[str]) -> None:
+                if broker_receipt and (broker_receipt not in changed or
+                                       digest(sorted(set(changed) - {broker_receipt})) != paths_sha):
+                    raise ValueError("fixed commit does not match the headless job diff")
                 self._check_exclusive_paths(attempt["task_id"], attempt["role"],
                                             [{"path": str(root / path)} for path in changed], str(root))
                 for rel, expected in files:
                     if not expected or pinned_file_sha256(repo, commit, rel) != expected:
                         raise ValueError("固定提交的文件字节与已核验工件或证据不一致")
 
-            commit = pin_worktree(repo, root, meta["branch"], meta["base"], verify=verify)
+            commit = pin_worktree(repo, root, meta["branch"], meta["base"], verify=verify, broker_receipt=broker_receipt)
             return {**meta, "commit": commit}
         except (OSError, ValueError) as exc:
             raise DomainError("worktree_pin_blocked", str(exc), exit_code=EXIT_BLOCKED) from exc

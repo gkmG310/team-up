@@ -787,6 +787,14 @@ def build_shared_snapshot(service: Service, *, production: bool = False) -> dict
                     "health_unverified", "idle_unverified", "wake_preflight_failed",
                     "wake_unknown", "wake_blocked", "wake_failed", "wake_receipt_overdue")}:
                 agent["activity"] = {"state": "needs-verification", "wakeDiagnostic": diagnostic}
+        if production and role in ("antigravity", "kimicode"):
+            diagnostic = str(service.branch(snapshot["scenarioId"], role).get("blocker") or "")
+            if diagnostic == f"{role}_headless_bridge_unavailable" or diagnostic in {
+                "headless_result_overdue", "headless_claim_unverified", "headless_handback_unverified",
+                "headless_coordinator_interrupted", "headless_timed_out", "headless_cancelled",
+                "headless_output_limit", "headless_cli_failed", "headless_launch_failed",
+            }:
+                agent["activity"] = {"state": "needs-verification", "wakeDiagnostic": diagnostic}
     snapshot["pilot"]["sessions"] = {role: name for role, name in SHARED_ROLE_NAMES.items() if role in roles}
     # The vendor panel cannot display a confirmed stop without its private evidence.
     snapshot["exceptions"] = [item for item in snapshot["exceptions"]

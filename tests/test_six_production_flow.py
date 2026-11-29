@@ -1,5 +1,6 @@
 """Six-branch Plan A closure using a temporary ledger and simulated hosts."""
 from contextlib import closing, nullcontext
+from copy import copy
 from dataclasses import replace
 import hashlib
 import json
@@ -22,7 +23,10 @@ class SixProductionFlowTests(unittest.TestCase):
     def test_subset_policy_handbacks_and_two_high_approval_cards(self):
         self.run_flow(("opencode", "kimicode"))
 
-    def run_flow(self, executors):
+    def test_headless_policy_jobs_consume_only_one_claim_and_handback(self):
+        self.run_flow(("kimicode", "antigravity"), headless=True)
+
+    def run_flow(self, executors, *, headless=False):
         fixture = start_fixture.SharedTaskStartTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -64,6 +68,19 @@ class SixProductionFlowTests(unittest.TestCase):
             runtime.matches_attempt.side_effect = lambda _server, _binding, attempt, tool: (
                 attempt["state"] == ("manual_awaiting_claim" if tool == "trisession_claim_task" else "claimed"))
             svc._manual_runtimes[role] = runtime
+
+        if headless:
+            from trisession.kimiwork_coordinator import KimiWorkCoordinator
+
+            broker_proof = digest("fixture-broker-credential")
+            svc._headless_runner_credential_sha = hashlib.sha256(broker_proof.encode()).hexdigest()
+            svc._headless_runner_roles = executors
+            svc._headless_runner_live = {}
+            for role in executors:
+                runtime = svc._manual_runtimes[role]
+                runtime.endpoint_id = role
+                runtime.matches_attempt.side_effect = (
+                    lambda *args, ref=runtime: KimiWorkCoordinator.matches_attempt(ref, *args))
 
         workspaces = {}
         with svc.store.connect() as db:
@@ -107,6 +124,8 @@ class SixProductionFlowTests(unittest.TestCase):
                 "write_state": "writing" if role == "dsh" else "not_delivered",
                 "worktree_json": canonical({"dispatch_mode": mode}) if role != "codex" else "",
             }
+            if headless and role != "codex":
+                attempt["worktree_json"] = canonical({"dispatch_mode": mode, "execution_origin": "headless_cli"})
             if role == "opencode":
                 attempt["native_delivery_json"] = canonical({"state": "verified", "native_message_id": "fixture"})
             svc.store.record("fixture.host_delivery", rows={
@@ -135,6 +154,11 @@ class SixProductionFlowTests(unittest.TestCase):
                 }
                 register_connection(server, connection_id=credential["connection_id"],
                                     credential_sha=hashlib.sha256(credential["connection_proof"].encode()).hexdigest())
+
+                if headless:
+                    runtime = svc._manual_runtimes[role]
+                    runtime.server.side_effect = lambda *_a, ref=server, **_kw: copy(ref)
+                    runtime.config = credentials[role]
 
             acl = Mock()
 
@@ -167,21 +191,53 @@ class SixProductionFlowTests(unittest.TestCase):
 
             with patch.object(svc, "_load_coordinator_mcp_tool", side_effect=lambda _op, request, *_a, **_kw:
                               (servers[request["endpoint_id"]], {}, {}, {})), \
-                 patch.object(svc, "_worktree_validate"), patch.object(svc, "_assert_pinned_worktree"), \
+                 patch.object(svc, "_worktree_validate", return_value={
+                     "staging_repo": str(parent), "branch": "teamup/fixture", "base": "0" * 40,
+                 }), patch.object(svc, "_assert_pinned_worktree"), \
                  patch.object(svc, "_pin_attempt_worktree", side_effect=pin), \
                  patch.object(svc, "_manual_worktree_acl", side_effect=lambda attempt:
                               (Path(attempt["target_workspace"]), acl, None)), \
                  patch("trisession.admin_auth.verify_protected_path", return_value=True), \
                  patch("trisession.admin_auth._verify_p256_signature", return_value=True):
                 for role in executors:
-                    claim = call(role, "trisession_claim_task", {"taskId": task})
                     artifact = workspaces[role] / "artifact.txt"
-                    artifact.write_text(f"isolated fixture for {role}", encoding="utf-8")
-                    item = {"path": str(artifact), "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}
-                    call(role, "trisession_submit_result", {
-                        "taskId": task, "claimReceiptId": claim["claimReceiptId"], "summary": "Fixture result",
-                        "artifacts": [item], "evidence": [item], "assertions": [{"name": "fixture", "passed": True}],
-                    })
+                    if headless:
+                        def broker(op, token=fixture.medium, **kwargs):
+                            return svc.handle_coordinator_pipe_request({
+                                "op": op, "role": role, "runnerProof": broker_proof, **kwargs,
+                            }, token)
+
+                        run_id = digest(role)
+                        self.assertFalse(broker("headless_take", token=fixture.high, runId=run_id)["ok"])
+                        take = broker("headless_take", runId=run_id)
+                        self.assertTrue(take.get("run"), take)
+                        run_id = take["run"]["id"]
+                        self.assertTrue(broker("headless_status", runId=run_id)["active"])
+                        self.assertEqual(broker("headless_take", runId=run_id), take)
+                        self.assertIsNone(broker("headless_take", runId=digest(role + "-different"))["run"])
+                        readback = {"outcome": "completed", "exitCode": 0,
+                                    "outputSha256": digest("output"), "sessionSha256": digest("cli-session")}
+                        self.assertEqual(broker("headless_finish", runId=run_id,
+                                               result={**readback, "hostCompletion": "verified"})["code"],
+                                         "headless_result_unverified")
+                        artifact.write_text(f"isolated CLI fixture for {role}", encoding="utf-8")
+                        with patch("trisession.attempt_worktree._worktree_metadata"), \
+                             patch("trisession.attempt_worktree._git", side_effect=[b"", b"artifact.txt\0"]):
+                            finish = broker("headless_finish", runId=run_id, result=readback)
+                        self.assertEqual(finish.get("state"), "accepted", finish)
+                        self.assertEqual(broker("headless_finish", runId=run_id, result=readback), finish)
+                        self.assertEqual(broker("headless_status", runId=run_id), finish)
+                        changed = dict(readback, outputSha256=digest("different"))
+                        self.assertEqual(broker("headless_finish", runId=run_id, result=changed)["code"],
+                                         "headless_result_changed")
+                    else:
+                        claim = call(role, "trisession_claim_task", {"taskId": task})
+                        artifact.write_text(f"isolated fixture for {role}", encoding="utf-8")
+                        item = {"path": str(artifact), "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}
+                        call(role, "trisession_submit_result", {
+                            "taskId": task, "claimReceiptId": claim["claimReceiptId"], "summary": "Fixture result",
+                            "artifacts": [item], "evidence": [item], "assertions": [{"name": "fixture", "passed": True}],
+                        })
                     with closing(sqlite3.connect(servers[role].proof_db)) as proof:
                         rows = proof.execute(
                             "SELECT tool_name,approval_mode,used,approval_receipt_id FROM proofs").fetchall()
@@ -193,7 +249,7 @@ class SixProductionFlowTests(unittest.TestCase):
                     start.advance(svc, dep)
                 self.assertEqual({branch["review_state"] for branch in svc.store.rows("branches", task_id=task)},
                                  {"accepted"})
-                self.assertEqual(acl.seal.call_count, len(executors))
+                self.assertEqual(acl.seal.call_count, len(executors) * (2 if headless else 1))
 
                 intent_request = {"op": "accept_intent", "args": {"task_id": task}}
                 pending = svc.handle_coordinator_pipe_request(intent_request, signer)

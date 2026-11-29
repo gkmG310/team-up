@@ -121,6 +121,9 @@ class KimiWorkCoordinator:
                 or int(live["attempt_no"]) != 1
                 or json.loads(live["worktree_json"] or "{}").get("dispatch_mode") != "manual_wake"):
             return False
+        origin = json.loads(live["worktree_json"] or "{}").get("execution_origin")
+        if (origin == "headless_cli") != (getattr(server, "_protected_headless", False) is True):
+            return False
         expected = "manual_awaiting_claim" if tool == "trisession_claim_task" else "claimed"
         return live["state"] == expected
 

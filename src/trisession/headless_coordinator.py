@@ -1,0 +1,286 @@
+"""Coordinator side of the registered desktop CLI broker."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import hashlib
+import hmac
+import json
+from pathlib import Path
+import re
+import sqlite3
+import time
+
+from .approval import require_medium_dsh
+from .core import DomainError, EXIT_BLOCKED, canonical, digest, utcnow
+from .kimiwork_intents import IntentError
+from .mcp_server import EndpointError
+from .shared_task_start import _binding_fresh, _require_approved_plan, enabled
+
+ROLES = ("antigravity", "kimicode")
+RUN_TIMEOUT = 1800
+HEX = re.compile(r"[a-f0-9]{64}")
+OUTCOMES = ("completed", "timed_out", "cancelled", "output_limit", "cli_failed", "launch_failed")
+
+
+def initialize(service, deployment, config_dir):
+    from .admin_auth import verify_protected_path
+
+    path = Path(config_dir) / "headless-runner.json"
+    if not path.exists():
+        return
+    if (deployment.get("production_mode") is not True
+            or not verify_protected_path(path, service_sid=deployment["service_sid"], private=True, exact_trust=True)):
+        raise PermissionError("headless runner registration is unverified")
+    record = json.loads(path.read_bytes())
+    if (not isinstance(record, dict) or set(record) != {"credentialSha256"}
+            or not isinstance(record["credentialSha256"], str) or not HEX.fullmatch(record["credentialSha256"])):
+        raise ValueError("headless runner registration is invalid")
+    service._headless_runner_credential_sha = record["credentialSha256"]
+    service._headless_runner_roles = ROLES
+    service._headless_runner_live = {}
+
+
+def _lease(attempt):
+    value = json.loads(attempt.get("native_delivery_json") or "{}")
+    return value if isinstance(value, dict) and value.get("source") == "headless_cli_job" else {}
+
+
+def _is_headless(attempt):
+    return json.loads(attempt.get("worktree_json") or "{}").get("execution_origin") == "headless_cli"
+
+
+def _result_valid(result):
+    return (isinstance(result, dict) and set(result) == {"outcome", "exitCode", "outputSha256", "sessionSha256"}
+            and result["outcome"] in OUTCOMES and type(result["exitCode"]) is int
+            and 0 <= result["exitCode"] < 2**32
+            and isinstance(result["outputSha256"], str) and HEX.fullmatch(result["outputSha256"]) is not None
+            and isinstance(result["sessionSha256"], str) and (result["sessionSha256"] == ""
+                 or HEX.fullmatch(result["sessionSha256"]) is not None)
+            and (result["outcome"] != "completed" or
+                 (result["exitCode"] == 0 and bool(result["sessionSha256"]))))
+
+
+def require_completed(attempt):
+    lease = _lease(attempt)
+    result = lease.get("result")
+    if (not _is_headless(attempt) or lease.get("state") != "finished" or not _result_valid(result)
+            or result["outcome"] != "completed" or not isinstance(lease.get("run"), str)
+            or not HEX.fullmatch(lease["run"]) or not isinstance(lease.get("pathsSha256"), str)
+            or not HEX.fullmatch(lease["pathsSha256"])):
+        raise DomainError("headless_result_unverified", "无头运行回执未核实", exit_code=EXIT_BLOCKED)
+
+
+def pin_material(attempt):
+    require_completed(attempt)
+    lease = _lease(attempt)
+    return "teamup-headless-" + lease["run"][:20] + ".json", lease["pathsSha256"]
+
+
+def _record(service, attempt, lease, event):
+    current = dict(attempt, native_delivery_json=canonical(lease), updated_at=utcnow())
+    service._record(event, rows={"attempts": current}, task_id=attempt["task_id"], role=attempt["role"],
+                    actor=attempt["role"], consume_proof=False)
+    return current
+
+
+def _run_tool(service, runtime, server, attempt, lease, tool, args):
+    queue = service._approval_queue
+    credentials = {"connection_id": runtime.config["connection_id"],
+                   "connection_proof": runtime.config["connection_proof"]}
+    runtime._register_initial_connection(server)
+    call_id = f"cli-{lease['run']}-{tool}"
+    ticket = queue.request(server, tool=tool, args=args, call_id=call_id,
+                           hook_evidence="headless_job", **credentials)
+    intent = queue.intents.get(ticket.get("requestId"))
+    if ticket.get("state") != "approved" or not intent or not intent.policy_preauthorized:
+        raise DomainError("headless_scope_unverified", "无头执行授权未核实", exit_code=EXIT_BLOCKED)
+
+    @contextmanager
+    def guard(current):
+        frozen = service.attempt(attempt["task_id"], attempt["role"], 1)
+        saved = _lease(frozen) if frozen else {}
+        if (not frozen or not _is_headless(frozen) or saved != lease
+                or current.call_id != call_id or current.card["attempt"] != 1):
+            raise ValueError("headless lease changed")
+        yield
+
+    intent.durable_link_guard = guard
+    queue.issue(intent)
+    reply = server.call(tool, args, proof_nonce=intent.nonce, approval_request_id=intent.request_id, **credentials)
+    stored = queue.stored_proof(server, intent.request_id, intent.connection_id, intent.card["bindingGeneration"])
+    if reply.get("isError") or not stored or not stored[5]:
+        intent.state = "needs_verification"
+        raise DomainError((reply.get("_meta") or {}).get("errorCode") or "headless_proof_uncommitted", "无头调用结果未落账", exit_code=EXIT_BLOCKED)
+    intent.state = "committed"
+    return reply["structuredContent"]
+
+
+def _active(service, deployment, attempt):
+    task_id, role = attempt["task_id"], attempt["role"]
+    branch = service.branch(task_id, role)
+    if branch["current_attempt"] != "1" or service.branch_pause_reason(branch):
+        return False
+    with service.store.connect() as conn:
+        roles, mode = _require_approved_plan(conn, service, deployment, task_id)
+    return role in roles and mode != "strict"
+
+
+def expire(service):
+    now = time.time()
+    for attempt in service.store.rows("attempts"):
+        if attempt["state"] not in ("manual_awaiting_claim", "claimed") or not _is_headless(attempt):
+            continue
+        lease = _lease(attempt)
+        if lease and lease.get("deadline", 0) <= now:
+            service._hold_manual_worktree(attempt, reason_code="headless_result_overdue")
+
+
+def _payload(service, attempt, lease):
+    task_id, role = attempt["task_id"], attempt["role"]
+    task, branch = service.task(task_id), service.branch(task_id, role)
+    return {"ok": True, "run": {"id": lease["run"], "taskId": task_id,
+                                 "workspace": attempt["target_workspace"], "title": task["title"],
+                                 "scope": task["scope"], "taskRole": branch["task_role"]}}
+
+
+def _take(service, deployment, role, runtime, caller, run_id):
+    binding = service.binding(role) or {}
+    if not _binding_fresh(binding):
+        server, _, _, _ = service._load_coordinator_mcp_tool(
+            "list_mcp_tasks", {"endpoint_id": role, "tool_args": {}}, caller,
+            approval_setup=True, kimiwork_internal=True,
+        )
+        service._verify_shared_live_binding(role, server.endpoint, method="protected-desktop-cli-broker")
+    server = runtime.server(caller, setup=True)
+    service._headless_runner_live[role] = time.monotonic()
+    server._protected_headless = True
+    attempts = service.store.rows("attempts", role=role)
+    for attempt in attempts:
+        lease = _lease(attempt)
+        if lease.get("run") != run_id:
+            continue
+        if (_is_headless(attempt) and attempt["state"] == "claimed" and lease.get("state") == "issued"
+                and lease.get("desktopSession") == caller.session_id and lease["deadline"] > time.time()
+                and _active(service, deployment, attempt)):
+            return _payload(service, attempt, lease)
+        return {"ok": False, "code": "headless_run_stale"}
+    for attempt in attempts:
+        if (attempt["state"] != "manual_awaiting_claim" or attempt["attempt_no"] != "1"
+                or not _is_headless(attempt) or not _active(service, deployment, attempt)
+                or _lease(attempt)):
+            continue
+        task_id = attempt["task_id"]
+        lease = {"source": "headless_cli_job", "state": "issued", "run": run_id,
+                 "desktopSession": caller.session_id, "deadline": time.time() + RUN_TIMEOUT + 60}
+        attempt = _record(service, attempt, lease, "headless.job_reserved")
+        try:
+            claim = _run_tool(service, runtime, server, attempt, lease, "trisession_claim_task", {"taskId": task_id})
+            if claim.get("state") != "claimed" or claim.get("workspace") != attempt["target_workspace"]:
+                raise ValueError("headless worktree was not activated")
+        except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error):
+            live = service.attempt(task_id, role, 1)
+            service._hold_manual_worktree(live, reason_code="headless_claim_unverified")
+            raise
+        return _payload(service, attempt, lease)
+    return {"ok": True, "run": None}
+
+
+def _finish(service, runtime, caller, attempt, lease, result):
+    from .attempt_worktree import _git, _verify_tree_paths, _worktree_metadata
+
+    task_id, role = attempt["task_id"], attempt["role"]
+    if result["outcome"] != "completed":
+        attempt = _record(service, attempt, {**lease, "state": "failed", "result": result}, "headless.job_failed")
+        service._hold_manual_worktree(attempt, reason_code="headless_" + result["outcome"])
+        return {"ok": True, "state": "blocked", "code": "headless_" + result["outcome"]}
+    try:
+        meta = service._worktree_validate(attempt, at_base=True)
+        root, acl, frozen = service._manual_worktree_acl(attempt)
+        acl.seal(root, require_no_write_handles=True, expected_root=frozen)
+        acl.verify(root, writable=False, expected_root=frozen)
+        _verify_tree_paths(root)
+        repo = Path(meta["staging_repo"])
+        directory = _worktree_metadata(repo, root, meta["branch"], meta["base"], meta["base"])
+        modified = _git(repo, "diff", "--no-renames", "--name-only", "-z", meta["base"], "--", ".", worktree=root, metadata=directory)
+        new = _git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", ".", worktree=root, metadata=directory)
+        changed = sorted({item.decode("utf-8") for item in (modified + new).split(b"\0") if item})
+        if not changed:
+            raise DomainError("headless_no_project_changes", "无头执行未产生工作树差异", exit_code=EXIT_BLOCKED)
+        service._check_exclusive_paths(task_id, role, [{"path": str(root / item)} for item in changed], str(root))
+        sealed = {**lease, "state": "finished", "result": result, "pathsSha256": digest(changed)}
+        attempt = _record(service, attempt, sealed, "headless.job_completed")
+        artifact = root / pin_material(attempt)[0]
+        evidence = canonical({"origin": "headless_cli_job", "taskId": task_id, "role": role,
+                              "base": meta["base"], "changedPaths": changed, "readback": result}).encode("utf-8")
+        with artifact.open("xb") as stream:
+            stream.write(evidence)
+        item = {"path": str(artifact), "sha256": hashlib.sha256(evidence).hexdigest()}
+        claim = service._attempt_receipt(task_id, role, 1, "claim", "accepted")
+        if not claim:
+            raise ValueError("headless claim receipt is missing")
+        server = runtime.server(caller, setup=True)
+        server._protected_headless = True
+        stored = _run_tool(service, runtime, server, attempt, sealed, "trisession_submit_result",
+                           {"taskId": task_id, "claimReceiptId": claim["receipt_id"],
+                            "summary": "Headless CLI result with a managed job readback",
+                            "artifacts": [item], "evidence": [item],
+                            "assertions": [{"name": "Managed CLI exit and scoped Git changes verified", "passed": True}]})
+        return {"ok": True, "state": stored["state"], "receiptId": stored["receiptId"]}
+    except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error):
+        latest = service.attempt(task_id, role, 1)
+        if latest and latest["state"] != "handed_back":
+            service._hold_manual_worktree(latest, reason_code="headless_handback_unverified")
+        raise
+
+
+def handle(service, req, caller):
+    op = req["op"]
+    fields = {"op", "role", "runnerProof", "runId"}
+    if op == "headless_finish":
+        fields.add("result")
+    role, proof = req.get("role"), req.get("runnerProof")
+    if (set(req) != fields or not isinstance(role, str) or role not in getattr(service, "_headless_runner_roles", ())
+            or not isinstance(proof, str) or not HEX.fullmatch(proof)
+            or not hmac.compare_digest(hashlib.sha256(proof.encode()).hexdigest(),
+                                       service._headless_runner_credential_sha)):
+        return {"ok": False, "code": "headless_runner_denied"}
+    try:
+        with service.store.lock(), service.op_lock:
+            deployment, _ = service._load_deployment()
+            if not deployment or not enabled(service, deployment):
+                return {"ok": False, "code": "headless_runner_denied"}
+            require_medium_dsh(caller, service._medium_dsh_sid, service._current_desktop_session(), no_ui_access=True)
+            runtime = service._manual_runtime_for(role)
+            if not runtime:
+                return {"ok": False, "code": "headless_runner_denied"}
+            run_id = req["runId"]
+            if not isinstance(run_id, str) or not HEX.fullmatch(run_id):
+                return {"ok": False, "code": "headless_run_stale"}
+            if op == "headless_take":
+                return _take(service, deployment, role, runtime, caller, run_id)
+            for attempt in service.store.rows("attempts", role=role):
+                lease = _lease(attempt)
+                if (not _is_headless(attempt) or lease.get("run") != run_id
+                        or lease.get("desktopSession") != caller.session_id):
+                    continue
+                if attempt["state"] == "handed_back":
+                    require_completed(attempt)
+                    if op == "headless_finish" and req["result"] != lease["result"]:
+                        return {"ok": False, "code": "headless_result_changed"}
+                    receipt = service._attempt_receipt(attempt["task_id"], role, 1, "handback", "accepted")
+                    if receipt:
+                        return {"ok": True, "state": "accepted", "receiptId": receipt["receipt_id"]}
+                    break
+                if (attempt["state"] != "claimed" or lease["state"] != "issued"
+                        or lease["deadline"] <= time.time() or not _active(service, deployment, attempt)):
+                    break
+                if op == "headless_status":
+                    return {"ok": True, "active": True}
+                if not _result_valid(req["result"]):
+                    return {"ok": False, "code": "headless_result_unverified"}
+                return _finish(service, runtime, caller, attempt, lease, req["result"])
+            return {"ok": False, "code": "headless_run_stale"}
+    except (DomainError, EndpointError, IntentError) as error:
+        return {"ok": False, "code": error.code}
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return {"ok": False, "code": "headless_storage_unavailable"}

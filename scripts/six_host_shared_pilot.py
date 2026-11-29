@@ -1395,7 +1395,8 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
     profile = _SHARED_ROOT_RE.fullmatch(root.name)
     fields = {'targets_file', 'targets_sha256', 'service_sid', 'signer_sid', 'desktop_sid', 'desktop_session',
               'codex_public_key', 'manual_public_keys', 'pilot_base', 'dsh_port', 'dsh_cert_sha256'}
-    if (not isinstance(request, dict) or set(request) != fields or not root.is_absolute()
+    if (not isinstance(request, dict) or set(request) not in (fields, fields | {'headless_cli'})
+            or not root.is_absolute()
             or root.parent.resolve() != _PROGRAM_DATA.resolve()
             or not profile
             or not caller.identity_complete or caller.source != 'windows_process_token'
@@ -1424,6 +1425,23 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
     readers = {'private': (request['service_sid'], ()),
                'public': (request['service_sid'], (request['desktop_sid'],)),
                'signer': (request['signer_sid'], ())}
+    if 'headless_cli' in request:
+        from trisession.headless_coordinator import HEX, ROLES
+
+        cli = request['headless_cli']
+        if (profile[1] != 'Prod' or not isinstance(cli, dict) or set(cli) != set(ROLES)
+                or any(not isinstance(spec, dict) or set(spec) != {'path', 'sha256', 'version'}
+                       or not all(isinstance(value, str) and value for value in spec.values())
+                       or not Path(spec['path']).is_absolute() or not HEX.fullmatch(spec['sha256'])
+                       or len(spec['version']) > 64 for spec in cli.values())):
+            raise ValueError('invalid pinned desktop CLI definitions')
+        credential = secrets.token_hex(32)
+        publication['private']['headless-runner.json'] = {
+            'credentialSha256': hashlib.sha256(credential.encode('ascii')).hexdigest(),
+        }
+        publication['public']['headless-runner.json'] = {
+            'credential': credential, 'cli': cli, 'desktopSid': request['desktop_sid'],
+        }
     plugin_docs = publication.pop('plugins')
     publication['public']['dsh-shared-plugin.tgz'] = make_dsh_shared_plugin(
         tag=tag, config_path=root / 'public' / 'dsh-shared-config.json', install=_INSTALL)

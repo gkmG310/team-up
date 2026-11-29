@@ -1,0 +1,47 @@
+import ctypes
+from ctypes import wintypes as win
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from trisession.headless_job import run_headless_process
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows Job Objects")
+class HeadlessJobTests(unittest.TestCase):
+    def test_reports_stdout_stderr_and_exit_code(self):
+        with tempfile.TemporaryDirectory() as path:
+            command = [sys.executable, "-I", "-B", "-c",
+                       "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"]
+            result = run_headless_process(command, Path(path), timeout=10)
+            self.assertEqual((result.status, result.exit_code, result.stdout.strip(), result.stderr.strip()),
+                             ("exited", 3, b"out", b"err"))
+
+    def test_timeout_and_parent_exit_leave_no_running_descendant(self):
+        with tempfile.TemporaryDirectory() as path:
+            for terminal, tail in (("timeout", "time.sleep(12)"), ("exited", "pass")):
+                with self.subTest(terminal=terminal):
+                    child = [sys.executable, "-I", "-B", "-c", "import time; time.sleep(12)"]
+                    command = [sys.executable, "-I", "-B", "-c",
+                               f"import sys,subprocess,time; c=subprocess.Popen({child!r},"
+                               f"creationflags={subprocess.CREATE_NO_WINDOW}); print(c.pid,flush=True); {tail}"]
+                    result = run_headless_process(command, Path(path), timeout=3)
+                    self.assertEqual(result.status, terminal)
+                    pid = int(result.stdout)
+                    api = ctypes.WinDLL("kernel32", use_last_error=True)
+                    api.OpenProcess.argtypes = [win.DWORD, win.BOOL, win.DWORD]
+                    api.OpenProcess.restype = win.HANDLE
+                    api.WaitForSingleObject.argtypes = [win.HANDLE, win.DWORD]
+                    api.WaitForSingleObject.restype = win.DWORD
+                    api.CloseHandle.argtypes = [win.HANDLE]
+                    handle = api.OpenProcess(0x00100000, False, pid)
+                    if handle:
+                        try:
+                            self.assertEqual(api.WaitForSingleObject(handle, 5000), 0)
+                        finally:
+                            api.CloseHandle(handle)
+                    else:
+                        self.assertEqual(ctypes.get_last_error(), 87)

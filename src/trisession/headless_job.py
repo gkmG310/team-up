@@ -1,0 +1,177 @@
+"""Bound the lifetime and output of a desktop CLI process tree on Windows."""
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes as win
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+
+class _StartupInfo(ctypes.Structure):
+    _fields_ = [
+        ("size", win.DWORD), ("reserved", win.LPWSTR), ("desktop", win.LPWSTR), ("title", win.LPWSTR),
+        *[(name, win.DWORD) for name in ("x", "y", "width", "height", "columns", "rows", "fill", "flags")],
+        ("show", win.WORD), ("reserved_size", win.WORD), ("reserved_bytes", ctypes.c_void_p),
+        ("stdin", win.HANDLE), ("stdout", win.HANDLE), ("stderr", win.HANDLE),
+    ]
+
+
+class _StartupInfoEx(ctypes.Structure):
+    _fields_ = [("info", _StartupInfo), ("attributes", ctypes.c_void_p)]
+
+
+class _ProcessInfo(ctypes.Structure):
+    _fields_ = [("process", win.HANDLE), ("thread", win.HANDLE), ("pid", win.DWORD), ("tid", win.DWORD)]
+
+
+class _BasicLimits(ctypes.Structure):
+    _fields_ = [("process_time", ctypes.c_longlong), ("job_time", ctypes.c_longlong), ("flags", win.DWORD),
+                ("min_ws", ctypes.c_size_t), ("max_ws", ctypes.c_size_t), ("active", win.DWORD),
+                ("affinity", ctypes.c_size_t), ("priority", win.DWORD), ("scheduling", win.DWORD)]
+
+
+class _ExtendedLimits(ctypes.Structure):
+    _fields_ = [("basic", _BasicLimits), ("io", ctypes.c_ulonglong * 6),
+                ("process_mem", ctypes.c_size_t), ("job_mem", ctypes.c_size_t),
+                ("peak_process_mem", ctypes.c_size_t), ("peak_job_mem", ctypes.c_size_t)]
+
+
+class _Accounting(ctypes.Structure):
+    _fields_ = [("times", ctypes.c_longlong * 4), ("faults", win.DWORD), ("processes", win.DWORD),
+                ("active", win.DWORD), ("terminated", win.DWORD)]
+
+
+@dataclass(frozen=True)
+class HeadlessProcessResult:
+    status: str
+    exit_code: int
+    stdout: bytes
+    stderr: bytes
+
+
+def _kernel():
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = win.HANDLE
+    word = win.DWORD
+    pointer = ctypes.c_void_p
+    signatures = {
+        "CreateJobObjectW": (handle, pointer, win.LPCWSTR),
+        "SetInformationJobObject": (win.BOOL, handle, ctypes.c_int, pointer, word),
+        "QueryInformationJobObject": (win.BOOL, handle, ctypes.c_int, pointer, word, pointer),
+        "InitializeProcThreadAttributeList": (win.BOOL, pointer, word, word, ctypes.POINTER(ctypes.c_size_t)),
+        "UpdateProcThreadAttribute": (win.BOOL, pointer, word, ctypes.c_size_t, pointer, ctypes.c_size_t,
+                                     pointer, pointer),
+        "DeleteProcThreadAttributeList": (None, pointer),
+        "CreateProcessW": (win.BOOL, win.LPCWSTR, win.LPWSTR, pointer, pointer, win.BOOL, word, pointer,
+                            win.LPCWSTR, ctypes.POINTER(_StartupInfoEx), ctypes.POINTER(_ProcessInfo)),
+        "ResumeThread": (word, handle),
+        "WaitForSingleObject": (word, handle, word),
+        "GetExitCodeProcess": (win.BOOL, handle, ctypes.POINTER(word)),
+        "TerminateJobObject": (win.BOOL, handle, word),
+        "CloseHandle": (win.BOOL, handle),
+    }
+    for name, (result, *parameters) in signatures.items():
+        call = getattr(api, name)
+        call.restype = result
+        call.argtypes = parameters
+    return api
+
+
+def _checked(result):
+    if not result:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _create_suspended(api, job, argv, workspace, streams, process):
+    import msvcrt
+
+    handles = [msvcrt.get_osfhandle(stream.fileno()) for stream in streams]
+    startup = _StartupInfoEx()
+    startup.info.size = ctypes.sizeof(startup)
+    startup.info.flags = 0x100  # STARTF_USESTDHANDLES
+    startup.info.stdin, startup.info.stdout, startup.info.stderr = handles
+    size = ctypes.c_size_t()
+    api.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
+    attributes = ctypes.create_string_buffer(size.value)
+    _checked(api.InitializeProcThreadAttributeList(attributes, 2, 0, ctypes.byref(size)))
+    try:
+        allowed = (win.HANDLE * len(handles))(*handles)
+        startup.attributes = ctypes.addressof(attributes)
+        for handle in handles:
+            os.set_handle_inheritable(handle, True)
+        _checked(api.UpdateProcThreadAttribute(attributes, 0, 0x20002, allowed, ctypes.sizeof(allowed), None, None))
+        jobs = (win.HANDLE * 1)(job)
+        # PROC_THREAD_ATTRIBUTE_JOB_LIST enrolls the child before it can outlive this broker.
+        _checked(api.UpdateProcThreadAttribute(attributes, 0, 0x2000D, jobs, ctypes.sizeof(jobs), None, None))
+        command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
+        flags = 0x4 | 0x08000000 | 0x00080000  # SUSPENDED, NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT
+        _checked(api.CreateProcessW(argv[0], command, None, None, True, flags, None,
+                                    str(workspace), ctypes.byref(startup), ctypes.byref(process)))
+    finally:
+        for handle in handles:
+            os.set_handle_inheritable(handle, False)
+        api.DeleteProcThreadAttributeList(attributes)
+
+
+def _active_processes(api, job):
+    counters = _Accounting()
+    _checked(api.QueryInformationJobObject(job, 1, ctypes.byref(counters), ctypes.sizeof(counters), None))
+    return counters.active
+
+
+def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
+                         output_limit: int = 8 * 1024 * 1024, cancelled=None) -> HeadlessProcessResult:
+    """Run an approved command after enrolling it in a non-breakaway job."""
+    if (os.name != "nt" or not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
+            or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024):
+        raise ValueError("invalid Windows headless process inputs")
+    api = _kernel()
+    job = api.CreateJobObjectW(None, None)
+    _checked(job)
+    process = _ProcessInfo()
+    try:
+        limits = _ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        _checked(api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
+        with open(os.devnull, "rb") as stdin, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process)
+            if api.ResumeThread(process.thread) == 0xFFFFFFFF:
+                raise ctypes.WinError(ctypes.get_last_error())
+            status = "exited"
+            deadline = time.monotonic() + timeout
+            while True:
+                wait = api.WaitForSingleObject(process.process, 100)
+                if sum(os.fstat(stream.fileno()).st_size for stream in (stdout, stderr)) > output_limit:
+                    status = "output_limit"
+                    break
+                if cancelled is not None and cancelled():
+                    status = "cancelled"
+                    break
+                if wait == 0:
+                    break
+                if wait != 258:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if time.monotonic() >= deadline:
+                    status = "timeout"
+                    break
+            if _active_processes(api, job):
+                _checked(api.TerminateJobObject(job, 1))
+                stopped = time.monotonic() + 5
+                while _active_processes(api, job):
+                    if time.monotonic() >= stopped:
+                        raise OSError("headless process tree did not stop")
+                    time.sleep(0.02)
+            code = win.DWORD()
+            _checked(api.GetExitCodeProcess(process.process, ctypes.byref(code)))
+            stdout.seek(0)
+            stderr.seek(0)
+            out = stdout.read(output_limit)
+            return HeadlessProcessResult(status, code.value, out, stderr.read(output_limit - len(out)))
+    finally:
+        for handle in (process.thread, process.process, job):
+            if handle:
+                api.CloseHandle(handle)

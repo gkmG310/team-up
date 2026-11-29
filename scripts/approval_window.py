@@ -202,6 +202,8 @@ def run_window(call, *, manual_binding=False) -> int:
                     body.insert(tk.END, f"\n  commit  {item['commit']}")
                 mode = {"policy_preauthorized": "任务预授权", "human_confirmed": "人工确认",
                         "mixed": "任务预授权和人工确认"}.get(item.get("approvalMode"))
+                if item.get("executionOrigin") == "headless_cli":
+                    body.insert(tk.END, "\n  " + "\u6765\u6e90  CLI")
                 if mode:
                     body.insert(tk.END, f"\n  授权  {mode}")
                 if item.get("handback"):

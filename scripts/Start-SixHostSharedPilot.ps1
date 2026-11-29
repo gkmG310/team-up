@@ -364,6 +364,22 @@ if ($InstallProduction) {
         throw 'The production manifest must pin a project repository, commit and Git bundle.'
     }
     $bundleFiles += 'project.bundle'
+    $headlessPaths = @{
+        antigravity='AppData\Local\agy\bin\agy.exe'
+        kimicode='.kimi-code\bin\kimi.exe'
+    }
+    $profilePath = [Environment]::GetFolderPath('UserProfile')
+    $headlessCli = @{}
+    foreach ($role in $headlessPaths.Keys) {
+        $path = Join-Path $profilePath $headlessPaths[$role]
+        $entry = $pins.headlessCli.$role
+        if ($entry.path -ne $path -or $entry.sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+            $entry.version -notmatch '^[A-Za-z0-9._+ -]{1,64}$' -or
+            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $entry.sha256) {
+            throw ('Pinned desktop CLI is missing or differs for ' + $role)
+        }
+        $headlessCli[$role] = @{path=$path; sha256=$entry.sha256; version=$entry.version}
+    }
 }
 if ($ValidateOnly) {
     foreach ($name in $bundleFiles) {
@@ -549,13 +565,15 @@ try {
     $socket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     try { $socket.Start(); $bridgePort = $socket.LocalEndpoint.Port } finally { $socket.Stop() }
     $request = Join-Path $prep 'deployment-request.json'
-    Write-HighRequest $request @{
+    $publicationRequest = @{
         targets_file=$preflightTargetFile; targets_sha256=$preflight.targetsSha256
         service_sid=$serviceSid; signer_sid=$signerSid; desktop_sid=$desktopSid; desktop_session=$desktopSession
         codex_public_key=$publicKeys.codex; pilot_base=$base.pilotBase; dsh_port=$bridgePort
         dsh_cert_sha256=$tls.certificateSha256
         manual_public_keys=@{kimiwork=$publicKeys.kimiwork; kimicode=$publicKeys.kimicode; antigravity=$publicKeys.antigravity}
     }
+    if ($InstallProduction) { $publicationRequest.headless_cli = $headlessCli }
+    Write-HighRequest $request $publicationRequest
     $published = Invoke-Helper @($helper,'publish-deployment','--config-dir',$private,'--step-file',$request)
     $deploymentPublished = $published.ok -eq $true
     if (-not $deploymentPublished) { throw 'Shared configuration did not publish.' }

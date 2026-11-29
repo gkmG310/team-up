@@ -79,6 +79,29 @@ $boardPython = Join-Path $boardRoot 'runtime\python.exe'
 $boardArgs = '-I -S -B "' + (Join-Path $boardRoot 'window\kimi_board.py') +
     '" --shared-config-dir "' + (Join-Path $full 'public') + '" --detach-console'
 $desktopSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+$headlessConfig = Join-Path $full 'public\headless-runner.json'
+$headlessArgs = '-I -S -B "' + (Join-Path $boardRoot 'scripts\headless_desktop.py') +
+    '" --public "' + (Join-Path $full 'public') + '"'
+function Get-TeamUpHeadless {
+    Get-CimInstance Win32_Process -Filter "Name='python.exe' AND SessionId=$desktopSession" |
+        Where-Object { $_.ExecutablePath -ieq $boardPython -and $_.CommandLine -and
+            $_.CommandLine.EndsWith(' ' + $headlessArgs, [StringComparison]::OrdinalIgnoreCase) }
+}
+function Start-TeamUpHeadless {
+    if (-not (Test-Path -LiteralPath $headlessConfig)) { return }
+    $caller = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($desktopSession -lt 1 -or [Security.Principal.WindowsPrincipal]::new($caller).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Start the headless runner from the ordinary desktop PowerShell.'
+    }
+    $existing = @(Get-TeamUpHeadless)
+    if ($existing.Count -gt 1) { throw 'Multiple Team up desktop runners are running.' }
+    if ($existing.Count -eq 1) { return }
+    $runner = Start-Process -FilePath $boardPython -ArgumentList $headlessArgs -WorkingDirectory $boardRoot -WindowStyle Hidden -PassThru
+    try {
+        if ($runner.WaitForExit(1200)) { throw ('Desktop CLI runner exited with code ' + $runner.ExitCode) }
+    } finally { $runner.Dispose() }
+}
 function Get-TeamUpBoard {
     Get-CimInstance Win32_Process -Filter "Name='python.exe' AND SessionId=$desktopSession" |
         Where-Object { $_.ExecutablePath -ieq $boardPython -and $_.CommandLine -and
@@ -131,6 +154,7 @@ if ($Action -eq 'Board') {
         $scheduler.Connect()
         $approval = $scheduler.GetFolder('\').GetTask('TeamUpApproval')
         $null = $approval.Run($null)
+        Start-TeamUpHeadless
     } catch {
         foreach ($name in $startedHere) {
             try {
@@ -150,6 +174,18 @@ if ($Action -eq 'Board') {
             if ($process -and $process.Path -ieq $boardPython -and $process.SessionId -eq $desktopSession -and
                 [Math]::Abs(($process.StartTime - $board.CreationDate).TotalMilliseconds) -le 1) {
                 $process | Stop-Process -ErrorAction Stop
+            }
+        }
+    } catch { $failures += $_.Exception.Message }
+    try {
+        foreach ($runner in @(Get-TeamUpHeadless)) {
+            $process = Get-Process -Id $runner.ProcessId -ErrorAction SilentlyContinue
+            if ($process -and $process.Path -ieq $boardPython -and $process.SessionId -eq $desktopSession -and
+                [Math]::Abs(($process.StartTime - $runner.CreationDate).TotalMilliseconds) -le 1) {
+                try {
+                    $process | Stop-Process -ErrorAction Stop
+                    if (-not $process.WaitForExit(5000)) { throw 'Desktop CLI runner did not stop.' }
+                } finally { $process.Dispose() }
             }
         }
     } catch { $failures += $_.Exception.Message }

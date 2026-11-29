@@ -103,6 +103,8 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
             raise ValueError('shared final artifact evidence is invalid') from exc
         branches.append({'role': role, 'attempt': attempt_no, 'handback_id': handback[0],
                          'review_id': review[0], 'commit_sha': commit, 'artifact_sha256': artifact})
+        if role in ("antigravity", "kimicode") and worktree.get("execution_origin") == "headless_cli":
+            branches[-1]["execution_origin"] = "headless_cli"
         if role != 'codex' and policy:
             used = dict(conn.execute("SELECT tool,approval_mode FROM task_policy_uses WHERE task_id=? AND role=?",
                                      (task_id, role)))
@@ -149,7 +151,10 @@ def build_shared_final_card(summary, *, now=None):
     items = []
     for branch in summary['branches']:
         if (not isinstance(branch, dict)
-                or set(branch) - {'approval_mode'} != {'role', 'attempt', 'handback_id', 'review_id', 'commit_sha', 'artifact_sha256'}
+                or set(branch) - {'approval_mode', 'execution_origin'} != {'role', 'attempt', 'handback_id', 'review_id', 'commit_sha', 'artifact_sha256'}
+                or ('execution_origin' in branch and (
+                    match[1] != 'PROD' or branch['role'] not in ('antigravity', 'kimicode')
+                    or branch['execution_origin'] != 'headless_cli'))
                 or ('approval_mode' in branch and (match[1] != 'PROD' or branch['role'] == 'codex'
                                                    or branch['approval_mode'] not in
                                                    ('policy_preauthorized', 'human_confirmed', 'mixed')))
@@ -179,7 +184,9 @@ def build_shared_final_card(summary, *, now=None):
             'artifacts': [{'name': item['role'], 'attempt': item['attempt'], 'sha256': item['artifact_sha256'],
                            'commit': item['commit_sha'], 'handback': item['handback_id'],
                            'review': item['review_id'],
-                           **({'approvalMode': item['approval_mode']} if 'approval_mode' in item else {})} for item in items]}
+                           **({'approvalMode': item['approval_mode']} if 'approval_mode' in item else {}),
+                           **({'executionOrigin': item['execution_origin']} if 'execution_origin' in item else {})}
+                          for item in items]}
     card['displayedDigest'] = sha(canonical_json(card).encode())
     return card
 

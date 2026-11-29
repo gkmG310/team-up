@@ -203,9 +203,14 @@ class ApprovalQueue:
             scope, attempt = snapshot(conn, task, role)
         task_start = tool in WRITE_TOOLS and getattr(server.service, "_production_task_preauth", False) is True
         manual = getattr(server, "_protected_manual", False)
+        headless = getattr(server, "_protected_headless", False) is True
         policy = False
+        if ((hook_evidence == "headless_job") != headless
+                or (headless and (not task_start or not manual))):
+            raise denied("headless_proof_required", "无头写入须关联当前受控运行")
         if (getattr(server.service, "_production_task_preauth", False) is True and manual
-                and (task_start or tool in MESSAGE_TOOLS) and hook_evidence not in ("host_completed", "registered")):
+                and not headless and (task_start or tool in MESSAGE_TOOLS)
+                and hook_evidence not in ("host_completed", "registered")):
             raise denied("host_completion_unverified", "自动执行需要可信的宿主调用完成证明")
         if tool in WRITE_TOOLS:
             live = server.service.attempt(task, role, attempt) if attempt > 0 else None
@@ -276,7 +281,7 @@ class ApprovalQueue:
                 if conn.execute("SELECT 1 FROM task_policy_uses WHERE task_id=? AND role=? AND tool=?",
                                 (task, role, tool)).fetchone():
                     raise denied("task_preauthorization_spent", "同一分支已消费该动作的预授权")
-            policy = (mode != "strict" and (not manual or hook_evidence == "host_completed"
+            policy = (mode != "strict" and (not manual or headless or hook_evidence == "host_completed"
                                            or (mode in ("auto", "turbo") and hook_evidence == "registered")))
             intent.task_start_authorized = True
             if policy:

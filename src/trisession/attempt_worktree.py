@@ -200,18 +200,22 @@ def _verify_tree_paths(root: Path) -> None:
             _plain(parent / name, directory=name in dirs)
 
 
-def pin_worktree(repo: Path, root: Path, branch: str, base: str, *, verify=None) -> str:
+def pin_worktree(repo: Path, root: Path, branch: str, base: str, *, verify=None, broker_receipt: str = "") -> str:
     metadata = _worktree_metadata(repo, root, branch, base)
     _verify_tree_paths(root)
     ref = _ref(branch)
     _git(repo, "add", "-A", "--", ".", worktree=root, metadata=metadata)
+    if broker_receipt:
+        if not re.fullmatch(r"teamup-headless-[a-f0-9]{20}\.json", broker_receipt):
+            raise ValueError("invalid broker receipt filename")
+        _git(repo, "add", "-f", "--", broker_receipt, worktree=root, metadata=metadata)
     tree = _git(repo, "write-tree", worktree=root, metadata=metadata).decode("ascii").strip()
     pinned = _git(repo, "commit-tree", tree, "-p", base,
                   data=f"Team up handback {branch}\n".encode("ascii")).decode("ascii").strip()
     _commit(repo, pinned)
     _safe_tree(repo, pinned)
     if verify is not None:
-        names = _git(repo, "diff-tree", "--no-commit-id", "-r", "--name-only", "-z", base, pinned)
+        names = _git(repo, "diff-tree", "--no-renames", "--no-commit-id", "-r", "--name-only", "-z", base, pinned)
         verify(pinned, [name.decode("utf-8") for name in names.split(b"\0") if name])
     current = _git(repo, "rev-parse", "--verify", ref).decode("ascii").strip()
     if current != pinned:

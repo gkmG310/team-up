@@ -1138,7 +1138,10 @@ class App:
                 if dep.get("production_mode") is True:
                     from scripts.six_host_shared_pilot import initialize_production_connections
 
+                    from .headless_coordinator import initialize as initialize_headless_runner
+
                     initialize_production_connections(self.service, dep, self.config)
+                    initialize_headless_runner(self.service, dep, self.config)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, PermissionError) as exc:
                 raise DomainError("shared_seed_unverified", "六端静态初始化未核实或存在部分状态，保留现场并拒绝打开管道",
                                   exit_code=EXIT_BLOCKED) from exc

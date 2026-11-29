@@ -293,7 +293,7 @@ def has_policy(conn, task_id):
 
 def advance(service, deployment):
     """Advance at most one step from the High-approved plan."""
-    if not enabled(service, deployment) or service._current_desktop_session() is None:
+    if not enabled(service, deployment):
         return
 
     def blocked_step(conn, task_id):
@@ -302,7 +302,13 @@ def advance(service, deployment):
 
     with service.store.lock(), service.op_lock:
         live, _ = service._load_deployment()
-        if live != deployment or service._current_desktop_session() is None:
+        if live != deployment:
+            return
+        if getattr(service, "_headless_runner_roles", ()):
+            from .headless_coordinator import expire
+
+            expire(service)
+        if service._current_desktop_session() is None:
             return
         with service.store.connect() as conn:
             conn.execute("PRAGMA query_only=ON")
@@ -343,6 +349,15 @@ def advance(service, deployment):
             payload = {"roles": [role]}
             if role != "codex":
                 binding = service.binding(role) or {}
+                if int(branch["current_attempt"] or 0) == 0 and role in getattr(service, "_headless_runner_roles", ()):
+                    if policy != "strict" and (
+                        not _binding_fresh(binding)
+                        or time.monotonic() - service._headless_runner_live.get(role, -float("inf")) > 15
+                    ):
+                        note_wake_problem(role, f"{role}_headless_bridge_unavailable")
+                        continue
+                    if policy == "strict" and json.loads(binding.get("evidence_json") or "{}").get("method") == "protected-desktop-cli-broker":
+                        continue
                 if role == "dsh" and not _binding_fresh(binding):
                     epoch = digest([binding.get("generation"), binding.get("verified_at")])[:16]
                     if not step("verify_binding", role, {"role": role}, "-" + epoch).get("ok"):
@@ -357,14 +372,19 @@ def advance(service, deployment):
                     payload["isolated_retry"]["manual_wake"] = True
             if int(branch["current_attempt"] or 0) == 0:
                 result = step("dispatch", role, payload)
+                if role in ("dsh", "opencode") and not result.get("ok"):
+                    if result.get("state") == "unknown":
+                        diagnostic = f"{role}_wake_unknown"
+                    elif result.get("code") == "worktree_session_busy":
+                        diagnostic = f"{role}_idle_unverified"
+                    else:
+                        diagnostic = f"{role}_wake_preflight_failed"
+                    note_wake_problem(role, diagnostic)
                 if result.get("state") in ("unknown", "rejected") or (result.get("ok") and policy != "turbo"):
                     return
                 with service.store.connect() as conn:
                     if blocked_step(conn, task_id):
                         return
-                if role in ("dsh", "opencode") and not result.get("ok"):
-                    note_wake_problem(role, f"{role}_idle_unverified" if result.get("code") == "worktree_session_busy"
-                                      else f"{role}_wake_preflight_failed")
         for role in (*roles, "codex"):
             branch = branches[role]
             if branch["review_state"] == "accepted":
