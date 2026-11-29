@@ -470,6 +470,10 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
     if (shared_ledger_test or shared_targets_sha256) and (not isinstance(shared_targets_sha256, str)
             or not re.fullmatch(r"[0-9a-f]{64}", shared_targets_sha256)):
         return None, "同账本目标元数据摘要无效"
+    dsh_session_sha256 = raw.get("dsh_session_sha256", "")
+    if "dsh_session_sha256" in raw and (not production_mode or not shared_ledger_test
+            or not isinstance(dsh_session_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", dsh_session_sha256)):
+        return None, "DSH 的生产安装会话摘要无效"
     kimiwork_manual = raw.get("kimiwork_manual")
     if "kimiwork_manual" in raw:
         fields = {"key_name", "public_key_hex", "connection_id", "connection_proof"}
@@ -612,6 +616,7 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
         "production_mode": production_mode,
         "production_task_preauth": production_preauth,
         "shared_targets_sha256": shared_targets_sha256,
+        "dsh_session_sha256": dsh_session_sha256,
         "opencode_pilot": opencode_pilot,
         "state_root_raw": state_root,
         "state_root": str(Path(os.path.realpath(state_root))),

@@ -616,6 +616,7 @@ class Service:
         self._shared_setup_active = False
         self._shared_pilot_step_context = None
         self._shared_targets_sha256 = ""
+        self._dsh_session_sha256 = ""
         self._shared_identity = None
         self._opencode_pilot = None
         self._opencode_health = None
@@ -629,6 +630,7 @@ class Service:
                     raise DomainError("shared_dsh_tls_unavailable", "共享试点要求 DSH 受认证桥接", exit_code=EXIT_BLOCKED)
                 self.adapters.require_dsh_tls = True
                 self._shared_targets_sha256 = dep_pre["shared_targets_sha256"]
+                self._dsh_session_sha256 = dep_pre.get("dsh_session_sha256", "")
                 self._shared_identity = tuple(dep_pre.get(k) for k in (
                     "deployment_id", "ledger_instance_id", "service_sid", "acceptor_client_sid"))
             self._approval_sid = str(dep_pre.get("approval_client_sid") or "")
@@ -1794,6 +1796,8 @@ class Service:
            for op in ("kimiwork_stage", "kimiwork_pre", "kimiwork_post", "kimiwork_failure", "kimiwork_receipt", "kimiwork_inbox", "kimiwork_verify_binding")},
         **{op: {"category": "opencode", "enabled": True, "auth": "registered_opencode_medium_token", "task_scoped": True}
            for op in ("opencode_health", "opencode_take_wake", "opencode_complete_wake")},
+        **{op: {"category": "native_rebind", "enabled": True, "auth": "windows_medium_dsh_sid", "task_scoped": False}
+           for op in ("opencode_binding", "opencode_rebind", "dsh_binding")},
         **{op: {"category": "headless", "enabled": True, "auth": "registered_desktop_cli_broker", "task_scoped": True}
            for op in ("headless_take", "headless_status", "headless_finish")},
         # 主控写操作（15 类）：单次签名主控授权 + 主控代次/绑定代次/任务作用域
@@ -1828,6 +1832,8 @@ class Service:
         "status": {"category": "readonly", "enabled": True, "auth": "admin_or_service_sid_redacted", "task_scoped": "optional"},
         "board_snapshot": {"category": "readonly", "enabled": True,
                            "auth": "registered_medium_desktop_public_snapshot", "task_scoped": False},
+        "board_diff": {"category": "readonly", "enabled": True,
+                       "auth": "registered_medium_desktop_sealed_diff", "task_scoped": True},
     }
 
     @classmethod
@@ -1974,7 +1980,8 @@ class Service:
 
     def _load_coordinator_mcp_tool(self, op: str, req: dict[str, Any], caller_token: Any,
                                    *, approval_setup: bool = False,
-                                   kimiwork_internal: bool = False) -> tuple[Any, str, dict[str, Any], str]:
+                                   kimiwork_internal: bool = False,
+                                   native_installed: bool = False) -> tuple[Any, str, dict[str, Any], str]:
         """在受保护协调器服务端权威加载本地 MCP 注册、分层核验 Windows 进程 SID/受信连接/逐调用 proof 与 roots 边界后执行 MCP 业务。"""
         from .admin_auth import PROTECTED_CONFIG_ANCHOR_SIDS, read_path_security_info, verify_protected_path
         from .mcp_server import EndpointError, ToolServer, load_endpoint
@@ -2212,14 +2219,16 @@ class Service:
             )
         except EndpointError as exc:
             raise DomainError(exc.code, str(exc), exit_code=EXIT_BLOCKED) from exc
-        if runtime and dep and dep.get("production_mode") is True:
-            from .shared_rebind import effective_session_sha
+        dsh_rebind = endpoint_id == "dsh" and (dep or {}).get("dsh_session_sha256")
+        if ((runtime or endpoint_id == "opencode" or dsh_rebind) and dep and dep.get("production_mode") is True
+                and not native_installed):
+            from .shared_rebind import _configured_sha, effective_session_sha
 
             binding = self.binding(endpoint_id)
             installed = srv.endpoint.get("sessionId") or ""
             pin = hashlib.sha256(installed.encode("utf-8")).hexdigest()
             effective = effective_session_sha(self, dep, endpoint_id, binding)
-            if pin != (dep.get(endpoint_id + "_manual") or {}).get("session_sha256") or not effective:
+            if pin != _configured_sha(dep, endpoint_id) or not effective:
                 raise DomainError("mcp_binding_unverified", "端点会话登记或换绑记录不符", exit_code=EXIT_BLOCKED)
             if effective != pin:
                 srv.endpoint["sessionId"] = srv.expected_session_id = binding["session_id"]
@@ -2259,6 +2268,7 @@ class Service:
                 and (deployment.get("shared_ledger_test") is True) == getattr(self, "_shared_ledger_test", False)
                 and (not getattr(self, "_shared_ledger_test", False)
                      or deployment.get("shared_targets_sha256") == getattr(self, "_shared_targets_sha256", ""))
+                and deployment.get("dsh_session_sha256", "") == getattr(self, "_dsh_session_sha256", "")
                 and (not getattr(self, "_shared_ledger_test", False) or tuple(deployment.get(k) for k in (
                     "deployment_id", "ledger_instance_id", "service_sid", "acceptor_client_sid")) == self._shared_identity)
                 and (self._kimiwork_runtime is None or self._kimiwork_runtime.matches_deployment(deployment))
@@ -2307,7 +2317,7 @@ class Service:
                 raise DomainError('mcp_binding_expired', '绑定已过期', exit_code=EXIT_BLOCKED)
             cfg = (deployment.get('opencode_pilot') if role == 'opencode'
                    else deployment.get(role + '_manual') if role != 'dsh' else None)
-            if role in ("kimiwork", "kimicode", "antigravity") and deployment.get("production_mode") is True:
+            if role != "dsh" and deployment.get("production_mode") is True:
                 from .shared_rebind import effective_session_sha
 
                 session_sha = effective_session_sha(self, deployment, role, binding)
@@ -2914,11 +2924,17 @@ class Service:
         from .admin_auth import active_console_session_id
         from .approval import require_medium_dsh
         from .kimi_contract import to_kimi_2_2
+        from .shared_diff import ROLES, TASK_REF, read_sealed_diff
         from .snapshot import build_shared_snapshot
 
+        diff = req.get("op") == "board_diff"
+        unavailable = "board_diff_unavailable" if diff else "board_snapshot_unavailable"
         if self.source != "real" or not self._shared_ledger_test or not self._coordinator_service:
-            return {"ok": False, "code": "board_snapshot_unavailable"}
-        if set(req) != {"op", "deployment_id"} or req["op"] != "board_snapshot":
+            return {"ok": False, "code": unavailable}
+        fields = {"op", "deployment_id", "task_ref", "role"} if diff else {"op", "deployment_id"}
+        if (set(req) != fields or req["op"] not in ("board_snapshot", "board_diff")
+                or diff and (not isinstance(req["task_ref"], str) or not TASK_REF.fullmatch(req["task_ref"])
+                             or not isinstance(req["role"], str) or req["role"] not in ROLES)):
             return {"ok": False, "code": "board_bad_request"}
         try:
             session = active_console_session_id() if self._production_mode else self._current_desktop_session()
@@ -2931,12 +2947,16 @@ class Service:
                 if (not deployment or deployment.get("deployment_id") != req["deployment_id"]
                         or not self._approval_deployment_matches(deployment)
                         or not self.store._lifecycle_guard or not self.store._lifecycle_guard()):
-                    return {"ok": False, "code": "board_snapshot_unavailable"}
+                    return {"ok": False, "code": unavailable}
                 view = Service(self.root, self.adapters, create=False, source=self.source, read_only=True,
                                deployment_config=self._deployment_config_path)
+                if diff:
+                    with view.store.connect() as conn:
+                        conn.execute("BEGIN")
+                        return read_sealed_diff(self, conn, req["task_ref"], req["role"])
                 snapshot = to_kimi_2_2(build_shared_snapshot(view, production=self._production_mode))
         except (DomainError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
-            return {"ok": False, "code": "board_snapshot_unavailable"}
+            return {"ok": False, "code": unavailable}
         return {"ok": True, "deploymentId": deployment["deployment_id"], "snapshot": snapshot}
 
     def handle_coordinator_pipe_request(self, req: dict[str, Any], caller_token: Any) -> dict[str, Any]:
@@ -2953,7 +2973,7 @@ class Service:
             }
         if op == 'shared_pilot_step' and not self._shared_ledger_test:
             return {'ok': False, 'code': 'approval_endpoint_disabled'}
-        if op == "board_snapshot":
+        if op in ("board_snapshot", "board_diff"):
             return self._shared_board_snapshot(req, caller_token)
         if matrix_entry["category"] == "headless":
             from .headless_coordinator import handle
@@ -2961,6 +2981,13 @@ class Service:
             return handle(self, req, caller_token)
         if op == "accept_ready":
             return self._production_accept_ready(req, caller_token)
+        if matrix_entry["category"] == "native_rebind":
+            from .native_rebind import handle_binding
+
+            role = "dsh" if op == "dsh_binding" else "opencode"
+            if req.get("op") != op or (role == "opencode" and not self._opencode_enabled()):
+                return {"ok": False, "code": "rebind_endpoint_unavailable"}
+            return handle_binding(self, req, caller_token, role)
         if matrix_entry["category"] == "opencode":
             from .opencode_pilot import handle_wake
 
@@ -4797,10 +4824,16 @@ class Service:
     def _opencode_matches(self, binding: dict[str, Any]) -> bool:
         if not self._opencode_enabled():
             return False
+        actual = hashlib.sha256(str(binding.get("session_id") or "").encode()).hexdigest()
+        expected = self._opencode_pilot["session_sha256"]
+        if actual != expected and getattr(self, "_production_mode", False):
+            from .shared_rebind import effective_session_sha
+
+            deployment, _ = self._load_deployment()
+            expected = effective_session_sha(self, deployment or {}, "opencode", binding)
         return (binding.get("harness") == "opencode" and binding.get("host") == "opencode-desktop"
                 and binding.get("host_version") == self._opencode_pilot["host_version"]
-                and hashlib.sha256(str(binding.get("session_id") or "").encode()).hexdigest()
-                == self._opencode_pilot["session_sha256"])
+                and actual == expected)
 
     def _mcp_binding(self, endpoint: dict[str, Any]) -> dict[str, Any]:
         binding = self.binding(str(endpoint.get("sessionKey") or "")) or {}

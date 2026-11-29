@@ -292,10 +292,10 @@ export function apply(ctx, config) {
     }
   }
 
-  const readControllerState = () => {
+  const readControllerState = (targetId = sessionId) => {
     const reader = findStateReader()
     if (!reader) return Promise.resolve({ ok: false, error: 'session/state_unavailable' })
-    return callWithTimeout('session_state', (signal) => reader.fn.call(reader.bind, { sessionId }, signal))
+    return callWithTimeout('session_state', (signal) => reader.fn.call(reader.bind, { sessionId: targetId }, signal))
   }
 
   const readControllerEvents = async (throughSeq) => {
@@ -965,6 +965,28 @@ export function apply(ctx, config) {
   const keyFile = String(config.tls_key_file || '')
   if (tlsRequired && (!certFile || !keyFile)) throw new Error('bridge_tls_required')
   if (!tlsRequired && (certFile || keyFile)) throw new Error('bridge_tls_mode_invalid')
+  const liveTarget = (targetId) => {
+    const session = ctx?.sessions?.get?.(targetId)
+    const agent = ctx?.agents?.get?.(targetId)
+    const cwd = session?.header?.cwd
+    if (!session || !agent || agent.session !== session || session.id !== targetId
+        || session.header?.id !== targetId || typeof cwd !== 'string'
+        || !win32.isAbsolute(cwd) || !win32.isAbsolute(workspace)
+        || win32.resolve(cwd).toLowerCase() !== win32.resolve(workspace).toLowerCase()) return null
+    return { session, agent }
+  }
+  const observeTarget = async (targetId) => {
+    const before = liveTarget(targetId)
+    const result = await readControllerState(targetId)
+    const after = liveTarget(targetId)
+    const observed = result.ok && result.value && typeof result.value === 'object' ? result.value : null
+    const confirmed = typeof observed?.running === 'boolean'
+      && (!('sessionId' in observed) || observed.sessionId === targetId)
+      && (!tlsRequired || Boolean(before && after && before.session === after.session
+          && before.agent === after.agent && observed.active === true))
+    return { confirmed, running: confirmed ? observed.running : null,
+      session_id: confirmed && tlsRequired ? before.session.id : null, observed }
+  }
   const listener = async (req, res) => {
     if (stopped || expired()) { json(res, 503, { error: 'bridge_lifecycle_closed' }); return }
     const url = new URL(req.url || '/', `http://127.0.0.1:${port}`)
@@ -973,34 +995,28 @@ export function apply(ctx, config) {
       return
     }
     try {
-      if (req.method === 'GET' && url.pathname === '/health') {
-        const liveTarget = () => {
-          const session = ctx?.sessions?.get?.(sessionId)
-          const agent = ctx?.agents?.get?.(sessionId)
-          const cwd = session?.header?.cwd
-          if (!session || !agent || agent.session !== session || session.id !== sessionId
-              || session.header?.id !== sessionId || typeof cwd !== 'string'
-              || !win32.isAbsolute(cwd) || !win32.isAbsolute(workspace)
-              || win32.resolve(cwd).toLowerCase() !== win32.resolve(workspace).toLowerCase()) return null
-          return { session, agent }
+      if (req.method === 'GET' && url.pathname === '/rebind/target') {
+        if (!tlsRequired || config.session_rebind !== true) {
+          json(res, 404, { error: 'not_found' }); return
         }
-        const before = liveTarget()
-        const stateResult = await readControllerState()
-        const after = liveTarget()
-        const stateValue = stateResult.ok && stateResult.value && typeof stateResult.value === 'object' ? stateResult.value : null
-        const nativeStateConfirmed = typeof stateValue?.running === 'boolean'
-          && (!('sessionId' in stateValue) || stateValue.sessionId === sessionId)
-        const nativeIdentityConfirmed = Boolean(before && after && before.session === after.session
-          && before.agent === after.agent && stateValue?.active === true)
+        const targetId = url.searchParams.get('id') || ''
+        if ([...url.searchParams].length !== 1 || !/^[A-Za-z0-9._:-]{1,256}$/.test(targetId)) {
+          json(res, 400, { error: 'rebind_target_invalid' }); return
+        }
+        const { confirmed, running, session_id } = await observeTarget(targetId)
+        json(res, 200, { host, account, workspace, host_version: hostVersion,
+          target_state_readback: { confirmed, running, session_id } })
+        return
+      }
+      if (req.method === 'GET' && url.pathname === '/health') {
+        const { confirmed, running, session_id, observed } = await observeTarget(sessionId)
         let lockPresent = false
         try { statSync(lockPath); lockPresent = true } catch { lockPresent = false }
         json(res, 200, {
           host, account, workspace, session_id: sessionId, host_version: hostVersion,
-          running: Boolean(stateValue && stateValue.running),
+          running: Boolean(observed?.running),
           target_state_readback: {
-            confirmed: nativeStateConfirmed && (!tlsRequired || nativeIdentityConfirmed),
-            running: nativeStateConfirmed && (!tlsRequired || nativeIdentityConfirmed) ? stateValue.running : null,
-            ...(tlsRequired ? { session_id: nativeStateConfirmed && nativeIdentityConfirmed ? before.session.id : null } : {}),
+            confirmed, running, ...(tlsRequired ? { session_id } : {}),
           },
           capabilities: ['deliver', 'readback', 'stop'],
           readback: capabilityReport(),

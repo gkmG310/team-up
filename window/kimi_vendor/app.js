@@ -350,6 +350,8 @@
   function guardSourceBadge(data) {
     const badge = document.querySelector(".synthetic-badge");
     const expected = sourceLabel(data);
+    badge.hidden = data.source.kind === "native-bridge" && data.source.testFixture !== true &&
+      data.source.connectedToNativeSessions !== true && window.SANYUAN_WINDOW_META?.online === true;
     const restore = () => { if (badge.textContent !== expected) badge.textContent = expected; };
     restore();
     if (sourceBadgeObserver) sourceBadgeObserver.disconnect();
@@ -1081,6 +1083,7 @@
   const syncDetails = setupDetailsToggle();
 
   function showSnapshotError(message) {
+    document.querySelector(".synthetic-badge").hidden = false;
     view.querySelector(".fatal-message")?.remove();
     [...view.children].forEach((node) => node.replaceChildren());
     view.prepend(element("p", "fatal-message", message));

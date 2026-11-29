@@ -399,6 +399,7 @@ class HostBridgeAdapter(Adapter):
         if require_switch and os.environ.get(REAL_DELIVERY_ENV) != "1":
             return {"error": "real_delivery_disabled"}
         if not require_switch and not (method == "GET" and (path == "/health"
+                                                             or (self.require_tls and path.startswith("/rebind/target?id="))
                                                              or path.startswith("/receipt/"))):
             return {"error": "real_delivery_disabled"}
         manifest = self._manifest()
@@ -482,7 +483,8 @@ class HostBridgeAdapter(Adapter):
             for field in ("host", "session_id", "account", "workspace"):
                 expected = str(binding.get(field) or "")
                 actual = str(manifest.get(field) or "")
-                if expected and actual and expected != actual:
+                if (expected and actual and expected != actual
+                        and not (field == "session_id" and self._rebound_dsh(binding, manifest))):
                     gaps.append(f"{self.role} 桥接清单 {field} 与绑定不一致")
             health = self._request("GET", "/health", require_switch=False)
             if not isinstance(health, dict):
@@ -499,6 +501,12 @@ class HostBridgeAdapter(Adapter):
                         gaps.append(f"{self.role} 桥接回报 {field} 与绑定不一致")
         return gaps
 
+    def _rebound_dsh(self, binding: dict[str, Any], manifest: dict[str, Any]) -> bool:
+        generation = binding.get("generation")
+        return (self.role == "dsh" and self.require_tls is True and manifest.get("session_rebind") is True
+                and isinstance(generation, str) and re.fullmatch(r"[1-9][0-9]{0,15}", generation) is not None
+                and generation != "1")
+
     def probe_live_health(self, binding: dict[str, Any]) -> list[str]:
         """Read one DSH target through pinned TLS without assuming prior verification."""
         if self.role != 'dsh' or self.require_tls is not True or not isinstance(binding, dict):
@@ -508,7 +516,8 @@ class HostBridgeAdapter(Adapter):
             return gaps
         manifest = self._manifest()
         fields = ('host', 'account', 'workspace', 'session_id', 'host_version')
-        if any(not binding.get(k) or manifest.get(k) != binding[k] for k in fields):
+        if any(not binding.get(k) or (manifest.get(k) != binding[k]
+               and not (k == "session_id" and self._rebound_dsh(binding, manifest))) for k in fields):
             return ['DSH 桥配置与固定目标不一致']
         health = self._request('GET', '/health', require_switch=False)
         if (not isinstance(health, dict) or health.get('error')
@@ -519,6 +528,25 @@ class HostBridgeAdapter(Adapter):
                 or type(native.get('running')) is not bool or native.get('session_id') != binding['session_id']):
             return ['DSH 原生目标状态未确认']
         return []
+
+    def probe_rebind_candidate(self, binding: dict[str, Any], target_id: str) -> bool:
+        if (self.role != "dsh" or self.require_tls is not True or self._manifest_gaps()
+                or not isinstance(target_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", target_id)
+                or target_id == binding.get("session_id")):
+            return False
+        manifest = self._manifest()
+        fields = ("host", "account", "workspace", "host_version")
+        if (manifest.get("session_rebind") is not True
+                or any(not binding.get(k) or manifest.get(k) != binding[k] for k in fields)):
+            return False
+        response = self._request("GET", "/rebind/target?id=" + urllib.parse.quote(target_id, safe=""),
+                                 require_switch=False)
+        if (not isinstance(response, dict) or response.get("error")
+                or any(response.get(k) != binding[k] for k in fields)):
+            return False
+        native = response.get("target_state_readback")
+        return (isinstance(native, dict) and native.get("confirmed") is True
+                and native.get("running") is False and native.get("session_id") == target_id)
 
     def worktree_idle(self, binding: dict[str, Any]) -> bool:
         if self._manifest_gaps():

@@ -18,7 +18,9 @@ class DraftApiTests(unittest.TestCase):
             "plan": {"codex": "验收", "antigravity": "实现"},
         }
         self.call = Mock()
-        handler = window.make_handler(None, False, shared=True, draft_call=self.call)
+        self.deployment_id = "DEP-SIX-PROD-test"
+        handler = window.make_handler(None, False, shared=True, draft_call=self.call,
+                                      deployment_id=self.deployment_id)
         self.server = window.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
@@ -104,3 +106,61 @@ class DraftApiTests(unittest.TestCase):
         self.call.return_value = {"ok": False, "code": "task_draft_not_found", "detail": "private"}
         status, payload, _ = self.request("GET", self.status_path, headers={"Origin": self.origin})
         self.assertEqual((status, json.loads(payload)), (404, {"ok": False, "code": "task_draft_not_found"}))
+
+    def test_chat_suggests_only_and_does_not_contact_coordinator(self):
+        cases = (
+            ("标题：修复看板\n范围：保留已填写草案。\nAntigravity：更新前端",
+             "修复看板", "保留已填写草案。", {"codex", "antigravity"}),
+            ("修复看板。保留已填写草案。", "修复看板", "修复看板。保留已填写草案。", {"codex"}),
+            ("整理接口说明。\n请让 OpenCode 核对参数", "整理接口说明",
+             "整理接口说明。\n请让 OpenCode 核对参数", {"codex", "opencode"}),
+        )
+        for message, title, scope, roles in cases:
+            status, payload, _ = self.request("POST", "/api/drafts/chat", body={"message": message},
+                                              headers=self.post_headers)
+            self.assertEqual(status, 200)
+            suggestion = json.loads(payload)
+            self.assertEqual(set(suggestion), {"ok", "title", "scope", "plan", "reply"})
+            self.assertEqual((suggestion["title"], suggestion["scope"], set(suggestion["plan"])),
+                             (title, scope, roles))
+        self.call.assert_not_called()
+
+    def test_chat_rejects_cross_origin_oversize_and_ambiguous_fields(self):
+        path = "/api/drafts/chat"
+        for expected, body, headers in (
+            (403, {"message": "hello"}, {"Content-Type": "application/json"}),
+            (403, {"message": "hello"}, {**self.post_headers, "Origin": "https://elsewhere.invalid"}),
+            (400, {"message": "hello", "plan": {}}, self.post_headers),
+            (400, b'{"message":"hello","message":"bye"}', self.post_headers),
+            (400, b'[["message","hello"]]', self.post_headers),
+            (400, {"message": "\u202ehello"}, self.post_headers),
+            (400, {"message": "a" * 2401}, self.post_headers),
+            (413, b"a" * 8193, self.post_headers),
+        ):
+            with self.subTest(status=expected, body=str(body)[:40]):
+                self.assertEqual(self.request("POST", path, body=body, headers=headers)[0], expected)
+        self.call.assert_not_called()
+
+    def test_diff_uses_only_public_task_role_and_read_only_pipe(self):
+        accepted = {"ok": True, "taskRef": "TASK-AABB1234", "role": "dsh", "truncated": False,
+                    "files": [{"path": "FILE-01.js", "status": "modified", "content": "redacted",
+                               "diff": "@@ -1 +1 @@\n-[redacted]\n+[redacted]\n"}]}
+        self.call.return_value = {**accepted, "workspace": "private"}
+        path = "/api/diff?task_ref=TASK-AABB1234&role=dsh"
+        headers = {"Sec-Fetch-Site": "same-origin"}
+        status, payload, _ = self.request("GET", path, headers=headers)
+        self.assertEqual((status, json.loads(payload)), (200, accepted))
+        self.call.assert_called_once_with("board_diff", deployment_id=self.deployment_id,
+                                          task_ref="TASK-AABB1234", role="dsh")
+        self.call.reset_mock()
+        for route in (path + "&path=../private", path.replace("TASK-AABB1234", "%2F%2E%2E"),
+                      path.replace("&role=dsh", "&role=codex"),
+                      "/api/diff?role=dsh&role=opencode"):
+            self.assertEqual(self.request("GET", route, headers=headers)[0], 400)
+        self.assertEqual(self.request("GET", path)[0], 403)
+        self.call.assert_not_called()
+        self.call.return_value = {**accepted, "files": [{"path": "window/../../private", "diff": ""}]}
+        self.assertEqual(self.request("GET", path, headers=headers)[0], 503)
+        self.call.return_value = {"ok": False, "code": "board_diff_not_ready", "detail": "private"}
+        status, payload, _ = self.request("GET", path, headers=headers)
+        self.assertEqual((status, json.loads(payload)), (404, {"ok": False, "code": "diff_unavailable"}))

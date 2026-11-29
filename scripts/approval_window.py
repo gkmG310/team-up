@@ -295,6 +295,9 @@ def run_window(call, *, manual_binding=False) -> int:
                 feedback.set("审批结果未知")
                 return
         refresh()
+        if result.get("code") == "rebind_native_target_unverified":
+            feedback.set("当前无法核验目标会话空闲，请核对宿主后重试批准")
+            return
         feedback.set({"approved": "已批准，等待该次调用领取凭证",
                       "issued": "该次调用已领取凭证", "rejected": "本次已拒绝",
                       "committed": ("已完成会话换绑" if card.get("rebind") else "已建单并确认计划"
@@ -384,13 +387,43 @@ def run_window(call, *, manual_binding=False) -> int:
 
         binding_controls = ttk.LabelFrame(frame, text="绑定手动端")
         binding_controls.pack(fill=tk.X, before=actions)
-        rebind_controls = ttk.LabelFrame(frame, text="更换手动会话")
+        rebind_controls = ttk.LabelFrame(frame, text="更换会话")
         rebind_controls.pack(fill=tk.X, before=actions)
         for role, name in (("kimiwork", "Kimi Work"), ("kimicode", "Kimi Code"), ("antigravity", "Antigravity")):
             ttk.Button(binding_controls, text=name,
                        command=lambda r=role, n=name: issue_binding_challenge(r, n)).pack(side=tk.LEFT)
             ttk.Button(rebind_controls, text=name,
                        command=lambda r=role, n=name: issue_binding_challenge(r, n, rebind=True)).pack(side=tk.LEFT)
+
+        def request_native_rebind(role, name):
+            mouse.cancel()
+            entries.selection_clear(0, tk.END)
+            session = native_target.get().strip()
+            if not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", session):
+                feedback.set("请输入有效的会话 ID")
+                return
+            try:
+                reply = call("rebind_session", role=role, target_id=session)
+                if reply.get("ok") and reply.get("state") == "challenged":
+                    feedback.set(f"等待 {name} 核对空闲会话")
+                elif reply.get("ok") and reply.get("state") == "pending":
+                    feedback.set(f"{name} 已核对，等待批准")
+                else:
+                    reason = {"rebind_write_locked": "仍有未确认停写的尝试",
+                              "rebind_active_attempt": "请先完成或安全取消在途任务",
+                              "rebind_native_target_unverified": "无法核对工作区内的空闲会话",
+                              "rebind_in_progress": "已有未过期的换绑请求"}.get(reply.get("code"), "无法发起换绑")
+                    feedback.set(f"{name} · {reason}")
+            except (OSError, ValueError, TypeError, AttributeError):
+                feedback.set("无法验证或连接协调器")
+            show()
+
+        ttk.Label(rebind_controls, text="会话 ID").pack(side=tk.LEFT, padx=(8, 2))
+        native_target = ttk.Entry(rebind_controls, width=24)
+        native_target.pack(side=tk.LEFT)
+        for role, name in (("dsh", "DSH"), ("opencode", "OpenCode")):
+            ttk.Button(rebind_controls, text=name,
+                       command=lambda r=role, n=name: request_native_rebind(r, n)).pack(side=tk.LEFT)
         copy = ttk.Button(actions, text="复制参数", command=copy_challenge, state=tk.DISABLED)
         copy.pack(side=tk.RIGHT)
 

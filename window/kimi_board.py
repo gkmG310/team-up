@@ -1,7 +1,7 @@
 """Kimi R2 只读进度窗的 DSH 适配入口。
 
 同一后端投影 → `kimi_contract.to_kimi_2_2` → Kimi R2 窗口。
-共享工作台只允许本机同源的草案提交和状态查询。审批留在 High IL 窗。
+共享工作台提供本机同源的草案建议、草案提交、状态查询和封存差异。审批留在 High IL 窗。
 其余模式使用只读后端快照或本机合成服务。
 """
 from __future__ import annotations
@@ -10,12 +10,15 @@ import argparse
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl
 
 WINDOW_DIR = Path(__file__).resolve().parent
 sys.path[:0] = [str(WINDOW_DIR.parent / "src"), str(WINDOW_DIR), str(WINDOW_DIR.parent / "scripts")]
@@ -36,6 +39,18 @@ SHARED_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 
 WORKBENCH_CSP = SHARED_CSP.replace("connect-src 'none'", "connect-src 'self'")
 DRAFT_STATUS_PATH = "/api/drafts/status"
 DRAFT_PROPOSE_PATH = "/api/drafts/propose"
+DRAFT_CHAT_PATH = "/api/drafts/chat"
+DIFF_PATH = "/api/diff"
+MAX_DRAFT_CHAT_BYTES = 8192
+MAX_DRAFT_CHAT_CHARS = 2400
+_DRAFT_LABELS = {"标题": "title", "目标": "title", "范围": "scope", "目标与范围": "scope",
+                 **{role: role for role in SHARED_ROLE_NAMES},
+                 **{name.lower(): role for role, name in SHARED_ROLE_NAMES.items()}}
+_DRAFT_ASSIGNMENT = re.compile(
+    r"(?:请)?(?:让|由|安排)\s*(" + "|".join(re.escape(label) for label in _DRAFT_LABELS
+                                          if _DRAFT_LABELS[label] in SHARED_ROLE_NAMES)
+    + r")(?![a-z0-9_-])\s*(?:负责|来)?\s*(\S.*)", re.I,
+)
 DRAFT_STATES = {"pending", "expired", "rejected", "committed"}
 DRAFT_ERRORS = {
     "bad_task_draft": 400,
@@ -70,6 +85,40 @@ SHARED_STATUS_JS = """
 _DEMO_CACHE: dict[str, Any] | None = None
 
 
+def _draft_suggestion(raw: bytes) -> dict[str, Any]:
+    fields = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=tuple)
+    if (not isinstance(fields, tuple) or len(fields) != 1 or fields[0][0] != "message"
+            or not isinstance(fields[0][1], str)):
+        raise ValueError("invalid draft message")
+    message = fields[0][1].replace("\r\n", "\n")
+    if (not message.strip() or len(message) > MAX_DRAFT_CHAT_CHARS
+            or any(unicodedata.category(ch).startswith("C") and ch != "\n" for ch in message)):
+        raise ValueError("invalid draft message")
+
+    entries: dict[str, list[str]] = {"scope": []}
+    current = "scope"
+    for line in message.splitlines():
+        labelled = re.fullmatch(r"\s*([^:：]{1,16})[:：]\s*(.*)", line)
+        field = _DRAFT_LABELS.get(labelled[1].strip().lower()) if labelled else None
+        if field:
+            current, line = field, labelled[2]
+        elif assignment := _DRAFT_ASSIGNMENT.fullmatch(line.strip()):
+            role = _DRAFT_LABELS[assignment[1].lower()]
+            entries.setdefault(role, []).append(assignment[2])
+            current = "scope"
+        if line.strip():
+            entries.setdefault(current, []).append(line.strip())
+        if current == "title":
+            current = "scope"
+    scope = "\n".join(entries["scope"]) or message.strip()
+    title = entries.get("title", [scope.splitlines()[0]])[0]
+    title = re.split(r"[。！？!?]", title, maxsplit=1)[0].strip() or title
+    plan = {role: "\n".join(entries[role])[:1200] for role in SHARED_ROLE_NAMES if role in entries}
+    plan.setdefault("codex", "汇总已交回的成果和验收证据。")
+    reply = "已整理到草案。请核对范围和分工。" if len(plan) > 1 else "已整理目标和范围。请选一个执行端并填写分工。"
+    return {"ok": True, "title": title[:160], "scope": scope, "plan": plan, "reply": reply}
+
+
 def _demo_snapshot() -> dict[str, Any]:
     global _DEMO_CACHE
     if _DEMO_CACHE is not None:
@@ -96,7 +145,7 @@ def _demo_snapshot() -> dict[str, Any]:
 
 
 def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *,
-                 shared: bool = False, draft_call=None):
+                 shared: bool = False, draft_call=None, deployment_id=""):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -125,6 +174,17 @@ def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *,
 
         def _draft_error(self, status, code):
             self._draft_json(status, {"ok": False, "code": code})
+
+        def _reject_post(self, status, code):
+            self._draft_error(status, code)
+            # Let the browser receive the error even when Windows would otherwise
+            # reset a connection closed with unread request bytes.
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                self.connection.settimeout(0.10)
+                self.rfile.read1(MAX_TASK_DRAFT_BYTES)
+            except OSError:
+                pass
 
         def _local_host(self):
             return (self.client_address[0] == "127.0.0.1"
@@ -186,24 +246,25 @@ def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *,
             if not shared or draft_call is None:
                 self.send_error(501)
                 return
-            if self.path != DRAFT_PROPOSE_PATH:
-                self._draft_error(404, "not_found")
+            if self.path not in (DRAFT_PROPOSE_PATH, DRAFT_CHAT_PATH):
+                self._reject_post(404, "not_found")
                 return
             if not self._draft_origin():
-                self._draft_error(403, "draft_origin_denied")
+                self._reject_post(403, "draft_origin_denied")
                 return
             types = self.headers.get_all("Content-Type", [])
             if len(types) != 1 or self.headers.get_content_type() != "application/json":
-                self._draft_error(415, "draft_json_required")
+                self._reject_post(415, "draft_json_required")
                 return
             lengths = self.headers.get_all("Content-Length", [])
             if (self.headers.get_all("Transfer-Encoding") is not None
                     or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,5}", lengths[0])):
-                self._draft_error(400, "bad_task_draft")
+                self._reject_post(400, "bad_task_draft")
                 return
             size = int(lengths[0])
-            if size > MAX_TASK_DRAFT_BYTES:
-                self._draft_error(413, "draft_too_large")
+            chat = self.path == DRAFT_CHAT_PATH
+            if size > (MAX_DRAFT_CHAT_BYTES if chat else MAX_TASK_DRAFT_BYTES):
+                self._reject_post(413, "draft_too_large")
                 return
             self.connection.settimeout(SHARED_PIPE_TIMEOUT_SECONDS)
             try:
@@ -215,14 +276,63 @@ def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *,
                 self._draft_error(400, "bad_task_draft")
                 return
             try:
-                result = submit_task_draft(draft_call, raw)
+                result = _draft_suggestion(raw) if chat else submit_task_draft(draft_call, raw)
             except (ValueError, RecursionError):
                 self._draft_error(400, "bad_task_draft")
                 return
             except (OSError, RuntimeError):
                 self._draft_error(503, "draft_unavailable")
                 return
-            self._draft_result(result, submit=True)
+            if chat:
+                self._draft_json(200, result)
+            else:
+                self._draft_result(result, submit=True)
+
+        def _diff(self, query):
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "diff_origin_denied")
+                return
+            try:
+                if len(query) > 128:
+                    raise ValueError("invalid diff query")
+                pairs = parse_qsl(query, strict_parsing=True, max_num_fields=2)
+                values = dict(pairs)
+                if (len(pairs) != 2 or set(values) != {"task_ref", "role"}
+                        or not re.fullmatch(r"TASK-[0-9A-F]{8}", values["task_ref"])
+                        or values["role"] not in SHARED_ROLE_NAMES.keys() - {"codex"}):
+                    raise ValueError("invalid diff query")
+            except ValueError:
+                self._draft_error(400, "bad_diff_query")
+                return
+            try:
+                result = draft_call("board_diff", deployment_id=deployment_id, **values)
+            except (OSError, ValueError, RuntimeError):
+                self._draft_error(503, "diff_unavailable")
+                return
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                code = result.get("code") if isinstance(result, dict) else None
+                self._draft_error(404 if code == "board_diff_not_ready" else 503, "diff_unavailable")
+                return
+            files = result.get("files")
+            if (result.get("taskRef") != values["task_ref"] or result.get("role") != values["role"]
+                    or not isinstance(result.get("truncated"), bool) or not isinstance(files, list)
+                    or len(files) > 16 or any(
+                        not isinstance(item, dict)
+                        or not isinstance(item.get("path"), str)
+                        or not re.fullmatch(r"[A-Za-z0-9_./-]{1,64}", item["path"])
+                        or any(part in {"", ".", ".."} for part in item["path"].split("/"))
+                        or not isinstance(item.get("diff"), str) or len(item["diff"]) > 49152
+                        or not re.fullmatch(r"[\x20-\x7e\n]*", item["diff"])
+                        or item.get("status") not in ("added", "modified", "deleted")
+                        or item.get("content") not in ("redacted", "omitted")
+                        for item in files)
+                    or sum(len(item["path"]) + len(item["diff"]) for item in files) > 49152):
+                self._draft_error(503, "diff_unavailable")
+                return
+            self._draft_json(200, {"ok": True, "taskRef": values["task_ref"], "role": values["role"],
+                                   "truncated": result["truncated"],
+                                   "files": [{key: item[key] for key in ("path", "status", "content", "diff")}
+                                             for item in files]})
 
         def do_GET(self) -> None:  # noqa: N802
             if shared and not self._local_host():
@@ -231,6 +341,9 @@ def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *,
             path, _, query = self.path.partition("?")
             if path == DRAFT_STATUS_PATH and shared and draft_call is not None:
                 self._draft_status(query)
+                return
+            if path == DIFF_PATH and shared and draft_call is not None:
+                self._diff(query)
                 return
             if path in ("/", "/index.html"):
                 page = (VENDOR / "index.html").read_bytes()
@@ -381,7 +494,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(exc))
     else:
         state = None if args.demo else WindowState(args.board_url, args.token, args.task, 2, contract="2.2")
-    handler = make_handler(state, args.demo, shared=shared, draft_call=draft_call)
+    handler = make_handler(state, args.demo, shared=shared, draft_call=draft_call,
+                           deployment_id=channel[0]["deployment_id"] if shared else "")
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
     server.daemon_threads = True
     if args.detach_console and shared and os.name == "nt":

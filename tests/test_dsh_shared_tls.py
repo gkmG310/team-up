@@ -1,5 +1,6 @@
 """Connection-level TLS checks use only temporary local test certificates."""
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -37,6 +38,81 @@ class DshLiveBindingProbeTest(unittest.TestCase):
             self.assertEqual(adapter.probe_live_health(binding), [])
             adapter.require_tls = False
             self.assertTrue(adapter.probe_live_health(binding))
+
+    def test_rebind_probe_requires_exact_pinned_native_idle_target(self):
+        adapter = HostBridgeAdapter("dsh", Path("."), require_tls=True)
+        binding = {"host": "dsh-desktop", "account": "fixture", "workspace": "workspace",
+                   "session_id": "first", "host_version": "0.2.2-rc.5", "generation": "1"}
+        manifest = {**binding, "session_rebind": True}
+        answer = {**binding, "target_state_readback": {"confirmed": True, "running": False,
+                                                       "session_id": "second"}}
+        with mock.patch.object(adapter, "_manifest_gaps", return_value=[]), \
+             mock.patch.object(adapter, "_manifest", return_value=manifest), \
+             mock.patch.object(adapter, "_request", return_value=answer) as request:
+            for target in ("first", "../malformed", ""):
+                self.assertFalse(adapter.probe_rebind_candidate(binding, target))
+            request.assert_not_called()
+            self.assertTrue(adapter.probe_rebind_candidate(binding, "second"))
+            request.assert_called_once_with("GET", "/rebind/target?id=second", require_switch=False)
+            for native in ({"confirmed": True, "running": True, "session_id": "second"},
+                           {"confirmed": False, "running": False, "session_id": "second"},
+                           {"confirmed": True, "running": False, "session_id": "substituted"}):
+                answer["target_state_readback"] = native
+                self.assertFalse(adapter.probe_rebind_candidate(binding, "second"))
+            manifest["session_rebind"] = False
+            self.assertFalse(adapter.probe_rebind_candidate(binding, "second"))
+
+    def test_guard_and_tls_bridge_remount_only_after_confirmed_generation(self):
+        connection = "DSH-" + "a" * 24
+        proof = "b" * 64
+        key = hashlib.sha256(proof.encode()).hexdigest().encode()
+        scope = b"teamup-dsh-rebind:2:second"
+        next_id = "DSH-" + hmac.new(connection.encode(), scope, hashlib.sha256).hexdigest()[:24]
+        next_proof = hmac.new(key, scope, hashlib.sha256).hexdigest()
+        source = f"""
+import assert from 'node:assert/strict';
+import {{ mountSharedLifecycle }} from './hosts/dsh/plugin/shared_lifecycle.js';
+const env = {{ TRISESSION_CONNECTION_ID: '{connection}', TRISESSION_CONNECTION_PROOF: '{proof}' }};
+const config = {{ guard: {{ targetSessionId: 'first', mcp: {{ env }} }},
+                 bridge: {{ session_id: 'first', session_rebind: true }} }};
+const first = {{ sessionId: 'first', generation: '1', connectionId: '{connection}' }};
+const next = {{ sessionId: 'second', generation: '2', connectionId: '{next_id}' }};
+let read, tick, onDispose;
+const effects = [];
+const ctx = {{
+  effect(fn) {{ onDispose = fn(); }},
+  plugin(kind, config) {{
+    effects.push(['mount', kind, config.targetSessionId ?? config.session_id,
+                  config.mcp?.env.TRISESSION_CONNECTION_PROOF ?? null]);
+    return {{ dispose: async () => effects.push(['dispose', kind]) }};
+  }}
+}};
+const original = globalThis.setInterval;
+globalThis.setInterval = fn => {{ tick = fn; return undefined; }};
+const drain = () => new Promise(resolve => setImmediate(resolve));
+try {{
+  await mountSharedLifecycle(ctx, config, 'guard', 'bridge', async () => read);
+  await drain();
+  assert.equal(effects.length, 0);
+  read = first; tick(); await drain();
+  assert.deepEqual(effects, [['mount','guard','first','{proof}'], ['mount','bridge','first',null]]);
+  read = {{ ...next, connectionId: first.connectionId }}; tick(); await drain();
+  assert.equal(effects.length, 2);
+  read = next; tick(); await drain();
+  assert.deepEqual(effects.slice(2), [['dispose','guard'], ['dispose','bridge'],
+    ['mount','guard','second','{next_proof}'], ['mount','bridge','second',null]]);
+  read = first; tick(); await drain();
+  assert.equal(effects.length, 6);
+  await onDispose();
+  assert.deepEqual(effects.slice(6), [['dispose','guard'], ['dispose','bridge']]);
+}} finally {{
+  globalThis.setInterval = original;
+}}
+"""
+        result = subprocess.run([os.environ.get("NODE_BINARY", "node"), "--input-type=module", "-"],
+                                cwd=Path(__file__).resolve().parents[1], input=source, text=True,
+                                capture_output=True, timeout=20, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 @unittest.skipUnless(OPENSSL.is_file(), "Git OpenSSL is unavailable")
@@ -184,20 +260,24 @@ class SharedDshTlsTest(unittest.TestCase):
         config = {"session_id": "synthetic-session", "host": "dsh-desktop", "account": "fixture",
                   "workspace": str(self.root), "host_version": "fixture", "port": port,
                   "state_file": str(self.root / "state.json"), "token_file": str(self.root / "bridge.token"),
-                  "tls_required": True, "tls_cert_file": str(self.root / "good.crt"),
+                  "tls_required": True, "session_rebind": True, "tls_cert_file": str(self.root / "good.crt"),
                   "tls_key_file": str(self.root / "good.key")}
         config_path = self.root / "node-config.json"
         config_path.write_text(json.dumps(config), encoding="utf-8")
         program = ("import {pathToFileURL} from 'node:url'; import {readFileSync} from 'node:fs'; "
                    "const m=await import(pathToFileURL(process.argv[1]).href); "
                    "const c=JSON.parse(readFileSync(process.argv[2],'utf8')); "
-                   "const s={id:c.session_id,header:{id:c.session_id,cwd:c.workspace}}, a={session:s}; "
-                   "m.apply({sessions:{get:()=>s},agents:{get:()=>a},sessionController:{state:async()=>({active:true,running:false})},"
+                   "const sessions = new Map(), agents = new Map(); "
+                   "for (const id of [c.session_id,'new-active','busy','other-workspace']) { "
+                   "const session={id,header:{id,cwd:id==='other-workspace' ? c.workspace+'/other' : c.workspace}};"
+                   "sessions.set(id,session); agents.set(id,{session}); } "
+                   "m.apply({sessions,agents,sessionController:{state:async({sessionId})=>"
+                   "({active:sessions.has(sessionId),running:sessionId==='busy',sessionId})},"
                    "effect:f=>f()},c);")
         proc = subprocess.Popen([shutil.which("node"), "--input-type=module", "-e", program,
                                  str(bridge_path), str(config_path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            bridge = self.config(port)
+            bridge = self.config(port, session_rebind=True, host_version="fixture")
             deadline = time.monotonic() + 5
             result = {}
             while time.monotonic() < deadline and proc.poll() is None:
@@ -207,8 +287,14 @@ class SharedDshTlsTest(unittest.TestCase):
                 time.sleep(.05)
             self.assertEqual(result.get("session_id"), "synthetic-session", result)
             self.assertEqual(result.get("target_state_readback"), {"confirmed": True, "running": False, "session_id": "synthetic-session"})
+            binding = {**config, "generation": "1"}
+            self.assertTrue(bridge.probe_rebind_candidate(binding, "new-active"))
+            for wrong in ("wrong", "busy", "other-workspace"):
+                self.assertFalse(bridge.probe_rebind_candidate(binding, wrong))
+            self.assertEqual(bridge._request("GET", "/health", require_switch=False)["session_id"], "synthetic-session")
             (self.root / "bridge.token").write_text("wrong-synthetic-token", encoding="ascii")
             self.assertEqual(bridge._request("GET", "/health", require_switch=False)["error"], "http_401")
+            self.assertFalse(bridge.probe_rebind_candidate(binding, "new-active"))
         finally:
             proc.terminate()
             proc.communicate(timeout=5)

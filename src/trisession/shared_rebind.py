@@ -1,4 +1,4 @@
-"""High-confirmed, one-use manual session replacement."""
+"""High-confirmed, one-use native and manual session replacement."""
 from __future__ import annotations
 
 import hashlib
@@ -12,8 +12,11 @@ from .core import DomainError, EXIT_BLOCKED, canonical, canonical_identity, dige
 from .shared_task_start import MANUAL_ROLES
 
 TIMEOUT = 600
+OPENCODE_OBSERVATION_TTL = 10
 SESSION = re.compile(r"[A-Za-z0-9._:-]{1,256}")
 REQUEST = re.compile(r"rebind-[a-f0-9]{32}")
+NATIVE_ROLES = ("dsh", "opencode")
+ROLES = (*MANUAL_ROLES, *NATIVE_ROLES)
 
 
 def _denied(code="rebind_scope_denied"):
@@ -25,7 +28,10 @@ def _session_sha(session):
 
 
 def _configured_sha(deployment, role):
-    return (deployment.get(role + "_manual") or {}).get("session_sha256")
+    if role == "dsh":
+        return deployment.get("dsh_session_sha256")
+    key = "opencode_pilot" if role == "opencode" else role + "_manual"
+    return (deployment.get(key) or {}).get("session_sha256")
 
 
 def _table(conn):
@@ -34,8 +40,8 @@ def _table(conn):
 
 def committed(conn, deployment, role, binding):
     """Return the protected authority for an effective session and generation."""
-    if (deployment.get("production_mode") is not True or role not in MANUAL_ROLES
-            or not binding or not _table(conn)):
+    if (deployment.get("production_mode") is not True or role not in ROLES
+            or not binding or not str(binding.get("generation") or "").isdigit() or not _table(conn)):
         return None
     row = conn.execute(
         "SELECT request_id FROM shared_session_rebinds WHERE state='committed' AND role=? "
@@ -78,17 +84,31 @@ def _unlocked(service, role):
 
 
 def issue(service, deployment, request, desktop_session):
-    if set(request) != {"op", "role"} or not isinstance(request["role"], str):
+    role = request.get("role")
+    native = role in NATIVE_ROLES
+    keys = {"op", "role", "target_id"} if native else {"op", "role"}
+    if not isinstance(role, str):
         raise _denied("rebind_bad_request")
-    role = request["role"]
-    if role not in MANUAL_ROLES or service._manual_runtime_for(role) is None:
+    if role not in ROLES or (role == "opencode" and not service._opencode_enabled()) or (
+            role == "dsh" and not _configured_sha(deployment, role)) or (
+            not native and service._manual_runtime_for(role) is None):
         raise _denied("rebind_endpoint_unavailable")
+    if set(request) != keys:
+        raise _denied("rebind_bad_request")
+    target = request.get("target_id")
+    if native and (not isinstance(target, str) or not SESSION.fullmatch(target)):
+        raise _denied("rebind_bad_request")
     binding = service.binding(role)
     if (not binding or binding["revoked_at"] or not binding.get("generation")
             or not effective_session_sha(service, deployment, role, binding)):
         raise _denied()
     _unlocked(service, role)
-    request_id, challenge = "rebind-" + secrets.token_hex(16), secrets.token_hex(32)
+    request_id = "rebind-" + secrets.token_hex(16)
+    challenge = request_id if native else secrets.token_hex(32)
+    if native and target == binding["session_id"]:
+        raise _denied("rebind_proof_invalid")
+    if role == "dsh":
+        _probe_dsh(service, binding, target)
     now = time.time()
     expires_at = now + TIMEOUT
     with service.store.connect() as conn:
@@ -104,13 +124,24 @@ def issue(service, deployment, request, desktop_session):
                         "AND desktop_session=? AND state IN ('challenged','pending')",
                         (role, now, desktop_session)).fetchone():
             raise _denied("rebind_in_progress")
-        conn.execute("INSERT INTO shared_session_rebinds VALUES (?,?,?,?,?,?,?,?,?,?,'challenged',NULL,NULL)", (
+        conn.execute("INSERT INTO shared_session_rebinds VALUES (?,?,?,?,?,?,?,?,?,?,'challenged',?,NULL)", (
             request_id, role, deployment["deployment_id"], deployment["ledger_instance_id"],
             _configured_sha(deployment, role), binding["generation"], binding["session_id"],
-            _session_sha(challenge), desktop_session, expires_at))
+            _session_sha(challenge), desktop_session, expires_at, target))
         conn.execute("COMMIT")
-    return {"ok": True, "state": "challenged", "requestId": request_id, "role": role,
-            "challenge": challenge, "expiresAt": expires_at}
+    response = {"ok": True, "state": "challenged", "requestId": request_id, "role": role, "expiresAt": expires_at}
+    if role == "dsh":
+        capture(service, deployment, role, target, challenge, desktop_session, native=True)
+        response["state"] = "pending"
+    if not native:
+        response["challenge"] = challenge
+    return response
+
+
+def _probe_dsh(service, binding, target):
+    probe = getattr(service.adapters._get("dsh", "dsh"), "probe_rebind_candidate", None)
+    if not probe or probe(binding, target) is not True:
+        raise _denied("rebind_native_target_unverified")
 
 
 def _matches(row, deployment, role, desktop_session, binding):
@@ -122,10 +153,32 @@ def _matches(row, deployment, role, desktop_session, binding):
             and row["generation"] == binding["generation"] and row["prior_id"] == binding["session_id"])
 
 
-def capture(service, deployment, role, session, challenge, desktop_session):
+def native_candidate(service, deployment, binding, desktop_session):
+    with service.store.connect() as conn:
+        row = (conn.execute("SELECT * FROM shared_session_rebinds WHERE role='opencode' AND desktop_session=? "
+                            "AND state IN ('challenged','pending') AND expires_at>? ORDER BY expires_at DESC LIMIT 1",
+                            (desktop_session, time.time())).fetchone() if _table(conn) else None)
+    if _matches(row, deployment, "opencode", desktop_session, binding):
+        return {"requestId": row["request_id"], "sessionId": row["target_id"], "state": row["state"]}
+    return None
+
+
+def observe_opencode(service, deployment, binding, candidate, request, desktop_session):
+    target, request_id = request["session_id"], request["request_id"]
+    if not candidate or candidate["requestId"] != request_id or candidate["sessionId"] != target:
+        raise _denied("rebind_proof_invalid")
+    if candidate["state"] == "challenged":
+        capture(service, deployment, "opencode", target, request_id, desktop_session, native=True)
+    service._opencode_rebind_observation = (request_id, target, binding["generation"], desktop_session, time.monotonic())
+    return {"ok": True, "status": "pending_high_approval", "requestId": request_id}
+
+
+def capture(service, deployment, role, session, challenge, desktop_session, *, native=False):
     """Consume the new session's challenge without changing the live binding."""
-    if (role not in MANUAL_ROLES or not isinstance(session, str) or not SESSION.fullmatch(session)
-            or not isinstance(challenge, str) or not re.fullmatch(r"[a-f0-9]{64}", challenge)):
+    if (role not in (NATIVE_ROLES if native else MANUAL_ROLES)
+            or not isinstance(session, str) or not SESSION.fullmatch(session)
+            or not isinstance(challenge, str)
+            or not (REQUEST.fullmatch(challenge) if native else re.fullmatch(r"[a-f0-9]{64}", challenge))):
         raise _denied("rebind_proof_invalid")
     _unlocked(service, role)
     binding = service.binding(role)
@@ -141,6 +194,7 @@ def capture(service, deployment, role, session, challenge, desktop_session):
                             (_session_sha(challenge),)).fetchone() if _table(conn) else None)
         if (not _matches(row, deployment, role, desktop_session, binding)
                 or row["state"] != "challenged" or row["expires_at"] <= time.time()
+                or (native and (row["request_id"] != challenge or row["target_id"] != session))
                 or conn.execute("SELECT 1 FROM shared_session_rebinds WHERE role=? AND state='committed' "
                                 "AND (prior_id=? OR target_id=?)", (role, session, session)).fetchone()
                 or conn.execute("SELECT 1 FROM attempts WHERE target_host=? AND target_session_id=?",
@@ -218,8 +272,26 @@ def decide(service, deployment, request, caller):
     evidence = {"method": "protected-session-rebind", "checked_at": utcnow(), "host_version": binding["host_version"],
                 "host": binding["host"], "session_id": row["target_id"]}
 
+    def check_opencode_observation():
+        if role != "opencode":
+            return
+        observation = getattr(service, "_opencode_rebind_observation", None)
+        if (not observation or observation[:4] != (request_id, row["target_id"], row["generation"], caller.session_id)
+                or not 0 <= time.monotonic() - observation[4] < OPENCODE_OBSERVATION_TTL):
+            raise _denied("rebind_native_target_unverified")
+
+    guard = rotate = None
+    if role in NATIVE_ROLES:
+        from .native_rebind import prepare_connection_rotation
+
+        if role == "dsh":
+            _probe_dsh(service, binding, row["target_id"])
+        check_opencode_observation()
+        guard, rotate = prepare_connection_rotation(service, role, caller, row["target_id"], card["rebind"]["newGeneration"])
+
     def commit(conn):
         # The binding event and consumed High card must be committed together.
+        check_opencode_observation()
         updated = conn.execute("SELECT session_id,generation,verified FROM bindings WHERE role=?", (role,)).fetchone()
         if (not updated or tuple(updated) != (row["target_id"], card["rebind"]["newGeneration"], "1")
                 or service._current_desktop_session() != caller.session_id
@@ -227,11 +299,13 @@ def decide(service, deployment, request, caller):
                                 "AND state='pending' AND expires_at>? AND card_json=?",
                                 (request_id, time.time(), row["card_json"])).rowcount != 1):
             raise _denied()
+        if rotate is not None:
+            rotate(conn)
 
     service._shared_setup_active = True
     service.set_operation_grant(grant)
     try:
-        with service._with_proof_consumer(commit):
+        with service._with_proof_consumer(commit, state_guard=guard):
             service.bind(role=role, harness=binding["harness"], host=binding["host"], session_id=row["target_id"],
                          account=binding["account"], workspace=binding["workspace"], host_version=binding["host_version"],
                          transport=binding["transport"], evidence=evidence, verified=True,

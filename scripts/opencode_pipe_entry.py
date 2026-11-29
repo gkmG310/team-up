@@ -25,7 +25,7 @@ allowed = {
     "claim_mcp_task", "submit_mcp_result",
 }
 if shared:
-    allowed.add("send_mcp_message")
+    allowed.update(("send_mcp_message", "opencode_binding", "opencode_rebind"))
 if not isinstance(request, dict) or request.get("op") not in allowed:
     raise SystemExit("OpenCode operation not allowed")
 result = call_admin_pipe(

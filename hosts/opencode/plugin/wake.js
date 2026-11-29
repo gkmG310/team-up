@@ -106,6 +106,26 @@ export async function startWakeBridge(ctx, options, verifyTarget, signal, pipe, 
   const sameBinding = (value) => Object.entries(identity).every(([key, expected]) => value?.[key] === expected)
   const wakeRpc = (op, payload) => pipe(op, { session_id: identity.session_id,
     host_version: options.hostVersion, ...payload }, signal)
+  let nextBindingRead = 0
+  async function refreshBinding() {
+    if (options.sessionRebind !== true || Date.now() < nextBindingRead) return
+    nextBindingRead = Date.now() + 2000
+    const query = (op, payload) => pipe.installed(op, { host_version: options.hostVersion, ...payload }, signal)
+    const current = await query('opencode_binding', {})
+    if (!current.ok) return
+    if (current.sessionId !== identity.session_id) {
+      pipe.adopt(current)
+      active.clear()
+      identity.session_id = options.targetSessionId = current.sessionId
+    }
+    const candidate = current.candidate
+    if (!candidate || !await verifyTarget(candidate.sessionId)) return
+    const limit = AbortSignal.any([signal, AbortSignal.timeout(700)])
+    await ctx.session.wait({ sessionID: candidate.sessionId }, { signal: limit })
+    if (!limit.aborted && await verifyTarget(candidate.sessionId)) {
+      await query('opencode_rebind', { request_id: candidate.requestId, session_id: candidate.sessionId })
+    }
+  }
   async function journal(operation, values) {
     const env = {
       PYTHONPATH: fileURLToPath(new URL('../../../src', import.meta.url)),
@@ -209,6 +229,7 @@ export async function startWakeBridge(ctx, options, verifyTarget, signal, pipe, 
     const worker = async () => {
       while (!signal.aborted) {
         try {
+          if (observing) await refreshBinding()
           for (const job of active.values()) {
             if (job.proof && (job.confirmations ?? 0) < 3) {
               job.confirmations = (job.confirmations ?? 0) + 1

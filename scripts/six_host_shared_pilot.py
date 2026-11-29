@@ -342,7 +342,7 @@ def make_policy(root: Path, tag: str, *, service_sid: str, signer_sid: str,
         "allowed_admin_sids": ["S-1-5-18"], "allowed_mcp_client_sids": [desktop_sid],
         "approval_client_sid": desktop_sid, "approval_desktop_mode": "same_desktop_high",
         "dsh_medium_client_sid": desktop_sid,
-        **({"production_mode": True, "production_task_preauth": True} if production
+        **({"production_mode": True, "production_task_preauth": True, "dsh_session_sha256": _DSH_SESSION_SHA} if production
            else {"dsh_windows_session_id": desktop_session}),
         "coordinator_pipe": "\\\\.\\pipe\\teamup-r9-six-" + tag, "pipe_io_timeout_sec": 5,
         "shared_ledger_test": True, "shared_targets_sha256": targets_sha256,
@@ -374,6 +374,7 @@ def make_bootstrap_policy(shared: dict, *, elevated_desktop_sid: str) -> dict:
     bootstrap = copy.deepcopy(shared)
     bootstrap["shared_ledger_test"] = False
     bootstrap.pop("production_task_preauth", None)
+    bootstrap.pop("dsh_session_sha256", None)
     bootstrap["allowed_admin_sids"] = [elevated_desktop_sid]
     bootstrap["allowed_mcp_client_sids"] = []
     for field in ("approval_client_sid", "dsh_medium_client_sid", "dsh_windows_session_id",
@@ -1186,6 +1187,7 @@ def make_dsh_client_config(shared: dict, endpoint: dict, credential: dict, *, ro
                        "allow_real_delivery": True, "token_file": str(runtime / "bridge.token"),
                        "tls_required": True, "tls_cert_file": str(runtime / "dsh-bridge.crt"),
                        "tls_key_file": str(runtime / "dsh-bridge.key"),
+                       **({"session_rebind": True} if shared.get("production_mode") is True else {}),
                        "state_file": str(runtime / "bridge-state" / "ledger.json")}}
 
 
@@ -1205,7 +1207,9 @@ def make_dsh_bridge_material(shared: dict, endpoint: dict, credential: dict, *, 
         # The coordinator independently loads its authoritative private record.
         "public_endpoint": {key: copy.deepcopy(endpoint[key]) for key in
                             ("endpointId", "hostType", "sessionKey", "sessionId", "host", "account", "workspace", "roots")},
-        "private_bridge": {key: bridge[key] for key in ("host", "account", "workspace", "session_id", "host_version")}
+        "private_bridge": {key: bridge[key] for key in
+                           ("host", "account", "workspace", "session_id", "host_version", "session_rebind")
+                           if key in bridge}
         | {"base_url": f"https://127.0.0.1:{port}", "token_file": "dsh-bridge.token",
            "tls_cert_file": "dsh-bridge.crt", "expected_cert_sha256": cert_sha256,
            "capabilities": ["deliver", "readback", "stop"]},
@@ -1229,6 +1233,7 @@ def make_opencode_client_config(shared: dict, endpoint: dict, target: dict, *, r
     client = public / "client"
     return {"plugins": [{"package": str(client / "hosts" / "opencode" / "plugin"), "options": {
         "enabled": True, "source": "real", "sharedLedgerPilot": True, "hostVersion": "2.4.2",
+        "sessionRebind": shared.get("production_mode") is True,
         "targetSessionId": endpoint["sessionId"], "targetProjectId": target["projectId"],
         "targetDirectory": endpoint["workspace"], "pythonExe": str(client / "runtime" / "python.exe"),
         "stateDir": str(public), "configDir": str(public), "connectionFile": str(public / "opencode-connection.json"),
@@ -1307,8 +1312,9 @@ def make_dsh_shared_plugin(*, tag: str, config_path: Path, install: Path) -> byt
                                        'public' / 'dsh-shared-config.json' for kind in ('Test', 'Prod'))):
         raise ValueError('DSH shared plugin paths are invalid')
     name = 'trisession-dsh-shared-' + tag
-    wrapper = ("import { existsSync, readFileSync } from 'node:fs'\nimport * as guard from './guard.js'\n"
+    wrapper = ("import { readFileSync } from 'node:fs'\nimport * as guard from './guard.js'\n"
                "import * as bridge from './bridge.js'\n"
+               "import { mountSharedLifecycle } from './shared_lifecycle.js'\n"
                f"export const name = '{name}'\n"
                "export const inject = ['tools','sessionController','sessions','agents']\n"
                "export async function apply(ctx, options) {\n"
@@ -1316,28 +1322,12 @@ def make_dsh_shared_plugin(*, tag: str, config_path: Path, install: Path) -> byt
                "  if (!c.guard?.targetSessionId || c.guard.targetSessionId!==c.bridge?.session_id || "
                "c.guard.approvalPilot!==true || c.guard.sharedLedgerPilot!==true || "
                "c.bridge.allow_real_delivery!==true || c.bridge.tls_required!==true) throw new Error('shared_config_invalid')\n"
-               "  const stopped = () => Boolean(c.bridge.lifecycle_stop_file) &&\n"
-               "    (Date.now() >= c.bridge.lifecycle_expires_at || existsSync(c.bridge.lifecycle_stop_file))\n"
-               "  if (stopped()) throw new Error('shared_pilot_stopped')\n"
-               "  const guardHandle = ctx.plugin(guard, c.guard)\n"
-               "  let bridgeHandle\n"
-               "  try { await guardHandle; bridgeHandle = ctx.plugin(bridge, c.bridge); await bridgeHandle }\n"
-               "  catch (error) { await guardHandle.dispose(); throw error }\n"
-               "  if (!c.bridge.lifecycle_stop_file) return\n"
-               "  ctx.effect(() => {\n"
-               "    const timer = setInterval(() => {\n"
-               "      if (!stopped()) return\n"
-               "      clearInterval(timer)\n"
-               "      void (async () => {\n"
-               "        try { await guardHandle.dispose() } finally { await bridgeHandle.dispose() }\n"
-               "      })().catch(() => {})\n"
-               "    }, 250)\n"
-               "    return () => clearInterval(timer)\n"
-               "  })\n"
+               "  await mountSharedLifecycle(ctx, c, guard, bridge)\n"
                "}\n")
     meta = {'name': '@local/' + name, 'version': '0.1.0', 'private': True, 'type': 'module',
             'exports': {'.': './index.js'}, 'main': 'index.js',
-            'files': ['index.js', 'guard.js', 'bridge.js', 'approval_client.js', 'cordis.patch.yml'],
+            'files': ['index.js', 'guard.js', 'bridge.js', 'approval_client.js', 'shared_lifecycle.js',
+                      'cordis.patch.yml'],
             'peerDependencies': {'@deepseek-ai/cordis': '~4.1.0', '@deepseek-ai/dsh-mcp-client': '0.2.2-rc.5',
                                  '@deepseek-ai/dsh-tools': '0.2.2-rc.5'},
             'dsh': {'bundle': {'patch': './cordis.patch.yml'}}}
@@ -1347,6 +1337,7 @@ def make_dsh_shared_plugin(*, tag: str, config_path: Path, install: Path) -> byt
              'cordis.patch.yml': patch.encode(),
              'guard.js': (install / 'hosts/dsh/plugin/index.js').read_bytes(),
              'approval_client.js': (install / 'hosts/dsh/plugin/approval_client.js').read_bytes(),
+             'shared_lifecycle.js': (install / 'hosts/dsh/plugin/shared_lifecycle.js').read_bytes(),
              'bridge.js': (install / 'dsh-host-bridge/index.js').read_bytes()}
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode='w:gz') as archive:
@@ -1684,6 +1675,7 @@ def initialize_production_connections(service, shared: dict, config_dir: Path) -
     """Reuse only the two frozen native connection identities from the protected installation."""
     from trisession.admin_auth import get_current_windows_token_identity
     from trisession.approval import register_connection
+    from trisession.native_rebind import verify_production_registration
 
     raw = _read_protected_phase_file(config_dir / "native-registrations.json", shared["service_sid"])
     records = _strict_phase_json(raw)
@@ -1694,6 +1686,8 @@ def initialize_production_connections(service, shared: dict, config_dir: Path) -
         for role, entry in records.items():
             if not isinstance(entry, dict) or set(entry) != {"id", "sha256"}:
                 raise ValueError("installed native connection is invalid")
+            if verify_production_registration(service, role, caller, entry["id"], entry["sha256"]):
+                continue
             server, _, _, _ = service._load_coordinator_mcp_tool(
                 "list_mcp_tasks", {"op": "list_mcp_tasks", "endpoint_id": role, "tool_args": {}},
                 caller, approval_setup=True,

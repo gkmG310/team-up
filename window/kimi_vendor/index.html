@@ -63,14 +63,30 @@
           <details class="workbench-hint">
             <summary>绑定与换绑</summary>
             <ol>
-              <li>在 Team up 人工确认窗选择手动端，复制挑战参数。</li>
-              <li>在目标新会话调用 trisession_list_tasks，带上挑战参数。</li>
+              <li>在 Team up 人工确认窗选择端点。DSH 和 OpenCode 使用目标会话 ID 核验。</li>
+              <li>手动端复制挑战参数，在目标会话调用 trisession_list_tasks。</li>
               <li>回人工确认窗核对新会话并批准换绑。</li>
             </ol>
+          </details>
+          <details class="workbench-diff">
+            <summary>工作树差异</summary>
+            <div class="workbench-tools">
+              <label>执行端<select id="diff-role" disabled></select></label>
+              <button class="button" id="diff-load" type="button" disabled>查看差异</button>
+            </div>
+            <p id="diff-status" role="status"></p>
+            <div id="diff-results"></div>
           </details>
         </aside>
         <section class="card workbench-panel" aria-labelledby="teamup-draft-title">
           <h2 id="teamup-draft-title">任务草案</h2>
+          <div class="draft-chat">
+            <label>描述需求<textarea id="draft-message" maxlength="2400" rows="3"></textarea></label>
+            <div class="workbench-tools">
+              <button class="button" id="draft-suggest" type="button">整理草案</button>
+              <p id="draft-reply" role="status"></p>
+            </div>
+          </div>
           <form id="teamup-draft">
             <label>标题<input id="draft-title" required maxlength="160" autocomplete="off"></label>
             <label>目标与范围<textarea id="draft-scope" required maxlength="2400" rows="3"></textarea></label>

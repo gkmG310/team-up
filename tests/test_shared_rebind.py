@@ -1,12 +1,14 @@
 import hashlib
+import hmac
 import json
+import os
 import sqlite3
 from dataclasses import replace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from tests import test_shared_task_start as fixtures
-from trisession.approval import ApprovalQueue
+from trisession.approval import ApprovalQueue, register_connection
 from trisession.kimiwork_bridge import RECEIPT_TOOL, VERIFY_TOOL
 from trisession.kimiwork_coordinator import KimiWorkCoordinator
 from trisession.mcp_server import EndpointError
@@ -188,6 +190,126 @@ class SessionRebindTests(TestCase):
         for role in ("dsh", "opencode", "codex"):
             response = self.service.handle_coordinator_pipe_request({"op": "rebind_session", "role": role}, self.high)
             self.assertEqual(response["code"], "rebind_endpoint_unavailable")
+
+    def enable_native(self, role):
+        self.role, self.host = role, role + "-desktop"
+        opencode = role == "opencode"
+        self.connection = ("OC-" if opencode else "DSH-") + "a" * 24
+        self.version = "2.4.2" if opencode else "0.2.2-rc.5"
+        self.proof_value = "b" * 64
+        self.proof = self.service.root / f"proof-{role}.sqlite"
+        self.proof.touch()
+        if opencode:
+            self.dep["opencode_pilot"] = self.service._opencode_pilot = {
+                "host_version": self.version, "session_sha256": sha(self.old)}
+        else:
+            self.dep["dsh_session_sha256"] = sha(self.old)
+        patcher = patch.dict(os.environ, {"TRISESSION_ALLOW_REAL_DELIVERY": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        (self.cfg / "mcp" / f"{role}.json").write_text(json.dumps({
+            "endpointId": self.role, "hostType": self.role, "sessionKey": self.role,
+            "host": self.host, "sessionId": self.old, "account": "fixture", "workspace": str(self.workspace),
+            "expectedConvDigest": sha(self.old)[:12], "allowedClientSids": [self.medium.user_sid],
+            "proofDb": str(self.proof),
+        }), encoding="utf-8")
+        with self.service.store.connect() as conn:
+            conn.execute("UPDATE bindings SET role=?,harness=?,host=?,host_version=? WHERE role='kimicode'",
+                         (self.role, self.role, self.host, self.version))
+        server = self.native_server()
+        register_connection(server, connection_id=self.connection, credential_sha=sha(self.proof_value),
+                            _production_startup=True)
+
+    def native_server(self):
+        return self.service._load_coordinator_mcp_tool(
+            "list_mcp_tasks", {"op": "list_mcp_tasks", "endpoint_id": self.role, "tool_args": {}}, self.medium)[0]
+
+    def native_call(self, op, token=None, **fields):
+        request = {"op": op, "connection_id": self.connection, "connection_proof": self.proof_value,
+                   **({"host_version": self.version} if self.role == "opencode" else {}), **fields}
+        return self.service.handle_coordinator_pipe_request(request, token or self.medium)
+
+    def test_opencode_approval_atomically_rotates_binding_and_native_credentials(self):
+        from trisession.native_rebind import verify_production_registration
+
+        self.enable_native("opencode")
+        issue = {"op": "rebind_session", "role": self.role, "target_id": self.new}
+        self.assertFalse(self.service.handle_coordinator_pipe_request(issue, self.medium)["ok"])
+        request = self.service.handle_coordinator_pipe_request(issue, self.high)
+        self.assertEqual(request.get("state"), "challenged", request)
+        previous = self.native_call("opencode_binding")
+        self.assertEqual(previous["candidate"], {"requestId": request["requestId"], "sessionId": self.new})
+        args = {"request_id": request["requestId"], "session_id": self.new}
+        self.assertFalse(self.native_call("opencode_rebind", **{**args, "session_id": "wrong"})["ok"])
+        self.assertFalse(self.native_call("opencode_rebind", **args, connection_proof="c" * 64)["ok"])
+        self.assertEqual(self.native_call("opencode_rebind", **args)["status"], "pending_high_approval")
+        card = self.card()
+        with patch("trisession.shared_rebind.time.monotonic", return_value=(
+                self.service._opencode_rebind_observation[4] + shared_rebind.OPENCODE_OBSERVATION_TTL)):
+            self.assertEqual(self.fixture.decide(card)["code"], "rebind_native_target_unverified")
+        self.assertEqual(self.service.binding(self.role)["session_id"], self.old)
+        self.assertEqual(self.native_call("opencode_rebind", **args)["status"], "pending_high_approval")
+        self.assertEqual(self.card(), card)
+        self.assertEqual(self.fixture.decide(card)["state"], "committed")
+        self.assertFalse(self.native_call("opencode_rebind", **args)["ok"])
+        current = self.native_call("opencode_binding")
+        self.assertEqual((current["sessionId"], current["generation"], current["candidate"]), (self.new, "2", None))
+        self.assertNotEqual(current["connectionId"], self.connection)
+        self.assertFalse(self.native_call("opencode_health", session_id=self.old, running=False)["ok"])
+        self.assertFalse(self.native_call("opencode_health", session_id=self.new, running=False)["ok"])
+        key = sha(self.proof_value).encode("ascii")
+        proof = hmac.new(key, f"teamup-opencode-rebind:2:{self.new}".encode("ascii"), hashlib.sha256).hexdigest()
+        renewed = {"connection_id": current["connectionId"], "connection_proof": proof}
+        self.assertFalse(self.native_call("opencode_health", session_id=self.old, running=False, **renewed)["ok"])
+        self.assertTrue(self.native_call("opencode_health", session_id=self.new, running=False, **renewed)["ok"])
+        self.assertTrue(verify_production_registration(self.service, self.role, self.high, self.connection, sha(self.proof_value)))
+
+    def test_opencode_write_lock_rechecked_after_native_host_readback(self):
+        self.enable_native("opencode")
+        request = self.service.handle_coordinator_pipe_request(
+            {"op": "rebind_session", "role": self.role, "target_id": self.new}, self.high)
+        reply = self.native_call("opencode_rebind", request_id=request["requestId"], session_id=self.new)
+        self.assertTrue(reply["ok"], reply)
+        card = self.card()
+        self.locked_attempt()
+        self.assertEqual(self.fixture.decide(card)["code"], "rebind_write_locked")
+        self.assertEqual(self.service.binding(self.role)["session_id"], self.old)
+        with sqlite3.connect(self.proof) as conn:
+            self.assertEqual(conn.execute("SELECT binding_generation FROM trusted_connections").fetchall(), [("1",)])
+
+    def test_dsh_requires_pinned_live_target_at_issue_and_again_at_confirm(self):
+        from trisession.native_rebind import verify_production_registration
+
+        self.enable_native("dsh")
+        issue = {"op": "rebind_session", "role": self.role, "target_id": self.new}
+        initial = self.native_call("dsh_binding")
+        self.assertEqual(initial["sessionId"], self.old)
+        self.assertFalse(self.native_call("dsh_binding", connection_proof="c" * 64)["ok"])
+        probe = Mock(return_value=False)
+        with patch.object(self.service.adapters, "_get", return_value=Mock(probe_rebind_candidate=probe)):
+            self.assertFalse(self.service.handle_coordinator_pipe_request(issue, self.medium)["ok"])
+            probe.assert_not_called()
+            self.assertEqual(self.service.handle_coordinator_pipe_request(issue, self.high)["code"],
+                             "rebind_native_target_unverified")
+            probe.return_value = True
+            request = self.service.handle_coordinator_pipe_request(issue, self.high)
+            self.assertEqual(request.get("state"), "pending", request)
+            self.assertEqual(probe.call_args.args[1], self.new)
+            card = self.card()
+            probe.return_value = False
+            self.assertEqual(self.fixture.decide(card)["code"], "rebind_native_target_unverified")
+            self.assertEqual(self.service.binding(self.role)["session_id"], self.old)
+            probe.return_value = True
+            self.assertEqual(self.fixture.decide(card)["state"], "committed")
+        current = self.native_call("dsh_binding")
+        self.assertEqual((current["sessionId"], current["generation"]), (self.new, "2"))
+        new_server = self.native_server()
+        with self.assertRaises(EndpointError):
+            ApprovalQueue.connection(new_server, self.connection, self.proof_value, "2")
+        key = sha(self.proof_value).encode("ascii")
+        proof = hmac.new(key, f"teamup-dsh-rebind:2:{self.new}".encode("ascii"), hashlib.sha256).hexdigest()
+        ApprovalQueue.connection(new_server, current["connectionId"], proof, "2")
+        self.assertTrue(verify_production_registration(self.service, self.role, self.high, self.connection, sha(self.proof_value)))
 
     def test_draft_status_is_visible_only_to_current_originating_desktop(self):
         request = {"op": "task_draft_status", "request_id": self.fixture.draft["request_id"]}

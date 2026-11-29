@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
@@ -26,14 +26,30 @@ function protectedClient(options) {
     throw new Error('OpenCode protected connection is invalid')
   }
   const entry = fileURLToPath(new URL('../../../scripts/opencode_pipe_entry.py', import.meta.url))
-  return async (op, payload, signal) => {
+  let current = config
+  const request = async (op, payload, signal, credentials) => {
     const task = run(options.pythonExe, ['-I', '-B', entry, options.configDir],
       { windowsHide: true, signal, timeout: 10000, maxBuffer: 1024 * 1024 })
     task.child.stdin.on('error', () => {})
-    task.child.stdin.end(JSON.stringify({ op, ...payload, connection_id: config.connectionId,
-      connection_proof: config.connectionProof }), 'utf8')
+    task.child.stdin.end(JSON.stringify({ op, ...payload, connection_id: credentials.connectionId,
+      connection_proof: credentials.connectionProof }), 'utf8')
     return JSON.parse((await task).stdout)
   }
+  const client = (op, payload, signal) => request(op, payload, signal, current)
+  client.fixed = () => {
+    const credentials = current
+    return (op, payload, signal) => request(op, payload, signal, credentials)
+  }
+  client.installed = (op, payload, signal) => request(op, payload, signal, config)
+  client.adopt = ({ connectionId, generation, sessionId }) => {
+    if (!/^OC-[a-f0-9]{24}$/.test(connectionId) || !/^[1-9][0-9]*$/.test(generation) ||
+        !/^[A-Za-z0-9._:-]{1,256}$/.test(sessionId)) throw new Error('OpenCode binding is invalid')
+    const scope = `teamup-opencode-rebind:${generation}:${sessionId}`
+    const key = createHash('sha256').update(config.connectionProof, 'ascii').digest('hex')
+    current = generation === '1' ? config : { connectionId,
+      connectionProof: createHmac('sha256', key).update(scope, 'ascii').digest('hex') }
+  }
+  return client
 }
 
 async function callProtected(pipe, tool, input, context, signal, assertLive) {
@@ -138,7 +154,7 @@ async function callMcp(options, tool, input, signal) {
 export default {
   id: 'teamup-r9-opencode-desktop',
   async setup(ctx) {
-    const options = ctx.options ?? {}
+    const options = { ...ctx.options }
     let lastPhase
     const report = (phase) => {
       if (!options.statusFile || !isAbsolute(options.statusFile) || phase === lastPhase) return
@@ -171,15 +187,15 @@ export default {
       report('location-rejected')
       return
     }
-    async function verifyTarget() {
-      const session = await ctx.session.get({ sessionID: options.targetSessionId })
-      return session?.id === options.targetSessionId &&
+    async function verifyTarget(sessionId = options.targetSessionId) {
+      const session = await ctx.session.get({ sessionID: sessionId })
+      return session?.id === sessionId &&
         session.projectID === options.targetProjectId &&
         !session.parentID &&
         !session.time?.archived &&
         realDirectory(session.location.directory) === directory
     }
-    if (!await verifyTarget()) {
+    if (!options.sessionRebind && !await verifyTarget()) {
       report('session-rejected')
       return
     }
@@ -221,7 +237,7 @@ export default {
                 const assertLive = () => {
                   if (!canDispatch(context)) throw new Error('OpenCode call revoked')
                 }
-                return { content: await callProtected(pipe, tool.name, input, context, signal, assertLive) }
+                return { content: await callProtected(pipe.fixed(), tool.name, input, context, signal, assertLive) }
               }
               return { content: await callMcp(options, tool.name, input, signal) }
             } catch {

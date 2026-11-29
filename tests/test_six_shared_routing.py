@@ -1247,7 +1247,8 @@ with patch('trisession.lifecycle.transition_lifecycle',side_effect=lock), \
                                                     install=Path(__file__).resolve().parents[1])
             with tarfile.open(fileobj=io.BytesIO(raw_plugin), mode='r:gz') as archive:
                 self.assertEqual(set(archive.getnames()), {'package/index.js', 'package/package.json',
-                    'package/cordis.patch.yml', 'package/guard.js', 'package/approval_client.js', 'package/bridge.js'})
+                    'package/cordis.patch.yml', 'package/guard.js', 'package/approval_client.js', 'package/bridge.js',
+                    'package/shared_lifecycle.js'})
                 self.assertIn(b"'sessions','agents'", archive.extractfile('package/index.js').read())
             with patch('scripts.six_host_shared_pilot.time.time', return_value=1000):
                 publication = make_shared_publication(result, root=root, dsh_port=32123, dsh_cert_sha256='a'*64)

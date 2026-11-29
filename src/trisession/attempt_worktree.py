@@ -8,11 +8,17 @@ import re
 import shutil
 import stat
 import subprocess
+from threading import Timer
+from time import monotonic
 import unicodedata
 
 
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _BRANCH = re.compile(r"teamup/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/a[1-9][0-9]*\Z")
+
+
+class GitOutputLimitError(ValueError):
+    """A bounded read produced more bytes than requested."""
 
 
 def _git_binary() -> str:
@@ -29,7 +35,8 @@ def _git_binary() -> str:
 
 
 def _git(repo: Path, *args: str, worktree: Path | None = None, metadata: Path | None = None,
-         data: bytes | None = None) -> bytes:
+         data: bytes | None = None, output_limit: int | None = None,
+         deadline: float | None = None) -> bytes:
     env = {key: val for key, val in os.environ.items()
            if not key.upper().startswith(("GIT_", "XDG_CONFIG_HOME"))}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
@@ -51,6 +58,31 @@ def _git(repo: Path, *args: str, worktree: Path | None = None, metadata: Path | 
         cmd.extend((f"--git-dir={metadata}", f"--work-tree={worktree}"))
     else:
         cmd.append(f"--git-dir={repo}")
+    if output_limit is not None:
+        if data and len(data) > 4 * 1024:
+            raise ValueError("bounded Git read received excess input")
+        timeout = 8 if deadline is None else deadline - monotonic()
+        if timeout <= 0:
+            raise OSError("Git read deadline expired")
+        with subprocess.Popen([*cmd, *args], stdin=subprocess.PIPE if data else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, cwd=worktree or repo, env=env) as process:
+            timer = Timer(max(0, deadline - monotonic()) if deadline is not None else timeout, process.kill)
+            timer.start()
+            try:
+                if data:
+                    process.stdin.write(data)
+                    process.stdin.close()
+                output = process.stdout.read(output_limit + 1)
+                if len(output) > output_limit:
+                    process.kill()
+                    raise GitOutputLimitError("Git read exceeded output budget")
+                if process.wait():
+                    raise ValueError(f"Git worktree operation {args[0]} failed")
+                return output
+            finally:
+                timer.cancel()
+                timer.join()
     try:
         result = subprocess.run([*cmd, *args], input=data or b"", capture_output=True,
                                 cwd=worktree or repo, env=env, timeout=60, check=False)
