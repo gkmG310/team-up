@@ -23,16 +23,6 @@ RUNNER_FRESH_SECONDS = 15
 HEX = re.compile(r"[a-f0-9]{64}")
 OUTCOMES = ("completed", "timed_out", "cancelled", "output_limit", "cli_failed", "launch_failed")
 
-_READONLY_MARKERS = (
-    "只读", "read-only", "readonly", "read only",
-    "分析", "analysis", "analyze", "审查", "review", "audit",
-    "调研", "research", "inspect", "评估", "check only",
-)
-_EDIT_MARKERS = (
-    "修改", "改动", "编写", "实现", "修复", "落盘", "重构",
-    "edit", "write", "modify", "implement", "fix", "patch", "refactor", "create file",
-)
-
 
 def set_event_callback(service, callback) -> None:
     """Register an optional structured status event callback (e.g. BE-02 bus)."""
@@ -78,24 +68,6 @@ def build_zero_context_handoff(task: dict, branch: dict, attempt: dict) -> dict:
          "items": ["交回由协调器托管封装并封存工作树。", f"任务范围：{scope}" if scope else "按派工单范围执行"]},
     ]
     return {"kind": "handoff", "taskId": task_id, "role": role, "zeroContext": True, "sections": sections}
-
-
-def _is_readonly_task(service, task_id: str, role: str) -> bool:
-    try:
-        branch = service.branch(task_id, role)
-    except Exception:
-        return False
-    if not isinstance(branch, dict):
-        return False
-    write_scope = str(branch.get("write_scope") or "").strip().lower()
-    if write_scope in ("scope:readonly", "scope:evidence", "readonly"):
-        return True
-    task_role = str(branch.get("task_role") or "").strip().lower()
-    if not task_role:
-        return False
-    return any(marker in task_role for marker in _READONLY_MARKERS) and not any(
-        marker in task_role for marker in _EDIT_MARKERS
-    )
 
 
 def initialize(service, deployment, config_dir):
@@ -365,17 +337,16 @@ def _finish(service, runtime, caller, attempt, lease, result):
         modified = _git(repo, "diff", "--no-renames", "--name-only", "-z", meta["base"], "--", ".", worktree=root, metadata=directory)
         new = _git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", ".", worktree=root, metadata=directory)
         changed = sorted({item.decode("utf-8") for item in (modified + new).split(b"\0") if item})
-        readonly_completion = False
         if not changed:
-            if role == "antigravity" and _is_readonly_task(service, task_id, role):
-                readonly_completion = True
-            else:
-                stage = "headless_no_project_changes"
-                raise DomainError(stage, "无头执行未产生工作树差异（代码未落盘告警）", exit_code=EXIT_BLOCKED)
-        if changed:
-            service._check_exclusive_paths(task_id, role, [{"path": str(root / item)} for item in changed], str(root))
+            stage = "headless_no_project_changes"
+            raise DomainError(
+                stage,
+                "无头执行未产生工作树差异（零改动只读交付已延后，须落盘受控工作树工件）",
+                exit_code=EXIT_BLOCKED,
+            )
+        service._check_exclusive_paths(task_id, role, [{"path": str(root / item)} for item in changed], str(root))
         stage = "headless_handback_unverified"
-        completion_kind = "readonly_analysis" if readonly_completion else "code_changes"
+        completion_kind = "code_changes"
         sealed = {**lease, "state": "finished", "result": result, "pathsSha256": digest(changed),
                   "completionKind": completion_kind}
         attempt = _record(service, attempt, sealed, "headless.job_completed")
@@ -393,8 +364,7 @@ def _finish(service, runtime, caller, attempt, lease, result):
             raise ValueError("headless claim receipt is missing")
         server = runtime.server(caller, setup=True)
         server._protected_headless = True
-        summary = ("Headless CLI read-only analysis completed (no project file changes)"
-                   if readonly_completion else "Headless CLI result with a managed job readback")
+        summary = "Headless CLI result with a managed job readback"
         stored = _run_tool(service, runtime, server, attempt, sealed, "trisession_submit_result",
                            {"taskId": task_id, "claimReceiptId": claim["receipt_id"],
                             "summary": summary,
@@ -403,8 +373,7 @@ def _finish(service, runtime, caller, attempt, lease, result):
         _emit_event(service, task_id=task_id, role=role, kind="worker_handback",
                     text=summary, meta={"completionKind": completion_kind, "changedCount": len(changed),
                                         "receiptId": stored.get("receiptId")})
-        return {"ok": True, "state": stored["state"], "receiptId": stored["receiptId"],
-                **({"completionKind": "readonly_analysis"} if readonly_completion else {})}
+        return {"ok": True, "state": stored["state"], "receiptId": stored["receiptId"]}
     except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error) as exc:
         if isinstance(exc, DomainError) and exc.code in {
                 "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout"}:

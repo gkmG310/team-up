@@ -429,12 +429,13 @@ $src = Get-Content -LiteralPath '{TEAMUP_OPS_PS1}' -Raw
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
 $fnDefs = $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }}, $false)
 $neededFns = @(
-    'Get-BytesSha256', 'ConvertTo-PsSingleQuoted', 'ConvertTo-Win32Arg',
-    'Test-PathReferencesRoot', 'Get-RedactedHostReadiness', 'Assert-NotReparsePoint',
-    'Assert-NoReparseAncestors', 'Read-VerifiedFileBytes', 'Test-TrustedAclDescriptors',
+    'Get-BytesSha256', 'ConvertTo-PsSingleQuoted', 'ConvertTo-Win32Arg', 'Test-IsAdministrator',
+    'Test-PathReferencesRoot', 'Get-RedactedHostReadiness', 'Get-TeamUpStatusCard',
+    'Assert-NotReparsePoint', 'Assert-NoReparseAncestors', 'Assert-SafeProgramData',
+    'Read-VerifiedFileBytes', 'Test-TrustedAclDescriptors',
     'Assert-TrustedProtectedPath', 'Test-TeamUpInstallPrerequisites', 'Get-UsedPilotTags',
     'New-UniquePilotTag', 'Resolve-ActiveProductionRoot', 'Resolve-ActionTargets',
-    'New-ElevatedBootstrapScript'
+    'New-ElevatedBootstrapScript', 'Invoke-TeamUpHeal'
 )
 foreach ($fn in $fnDefs) {{
     if ($fn.Name -in $neededFns) {{
@@ -646,6 +647,49 @@ if (-not $failedMissingPin) {{ throw 'Missing external pin was not rejected' }}
 $failedBadLauncherPin = $false
 try {{ $null = Test-TeamUpInstallPrerequisites -BundlePath '{bundle_dir}' -RuntimeArchivePath '{runtime_file}' -ExpectedManifestSha256 $mSha -ExpectedLauncherSha256 ('0' * 64) }} catch {{ $failedBadLauncherPin = $true }}
 if (-not $failedBadLauncherPin) {{ throw 'Bad launcher pin was not rejected' }}
+
+# 6. Medium-IL readiness treats missing private signer-package as unverified (not missing),
+#    and Status separates healthy runtime processes from stray write-lock holders.
+$depPublicOnly = Join-Path '{tmp_path}' 'TeamUpR9SixProd-deadbeef'
+$null = New-Item -ItemType Directory -Path (Join-Path $depPublicOnly 'public\preload\teamupagr9pilot') -Force
+$null = New-Item -ItemType Directory -Path (Join-Path $depPublicOnly 'public\preload\kimicode') -Force
+$null = New-Item -ItemType Directory -Path (Join-Path $depPublicOnly 'public\preload\kimiwork') -Force
+[IO.File]::WriteAllText((Join-Path $depPublicOnly 'public\coordinator-client.json'), '{{}}', [Text.Encoding]::UTF8)
+[IO.File]::WriteAllText((Join-Path $depPublicOnly 'public\preload\opencode-config.json'), '{{}}', [Text.Encoding]::UTF8)
+[IO.File]::WriteAllText((Join-Path $depPublicOnly 'public\preload\teamupagr9pilot\manifest.json'), '{{}}', [Text.Encoding]::UTF8)
+[IO.File]::WriteAllText((Join-Path $depPublicOnly 'public\preload\kimicode\kimi.plugin.json'), '{{}}', [Text.Encoding]::UTF8)
+[IO.File]::WriteAllText((Join-Path $depPublicOnly 'public\preload\kimiwork\kimi.plugin.json'), '{{}}', [Text.Encoding]::UTF8)
+[IO.File]::WriteAllText((Join-Path $depPublicOnly 'public\dsh-shared-config.json'), '{{}}', [Text.Encoding]::UTF8)
+
+if (-not (Test-IsAdministrator)) {{
+    $medReadiness = Get-RedactedHostReadiness $depPublicOnly
+    if ($medReadiness['codex'].status -ne 'unverified') {{
+        throw ('Expected codex unverified under Medium IL, got: ' + $medReadiness['codex'].status)
+    }}
+}}
+$healthyProcs = @(
+    [pscustomobject]@{{ ProcessId = 101; Name = 'python.exe'; Component = 'kimi_board'; Phase = 'stop_plugin_components' }},
+    [pscustomobject]@{{ ProcessId = 102; Name = 'python.exe'; Component = 'headless_desktop'; Phase = 'stop_plugin_components' }},
+    [pscustomobject]@{{ ProcessId = 103; Name = 'python.exe'; Component = 'approval_window'; Phase = 'stop_plugin_components' }},
+    [pscustomobject]@{{ ProcessId = 104; Name = 'python.exe'; Component = 'service_worker'; Phase = 'stop_services' }},
+    [pscustomobject]@{{ ProcessId = 105; Name = 'node.exe'; Component = 'dsh_bridge'; Phase = 'stop_plugin_components' }}
+)
+$svcRunning = @{{ TeamUpCoordinator = 'Running'; TeamUpSigner = 'Running' }}
+$cardHealthy = Get-TeamUpStatusCard -DeploymentRoot '{dep_root}' -Processes $healthyProcs -ServiceStatesOverride $svcRunning
+if ($cardHealthy.overallStatus -ne 'healthy' -or $cardHealthy.lockCount -ne 0) {{
+    throw ('Healthy runtime components were miscounted as lock holders: ' + $cardHealthy.overallStatus + ' locks=' + $cardHealthy.lockCount)
+}}
+if ($cardHealthy.board.status -ne 'running' -or $cardHealthy.desktopRunner.status -ne 'running' -or $cardHealthy.approvalWindow.status -ne 'running') {{
+    throw 'Expected board/runner/approvalWindow running in StatusCard'
+}}
+if ($cardHealthy.handleEvidence.status -ne 'unverified' -or $cardHealthy.handleEvidence.measured -ne $false) {{
+    throw 'Expected unverified handleEvidence under Medium IL'
+}}
+$strayProcs = $healthyProcs + @([pscustomobject]@{{ ProcessId = 202; Name = 'opencode-cli.exe'; Component = 'opencode_cli'; Phase = 'stop_child_pids' }})
+$cardLocked = Get-TeamUpStatusCard -DeploymentRoot '{dep_root}' -Processes $strayProcs -ServiceStatesOverride $svcRunning
+if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $cardLocked.lockHolders[0].component -ne 'opencode_cli') {{
+    throw ('Expected locked only on stray opencode_cli, got: ' + $cardLocked.overallStatus + ' count=' + $cardLocked.lockCount)
+}}
 """
             proc = subprocess.run(
                 [shell, "-NoProfile", "-NonInteractive", "-Command", ps_check],
@@ -654,6 +698,60 @@ if (-not $failedBadLauncherPin) {{ throw 'Bad launcher pin was not rejected' }}
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=f"PS helper check failed: {proc.stderr}\n{proc.stdout}")
+
+            # 7. Real script dispatch tests (NO AST extraction): Status, disabled Upgrade (0 retire), disabled Heal
+            for sh in shells:
+                with self.subTest(real_dispatch=sh):
+                    status_proc = subprocess.run(
+                        [sh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                         "-File", str(TEAMUP_OPS_PS1), "-Action", "Status", "-ActiveTag", "00000000", "-Json"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        check=False,
+                    )
+                    self.assertEqual(
+                        status_proc.returncode,
+                        0,
+                        msg=f"Real TeamUpOps.ps1 -Action Status failed on {sh}: {status_proc.stderr}\n{status_proc.stdout}",
+                    )
+                    card = json.loads(status_proc.stdout)
+                    self.assertEqual(card["schema"], "teamup.ops.status.v1")
+                    self.assertIn("services", card)
+                    self.assertIn("board", card)
+                    self.assertIn("desktopRunner", card)
+                    self.assertIn("hostProcesses", card)
+                    self.assertEqual(card["handleEvidence"]["status"], "unverified")
+
+                    for upg_args in (
+                        ["-Action", "Upgrade"],
+                        ["-Action", "Upgrade", "-Bundle", str(bundle_dir), "-RuntimeArchive", str(runtime_file),
+                         "-ManifestSha256", "0" * 64, "-LauncherSha256", "0" * 64],
+                        ["-Action", "Upgrade", "-ActiveTag", "f38cb407", "-Tag", "abcdef12",
+                         "-Bundle", str(bundle_dir), "-RuntimeArchive", str(runtime_file),
+                         "-ManifestSha256", "A" * 64, "-LauncherSha256", "B" * 64],
+                    ):
+                        upg = subprocess.run(
+                            [sh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                             "-File", str(TEAMUP_OPS_PS1), *upg_args],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            check=False,
+                        )
+                        self.assertNotEqual(upg.returncode, 0)
+                        self.assertIn("Upgrade is disabled", upg.stderr + upg.stdout)
+
+                    heal = subprocess.run(
+                        [sh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                         "-File", str(TEAMUP_OPS_PS1), "-Action", "Heal"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        check=False,
+                    )
+                    self.assertNotEqual(heal.returncode, 0)
+                    self.assertIn("Heal is disabled", heal.stderr + heal.stdout)
 
 
 if __name__ == "__main__":

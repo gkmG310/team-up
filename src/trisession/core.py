@@ -5134,6 +5134,48 @@ class Service:
                 and str(frozen.get("bindingGeneration") or "0") == str(binding.get("generation") or "0")
                 and self._same_attempt_target(attempt, binding))
 
+    def _worktree_claim_readback_state(self, task_id: str, attempt: dict[str, Any] | None,
+                                      endpoint: dict[str, Any], binding: dict[str, Any],
+                                      claim: dict[str, Any] | None) -> str:
+        """Return active_writable | unclaimed | activation_pending | needs_verification | historical | stale_claim."""
+        if attempt is None:
+            return "unclaimed"
+        if claim is None:
+            if attempt["state"] == "claim_activating":
+                return "activation_pending"
+            if attempt["state"] in ("needs_verification", "needs-verification"):
+                return "needs_verification"
+            return "unclaimed"
+        if not self._claim_matches(claim, task_id, attempt, endpoint, binding):
+            return "stale_claim"
+        handback = self._attempt_receipt(task_id, attempt["role"], int(attempt["attempt_no"]), "handback", "accepted")
+        if attempt["state"] == "handed_back" or handback is not None:
+            return "historical"
+        if attempt["state"] == "claim_activating":
+            return "activation_pending"
+        if attempt["state"] in ("needs_verification", "needs-verification") or attempt.get("write_state") == "unknown":
+            return "needs_verification"
+        try:
+            meta = json.loads(attempt.get("worktree_json") or "{}")
+            if not isinstance(meta, dict):
+                return "needs_verification"
+        except (TypeError, ValueError):
+            return "needs_verification"
+        if meta.get("dispatch_mode") == "manual_wake":
+            if (attempt["state"], attempt.get("write_state")) != ("claimed", "writing"):
+                return "needs_verification"
+        elif attempt["state"] not in ("delivered", "claimed"):
+            return "needs_verification"
+        if meta and self.source == "real":
+            try:
+                root, acl, frozen = self._manual_worktree_acl(attempt)
+                self._worktree_validate(attempt)
+                self._assert_isolated_lock(attempt)
+                acl.verify(root, writable=True, expected_root=frozen)
+            except (DomainError, PermissionError, OSError, ValueError):
+                return "needs_verification"
+        return "active_writable"
+
     def list_mcp_tasks(self, *, endpoint: dict[str, Any],
                        task_id: str | None = None) -> list[dict[str, Any]]:
         """列出该接入端有权领取/已领取的任务；不返回其他工作区或未授权任务。"""
@@ -5158,15 +5200,41 @@ class Service:
                                              "handback", "accepted") if attempt_no else None
             claim_id = (attempt or {}).get("delivery_id", "")
             claim = self.store.row("receipts", receipt_id=claim_id) if claim_id else None
+            owns_claim = self._claim_matches(claim, task["task_id"], attempt, endpoint, binding)
+            usable_claim_id = claim_id if owns_claim else ""
+            usable_handback_id = (handback or {}).get("receipt_id", "") if owns_claim else ""
             if attempt and (attempt.get("worktree_json") or self._native_mcp_dispatch(attempt, binding)):
                 claim = self._attempt_receipt(task["task_id"], branch["role"], attempt_no,
                                                "claim", "accepted")
                 claim_id = (claim or {}).get("receipt_id", "")
-                if attempt["state"] == "delivered":
-                    state = "claimed" if claim else "claimable"
-            owns_claim = self._claim_matches(claim, task["task_id"], attempt, endpoint, binding)
-            if claim_id and not owns_claim:
+                readback_state = self._worktree_claim_readback_state(
+                    task["task_id"], attempt, endpoint, binding, claim,
+                )
+                owns_claim = readback_state in ("active_writable", "historical", "activation_pending", "needs_verification")
+                if readback_state == "active_writable":
+                    state = "claimed"
+                    usable_claim_id = claim_id
+                    usable_handback_id = ""
+                elif readback_state == "historical":
+                    state = "handed_back"
+                    usable_claim_id = ""
+                    usable_handback_id = (handback or {}).get("receipt_id", "")
+                elif readback_state in ("activation_pending", "needs_verification"):
+                    state = "needs_verification"
+                    usable_claim_id = ""
+                    usable_handback_id = ""
+                elif readback_state == "stale_claim":
+                    state = "stale_claim"
+                    usable_claim_id = ""
+                    usable_handback_id = ""
+                else:
+                    state = "claimable" if attempt["state"] == "delivered" else branch["status"]
+                    usable_claim_id = ""
+                    usable_handback_id = ""
+            elif claim_id and not owns_claim:
                 state = "stale_claim"
+                usable_claim_id = ""
+                usable_handback_id = ""
             if self._uses_mcp_dispatch(binding):
                 if self._cancel_locked(task):
                     state = task["status"]
@@ -5175,9 +5243,8 @@ class Service:
             out.append({"taskId": task["task_id"], "title": task["title"],
                         "scope": task["scope"], "state": state,
                         "taskStatus": task["status"], "attempt": attempt_no,
-                        "claimReceiptId": claim_id if owns_claim else "",
-                        "handbackReceiptId": ((handback or {}).get("receipt_id", "")
-                                              if owns_claim else "")})
+                        "claimReceiptId": usable_claim_id,
+                        "handbackReceiptId": usable_handback_id})
         return out
 
     def _mcp_claim_receipt(self, task_id: str, branch: dict[str, Any],

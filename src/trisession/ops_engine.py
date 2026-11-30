@@ -414,6 +414,15 @@ def _check_single_host(host: str, cfg: Any) -> dict[str, str]:
     if cfg.get("disabled") is True or cfg.get("enabled") is False:
         issues.append(f"{host} plugin is disabled")
 
+    if cfg.get("unverified") is True and not (
+        cfg.get("error") or cfg.get("valid") is False or cfg.get("disabled") is True or cfg.get("enabled") is False
+    ):
+        return {
+            "status": "unverified",
+            "reason": _redact_text(cfg.get("reason")) or f"{host} status not locally verified.",
+            "suggestedAction": _redact_text(cfg.get("suggestedAction")) or "none",
+        }
+
     if host == "dsh":
         guard = cfg.get("guard")
         bridge = cfg.get("bridge")
@@ -468,17 +477,19 @@ def host_self_check(host_configs: dict) -> dict[str, Any]:
     """Validate read-only readiness across all 6 hosts without leaking tokens or secrets."""
     configs = host_configs if isinstance(host_configs, Mapping) else {}
     hosts_result: dict[str, dict[str, str]] = {}
-    counts = {"ready": 0, "needs_attention": 0, "missing": 0}
+    counts = {"ready": 0, "needs_attention": 0, "missing": 0, "unverified": 0}
     for host in ALL_HOSTS:
         entry = _check_single_host(host, configs.get(host))
         hosts_result[host] = entry
-        counts[entry["status"]] += 1
+        status_key = entry["status"] if entry["status"] in counts else "unverified"
+        counts[status_key] += 1
     return {
         "hosts": hosts_result,
         "summary": {
             "ready": counts["ready"],
             "needs_attention": counts["needs_attention"],
             "missing": counts["missing"],
+            "unverified": counts["unverified"],
             "total": len(ALL_HOSTS),
             "all_ready": counts["ready"] == len(ALL_HOSTS),
         },
@@ -518,6 +529,9 @@ def build_ops_status_card(
     services_ok: bool,
     host_summary: dict,
     lock_holders: list[dict] | None = None,
+    services_verified: bool | None = None,
+    locks_verified: bool | None = None,
+    probes: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a redacted operational status card safe for Medium IL display and High IL prompts."""
     raw_hosts = host_summary.get("hosts") if isinstance(host_summary, Mapping) and isinstance(host_summary.get("hosts"), Mapping) else host_summary
@@ -538,12 +552,21 @@ def build_ops_status_card(
         safe_locks.append(safe_item)
 
     counts = checked["summary"]
-    if not services_ok:
+    svc_verified = True if services_verified is None else bool(services_verified)
+    lck_verified = True if locks_verified is None else bool(locks_verified)
+    if not svc_verified:
+        if not services_ok:
+            overall = "degraded"
+            recommended = "Snapshot pipe is offline; verify TeamUpCoordinator and TeamUpSigner via TeamUpOps.ps1 -Action Status."
+        else:
+            overall = "unverified"
+            recommended = "Board only verified read-only snapshot pipe; run TeamUpOps.ps1 -Action Status to inspect SCM services and processes."
+    elif not services_ok:
         overall = "degraded"
-        recommended = "Run TeamUpOps.ps1 -Action Heal (single UAC elevation) or Start."
+        recommended = "Verify TeamUpCoordinator and TeamUpSigner via TeamUpOps.ps1 -Action Status and TeamUpServiceControl.ps1."
     elif safe_locks:
         overall = "locked"
-        recommended = "Inspect lockHolders and run TeamUpOps.ps1 -Action Retire before upgrade."
+        recommended = "Inspect lockHolders and run TeamUpOps.ps1 -Action Retire before new installation."
     elif not counts["all_ready"]:
         overall = "action_required"
         recommended = "Resolve needs_attention/missing hosts listed in hosts."
@@ -551,11 +574,13 @@ def build_ops_status_card(
         overall = "healthy"
         recommended = "none"
 
-    return {
+    card: dict[str, Any] = {
         "schema": "teamup.ops.status.v1",
         "deploymentId": _redact_text(deployment_id),
         "ledgerId": _redact_text(ledger_id),
         "servicesOk": bool(services_ok),
+        "servicesVerified": svc_verified,
+        "locksVerified": lck_verified,
         "overallStatus": overall,
         "recommendedAction": recommended,
         "hosts": checked["hosts"],
@@ -565,6 +590,9 @@ def build_ops_status_card(
         "redacted": True,
         "displayMode": "medium_il_readonly",
     }
+    if probes is not None:
+        card["probes"] = _sanitize_mapping(probes)
+    return card
 
 
 def main(argv: list[str] | None = None) -> int:

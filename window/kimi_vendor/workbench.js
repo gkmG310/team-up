@@ -53,6 +53,7 @@
   const opsOverallLabels = {
     healthy: ["运行正常", "is-healthy"],
     action_required: ["需处理", "is-action_required"],
+    unverified: ["部分待核验", "is-action_required"],
     locked: ["存在占用锁", "is-locked"],
     degraded: ["服务异常", "is-degraded"],
   };
@@ -60,6 +61,7 @@
     ready: ["就绪", "ok"],
     needs_attention: ["待处理", "warn"],
     missing: ["未配置", "danger"],
+    unverified: ["待核验", "muted"],
   };
   const sseEventKinds = [
     "lead_thinking",
@@ -432,7 +434,8 @@
   function ingestChatRecord(task, rec) {
     if (!task || !rec || typeof rec !== "object") return false;
     const recId = rec.id || (rec.seq !== undefined ? `seq-${rec.seq}` : "");
-    const dedupeKey = recId ? `${task.id}::${recId}` : "";
+    const taskScope = resolveTaskRef(task) || task.id;
+    const dedupeKey = recId ? `${task.id}::${taskScope}::${recId}` : "";
     if (dedupeKey && seenChatEventIds.has(dedupeKey)) return false;
     if (dedupeKey) seenChatEventIds.add(dedupeKey);
 
@@ -445,7 +448,8 @@
 
     if (kind === "user_followup" || kind === "user") {
       if (!text) return false;
-      task.events.push({ kind: "user", text, timeText });
+      const localNote = meta.deliveryMode === "local_workbench_note" || meta.deliveredToHosts === false || kind === "user_followup";
+      task.events.push({ kind: "user", text, timeText, localNote });
       return true;
     }
 
@@ -488,12 +492,18 @@
 
     if (kind === "lead_summary") {
       const blocksRelease = meta.blocksRelease === true || meta.verdict === "blocker";
-      if (meta.verdict) {
+      const activeTask = findActiveTask();
+      const activeRef = resolveTaskRef(activeTask);
+      const taskMatchesActive = !meta.taskRef || !activeRef || meta.taskRef === activeRef;
+      if (meta.verdict && taskMatchesActive) {
         latestReviewResult = {
           mode: meta.mode || "committee",
           taskRef: meta.taskRef || resolveTaskRef(task),
           verdict: meta.verdict,
           blocksRelease,
+          reviewSource: meta.reviewSource || "",
+          advisoryOnly: meta.advisoryOnly === true || meta.reviewSource === "snapshot_state_rules",
+          independentReview: meta.independentReview === true || (meta.independentReview !== false && Boolean(meta.reviewSource) && meta.reviewSource !== "snapshot_state_rules"),
           summary: text,
           findings: Array.isArray(meta.findings) ? meta.findings : [],
           reviewers: Array.isArray(meta.reviewers) ? meta.reviewers : [],
@@ -502,10 +512,11 @@
       }
       task.events.push({
         kind: "lead-summary",
-        text: text || (blocksRelease ? "独立审查发现阻断项，请核查后决定是否继续。" : "阶段汇总已就绪，待你确认。"),
+        text: text || (blocksRelease ? "发现阻断项，请核查后决定是否继续。" : "阶段汇总已就绪，待你确认。"),
         actionKind: blocksRelease ? "blocker" : "confirm",
         verdict: meta.verdict || "",
         blocksRelease,
+        advisoryOnly: meta.advisoryOnly === true || meta.reviewSource === "snapshot_state_rules",
       });
       return true;
     }
@@ -571,6 +582,8 @@
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
     const hasLiveTask = Boolean(snapshot.task?.id && snapshot.scenarioId !== "no-task" && active.length);
     if (!hasLiveTask) {
+      seenLiveEventSigs.clear();
+      seenLiveApprovalSig = "";
       if (!mainProj.tasks.length) {
         liveTask = {
           id: "task-welcome",
@@ -609,6 +622,27 @@
         cards: {},
       };
       mainProj.tasks.unshift(liveTask);
+    } else if (liveTask.liveTaskId && liveTask.liveTaskId !== snapshot.task.id) {
+      liveTask.taskRef = snapshot.task.id;
+      liveTask.liveTaskId = snapshot.task.id;
+      liveTask.title = cleanedTitle;
+      liveTask.status = waitingApproval ? "approval" : "executing";
+      liveTask.statusNote = "";
+      liveTask.events = [];
+      liveTask.cards = {};
+      liveTask.draftTurns = [];
+      liveTask.draft = null;
+      liveTask.leadPlan = null;
+      liveTask.requestId = "";
+      liveTask._seeded = false;
+      liveTask._routingEvent = null;
+      seenLiveEventSigs.clear();
+      seenLiveApprovalSig = "";
+      if (latestReviewResult && latestReviewResult.taskRef && latestReviewResult.taskRef !== snapshot.task.id) {
+        latestReviewResult = null;
+        renderReviewResults();
+      }
+      clearDiff();
     } else {
       liveTask.taskRef = snapshot.task.id;
       liveTask.liveTaskId = snapshot.task.id;
@@ -761,6 +795,14 @@
     focusedRole = "";
     status.textContent = "";
     const targetTask = findActiveTask();
+    const targetRef = resolveTaskRef(targetTask);
+    if (latestReviewResult && latestReviewResult.taskRef && latestReviewResult.taskRef !== targetRef) {
+      latestReviewResult = null;
+      renderReviewResults();
+    }
+    if (!targetTask || targetTask.kind !== "live" || targetRef !== shownTask) {
+      clearDiff();
+    }
     if (targetTask) void loadTaskMessages(targetTask);
     if (activeView !== "task") {
       setActiveView("task");
@@ -882,7 +924,7 @@
       }
       closeProjectModal();
       selectTask(proj.id, proj.tasks[0]?.id || "");
-      showToast(`已创建项目「${proj.name}」`, "ok");
+      showToast(`已创建本地项目分组「${proj.name}」（仅工作台本地视图）`, "ok");
       return;
     }
 
@@ -1477,6 +1519,9 @@
       if (ev.kind === "user") {
         const li = node("li", "", "chat-msg is-user");
         li.append(node("p", ev.text, "chat-user-bubble"));
+        if (ev.localNote) {
+          li.append(node("span", "本地备注 · 未派发宿主", "chat-msg-meta"));
+        }
         history.append(li);
       } else if (ev.kind === "lead-thinking") {
         const nextEv = task.events[idx + 1]?.kind === "routing" ? task.events[++idx] : null;
@@ -1685,7 +1730,7 @@
     const executingCards = [];
     const reviewCards = [];
 
-    if (activeTask?.kind === "live") {
+    if (activeTask?.kind === "live" && (!snapshot.task?.id || activeTask.liveTaskId === snapshot.task.id)) {
       const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
       for (const agent of active) {
         const roleId = agent.id;
@@ -1776,13 +1821,16 @@
     }
 
     if (latestReviewResult?.blocksRelease) {
+      const blockerAdvisory = latestReviewResult.advisoryOnly === true
+        || latestReviewResult.reviewSource === "snapshot_state_rules"
+        || latestReviewResult.independentReview === false;
       reviewCards.unshift(buildKanbanCard({
         cardId: "review-blocker-card",
-        title: "独立审查发现阻断项，已阻止静默放行",
+        title: blockerAdvisory ? "快照状态规则提示阻断，建议核查" : "独立审查发现阻断项，已阻止静默放行",
         roleId: "codex",
         statusKey: "blocked",
         chips: [["阻断放行", "danger"]],
-        meta: "独立审查",
+        meta: blockerAdvisory ? "规则建议（非独立审查）" : "独立审查",
         actionLabel: "看详情",
         onAction: () => setDrawer("review"),
       }));
@@ -2288,7 +2336,7 @@
       const readableQuery = new URLSearchParams({ task_ref: taskRef, role, mode: "readable" });
       let response = await fetch("/api/diff?" + readableQuery, { cache: "no-store", signal: AbortSignal.timeout(8000) });
       if (sequence !== diffSequence) return;
-      if (response.status === 400) {
+      if (response.status === 400 || response.status === 404) {
         const legacyQuery = new URLSearchParams({ task_ref: taskRef, role });
         response = await fetch("/api/diff?" + legacyQuery, { cache: "no-store", signal: AbortSignal.timeout(8000) });
         if (sequence !== diffSequence) return;
@@ -2324,9 +2372,10 @@
       return;
     }
 
+    const isAdvisory = res.advisoryOnly === true || res.reviewSource === "snapshot_state_rules" || res.independentReview === false;
     if (res.blocksRelease || res.verdict === "blocker") {
       const head = node("div", "", "review-blocker-head");
-      head.append(svgIcon("icon-shield-alert"), node("span", "发现阻断项，已阻止静默放行"));
+      head.append(svgIcon("icon-shield-alert"), node("span", isAdvisory ? "快照状态规则提示阻断，建议核查" : "发现阻断项，已阻止静默放行"));
       const msg = node("p", res.summary || "请先处理下方阻断问题，或到系统确认窗人工复核。");
       reviewBlockerBanner.replaceChildren(head, msg);
       reviewBlockerBanner.hidden = false;
@@ -2337,9 +2386,13 @@
 
     const card = node("div", "", "review-summary-card");
     const head = node("div", "", "review-summary-head");
-    const [verdictText, verdictCls] = reviewVerdictLabels[res.verdict] || ["待核", "is-concern"];
+    const [rawVerdictText, verdictCls] = reviewVerdictLabels[res.verdict] || ["待核", "is-concern"];
+    const verdictText = isAdvisory && res.verdict === "pass" ? "无状态告警（仅建议）" : rawVerdictText;
+    const reviewHeading = isAdvisory
+      ? "快照状态规则建议（非独立审查）"
+      : (res.mode === "advisor" ? "单端顾问审查" : "多视角委员会审查");
     head.append(
-      node("strong", res.mode === "advisor" ? "单端顾问审查" : "多视角委员会审查"),
+      node("strong", reviewHeading),
       node("span", verdictText, "review-verdict-badge " + verdictCls),
     );
     card.append(head);
@@ -2365,9 +2418,11 @@
       const rlist = node("div", "", "review-reviewer-grid");
       for (const r of reviewers) {
         const row = node("div", "", "review-reviewer-row");
-        const stText = r.status === "completed" ? (reviewVerdictLabels[r.verdict]?.[0] || r.verdict)
-          : r.status === "timed_out" ? "超时"
-          : r.status === "error" ? "异常" : "无效输出";
+        const stText = isAdvisory
+          ? (r.verdict === "pass" ? "规则建议无告警" : (reviewVerdictLabels[r.verdict]?.[0] || "存在建议项"))
+          : (r.status === "completed" ? (reviewVerdictLabels[r.verdict]?.[0] || r.verdict)
+            : r.status === "timed_out" ? "超时"
+            : r.status === "error" ? "异常" : "无效输出");
         row.append(node("span", `${humanRoleName(r.role)}（${r.lens || "review"}）`), node("span", stText));
         rlist.append(row);
       }
@@ -2382,7 +2437,7 @@
     const taskRef = resolveTaskRef(task) || shownTask;
     const mode = reviewModeSelect?.value || "committee";
     reviewRunBtn.disabled = true;
-    if (reviewStatus) reviewStatus.textContent = "正在发起只读独立审查…";
+    if (reviewStatus) reviewStatus.textContent = "正在运行快照审查检查…";
     const res = await apiJson("/api/reviews/run", {
       method: "POST",
       body: { task_ref: taskRef || undefined, project_id: activeProjectId, mode },
@@ -2392,18 +2447,32 @@
 
     if (res.ok && res.data && (res.data.verdict || res.data.review?.verdict)) {
       const payload = res.data.review || res.data;
-      latestReviewResult = payload;
-      if (reviewStatus) reviewStatus.textContent = "独立审查已完成";
+      const isAdvisory = payload.advisoryOnly === true
+        || res.data.advisoryOnly === true
+        || payload.reviewSource === "snapshot_state_rules"
+        || res.data.reviewSource === "snapshot_state_rules";
+      latestReviewResult = {
+        ...payload,
+        advisoryOnly: isAdvisory,
+        independentReview: !isAdvisory,
+      };
+      if (reviewStatus) {
+        reviewStatus.textContent = isAdvisory ? "已生成快照状态规则建议（非独立审查）" : "独立审查已完成";
+      }
       renderReviewResults();
       renderKanban();
       return;
     }
 
-    if (res.unavailable) {
-      if (reviewStatus) reviewStatus.textContent = "独立审查接口暂未启用或当前为离线预览模式。";
+    if (res.status === 409 || res.status === 503) {
+      if (reviewStatus) reviewStatus.textContent = "当前任务与实时快照不一致或快照未更新，未执行审查。";
       return;
     }
-    if (reviewStatus) reviewStatus.textContent = "独立审查未能完成，请稍后重试。";
+    if (res.unavailable) {
+      if (reviewStatus) reviewStatus.textContent = "审查接口暂未启用或当前为离线预览模式。";
+      return;
+    }
+    if (reviewStatus) reviewStatus.textContent = "审查未能完成，请稍后重试。";
   });
 
   function renderOpsCard(card) {
@@ -2415,13 +2484,34 @@
     const overview = node("div", "", "ops-overview");
     const head = node("div", "", "ops-overview-head");
     const [ovLabel, ovCls] = opsOverallLabels[card.overallStatus] || [card.overallStatus || "未知", "is-action_required"];
-    head.append(node("strong", card.servicesOk ? "核心服务在线" : "服务异常"), node("span", ovLabel, "ops-overall-badge " + ovCls));
+    const opsHeadline = card.servicesVerified === false
+      ? (card.servicesOk ? "快照通道在线（服务与锁待核验）" : "快照通道离线（服务待核验）")
+      : (card.servicesOk ? "核心服务在线" : "服务异常");
+    head.append(node("strong", opsHeadline), node("span", ovLabel, "ops-overall-badge " + ovCls));
     overview.append(head);
     if (card.deploymentId) overview.append(node("span", `部署标识：${card.deploymentId}`, "ops-meta-row"));
     if (card.recommendedAction && card.recommendedAction !== "none") {
       overview.append(node("span", `建议：${card.recommendedAction}`, "ops-host-action"));
     }
 
+    const blocks = [overview];
+    if (card.probes && typeof card.probes === "object") {
+      const probeList = node("div", "", "ops-lock-list");
+      probeList.append(node("strong", "实测与待核验分项"));
+      for (const [key, entry] of Object.entries(card.probes)) {
+        if (!entry || typeof entry !== "object") continue;
+        const item = node("div", "", "ops-lock-item");
+        const stateText = entry.measured
+          ? (entry.status === "verified" || entry.status === "clear" ? "已实测正常" : String(entry.status || "已实测"))
+          : "待核验";
+        item.append(
+          node("strong", `${entry.label || key} · ${stateText}`),
+          node("span", entry.note || "", "ops-host-reason"),
+        );
+        probeList.append(item);
+      }
+      blocks.push(probeList);
+    }
     const hostList = node("div", "", "ops-host-list");
     const hostsMap = card.hosts && typeof card.hosts === "object" ? card.hosts : {};
     for (const [roleId, roleName] of roles) {
@@ -2438,8 +2528,7 @@
       }
       hostList.append(row);
     }
-
-    const blocks = [overview, hostList];
+    blocks.push(hostList);
     if (card.capabilities && typeof card.capabilities === "object") {
       const capLabels = [
         ["readableDiff", "可读 Diff", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.source || "unknown"}`],
@@ -2655,14 +2744,15 @@
         message.value = "";
         const saved = followupRes.data?.message || followupRes.data;
         if (!saved || !ingestChatRecord(targetTask, saved)) {
-          targetTask.events.push({ kind: "user", text: rawText });
+          targetTask.events.push({ kind: "user", text: rawText, localNote: true });
         }
-        status.textContent = "已发送补充指令到当前任务";
+        targetTask.statusNote = "已保存为本地备注（未派发至宿主）";
+        status.textContent = targetTask.statusNote;
         renderActiveWorkspace();
         return;
       }
       if (!followupRes.unavailable) {
-        status.textContent = "补充指令发送失败，请稍后重试。";
+        status.textContent = "本地备注保存失败，请稍后重试。";
         return;
       }
       // If /api/tasks/<ref>/messages is not wired yet, start an isolated draft task as before.
@@ -2954,24 +3044,38 @@
 
   async function pollEventsOnce() {
     if (eventsMode === "disabled") return;
-    const res = await apiJson("/api/events?since=" + encodeURIComponent(String(lastEventSeq)));
-    if (res.unavailable && !res.networkError) {
-      eventsMode = "disabled";
-      stopEventTimers();
-      renderConnectionBanner();
-      return;
-    }
-    if (res.ok && res.data) {
+    let pages = 0;
+    while (pages < 20 && eventsMode !== "disabled") {
+      pages += 1;
+      const prevSeq = lastEventSeq;
+      const res = await apiJson("/api/events?since=" + encodeURIComponent(String(lastEventSeq)));
+      if (res.unavailable && !res.networkError) {
+        eventsMode = "disabled";
+        stopEventTimers();
+        renderConnectionBanner();
+        return;
+      }
+      if (!res.ok || !res.data) break;
       const list = Array.isArray(res.data.events) ? res.data.events : Array.isArray(res.data) ? res.data : [];
-      for (const ev of list) handleLiveChatEvent(ev);
+      let pageMaxSeq = lastEventSeq;
+      for (const ev of list) {
+        if (Number.isInteger(ev?.seq) && ev.seq > pageMaxSeq) pageMaxSeq = ev.seq;
+        handleLiveChatEvent(ev);
+      }
+      const pageCursor = res.data.cursor;
       const latestSeq = res.data.latestSeq ?? res.data.latest_seq;
-      if (Number.isInteger(latestSeq) && latestSeq > lastEventSeq) {
-        lastEventSeq = latestSeq;
+      if (Number.isInteger(pageCursor) && pageCursor > lastEventSeq && (list.length > 0 || !Number.isInteger(latestSeq))) {
+        lastEventSeq = pageCursor;
+      } else if (pageMaxSeq > lastEventSeq) {
+        lastEventSeq = pageMaxSeq;
       }
       const fellBehind = res.data.fellBehind ?? res.data.fell_behind;
       if (fellBehind) {
         const active = findActiveTask();
         if (active) void loadTaskMessages(active);
+      }
+      if (!list.length || !Number.isInteger(latestSeq) || lastEventSeq >= latestSeq || lastEventSeq <= prevSeq) {
+        break;
       }
     }
     if (eventsMode === "polling") {

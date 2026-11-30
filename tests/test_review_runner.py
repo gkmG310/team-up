@@ -162,14 +162,24 @@ class ReviewRunnerTests(unittest.TestCase):
 
     def test_advisor_mode_and_default_runner(self):
         blocked_snap = {
+            "projectId": "proj-alpha",
             "task": {"id": "TASK-ABCDEF01"},
             "agents": [{"id": "dsh", "activity": {"state": "blocked"}}],
         }
-        res = run_review(blocked_snap, mode="advisor", reviewers="antigravity")
+        events = []
+        res = run_review(blocked_snap, mode="advisor", reviewers="antigravity", emit_event=events.append)
         self.assertEqual(res["mode"], "advisor")
         self.assertEqual(res["verdict"], "concern")
+        self.assertTrue(res["advisoryOnly"])
+        self.assertFalse(res["independentReview"])
+        self.assertEqual(res["reviewSource"], "snapshot_state_rules")
+        self.assertIn("非独立审查", res["reviewers"][0]["summary"])
         self.assertEqual(len(res["reviewers"]), 1)
         self.assertEqual(res["reviewers"][0]["role"], "antigravity")
+        # Default rule-only mode must NOT fabricate member worker_progress events
+        self.assertEqual([e["kind"] for e in events], ["lead_summary"])
+        self.assertTrue(events[0]["meta"]["advisoryOnly"])
+        self.assertFalse(events[0]["meta"]["independentReview"])
 
     def test_emit_event_publishes_be02_schema_without_importing_chat_events(self):
         events = []

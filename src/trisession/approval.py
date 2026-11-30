@@ -212,6 +212,27 @@ class ApprovalQueue:
                 and not headless and (task_start or tool in MESSAGE_TOOLS)
                 and hook_evidence not in ("host_completed", "registered")):
             raise denied("host_completion_unverified", "自动执行需要可信的宿主调用完成证明")
+        host_key = [server.endpoint_id, connection_id, generation, call_id]
+        request_id = digest(host_key)
+        sha = digest(args)
+        stored = self.stored_proof(server, request_id, connection_id, generation)
+        previous = self.intents.get(request_id)
+        if stored:
+            if stored[3] != tool or stored[4] != sha:
+                raise denied("approval_call_changed", "同一调用编号已绑定不同审批材料")
+            if stored[5]:
+                verified = None
+                if tool in MESSAGE_TOOLS or task_start or tool == "trisession_claim_task":
+                    verified = self.read_committed_business_receipt(
+                        server, request_id=request_id, connection_id=connection_id,
+                        connection_proof=connection_proof, generation=generation, task_id=task,
+                        attempt=attempt, host_call_id=call_id, tool=tool, args_sha=sha,
+                    )
+                    if not verified:
+                        raise denied("approval_receipt_unverified", "已消费证明无法读回")
+                return self.committed(request_id, stored, verified)
+            if previous is None:
+                return {"ok": True, "requestId": request_id, "state": "expired"}
         if tool in WRITE_TOOLS:
             live = server.service.attempt(task, role, attempt) if attempt > 0 else None
             runtime = server.service._manual_runtime_for(server.endpoint_id)
@@ -231,26 +252,6 @@ class ApprovalQueue:
                 if (not server.service._claim_matches(claim, task, live, server.endpoint, binding)
                         or claim["receipt_id"] != args.get("claimReceiptId")):
                     raise denied("approval_claim_required", "交回须匹配当前尝试的有效领取回执")
-        host_key = [server.endpoint_id, connection_id, generation, call_id]
-        request_id = digest(host_key)
-        sha = digest(args)
-        stored = self.stored_proof(server, request_id, connection_id, generation)
-        previous = self.intents.get(request_id)
-        if stored:
-            if stored[3] != tool or stored[4] != sha:
-                raise denied("approval_call_changed", "同一调用编号已绑定不同审批材料")
-            if stored[5]:
-                if tool in MESSAGE_TOOLS or task_start:
-                    verified = self.read_committed_business_receipt(
-                        server, request_id=request_id, connection_id=connection_id,
-                        connection_proof=connection_proof, generation=generation, task_id=task,
-                        attempt=attempt, host_call_id=call_id, tool=tool, args_sha=sha,
-                    )
-                    if not verified:
-                        raise denied("approval_receipt_unverified", "已消费证明无法读回")
-                return self.committed(request_id, stored)
-            if previous is None:
-                return {"ok": True, "requestId": request_id, "state": "expired"}
         if previous is not None:
             self.require_registration(server, previous)
             if previous.card["argsSha"] != sha or previous.tool != tool or previous.scope != scope:
@@ -328,7 +329,21 @@ class ApprovalQueue:
             ).fetchone()
 
     @staticmethod
-    def committed(request_id: str, row: Any) -> dict[str, Any]:
+    def committed(request_id: str, row: Any, verified: dict[str, Any] | None = None) -> dict[str, Any]:
+        if isinstance(verified, dict) and row[3] == "trisession_claim_task":
+            decision = str(verified.get("decision") or "executed")
+            if decision == "historical":
+                return {"ok": True, "requestId": request_id, "state": "historical",
+                        "decision": "historical", "readOnly": True,
+                        "taskId": row[0], "attempt": row[1], "receiptId": "",
+                        "historicalReceiptId": row[2] or "", "tool": row[3]}
+            if decision in ("activation_pending", "needs_verification"):
+                return {"ok": True, "requestId": request_id, "state": "needs_verification",
+                        "decision": decision, "readOnly": True,
+                        "taskId": row[0], "attempt": row[1], "receiptId": "", "tool": row[3]}
+            return {"ok": True, "requestId": request_id, "state": "committed",
+                    "decision": "executed", "taskId": row[0], "attempt": row[1],
+                    "receiptId": row[2] or "", "tool": row[3]}
         return {"ok": True, "requestId": request_id, "state": "committed",
                 "taskId": row[0], "attempt": row[1], "receiptId": row[2] or "", "tool": row[3]}
 
@@ -436,17 +451,48 @@ class ApprovalQueue:
                 result.update(commit_sha=meta["commit"], content_sha256=receipt["content_sha256"])
             if not meta and (server.endpoint.get("hostType") in ("kimiwork", "kimicode") or getattr(server, "_protected_manual", False)):
                 raise denied("approval_receipt_unverified", "业务回执缺少独立工作树关联")
-            if kind == "claim" and meta.get("dispatch_mode") == "manual_wake":
-                # This is only a historical/business snapshot. The separate, protected
-                # workspace release must independently verify the active NTFS profile.
+            if kind == "claim":
+                # Current claimability/readiness is separated from historical receipts
+                # and requires verifying live attempt state and active NTFS ACLs.
+                handback = conn.execute(
+                    "SELECT receipt_id FROM receipts WHERE task_id=? AND role=? AND attempt_no=? AND kind='handback' AND state='accepted'",
+                    (task_id, current[0]["role"], str(attempt)),
+                ).fetchone()
                 state_pair = (receipt["state"], receipt["write_state"])
-                if receipt["state"] == "handed_back":
+                if handback is not None or receipt["state"] == "handed_back":
                     result["decision"] = "historical"
-                else:
-                    result["decision"] = {
-                        ("claim_activating", "unknown"): "activation_pending",
-                        ("claimed", "writing"): "executed",
-                    }.get(state_pair, "needs_verification")
+                    result["readOnly"] = True
+                elif receipt["state"] == "claim_activating":
+                    result["decision"] = "activation_pending"
+                    result["readOnly"] = True
+                elif receipt["state"] in ("needs_verification", "needs-verification") or receipt["write_state"] == "unknown":
+                    result["decision"] = "needs_verification"
+                    result["readOnly"] = True
+                elif meta.get("dispatch_mode") == "manual_wake":
+                    if state_pair != ("claimed", "writing"):
+                        result["decision"] = "needs_verification"
+                        result["readOnly"] = True
+                elif receipt["state"] not in ("delivered", "claimed"):
+                    result["decision"] = "needs_verification"
+                    result["readOnly"] = True
+                if result["decision"] == "executed" and meta and service.source == "real":
+                    live_attempt = conn.execute(
+                        "SELECT * FROM attempts WHERE task_id=? AND role=? AND attempt_no=?",
+                        (task_id, current[0]["role"], str(attempt)),
+                    ).fetchone()
+                    if live_attempt is None:
+                        result["decision"] = "needs_verification"
+                        result["readOnly"] = True
+                    else:
+                        try:
+                            attempt_dict = dict(live_attempt)
+                            root, acl, frozen = service._manual_worktree_acl(attempt_dict)
+                            service._worktree_validate(attempt_dict)
+                            service._assert_isolated_lock(attempt_dict, conn)
+                            acl.verify(root, writable=True, expected_root=frozen)
+                        except (DomainError, PermissionError, OSError, ValueError):
+                            result["decision"] = "needs_verification"
+                            result["readOnly"] = True
             return result
 
     def status(self, server: Any, *, request_id: str, connection_id: str,
@@ -459,7 +505,8 @@ class ApprovalQueue:
         # A committed receipt can be read without replaying the tool, including after restart.
         row = self.stored_proof(server, request_id, connection_id, generation)
         if row and row[5]:
-            if (row[3] in MESSAGE_TOOLS or
+            verified = None
+            if (row[3] in MESSAGE_TOOLS or row[3] == "trisession_claim_task" or
                     (row[3] in WRITE_TOOLS and getattr(server.service, "_production_task_preauth", False) is True)):
                 verified = self.read_committed_business_receipt(
                     server, request_id=request_id, connection_id=connection_id,
@@ -468,7 +515,7 @@ class ApprovalQueue:
                 )
                 if not verified:
                     raise denied("approval_receipt_unverified", "已消费证明无法读回")
-            return self.committed(request_id, row)
+            return self.committed(request_id, row, verified)
         if (intent is None or intent.server.endpoint_id != server.endpoint_id
                 or intent.connection_id != connection_id or generation != intent.card["bindingGeneration"]):
             raise denied("approval_request_unknown", "找不到与本端点连接匹配的审批")

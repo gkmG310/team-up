@@ -975,6 +975,322 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
             self.assertRegex(meta_after.get("commit", ""), r"^[0-9a-f]{40}$")
             self.assertNotEqual(meta_after["commit"], base_oid)
 
+    def test_dsh_claim_current_state_separated_across_all_three_entries(self):
+        from contextlib import closing
+        import sqlite3
+        from trisession import worktree_acl as acl_mod
+        from trisession.approval import ApprovalQueue, register_connection
+        from trisession.mcp_server import ToolServer
+
+        CLAIM = "trisession_claim_task"
+        fixture, svc, dep, task_id, parent, main_repo, staging_repo, worktree_parent, base_oid = (
+            self._setup_isolated_dsh_fixture()
+        )
+        real_acl = acl_mod.WindowsWorktreeAcl(dep["service_sid"], dep["dsh_medium_client_sid"])
+        dacl_store: dict[str, tuple[str, bool, list[tuple[str, int, int]]]] = {}
+        orig_activate = real_acl.activate
+        orig_seal = real_acl.seal
+        orig_verify = real_acl.verify
+
+        def fake_set_acl(handle, entries):
+            key = os.path.normcase(os.path.abspath(str(handle)))
+            dacl_store[key] = (acl_mod._ADMINS, True, sorted(entries))
+
+        def fake_read_acl(handle):
+            key = os.path.normcase(os.path.abspath(str(handle)))
+            if key not in dacl_store:
+                is_dir = os.path.isdir(key)
+                is_root = os.path.normcase(os.path.dirname(key)) == os.path.normcase(str(worktree_parent))
+                return (acl_mod._ADMINS, True, real_acl._expected_entries(is_dir, writable=False, root=is_root))
+            return dacl_store[key]
+
+        def is_tree_writable(root_path: Path, expected_identity: tuple[int, int]) -> bool:
+            try:
+                orig_verify(root_path, writable=True, expected_root=expected_identity)
+                return True
+            except PermissionError:
+                return False
+
+        def is_tree_sealed(root_path: Path, expected_identity: tuple[int, int]) -> bool:
+            try:
+                orig_verify(root_path, writable=False, expected_root=expected_identity)
+                return True
+            except PermissionError:
+                return False
+
+        dsh_ws = parent / "dsh-host-ws"
+        proof_db = parent / "approval_proofs.sqlite3"
+        proof_db.touch()
+        conn_id = "conn-dsh-claim-sep"
+        cred = "a" * 64
+        del_id = "DEL-" + digest({"dispatch": f"{task_id}/dsh/a1"})[:24]
+
+        def deliver_for_role(_harness, _session_key, envelope):
+            rec = {
+                "delivery_id": envelope["delivery_id"],
+                "dispatch_id": envelope["dispatch_id"],
+                "task_id": envelope["task_id"],
+                "attempt_no": envelope["attempt_no"],
+                "host": envelope["host"],
+                "session_id": envelope["session_id"],
+                "account": envelope.get("account", ""),
+                "workspace": envelope["workspace"],
+            }
+            if envelope.get("execution_workspace"):
+                rec["execution_workspace"] = envelope["execution_workspace"]
+            return {"state": "delivered", "delivery_id": envelope["delivery_id"], "receipt": rec}
+
+        with patch.dict(os.environ, {"TRISESSION_ALLOW_REAL_DELIVERY": "1"}), \
+             patch("trisession.admin_auth.verify_protected_path", return_value=True), \
+             patch("trisession.worktree_acl._open", side_effect=lambda p, **_kw: __import__("contextlib").nullcontext((p, os.path.isdir(p)))), \
+             patch("trisession.worktree_acl._assert_handle_identity"), \
+             patch("trisession.worktree_acl._set_acl", fake_set_acl), \
+             patch("trisession.worktree_acl._read_acl", fake_read_acl), \
+             patch.object(real_acl, "_prepare"), \
+             patch.object(real_acl, "require_protected"), \
+             patch("trisession.worktree_acl.WindowsWorktreeAcl", return_value=real_acl), \
+             patch.object(svc.adapters, "transport", return_value="bridge"), \
+             patch.object(svc.adapters, "probe", return_value=[]), \
+             patch.object(svc.adapters, "worktree_idle", return_value=True), \
+             patch.object(svc.adapters, "deliver", side_effect=deliver_for_role):
+            start.advance(svc, dep)
+            start.advance(svc, dep)
+            dsh_attempt = svc.attempt(task_id, "dsh", 1)
+            wt_root = Path(dsh_attempt["target_workspace"])
+            wt_frozen = (int(dsh_attempt["target_workspace_dev"]), int(dsh_attempt["target_workspace_ino"]))
+            real_acl.seal(wt_root, expected_root=wt_frozen)
+            self.assertTrue(is_tree_sealed(wt_root, wt_frozen))
+
+            config_dir = parent / "config"
+            (config_dir / "mcp").mkdir(parents=True, exist_ok=True)
+            endpoint = {
+                "endpointId": "dsh",
+                "hostType": "dsh",
+                "sessionKey": "dsh",
+                "sessionId": "dsh-sess",
+                "host": "dsh-desktop",
+                "workspace": str(dsh_ws),
+                "roots": [str(wt_root), str(dsh_ws), str(parent)],
+                "account": "acct",
+                "allowedClientSids": [dep["dsh_medium_client_sid"]],
+                "proofDb": str(proof_db),
+            }
+            (config_dir / "mcp" / "dsh.json").write_text(json.dumps(endpoint), encoding="utf-8")
+            server = ToolServer(
+                svc.store.root, config_dir, "dsh",
+                source="real", mode="native",
+                expected_session_id="dsh-sess", expected_workspace=str(dsh_ws),
+                proof_db=proof_db, expected_conv_digest="d" * 64,
+                _coordinator_service=svc, _caller_token=fixture.medium,
+            )
+            server._protected_manual = False
+            reg = register_connection(server, connection_id=conn_id, credential_sha=hashlib.sha256(cred.encode()).hexdigest())
+            self.assertTrue(reg["ok"], reg)
+            with closing(sqlite3.connect(proof_db)) as db:
+                db.execute("PRAGMA journal_mode=DELETE")
+                db.execute("PRAGMA synchronous=FULL")
+                db.commit()
+
+            queue = svc._approval_queue
+
+            def req_claim(call_id):
+                try:
+                    return queue.request(server, tool=CLAIM, args={"taskId": task_id},
+                                         call_id=call_id, connection_id=conn_id, connection_proof=cred)
+                except DomainError as exc:
+                    return exc.as_dict()
+
+            def approve_and_issue(req_id):
+                cards = queue.pending()["requests"]
+                card = next(c for c in cards if c["requestId"] == req_id)
+                dec = queue.decide(req_id, card["displayedDigest"], "approve", server=server)
+                self.assertEqual(dec["state"], "approved")
+                return queue.status(server, request_id=req_id, connection_id=conn_id, connection_proof=cred)
+
+            list_seq = [0]
+
+            def list_via_mcp():
+                list_seq[0] += 1
+                issued_list = queue.request(
+                    server, tool="trisession_list_tasks", args={"taskId": task_id},
+                    call_id=f"dsh-list-{list_seq[0]}", connection_id=conn_id, connection_proof=cred,
+                )
+                self.assertEqual(issued_list.get("state"), "issued", issued_list)
+                res = server.call(
+                    "trisession_list_tasks", {"taskId": task_id},
+                    connection_id=conn_id, connection_proof=cred,
+                    proof_nonce=issued_list["proofNonce"], approval_request_id=issued_list["requestId"],
+                )
+                self.assertFalse(res.get("isError"), res)
+                return res["structuredContent"]["tasks"][0]
+
+            def issue_claim(call_id):
+                req = req_claim(call_id)
+                if req.get("state") == "issued":
+                    return req
+                self.assertEqual(req.get("state"), "pending", req)
+                return approve_and_issue(req["requestId"])
+
+            # Case 1: T2 fails after T1 -> _hold_manual_worktree leaves needs_verification + sealed ACL
+            call_t2_fail = "dsh-claim-t2-fail"
+            issued1 = issue_claim(call_t2_fail)
+            self.assertEqual(issued1["state"], "issued")
+            p1 = issued1
+
+            orig_store_record = svc.store.record
+
+            def fail_t2(etype, **kw):
+                if etype == "task.claimed":
+                    raise sqlite3.OperationalError("simulated T2 failure")
+                return orig_store_record(etype, **kw)
+
+            with patch.object(svc.store, "record", side_effect=fail_t2):
+                claim_fail = server.call(
+                    CLAIM, {"taskId": task_id},
+                    connection_id=conn_id, connection_proof=cred,
+                    proof_nonce=issued1["proofNonce"], approval_request_id=p1["requestId"],
+                )
+            self.assertTrue(claim_fail.get("isError"), claim_fail)
+            self.assertTrue(is_tree_sealed(wt_root, wt_frozen))
+            self.assertFalse(is_tree_writable(wt_root, wt_frozen))
+            with closing(sqlite3.connect(proof_db)) as db:
+                proofs_snap = db.execute(
+                    "SELECT count(*), coalesce(sum(used),0) FROM proofs WHERE tool_name=?", (CLAIM,)
+                ).fetchone()
+            attempts_before = len(svc.store.rows("attempts", task_id=task_id))
+
+            # All 3 entry points must refuse usable claimReceiptId / claimed status
+            r_req = req_claim(call_t2_fail)
+            self.assertEqual(r_req["state"], "needs_verification")
+            self.assertEqual(r_req["receiptId"], "")
+            self.assertTrue(r_req.get("readOnly"))
+            r_stat = queue.status(server, request_id=p1["requestId"], connection_id=conn_id, connection_proof=cred)
+            self.assertEqual(r_stat["state"], "needs_verification")
+            self.assertEqual(r_stat["receiptId"], "")
+            listed = list_via_mcp()
+            self.assertEqual(listed["state"], "needs_verification")
+            self.assertEqual(listed["claimReceiptId"], "")
+
+            # Also check claim_activating (T1 committed before T2 or hold completes) across all 3 entries
+            with svc.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("UPDATE attempts SET state='claim_activating', write_state='unknown' WHERE task_id=? AND role='dsh'", (task_id,))
+                db.execute("COMMIT")
+            r_act_req = req_claim(call_t2_fail)
+            self.assertEqual(r_act_req["state"], "needs_verification")
+            self.assertEqual(r_act_req["decision"], "activation_pending")
+            self.assertEqual(r_act_req["receiptId"], "")
+            r_act_stat = queue.status(server, request_id=p1["requestId"], connection_id=conn_id, connection_proof=cred)
+            self.assertEqual(r_act_stat["state"], "needs_verification")
+            self.assertEqual(r_act_stat["receiptId"], "")
+            listed_act = list_via_mcp()
+            self.assertEqual(listed_act["state"], "needs_verification")
+            self.assertEqual(listed_act["claimReceiptId"], "")
+
+            # New call ID while needs_verification must NOT issue proof or consume proof
+            new_req = req_claim("dsh-claim-after-fail-new")
+            self.assertFalse(new_req["ok"])
+            self.assertEqual(new_req["code"], "approval_dispatch_required")
+            with closing(sqlite3.connect(proof_db)) as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*), coalesce(sum(used),0) FROM proofs WHERE tool_name=?", (CLAIM,)).fetchone(),
+                    proofs_snap,
+                )
+            self.assertEqual(len(svc.store.rows("attempts", task_id=task_id)), attempts_before)
+
+            # Case 2: Successful 2-phase claim -> restart reseals ACL -> all 3 entries refuse claimed
+            with svc.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("DELETE FROM receipts WHERE task_id=? AND role='dsh' AND kind='claim'", (task_id,))
+                db.execute("DELETE FROM task_policy_uses WHERE task_id=? AND role='dsh'", (task_id,))
+                db.execute(
+                    "UPDATE attempts SET state='delivered', write_state='writing' WHERE task_id=? AND role='dsh'",
+                    (task_id,),
+                )
+                db.execute("UPDATE branches SET status='delivered', blocker='' WHERE task_id=? AND role='dsh'", (task_id,))
+                db.execute("COMMIT")
+            svc._approval_queue = ApprovalQueue()
+            queue = svc._approval_queue
+            call_ok = "dsh-claim-ok-before-seal"
+            issued2 = issue_claim(call_ok)
+            self.assertEqual(issued2["state"], "issued")
+            p2 = issued2
+            claim_ok = server.call(
+                CLAIM, {"taskId": task_id},
+                connection_id=conn_id, connection_proof=cred,
+                proof_nonce=issued2["proofNonce"], approval_request_id=p2["requestId"],
+            )
+            self.assertFalse(claim_ok.get("isError"), claim_ok)
+            orig_claim_id = claim_ok["structuredContent"]["claimReceiptId"]
+            self.assertTrue(is_tree_writable(wt_root, wt_frozen))
+
+            # Simulate restart resealing the worktree ACL
+            svc._approval_queue = ApprovalQueue()
+            queue = svc._approval_queue
+            real_acl.seal(wt_root, expected_root=wt_frozen)
+            self.assertFalse(is_tree_writable(wt_root, wt_frozen))
+            with closing(sqlite3.connect(proof_db)) as db:
+                proofs_snap2 = db.execute(
+                    "SELECT count(*), coalesce(sum(used),0) FROM proofs WHERE tool_name=?", (CLAIM,)
+                ).fetchone()
+
+            sealed_req = req_claim(call_ok)
+            self.assertEqual(sealed_req["state"], "needs_verification")
+            self.assertEqual(sealed_req["receiptId"], "")
+            sealed_stat = queue.status(server, request_id=p2["requestId"], connection_id=conn_id, connection_proof=cred)
+            self.assertEqual(sealed_stat["state"], "needs_verification")
+            self.assertEqual(sealed_stat["receiptId"], "")
+            sealed_list = list_via_mcp()
+            self.assertEqual(sealed_list["state"], "needs_verification")
+            self.assertEqual(sealed_list["claimReceiptId"], "")
+            with closing(sqlite3.connect(proof_db)) as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*), coalesce(sum(used),0) FROM proofs WHERE tool_name=?", (CLAIM,)).fetchone(),
+                    proofs_snap2,
+                )
+
+            # Restore live writable ACL -> all 3 entries report committed/claimed with exact original claimReceiptId
+            real_acl.activate(wt_root, expected_root=wt_frozen)
+            self.assertTrue(is_tree_writable(wt_root, wt_frozen))
+            ok_req = req_claim(call_ok)
+            self.assertEqual(ok_req["state"], "committed")
+            self.assertEqual(ok_req["receiptId"], orig_claim_id)
+            ok_stat = queue.status(server, request_id=p2["requestId"], connection_id=conn_id, connection_proof=cred)
+            self.assertEqual(ok_stat["state"], "committed")
+            self.assertEqual(ok_stat["receiptId"], orig_claim_id)
+            ok_list = list_via_mcp()
+            self.assertEqual(ok_list["state"], "claimed")
+            self.assertEqual(ok_list["claimReceiptId"], orig_claim_id)
+
+            # Complete handback on same a1 -> historical claim receipt is strictly read-only across all 3 entries
+            out_file = wt_root / "dsh_final_sep.txt"
+            out_file.write_text("fixed sep\n", encoding="utf-8")
+            out_sha = hashlib.sha256(out_file.read_bytes()).hexdigest()
+            hb = svc.submit_mcp_result(
+                endpoint=endpoint,
+                task_id=task_id,
+                claim_receipt_id=orig_claim_id,
+                summary="DSH sep recovered",
+                artifacts=[{"path": str(out_file), "sha256": out_sha}],
+                evidence=[{"path": str(out_file), "sha256": out_sha}],
+                assertions=[{"name": "dsh_sep", "passed": True}],
+                expected_binding_generation="1",
+            )
+            self.assertTrue(hb["ok"], hb)
+            hist_req = req_claim(call_ok)
+            self.assertEqual(hist_req["state"], "historical")
+            self.assertEqual(hist_req["receiptId"], "")
+            self.assertEqual(hist_req["historicalReceiptId"], orig_claim_id)
+            self.assertTrue(hist_req.get("readOnly"))
+            hist_stat = queue.status(server, request_id=p2["requestId"], connection_id=conn_id, connection_proof=cred)
+            self.assertEqual(hist_stat["state"], "historical")
+            self.assertEqual(hist_stat["receiptId"], "")
+            hist_list = list_via_mcp()
+            self.assertEqual(hist_list["state"], "handed_back")
+            self.assertEqual(hist_list["claimReceiptId"], "")
+            self.assertEqual(hist_list["handbackReceiptId"], hb["receipt"]["receipt_id"])
+            self.assertEqual(svc.attempt(task_id, "dsh", 1)["delivery_id"], del_id)
+
     def test_clean_first_delivery_commits_attempt_and_dispatch_step_in_single_transaction(self):
         fixture, svc, dep, task_id, parent, *_ = self._setup_isolated_dsh_fixture()
         del_id = "DEL-" + digest({"dispatch": f"{task_id}/dsh/a1"})[:24]
@@ -1100,7 +1416,7 @@ class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
         base_result = {"outcome": "completed", "reasonCode": "completed", "exitCode": 0,
                        "outputSha256": "f" * 64, "sessionSha256": "a" * 64}
 
-        # 1) Read-only analysis task completes cleanly without headless_no_project_changes block
+        # 1) Read-only-worded task with zero worktree diff must also fail closed (zero-diff shortcut deferred)
         service_ro = Mock()
         attempt_ro = {
             "task_id": "T-ro", "role": "antigravity", "attempt_no": "1", "state": "claimed",
@@ -1108,7 +1424,7 @@ class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
         }
         service_ro.attempt.return_value = attempt_ro
         service_ro._record.side_effect = lambda _e, *, rows, **_kw: rows["attempts"]
-        service_ro.branch.return_value = {"role": "antigravity", "task_role": "只读分析问题根因并给出结论", "write_scope": "scope:branch"}
+        service_ro.branch.return_value = {"role": "antigravity", "task_role": "只读分析问题根因并给出结论", "write_scope": "scope:readonly"}
         service_ro._attempt_receipt.return_value = {"receipt_id": "CLM-1"}
         service_ro._manual_worktree_acl.return_value = (root, Mock(), (1, 2))
         service_ro._worktree_validate.return_value = {"staging_repo": str(root), "branch": "fixture", "base": "0" * 40}
@@ -1118,18 +1434,46 @@ class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              patch("trisession.attempt_worktree._verify_tree_paths"), \
              patch("trisession.attempt_worktree._worktree_metadata"), \
-             patch("trisession.attempt_worktree._git", return_value=b""), \
-             patch.object(coordinator, "_run_tool", return_value={"state": "accepted", "receiptId": "HB-1"}):
+             patch("trisession.attempt_worktree._git", return_value=b""):
             wt = Path(td)
             service_ro._manual_worktree_acl.return_value = (wt, Mock(), (1, 2))
             lease = {"source": "headless_cli_job", "run": "1" * 64}
-            res = coordinator._finish(service_ro, Mock(), Mock(), attempt_ro, lease, base_result)
-        self.assertEqual(res["completionKind"], "readonly_analysis")
-        self.assertEqual(res["state"], "accepted")
-        service_ro._hold_manual_worktree.assert_not_called()
-        self.assertEqual(ro_events[-1]["kind"], "worker_handback")
+            with self.assertRaises(DomainError) as ro_blocked:
+                coordinator._finish(service_ro, Mock(), Mock(), attempt_ro, lease, base_result)
+        self.assertEqual(ro_blocked.exception.code, "headless_no_project_changes")
+        service_ro._hold_manual_worktree.assert_called_once()
+        self.assertEqual(ro_events[-1]["kind"], "worker_blocked")
 
-        # 2) Edit task with no changes fails closed with warning metadata + worker_blocked event
+        # 2) Writing a controlled analysis artifact inside the isolated worktree succeeds with pinned handback
+        service_art = Mock()
+        attempt_art = {
+            "task_id": "T-art", "role": "antigravity", "attempt_no": "1", "state": "claimed",
+            "worktree_json": json.dumps({"execution_origin": "headless_cli"}),
+        }
+        service_art.attempt.return_value = attempt_art
+        service_art._record.side_effect = lambda _e, *, rows, **_kw: rows["attempts"]
+        service_art.branch.return_value = {"role": "antigravity", "task_role": "只读分析问题根因并给出结论", "write_scope": "scope:branch"}
+        service_art._attempt_receipt.return_value = {"receipt_id": "CLM-2"}
+        service_art._worktree_validate.return_value = {"staging_repo": str(root), "branch": "fixture", "base": "0" * 40}
+        art_events = []
+        coordinator.set_event_callback(service_art, art_events.append)
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td)
+            report = wt / "analysis_report.md"
+            report.write_text("# Root Cause Analysis\nverified artifact\n", encoding="utf-8")
+            service_art._manual_worktree_acl.return_value = (wt, Mock(), (1, 2))
+            with patch("trisession.attempt_worktree._verify_tree_paths"), \
+                 patch("trisession.attempt_worktree._worktree_metadata"), \
+                 patch("trisession.attempt_worktree._git", side_effect=[b"", b"analysis_report.md\0"]), \
+                 patch.object(coordinator, "_run_tool", return_value={"state": "accepted", "receiptId": "HB-ART"}) as run_tool:
+                res = coordinator._finish(service_art, Mock(), Mock(), attempt_art, {"source": "headless_cli_job", "run": "2" * 64}, base_result)
+        self.assertEqual(res["state"], "accepted")
+        self.assertEqual(res["receiptId"], "HB-ART")
+        self.assertNotIn("completionKind", res)
+        self.assertEqual(art_events[-1]["kind"], "worker_handback")
+        run_tool.assert_called_once()
+
+        # 3) Edit task with no changes fails closed with warning metadata + worker_blocked event
         service_edit = Mock()
         attempt_edit = {"task_id": "T-edit", "role": "antigravity", "attempt_no": "1", "state": "claimed"}
         service_edit.attempt.return_value = attempt_edit

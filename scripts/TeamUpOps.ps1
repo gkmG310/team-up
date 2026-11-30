@@ -97,6 +97,13 @@ function Assert-NoReparseAncestors {
     }
 }
 
+function Assert-SafeProgramData {
+    if (-not $ProgramData -or -not (Test-Path -LiteralPath $ProgramData -PathType Container)) {
+        throw ('ProgramData directory not found: ' + $ProgramData)
+    }
+    Assert-NoReparseAncestors -Path $ProgramData -Label 'ProgramData'
+}
+
 function Read-VerifiedFileBytes {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -623,13 +630,29 @@ function Get-RedactedHostReadiness {
         }
         return $result
     }
+    $isAdmin = Test-IsAdministrator
     $publicDir = Join-Path $DeploymentRoot 'public'
     $preloadDir = Join-Path $publicDir 'preload'
     $coordClient = Join-Path $publicDir 'coordinator-client.json'
     $coordOk = Test-Path -LiteralPath $coordClient -PathType Leaf
+    $codexOk = $false
+    $codexPrivateInaccessible = $false
+    $codexPilotPath = Join-Path $DeploymentRoot 'signer-package\scripts\codex_final_pilot.py'
+    try {
+        if (Test-Path -LiteralPath $codexPilotPath -PathType Leaf) {
+            $codexOk = $true
+        } elseif (-not $isAdmin) {
+            $codexPrivateInaccessible = $true
+        }
+    } catch {
+        if (-not $isAdmin) {
+            $codexPrivateInaccessible = $true
+        }
+    }
     $hostChecks = @{
-        codex       = (Test-Path -LiteralPath (Join-Path $DeploymentRoot 'signer-package\scripts\codex_final_pilot.py') -PathType Leaf)
+        codex       = $codexOk
         antigravity = (Test-Path -LiteralPath (Join-Path $preloadDir 'teamupagr9pilot\manifest.json') -PathType Leaf) -or
+                      (Test-Path -LiteralPath (Join-Path $preloadDir 'teamupagr9pilot\plugin.json') -PathType Leaf) -or
                       (Test-Path -LiteralPath (Join-Path $preloadDir 'teamupagr9pilot\package.json') -PathType Leaf)
         opencode    = (Test-Path -LiteralPath (Join-Path $preloadDir 'opencode-config.json') -PathType Leaf) -or
                       (Test-Path -LiteralPath (Join-Path $publicDir 'opencode-config.json') -PathType Leaf)
@@ -638,17 +661,23 @@ function Get-RedactedHostReadiness {
         dsh         = (Test-Path -LiteralPath (Join-Path $publicDir 'dsh-shared-config.json') -PathType Leaf)
     }
     foreach ($h in $hosts) {
-        if (-not $hostChecks[$h]) {
+        if ($h -eq 'codex' -and -not $hostChecks[$h] -and $codexPrivateInaccessible -and $coordOk) {
+            $result[$h] = @{
+                status          = 'unverified'
+                reason          = 'Private signer-package is not readable at Medium IL; verify TeamUpSigner service or run elevated.'
+                suggestedAction = 'none'
+            }
+        } elseif (-not $hostChecks[$h]) {
             $result[$h] = @{
                 status          = 'missing'
                 reason          = ($h + ' preloaded configuration artifact not present.')
-                suggestedAction = ('Re-run Install or Upgrade to publish ' + $h + ' configuration.')
+                suggestedAction = ('Re-run Install with a pinned bundle to publish ' + $h + ' configuration.')
             }
         } elseif (-not $coordOk) {
             $result[$h] = @{
                 status          = 'needs_attention'
                 reason          = 'Coordinator client descriptor is missing.'
-                suggestedAction = 'Run TeamUpOps.ps1 -Action Heal.'
+                suggestedAction = 'Verify public\coordinator-client.json or re-install.'
             }
         } else {
             $result[$h] = @{
@@ -662,23 +691,49 @@ function Get-RedactedHostReadiness {
 }
 
 function Get-TeamUpStatusCard {
-    param([string]$DeploymentRoot)
+    param(
+        [string]$DeploymentRoot,
+        [object[]]$Processes = $null,
+        [hashtable]$ServiceStatesOverride = $null
+    )
     $services = @('TeamUpCoordinator', 'TeamUpSigner')
     $svcStates = [ordered]@{}
     $allRunning = $true
     $anyPresent = $false
     foreach ($svcName in $services) {
-        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-        if ($null -eq $svc) {
-            $svcStates[$svcName] = 'Missing'
-            $allRunning = $false
+        if ($null -ne $ServiceStatesOverride -and $ServiceStatesOverride.ContainsKey($svcName)) {
+            $st = [string]$ServiceStatesOverride[$svcName]
+            $svcStates[$svcName] = $st
+            if ($st -ne 'Missing') { $anyPresent = $true }
+            if ($st -ne 'Running') { $allRunning = $false }
         } else {
-            $anyPresent = $true
-            $svcStates[$svcName] = [string]$svc.Status
-            if ($svc.Status -ne 'Running') { $allRunning = $false }
+            $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+            if ($null -eq $svc) {
+                $svcStates[$svcName] = 'Missing'
+                $allRunning = $false
+            } else {
+                $anyPresent = $true
+                $svcStates[$svcName] = [string]$svc.Status
+                if ($svc.Status -ne 'Running') { $allRunning = $false }
+            }
         }
     }
-    $locks = if ($DeploymentRoot) { @(Get-TeamUpLockHolders -DeploymentRoot $DeploymentRoot) } else { @() }
+    $observed = @(if ($null -ne $Processes) {
+        $Processes
+    } elseif ($DeploymentRoot) {
+        Get-TeamUpLockHolders -DeploymentRoot $DeploymentRoot
+    })
+    $boardProcs = @($observed | Where-Object { $_.Component -eq 'kimi_board' })
+    $runnerProcs = @($observed | Where-Object { $_.Component -eq 'headless_desktop' })
+    $approvalProcs = @($observed | Where-Object { $_.Component -eq 'approval_window' })
+    $hostProcs = @($observed | Where-Object { $_.Component -in @('dsh_bridge', 'dsh_mcp', 'opencode_pipe', 'opencode_cli') })
+    $healthyRuntimeComponents = @('service_worker', 'kimi_board', 'headless_desktop', 'approval_window', 'dsh_bridge', 'dsh_mcp', 'opencode_pipe')
+    $residualLocks = @(if ($allRunning) {
+        $observed | Where-Object { $_.Component -notin $healthyRuntimeComponents }
+    } else {
+        $observed
+    })
+
     $hostSummary = Get-RedactedHostReadiness -DeploymentRoot $DeploymentRoot
     $tagPart = ''
     if ($DeploymentRoot -and ((Split-Path -Leaf $DeploymentRoot) -match '-([a-f0-9]{8})$')) {
@@ -697,7 +752,7 @@ function Get-TeamUpStatusCard {
         'not_installed'
     } elseif (-not $allRunning) {
         'degraded'
-    } elseif ($locks.Count -gt 0) {
+    } elseif ($residualLocks.Count -gt 0) {
         'locked'
     } elseif ($hasHostIssue) {
         'action_required'
@@ -705,25 +760,53 @@ function Get-TeamUpStatusCard {
         'healthy'
     }
     return [ordered]@{
-        schema        = 'teamup.ops.status.v1'
-        deploymentId  = $depId
-        ledgerId      = $ledgerId
-        root          = $DeploymentRoot
-        servicesOk    = ($anyPresent -and $allRunning)
-        services      = $svcStates
-        overallStatus = $overall
-        hosts         = $hostSummary
-        lockHolders   = @($locks | ForEach-Object {
+        schema         = 'teamup.ops.status.v1'
+        deploymentId   = $depId
+        ledgerId       = $ledgerId
+        root           = $DeploymentRoot
+        servicesOk     = ($anyPresent -and $allRunning)
+        services       = $svcStates
+        board          = [ordered]@{
+            status = if ($boardProcs.Count -gt 0) { 'running' } else { 'stopped' }
+            count  = $boardProcs.Count
+            pids   = @($boardProcs | ForEach-Object { [int]$_.ProcessId })
+        }
+        desktopRunner  = [ordered]@{
+            status = if ($runnerProcs.Count -gt 0) { 'running' } else { 'stopped' }
+            count  = $runnerProcs.Count
+            pids   = @($runnerProcs | ForEach-Object { [int]$_.ProcessId })
+        }
+        approvalWindow = [ordered]@{
+            status = if ($approvalProcs.Count -gt 0) { 'running' } else { 'stopped' }
+            count  = $approvalProcs.Count
+            pids   = @($approvalProcs | ForEach-Object { [int]$_.ProcessId })
+        }
+        hostProcesses  = @($hostProcs | ForEach-Object {
             [ordered]@{
-                pid       = $_.ProcessId
-                name      = $_.Name
-                component = $_.Component
-                phase     = $_.Phase
+                pid       = [int]$_.ProcessId
+                name      = [string]$_.Name
+                component = [string]$_.Component
             }
         })
-        lockCount     = $locks.Count
-        redacted      = $true
-        displayMode   = 'medium_il_readonly'
+        handleEvidence = [ordered]@{
+            measured = $false
+            status   = 'unverified'
+            method   = 'win32_process_cmdline_only'
+            note     = 'Medium IL Status inspects SCM services and Win32_Process command lines only; open write-handle proof requires elevated seal/closeout.'
+        }
+        overallStatus  = $overall
+        hosts          = $hostSummary
+        lockHolders    = @($residualLocks | ForEach-Object {
+            [ordered]@{
+                pid       = [int]$_.ProcessId
+                name      = [string]$_.Name
+                component = [string]$_.Component
+                phase     = [string]$_.Phase
+            }
+        })
+        lockCount      = $residualLocks.Count
+        redacted       = $true
+        displayMode    = 'medium_il_readonly'
     }
 }
 
@@ -1114,41 +1197,22 @@ function Invoke-TeamUpInstall {
 
 function Invoke-TeamUpHeal {
     param([string]$DeploymentRoot)
-    if (-not (Test-IsAdministrator)) {
-        throw 'Heal requires Administrator (High IL) privilege.'
-    }
-    if (-not $DeploymentRoot) {
-        throw 'No active TeamUpR9SixProd-* deployment found to heal.'
-    }
-    $id = Assert-ProductionDeploymentIdentity -DeploymentRoot $DeploymentRoot -RequireCurrentApprover
-    Stop-VerifiedDeploymentProcesses -Identity $id -AllowedPhases @('stop_plugin_components', 'stop_child_pids') -IgnoreMissing
-    $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
-    foreach ($svcName in @('TeamUpCoordinator', 'TeamUpSigner')) {
-        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-        if ($null -eq $svc) {
-            throw ('Missing Windows service ' + $svcName + '; run Upgrade or Install.')
-        }
-        try {
-            if ($svc.Status -ne 'Running') {
-                & $sc start $svcName | Out-Null
-                $svc.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(45))
-            }
-        } finally {
-            $svc.Dispose()
-        }
-    }
-    if (-not $id.ApprovalTask) {
-        throw 'Scheduled task TeamUpApproval is missing; run Upgrade or Install.'
-    }
-    Write-Output ('Healed production deployment: ' + $id.RootFull)
+    throw 'Elevated Heal is disabled in this release because High IL cannot restore Medium IL desktop board/CLI processes. Use verified TeamUpServiceControl.ps1 -Action Stop and -Action Start from ordinary desktop PowerShell.'
 }
 
-if ($Action -in @('Install', 'Upgrade')) {
+if ($Action -eq 'Upgrade') {
+    throw 'One-click Upgrade is disabled in this release: a new Tag creates a fresh ledger with no automatic rollback or a1 migration. Run separately approved Retire first, then clean Install with a pinned bundle.'
+}
+if ($Action -eq 'Heal') {
+    throw 'Elevated Heal is disabled in this release because High IL cannot restore Medium IL desktop board/CLI processes. Use verified TeamUpServiceControl.ps1 -Action Stop and -Action Start from ordinary desktop PowerShell.'
+}
+
+if ($Action -eq 'Install') {
     $null = Test-TeamUpInstallPrerequisites -BundlePath $Bundle -RuntimeArchivePath $RuntimeArchive `
         -ExpectedManifestSha256 $ManifestSha256 -ExpectedLauncherSha256 $LauncherSha256
 }
 
-$adminRequiredActions = @('Install', 'Upgrade', 'Retire', 'Heal')
+$adminRequiredActions = @('Install', 'Retire')
 if (($adminRequiredActions -contains $Action) -and -not (Test-IsAdministrator)) {
     Invoke-SingleUacElevation
 }
@@ -1192,36 +1256,15 @@ switch ($Action) {
     }
     'Install' {
         if ($activeRoot) {
-            throw ('Active production deployment already exists at ' + $activeRoot + '. Use -Action Upgrade or Retire first.')
+            throw ('Active production deployment already exists at ' + $activeRoot + '. Run separately approved Retire first before clean Install.')
         }
         Invoke-TeamUpInstall -RequestedTag $newTagArg -BundlePath $Bundle `
             -ExpectedManifestSha256 $ManifestSha256 -ExpectedLauncherSha256 $LauncherSha256
     }
     'Upgrade' {
-        $prereq = Test-TeamUpInstallPrerequisites -BundlePath $Bundle -RuntimeArchivePath $RuntimeArchive `
-            -ExpectedManifestSha256 $ManifestSha256 -ExpectedLauncherSha256 $LauncherSha256
-        $retiredTag = ''
-        if ($activeRoot -and ((Split-Path -Leaf $activeRoot) -match '-([a-fA-F0-9]{8})$')) {
-            $retiredTag = $Matches[1].ToLowerInvariant()
-        }
-        $manifestTag = ([string]$prereq.ManifestObj.tag).Trim().ToLowerInvariant()
-        if ($newTagArg -and $newTagArg.Trim().ToLowerInvariant() -cne $manifestTag) {
-            throw 'Requested -Tag does not match pinned manifest tag.'
-        }
-        if ($retiredTag -and $manifestTag -ceq $retiredTag) {
-            throw ('Upgrade requires a bundle with a fresh manifest tag different from ' + $retiredTag)
-        }
-        $exclude = if ($retiredTag) { @($retiredTag) } else { @() }
-        if ((New-UniquePilotTag -PreferredTag $manifestTag -ExcludeTags $exclude) -cne $manifestTag) {
-            throw ('Pinned manifest tag ' + $manifestTag + ' is already in use; supply a fresh candidate bundle.')
-        }
-        if ($activeRoot) {
-            Invoke-TeamUpRetire -DeploymentRoot $activeRoot
-        }
-        Invoke-TeamUpInstall -RequestedTag $manifestTag -BundlePath $Bundle `
-            -ExpectedManifestSha256 $ManifestSha256 -ExpectedLauncherSha256 $LauncherSha256 -ExcludeTags $exclude
+        throw 'One-click Upgrade is disabled in this release: a new Tag creates a fresh ledger with no automatic rollback or a1 migration. Run separately approved Retire first, then clean Install with a pinned bundle.'
     }
     'Heal' {
-        Invoke-TeamUpHeal -DeploymentRoot $activeRoot
+        throw 'Elevated Heal is disabled in this release because High IL cannot restore Medium IL desktop board/CLI processes. Use verified TeamUpServiceControl.ps1 -Action Stop and -Action Start from ordinary desktop PowerShell.'
     }
 }

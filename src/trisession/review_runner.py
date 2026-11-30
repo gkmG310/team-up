@@ -135,12 +135,12 @@ def _default_review_runner(packet: Mapping[str, Any]) -> dict[str, Any]:
         return {
             "verdict": "concern",
             "findings": findings,
-            "summary": f"{lens} 审查发现 {len(findings)} 项待核状态。",
+            "summary": f"快照状态规则建议（{lens}，非独立审查）：发现 {len(findings)} 项待核状态。",
         }
     return {
         "verdict": "pass",
         "findings": [],
-        "summary": f"{lens} 独立只读核查通过。",
+        "summary": f"快照状态规则建议（{lens}，非独立审查）：当前快照未发现阻塞或待核分支。",
     }
 
 
@@ -365,6 +365,8 @@ def run_review(
     task_ref = packets[0]["taskRef"]
     raw_task = snapshot.get("task") if isinstance(snapshot.get("task"), Mapping) else {}
     project_id = _clean_text(snapshot.get("projectId") or raw_task.get("projectId") or "proj-default", 64) or "proj-default"
+    is_default_rules = runner is None
+    review_source = "snapshot_state_rules" if is_default_rules else "custom_runner"
     active_runner = runner or _default_review_runner
 
     reviewer_results: list[dict[str, Any]] = []
@@ -376,24 +378,26 @@ def run_review(
         record = _normalize_reviewer_output(status, output, err, role, lens)
         reviewer_results.append(record)
         all_findings.extend(record["findings"])
-        _emit(
-            emit_event,
-            kind="worker_progress",
-            task_id=task_ref,
-            project_id=project_id,
-            sender_role=role,
-            text=f"[{lens}] {record['verdict']}: {record['summary']}",
-            meta={
-                "taskRef": task_ref,
-                "mode": mode,
-                "role": role,
-                "lens": lens,
-                "status": record["status"],
-                "verdict": record["verdict"],
-                "findings": list(record["findings"]),
-                "readOnly": True,
-            },
-        )
+        if not is_default_rules:
+            _emit(
+                emit_event,
+                kind="worker_progress",
+                task_id=task_ref,
+                project_id=project_id,
+                sender_role=role,
+                text=f"[{lens}] {record['verdict']}: {record['summary']}",
+                meta={
+                    "taskRef": task_ref,
+                    "mode": mode,
+                    "role": role,
+                    "lens": lens,
+                    "status": record["status"],
+                    "verdict": record["verdict"],
+                    "findings": list(record["findings"]),
+                    "readOnly": True,
+                    "independentReview": True,
+                },
+            )
 
     if any(f["severity"] == "blocker" for f in all_findings):
         verdict = "blocker"
@@ -405,12 +409,20 @@ def run_review(
         verdict = "pass"
 
     blocks_release = verdict == "blocker"
-    summary = (
-        f"{mode} review verdict={verdict} "
-        f"({len(reviewer_results)} reviewer(s), {len(all_findings)} finding(s)"
-        + (", release blocked" if blocks_release else "")
-        + ")."
-    )
+    if is_default_rules:
+        summary = (
+            f"snapshot state rule advisory ({mode}, verdict={verdict}, "
+            f"{len(reviewer_results)} lens check(s), {len(all_findings)} finding(s)"
+            + (", release blocked" if blocks_release else "")
+            + "; not an independent model review)."
+        )
+    else:
+        summary = (
+            f"{mode} review verdict={verdict} "
+            f"({len(reviewer_results)} reviewer(s), {len(all_findings)} finding(s)"
+            + (", release blocked" if blocks_release else "")
+            + ")."
+        )
     _emit(
         emit_event,
         kind="lead_summary",
@@ -427,6 +439,9 @@ def run_review(
             "findingCount": len(all_findings),
             "findings": list(all_findings),
             "readOnly": True,
+            "advisoryOnly": is_default_rules,
+            "independentReview": not is_default_rules,
+            "reviewSource": review_source,
         },
     )
 
@@ -434,6 +449,9 @@ def run_review(
         "mode": mode,
         "taskRef": task_ref,
         "readOnly": True,
+        "advisoryOnly": is_default_rules,
+        "independentReview": not is_default_rules,
+        "reviewSource": review_source,
         "verdict": verdict,
         "blocksRelease": blocks_release,
         "summary": summary,

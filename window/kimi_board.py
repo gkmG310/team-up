@@ -451,8 +451,22 @@ def _redact_readable_files(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sanitized
 
 
-def _host_configs_from_snapshot(snapshot: dict[str, Any] | None, *, online: bool) -> dict[str, Any]:
+def _host_configs_from_snapshot(
+    snapshot: dict[str, Any] | None,
+    *,
+    online: bool,
+    mark_unverified: bool = True,
+) -> dict[str, Any]:
     if not isinstance(snapshot, dict):
+        if mark_unverified:
+            return {
+                host: {
+                    "present": True,
+                    "unverified": True,
+                    "reason": "只读快照不可用，本机宿主自检未执行（待核验）",
+                }
+                for host in ops_engine.ALL_HOSTS
+            }
         return {host: None for host in ops_engine.ALL_HOSTS}
     by_id: dict[str, dict[str, Any]] = {}
     for row in snapshot.get("bindingSessions") or []:
@@ -461,18 +475,26 @@ def _host_configs_from_snapshot(snapshot: dict[str, Any] | None, *, online: bool
     configs: dict[str, Any] = {}
     for host in ops_engine.ALL_HOSTS:
         row = by_id.get(host)
-        if not row:
-            configs[host] = None
+        if not row or str(row.get("state") or "") == "unbound":
+            if mark_unverified:
+                configs[host] = {
+                    "present": True,
+                    "unverified": True,
+                    "reason": "只读快照未包含该端已登记绑定（未核验本机宿主配置与进程）",
+                }
+            else:
+                configs[host] = None
             continue
         state_val = str(row.get("state") or "")
-        if state_val == "unbound":
-            configs[host] = None
-        else:
-            configs[host] = {
-                "present": True,
-                "pipe_ok": bool(online),
-                "binding_verified": state_val == "verified",
-            }
+        cfg: dict[str, Any] = {
+            "present": True,
+            "pipe_ok": bool(online),
+            "binding_verified": state_val == "verified",
+        }
+        if mark_unverified:
+            cfg["unverified"] = True
+            cfg["reason"] = f"仅来自只读快照视图（绑定状态：{state_val}；未核验本机宿主配置与进程）"
+        configs[host] = cfg
     return configs
 
 
@@ -823,7 +845,7 @@ def make_handler(
                 code = str(exc)
                 self._draft_error(409 if code == "project_id_conflict" else 400, code)
                 return
-            self._draft_json(201, {"ok": True, "project": project})
+            self._draft_json(201, {"ok": True, "project": project, "scope": "local_workbench_view_only"})
 
         def _task_messages_get(self, raw_task_ref: str, query: str) -> None:
             if not self._draft_origin(browser_read=True):
@@ -892,9 +914,10 @@ def make_handler(
             sender_role = "user"
             msg_kind = "user_followup"
             title = data.get("title", "")
-            meta = data.get("meta")
-            if meta is None:
-                meta = {}
+            raw_meta = data.get("meta")
+            note_meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            note_meta["deliveryMode"] = "local_workbench_note"
+            note_meta["deliveredToHosts"] = False
             try:
                 with db_lock, closing(self._open_db()) as conn:
                     msg = project_store.append_message(
@@ -905,7 +928,7 @@ def make_handler(
                         msg_kind,
                         title=title,
                         body=body_text,
-                        meta=meta,
+                        meta=note_meta,
                     )
                 event = _publish_event(
                     project_id=project_id,
@@ -913,14 +936,20 @@ def make_handler(
                     sender_role=sender_role,
                     kind=msg_kind,
                     text=body_text,
-                    meta={**(meta if isinstance(meta, dict) else {}), "msgId": msg["id"]},
+                    meta={**note_meta, "msgId": msg["id"]},
                 )
             except ValueError as exc:
                 code = str(exc)
                 status_code = 409 if code == "task_project_mismatch" else 404 if code == "unknown_project" else 400
                 self._draft_error(status_code, code)
                 return
-            self._draft_json(201, {"ok": True, "message": msg, "event": event})
+            self._draft_json(201, {
+                "ok": True,
+                "message": msg,
+                "event": event,
+                "deliveryMode": "local_workbench_note",
+                "deliveredToHosts": False,
+            })
 
         def _live_quotas(self, snapshot: dict[str, Any] | None) -> dict[str, Any]:
             if callable(quotas_provider):
@@ -1303,17 +1332,28 @@ def make_handler(
                 else:
                     self._draft_error(400, "invalid_reviewers")
                     return
-            snapshot, _, _ = self._snapshot()
+            snapshot, online, _ = self._snapshot()
             if not isinstance(snapshot, dict):
                 self._draft_error(503, "snapshot_unavailable")
                 return
+            if not online:
+                self._draft_error(503, "snapshot_stale")
+                return
+            live_task = snapshot.get("task") if isinstance(snapshot.get("task"), dict) else {}
+            live_task_id = str(live_task.get("id") or "").strip()
+            if not live_task_id:
+                self._draft_error(409, "no_active_task")
+                return
+            if task_ref is not None and task_ref != live_task_id:
+                self._draft_error(409, "task_id_mismatch")
+                return
+            live_project_id = str(snapshot.get("projectId") or live_task.get("projectId") or "").strip()
+            if project_id is not None and live_project_id and project_id != live_project_id:
+                self._draft_error(409, "project_id_mismatch")
+                return
             snap_for_review = dict(snapshot)
-            if project_id:
+            if project_id and not live_project_id:
                 snap_for_review["projectId"] = project_id
-            if task_ref:
-                snap_task = dict(snap_for_review.get("task") if isinstance(snap_for_review.get("task"), dict) else {})
-                snap_task["id"] = task_ref
-                snap_for_review["task"] = snap_task
 
             def _emit_to_bus(ev: dict[str, Any]) -> None:
                 _publish_event(
@@ -1339,16 +1379,26 @@ def make_handler(
                 self._draft_error(409, str(exc) or "review_unavailable")
                 return
             review_source = "custom_runner" if callable(review_runner_fn) else "snapshot_state_rules"
+            advisory_only = bool(result.get("advisoryOnly", not callable(review_runner_fn)))
+            independent_review = bool(result.get("independentReview", callable(review_runner_fn)))
             record = {
                 **result,
                 "reviewSource": review_source,
+                "advisoryOnly": advisory_only,
+                "independentReview": independent_review,
                 "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
             with reviews_lock:
                 stored_reviews.append(record)
                 if len(stored_reviews) > 20:
                     del stored_reviews[:-20]
-            self._draft_json(200, {"ok": True, "review": record, "reviewSource": review_source})
+            self._draft_json(200, {
+                "ok": True,
+                "review": record,
+                "reviewSource": review_source,
+                "advisoryOnly": advisory_only,
+                "independentReview": independent_review,
+            })
 
         def _ops_status_get(self) -> None:
             if not self._draft_origin(browser_read=True):
@@ -1358,7 +1408,8 @@ def make_handler(
             dep_id = deployment_id
             ledger_id = ""
             services_ok = bool(online and snapshot is not None)
-            host_configs = _host_configs_from_snapshot(snapshot, online=online)
+            from_ops_provider = False
+            host_configs = _host_configs_from_snapshot(snapshot, online=online, mark_unverified=True)
             lock_holders: list[dict[str, Any]] = []
             if isinstance(snapshot, dict):
                 source_info = snapshot.get("source")
@@ -1367,6 +1418,7 @@ def make_handler(
             if callable(ops_provider):
                 provided = ops_provider()
                 if isinstance(provided, dict):
+                    from_ops_provider = True
                     if isinstance(provided.get("deployment_id"), str):
                         dep_id = provided["deployment_id"]
                     if isinstance(provided.get("ledger_id"), str):
@@ -1379,12 +1431,57 @@ def make_handler(
                         lock_holders = provided["lock_holders"]
             self_check = ops_engine.host_self_check(host_configs)
             capabilities = self._runtime_capabilities(snapshot)
+            if from_ops_provider:
+                svc_probe_status = "verified" if services_ok else "degraded"
+                probes = {
+                    "snapshotPipe": {"status": "verified" if (online and snapshot is not None) else "offline", "measured": True, "label": "只读快照通道"},
+                    "coordinatorService": {"status": svc_probe_status, "measured": True, "label": "TeamUpCoordinator 服务"},
+                    "signerService": {"status": svc_probe_status, "measured": True, "label": "TeamUpSigner 服务"},
+                    "hosts": {"status": "verified" if self_check["summary"]["all_ready"] else "needs_attention", "measured": True, "label": "六端宿主自检"},
+                    "residualWriteLocks": {"status": "locked" if lock_holders else "clear", "measured": True, "label": "残留写锁/句柄"},
+                }
+            else:
+                probes = {
+                    "snapshotPipe": {
+                        "status": "verified" if (online and snapshot is not None) else "offline",
+                        "measured": True,
+                        "label": "只读快照通道",
+                        "note": "仅证明受保护只读快照可读" if (online and snapshot is not None) else "只读快照暂未连接",
+                    },
+                    "coordinatorService": {
+                        "status": "unverified",
+                        "measured": False,
+                        "label": "TeamUpCoordinator 服务",
+                        "note": "未在看板进程中直接查询 SCM 服务状态",
+                    },
+                    "signerService": {
+                        "status": "unverified",
+                        "measured": False,
+                        "label": "TeamUpSigner 服务",
+                        "note": "看板未直接核验签发服务",
+                    },
+                    "hosts": {
+                        "status": "unverified",
+                        "measured": False,
+                        "label": "六端宿主自检",
+                        "note": "仅展示快照绑定视图，未检查本机宿主文件或进程",
+                    },
+                    "residualWriteLocks": {
+                        "status": "unverified",
+                        "measured": False,
+                        "label": "残留写锁/句柄",
+                        "note": "Medium IL 看板未执行内核句柄与进程自检",
+                    },
+                }
             card = ops_engine.build_ops_status_card(
                 deployment_id=dep_id,
                 ledger_id=ledger_id,
                 services_ok=services_ok,
                 host_summary=self_check,
                 lock_holders=lock_holders,
+                services_verified=from_ops_provider,
+                locks_verified=from_ops_provider,
+                probes=probes,
             )
             card = {**card, "capabilities": capabilities}
             self._draft_json(200, {

@@ -909,10 +909,57 @@ class WorkbenchP2ApiTests(unittest.TestCase):
             self.assertFalse(json.loads(pol_body)["applied"])
             self.assertEqual(json.loads(pol_body)["source"], "local_preview_manual_high_il_only")
 
-            st, rev_body, _ = self._req(port, "POST", "/api/reviews/run", body={"mode": "committee"}, headers=post_headers)
-            self.assertEqual(st, 200)
-            self.assertEqual(json.loads(rev_body)["reviewSource"], "snapshot_state_rules")
+            # Stale offline snapshot must fail closed on /api/reviews/run
+            with patch.object(state, "snapshot", return_value=(snapshot, True, "01:00:00")):
+                st, stale_body, _ = self._req(port, "POST", "/api/reviews/run", body={"mode": "committee"}, headers=post_headers)
+                self.assertEqual(st, 503)
+                self.assertEqual(json.loads(stale_body)["code"], "snapshot_stale")
+
+            # Online snapshot -> validates exact task_id / project_id and returns advisory metadata truthfully
+            with patch.object(state, "snapshot", return_value=(snapshot, False, "01:00:00")):
+                st, bad_task_body, _ = self._req(
+                    port, "POST", "/api/reviews/run",
+                    body={"mode": "committee", "task_ref": "TASK-99999999"}, headers=post_headers,
+                )
+                self.assertEqual(st, 409)
+                self.assertEqual(json.loads(bad_task_body)["code"], "task_id_mismatch")
+
+                st, bad_proj_body, _ = self._req(
+                    port, "POST", "/api/reviews/run",
+                    body={"mode": "committee", "project_id": "proj-other"}, headers=post_headers,
+                )
+                self.assertEqual(st, 409)
+                self.assertEqual(json.loads(bad_proj_body)["code"], "project_id_mismatch")
+
+                st, rev_body, _ = self._req(port, "POST", "/api/reviews/run", body={"mode": "committee"}, headers=post_headers)
+                self.assertEqual(st, 200)
+                rev_json = json.loads(rev_body)
+                self.assertEqual(rev_json["reviewSource"], "snapshot_state_rules")
+                self.assertTrue(rev_json["advisoryOnly"])
+                self.assertFalse(rev_json["independentReview"])
             self.assertEqual(self._req(port, "POST", "/api/drafts/approve", body={}, headers=post_headers)[0], 404)
+
+            # Ops status without ops_provider must separate measured snapshotPipe from unverified services/hosts/locks
+            st, ops_unverified_body, _ = self._req(port, "GET", "/api/ops/status", headers=get_headers)
+            self.assertEqual(st, 200)
+            ops_card = json.loads(ops_unverified_body)["statusCard"]
+            self.assertFalse(ops_card["servicesVerified"])
+            self.assertFalse(ops_card["locksVerified"])
+            self.assertEqual(ops_card["overallStatus"], "unverified")
+            self.assertTrue(ops_card["probes"]["snapshotPipe"]["measured"])
+            self.assertFalse(ops_card["probes"]["coordinatorService"]["measured"])
+            self.assertEqual(ops_card["probes"]["residualWriteLocks"]["status"], "unverified")
+
+            # Follow-up message reports truthful local note delivery mode
+            st, msg_body, _ = self._req(
+                port, "POST", "/api/tasks/TASK-AABB1234/messages",
+                body={"project_id": "proj-default", "body": "local note only"},
+                headers=post_headers,
+            )
+            self.assertEqual(st, 201)
+            msg_json = json.loads(msg_body)
+            self.assertEqual(msg_json["deliveryMode"], "local_workbench_note")
+            self.assertFalse(msg_json["deliveredToHosts"])
 
             # Protected approval-window.json becomes active for focus & capabilities
             reg_path = cfg_dir / "approval-window.json"
@@ -930,6 +977,285 @@ class WorkbenchP2ApiTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertTrue(json.loads(foc_body)["ok"])
                 focused.assert_called_once()
+
+    def test_workbench_js_pagination_diff_404_fallback_task_isolation_and_truthful_labels(self):
+        import shutil
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable")
+        bus = chat_events.ChatEventBus()
+        for idx in range(1, 206):
+            bus.publish(
+                project_id="proj-default",
+                task_id="TASK-AABB1234",
+                sender_role="dsh",
+                kind="worker_progress",
+                text=f"progress-item-{idx}",
+                meta={"seqTag": idx},
+            )
+        legacy_diff = Mock(return_value={
+            "ok": True,
+            "taskRef": "TASK-AABB1234",
+            "role": "dsh",
+            "files": [{"path": "src/demo.py", "status": "modified", "hunks": [{"header": "@@ -1 +1 @@", "lines": [{"kind": "add", "text": "+ok"}]}]}],
+            "truncated": False,
+        })
+        server, origin, _, _ = self._start_server(event_bus=bus)
+        port = server.server_port
+
+        # First verify HTTP /api/events pagination directly returns 200 then 5 = 205 unique events
+        get_headers = {"Origin": origin}
+        st1, b1, _ = self._req(port, "GET", "/api/events?since=0", headers=get_headers)
+        self.assertEqual(st1, 200)
+        p1 = json.loads(b1)
+        self.assertEqual(len(p1["events"]), 200)
+        self.assertEqual(p1["cursor"], 200)
+        self.assertEqual(p1["latestSeq"], 205)
+        st2, b2, _ = self._req(port, "GET", f"/api/events?since={p1['cursor']}", headers=get_headers)
+        self.assertEqual(st2, 200)
+        p2 = json.loads(b2)
+        self.assertEqual(len(p2["events"]), 5)
+        self.assertEqual(p2["cursor"], 205)
+
+        wb_js = Path(__file__).resolve().parents[1] / "window" / "kimi_vendor" / "workbench.js"
+        node_harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const wbCode = fs.readFileSync(process.argv[1], 'utf8');
+const BASE_ORIGIN = process.argv[2];
+
+class FakeNode {
+  constructor(tag, id = '') {
+    this.tagName = String(tag).toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.listeners = {};
+    this.dataset = {};
+    this.style = { setProperty() {} };
+    this.classList = {
+      _set: new Set(),
+      add: (...a) => a.forEach((x) => this.classList._set.add(x)),
+      remove: (...a) => a.forEach((x) => this.classList._set.delete(x)),
+      toggle: (x, f) => (f === undefined ? (this.classList._set.has(x) ? this.classList._set.delete(x) : this.classList._set.add(x)) : (f ? this.classList._set.add(x) : this.classList._set.delete(x))),
+      contains: (x) => this.classList._set.has(x),
+    };
+    this.attributes = {};
+    this.options = [];
+    this.hidden = false;
+    this.disabled = false;
+    this.value = '';
+    this.textContent = '';
+    this.className = '';
+  }
+  append(...items) {
+    for (const item of items) {
+      if (item && typeof item === 'object') this.children.push(item);
+      else if (item !== undefined && item !== null) this.children.push(new FakeNode('#text'));
+    }
+  }
+  replaceChildren(...items) {
+    this.children = [];
+    this.append(...items);
+  }
+  addEventListener(ev, fn) {
+    (this.listeners[ev] = this.listeners[ev] || []).push(fn);
+  }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  focus() {}
+  blur() {}
+  remove() {}
+  querySelector() { return new FakeNode('div'); }
+  querySelectorAll() { return []; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 20 }; }
+  click() { (this.listeners.click || []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} })); }
+}
+
+const byId = new Map();
+const getEl = (id) => {
+  if (!byId.has(id)) {
+    const el = new FakeNode(id.includes('role') || id.includes('select') || id === 'approval-tier' ? 'select' : 'div', id);
+    if (id === 'review-mode-select') el.value = 'committee';
+    if (id === 'diff-role') { el.value = 'dsh'; el.options = [{ value: 'dsh' }]; }
+    byId.set(id, el);
+  }
+  return byId.get(id);
+};
+
+let esInstance = null;
+let snapshotPollFn = null;
+const fetchCalls = [];
+const sampleSnap = {
+  contractVersion: '2.2.0',
+  projectId: 'proj-default',
+  task: { id: 'TASK-AABB1234', title: 'Task One' },
+  agents: [{ id: 'codex', activity: { state: 'executing' } }, { id: 'dsh', activity: { state: 'executing' } }],
+  bindingSessions: [{ id: 'codex', state: 'verified' }, { id: 'dsh', state: 'verified' }],
+};
+
+class FakeEventSource {
+  constructor(url) { this.url = url; esInstance = this; }
+  addEventListener() {}
+  close() {}
+}
+
+const headNode = new FakeNode('head');
+headNode.append = (...items) => {
+  for (const item of items) {
+    if (item && typeof item.onload === 'function') queueMicrotask(() => item.onload());
+  }
+};
+
+const document = {
+  body: new FakeNode('body'),
+  head: headNode,
+  getElementById: getEl,
+  createElement: (tag) => new FakeNode(tag),
+  createElementNS: (_ns, tag) => new FakeNode(tag),
+  createTextNode: (text) => { const n = new FakeNode('#text'); n.textContent = String(text ?? ''); return n; },
+  querySelector: () => new FakeNode('div'),
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+
+const windowObj = {
+  SANYUAN_SAMPLE: sampleSnap,
+  SANYUAN_WINDOW_META: { stale: false },
+  innerWidth: 1280,
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  localStorage: { getItem: () => null, setItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  EventSource: FakeEventSource,
+  Event: class Event { constructor(t) { this.type = t; } },
+  _evs: {},
+  addEventListener(t, fn) { (this._evs[t] = this._evs[t] || []).push(fn); },
+  dispatchEvent(ev) { (this._evs[ev.type] || []).forEach((fn) => fn(ev)); },
+  requestAnimationFrame: () => {},
+  setTimeout: (fn, ms) => { if (ms === 8000 && typeof fn === 'function') snapshotPollFn = fn; return 1; },
+  clearTimeout: () => {},
+  navigator: {},
+};
+
+async function fakeFetch(url, opts = {}) {
+  const full = String(url);
+  fetchCalls.push({ url: full, method: opts.method || 'GET', body: opts.body });
+  if (full.startsWith('/api/events?')) {
+    const r = await fetch(BASE_ORIGIN + full, { headers: { Origin: BASE_ORIGIN } });
+    return r;
+  }
+  if (full.startsWith('/api/diff?') && full.includes('mode=readable')) {
+    return new Response(JSON.stringify({ ok: false, code: 'readable_diff_unavailable' }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+  }
+  if (full.startsWith('/api/diff?') && !full.includes('mode=readable')) {
+    return new Response(JSON.stringify({ ok: true, taskRef: 'TASK-AABB1234', role: 'dsh', truncated: false, files: [{ path: 'a.py', status: 'modified', hunks: [] }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
+  if (full === '/api/reviews/run') {
+    const r = await fetch(BASE_ORIGIN + full, { method: 'POST', headers: { Origin: BASE_ORIGIN, 'Content-Type': 'application/json' }, body: opts.body });
+    return r;
+  }
+  if (full === '/api/ops/status') {
+    const r = await fetch(BASE_ORIGIN + full, { headers: { Origin: BASE_ORIGIN } });
+    return r;
+  }
+  if (full === '/api/tasks/TASK-AABB1234/messages' && opts.method === 'POST') {
+    const r = await fetch(BASE_ORIGIN + full, { method: 'POST', headers: { Origin: BASE_ORIGIN, 'Content-Type': 'application/json' }, body: opts.body });
+    return r;
+  }
+  if (full.startsWith('/api/tasks/') || full === '/api/projects') {
+    return new Response(JSON.stringify({ ok: true, projects: [], messages: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
+  return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+}
+
+const sandbox = {
+  window: windowObj,
+  document,
+  fetch: fakeFetch,
+  AbortSignal: globalThis.AbortSignal,
+  URLSearchParams: globalThis.URLSearchParams,
+  TextEncoder: globalThis.TextEncoder,
+  Event: windowObj.Event,
+  console,
+  Map, Set, WeakMap,
+};
+sandbox.window.document = document;
+sandbox.window.fetch = fakeFetch;
+vm.runInNewContext(wbCode, sandbox);
+
+function dumpText(el) {
+  let out = el.textContent || '';
+  for (const ch of (el.children || [])) out += '\n' + dumpText(ch);
+  return out;
+}
+
+(async () => {
+  // 1) SSE error falls back to polling & reads ALL 205 events across 2 pages without skipping
+  assert(esInstance && typeof esInstance.onerror === 'function', 'SSE not initialized');
+  esInstance.onerror();
+  await new Promise((r) => setTimeout(r, 150));
+  const eventFetches = fetchCalls.filter((c) => c.url.startsWith('/api/events?since='));
+  assert(eventFetches.length >= 2, 'Expected >=2 paginated event fetches, got ' + eventFetches.length);
+  const chatDump1 = dumpText(getEl('draft-history'));
+  assert(chatDump1.includes('progress-item-1'), 'Missing event 1');
+  assert(chatDump1.includes('progress-item-201'), 'Missing event 201 (pagination regression)');
+  assert(chatDump1.includes('progress-item-205'), 'Missing event 205 (pagination regression)');
+
+  // 2) Diff 404 on mode=readable falls back to legacy /api/diff without mode=readable
+  getEl('diff-load').click();
+  await new Promise((r) => setTimeout(r, 80));
+  const diffUrls = fetchCalls.filter((c) => c.url.startsWith('/api/diff?')).map((c) => c.url);
+  assert(diffUrls.some((u) => u.includes('mode=readable')), 'Expected readable diff probe');
+  assert(diffUrls.some((u) => !u.includes('mode=readable')), 'Expected fallback to legacy diff on 404');
+  assert.strictEqual(getEl('diff-status').textContent, '已加载改动预览');
+
+  // 3) Follow-up note is labeled truthfully as local note, never "已发送"
+  getEl('draft-message').value = 'check local note label';
+  getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.strictEqual(getEl('draft-status').textContent, '已保存为本地备注（未派发至宿主）');
+  assert(dumpText(getEl('draft-history')).includes('本地备注'), 'Expected local note badge in chat');
+
+  // 4) Rule-only review displays advisory wording (not independent review)
+  getEl('review-run-btn').click();
+  await new Promise((r) => setTimeout(r, 80));
+  const reviewDump = dumpText(getEl('review-results'));
+  assert(reviewDump.includes('非独立审查'), 'Expected non-independent advisory label: ' + reviewDump);
+
+  // 5) Ops card displays truthful measured vs unverified probes
+  getEl('ops-refresh-btn').click();
+  await new Promise((r) => setTimeout(r, 80));
+  const opsDump = dumpText(getEl('ops-status-card'));
+  assert(opsDump.includes('待核验'), 'Expected unverified probe badge in ops card: ' + opsDump);
+
+  // 6) Switching live snapshot task ID clears old task chat messages, cards, and review output
+  windowObj.SANYUAN_SAMPLE = {
+    contractVersion: '2.2.0',
+    projectId: 'proj-default',
+    task: { id: 'TASK-BBBB2222', title: 'Task Two Fresh' },
+    agents: [{ id: 'codex', activity: { state: 'executing' } }],
+    bindingSessions: [{ id: 'codex', state: 'verified' }],
+  };
+  assert(typeof snapshotPollFn === 'function', 'snapshot poll timer not scheduled');
+  snapshotPollFn();
+  await new Promise((r) => setTimeout(r, 80));
+  const chatDump2 = dumpText(getEl('draft-history'));
+  assert(!chatDump2.includes('progress-item-205'), 'Old task event leaked across live task switch');
+  assert(!chatDump2.includes('check local note label'), 'Old task local note leaked across live task switch');
+  assert.strictEqual(dumpText(getEl('review-results')).trim(), '', 'Old task review leaked across live task switch');
+  console.log('NODE_WORKBENCH_OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run(
+            [node, "-e", node_harness, str(wb_js), origin],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"workbench.js runtime checks failed:\n{proc.stderr}\n{proc.stdout}")
+        self.assertIn("NODE_WORKBENCH_OK", proc.stdout)
 
 
 if __name__ == "__main__":

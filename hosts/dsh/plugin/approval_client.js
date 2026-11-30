@@ -58,7 +58,13 @@ export async function mountApprovalClient(ctx, mcp, factory, moduleUrl, rawNames
       }
       requestId = decision?.requestId || requestId
       assertLive(exec)
-      if (decision?.ok && decision.state === 'committed' && decision.tool === name && decision.receiptId) {
+      const isUsableCommitted = (resp) => (
+        Boolean(resp?.ok) && resp.state === 'committed' && resp.tool === name
+        && typeof resp.receiptId === 'string' && resp.receiptId.length > 0
+        && resp.readOnly !== true
+        && (name !== 'trisession_claim_task' || !resp.decision || resp.decision === 'executed')
+      )
+      if (isUsableCommitted(decision)) {
         const result = { ok: true, taskId: decision.taskId, attempt: decision.attempt, recovered: true,
           state: name === 'trisession_claim_task' ? 'claimed' :
             name === 'trisession_send_message' ? 'inbox_committed' : 'accepted' }
@@ -96,15 +102,21 @@ export async function mountApprovalClient(ctx, mcp, factory, moduleUrl, rawNames
         try {
           readback = await approval('approval_status', { request_id: requestId, cancel: false })
         } catch { /* unknown remains unknown */ }
-        if (readback?.ok && readback.state === 'committed' && readback.tool === name) {
+        const usableReadback = (
+          Boolean(readback?.ok) && readback.state === 'committed' && readback.tool === name
+          && typeof readback.receiptId === 'string' && readback.receiptId.length > 0
+          && readback.readOnly !== true
+          && (name !== 'trisession_claim_task' || !readback.decision || readback.decision === 'executed')
+        )
+        if (usableReadback) {
           const result = {
             ok: true, taskId: readback.taskId, attempt: readback.attempt,
             state: name === 'trisession_claim_task' ? 'claimed' :
               name === 'trisession_send_message' ? 'inbox_committed' : 'accepted', recovered: true,
           }
-          if (name === 'trisession_claim_task' && readback.receiptId) result.claimReceiptId = readback.receiptId
-          else if (name === 'trisession_submit_result' && readback.receiptId) result.receiptId = readback.receiptId
-          else if (name === 'trisession_send_message' && readback.receiptId) result.messageId = readback.receiptId
+          if (name === 'trisession_claim_task') result.claimReceiptId = readback.receiptId
+          else if (name === 'trisession_submit_result') result.receiptId = readback.receiptId
+          else if (name === 'trisession_send_message') result.messageId = readback.receiptId
           else throw new Error('approval_delivery_unknown:' + requestId)
           return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }
         }
