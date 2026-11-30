@@ -35,6 +35,7 @@ class HighApprovalTests(unittest.TestCase):
 
     def test_shared_sid_has_no_management_role(self):
         service = object.__new__(Service)
+        service._production_mode = False
         service._medium_dsh_sid = HOST_SID
         service._medium_dsh_session = 7
         service._approval_sid = HOST_SID
