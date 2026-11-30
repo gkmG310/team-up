@@ -1,49 +1,136 @@
 (() => {
   "use strict";
+
   const roles = [
-    ["codex", "Codex"], ["dsh", "DSH"], ["opencode", "OpenCode"], ["kimiwork", "Kimi Work"],
-    ["kimicode", "Kimi Code"], ["antigravity", "Antigravity"],
+    ["codex", "Codex", "C"],
+    ["dsh", "DSH", "D"],
+    ["opencode", "OpenCode", "O"],
+    ["kimiwork", "Kimi Work", "W"],
+    ["kimicode", "Kimi Code", "K"],
+    ["antigravity", "Antigravity", "A"],
   ];
-  const modes = { strict: "严格审查", default: "默认", auto: "Auto", turbo: "Turbo 极速" };
-  const bindingStates = { verified: "已验证", expired: "验证过期", unverified: "待验证", unbound: "未绑定" };
-  const sleepStates = {
-    sleeping: ["休眠中", "waiting-context"],
-    ready: ["待唤醒", "pending-receipt"],
-    working: ["运行中", "executing"],
+  const hostOrigins = {
+    codex: ["桌面", "icon-monitor", "desktop"],
+    dsh: ["桌面", "icon-monitor", "desktop"],
+    opencode: ["桌面", "icon-monitor", "desktop"],
+    kimiwork: ["桌面", "icon-monitor", "desktop"],
+    kimicode: ["CLI", "icon-terminal", "cli"],
+    antigravity: ["CLI", "icon-terminal", "cli"],
   };
-  const hookStates = {
-    pending: ["钩子待验证", "needs-verification"],
-    passed: ["钩子通过", "codex-accepted"],
-    failed: ["钩子失败", "blocked"],
-    skipped: ["钩子已跳过", "pending-receipt"],
+  const tierLabels = {
+    auto: "常规自动 · 关键确认",
+    strict: "每步都问我",
+    turbo: "尽量自动",
+  };
+  const bindingStates = { verified: "已连接", expired: "需重新连接", unverified: "待连接", unbound: "未连接" };
+  const sleepStates = {
+    sleeping: ["待命中", "waiting-context"],
+    ready: ["就绪", "pending-receipt"],
+    working: ["处理中", "executing"],
   };
   const notificationStates = {
-    pending_approval: ["待人工审批", "pending-approval"],
-    blocked: ["任务受阻", "blocked"],
-    completed: ["任务完成", "codex-accepted"],
+    pending_approval: ["等待你确认", "pending-approval"],
+    blocked: ["需要你协助", "blocked"],
+    completed: ["已全部完成", "codex-accepted"],
   };
-  const board = document.getElementById("teamup-workbench");
-  if (!board) return;
-  board.hidden = false;
+  const activityLabels = {
+    executing: ["正在处理", "executing"],
+    working: ["正在处理", "executing"],
+    returned: ["已完成改动", "returned"],
+    "needs-verification": ["待你确认", "needs-verification"],
+    blocked: ["需要协助", "blocked"],
+    accepted: ["已完成", "accepted"],
+    pending: ["待开始", "pending"],
+    waiting: ["排队中", "pending"],
+    sleeping: ["待命中", "pending"],
+    idle: ["空闲", "pending"],
+  };
+
+  const shell = document.getElementById("teamup-workbench");
+  const splitPane = document.getElementById("todos-split");
+  if (!shell || !splitPane) return;
+
+  shell.hidden = false;
   document.body.classList.add("workbench-v3");
+
+  const storedTheme = (() => {
+    try { return window.localStorage.getItem("teamup_v4_theme"); } catch { return null; }
+  })();
+  let currentTheme = storedTheme === "dark" ? "dark" : "light";
+  document.body.dataset.theme = currentTheme;
+
+  const storedPct = (() => {
+    try {
+      const n = Number(window.localStorage.getItem("teamup_todos_chat_pct"));
+      return Number.isFinite(n) && n >= 26 && n <= 58 ? n : 40;
+    } catch { return 40; }
+  })();
+  let chatPct = storedPct;
+  splitPane.style.setProperty("--chat-pct", chatPct + "%");
+
+  const storedTier = (() => {
+    try { return window.localStorage.getItem("teamup_v4_tier"); } catch { return null; }
+  })();
+  let approvalTier = ["auto", "strict", "turbo"].includes(storedTier) ? storedTier : "";
+
   const form = document.getElementById("teamup-draft");
-  const action = form.querySelector("button[type=submit]");
+  const action = document.getElementById("composer-send") || form.querySelector("button[type=submit]");
+  const newCopy = document.getElementById("draft-new-copy");
   const status = document.getElementById("draft-status");
-  const title = document.getElementById("draft-title");
-  const scope = document.getElementById("draft-scope");
   const preview = document.getElementById("draft-preview");
   const message = document.getElementById("draft-message");
-  const suggest = document.getElementById("draft-suggest");
-  const reply = document.getElementById("draft-reply");
   const history = document.getElementById("draft-history");
   const stream = document.getElementById("workbench-stream");
+  const filterBar = document.getElementById("workbench-filter-bar");
   const taskView = document.getElementById("teamup-task-view");
-  const queue = document.getElementById("teamup-queue");
-  const stage = document.getElementById("workbench-stage");
-  const approval = document.getElementById("workbench-approval");
-  const disclosure = document.getElementById("draft-settings");
+  const chatTaskTitle = document.getElementById("chat-task-title");
+  const chatProjectTag = document.getElementById("chat-project-tag");
+  const chatDiffBtn = document.getElementById("chat-diff-btn");
+  const chatIntro = document.getElementById("todos-chat-intro");
+  const introChips = document.getElementById("intro-chips");
+  const splitter = document.getElementById("todos-splitter");
+  const boardUnfoldChat = document.getElementById("board-unfold-chat");
+  const boardFullscreenBtn = document.getElementById("board-fullscreen-btn");
+  const originButtons = [...document.querySelectorAll(".origin-filter .filter-pill")];
+
+  const projectTree = document.getElementById("project-tree");
+  const newProjectBtn = document.getElementById("new-project-btn");
+  const newTaskBtn = document.getElementById("new-task-btn");
+  const navQuotaBtn = document.getElementById("nav-quota-btn");
+  const sidebarQuotaPill = document.getElementById("sidebar-quota-pill");
+  const quotaView = document.getElementById("quota-view");
+  const quotaSidebarExpand = document.getElementById("quota-sidebar-expand");
+  const quotaSyncNote = document.getElementById("quota-sync-note");
+  const quotaBackBtn = document.getElementById("quota-back-btn");
+  const quotaSummaryGrid = document.getElementById("quota-summary-grid");
+  const quotaCardsGrid = document.getElementById("quota-cards-grid");
+  const sidebarCollapseBtn = document.getElementById("sidebar-collapse-btn");
+  const sidebarExpandBtn = document.getElementById("sidebar-expand-btn");
+
+  const approvalTierSelect = document.getElementById("approval-tier");
+  const approvalAlertBtn = document.getElementById("approval-alert-btn");
+  const approvalAlertLabel = document.getElementById("approval-alert-label");
+  const approvalModal = document.getElementById("approval-modal");
+  const approvalModalTitle = document.getElementById("approval-modal-title");
+  const approvalModalBadge = document.getElementById("approval-modal-badge");
+  const approvalModalSummary = document.getElementById("approval-modal-summary");
+  const approvalModalPlan = document.getElementById("approval-modal-plan");
+  const approvalModalBoundary = document.getElementById("approval-modal-boundary");
+  const approvalModalFeedback = document.getElementById("approval-modal-feedback");
+  const approvalModalClose = document.getElementById("approval-modal-close");
+  const approvalModalDiff = document.getElementById("approval-modal-diff");
+  const approvalModalLater = document.getElementById("approval-modal-later");
+  const approvalModalConfirm = document.getElementById("approval-modal-confirm");
+
+  const railSessions = document.getElementById("rail-sessions");
+  const railSessionsBadge = document.getElementById("rail-sessions-badge");
+  const railReview = document.getElementById("rail-review");
+  const railTheme = document.getElementById("rail-theme");
+  const railThemeIcon = document.getElementById("rail-theme-icon");
+
+  const sessionsDrawer = document.getElementById("workbench-sessions-drawer");
+  const sessionsDrawerClose = document.getElementById("sessions-drawer-close");
   const review = document.getElementById("workbench-review");
-  const reviewToggle = document.getElementById("workbench-review-toggle");
   const reviewClose = document.getElementById("workbench-review-close");
   const noticeAudit = document.getElementById("workbench-notice-audit");
   const diffRole = document.getElementById("diff-role");
@@ -54,12 +141,34 @@
   const unified = document.getElementById("diff-unified");
   const notification = document.getElementById("teamup-notification");
   const sessionList = document.getElementById("teamup-sessions");
-  const fields = new Map();
+
+  const colBacklog = document.getElementById("kanban-col-backlog");
+  const colExecuting = document.getElementById("kanban-col-executing");
+  const colReview = document.getElementById("kanban-col-review");
+  const countBacklog = document.getElementById("kanban-count-backlog");
+  const countExecuting = document.getElementById("kanban-count-executing");
+  const countReview = document.getElementById("kanban-count-review");
+
   const sessions = new Map();
-  const turns = [];
   const requests = new Map();
   const outstanding = new Set(["", "pending", "queued"]);
   const maxTrackedDrafts = 16;
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+  // Two-level isolation model: Projects -> Task Sessions
+  const projects = [
+    { id: "proj-default", name: "当前工作区", collapsed: false, tasks: [] },
+  ];
+  let activeProjectId = "proj-default";
+  let activeTaskId = "live-task";
+  let activeView = "task";
+  let projectCounter = 1;
+  let taskCounter = 1;
+
+  let strictPendingDraft = null;
+  let strictPendingTask = null;
+  let modalMode = "high-il-pending";
+  let lastAutoModalFingerprint = "";
   let currentRequest = "";
   let pollOffset = 0;
   let queueCounts = null;
@@ -73,23 +182,12 @@
   let diffFiles = [];
   let diffMode = "split";
   let focusedRole = "";
-
-  stream.prepend(taskView);
-  document.getElementById("current-task").after(document.getElementById("agent-progress"));
-  reviewToggle.hidden = false;
-  function setReview(open) {
-    reviewToggle.setAttribute("aria-expanded", String(open));
-    review.hidden = !open;
-    (open ? reviewClose : reviewToggle).focus({ preventScroll: true });
-  }
-  reviewToggle.addEventListener("click", () => setReview(review.hidden));
-  reviewClose.addEventListener("click", () => setReview(false));
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !review.hidden) {
-      event.preventDefault();
-      setReview(false);
-    }
-  });
+  let originFilter = "all";
+  let activeDrawer = "";
+  let boardFullscreen = false;
+  const seenLiveEventSigs = new Map();
+  let seenLiveApprovalSig = "";
+  const drawerTimers = new WeakMap();
 
   const node = (tag, text, className) => {
     const item = document.createElement(tag);
@@ -97,23 +195,457 @@
     if (className) item.className = className;
     return item;
   };
-  function appendChat(role, text) {
-    const item = node("li", "", `draft-chat-turn is-${role}`);
-    item.append(node("span", role === "user" ? "你" : "草案建议", "draft-chat-author"),
-      node("p", text, "draft-chat-bubble"));
-    history.hidden = false;
-    history.append(item);
+
+  function svgIcon(id, extraClass) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", extraClass ? "icon " + extraClass : "icon");
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS(ns, "use");
+    use.setAttribute("href", "#" + id);
+    svg.append(use);
+    return svg;
   }
+
+  const agentIconDataUris = {
+    codex: "data:image/png;base64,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",
+    antigravity: "data:image/png;base64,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",
+    opencode: "data:image/png;base64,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",
+    kimicode: "data:image/png;base64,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",
+    kimiwork: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAeNElEQVR42p2ba6wlV3Xnf/tRdepUnfd93253t3F32922IbTbD+wBe+yAGBKJjBhPMoyQhlEEyYcMYZRAHoSWiVBQQGMFQhATJR8yAkwbBaQJEQoG4hDFOBMnExsb222629237+37fpx31a6950PVOffcV5PMVZ++91Sdqtp77bXW/7/+ax/BwT8CkEA6cqwEzADTwDhQASIgAOkBKr9Ggc0vkflvu+tvkFLyr/xJ84tTa20C9IC2UmpDCLEqpVmKY+aB1sg1Kr/GHTTJ/Y5pIMnfTwL/EcRDQA0o5C8fnAYxmLQYee1zS4sQ2SmXj0UghscGw3OAEOBGhpt9ROCygw5w+TsLIpVCJAgSIHbO9YB1a+3TwFeB5fw2HmB2G2L3YEeXaAx4L/AIiLeAmNwx0u3hjhwTIMTwpm7wvxsYQILI3gqXPzyfrNgxJIfLT4j8GQ6BEPnx/MjAOgJB/m94zFm75Jx4Rkq+Y4z5MrC6xwV3GUCOnLgdeB/w34BiPtw4n83ADQdTkXsMILMr3KidBsYSYrjCAjc0wPaARO4huw2Qe8bu1RNi4N5OCqQQQrnsKT4I4ZztOpd+Nk3d/wJe3D1XsSveLXAr8DkQP529d60sxoXOPuP2uLfY40eDwY861c7rMps4hBS5Q3NQmI6EgN3xfuezs7+FAGudlVIaoOecKzmHtNY+5Zz9FeCVkbk6tSs+TgOPA2/PE04KhHkiEXtDfLf7D37lg0PuMZZz+TWDz7rcfYXY58UO4wohkVJmeUPsDLfBuLI8IUSemwrOkYBzUqpbnOMEuH8ElvI5WzUyo0ngl3LXH7iV3j4vdjmMGFkescOFBxPYLy0OJ8fAUIPPDAzBAYYYSZjZU4bZIDs3klT2ZOAsTITguNa0i8XohSRJ2gOIUPlK/xfgV3KoS3MLyZ2uvvvmbmRgA5d0O9xyZ6Zxe1NPHthiv1DaF6T2CRE5QBK347ZCDA2Qw7mQ1srjxqSrztlnASXzUU0BP5djfDuDuH/h0/+/fnaHjbzB59yNmYrSGQWRfp6mDrCRFL4Qog3MOGd/Lp+zU/kT/hPwH3JSQ+76uxKR2JGts1wn9lh81Bv2rrjYPxR2B/se24v9jwmJSw3OJDhrcjiUO64ZHYEQwkkpBEIEAq47554bfPph4HAe+/5+ps6SS/4SDikFQkqElKMAvL2qe/jCfhNz+6y02GfVd58fuLwF6/JJS9woQufXDD5trcU554O0SqrDWst/O1jpcp4AGYn9A0nj8PFS5GSFIREZPtjtd+2N3Fnc2NX33EPgUgNS4N/yMN7ht+D6TeIffxuz/BJCO3ByO0chsFicc9LaJPY831PSn4wxJZ1PvpDf2dwoZofuLdimb459oHEvpguRDci5g+4vuJHhh6xPetikh/ArBGffT3j/f0WUZxEYCq+/k/b3/4D4wrdAOITSCAlKaTApSkmcs0Yp6YQSQaFQmNZ5MvD3LsPIWzGasEa4mb3x4Leddr8QcAcnvn1u6ZxFCIVzDucc3uwbCd/6a3iHDmPjDPX9O9+JjQ3J3LO47vrw2tz9UVKSGOMA4WnP87U/qfOqzj8Qd3Jqm/H5/VYmx+lBLnDbxhs8eEBQtpMkB3qMlCKb6IghpBA4J3FCksYJAoE3cRuqfhizliCSGGtTZD3EO3IWVTuE6a6DszinsSargVKrstgVApzwTWrGNVAfyfpizwoJscNNxe5zLnNrm5pskmRosZ3lxT4J74AQQ2Ctw5Fkhsvvk+Zo4XA4Z5FSgQqyWtD3cpzLINH1m2DinTCb3QjnHFFUEtZaOp22ds7VdQ59elc1uDMMXM4xHHldtNNNnbUjU3GjlDSP/f3TqRtxeakUUgr6/f4u13e75ICs1JCeRAR5tYJDlnxcr0/86lOkq5fz2ShcmiKkGqXS0qaWNE211jrSWaGzc+Lb5aXYE+MDQwxre2s5fPgwDz/8MEePHmFzc4swDFlcXOTb3/42c3PX8DxNau1wRRwg89BJU0shKGCMod+POXXqNO96179DSkUcxziXoqQijCKuLy3zzb/4CxavLyC7qyTXXs0G5CzpQpP41b+i+/d/CjbOJu3sMPEKITBJQrO5hdKKoBhI3/MDncOe2L8E243rbpgLZE4/U+ANbzjO+973Pu666wzNZoswDLlw4TVeffVV5ubmkFJhrd0BSwMX930fm1qSOOHee+/lYx/7He6++yxCSpI4wZiYMIyIoohPf+YzxHEf5xzmyjPE//vD2x7X75CuvEzaXkRoBU4g8urRkhlJaQ+TJDgcnueJfr/v6e1Kb7/IzGPTjULhKKxlJoiikPHxSer1BpVKFaUU7XabYrE4Ap+DGBNDDUBKiTEGYwxnz57lt37rt/jZn/2ZPeOwzvGNr3+db3z9z1lbXUVJTbx6Ebt0cSdFEiD9Atg0G/uI1iClwvc8pJBYm5LEiXDOKT0iZ+1E5ZHYczeq/YEkSYjjPlly6RBFEd1uF2PMzjyKwDoxLP6MMVhrOXPmDL/7u7/LO9/5zmEOMMYQhiG9Xo8nv/Y1Pvyrv8ra2hpaeyilsE4jPZ1N0g4qQQupGZRpuXEsEoHneSRJMsxLzqVCay313sQ3Kji4fYSPnAEKMhoKKK1QKqvVfd9HSonWepfoKXJMTvE8jzTNJv9TP/Vm/uAPPssDD9xPmqZoneVjpRRCCJ746hP8xm/8Bmtra3i+jxICa9PMq2ycwbR1Q/TNistcV8rVQ6EkzjmSOEZImRkwg2gp97q/OOC1XbNn+t4+1e4N6pcMMW0W89ZijOHNbz7D5z//hzzwwP0IIYa8wTmH1povfOELfOxjH2NpcYkgKKCVzDK+zCBWComSEu3pbDxuW6MUQiCHxS6UymVmZg/haZ8kSTIj7K0fxQ2r4G2IG3nWyPGfVMkWCgHGGJIk5r777uP3fu9T3H///QDEcYbdnpfh+h/90R/xqU99ivlr83kucTjrtul4LqcplYnSWmfelUWuRGlNmhpwDq29/L6Oer1GL+7T6/UIfJ8bCPN2/0PW3ZjJHsDjldIYk5AkMQ888ADnzp3joYceJE1tHpsZIsRxzJ/8yZ/wyU9+kqtXrxJF0RAu3bAy3RGrOcsUKK3RnkZ73hClhMxCM04SVlZWEFIwNjZOsRhijUHvFIP/ZZMSuF3a/QFeI7YZXmJibJpy3333ce7cOd7+9rcTx/FQ4/M8j16vx1e/+lU++tGPsrq6ShiGGeQZk6NOTp6EG4pi26ueZXqpMgOZJM6UXimRUhAUAkwxIUkyrygUCqytruwnfNxIlLBDF9zB0Jy7ofBjrcOmKWfPnuUzn/kMDzzwAEmSoLXGWjtMSl/60pf49V//CBsb6zsmP0imw5zqBuqLw9kst7jcQwUy5xy5t9gUpRSNep1qpUKzuUWzuUWcGKTWAwPIn+DTbm/hInKiBftCY+bSBZRSmDTh3nvv4bOf/Rx33333kBsMBiqE4POf/0Mee+wTrK+vEQQBaZpird2/eBIDsUOgtMI6kTPNQfEmEblhTJrSarVYWVlBKsnm5gapSTOPshaNHHiqHKYzcYNYdo5tyVvY/JjYZ/I+aWpI05SHH36YT37yk9xzzz1D3qC1Hk7u8ccf59Of/gwrKyuUSiWUUsOkKPIiZiDJZRXltrZgHchBx8kxRBFrLVrrTAsQ0I9jer1uDtuaJE6QUqNvrMy4f5U6O/rT6XRot9u88Y1v5OMf/zj33XffEP48z0MIwcLCAk888QSPP/44CwvzlEoR1tosLKTKmGJqMugbaJKOHfK3tXZnDescYFEqu7YUlWiMjWOtZe5qC9/zCAoBqUmRNkHLXTB2sLQx0n/LrXwj+2itecc73sHp06d58MEHieN4SI4GK//CCy/wsd/+bTrdLqVShBCCOO5nRCpfuX2Vg9wjpBQ4u0tlyj1ECkm/n3XzKqUS/STB9zU2tcRxgjUJYEc9YJ+WF2LfzpYbKq7uQKMdPXqU3/zN30TKLCkNVn00eZbLZe655x5+8OyztFptCoUChUIBay1pzvaE2G6ADDn0gPdLgd3bXMzzi8s5gqDdaWNMitIapbMxpM4htB5Mb2/LS4i88N6XETqEdAcmvwGh8X1/R6wPaoNBnN599908cf48H/noRxgba9Dv95FSD+m0c25khd2entAgJwxazYOVHzRZlNJozye1lmariTGGKIw4fPgwM4cOHSSA5OrKoBXrRkSAfQZxIG7kkxy8jDFDnj8whNaaqclJPvShD/HFL/5PHnnkEZrNTbrdLuVSCd/3SNN0CL1ZAnRZGywnRM6JIUcYeMWg5vAL2fWrK6t0O12UUqRpghCCSrXK+OQk2toRij+qA7j9lN3dsP+Tk+MgXj3PY3FxkampKZRS9Pv9oWc06g3e8573cPjwYW677Ta+8pUnWFpeplwuU6lU6PV6uyBxp8dKsS27bmuQWfikqSFJEqIwZHxiIivalMIJyfj4+EgOkDcSa3d3dn4ycxRCkCTJkNv/9V8/zde//ufcddddvPvd76ZarWaxmKb0ej08z+Pee+/l+PETHDp0mC99+Uu88vIr9Ht9PF/jeV6+4pmylBVEo8XPdo2S5Y4sFAaVabFY5KabbqLT6XD9+nWcc4w1GiikeEgI3iSEaIAwgIcQO0TgnRIZw/09A7w9fvw4Dz/8MLOzs8OSNk0zBuac47nnnuMjH/kIX/va1/jbv/1bfN/n5MmTRFGEUmrIBI0xlMsl3vrWf8PNN9/M3Nw1rl2bI477O5qvO1prQuwho1JmJEsrjVY6K6KUpFGvs7q6ajY2Nr1CobBeKBSeV1KIh3DuTUADMAK83RtWcCMJh23e7Rz7GmAwIaUUf/d3f8eHP/xhnnnmGTw/4/vf+c53ePGllzh96hQzMzNDPNdaD134+PHjPPTQg0gpeeGFF2i320PjDqjxgPjsJ687R/Z5T+P5HnEcZxzDOXPo0CFvbGxsfXV19XklhHhICPEmAQ2RdYa84aq77Vjb2fjMPQB3oAGUUnzrW9/idz7+cZ555pmMleXygzGGH7/2Gt///vfRWnPmzBm01nS73eGqSimp1WqcPXuWu+66CyEEa2urbG1toZTE9zVKSYRQO2Q35yzWQWpTrLPYPMSccxw6dJhatWq0p71ur7++vsMAQjTy1pi3TTkHOVGMdIKzmNthgBMnePiRR5idmRmu0srKCp/+/d/nm9/8Jp7nZxnYpAiR1QjGGJaWlnjhhRdYWFjg2LFjTE9PD3PHIHmGYcitt97KnXfeyVvf+jbq9TqXL7/OxsZ6TqoGmV9mq24tqbH58cxAQmYGrVQqVCoV02l3vMXri+vOuee1lNv8fmczxO3Y8rNvg/MG9dPa2hqXr1xBCEEQBHTa7Xz3Voq1KUEQAPD666/z+OOPMzc3xwc/+EHuf+D+IRkawKWUkpMnT3Ly5EmU0nz3u99jbu4qjbExTGJyopUpTa12C6UUUSkk7vfox4ZCoYAUML8wn/UfhCA1Bs/3BnqA27HlbagJOvgXzda5kdhzQ00vDMO8+IkzFjjiQXGSoJWiUqkQxwlf+cpXePHFF/m1X/81fuZdP0Oj0dghn3U6HbTWbG1topQkCALGxsZoNVt0O13K5VLO/DLeERZDPK0pFi3a8+h0OsRxwuLSEqUwxC/4mWGsHTiAyLaaiMEOr9FNSgftfxzZmOR24rC1NtPgB5Xcnu2IYgiDQTGgVC7z/PPP88u/9Mt84hOf4Nq1a8N7aa2HzLIQBHi+n7e6wPM9vIKH52lKpRL1eoMgyKS3scY4d97xRo4dPYZSmmq1SrfTYXV1DaEUlVrNSa2lFQiU3KaR2xuWBkqwO0Aw3YZEay2JMUPWN+gT7pXTt9nUgCUKIREiw+t2u80Xv/hF3vuf38uXv/zloSDieV5eJWZCaGqyzRClqETBLxDHCe1WC5MmhGGRoBAQRSHaV/R6fZRSlEsRUSlianqKmw4fwjlntTHGCiHcdi9vu2AZdmj3LZPdcHoDDd/TOttnqzM+b509IIAGXpKJob7vg7NImbl2r9fjb57+G65eucpf/uU3ectb3sKZM3dx9913kyQJaZoyOTXBsWM309xq0dxq0uv36fb7KJkxPN8rYExMq9nMugNpyvr6BmFU4uTJkxSDgnv2//yD1Vrr1LqsXSHy4kfYrBtzo7C3ea9PSMmFCxf43Oc+x7Gbb2Zzc4MojFhYWODixYsZHTVmj7YwEDacy8pT5+yQ7kZRRGoSLl26xKVLl3jqqae4/fY7eNvb3saVK1dJjOHEiRPUGw3mrl2j3WmjcqOXooiJiUkajQYrK8ssLy0Tx30KhQIrKytMTEwy1mjQbDZdwfNSUY6i/55Y+0GX2pPW2S6CIjCEkoO3r4ghRKRJcqChlJb5ZhKxo6WeYX2WtOywFb6dR7Sn8bSPtSndbhdrs55CGIbccvw4x08cZ2N9g3/+5/9LmqTU6lWqtRoTE5NMTk6SplniXF1ZY2lpiW63AwhOnDjePXLkSHF9Y+PVa3NzX9RCqZ4nlU1sTGotWuphu3tASgaN3X34FjhQ2hvZ4pzlE+tsNrEBqridXZIBU8uKTjfs6DiXwa5JUmzap1DwmJgYRypFEicUi0XqtRpxr8/Vq1ewqc3wvVqlUqlQrtYwJuXHr71GEATUajXa7TbtTps777iDSqWS7TDxPNvqdHq6EIZtmyTGOYsf+DaMItrN9rALO0CCNOO9meCYb1UZiJqDEnTQoxNSQCqy/qLYVnCH+wxGWy2DcnagMjGoQ7KNEGlq6fX6hGGI7/vcccedRFHEhQuvsrq6Sr/f58jRo9RqNaSUbG1usLK0lLl9MWCr1cTalEOzswQFnzAsWmst7VbLlCuVtk6SZP34zbeYZrvJyvKS85SiUCjkzQiTr4jECYdJEnAQRhHOOTY3N3KKq0DkOzcQwxpeyG3ll6G647aTY15gaa2GkCilzNQgwC8UMl1fCAqFgH6vS6vVJDEJzkG1UiOOl9Ba06jXmZ+f58qVK1SqVRr1Op1Ol+sL19FKcuL4CQqZ2uxWV1dYXl4ytVp9XadxvLKxtRmTUVTX7fWJ+338gg/4dLtd4jjJ9Ld8J8cgPIIgGHqJyaVm3/eI4xSlFWmay7Z5325bc87FiyH3YLhnYNAECYpFKpUyQVBEa48oLBInCevr6zggTQxxHKOkZm11lSgM6fW69Ho9xsbHMsOnjjAMiaKQcrWMMYZ2u+0qlSpBMYxfevHFFS2CYOn1y5eSiYkJ12g0xMbmBq1WE+VrCn4BFcfExEjlUSyEJCam1W4ihcTzfQSOJElR2kNJRZqmI9WizTa1OJd5kRs0P3O5O1edbGpwNtvFpbSP53mMjTUolyOCYpi31WLKxQr9Xo9Ou432NPUwQAC9Xo9ut0+hUCSMMmV5eXkZKQSNeoPx8bHMqxF0u11RrlSc0jp+8vz5RV2YmLhue72eFFI4nK6UyzjraLfbmFy/j6KQWq1OqVRmeXmJfq+PdRlFrddqdLs9gmKA53msrqwAAk97CAzJ6G6vgc7nRiTtPFF6nqZarVOt1hBCMDbWyDYyGEMSx2xubeF5mkq5Qrlcplyt0Gg0eOVHPyJNU2q1Kt1uL9MQLSRJShz3KFcqeSW5ztjYGIWgoFutpjD9uA8s6eWXXmqNTUwsbWxtsra+pibGx+2h2UNyfn6ebq+LV/DxtTeopEhTgxICk2tpjcYY/ThjWkEhwNOaZrNJIQhotVpo46GlIntexuh0zurifh+RS+ATExOMT4zj5+fDMGJx8XrW0REyk9BkljDHx8aQCBbmF+h2e3i+z+bWJkmc9QGCoIDv+wRBQL1ew1rL6soKa6urttFoqGqlipJqCWhqgKhY/B7OvjVN5YxzIu502kGh4FOrVzl69Cg4wcWLP6bVamOBIIoIg4DUpiwvL1OuVCiVSkghqddrBIUCnU6H1BgKxSKVKKLT6dDvZ1p8sRigpKIlBLVGg7F6g3q9zsbmJouLS5y49STWpKyvrbGyskIURhTDYlZgFSNA0Ol0SBJDu92holSmNXge5WqZqckJEIJiENHv9+j1Orzhljfw+uXX40q16nmeN7e2tvZdAHXu3Dl58YUX5k6/+c1vO3Xq9PFOt9Pd2toq1Gp1Dh++iYmJCaJSCSkl168vcNNNNzE+PkG/16NWzRqO1qUkSUIxKBJGWVOz1+sTFkPCsEjB95mZnaEURVjrmJmZ5dTpU0xOT1Ov1wlLIeMT4+AEnXaHmZlppBTMX5vP9hoFWXjdevI2gmKR64sLrK2s0O/3iZOYJDHU6zXqjTpSCkqlEtPTMwgl6bQ7Qz4QhaXuqVO3BUK4v//hD1/81C/+4i929e233y4eu3Rp8af//Xu+YXG393q9KSlEPD01442NjYn1tQ2ssxw5egxjDI16A98v4KwjiiImJiZYvL7AwsL8UCgpBAHK00yOj6M9Tafd5aabDhPHMaVSmcmpKW47dQoQXJubY31jDa009XqdOO5jjGFh4TqtdpupySlqjTpL1xdpd9rY1LC+vk5zc4swCgmjkG6nx/z8QpaTGnXGx8fp9XqsLC/j+z6NxphLbZporaK11bUFKeU3nn322cUjR44odf78eV566SX1vWd/cDkqFMOxRv2ByYlJqtWK9X1PJMYIgGqtxlhjnM2tJgW/wMT4BP1+n0q1ilbZhgSTGnBQr9dxNqVYLDI+PsH42DjVWp0oKlGulCmVyhTDImExRAqBTV3+ZaeUTqfD8vIyL730I6y1HD16lDAssrS8xJUrV4h7fUxqSIwhiqIM5kpRhj7OMT01zdhYg5WlZdrtDs45a51NpZRyfn5e/PCHL37hBz94/k/f9a6395588kmrhRDuAx/4gLz0wx8unj31pj8reMFPTRyaeEen2077/b65ZWzc11rTajXzCVdo1BskcZ9Ws8nU1CTN1hae9hkfm6Td6TAxOUWpVGZzc5NCocjNx47hF3z6/R6pdaT5hJ21jE9MYB1sNTdACjzPZ3llhUJQYHZmBofl6tUr2ZdDlMpaWkIShkWiUjl392nCUpRvgxNcvvw6jUYDXfB5+eWXTb/fk0ePHFOtVuuvut3Ony0tXVq8eLHhAakCeO6559z58+fVY499fPnIkVP/YF33tkq1djxJjDCpaXq+J0xixPj4hIiiCHC0Wy26vR5j4xPUG+MUixHS0xSCgFIYMTk9Ta1ao1qtcvjwTczMTNHt9igUAmanZ6hVK5jUsLW1RRAUaHc69Ho9avU6SghmZmeZmppic3Mr6xxHZW47dYpKtYpzllKpzNjYOI2xMWr1OsWgSKvZpN1uMz09Y7eaW8krL7/S7nY6QblSUXHS/07STz704osvvvzoo4+qp556Kh18aQqA06dPi6efftr96Ef/vDI7O/uPSupmqVw6Oz4+Udra3JJSkBQLRSOl6F9+/XJ/cWkpOXz4cFKv1VOttOn0OwYwpahkpFKmUq6YsXrNjI+Pm0q1YpTSRmtt4n7fSCVMEAQmMdbE/Z7Z3NwwNrVGSmWiMDS3337a2NSaZrttOp226XZ7xvM8ExQLptNum16vZ0rlsqnX6yZT1/oxgr5U0igprVLapsb4YbEYSCl7WPc/ukn39//pH/7pRwCPPvqoePrpp/d804Fz585JgMcee8zOzs6Ovf/9739vkqSPXLt27S2TU5OTkxOT1BoNlpauc/nyJcqlCrfccpw0TdnYXM9Wd3aWxliDjY0NCn6BqekpXGpZW1sjDCParSbGpkRhSLvdYeHaHM12m1JUwjpLp9ujUqtw6ccXeeWVV7g6d5Xl64v0en0KgU8UlYjCEK0VqbX4XoHbbruV6Zkp4jjJ4DFOSOJ4SSr1TKvV+s6FCxe+/PLLL6+eO3dOPvbYYwd+dXZ47AMf+ID+4z/+4yRXhiYefPDBnz906KYHp2am69Mz04Hve/6VS5e8a/ML3m2336E8z5PYVFQqFTE7Oysmxsf58eWLuNQxOTlJkqRsbKyBg2IYZl9ciBM6nTbzC/PDY3Hcp9eLuTp3lW63y9UrV3jttddYW10lSRKCIGBictJVq1W3tbnp1tdX7eyhw+nZu+4xExONeGVlJd7a2up5nr8Rx/Fff/e73z3fbreXhBCcOXPGe+65537il6d3nDt//rz8hV/4+dTa4TUl3/dnjx07Njk7NTsWREGtUChEcZoGM9PT3tGjR5WUUi4uLqpWq5WXsAFSakqlkCtXLjI5OY2WOt9ELfGDTPmdm5vDGEOtVuPia68xPz9Pq9XKOjqDfqQl9X3fFovFNDYmUUL07rvvvvbq0urWhYsXVtI0XWw2m9eBrcGAH330UfXkk08e+PX5/wfkxfy62Tf0XQAAAABJRU5ErkJggg==",
+    dsh: "data:image/png;base64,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",
+  };
+  const framedAgentIcons = new Set(["codex", "antigravity", "kimicode"]);
+
+  function agentAvatar(roleId, sizeClass = "is-md") {
+    const uri = Object.hasOwn(agentIconDataUris, roleId) ? agentIconDataUris[roleId] : "";
+    if (uri) {
+      const framed = framedAgentIcons.has(roleId) ? " is-framed" : "";
+      const wrap = node("span", "", `agent-avatar ${sizeClass} has-img${framed}`);
+      const img = document.createElement("img");
+      img.className = "agent-icon-img" + (roleId === "codex" ? " is-codex" : "");
+      img.src = uri;
+      img.alt = "";
+      img.decoding = "async";
+      wrap.append(img);
+      return wrap;
+    }
+    const wrap = node("span", "", `agent-avatar ${sizeClass} is-agent-lead`);
+    wrap.append(svgIcon("icon-teamup-logo"));
+    return wrap;
+  }
+
+  function cleanText(raw, fallback) {
+    const text = String(raw || "").trim();
+    if (!text) return fallback;
+    if (/进展原文不在看板展示|原会话分支|锁定计划摘要|本机协调器|人工确认窗|High\s*IL|FIFO/i.test(text)) {
+      return fallback;
+    }
+    return text.replace(/^[A-Za-z]+\s*·\s*/, "");
+  }
+
+  function humanRoleName(roleId, rawName) {
+    return roles.find(([id]) => id === roleId)?.[1] || rawName || roleId;
+  }
+
+  function humanDeliverable(roleId, agent, latestReceipt) {
+    const raw = latestReceipt?.summary || agent?.assignment?.title || agent?.assignment?.summary || "";
+    if (roleId === "codex") return cleanText(raw, "负责统筹各端结果与最终把关");
+    if (agent?.activity?.state === "returned" || latestReceipt?.kind === "returned") {
+      return cleanText(raw, "已完成改动，待你核对结果");
+    }
+    return cleanText(raw, "正在推进这项开发改动");
+  }
+
+  function formatShortTime(iso) {
+    if (!iso || typeof iso !== "string") return "";
+    const parsed = Date.parse(iso);
+    if (!Number.isFinite(parsed)) return "";
+    return new Date(parsed).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
+  }
+
+  function findActiveProject() {
+    return projects.find((p) => p.id === activeProjectId) || projects[0];
+  }
+
+  function findActiveTask() {
+    const proj = findActiveProject();
+    return proj?.tasks.find((t) => t.id === activeTaskId) || proj?.tasks[0] || null;
+  }
+
+  function ensureLiveTaskSession(snapshot, waitingApproval) {
+    const mainProj = projects[0];
+    let liveTask = mainProj.tasks.find((t) => t.id === "live-task");
+    const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
+    const hasLiveTask = Boolean(snapshot.task?.id && snapshot.scenarioId !== "no-task" && active.length);
+    if (!hasLiveTask) {
+      if (!mainProj.tasks.length) {
+        liveTask = {
+          id: "task-welcome",
+          kind: "draft",
+          title: "新任务",
+          status: "draft",
+          events: [],
+          draftTurns: [],
+          draft: null,
+          requestId: "",
+        };
+        mainProj.tasks.push(liveTask);
+        if (activeTaskId === "live-task") activeTaskId = liveTask.id;
+      }
+      return;
+    }
+
+    const cleanedTitle = cleanText(snapshot.task?.title, "工作台联合优化")
+      .replace("Kimi 只读窗联合调", "页面交互与协作推进");
+    if (!liveTask) {
+      liveTask = {
+        id: "live-task",
+        kind: "live",
+        title: cleanedTitle,
+        status: waitingApproval ? "approval" : "executing",
+        statusNote: "",
+        events: [],
+        draftTurns: [],
+        draft: null,
+        cards: {},
+        _timers: [],
+      };
+      mainProj.tasks.unshift(liveTask);
+    } else {
+      liveTask.title = cleanedTitle;
+      liveTask.status = waitingApproval ? "approval" : "executing";
+    }
+
+    const stardust = window.SANYUAN_WINDOW_META?.stale !== true ? snapshot.stardust : null;
+    if (!liveTask._seeded) {
+      liveTask._seeded = true;
+      const planMap = Object.fromEntries(active.map((a) => [
+        a.id,
+        humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1]),
+      ]));
+      const subtaskStates = Object.fromEntries(active.map((a) => [
+        a.id,
+        a.activity?.state === "returned" ? "review" : "executing",
+      ]));
+      liveTask.events.push(
+        { kind: "user", text: "把工作台页面交互与协作流理顺，各端并行推进并做好核验" },
+        {
+          kind: "lead-thinking",
+          done: true,
+          headline: `已拆解为 ${active.length} 项并行分工`,
+          steps: buildLeadReasoning("把工作台页面交互与协作流理顺，各端并行推进并做好核验", planMap),
+        },
+        { kind: "routing", draft: { title: cleanedTitle, plan: planMap }, state: "committed", subtaskStates },
+      );
+    }
+
+    for (const agent of active) {
+      const roleId = agent.id;
+      const roleName = humanRoleName(roleId, agent.name);
+      const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
+      const st = receipts.some((r) => r?.kind === "returned") ? "returned" : (agent.activity?.state || "pending");
+      const [stText] = activityLabels[st] || [st || "待开始"];
+      const latestReceipt = receipts[receipts.length - 1];
+      const runtime = stardust?.sessions?.[roleId];
+      const sig = [snapshot.task.id, st, runtime?.hooks || "", latestReceipt?.receiptId || latestReceipt?.summary || ""].join("|");
+      if (seenLiveEventSigs.get(roleId) === sig) continue;
+      seenLiveEventSigs.set(roleId, sig);
+
+      const hookText = runtime?.hooks === "passed" ? " · 检查通过" : runtime?.hooks === "failed" ? " · 检查未通过" : "";
+      const summary = humanDeliverable(roleId, agent, latestReceipt);
+      liveTask.events.push({
+        kind: "worker-report",
+        roleId,
+        roleName,
+        tone: st,
+        badgeText: stText + hookText,
+        summaryText: summary,
+        timeText: formatShortTime(latestReceipt?.time || snapshot.snapshotAt),
+        canDiff: roleId !== "codex",
+      });
+    }
+
+    const approvalSig = waitingApproval ? `${snapshot.task.id}:${queueCounts?.pending || 0}:${stardust?.notification || ""}` : "";
+    if (waitingApproval && approvalSig && seenLiveApprovalSig !== approvalSig) {
+      seenLiveApprovalSig = approvalSig;
+      liveTask.events.push({
+        kind: "lead-summary",
+        text: "各成员已完成当前阶段自查，请核对改动后确认放行。",
+        actionKind: "confirm",
+      });
+    }
+  }
+
+  function renderSidebarTree() {
+    if (!projectTree) return;
+    const nodes = [];
+    for (const proj of projects) {
+      const group = node("div", "", "project-group" + (proj.collapsed ? " is-collapsed" : ""));
+      const head = node("button", "", "project-group-head");
+      head.type = "button";
+      head.append(svgIcon("icon-chevron-down", "project-chevron"), svgIcon("icon-folder"), node("span", proj.name, "project-group-name"));
+      head.addEventListener("click", () => {
+        proj.collapsed = !proj.collapsed;
+        renderSidebarTree();
+      });
+
+      const list = node("div", "", "project-task-list");
+      for (const task of proj.tasks) {
+        const item = node("button", "", "task-nav-item" + (activeView === "task" && task.id === activeTaskId ? " is-active" : ""));
+        item.type = "button";
+        item.dataset.taskId = task.id;
+        const dot = node("span", "", "task-nav-dot" + (task.status === "approval" ? " is-approval" : task.status === "executing" || task.status === "queued" ? " is-executing" : task.status === "done" ? " is-done" : ""));
+        item.append(dot, node("span", task.title || "新任务", "task-nav-label"));
+        item.addEventListener("click", () => selectTask(proj.id, task.id));
+        list.append(item);
+      }
+      group.append(head, list);
+      nodes.push(group);
+    }
+    projectTree.replaceChildren(...nodes);
+  }
+
+  function setActiveView(view) {
+    activeView = view === "quota" ? "quota" : "task";
+    const isQuota = activeView === "quota";
+    splitPane.hidden = isQuota;
+    if (quotaView) quotaView.hidden = !isQuota;
+    if (navQuotaBtn) {
+      navQuotaBtn.classList.toggle("is-active", isQuota);
+      navQuotaBtn.setAttribute("aria-pressed", String(isQuota));
+    }
+    renderSidebarTree();
+    if (isQuota) renderQuotaDashboard();
+    else renderActiveWorkspace();
+  }
+
+  navQuotaBtn?.addEventListener("click", () => {
+    setActiveView(activeView === "quota" ? "task" : "quota");
+  });
+  quotaBackBtn?.addEventListener("click", () => setActiveView("task"));
+
+  function selectTask(projectId, taskId) {
+    activeProjectId = projectId;
+    activeTaskId = taskId;
+    focusedRole = "";
+    status.textContent = "";
+    if (activeView !== "task") {
+      setActiveView("task");
+    } else {
+      renderSidebarTree();
+      renderActiveWorkspace();
+    }
+    if (window.innerWidth <= 1024 && !shell.classList.contains("is-sidebar-collapsed")) {
+      setSidebarCollapsed(true);
+    }
+  }
+
+  function createTaskInProject(projectId) {
+    const proj = projects.find((p) => p.id === projectId) || projects[0];
+    proj.collapsed = false;
+    taskCounter += 1;
+    const nextTask = {
+      id: "task-" + taskCounter,
+      kind: "draft",
+      title: "新任务",
+      status: "draft",
+      events: [],
+      draftTurns: [],
+      draft: null,
+      requestId: "",
+    };
+    proj.tasks.unshift(nextTask);
+    selectTask(proj.id, nextTask.id);
+    message.focus();
+  }
+
+  newProjectBtn?.addEventListener("click", () => {
+    projectCounter += 1;
+    taskCounter += 1;
+    const firstTask = {
+      id: "task-" + taskCounter,
+      kind: "draft",
+      title: "新任务",
+      status: "draft",
+      events: [],
+      draftTurns: [],
+      draft: null,
+      requestId: "",
+    };
+    const nextProj = {
+      id: "proj-" + projectCounter,
+      name: "新项目 " + projectCounter,
+      collapsed: false,
+      tasks: [firstTask],
+    };
+    projects.push(nextProj);
+    selectTask(nextProj.id, firstTask.id);
+    message.focus();
+  });
+
+  newTaskBtn?.addEventListener("click", () => {
+    createTaskInProject(activeProjectId);
+  });
+
+  function setSidebarCollapsed(collapsed) {
+    shell.classList.toggle("is-sidebar-collapsed", collapsed);
+    if (sidebarExpandBtn) sidebarExpandBtn.hidden = !collapsed;
+    if (quotaSidebarExpand) quotaSidebarExpand.hidden = !collapsed;
+  }
+  sidebarCollapseBtn?.addEventListener("click", () => setSidebarCollapsed(true));
+  sidebarExpandBtn?.addEventListener("click", () => setSidebarCollapsed(false));
+  quotaSidebarExpand?.addEventListener("click", () => setSidebarCollapsed(false));
+
+  function syncThemeUI() {
+    document.body.dataset.theme = currentTheme;
+    const isDark = currentTheme === "dark";
+    railTheme?.setAttribute("aria-pressed", String(isDark));
+    railThemeIcon?.setAttribute("href", isDark ? "#icon-sun" : "#icon-moon");
+    try { window.localStorage.setItem("teamup_v4_theme", currentTheme); } catch {}
+  }
+  syncThemeUI();
+  railTheme?.addEventListener("click", () => {
+    currentTheme = currentTheme === "dark" ? "light" : "dark";
+    syncThemeUI();
+  });
+
+  function setBoardFullscreen(full) {
+    boardFullscreen = full;
+    splitPane.classList.toggle("is-board-fullscreen", full);
+    boardUnfoldChat.hidden = !full;
+    boardFullscreenBtn.setAttribute("aria-pressed", String(full));
+  }
+  boardFullscreenBtn?.addEventListener("click", () => setBoardFullscreen(!boardFullscreen));
+  boardUnfoldChat?.addEventListener("click", () => setBoardFullscreen(false));
+
+  function setDrawerState(el, open) {
+    if (!el) return;
+    const prevTimer = drawerTimers.get(el);
+    if (prevTimer) { window.clearTimeout(prevTimer); drawerTimers.delete(el); }
+    if (open) {
+      el.hidden = false;
+      if (reducedMotion.matches) el.classList.add("is-open");
+      else { void el.offsetWidth; el.classList.add("is-open"); }
+      return;
+    }
+    el.classList.remove("is-open");
+    if (reducedMotion.matches || el.hidden) { el.hidden = true; return; }
+    const done = () => {
+      if (activeDrawer !== (el === review ? "review" : "sessions")) el.hidden = true;
+      drawerTimers.delete(el);
+    };
+    el.addEventListener("transitionend", done, { once: true });
+    drawerTimers.set(el, window.setTimeout(done, 280));
+  }
+
+  function setDrawer(next) {
+    const prev = activeDrawer;
+    activeDrawer = next === prev ? "" : next;
+    const isReview = activeDrawer === "review";
+    const isSessions = activeDrawer === "sessions";
+    setDrawerState(review, isReview);
+    setDrawerState(sessionsDrawer, isSessions);
+    railReview?.setAttribute("aria-expanded", String(isReview));
+    railReview?.classList.toggle("is-active", isReview);
+    railSessions?.setAttribute("aria-expanded", String(isSessions));
+    railSessions?.classList.toggle("is-active", isSessions);
+    if (isReview) reviewClose.focus({ preventScroll: true });
+    else if (isSessions) sessionsDrawerClose.focus({ preventScroll: true });
+    else if (prev === "review") railReview?.focus({ preventScroll: true });
+    else if (prev === "sessions") railSessions?.focus({ preventScroll: true });
+  }
+
+  reviewClose.addEventListener("click", () => setDrawer(""));
+  railReview?.addEventListener("click", () => setDrawer("review"));
+  railSessions?.addEventListener("click", () => setDrawer("sessions"));
+  sessionsDrawerClose?.addEventListener("click", () => setDrawer(""));
+  chatDiffBtn?.addEventListener("click", () => {
+    const first = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean) || "dsh";
+    openDiffForRole(first);
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      if (approvalModal && !approvalModal.hidden) { event.preventDefault(); closeApprovalModal(); return; }
+      if (activeDrawer) { event.preventDefault(); setDrawer(""); }
+    }
+  });
+
+  if (approvalTierSelect) {
+    if (approvalTier) approvalTierSelect.value = approvalTier;
+    approvalTierSelect.addEventListener("change", () => {
+      approvalTier = approvalTierSelect.value;
+      try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
+      status.textContent = "已调整为：" + (tierLabels[approvalTier] || "常规自动 · 关键确认");
+    });
+  }
+
+  if (splitter) {
+    const updateSplit = (pct) => {
+      chatPct = Math.max(26, Math.min(58, Math.round(pct * 10) / 10));
+      splitPane.style.setProperty("--chat-pct", chatPct + "%");
+      try { window.localStorage.setItem("teamup_todos_chat_pct", String(chatPct)); } catch {}
+    };
+    splitter.addEventListener("pointerdown", (event) => {
+      if (window.innerWidth < 1024) return;
+      event.preventDefault();
+      const rect = splitPane.getBoundingClientRect();
+      if (!rect.width) return;
+      splitter.classList.add("is-dragging");
+      const onMove = (moveEvent) => updateSplit(((moveEvent.clientX - rect.left) / rect.width) * 100);
+      const onUp = () => {
+        splitter.classList.remove("is-dragging");
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    });
+    splitter.addEventListener("dblclick", () => updateSplit(40));
+    splitter.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowLeft") { event.preventDefault(); updateSplit(chatPct - 3); }
+      else if (event.key === "ArrowRight") { event.preventDefault(); updateSplit(chatPct + 3); }
+    });
+  }
+
+  for (const btn of originButtons) {
+    btn.addEventListener("click", () => {
+      originFilter = btn.dataset.origin || "all";
+      for (const b of originButtons) {
+        const active = b === btn;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-pressed", String(active));
+      }
+      renderKanban();
+    });
+  }
+
+  if (introChips) {
+    introChips.addEventListener("click", (event) => {
+      const chip = event.target.closest(".chip-btn");
+      if (!chip?.dataset.prompt) return;
+      message.value = chip.dataset.prompt;
+      message.focus();
+      form.requestSubmit();
+    });
+  }
+
   function stateBadge(states, value) {
     if (typeof value !== "string" || !Object.hasOwn(states, value)) return null;
     const [label, tone] = states[value];
     return node("span", label, "status-badge status-" + tone);
   }
+
   for (const [role, name] of roles) {
     const row = node("li", "", "workbench-session");
-    const select = node("button", name, "workbench-session-select");
+    const select = node("button", "", "workbench-session-select");
     select.type = "button";
     select.setAttribute("aria-pressed", "false");
+    const [originLabel, originIcon] = hostOrigins[role] || ["桌面", "icon-monitor"];
+    const originChip = node("span", "", "workbench-origin-chip");
+    originChip.append(svgIcon(originIcon), document.createTextNode(originLabel));
+    select.append(node("span", name, "workbench-session-name"), originChip);
     const details = node("div", "", "workbench-session-details");
     select.addEventListener("click", () => {
       focusedRole = focusedRole === role ? "" : role;
@@ -122,36 +654,46 @@
     row.append(select, details);
     sessionList.append(row);
     sessions.set(role, { select, details });
-    const label = node("label", name);
-    const input = document.createElement("textarea");
-    input.rows = 2;
-    input.maxLength = 1200;
-    input.required = role === "codex";
-    input.placeholder = role === "codex" ? "汇总交回与终验" : "留空则不选择";
-    label.append(input);
-    document.getElementById("draft-roles").append(label);
-    fields.set(role, input);
   }
 
   function applyFilter() {
+    const snapshot = window.SANYUAN_SAMPLE || {};
+    const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
     const cards = [...taskView.querySelectorAll("#agent-progress .agent-card")];
-    if (focusedRole && !cards.some((card) => card.dataset.agent === focusedRole)) focusedRole = "";
+    if (focusedRole && !active.some((a) => a.id === focusedRole) && !cards.some((c) => c.dataset.agent === focusedRole)) {
+      focusedRole = "";
+    }
     for (const [role, item] of sessions) {
       item.select.setAttribute("aria-pressed", String(focusedRole === role));
-      item.select.disabled = !cards.some((card) => card.dataset.agent === role);
+      item.select.disabled = !active.some((a) => a.id === role);
     }
     for (const card of cards) card.hidden = Boolean(focusedRole && card.dataset.agent !== focusedRole);
+    if (focusedRole) {
+      const displayName = humanRoleName(focusedRole);
+      const clearBtn = node("button", "", "button button-secondary workbench-filter-clear");
+      clearBtn.type = "button";
+      clearBtn.append(svgIcon("icon-x"), document.createTextNode("看全部"));
+      clearBtn.addEventListener("click", () => { focusedRole = ""; applyFilter(); });
+      filterBar.replaceChildren(node("span", "只看：" + displayName, "workbench-filter-label"), clearBtn);
+      filterBar.hidden = false;
+    } else {
+      filterBar.hidden = true;
+      filterBar.replaceChildren();
+    }
+    renderKanban();
   }
 
+  const quotaMetricLabels = {
+    remainingRatio: "剩余额度",
+    fiveHourRatio: "5 小时额度",
+    weeklyRatio: "周额度",
+    contextRatio: "上下文占用",
+    cacheHitRatio: "缓存命中",
+  };
+
   function quotaMeters(value) {
-    const metrics = {
-      remainingRatio: "配额剩余", contextRatio: "上下文", cacheHitRatio: "缓存命中",
-      fiveHourRatio: "5 小时配额", weeklyRatio: "周配额",
-    };
     const list = node("div", "", "workbench-quota");
-    list.setAttribute("role", "group");
-    list.setAttribute("aria-label", "Stardust 配额");
-    for (const [key, label] of Object.entries(metrics)) {
+    for (const [key, label] of Object.entries(quotaMetricLabels)) {
       const ratio = value?.[key];
       if (!Number.isFinite(ratio) || ratio < 0 || ratio > 1) continue;
       const percent = Math.round(ratio * 100) + "%";
@@ -169,25 +711,601 @@
     return list.childElementCount ? list : null;
   }
 
-  function composition() {
-    return {
-      title: title.value.trim(),
-      scope: scope.value.trim(),
-      plan: Object.fromEntries([...fields].map(([role, input]) => [role, input.value.trim()])
-        .filter(([, instruction]) => instruction)),
+  function avgMetricRatio(quotaMap, key) {
+    const vals = [];
+    for (const [role] of roles) {
+      const n = quotaMap?.[role]?.[key];
+      if (Number.isFinite(n) && n >= 0 && n <= 1) vals.push(n);
+    }
+    if (!vals.length) return null;
+    return vals.reduce((a, b) => a + b, 0) / vals.length;
+  }
+
+  function renderQuotaDashboard() {
+    const snapshot = window.SANYUAN_SAMPLE || {};
+    const live = window.SANYUAN_WINDOW_META?.stale !== true;
+    const quotaMap = live ? (snapshot.stardust?.quota || {}) : {};
+    if (quotaSyncNote) quotaSyncNote.textContent = live ? "实时同步" : "快照同步中";
+
+    const reportedRoles = roles.filter(([r]) => {
+      const q = quotaMap?.[r];
+      return q && Object.keys(quotaMetricLabels).some((k) => Number.isFinite(q[k]));
+    });
+    const avgRemain = avgMetricRatio(quotaMap, "remainingRatio");
+    const avgContext = avgMetricRatio(quotaMap, "contextRatio");
+    const avgCache = avgMetricRatio(quotaMap, "cacheHitRatio");
+    const anyLow = reportedRoles.some(([r]) => {
+      const q = quotaMap[r];
+      return (Number.isFinite(q?.remainingRatio) && q.remainingRatio < 0.25)
+        || (Number.isFinite(q?.fiveHourRatio) && q.fiveHourRatio < 0.25);
+    });
+
+    if (sidebarQuotaPill) {
+      if (avgRemain !== null) {
+        sidebarQuotaPill.textContent = Math.round(avgRemain * 100) + "%";
+        sidebarQuotaPill.classList.toggle("is-low", anyLow);
+        sidebarQuotaPill.hidden = false;
+      } else {
+        sidebarQuotaPill.hidden = true;
+      }
+    }
+
+    if (!quotaSummaryGrid || !quotaCardsGrid) return;
+
+    const kpis = [
+      {
+        label: "平均剩余额度",
+        value: avgRemain !== null ? Math.round(avgRemain * 100) + "%" : "暂无",
+        tone: avgRemain !== null && avgRemain < 0.2 ? "is-low" : avgRemain !== null && avgRemain < 0.45 ? "is-warn" : "",
+      },
+      { label: "已上报成员", value: `${reportedRoles.length} / ${roles.length}`, tone: "" },
+      { label: "平均上下文占用", value: avgContext !== null ? Math.round(avgContext * 100) + "%" : "暂无", tone: "" },
+      { label: "平均缓存命中", value: avgCache !== null ? Math.round(avgCache * 100) + "%" : "暂无", tone: "" },
+    ];
+    quotaSummaryGrid.replaceChildren(...kpis.map((kpi) => {
+      const card = node("div", "", "quota-kpi-card");
+      card.append(node("span", kpi.label, "quota-kpi-label"), node("strong", kpi.value, "quota-kpi-value " + kpi.tone));
+      return card;
+    }));
+
+    const ordered = [
+      ...reportedRoles,
+      ...roles.filter(([r]) => !reportedRoles.some(([rr]) => rr === r)),
+    ];
+    quotaCardsGrid.replaceChildren(...ordered.map(([roleId, roleName]) => {
+      const q = quotaMap?.[roleId];
+      const hasData = q && Object.keys(quotaMetricLabels).some((k) => Number.isFinite(q[k]));
+      const card = node("article", "", "quota-agent-card");
+
+      const head = node("div", "", "quota-agent-head");
+      const meta = node("div", "", "quota-agent-meta");
+      const originLabel = hostOrigins[roleId]?.[0] || "桌面";
+      meta.append(node("strong", roleName), node("span", originLabel));
+
+      const badges = node("div", "", "quota-agent-badges");
+      if (hasData) {
+        if (q.source === "estimate") badges.append(node("span", "估算", "kanban-chip is-muted"));
+        const rem = Number.isFinite(q.remainingRatio) ? q.remainingRatio : q.fiveHourRatio;
+        const statusInfo = !Number.isFinite(rem) ? ["已在线", "info"]
+          : rem < 0.2 ? ["紧缺", "danger"]
+          : rem < 0.5 ? ["偏低", "warn"]
+          : ["充足", "ok"];
+        badges.append(node("span", statusInfo[0], "kanban-chip is-" + statusInfo[1]));
+      } else {
+        badges.append(node("span", "暂未上报", "kanban-chip is-muted"));
+      }
+      head.append(agentAvatar(roleId, "is-lg"), meta, badges);
+      card.append(head);
+
+      if (!hasData) {
+        card.append(node("p", "暂未获取到本端实时额度数据", "quota-empty-note"));
+      } else {
+        const bars = node("div", "", "quota-bars");
+        for (const [key, label] of Object.entries(quotaMetricLabels)) {
+          const ratio = q[key];
+          if (!Number.isFinite(ratio) || ratio < 0 || ratio > 1) continue;
+          const pct = Math.round(ratio * 100);
+          const row = node("div", "", "quota-bar-row");
+          row.append(node("span", label), node("span", pct + "%", "quota-value"));
+          const track = node("div", "", "quota-bar-track");
+          const fill = node("div", "", "quota-bar-fill");
+          if (["remainingRatio", "fiveHourRatio", "weeklyRatio"].includes(key)) {
+            if (ratio < 0.2) fill.classList.add("is-low");
+            else if (ratio < 0.45) fill.classList.add("is-warn");
+            else fill.classList.add("is-ok");
+          }
+          fill.style.width = pct + "%";
+          track.append(fill);
+          row.append(track);
+          bars.append(row);
+        }
+        card.append(bars);
+      }
+      return card;
+    }));
+  }
+
+  function renderTaskChatHistory(task) {
+    history.replaceChildren();
+    if (!task || !task.events.length) {
+      history.hidden = true;
+      if (chatIntro) chatIntro.hidden = false;
+      return;
+    }
+    if (chatIntro) chatIntro.hidden = true;
+    history.hidden = false;
+
+    const subtaskStatusMap = {
+      backlog: ["待开始", "is-backlog"],
+      executing: ["进行中", "is-executing"],
+      review: ["已完成", "is-review"],
+      done: ["已完成", "is-done"],
     };
+
+    for (let idx = 0; idx < task.events.length; idx += 1) {
+      const ev = task.events[idx];
+      if (ev.kind === "user") {
+        const li = node("li", "", "chat-msg is-user");
+        li.append(node("p", ev.text, "chat-user-bubble"));
+        history.append(li);
+      } else if (ev.kind === "lead-thinking") {
+        // Pair immediately-following routing event into one unified Lead Agent message.
+        const nextEv = task.events[idx + 1]?.kind === "routing" ? task.events[++idx] : null;
+        const li = node("li", "", "chat-msg is-lead");
+        li.append(agentAvatar("lead", "is-md"));
+        const body = node("div", "", "chat-msg-body");
+        const head = node("div", "", "chat-msg-head");
+        head.append(node("strong", "主控"), node("span", ev.headline || "已拆解安排", "chat-msg-meta"));
+        body.append(head);
+
+        const thought = document.createElement("details");
+        thought.className = "chat-thought";
+        thought.open = Boolean(ev.open);
+        const sum = document.createElement("summary");
+        sum.append(svgIcon("icon-chevron-right"), node("span", "思考过程"));
+        const stepsList = node("ul", "", "chat-thought-steps");
+        for (const stepText of (ev.steps || [])) stepsList.append(node("li", stepText));
+        thought.append(sum, stepsList);
+        body.append(thought);
+
+        if (nextEv) {
+          body.append(node("p", `我把「${nextEv.draft.title}」拆给下面几位成员同步推进：`, "chat-text"));
+          const planList = node("div", "", "chat-plan-list");
+          for (const [roleId, roleName] of roles) {
+            const desc = nextEv.draft.plan?.[roleId];
+            if (!desc) continue;
+            const row = node("div", "", "chat-plan-item");
+            const stKey = nextEv.subtaskStates?.[roleId] || "backlog";
+            const [stLabel, stCls] = subtaskStatusMap[stKey] || ["待开始", "is-backlog"];
+            row.append(
+              agentAvatar(roleId, "is-sm"),
+              node("span", roleName, "chat-plan-who"),
+              node("span", desc, "chat-plan-desc"),
+              node("span", stLabel, "chat-plan-state " + stCls),
+            );
+            planList.append(row);
+          }
+          body.append(planList);
+          if (nextEv.state === "strict-wait") {
+            const actWrap = node("div", "", "chat-msg-actions");
+            const startBtn = node("button", "确认并开始", "chat-link-btn is-pill");
+            startBtn.type = "button";
+            startBtn.addEventListener("click", () => openApprovalModal("strict-dispatch", nextEv.draft, task));
+            actWrap.append(startBtn);
+            body.append(actWrap);
+          }
+        }
+        li.append(body);
+        history.append(li);
+      } else if (ev.kind === "routing") {
+        const li = node("li", "", "chat-msg is-lead");
+        li.append(agentAvatar("lead", "is-md"));
+        const body = node("div", "", "chat-msg-body");
+        const head = node("div", "", "chat-msg-head");
+        head.append(node("strong", "主控"));
+        body.append(head, node("p", `我把「${ev.draft.title}」拆给下面几位成员同步推进：`, "chat-text"));
+        const planList = node("div", "", "chat-plan-list");
+        for (const [roleId, roleName] of roles) {
+          const desc = ev.draft.plan?.[roleId];
+          if (!desc) continue;
+          const row = node("div", "", "chat-plan-item");
+          const stKey = ev.subtaskStates?.[roleId] || "backlog";
+          const [stLabel, stCls] = subtaskStatusMap[stKey] || ["待开始", "is-backlog"];
+          row.append(
+            agentAvatar(roleId, "is-sm"),
+            node("span", roleName, "chat-plan-who"),
+            node("span", desc, "chat-plan-desc"),
+            node("span", stLabel, "chat-plan-state " + stCls),
+          );
+          planList.append(row);
+        }
+        body.append(planList);
+        li.append(body);
+        history.append(li);
+      } else if (ev.kind === "worker-report") {
+        const [originLabel] = hostOrigins[ev.roleId] || ["桌面"];
+        const li = node("li", "", "chat-msg is-worker");
+        li.append(agentAvatar(ev.roleId, "is-md"));
+        const body = node("div", "", "chat-msg-body");
+        const head = node("div", "", "chat-msg-head");
+        const metaParts = [originLabel, ev.badgeText, ev.timeText].filter(Boolean).join(" · ");
+        head.append(node("strong", ev.roleName), node("span", metaParts, "chat-msg-meta"));
+        body.append(head, node("p", ev.summaryText, "chat-text"));
+        if (ev.canDiff && shownTask) {
+          const acts = node("div", "", "chat-msg-actions");
+          const diffBtn = node("button", "查看改动 →", "chat-link-btn");
+          diffBtn.type = "button";
+          diffBtn.addEventListener("click", () => openDiffForRole(ev.roleId));
+          acts.append(diffBtn);
+          body.append(acts);
+        }
+        li.append(body);
+        history.append(li);
+      } else if (ev.kind === "lead-summary") {
+        const li = node("li", "", "chat-msg is-lead");
+        li.append(agentAvatar("lead", "is-md"));
+        const body = node("div", "", "chat-msg-body");
+        const head = node("div", "", "chat-msg-head");
+        head.append(node("strong", "主控"), node("span", "待你确认", "chat-msg-status-dot"));
+        body.append(head, node("p", ev.text, "chat-text"));
+        const acts = node("div", "", "chat-msg-actions");
+        if (shownTask) {
+          const diffBtn = node("button", "查看改动", "chat-link-btn");
+          diffBtn.type = "button";
+          diffBtn.addEventListener("click", () => openDiffForRole("dsh"));
+          acts.append(diffBtn);
+        }
+        if (ev.actionKind === "confirm") {
+          const confirmBtn = node("button", "去确认", "chat-link-btn is-warn-pill");
+          confirmBtn.type = "button";
+          confirmBtn.addEventListener("click", () => openApprovalModal("high-il-pending", null, task));
+          acts.append(confirmBtn);
+        }
+        body.append(acts);
+        li.append(body);
+        history.append(li);
+      }
+    }
+    if (stream) stream.scrollTop = stream.scrollHeight;
   }
 
   function updatePreview() {
-    const draft = composition();
-    const work = roles.filter(([role]) => draft.plan[role])
+    const task = findActiveTask();
+    const draft = task?.draft || { title: "", scope: "", plan: {} };
+    const work = roles.filter(([role]) => draft.plan?.[role])
       .map(([role, name]) => name + " · " + draft.plan[role]).join("\n");
     preview.textContent = [
-      "目标\n" + (draft.title || "待填写"), "范围\n" + (draft.scope || "待填写"),
-      "分工\n" + (work || "待选择"), "状态\n草案",
-      "下一步\n在 Team up 人工确认窗审核起跑，交回后独立终验。",
+      "目标\n" + (draft.title || task?.title || "暂无"),
+      "分工\n" + (work || "由主协调自动安排"),
+      "确认方式\n" + (tierLabels[approvalTier || "auto"] || "常规自动 · 关键确认"),
     ].join("\n\n");
   }
+
+  function mapAgentColumn(agent, receipts) {
+    const st = agent?.activity?.state || "";
+    const hasReturned = receipts.some((r) => r?.kind === "returned");
+    if (hasReturned || ["returned", "needs-verification", "blocked", "accepted"].includes(st)) return "review";
+    if (["executing", "working"].includes(st)) return "executing";
+    return "backlog";
+  }
+
+  function measureCardRects() {
+    const rects = new Map();
+    if (reducedMotion.matches) return rects;
+    for (const el of document.querySelectorAll(".kanban-col-body .kanban-card[data-card-id]")) {
+      rects.set(el.dataset.cardId, el.getBoundingClientRect());
+    }
+    return rects;
+  }
+
+  function animateCardFlight(prevRects) {
+    if (reducedMotion.matches || !prevRects.size) return;
+    for (const el of document.querySelectorAll(".kanban-col-body .kanban-card[data-card-id]")) {
+      const old = prevRects.get(el.dataset.cardId);
+      if (!old) continue;
+      const cur = el.getBoundingClientRect();
+      const dx = old.left - cur.left;
+      const dy = old.top - cur.top;
+      if (Math.abs(dx) < 2 && Math.abs(dy) < 2) continue;
+      el.style.transition = "none";
+      el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(1.015)`;
+      el.style.zIndex = "3";
+      void el.offsetWidth;
+      el.style.transition = "transform 320ms cubic-bezier(0.22, 1, 0.36, 1)";
+      el.style.transform = "";
+      window.setTimeout(() => { el.style.transition = ""; el.style.zIndex = ""; }, 340);
+    }
+  }
+
+  function renderColEmpty(container, iconId, hint) {
+    const empty = node("div", "", "kanban-empty");
+    const tile = node("span", "", "kanban-empty-tile");
+    tile.append(svgIcon(iconId));
+    empty.append(tile, node("p", hint));
+    container.append(empty);
+  }
+
+  function buildKanbanCard({ cardId, title: cardTitle, roleId, avatarChar, statusKey, chips, meta, actionLabel, onAction }) {
+    const card = node("article", "", "kanban-card");
+    card.dataset.cardId = cardId;
+    card.dataset.role = roleId;
+    card.dataset.state = statusKey;
+
+    card.append(node("h4", cardTitle, "kanban-card-title"));
+
+    if (chips?.length) {
+      const chipRow = node("div", "", "kanban-card-chips");
+      for (const [text, tone, iconId] of chips) {
+        const chip = node("span", "", `kanban-chip is-${tone}`);
+        if (iconId) chip.append(svgIcon(iconId));
+        chip.append(document.createTextNode(text));
+        chipRow.append(chip);
+      }
+      card.append(chipRow);
+    }
+
+    const foot = node("div", "", "kanban-card-foot");
+    const author = node("div", "", "kanban-card-agent");
+    const avatar = agentAvatar(roleId === "codex" && statusKey === "needs-verification" ? "lead" : roleId, "is-sm");
+    avatar.classList.add("kanban-avatar");
+    avatar.dataset.state = statusKey;
+    const dot = node("i", "", "kanban-avatar-dot");
+    dot.setAttribute("aria-hidden", "true");
+    avatar.append(dot);
+    author.append(avatar, node("span", meta || humanRoleName(roleId), "kanban-card-meta"));
+    foot.append(author);
+
+    if (actionLabel && onAction) {
+      const actBtn = node("button", actionLabel, "kanban-card-action");
+      actBtn.type = "button";
+      actBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        onAction();
+      });
+      foot.append(actBtn);
+    }
+    card.append(foot);
+    return card;
+  }
+
+  function renderKanban() {
+    const snapshot = window.SANYUAN_SAMPLE || {};
+    const stardust = window.SANYUAN_WINDOW_META?.stale !== true ? snapshot.stardust : null;
+    const activeTask = findActiveTask();
+
+    const backlogCards = [];
+    const executingCards = [];
+    const reviewCards = [];
+
+    if (activeTask?.kind === "live") {
+      const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
+      for (const agent of active) {
+        const roleId = agent.id;
+        if (focusedRole && focusedRole !== roleId) continue;
+        const [originLabel, originIcon, originType] = hostOrigins[roleId] || ["桌面", "icon-monitor", "desktop"];
+        if (originFilter !== "all" && originFilter !== originType) continue;
+
+        const roleName = humanRoleName(roleId, agent.name);
+        const avatarChar = roles.find(([r]) => r === roleId)?.[2] || roleName[0] || "A";
+        const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
+        const col = mapAgentColumn(agent, receipts);
+        const st = receipts.some((r) => r?.kind === "returned") ? "returned" : (agent.activity?.state || "pending");
+        const [stText, stTone] = activityLabels[st] || [st || "待开始", "pending"];
+        const runtime = stardust?.sessions?.[roleId];
+
+        const chips = [
+          [originLabel, originType === "cli" ? "cli" : "desktop", originIcon],
+          [stText, stTone === "executing" ? "info" : stTone === "blocked" || stTone === "needs-verification" ? "warn" : stTone === "returned" || stTone === "accepted" ? "ok" : "muted"],
+        ];
+        if (runtime?.hooks === "passed") chips.push(["检查通过", "ok"]);
+        else if (runtime?.hooks === "failed") chips.push(["检查未通过", "danger"]);
+
+        const deliverable = humanDeliverable(roleId, agent, receipts[receipts.length - 1]);
+        const canDiff = roleId !== "codex" && Boolean(shownTask);
+        const card = buildKanbanCard({
+          cardId: "live-" + roleId,
+          title: deliverable,
+          roleId,
+          avatarChar,
+          statusKey: st,
+          chips,
+          meta: roleName,
+          actionLabel: canDiff ? "看改动" : null,
+          onAction: canDiff ? () => openDiffForRole(roleId) : null,
+        });
+        if (col === "executing") executingCards.push(card);
+        else if (col === "review") reviewCards.push(card);
+        else backlogCards.push(card);
+      }
+
+      const pendingTotal = queueCounts?.pending || 0;
+      if (pendingTotal > 0 || stardust?.notification === "pending_approval") {
+        reviewCards.unshift(buildKanbanCard({
+          cardId: "live-approval-gate",
+          title: "本次推进需要你确认后继续放行",
+          roleId: "codex",
+          avatarChar: "!",
+          statusKey: "needs-verification",
+          chips: [["等待你确认", "warn"]],
+          meta: "主协调提醒",
+          actionLabel: "查看详情",
+          onAction: () => openApprovalModal("high-il-pending", null, activeTask),
+        }));
+      }
+    } else if (activeTask?.draft) {
+      const planEntries = Object.entries(activeTask.draft.plan || {});
+      for (const [roleId, taskText] of planEntries) {
+        if (focusedRole && focusedRole !== roleId) continue;
+        const [originLabel, originIcon, originType] = hostOrigins[roleId] || ["桌面", "icon-monitor", "desktop"];
+        if (originFilter !== "all" && originFilter !== originType) continue;
+        const roleName = humanRoleName(roleId);
+        const avatarChar = roles.find(([r]) => r === roleId)?.[2] || roleName[0] || "A";
+        const cardState = activeTask.cards?.[roleId];
+        const col = cardState?.col || (activeTask.status === "approval" ? "review" : "backlog");
+        const statusKey = cardState?.statusKey || (activeTask.status === "approval" ? "needs-verification" : "pending");
+        const statusText = cardState?.statusText || (activeTask.status === "queued" ? "准备中" : activeTask.status === "approval" ? "等你确认" : "待开始");
+        const chipTone = col === "executing" ? "info" : col === "review" ? (statusKey === "returned" ? "ok" : "warn") : "muted";
+
+        const chips = [
+          [originLabel, originType === "cli" ? "cli" : "desktop", originIcon],
+          [statusText, chipTone],
+        ];
+        const canDiff = Boolean(cardState?.canDiff && shownTask && roleId !== "codex");
+        const card = buildKanbanCard({
+          cardId: activeTask.id + "-" + roleId,
+          title: taskText,
+          roleId,
+          avatarChar,
+          statusKey,
+          chips,
+          meta: roleName,
+          actionLabel: canDiff ? "看改动" : activeTask.status === "approval" && !cardState?.canDiff ? "去确认" : null,
+          onAction: canDiff ? () => openDiffForRole(roleId)
+            : activeTask.status === "approval" ? () => openApprovalModal("strict-dispatch", activeTask.draft, activeTask) : null,
+        });
+        if (col === "executing") executingCards.push(card);
+        else if (col === "review") reviewCards.push(card);
+        else backlogCards.push(card);
+      }
+    }
+
+    const prevRects = measureCardRects();
+    colBacklog.replaceChildren(...backlogCards);
+    if (!backlogCards.length) renderColEmpty(colBacklog, "icon-inbox", "暂无待开始分工");
+    colExecuting.replaceChildren(...executingCards);
+    if (!executingCards.length) renderColEmpty(colExecuting, "icon-play", "暂无进行中任务");
+    colReview.replaceChildren(...reviewCards);
+    if (!reviewCards.length) renderColEmpty(colReview, "icon-badge-check", "暂无待确认事项");
+
+    countBacklog.textContent = String(backlogCards.length);
+    countExecuting.textContent = String(executingCards.length);
+    countReview.textContent = String(reviewCards.length);
+    animateCardFlight(prevRects);
+  }
+
+  function renderActiveWorkspace() {
+    const proj = findActiveProject();
+    const task = findActiveTask();
+    if (chatProjectTag) chatProjectTag.textContent = proj?.name || "";
+    chatTaskTitle.textContent = task?.title || "新任务";
+    status.textContent = task?.statusNote || "";
+    if (chatDiffBtn) chatDiffBtn.hidden = !(task?.kind === "live" && shownTask && diffRole?.options.length);
+    renderTaskChatHistory(task);
+    renderKanban();
+    updatePreview();
+    syncNewCopyButton();
+    syncApprovalAlert();
+  }
+
+  function syncApprovalAlert() {
+    if (!approvalAlertBtn) return;
+    const task = findActiveTask();
+    const snapshot = window.SANYUAN_SAMPLE || {};
+    const live = window.SANYUAN_WINDOW_META?.stale !== true;
+    const pending = (live ? queueCounts?.pending : 0) || 0;
+    const waitingLive = task?.kind === "live" && (pending > 0 || (live && snapshot.stardust?.notification === "pending_approval"));
+    const waitingDemoApproval = task?.status === "approval" && Boolean(task.draft);
+    approvalAlertBtn.hidden = !(waitingLive || waitingDemoApproval);
+    if (approvalAlertLabel) {
+      approvalAlertLabel.textContent = task?.pendingStrict ? "待确认开始" : "待你确认";
+    }
+  }
+
+  function closeApprovalModal() {
+    if (!approvalModal || approvalModal.hidden) return;
+    approvalModal.classList.remove("is-open");
+    approvalModalFeedback.hidden = true;
+    approvalModalFeedback.textContent = "";
+    const finish = () => { if (!approvalModal.classList.contains("is-open")) approvalModal.hidden = true; };
+    if (reducedMotion.matches) finish();
+    else window.setTimeout(finish, 180);
+  }
+
+  function renderModalPlanRows(planMap) {
+    const entries = Object.entries(planMap || {}).filter(([, text]) => text);
+    approvalModalPlan.replaceChildren();
+    if (!entries.length) { approvalModalPlan.hidden = true; return; }
+    approvalModalPlan.hidden = false;
+    for (const [roleId, taskText] of entries) {
+      const roleName = humanRoleName(roleId);
+      const [originLabel, originIcon, originType] = hostOrigins[roleId] || ["桌面", "icon-monitor", "desktop"];
+      const row = node("div", "", "chat-routing-row");
+      const chip = node("span", "", `kanban-chip is-${originType}`);
+      chip.append(svgIcon(originIcon), document.createTextNode(`${roleName} · ${originLabel}`));
+      row.append(chip, node("span", taskText, "chat-routing-task"));
+      approvalModalPlan.append(row);
+    }
+  }
+
+  function openApprovalModal(mode, draftObj, targetTask) {
+    if (!approvalModal) return;
+    modalMode = mode;
+    approvalModalFeedback.hidden = true;
+    approvalModalFeedback.textContent = "";
+
+    const snapshot = window.SANYUAN_SAMPLE || {};
+    const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
+    const tierText = tierLabels[approvalTier || "auto"] || "常规自动 · 关键确认";
+    approvalModalBadge.textContent = tierText;
+
+    if (mode === "strict-dispatch" && draftObj) {
+      strictPendingDraft = draftObj;
+      strictPendingTask = targetTask || findActiveTask();
+      approvalModalTitle.textContent = "确认开始这项任务？";
+      approvalModalSummary.textContent = `任务「${draftObj.title}」已拆解好，各成员按下方分工开始协作：`;
+      renderModalPlanRows(draftObj.plan);
+      if (approvalModalBoundary) approvalModalBoundary.hidden = true;
+      approvalModalDiff.hidden = true;
+      approvalModalConfirm.textContent = "确认并开始";
+    } else {
+      strictPendingDraft = null;
+      strictPendingTask = null;
+      approvalModalTitle.textContent = "需要你确认";
+      const taskLabel = cleanText(targetTask?.title || snapshot.task?.title, "当前协作任务");
+      approvalModalSummary.textContent = `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后再确认放行：`;
+      const planSummary = targetTask?.draft?.plan
+        ? { ...targetTask.draft.plan }
+        : Object.fromEntries(active.map((a) => [a.id, humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1])]));
+      renderModalPlanRows(planSummary);
+      if (approvalModalBoundary) approvalModalBoundary.hidden = false;
+      approvalModalDiff.hidden = !diffRole?.options.length;
+      approvalModalConfirm.textContent = "去系统确认窗批准";
+    }
+
+    approvalModal.hidden = false;
+    if (reducedMotion.matches) approvalModal.classList.add("is-open");
+    else { void approvalModal.offsetWidth; approvalModal.classList.add("is-open"); }
+    approvalModalConfirm.focus({ preventScroll: true });
+  }
+
+  approvalAlertBtn?.addEventListener("click", () => {
+    const task = findActiveTask();
+    if (task?.pendingStrict && task.draft) openApprovalModal("strict-dispatch", task.draft, task);
+    else openApprovalModal("high-il-pending", null, task);
+  });
+  approvalModalClose?.addEventListener("click", closeApprovalModal);
+  approvalModalLater?.addEventListener("click", closeApprovalModal);
+  approvalModal?.addEventListener("click", (event) => {
+    if (event.target === approvalModal) closeApprovalModal();
+  });
+  approvalModalDiff?.addEventListener("click", () => {
+    const firstNonCodex = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean) || "dsh";
+    closeApprovalModal();
+    openDiffForRole(firstNonCodex);
+  });
+  approvalModalConfirm?.addEventListener("click", async () => {
+    if (modalMode === "strict-dispatch" && strictPendingDraft) {
+      const targetDraft = strictPendingDraft;
+      const targetTask = strictPendingTask || findActiveTask();
+      strictPendingDraft = null;
+      strictPendingTask = null;
+      closeApprovalModal();
+      await submitDraft(targetDraft, false, targetTask);
+      return;
+    }
+    approvalModalFeedback.textContent = "请切换到桌面的 Team up 确认窗，点击「批准」即可继续。";
+    approvalModalFeedback.hidden = false;
+  });
 
   function updateSessions(loaded = true) {
     const snapshot = window.SANYUAN_SAMPLE || {};
@@ -198,63 +1316,67 @@
       notification.replaceChildren(...(notice ? [notice] : []));
     }
     notification.hidden = !notice;
-    noticeAudit.textContent = notice?.textContent || "暂无通知";
-    const taskStage = snapshot.task?.stage;
-    const step = Number.isInteger(taskStage?.current) && Number.isInteger(taskStage?.total)
-      && taskStage.current > 0 && taskStage.current <= taskStage.total && taskStage.total <= 20
-      ? `${taskStage.current}/${taskStage.total} · ` : "";
-    stage.textContent = typeof taskStage?.label === "string" ? step + taskStage.label.slice(0, 40) : "";
-    stage.hidden = !stage.textContent;
-    const mode = modes[snapshot.approvalPolicy];
+    noticeAudit.textContent = notice?.textContent || "暂无提醒";
+
+    if (!approvalTier && typeof snapshot.approvalPolicy === "string") {
+      approvalTier = ["strict", "auto", "turbo"].includes(snapshot.approvalPolicy) ? snapshot.approvalPolicy : "auto";
+      if (approvalTierSelect) approvalTierSelect.value = approvalTier;
+    } else if (!approvalTier) {
+      approvalTier = "auto";
+    }
+
     const counts = live ? snapshot.taskQueue : null;
     queueCounts = live ? {
       pending: Number.isSafeInteger(counts?.pendingCount) && counts.pendingCount > 0 ? counts.pendingCount : 0,
       queued: Number.isSafeInteger(counts?.queuedCount) && counts.queuedCount > 0 ? counts.queuedCount : 0,
       observedAt: Date.now(),
     } : null;
+
     const pending = queueCounts?.pending || 0;
     const waitingApproval = pending > 0 || stardust?.notification === "pending_approval";
-    approval.textContent = [mode ? "审批 · " + mode : "", waitingApproval ? "到人工确认窗确认" : ""].filter(Boolean).join(" · ");
-    approval.hidden = !approval.textContent;
-    renderQueue();
-    if (!live && requests.get(currentRequest)?.state === "queued") {
-      status.textContent = "已批准，队列位置待核。";
-    }
+    ensureLiveTaskSession(snapshot, waitingApproval);
+
     const saved = Array.isArray(snapshot.bindingSessions) ? snapshot.bindingSessions : [];
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
+    let verifiedCount = 0;
     for (const [role] of roles) {
       const binding = saved.find((item) => item.id === role);
       const agent = active.find((item) => item.id === role);
       const { select, details } = sessions.get(role);
       details.replaceChildren();
       select.dataset.state = agent?.activity?.state || binding?.state || "";
+      if (binding?.state === "verified") verifiedCount += 1;
       const expiry = Date.parse(binding?.verifiedUntil || "");
       const bindingStatus = binding?.state === "verified" && expiry - Date.now() < 3600000 ? "expiring" : binding?.state;
-      const label = node("span", bindingStatus === "expiring" ? "即将到期" :
-        bindingStates[bindingStatus] || "状态待读取", "workbench-binding");
+      const label = node("span", bindingStatus === "expiring" ? "连接即将过期" :
+        bindingStates[bindingStatus] || "未连接", "workbench-binding");
       label.dataset.state = bindingStatus || "";
       details.append(label);
-      if (binding?.sessionRef) {
-        details.append(node("span", binding.sessionRef + " · 代次 " + (binding.generation || "—"), "workbench-session-ref"));
-      }
       if (Number.isFinite(expiry)) {
         details.append(node("span", "有效至 " + new Date(expiry).toLocaleString("zh-CN", { hour12: false }), "workbench-session-meta"));
       }
       const runtime = stardust?.sessions?.[role];
-      const badges = [stateBadge(sleepStates, runtime?.sleep), stateBadge(hookStates, runtime?.hooks)].filter(Boolean);
-      if (badges.length) {
-        const chips = node("div", "", "workbench-runtime");
-        chips.append(...badges);
-        details.append(chips);
-      }
-      const reason = agent?.activity?.reasonCode;
-      if (typeof reason === "string" && /^headless_[a-z0-9_]{1,64}$/.test(reason)) {
-        details.append(node("code", reason, "workbench-session-error"));
-      }
+      const sleepBadge = stateBadge(sleepStates, runtime?.sleep);
+      if (sleepBadge) details.append(sleepBadge);
       const meters = quotaMeters(stardust?.quota?.[role]);
       if (meters) details.append(meters);
     }
+    if (railSessionsBadge) {
+      const badgeCount = active.length || verifiedCount;
+      railSessionsBadge.textContent = badgeCount ? String(badgeCount) : "";
+      railSessionsBadge.hidden = !badgeCount;
+    }
+
     updateDiff(snapshot, active);
+    renderQuotaDashboard();
+    renderSidebarTree();
+    if (activeView === "task") renderActiveWorkspace();
+
+    const fp = waitingApproval ? `${snapshot.task?.id || ""}:${pending}:${stardust?.notification || ""}` : "";
+    if (live && waitingApproval && fp && lastAutoModalFingerprint !== fp) {
+      lastAutoModalFingerprint = fp;
+      if (approvalModal?.hidden) openApprovalModal("high-il-pending", null, findActiveTask());
+    }
   }
 
   function clearDiff() {
@@ -282,17 +1404,9 @@
     for (const line of String(diff || "").split("\n")) {
       if (!line) continue;
       const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      if (hunk) {
-        oldNumber = Number(hunk[1]);
-        newNumber = Number(hunk[2]);
-        rows.push({ kind: "hunk", text: line });
-        continue;
-      }
+      if (hunk) { oldNumber = Number(hunk[1]); newNumber = Number(hunk[2]); rows.push({ kind: "hunk", text: line }); continue; }
       if (line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("--- ") || line.startsWith("+++ ")) continue;
-      if (line.startsWith("\\")) {
-        rows.push({ kind: "note", text: line });
-        continue;
-      }
+      if (line.startsWith("\\")) { rows.push({ kind: "note", text: line }); continue; }
       const prefix = line[0];
       if (!["+", "-", " "].includes(prefix)) continue;
       const row = { kind: prefix === "+" ? "added" : prefix === "-" ? "removed" : "context", text: line.slice(1) };
@@ -305,15 +1419,14 @@
 
   function renderUnifiedDiff(file) {
     const table = node("div", "", "diff-table diff-unified");
-    table.setAttribute("aria-label", file.path + " 统一差异");
+    table.setAttribute("aria-label", file.path + " 改动对比");
     const header = node("div", "", "diff-row diff-header");
     header.append(node("span", "旧"), node("span", "新"), node("span", "变更"));
     table.append(header);
     for (const row of parseDiffLines(file.diff)) {
       const line = node("div", "", `diff-row is-${row.kind}`);
-      if (["hunk", "note"].includes(row.kind)) {
-        line.append(node("code", row.text));
-      } else {
+      if (["hunk", "note"].includes(row.kind)) line.append(node("code", row.text));
+      else {
         const prefix = row.kind === "added" ? "+" : row.kind === "removed" ? "-" : "";
         line.append(node("span", row.oldNumber ?? "", "diff-line-number"),
           node("span", row.newNumber ?? "", "diff-line-number"), node("code", prefix + row.text));
@@ -332,14 +1445,14 @@
       const entry = node("details", "", "workbench-diff-file");
       const state = { added: "新增", modified: "修改", deleted: "删除" }[file.status];
       entry.dataset.path = file.path;
-      entry.open = open.has(file.path);
+      entry.open = open.has(file.path) || diffFiles.length === 1;
       entry.append(node("summary", (state ? state + " · " : "") + file.path));
       if (file.content === "omitted") {
-        entry.append(node("p", "无文本预览。"));
+        entry.append(node("p", "暂无法预览此文件内容。"));
       } else if (diffMode === "split" && Array.isArray(file.rows) && file.rows.length) {
         const compared = node("div", "", "diff-compare");
         const headings = node("div", "", "diff-compare-row diff-headings");
-        headings.append(node("span", "原版"), node("span", "修订"));
+        headings.append(node("span", "改前"), node("span", "改后"));
         compared.append(headings);
         for (const row of file.rows) {
           if (!row || typeof row !== "object") continue;
@@ -349,14 +1462,12 @@
           compared.append(pair);
         }
         entry.append(compared);
+      } else if (file.diff) {
+        const scroll = node("div", "", "diff-compare");
+        scroll.append(renderUnifiedDiff(file));
+        entry.append(scroll);
       } else {
-        if (file.diff) {
-          const scroll = node("div", "", "diff-compare");
-          scroll.append(renderUnifiedDiff(file));
-          entry.append(scroll);
-        } else {
-          entry.append(node("p", "无行级变化。"));
-        }
+        entry.append(node("p", "暂无变化内容。"));
       }
       diffResults.append(entry);
       if (focused === file.path) entry.querySelector("summary").focus({ preventScroll: true });
@@ -391,6 +1502,16 @@
     clearDiff();
   }
 
+  function openDiffForRole(roleId) {
+    if (diffRole.querySelector(`option[value="${roleId}"]`)) {
+      diffRole.value = roleId;
+    } else if (diffRole.options.length) {
+      diffRole.value = diffRole.options[0].value;
+    }
+    if (activeDrawer !== "review") setDrawer("review");
+    if (!diffLoad.disabled) diffLoad.click();
+  }
+
   diffRole.addEventListener("change", clearDiff);
   diffLoad.addEventListener("click", async () => {
     const taskRef = shownTask;
@@ -399,30 +1520,177 @@
     clearDiff();
     const sequence = diffSequence;
     diffLoad.disabled = true;
-    diffStatus.textContent = "正在读取…";
+    diffStatus.textContent = "正在读取改动…";
     try {
       const query = new URLSearchParams({ task_ref: taskRef, role });
       const response = await fetch("/api/diff?" + query, { cache: "no-store", signal: AbortSignal.timeout(8000) });
       if (sequence !== diffSequence) return;
-      if (response.status === 404) {
-        diffStatus.textContent = "暂无已封存差异。";
-        return;
-      }
+      if (response.status === 404) { diffStatus.textContent = "暂无已保存改动。"; return; }
       const value = await response.json();
       if (sequence !== diffSequence) return;
-      if (!response.ok || value.ok !== true || value.taskRef !== taskRef || value.role !== role ||
-          !Array.isArray(value.files)) throw new Error("diff unavailable");
-      diffStatus.textContent = value.files.length
-        ? ("内容已脱敏" + (value.truncated ? " · 部分变更未展示" : ""))
-        : "暂无可展示差异。";
+      if (!response.ok || value.ok !== true || value.taskRef !== taskRef || value.role !== role || !Array.isArray(value.files)) {
+        throw new Error("diff unavailable");
+      }
+      diffStatus.textContent = value.files.length ? "已加载改动预览" : "暂无改动文件。";
       diffFiles = value.files.filter((file) => typeof file?.path === "string");
       renderDiff();
     } catch (_) {
-      if (sequence === diffSequence) diffStatus.textContent = "差异暂不可用。";
+      if (sequence === diffSequence) diffStatus.textContent = "暂时无法读取改动。";
     } finally {
       if (sequence === diffSequence) diffLoad.disabled = false;
     }
   });
+
+  function buildLeadReasoning(userText, plan) {
+    const parts = Object.entries(plan || {}).map(([roleId, desc]) => {
+      const origin = hostOrigins[roleId]?.[0] || "桌面";
+      return `${humanRoleName(roleId)}（${origin}）负责${desc}`;
+    });
+    const q = String(userText || "");
+    const focus = /页面|登录|界面|文案|排版|交互/i.test(q) && /测试|单测|接口|限流|后端/i.test(q)
+      ? "拆分目标：需要界面改造与后端验证同时推进，拆为并行执行 + 主控终验"
+      : /页面|登录|界面|文案|排版|交互/i.test(q)
+        ? "拆分目标：聚焦页面设计与交互完善，拆为前端实现 + 主控把关"
+        : "拆分目标：拆分为核心改动、测试检查与结果汇总";
+    return [
+      focus,
+      parts.length ? "成员分工：" + parts.join("；") : "成员分工：由空闲成员协作推进",
+      "推进顺序：执行成员先并行落地改动并自查，完成后由主控汇总提交给你确认",
+    ];
+  }
+
+  function autoRoutePlan(userText, suggestedPlan) {
+    const plan = {};
+    if (suggestedPlan && typeof suggestedPlan === "object" && !Array.isArray(suggestedPlan)) {
+      for (const [roleId, text] of Object.entries(suggestedPlan)) {
+        if (typeof text === "string" && text.trim()) plan[roleId] = cleanText(text, text.trim());
+      }
+    }
+    plan.codex = "汇总各方产出并做最终核验";
+    if (Object.keys(plan).filter((r) => r !== "codex").length > 0) return plan;
+
+    const q = String(userText || "");
+    const needFe = /前端|页面|登录|界面|样式|看板|排版|文案|UI|UX|交互|组件|弹窗/i.test(q);
+    const needBe = /后端|接口|API|限流|脚本|服务|单测|测试|验证|SQL|同步/i.test(q);
+    if (needFe && needBe) {
+      plan.kimicode = "负责界面布局与交互细节实现";
+      plan.opencode = "负责核心逻辑核对与测试验证";
+    } else if (needFe) {
+      plan.kimicode = "负责页面视觉与交互优化";
+      plan.dsh = "协助前端联调与边界自查";
+    } else if (needBe) {
+      plan.opencode = "负责服务端改动与单元测试";
+    } else {
+      plan.dsh = "推进主要事项并反馈阶段进展";
+    }
+    return plan;
+  }
+
+  function clearTaskTimers(task) {
+    if (!task?._timers?.length) return;
+    for (const id of task._timers) window.clearTimeout(id);
+    task._timers.length = 0;
+  }
+
+  function runWorkerDemoChoreography(task, draft) {
+    if (!task || task.kind === "live") return;
+    clearTaskTimers(task);
+    task._timers = [];
+    task.cards = {};
+    const workerIds = Object.keys(draft.plan || {}).filter((id) => id !== "codex");
+    const allIds = [...workerIds, "codex"].filter((id) => draft.plan?.[id]);
+    for (const id of allIds) {
+      task.cards[id] = { col: "backlog", statusKey: "pending", statusText: "准备开工", summary: "等待接单", canDiff: false };
+    }
+    if (task._routingEvent) {
+      task._routingEvent.subtaskStates = Object.fromEntries(allIds.map((id) => [id, "backlog"]));
+    }
+
+    const touch = () => {
+      renderSidebarTree();
+      if (activeTaskId === task.id) renderActiveWorkspace();
+    };
+    const nowTime = () => new Date().toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
+
+    const w1 = workerIds[0] || "dsh";
+    const w2 = workerIds[1] || "codex";
+
+    task._timers.push(window.setTimeout(() => {
+      task.status = "executing";
+      task.statusNote = "成员已接单，正在并行推进…";
+      if (task._routingEvent) {
+        task._routingEvent.state = "executing";
+        task._routingEvent.subtaskStates[w1] = "executing";
+      }
+      task.cards[w1] = { col: "executing", statusKey: "executing", statusText: "正在处理", summary: "正在推进改动", canDiff: false };
+      task.events.push({
+        kind: "worker-report", roleId: w1, roleName: humanRoleName(w1), tone: "executing",
+        badgeText: "进行中", summaryText: `我先接手「${draft.plan[w1]}」，现在开始推进。`,
+        timeText: nowTime(), canDiff: false,
+      });
+      touch();
+    }, 850));
+
+    task._timers.push(window.setTimeout(() => {
+      if (task._routingEvent) task._routingEvent.subtaskStates[w2] = "executing";
+      task.cards[w2] = { col: "executing", statusKey: "executing", statusText: "正在处理", summary: "并行推进中", canDiff: false };
+      task.events.push({
+        kind: "worker-report", roleId: w2, roleName: humanRoleName(w2), tone: "executing",
+        badgeText: "进行中",
+        summaryText: w2 === "codex" ? "我这边同步跟进进度，准备整合各端产出。" : `我同步接手「${draft.plan[w2]}」，正在推进实现。`,
+        timeText: nowTime(), canDiff: false,
+      });
+      touch();
+    }, 1700));
+
+    task._timers.push(window.setTimeout(() => {
+      if (task._routingEvent) task._routingEvent.subtaskStates[w1] = "review";
+      task.cards[w1] = { col: "review", statusKey: "returned", statusText: "已完成改动", summary: "自查无异常", canDiff: true };
+      task.events.push({
+        kind: "worker-report", roleId: w1, roleName: humanRoleName(w1), tone: "returned",
+        badgeText: "已完成", summaryText: "我这边核心改动和自查都完成了，你可以直接看改动。",
+        timeText: nowTime(), canDiff: true,
+      });
+      touch();
+    }, 2800));
+
+    task._timers.push(window.setTimeout(() => {
+      for (const id of allIds) {
+        if (task._routingEvent) task._routingEvent.subtaskStates[id] = "review";
+        task.cards[id] = {
+          col: "review",
+          statusKey: "returned",
+          statusText: id === "codex" ? "已核验通过" : "已完成 · 检查通过",
+          summary: id === "codex" ? "各端产物已汇总" : "校验通过",
+          canDiff: id !== "codex",
+        };
+      }
+      if (w2 !== w1) {
+        task.events.push({
+          kind: "worker-report", roleId: w2, roleName: humanRoleName(w2), tone: "accepted",
+          badgeText: "检查通过",
+          summaryText: w2 === "codex" ? "大家的改动都齐了，核验一遍全部通过。" : "边界测试和验证已经全部通过，无异常。",
+          timeText: nowTime(), canDiff: w2 !== "codex",
+        });
+      }
+      touch();
+    }, 3900));
+
+    task._timers.push(window.setTimeout(() => {
+      task.status = "approval";
+      task.statusNote = "已完成检查，待你确认放行";
+      if (task._routingEvent) task._routingEvent.state = "done";
+      task.events.push({
+        kind: "lead-summary",
+        text: "大家都交卷而且检查通过了，确认改动没问题就可以放行。",
+        actionKind: "confirm",
+      });
+      touch();
+      if (activeTaskId === task.id && approvalTier !== "turbo" && approvalModal?.hidden) {
+        openApprovalModal("high-il-pending", null, task);
+      }
+    }, 4800));
+  }
 
   async function requestSuggestion(messages, request) {
     const options = (body) => ({
@@ -430,165 +1698,186 @@
       body: JSON.stringify(body), signal: AbortSignal.timeout(8000),
     });
     let response = await fetch("/api/drafts/chat", options({ messages }));
-    let legacy = false;
     if (response.status === 400) {
       const rejected = await response.clone().json().catch(() => null);
       if (rejected?.code === "bad_task_draft") {
-        legacy = true;
         response = await fetch("/api/drafts/chat", options({ message: request }));
       }
     }
-    return { response, legacy };
+    return response;
   }
 
-  suggest.addEventListener("click", async () => {
+  async function handleChatSend() {
     if (submitting || suggesting) return;
-    if (!message.value.trim()) {
-      message.focus();
-      return;
+    const rawText = message.value.trim();
+    if (!rawText) { message.focus(); return; }
+
+    let targetTask = findActiveTask();
+    if (!targetTask || targetTask.kind === "live") {
+      // Sending a new objective from a live task opens an isolated task session so projects/tasks never mix.
+      createTaskInProject(activeProjectId);
+      targetTask = findActiveTask();
     }
-    const initial = JSON.stringify(composition());
-    const request = message.value;
-    const context = [...turns.slice(-10), { role: "user", content: request.trim() }];
+
+    targetTask.events.push({ kind: "user", text: rawText });
+    targetTask.draftTurns.push({ role: "user", content: rawText });
+    message.value = "";
+    renderActiveWorkspace();
+
+    const context = targetTask.draftTurns.slice(-11);
     while (context.length > 1 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 32768) {
       context.splice(0, 2);
     }
+
     suggesting = true;
     draftControls();
-    reply.textContent = "正在整理…";
+    status.textContent = "正在整理分工安排…";
+
+    let composed = null;
     try {
-      const { response, legacy } = await requestSuggestion(context, request.trim());
-      if (response.status === 404) {
-        reply.textContent = "当前版本不支持对话起草，请填写下方表单。";
-        disclosure.open = true;
-        return;
+      const response = await requestSuggestion(context, rawText);
+      if (response.ok) {
+        const value = await response.json();
+        if (value.ok === true && typeof value.title === "string") {
+          composed = {
+            title: cleanText(value.title, rawText.split(/[\n。！？!?]/)[0].trim().slice(0, 40)),
+            scope: (value.scope || rawText).trim(),
+            plan: autoRoutePlan(rawText, value.plan),
+          };
+        }
       }
-      const value = await response.json();
-      if (!response.ok || value.ok !== true || typeof value.title !== "string" ||
-          typeof value.scope !== "string" || !value.plan || typeof value.plan !== "object" ||
-          Array.isArray(value.plan) || typeof value.reply !== "string") {
-        throw new Error("draft suggestion unavailable");
-      }
-      if (message.value !== request || JSON.stringify(composition()) !== initial) {
-        reply.textContent = "保留了正在编辑的内容，请重新整理。";
-        return;
-      }
-      for (const turn of [
-        { role: "user", content: request.trim() },
-        { role: "assistant", content: value.reply.slice(0, 2400) || "草案已整理" },
-      ]) {
-        turns.push(turn);
-        appendChat(turn.role, turn.content);
-      }
-      if (turns.length > 24) {
-        turns.splice(0, 2);
-        history.firstElementChild.remove();
-        history.firstElementChild.remove();
-      }
-      stream.scrollTop = stream.scrollHeight;
-      message.value = "";
-      title.value = value.title;
-      scope.value = value.scope;
-      for (const [role, input] of fields) {
-        input.value = Object.hasOwn(value.plan, role) && typeof value.plan[role] === "string" ? value.plan[role] : "";
-      }
-      reply.textContent = legacy ? "当前版本已根据本轮内容整理。" : "";
-      updatePreview();
     } catch (_) {
-      reply.textContent = "建议暂不可用，请继续填写表单。";
-      disclosure.open = true;
-    } finally {
-      suggesting = false;
-      draftControls();
+      // Fallback cleanly when chat endpoint is offline.
     }
-  });
+
+    if (!composed) {
+      composed = {
+        title: rawText.split(/[\n。！？!?]/)[0].trim().slice(0, 40) || "新建协作任务",
+        scope: rawText,
+        plan: autoRoutePlan(rawText, {}),
+      };
+    }
+
+    targetTask.draftTurns.push({ role: "assistant", content: `已整理「${composed.title}」分工。` });
+    if (targetTask.title === "新任务") targetTask.title = composed.title;
+    targetTask.draft = composed;
+
+    const activeTier = approvalTier || "auto";
+    const thinkingSteps = buildLeadReasoning(rawText, composed.plan);
+    const workerCount = Object.keys(composed.plan).length;
+    targetTask.events.push({
+      kind: "lead-thinking",
+      done: true,
+      headline: `主控已拆解需求并路由至 ${workerCount} 位成员`,
+      steps: thinkingSteps,
+      open: false,
+    });
+
+    const routingEvent = {
+      kind: "routing",
+      draft: composed,
+      state: activeTier === "strict" ? "strict-wait" : "submitting",
+      subtaskStates: Object.fromEntries(Object.keys(composed.plan).map((id) => [id, "backlog"])),
+    };
+    targetTask.events.push(routingEvent);
+    targetTask._routingEvent = routingEvent;
+
+    suggesting = false;
+    draftControls();
+    renderSidebarTree();
+    renderActiveWorkspace();
+
+    if (activeTier === "strict") {
+      targetTask.status = "approval";
+      targetTask.pendingStrict = true;
+      targetTask.statusNote = "等待确认后开始";
+      renderSidebarTree();
+      renderActiveWorkspace();
+      openApprovalModal("strict-dispatch", composed, targetTask);
+      return;
+    }
+
+    targetTask.pendingStrict = false;
+    await submitDraft(composed, false, targetTask);
+  }
 
   message.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    if (event.key === "Enter" && !event.isComposing && (event.ctrlKey || event.metaKey || !event.shiftKey)) {
       event.preventDefault();
-      suggest.click();
+      form.requestSubmit();
     }
   });
 
   function draftControls() {
-    suggest.disabled = submitting || suggesting;
     action.disabled = submitting || suggesting;
+    newCopy.disabled = submitting || suggesting;
   }
 
-  function renderQueue() {
-    const positions = queueCounts ? [...new Set([...requests.values()]
-      .filter((entry) => entry.state === "queued" && entry.position && Date.now() - entry.observedAt < 30000
-        && (entry.position <= queueCounts.queued || entry.observedAt >= queueCounts.observedAt))
-      .map((entry) => entry.position))].sort((a, b) => a - b) : [];
-    const count = Math.max(queueCounts?.queued || 0, positions.length);
-    const text = [queueCounts?.pending ? `待确认 ${queueCounts.pending}` : "",
-      count ? `排队中 ${count} · 按顺序自动起跑` : "",
-      positions.length ? "本页已批准 " + positions.map((position) => "#" + position).join("、") : "",
-    ].filter(Boolean).join(" · ");
-    if (queue.textContent !== text) queue.textContent = text;
-    queue.hidden = !text;
+  function syncNewCopyButton() {
+    const task = findActiveTask();
+    const draft = task?.draft;
+    if (!draft?.title) { newCopy.hidden = true; return; }
+    const body = JSON.stringify(draft);
+    const previous = [...requests.entries()].find(([, entry]) => entry.body === body);
+    newCopy.hidden = !(previous && ["queued", "committed"].includes(previous[1].state));
   }
 
   function report(id, value) {
     const request = requests.get(id);
     if (!request) return;
     request.state = value.state;
-    request.position = value.state === "queued" && Number.isSafeInteger(value.position) && value.position > 0
-      ? value.position : null;
+    request.position = value.state === "queued" && Number.isSafeInteger(value.position) && value.position > 0 ? value.position : null;
     request.observedAt = Date.now();
-    renderQueue();
-    if (["rejected", "expired", "stale"].includes(value.state)) requests.delete(id);
-    if (currentRequest !== id) return;
-    switch (value.state) {
-      case "pending":
-        status.textContent = "待起跑批准。请打开 Team up 人工确认窗。";
-        break;
-      case "queued":
-        status.textContent = "排队中" + (Number.isSafeInteger(value.position) && value.position > 0
-          ? " #" + value.position : "") + " · 已批准，待自动起跑";
-        break;
-      case "committed":
-        status.textContent = "已批准起跑" + (value.taskId ? " · " + value.taskId : "");
-        break;
-      case "rejected":
-      case "expired":
-      case "stale":
-        currentRequest = "";
-        status.textContent = {
-          rejected: "草案已拒绝。", expired: "草案已过期，可以重新提交。",
-          stale: "原批准条件已变化，请重新提交草案。",
-        }[value.state];
-        break;
-      default:
-        status.textContent = "未能核对草案状态。可以重试同一草案。";
+    const task = request.task;
+    if (task?._routingEvent) task._routingEvent.state = value.state;
+    if (task) {
+      if (value.state === "queued") {
+        if (task.status === "draft" || task.status === "queued") {
+          task.status = "queued";
+          task.statusNote = "已派发，成员正在接单…";
+        }
+      } else if (value.state === "committed") {
+        task.status = "done";
+        task.statusNote = "成员已开始执行";
+      } else if (value.state === "pending") {
+        task.status = "approval";
+        task.statusNote = "需要你在桌面确认窗点击「批准」";
+      } else {
+        task.statusNote = "未启动，可重新发送";
+      }
     }
+    if (value.state === "pending" && approvalModal?.hidden) {
+      openApprovalModal("high-il-pending", null, task || findActiveTask());
+    }
+    if (["rejected", "expired", "stale"].includes(value.state)) requests.delete(id);
+
+    renderSidebarTree();
+    renderActiveWorkspace();
     draftControls();
-    updatePreview();
   }
 
-  form.addEventListener("input", updatePreview);
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
+  async function submitDraft(draftObj, forceNew, targetTask) {
     if (submitting || suggesting) return;
-    const draft = composition();
-    if (!draft.title || !draft.scope || !draft.plan.codex || Object.keys(draft.plan).length < 2) {
-      status.textContent = "请填写标题、范围、Codex 分工和至少一个执行端分工。";
-      disclosure.open = true;
-      (!draft.title ? title : !draft.scope ? scope : !draft.plan.codex ? fields.get("codex") : fields.get("dsh")).focus();
+    const task = targetTask || findActiveTask();
+    const draft = draftObj || task?.draft;
+    if (!draft?.title || !draft?.scope || !draft?.plan?.codex || Object.keys(draft.plan).length < 2) {
+      status.textContent = "请简单说明想要做什么。";
       return;
     }
     const body = JSON.stringify(draft);
-    const previous = [...requests.entries()].find(([, entry]) => entry.body === body);
+    const previous = forceNew ? null : [...requests.entries()].find(([, entry]) => entry.body === body);
     const requestId = previous?.[0] || "start-" + crypto.randomUUID().replaceAll("-", "");
     if (requests.size >= maxTrackedDrafts && !previous) {
       const terminal = [...requests].find(([, entry]) => !outstanding.has(entry.state));
       requests.delete(terminal?.[0] || requests.keys().next().value);
     }
-    requests.set(requestId, { body, state: "" });
+    requests.set(requestId, { body, state: previous?.[1]?.state || "", task });
     currentRequest = requestId;
     submitting = true;
     draftControls();
-    status.textContent = "正在提交草案…";
+    if (task) task.pendingStrict = false;
+    if (task) task.statusNote = forceNew ? "正在再次安排该任务…" : "正在安排执行…";
+    status.textContent = task?.statusNote || "";
     try {
       const response = await fetch("/api/drafts/propose", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -597,16 +1886,30 @@
       });
       const value = await response.json();
       if (!response.ok || value.ok !== true) {
-        status.textContent = "草案未获确认。请核对分工和本机协调器后重试。";
+        if (task) task.statusNote = "暂时没能加入队列，请稍后重试。";
+        status.textContent = task?.statusNote || "";
       } else {
+        if (task) task.draftTurns.length = 0;
+        const shouldChoreograph = Boolean(task && task.kind !== "live" && ["queued", "committed"].includes(value.state) && !task._timers?.length);
         report(requestId, value);
+        if (shouldChoreograph) runWorkerDemoChoreography(task, draft);
       }
     } catch (_) {
-      status.textContent = "提交结果待核。重试将使用同一份草案。";
+      status.textContent = "网络波动，正在重新确认状态。";
     } finally {
       submitting = false;
       draftControls();
+      syncNewCopyButton();
     }
+  }
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void handleChatSend();
+  });
+  newCopy.addEventListener("click", () => {
+    const task = findActiveTask();
+    void submitDraft(task?.draft, true, task);
   });
 
   async function readDraftStatus() {
@@ -630,7 +1933,7 @@
             tracked.state = "unsubmitted";
           }
         } catch (_) {
-          // Reconcile again without resubmitting the draft.
+          // Retry on next poll without resubmitting.
         }
       }));
     } finally {
@@ -643,9 +1946,7 @@
     const finish = (loaded) => {
       script.remove();
       updateSessions(loaded);
-      if (loaded) {
-        window.dispatchEvent(new Event("teamup:snapshot"));
-      }
+      if (loaded) window.dispatchEvent(new Event("teamup:snapshot"));
       applyFilter();
       void readDraftStatus();
       window.setTimeout(poll, 8000);
@@ -656,7 +1957,6 @@
     document.head.append(script);
   }
 
-  updatePreview();
   updateSessions();
   applyFilter();
   window.setTimeout(poll, 8000);

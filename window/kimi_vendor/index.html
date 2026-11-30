@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
   <title>Team up · 工作台</title>
   <link rel="icon" href="data:,">
@@ -28,6 +28,7 @@
       <symbol id="icon-octagon-pause" viewBox="0 0 24 24"><path d="M10 15V9"/><path d="M14 15V9"/><path d="M2.586 16.726A2 2 0 0 1 2 15.312V8.688a2 2 0 0 1 .586-1.414l4.688-4.688A2 2 0 0 1 8.688 2h6.624a2 2 0 0 1 1.414.586l4.688 4.688A2 2 0 0 1 22 8.688v6.624a2 2 0 0 1-.586 1.414l-4.688 4.688a2 2 0 0 1-1.414.586H8.688a2 2 0 0 1-1.414-.586z"/></symbol>
       <symbol id="icon-scan-search" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3"/><path d="m16 16-1.9-1.9"/></symbol>
       <symbol id="icon-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="icon-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
       <symbol id="icon-file-text" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></symbol>
       <symbol id="icon-message-square-text" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M13 8H7"/><path d="M17 12H7"/></symbol>
       <symbol id="icon-receipt-text" viewBox="0 0 24 24"><path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/><path d="M14 8H8"/><path d="M16 12H8"/><path d="M13 16H8"/></symbol>
@@ -37,126 +38,323 @@
       <symbol id="icon-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
       <symbol id="icon-alert-triangle" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
       <symbol id="icon-hash" viewBox="0 0 24 24"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></symbol>
+      <symbol id="icon-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></symbol>
+      <symbol id="icon-terminal" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></symbol>
+      <symbol id="icon-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+      <symbol id="icon-kanban" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 7v7"/><path d="M12 7v4"/><path d="M16 7v10"/></symbol>
+      <symbol id="icon-sliders" viewBox="0 0 24 24"><line x1="4" x2="20" y1="21" y2="21"/><line x1="4" x2="14" y1="14" y2="14"/><line x1="4" x2="10" y1="7" y2="7"/><circle cx="17" cy="14" r="2"/><circle cx="13" cy="7" r="2"/></symbol>
+      <symbol id="icon-maximize-2" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></symbol>
+      <symbol id="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+      <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+      <symbol id="icon-inbox" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></symbol>
+      <symbol id="icon-sparkles" viewBox="0 0 24 24"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/></symbol>
+      <symbol id="icon-panel-left" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></symbol>
+      <symbol id="icon-git-compare" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><path d="M11 18H8a2 2 0 0 1-2-2V9"/></symbol>
+      <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+      <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+      <symbol id="icon-bar-chart" viewBox="0 0 24 24"><line x1="12" x2="12" y1="20" y2="10"/><line x1="18" x2="18" y1="20" y2="4"/><line x1="6" x2="6" y1="20" y2="16"/></symbol>
+      <symbol id="icon-teamup-logo" viewBox="0 0 24 24"><path d="M6.2 17.2 12 6.2l5.8 11"/><path d="M12 19.2V7"/><circle cx="6.2" cy="17.2" r="2.1" fill="currentColor" stroke="none"/><circle cx="17.8" cy="17.2" r="2.1" fill="currentColor" stroke="none"/><circle cx="12" cy="5.8" r="2.3" fill="currentColor" stroke="none"/></symbol>
     </defs>
   </svg>
 
   <div class="app-shell">
     <header class="app-header">
       <div class="brand" aria-label="Team up 工作台">
-        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-mark" aria-hidden="true"><svg class="icon"><use href="#icon-teamup-logo"></use></svg></span>
         <span class="brand-copy"><strong>Team up</strong><span>工作台</span></span>
       </div>
       <div class="header-actions">
-        <span id="workbench-stage" class="workbench-stage" hidden></span>
-        <span id="workbench-approval" class="workbench-approval" hidden></span>
-        <span class="synthetic-badge">合成演示 · 未连接原会话</span>
+        <span class="synthetic-badge">只读概览</span>
         <button class="button button-secondary" id="toggle-details" type="button" data-all-open="false">
           <svg class="icon" aria-hidden="true"><use href="#icon-chevron-down"></use></svg>
           <span>展开详情</span>
-        </button>
-        <button class="button button-secondary" id="workbench-review-toggle" type="button"
-                aria-controls="workbench-review" aria-expanded="false" hidden>
-          <svg class="icon" aria-hidden="true"><use href="#icon-scan-search"></use></svg>
-          <span>审查</span>
         </button>
       </div>
     </header>
 
     <main id="main" tabindex="-1">
-      <div id="teamup-workbench" class="workbench-grid" hidden>
-        <aside class="workbench-panel workbench-sidebar" aria-labelledby="teamup-sessions-title">
-          <h2 id="teamup-sessions-title">会话</h2>
-          <div id="teamup-notification" class="workbench-notification" role="status" hidden></div>
-          <ul id="teamup-sessions" class="workbench-sessions"></ul>
-          <details class="workbench-hint">
-            <summary>绑定与换绑</summary>
-            <ol>
-              <li>在 Team up 人工确认窗选择端点。DSH 和 OpenCode 使用目标会话 ID 核验。</li>
-              <li>手动端复制挑战参数，在目标会话调用 trisession_list_tasks。</li>
-              <li>回人工确认窗核对新会话并批准换绑。</li>
-            </ol>
-          </details>
-        </aside>
-        <section class="workbench-main" aria-label="任务工作台">
-          <div class="workbench-queue" id="teamup-queue" role="status" hidden></div>
-          <div class="workbench-stream" id="workbench-stream">
-            <ol class="draft-history" id="draft-history" aria-label="对话记录"
-                aria-live="polite" aria-relevant="additions" hidden></ol>
+      <div id="teamup-workbench" class="v4-shell" hidden>
+        <aside class="project-sidebar" id="project-sidebar" aria-label="项目与任务">
+          <div class="sidebar-head">
+            <div class="sidebar-brand">
+              <span class="brand-mark todos-logo" aria-hidden="true"><svg class="icon"><use href="#icon-teamup-logo"></use></svg></span>
+              <strong>Team up</strong>
+            </div>
+            <button class="button button-ghost sidebar-icon-btn" id="sidebar-collapse-btn" type="button" title="收起侧栏" aria-label="收起侧栏">
+              <svg class="icon" aria-hidden="true"><use href="#icon-panel-left"></use></svg>
+            </button>
           </div>
-          <section class="workbench-panel workbench-composer" aria-label="任务草案">
-            <form id="teamup-draft" novalidate>
-              <div class="draft-chat">
-                <label class="sr-only" for="draft-message">描述需求</label>
-                <textarea id="draft-message" maxlength="2400" rows="2" placeholder="描述需求，或继续补充分工"></textarea>
-                <p id="draft-reply" role="status"></p>
-              </div>
-              <details class="draft-settings" id="draft-settings">
-                <summary>高级分工</summary>
-                <label>标题<input id="draft-title" required maxlength="160" autocomplete="off"></label>
-                <label>目标与范围<textarea id="draft-scope" required maxlength="2400" rows="3"></textarea></label>
-                <fieldset class="draft-roles">
-                  <legend>端点分工</legend>
-                  <div id="draft-roles"></div>
-                </fieldset>
-              </details>
-              <div class="draft-submit">
-                <button class="button button-secondary" id="draft-suggest" type="button">
-                  <svg class="icon" aria-hidden="true"><use href="#icon-send"></use></svg><span>整理草案</span>
+
+          <div class="sidebar-new-row">
+            <button class="sidebar-new-task" id="new-task-btn" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#icon-plus"></use></svg>
+              <span>新任务</span>
+            </button>
+          </div>
+
+          <div class="sidebar-nav-row">
+            <button class="sidebar-nav-btn" id="nav-quota-btn" type="button" aria-pressed="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-bar-chart"></use></svg>
+              <span>额度统计</span>
+              <span class="sidebar-quota-pill" id="sidebar-quota-pill" hidden></span>
+            </button>
+          </div>
+
+          <div class="sidebar-body">
+            <div class="sidebar-section-head">
+              <span>项目</span>
+              <button class="sidebar-add-proj" id="new-project-btn" type="button" title="新建项目" aria-label="新建项目">
+                <svg class="icon" aria-hidden="true"><use href="#icon-plus"></use></svg>
+              </button>
+            </div>
+            <div class="project-tree" id="project-tree" role="tree" aria-label="项目与任务列表"></div>
+          </div>
+
+          <div class="sidebar-foot">
+            <button class="sidebar-foot-btn" id="rail-sessions" type="button" title="成员与连接" aria-controls="workbench-sessions-drawer" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-users-round"></use></svg>
+              <span>成员</span>
+              <span class="rail-badge" id="rail-sessions-badge" hidden></span>
+            </button>
+            <button class="sidebar-foot-btn" id="rail-review" type="button" title="代码改动" aria-controls="workbench-review" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-git-compare"></use></svg>
+              <span>改动</span>
+            </button>
+            <button class="sidebar-foot-btn is-icon-only" id="rail-theme" type="button" title="切换深浅色" aria-label="切换深浅色" aria-pressed="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-moon" id="rail-theme-icon"></use></svg>
+            </button>
+          </div>
+        </aside>
+
+        <div class="todos-split" id="todos-split">
+          <section class="todos-chat-pane" id="todos-chat-pane" aria-label="任务对话">
+            <div class="pane-header">
+              <div class="pane-title-group">
+                <button class="button button-ghost sidebar-icon-btn" id="sidebar-expand-btn" type="button" title="展开侧栏" aria-label="展开侧栏" hidden>
+                  <svg class="icon" aria-hidden="true"><use href="#icon-panel-left"></use></svg>
                 </button>
-                <button class="button workbench-primary" type="submit">提交草案</button>
-                <p id="draft-status" role="status" aria-live="polite"></p>
+                <span class="pane-project-tag" id="chat-project-tag"></span>
+                <h2 id="chat-task-title">新任务</h2>
               </div>
-            </form>
+              <button class="button button-ghost" id="chat-diff-btn" type="button" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#icon-git-compare"></use></svg>
+                <span>查看改动</span>
+              </button>
+            </div>
+
+            <div class="workbench-stream" id="workbench-stream">
+              <div class="todos-chat-intro" id="todos-chat-intro">
+                <div class="intro-badge"><svg class="icon" aria-hidden="true"><use href="#icon-sparkles"></use></svg><span>开始协作</span></div>
+                <h3>想推进什么？</h3>
+                <div class="intro-chips" id="intro-chips">
+                  <button class="chip-btn" type="button" data-prompt="优化页面交互体验，前端和后端并行推进">前后端配合优化页面</button>
+                  <button class="chip-btn" type="button" data-prompt="排查当前改动问题并补充测试验证">排查问题并补充测试</button>
+                </div>
+              </div>
+
+              <ol class="draft-history" id="draft-history" aria-label="任务记录"
+                  aria-live="polite" aria-relevant="additions" hidden></ol>
+            </div>
+
+            <section class="workbench-composer todos-composer" aria-label="发布任务或微调分工">
+              <form id="teamup-draft" novalidate>
+                <div class="draft-chat">
+                  <label class="sr-only" for="draft-message">说下目标，或直接调整分工</label>
+                  <textarea id="draft-message" maxlength="2400" rows="2" placeholder="说下目标，自动安排分工并同步进展…"></textarea>
+                  <p id="draft-status" role="status" aria-live="polite"></p>
+                </div>
+                <div class="composer-toolbar">
+                  <div class="composer-meta">
+                    <div class="approval-tier-control">
+                      <svg class="icon" aria-hidden="true"><use href="#icon-shield-alert"></use></svg>
+                      <label class="sr-only" for="approval-tier">确认方式</label>
+                      <select id="approval-tier" class="approval-tier-select" title="确认方式">
+                        <option value="auto">常规自动 · 关键确认</option>
+                        <option value="strict">每步都问我</option>
+                        <option value="turbo">尽量自动</option>
+                      </select>
+                    </div>
+                    <button class="approval-alert-pill" id="approval-alert-btn" type="button" hidden>
+                      <svg class="icon" aria-hidden="true"><use href="#icon-shield-alert"></use></svg>
+                      <span id="approval-alert-label">待你确认</span>
+                    </button>
+                  </div>
+                  <div class="draft-submit">
+                    <button class="button button-ghost" id="draft-new-copy" type="button" hidden>再跑一次</button>
+                    <button class="button workbench-primary" id="composer-send" type="submit" aria-label="发送">
+                      <svg class="icon" aria-hidden="true"><use href="#icon-send"></use></svg>
+                      <span>发送</span>
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </section>
           </section>
-        </section>
-        <aside class="workbench-panel workbench-review" id="workbench-review" aria-labelledby="workbench-review-title" hidden>
-          <div class="workbench-review-header">
-            <h2 id="workbench-review-title">审查</h2>
-            <button class="button button-secondary" id="workbench-review-close" type="button">关闭</button>
+
+          <div class="todos-splitter" id="todos-splitter" role="separator" aria-orientation="vertical" aria-label="调整左右宽度" tabindex="0"></div>
+
+          <section class="todos-board-pane" id="todos-board-pane" aria-label="任务进度">
+            <div class="pane-header board-toolbar">
+              <div class="board-toolbar-left">
+                <button class="button button-ghost" id="board-unfold-chat" type="button" hidden>
+                  <svg class="icon" aria-hidden="true"><use href="#icon-panel-left"></use></svg>
+                  <span>返回对话</span>
+                </button>
+                <span class="board-heading">
+                  <svg class="icon" aria-hidden="true"><use href="#icon-kanban"></use></svg>
+                  <strong>任务进度</strong>
+                </span>
+                <div class="origin-filter" role="group" aria-label="运行环境筛选">
+                  <button class="filter-pill is-active" type="button" data-origin="all" aria-pressed="true">全部</button>
+                  <button class="filter-pill" type="button" data-origin="desktop" aria-pressed="false">桌面</button>
+                  <button class="filter-pill" type="button" data-origin="cli" aria-pressed="false">CLI</button>
+                </div>
+              </div>
+              <div class="board-toolbar-right">
+                <button class="button button-ghost" id="board-fullscreen-btn" type="button" aria-pressed="false">
+                  <svg class="icon" aria-hidden="true"><use href="#icon-maximize-2"></use></svg>
+                  <span>全屏</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="workbench-filter-bar" id="workbench-filter-bar" hidden></div>
+
+            <div class="todos-columns" id="todos-columns">
+              <div class="kanban-col" data-col="backlog">
+                <div class="kanban-col-head">
+                  <span class="col-dot is-backlog" aria-hidden="true"></span>
+                  <h3>待开始</h3>
+                  <span class="col-count" id="kanban-count-backlog">0</span>
+                </div>
+                <div class="kanban-col-body" id="kanban-col-backlog"></div>
+              </div>
+              <div class="kanban-col" data-col="executing">
+                <div class="kanban-col-head">
+                  <span class="col-dot is-executing" aria-hidden="true"></span>
+                  <h3>进行中</h3>
+                  <span class="col-count" id="kanban-count-executing">0</span>
+                </div>
+                <div class="kanban-col-body" id="kanban-col-executing"></div>
+              </div>
+              <div class="kanban-col" data-col="review">
+                <div class="kanban-col-head">
+                  <span class="col-dot is-review" aria-hidden="true"></span>
+                  <h3>待确认</h3>
+                  <span class="col-count" id="kanban-count-review">0</span>
+                </div>
+                <div class="kanban-col-body" id="kanban-col-review"></div>
+              </div>
+            </div>
+          </section>
+
+          <aside class="workbench-panel workbench-drawer workbench-sessions-drawer" id="workbench-sessions-drawer" aria-labelledby="teamup-sessions-title" hidden>
+            <div class="workbench-review-header">
+              <h2 id="teamup-sessions-title">成员与连接</h2>
+              <button class="button button-secondary" id="sessions-drawer-close" type="button">关闭</button>
+            </div>
+            <div id="teamup-notification" class="workbench-notification" role="status" hidden></div>
+            <ul id="teamup-sessions" class="workbench-sessions"></ul>
+          </aside>
+
+          <aside class="workbench-panel workbench-drawer workbench-review" id="workbench-review" aria-labelledby="workbench-review-title" hidden>
+            <div class="workbench-review-header">
+              <h2 id="workbench-review-title">代码改动</h2>
+              <button class="button button-secondary" id="workbench-review-close" type="button">关闭</button>
+            </div>
+            <details class="workbench-diff" open>
+              <summary>改动对比</summary>
+              <div class="workbench-tools">
+                <label>成员<select id="diff-role" disabled></select></label>
+                <button class="button button-secondary" id="diff-load" type="button" disabled>查看改动</button>
+              </div>
+              <div class="diff-modes" role="group" aria-label="对比视图">
+                <button class="button button-secondary" id="diff-split" type="button" aria-pressed="true">并排</button>
+                <button class="button button-secondary" id="diff-unified" type="button" aria-pressed="false">紧凑</button>
+              </div>
+              <p id="diff-status" role="status"></p>
+              <div id="diff-results"></div>
+            </details>
+            <details class="workbench-preview">
+              <summary>分工摘要</summary>
+              <pre id="draft-preview"></pre>
+            </details>
+            <details class="workbench-notice-audit">
+              <summary>提醒记录</summary>
+              <p id="workbench-notice-audit"></p>
+            </details>
+            <details class="workbench-raw-snapshot" id="raw-snapshot-details">
+              <summary>详细状态明细</summary>
+              <div id="teamup-task-view">
+                <div class="snapshot-bar" id="snapshot-bar"></div>
+                <div id="current-task"></div>
+                <div id="user-actions"></div>
+                <div id="agent-progress"></div>
+                <div id="extension-scenario"></div>
+                <div id="handoffs"></div>
+                <div id="contract-cases"></div>
+                <div id="exceptions"></div>
+                <div id="status-legend"></div>
+              </div>
+            </details>
+          </aside>
+
+          <div class="approval-modal-backdrop" id="approval-modal" role="dialog" aria-modal="true" aria-labelledby="approval-modal-title" hidden>
+            <div class="approval-modal-card">
+              <div class="approval-modal-head">
+                <div class="approval-modal-title-group">
+                  <span class="approval-modal-icon" aria-hidden="true"><svg class="icon"><use href="#icon-shield-alert"></use></svg></span>
+                  <h2 id="approval-modal-title">需要你确认</h2>
+                  <span class="approval-modal-badge" id="approval-modal-badge"></span>
+                </div>
+                <button class="button button-ghost approval-modal-close" id="approval-modal-close" type="button" aria-label="关闭确认窗">
+                  <svg class="icon" aria-hidden="true"><use href="#icon-x"></use></svg>
+                </button>
+              </div>
+              <div class="approval-modal-body">
+                <p class="approval-modal-summary" id="approval-modal-summary"></p>
+                <div class="approval-modal-plan" id="approval-modal-plan"></div>
+                <p class="approval-modal-boundary" id="approval-modal-boundary">
+                  <svg class="icon" aria-hidden="true"><use href="#icon-lock-keyhole"></use></svg>
+                  <span>出于安全保护，最终放行需在桌面的 Team up 确认窗中点击「批准」。</span>
+                </p>
+                <p class="approval-modal-feedback" id="approval-modal-feedback" role="status" hidden></p>
+              </div>
+              <div class="approval-modal-actions">
+                <button class="button button-secondary" id="approval-modal-diff" type="button">查看改动</button>
+                <button class="button button-ghost" id="approval-modal-later" type="button">稍后再说</button>
+                <button class="button workbench-primary" id="approval-modal-confirm" type="button">去系统确认窗批准</button>
+              </div>
+            </div>
           </div>
-          <details class="workbench-diff" open>
-            <summary>工作树差异</summary>
-            <div class="workbench-tools">
-              <label>执行端<select id="diff-role" disabled></select></label>
-              <button class="button button-secondary" id="diff-load" type="button" disabled>查看差异</button>
+        </div>
+
+        <section class="quota-workspace" id="quota-view" aria-label="多端额度统计" hidden>
+          <div class="pane-header">
+            <div class="pane-title-group">
+              <button class="button button-ghost sidebar-icon-btn" id="quota-sidebar-expand" type="button" title="展开侧栏" aria-label="展开侧栏" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#icon-panel-left"></use></svg>
+              </button>
+              <h2>额度统计</h2>
+              <span class="quota-sync-note" id="quota-sync-note">实时统计</span>
             </div>
-            <div class="diff-modes" role="group" aria-label="差异视图">
-              <button class="button button-secondary" id="diff-split" type="button" aria-pressed="true">并排</button>
-              <button class="button button-secondary" id="diff-unified" type="button" aria-pressed="false">统一</button>
-            </div>
-            <p id="diff-status" role="status"></p>
-            <div id="diff-results"></div>
-          </details>
-          <details class="workbench-preview" open>
-            <summary>交接预览</summary>
-            <pre id="draft-preview"></pre>
-          </details>
-          <details class="workbench-notice-audit">
-            <summary>通知</summary>
-            <p id="workbench-notice-audit"></p>
-          </details>
-        </aside>
-      </div>
-      <div id="teamup-task-view">
-      <div class="snapshot-bar" id="snapshot-bar"></div>
-      <div id="current-task"></div>
-      <div id="user-actions"></div>
-      <div id="agent-progress"></div>
-      <div id="extension-scenario"></div>
-      <div id="handoffs"></div>
-      <div id="contract-cases"></div>
-      <div id="exceptions"></div>
-      <div id="status-legend"></div>
+            <button class="button button-secondary" id="quota-back-btn" type="button">返回任务</button>
+          </div>
+          <div class="quota-scroll">
+            <div class="quota-summary-grid" id="quota-summary-grid"></div>
+            <div class="quota-cards-grid" id="quota-cards-grid"></div>
+          </div>
+        </section>
       </div>
     </main>
 
     <footer class="app-footer">
-      <span><svg class="icon" aria-hidden="true"><use href="#icon-lock-keyhole"></use></svg>审批请到 Team up 人工确认窗</span>
-      <span>本机工作台</span>
+      <span><svg class="icon" aria-hidden="true"><use href="#icon-lock-keyhole"></use></svg>批准请在系统确认窗操作</span>
+      <span>Team up 工作台</span>
     </footer>
   </div>
 
   <div class="sr-only" id="announcer" aria-live="polite"></div>
-  <noscript><p class="fatal-message">请启用 JavaScript 以读取本地合成样例；本页面不会联网。</p></noscript>
+  <noscript><p class="fatal-message">请启用 JavaScript 以加载本地工作台。</p></noscript>
 </body>
 </html>
