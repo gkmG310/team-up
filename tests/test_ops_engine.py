@@ -339,7 +339,17 @@ class OpsEngineTests(unittest.TestCase):
         self.assertIn("explorer.exe", content)
         self.assertIn("$PSCommandPath", content)
 
-        shells = [s for s in ("powershell.exe", "pwsh") if shutil.which(s)]
+        shells = []
+        ps51_default = Path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        if ps51_default.is_file():
+            shells.append(str(ps51_default))
+        else:
+            ps_path = shutil.which("powershell.exe")
+            if ps_path:
+                shells.append(ps_path)
+        pwsh_path = shutil.which("pwsh")
+        if pwsh_path:
+            shells.append(pwsh_path)
         self.assertTrue(shells, "Neither powershell.exe nor pwsh found to parse TeamUpOps.ps1")
         for shell in shells:
             with self.subTest(shell=shell):
@@ -361,14 +371,17 @@ class OpsEngineTests(unittest.TestCase):
         self.assertIn("Assert-NotReparsePoint", content)
         self.assertIn("ParentProcessId", content)
         self.assertIn("powershell.exe", content)
-        self.assertIn("pwsh.exe", content)
         self.assertIn("action_required", content)
         self.assertIn("preload", content)
-        for token in ("writeAccessRevoked", "ImagePath", "Remove-LocalUser", "ManifestSha256", "LauncherSha256"):
+        for token in (
+            "writeAccessRevoked", "ImagePath", "Remove-LocalUser", "ManifestSha256",
+            "LauncherSha256", "SelfSha256", "ActiveTag", "New-ElevatedBootstrapScript",
+            "Read-VerifiedFileBytes", "Assert-TrustedProtectedPath", "Resolve-ActionTargets",
+        ):
             self.assertIn(token, content)
 
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
+            tmp_path = Path(tmp).resolve()
             dep_root = tmp_path / "TeamUpR9SixProd-3a801cb0"
             (dep_root / "public" / "preload").mkdir(parents=True)
             (dep_root / "signer-package" / "scripts").mkdir(parents=True)
@@ -389,19 +402,47 @@ class OpsEngineTests(unittest.TestCase):
             launcher_file = bundle_dir / "Start-SixHostSharedPilot.ps1"
             runtime_file = tmp_path / "runtime.zip"
             manifest_file.write_text('{"production":true,"tag":"abcdef12"}', encoding="utf-8")
-            launcher_file.write_text("Write-Output 'ok'", encoding="utf-8")
+            launcher_file.write_text(
+                "param([string]$Tag,[string]$Bundle,[string]$ManifestSha256,[string]$RuntimeArchive,[switch]$InstallProduction)\n"
+                "Write-Output ('LAUNCHER_RAN:' + $Tag)\n",
+                encoding="utf-8",
+            )
             runtime_file.write_bytes(b"runtime-bytes")
+
+            base_0 = tmp_path / "pd_0"
+            base_0.mkdir()
+            base_1 = tmp_path / "pd_1"
+            (base_1 / "TeamUpR9SixProd-f38cb407").mkdir(parents=True)
+            base_2 = tmp_path / "pd_2"
+            (base_2 / "TeamUpR9SixProd-f38cb407").mkdir(parents=True)
+            (base_2 / "TeamUpR9SixProd-11223344").mkdir(parents=True)
+
+            target_wrapper = tmp_path / "wrapper.ps1"
+            target_wrapper.write_text("param([string]$Action,[switch]$ElevatedAttempt,[string]$ScriptPath,[string]$SelfSha256)\nWrite-Output ('WRAPPER_RAN:' + $Action + ':' + [bool]$ElevatedAttempt)\n", encoding="utf-8")
 
             shell = shells[0]
             ps_check = rf"""
+$ErrorActionPreference = 'Stop'
+$TrustedInstallSids = @('S-1-5-32-544','S-1-5-18','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$ProgramData = [Environment]::GetFolderPath('CommonApplicationData')
 $src = Get-Content -LiteralPath '{TEAMUP_OPS_PS1}' -Raw
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
 $fnDefs = $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }}, $false)
+$neededFns = @(
+    'Get-BytesSha256', 'ConvertTo-PsSingleQuoted', 'ConvertTo-Win32Arg',
+    'Test-PathReferencesRoot', 'Get-RedactedHostReadiness', 'Assert-NotReparsePoint',
+    'Assert-NoReparseAncestors', 'Read-VerifiedFileBytes', 'Assert-TrustedProtectedPath',
+    'Test-TeamUpInstallPrerequisites', 'Get-UsedPilotTags', 'New-UniquePilotTag',
+    'Resolve-ActiveProductionRoot', 'Resolve-ActionTargets', 'New-ElevatedBootstrapScript'
+)
 foreach ($fn in $fnDefs) {{
-    if ($fn.Name -in @('ConvertTo-Win32Arg', 'Test-PathReferencesRoot', 'Get-RedactedHostReadiness', 'Assert-NotReparsePoint', 'Test-TeamUpInstallPrerequisites')) {{
+    if ($fn.Name -in $neededFns) {{
         . ([scriptblock]::Create($fn.Extent.Text))
     }}
 }}
+# Ensure helpers do not depend on Get-FileHash module autoload
+function Get-FileHash {{ throw 'Get-FileHash must not be called by verified-bytes helpers' }}
+
 $quoted = ConvertTo-Win32Arg 'D:\my bundle\'
 if ($quoted -ne '"D:\my bundle\\"') {{ throw "Bad Win32 quoting: $quoted" }}
 $quotedNoSpace = ConvertTo-Win32Arg 'D:\bundle\'
@@ -416,10 +457,63 @@ $readiness = Get-RedactedHostReadiness '{dep_root}'
 if ($readiness['opencode'].status -ne 'ready') {{
     throw ('Expected opencode ready via public\preload\opencode-config.json, got: ' + $readiness['opencode'].status)
 }}
-$mSha = (Get-FileHash -LiteralPath '{manifest_file}' -Algorithm SHA256).Hash
-$lSha = (Get-FileHash -LiteralPath '{launcher_file}' -Algorithm SHA256).Hash
+
+# 1. PowerShell 5.1 HashSet must NOT be unwrapped for 0, 1, or 2+ entries
+foreach ($bd in @('{base_0}', '{base_1}', '{base_2}')) {{
+    $hs = Get-UsedPilotTags -BaseDir $bd -SkipSystemProbes
+    if ($null -eq $hs -or $hs.GetType().Name -ne 'HashSet`1') {{
+        throw ('HashSet was unwrapped for ' + $bd + ': ' + ($null -eq $hs))
+    }}
+    [void]$hs.Add('deadbeef')
+    if (-not $hs.Contains('deadbeef')) {{ throw 'HashSet Add/Contains failed' }}
+}}
+$tag0 = New-UniquePilotTag -PreferredTag 'abcdef12' -BaseDir '{base_0}' -SkipSystemProbes
+if ($tag0 -cne 'abcdef12') {{ throw 'Unexpected tag0 allocation' }}
+$collided1 = $false
+try {{ $null = New-UniquePilotTag -PreferredTag 'f38cb407' -BaseDir '{base_1}' -SkipSystemProbes }} catch {{ $collided1 = $true }}
+if (-not $collided1) {{ throw '1-tag HashSet did not reject colliding tag' }}
+$collided2 = $false
+try {{ $null = New-UniquePilotTag -PreferredTag '11223344' -BaseDir '{base_2}' -SkipSystemProbes }} catch {{ $collided2 = $true }}
+if (-not $collided2) {{ throw '2-tag HashSet did not reject colliding tag' }}
+$tag2 = New-UniquePilotTag -PreferredTag 'abcdef12' -BaseDir '{base_2}' -SkipSystemProbes
+if ($tag2 -cne 'abcdef12') {{ throw 'Failed to allocate fresh tag on 2-dir base' }}
+
+# 2. Install/Upgrade target separation: new -Tag must NOT hide existing deployment
+$tInstall = Resolve-ActionTargets -ActionName 'Install' -RequestedRoot '' -RequestedActiveTag '' -RequestedTag 'abcdef12' -BaseDir '{base_1}'
+if ($tInstall.ActiveRoot -ine '{base_1}\TeamUpR9SixProd-f38cb407' -or $tInstall.NewTag -cne 'abcdef12') {{
+    throw 'Install leaked -Tag into active root lookup'
+}}
+$tUpgrade = Resolve-ActionTargets -ActionName 'Upgrade' -RequestedRoot '' -RequestedActiveTag '' -RequestedTag 'abcdef12' -BaseDir '{base_1}'
+if ($tUpgrade.ActiveRoot -ine '{base_1}\TeamUpR9SixProd-f38cb407' -or $tUpgrade.NewTag -cne 'abcdef12') {{
+    throw 'Upgrade failed to separate existing deployment from new tag'
+}}
+$tUpgradeExplicit = Resolve-ActionTargets -ActionName 'Upgrade' -RequestedRoot '' -RequestedActiveTag 'f38cb407' -RequestedTag 'abcdef12' -BaseDir '{base_2}'
+if ($tUpgradeExplicit.ActiveRoot -ine '{base_2}\TeamUpR9SixProd-f38cb407' -or $tUpgradeExplicit.NewTag -cne 'abcdef12') {{
+    throw 'Upgrade with -ActiveTag failed on 2-dir base'
+}}
+
+# 3. Single-read verified-bytes manifest + launcher execution (no Get-FileHash)
+$mSha = Get-BytesSha256 -Bytes ([IO.File]::ReadAllBytes('{manifest_file}'))
+$lSha = Get-BytesSha256 -Bytes ([IO.File]::ReadAllBytes('{launcher_file}'))
 $ok = Test-TeamUpInstallPrerequisites -BundlePath '{bundle_dir}' -RuntimeArchivePath '{runtime_file}' -ExpectedManifestSha256 $mSha -ExpectedLauncherSha256 $lSha
 if ($ok.ManifestObj.tag -ne 'abcdef12') {{ throw 'Unexpected tag from prereq' }}
+$launcherOut = & ([scriptblock]::Create($ok.LauncherText)) -Tag 'abcdef12' -Bundle '{bundle_dir}' -ManifestSha256 $ok.ManifestHash -RuntimeArchive '{runtime_file}' -InstallProduction
+if ($launcherOut -cne 'LAUNCHER_RAN:abcdef12') {{ throw ('Unexpected in-memory launcher output: ' + $launcherOut) }}
+
+# 4. Elevation bootstrap binds verified bytes and detects disk tampering
+$wSha = Get-BytesSha256 -Bytes ([IO.File]::ReadAllBytes('{target_wrapper}'))
+$boot = New-ElevatedBootstrapScript -TargetScriptPath '{target_wrapper}' -ExpectedSha256 $wSha -ForwardParams @{{ Action='Status' }}
+$bootOut = & ([scriptblock]::Create($boot))
+if ($bootOut -cne 'WRAPPER_RAN:Status:True') {{ throw ('Unexpected bootstrap output: ' + $bootOut) }}
+[IO.File]::WriteAllText('{target_wrapper}', "Write-Output 'TAMPERED'", [Text.Encoding]::UTF8)
+$tamperBlocked = $false
+try {{ $null = & ([scriptblock]::Create($boot)) }} catch {{ if ($_.Exception.Message -like '*Wrapper SHA-256 mismatch*') {{ $tamperBlocked = $true }} }}
+if (-not $tamperBlocked) {{ throw 'Modified wrapper was not rejected by verified-bytes bootstrap' }}
+
+# 5. Unprotected path fail-closed check + prereq negative pin checks
+$unprotectedBlocked = $false
+try {{ Assert-TrustedProtectedPath -Path '{tmp_path}' }} catch {{ $unprotectedBlocked = $true }}
+if (-not $unprotectedBlocked) {{ throw 'Ordinary user temp path passed Assert-TrustedProtectedPath' }}
 $failedMissingPin = $false
 try {{ $null = Test-TeamUpInstallPrerequisites -BundlePath '{bundle_dir}' -RuntimeArchivePath '{runtime_file}' -ExpectedManifestSha256 '' -ExpectedLauncherSha256 $lSha }} catch {{ $failedMissingPin = $true }}
 if (-not $failedMissingPin) {{ throw 'Missing external pin was not rejected' }}

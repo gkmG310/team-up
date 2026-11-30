@@ -606,6 +606,315 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
         self.assertEqual(svc.branch(task_id, "dsh")["status"], "handed_back")
         self.assertEqual(svc.attempt(task_id, "dsh", 1)["delivery_id"], del_id)
 
+    def _setup_isolated_dsh_fixture(self):
+        from trisession import attempt_worktree as aw
+
+        fixture = start_fixture.SharedTaskStartTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        svc = fixture.service
+        parent = svc.store.db_path.parent.parent
+        svc.store.root.rename(parent / "real")
+        svc.store.root = parent / "real"
+        svc.store.db_path = svc.store.root / "hub.sqlite3"
+        dep = fixture.deployment
+        issuer = dep["trusted_issuers"]["shared-setup"]
+        issuer["fingerprint_sha256"] = hashlib.sha256(issuer["key_material"].encode()).hexdigest()
+
+        main_repo = parent / "main_repo"
+        staging_repo = parent / "staging_repo.git"
+        worktree_parent = parent / "wt_parent"
+        codex_ws = parent / "codex-summary"
+        dsh_ws = parent / "dsh-host-ws"
+        for d in (main_repo, staging_repo, worktree_parent, codex_ws, dsh_ws):
+            d.mkdir(parents=True)
+        aw._git(staging_repo, "init", "--bare")
+        blob = aw._git(staging_repo, "hash-object", "-w", "--stdin", data=b"base\n").decode("ascii").strip()
+        tree = aw._git(staging_repo, "mktree", data=f"100644 blob {blob}\tREADME.md\n".encode("ascii")).decode("ascii").strip()
+        base_oid = aw._git(staging_repo, "commit-tree", tree, data=b"base commit\n").decode("ascii").strip()
+        aw._git(staging_repo, "update-ref", "refs/heads/pilot-base", base_oid)
+
+        cfg_file = parent / "deployment.json"
+        cfg_file.write_text("{}", encoding="utf-8")
+        dep["config_path"] = str(cfg_file)
+        dep["state_root"] = str(parent)
+        dep["service_sid"] = "S-1-5-21-100-100-100-501"
+        dep["dsh_medium_client_sid"] = fixture.sid
+        dep["attempt_worktree"] = {
+            "main_repo": str(main_repo.resolve()),
+            "staging_repo": str(staging_repo.resolve()),
+            "worktree_parent": str(worktree_parent.resolve()),
+            "pilot_base": base_oid,
+        }
+        fixture.draft["baseCommit"] = base_oid
+        fixture.draft["plan"] = {"codex": "Review", "dsh": "Implement"}
+        with svc.store.connect() as conn:
+            conn.execute("UPDATE bindings SET workspace=? WHERE role='codex'", (str(codex_ws),))
+            conn.execute(
+                "INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
+                "transport,verified,verified_at,revoked_at,generation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("dsh", "dsh", "dsh-desktop", "dsh-sess", "acct", str(dsh_ws), "0.2.2-rc.5",
+                 "mcp-claim", "1", utcnow(), "", "1"),
+            )
+        self.assertEqual(fixture.propose()["state"], "pending")
+        committed = fixture.decide(fixture.card())
+        self.assertEqual(committed["state"], "committed")
+        return fixture, svc, dep, committed["taskId"], parent, main_repo, staging_repo, worktree_parent, base_oid
+
+    def test_first_delivery_atomic_step_commit_and_interrupted_delivered_recovery_with_sealed_acl(self):
+        import sqlite3
+        from trisession.admin_auth import directory_physical_identity
+
+        fixture, svc, dep, task_id, parent, main_repo, staging_repo, worktree_parent, base_oid = self._setup_isolated_dsh_fixture()
+
+        class StatefulFakeAcl:
+            def __init__(self, _svc_sid, _desktop_sid):
+                self.writable_by_path = {}
+                self.corrupted_paths = set()
+                self.seal_calls = 0
+                self.activate_calls = 0
+
+            def require_protected(self, _path, *, tree=False):
+                return None
+
+            def activate(self, path, *, expected_root=None):
+                self.activate_calls += 1
+                self.writable_by_path[os.path.normcase(str(path))] = True
+
+            def seal(self, path, *, require_no_write_handles=False, expected_root=None):
+                self.seal_calls += 1
+                self.writable_by_path[os.path.normcase(str(path))] = False
+
+            def verify(self, path, *, writable, expected_root=None):
+                key = os.path.normcase(str(path))
+                if key in self.corrupted_paths:
+                    raise PermissionError("worktree_acl_readback_mismatch")
+                current = self.writable_by_path.get(key)
+                if current is not writable:
+                    raise PermissionError("worktree_acl_readback_mismatch")
+
+        fake_acl = StatefulFakeAcl(dep["service_sid"], dep["dsh_medium_client_sid"])
+        del_id = "DEL-" + digest({"dispatch": f"{task_id}/dsh/a1"})[:24]
+        disp_step_id = f"run-{task_id}-dispatch-dsh"
+        receipt = {
+            "delivery_id": del_id,
+            "dispatch_id": f"{task_id}/dsh/a1",
+            "task_id": task_id,
+            "attempt_no": 1,
+            "host": "dsh-desktop",
+            "session_id": "dsh-sess",
+            "account": "acct",
+            "workspace": str(parent / "dsh-host-ws"),
+        }
+
+        orig_finish = steps.finish
+
+        def deliver_for_role(_harness, _session_key, envelope):
+            rec = {
+                "delivery_id": envelope["delivery_id"],
+                "dispatch_id": envelope["dispatch_id"],
+                "task_id": envelope["task_id"],
+                "attempt_no": envelope["attempt_no"],
+                "host": envelope["host"],
+                "session_id": envelope["session_id"],
+                "account": envelope.get("account", ""),
+                "workspace": envelope["workspace"],
+            }
+            if envelope.get("execution_workspace"):
+                rec["execution_workspace"] = envelope["execution_workspace"]
+            return {"state": "delivered", "delivery_id": envelope["delivery_id"], "receipt": rec}
+
+        def crash_on_dispatch_step(conn, *, step_id, fingerprint, state, result):
+            if step_id == disp_step_id and state == "committed":
+                raise sqlite3.OperationalError("simulated crash during atomic first-delivery step commit")
+            return orig_finish(conn, step_id=step_id, fingerprint=fingerprint, state=state, result=result)
+
+        with patch.dict(os.environ, {"TRISESSION_ALLOW_REAL_DELIVERY": "1"}), \
+             patch("trisession.admin_auth.verify_protected_path", return_value=True), \
+             patch("trisession.worktree_acl.WindowsWorktreeAcl", return_value=fake_acl), \
+             patch.object(svc.adapters, "transport", return_value="bridge"), \
+             patch.object(svc.adapters, "probe", return_value=[]), \
+             patch.object(svc.adapters, "worktree_idle", return_value=True), \
+             patch.object(svc.adapters, "deliver", side_effect=deliver_for_role) as deliver_mock:
+            # Dispatch codex controller first, then exercise DSH first delivery
+            start.advance(svc, dep)
+            self.assertEqual(deliver_mock.call_count, 1)
+            # 1) Crash inside atomic first-delivery step commit MUST roll back attempt.delivery + step together
+            with patch.object(steps, "finish", side_effect=crash_on_dispatch_step):
+                with self.assertRaises(sqlite3.OperationalError):
+                    start.advance(svc, dep)
+            self.assertEqual(deliver_mock.call_count, 2)
+            crashed_attempt = svc.attempt(task_id, "dsh", 1)
+            self.assertEqual(crashed_attempt["state"], "delivering")
+            self.assertEqual(svc.branch(task_id, "dsh")["status"], "delivering")
+            with svc.store.connect() as conn:
+                self.assertEqual(conn.execute("SELECT state FROM shared_pilot_steps WHERE step_id=?", (disp_step_id,)).fetchone()[0], "unknown")
+
+            # 2) Simulate previously split interrupted state (attempt=delivered, branch=running, step=unknown, startup-sealed ACL)
+            wt_root = Path(crashed_attempt["target_workspace"])
+            fake_acl.seal(wt_root)
+            receipt["execution_workspace"] = str(wt_root)
+            delivered_row = dict(crashed_attempt, state="delivered", write_state="writing", detail="prior delivered", updated_at=utcnow())
+            svc.store.record(
+                "attempt.delivery",
+                rows={"attempts": delivered_row, "branches": svc._branch_put(task_id, "dsh", status="running", blocker="")},
+                task_id=task_id, role="dsh", actor="codex",
+            )
+
+            # Negative check: without an unknown dispatch step, verify_delivery must still reject delivered/running
+            with svc.store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE shared_pilot_steps SET state='committed' WHERE step_id=?", (disp_step_id,))
+                conn.execute("COMMIT")
+            with self.assertRaises(DomainError) as not_blocked_err:
+                svc.verify_delivery(task_id=task_id, role="dsh")
+            self.assertEqual(not_blocked_err.exception.code, "not_blocked")
+            with svc.store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE shared_pilot_steps SET state='unknown' WHERE step_id=?", (disp_step_id,))
+                conn.execute("COMMIT")
+
+            # Restart recovery with original delivery_id + zero extra POST commits both steps and moves past DSH dispatch
+            with patch.object(svc.adapters, "verify", return_value={"state": "delivered", "receipt": receipt}) as verify_mock:
+                start.advance(svc, dep)
+            self.assertEqual(deliver_mock.call_count, 2)
+            verify_mock.assert_called_once()
+            with svc.store.connect() as conn:
+                self.assertEqual(conn.execute("SELECT state FROM shared_pilot_steps WHERE step_id=?", (disp_step_id,)).fetchone()[0], "committed")
+
+            # 3) Sealed ACL claim gate + proof requirement + rollback-to-seal + real Git pin handback on same a1
+            wt_key = os.path.normcase(str(wt_root))
+            self.assertFalse(fake_acl.writable_by_path[wt_key])
+            endpoint = {
+                "endpointId": "dsh", "hostType": "dsh", "sessionKey": "dsh",
+                "sessionId": "dsh-sess", "host": "dsh-desktop",
+                "workspace": str(parent / "dsh-host-ws"),
+                "roots": [str(parent / "dsh-host-ws")], "account": "acct",
+            }
+            with self.assertRaises(DomainError) as unapproved_err:
+                svc.claim_mcp_task(endpoint=endpoint, task_id=task_id, expected_binding_generation="1")
+            self.assertEqual(unapproved_err.exception.code, "worktree_acl_sealed")
+            self.assertFalse(fake_acl.writable_by_path[wt_key])
+
+            fake_acl.corrupted_paths.add(wt_key)
+            with svc._with_proof_consumer(lambda conn: None):
+                with self.assertRaises(DomainError) as corrupt_err:
+                    svc.claim_mcp_task(endpoint=endpoint, task_id=task_id, expected_binding_generation="1")
+            self.assertEqual(corrupt_err.exception.code, "worktree_acl_unverified")
+            fake_acl.corrupted_paths.clear()
+
+            def abort_claim_tx(_conn):
+                raise RuntimeError("simulated claim commit failure")
+
+            with svc._with_proof_consumer(abort_claim_tx):
+                with self.assertRaises(RuntimeError):
+                    svc.claim_mcp_task(endpoint=endpoint, task_id=task_id, expected_binding_generation="1")
+            self.assertFalse(fake_acl.writable_by_path[wt_key])
+
+            with svc._with_proof_consumer(lambda conn: None):
+                claimed = svc.claim_mcp_task(endpoint=endpoint, task_id=task_id, expected_binding_generation="1")
+            self.assertEqual(claimed["state"], "claimed")
+            self.assertEqual(claimed["attempt"], 1)
+            self.assertTrue(fake_acl.writable_by_path[wt_key])
+
+            # Duplicate claim fails closed if ACL was resealed before handback
+            fake_acl.seal(wt_root)
+            with self.assertRaises(DomainError) as resealed_dup:
+                svc.claim_mcp_task(endpoint=endpoint, task_id=task_id, expected_binding_generation="1")
+            self.assertEqual(resealed_dup.exception.code, "worktree_acl_sealed")
+            fake_acl.activate(wt_root)
+
+            # Write inside real isolated Git worktree and complete submit_mcp_result on exact same a1 & delivery_id
+            out_file = wt_root / "dsh_isolated_fix.txt"
+            out_file.write_text("fixed on isolated a1\n", encoding="utf-8")
+            out_sha = hashlib.sha256(out_file.read_bytes()).hexdigest()
+            handback = svc.submit_mcp_result(
+                endpoint=endpoint,
+                task_id=task_id,
+                claim_receipt_id=claimed["claimReceiptId"],
+                summary="DSH isolated a1 recovered and pinned",
+                artifacts=[{"path": str(out_file), "sha256": out_sha}],
+                evidence=[{"path": str(out_file), "sha256": out_sha}],
+                assertions=[{"name": "dsh_isolated_recovered", "passed": True}],
+                expected_binding_generation="1",
+            )
+            self.assertTrue(handback["ok"], handback)
+            self.assertEqual(handback["readback"]["state"], "accepted")
+            self.assertFalse(fake_acl.writable_by_path[wt_key])
+            final_attempt = svc.attempt(task_id, "dsh", 1)
+            self.assertEqual(final_attempt["delivery_id"], del_id)
+            meta_after = json.loads(final_attempt["worktree_json"])
+            self.assertRegex(meta_after.get("commit", ""), r"^[0-9a-f]{40}$")
+            self.assertNotEqual(meta_after["commit"], base_oid)
+
+    def test_clean_first_delivery_commits_attempt_and_dispatch_step_in_single_transaction(self):
+        fixture, svc, dep, task_id, parent, *_ = self._setup_isolated_dsh_fixture()
+        del_id = "DEL-" + digest({"dispatch": f"{task_id}/dsh/a1"})[:24]
+        disp_step_id = f"run-{task_id}-dispatch-dsh"
+        receipt = {
+            "delivery_id": del_id,
+            "dispatch_id": f"{task_id}/dsh/a1",
+            "task_id": task_id,
+            "attempt_no": 1,
+            "host": "dsh-desktop",
+            "session_id": "dsh-sess",
+            "account": "acct",
+            "workspace": str(parent / "dsh-host-ws"),
+        }
+
+        class MinimalAcl:
+            def require_protected(self, _p, *, tree=False):
+                return None
+
+            def seal(self, _p, *, require_no_write_handles=False, expected_root=None):
+                return None
+
+            def activate(self, _p, *, expected_root=None):
+                return None
+
+            def verify(self, _p, *, writable, expected_root=None):
+                return None
+
+        called_events = []
+        orig_finish = steps.finish
+
+        def deliver_for_role(_harness, _session_key, envelope):
+            rec = {
+                "delivery_id": envelope["delivery_id"],
+                "dispatch_id": envelope["dispatch_id"],
+                "task_id": envelope["task_id"],
+                "attempt_no": envelope["attempt_no"],
+                "host": envelope["host"],
+                "session_id": envelope["session_id"],
+                "account": envelope.get("account", ""),
+                "workspace": envelope["workspace"],
+            }
+            if envelope.get("execution_workspace"):
+                rec["execution_workspace"] = envelope["execution_workspace"]
+            return {"state": "delivered", "delivery_id": envelope["delivery_id"], "receipt": rec}
+
+        def spy_finish(conn, *, step_id, fingerprint, state, result):
+            if step_id == disp_step_id:
+                called_events.append((step_id, state, conn.in_transaction))
+            return orig_finish(conn, step_id=step_id, fingerprint=fingerprint, state=state, result=result)
+
+        with patch.dict(os.environ, {"TRISESSION_ALLOW_REAL_DELIVERY": "1"}), \
+             patch("trisession.admin_auth.verify_protected_path", return_value=True), \
+             patch("trisession.worktree_acl.WindowsWorktreeAcl", return_value=MinimalAcl()), \
+             patch.object(svc.adapters, "transport", return_value="bridge"), \
+             patch.object(svc.adapters, "probe", return_value=[]), \
+             patch.object(svc.adapters, "worktree_idle", return_value=True), \
+             patch.object(svc.adapters, "deliver", side_effect=deliver_for_role), \
+             patch.object(steps, "finish", side_effect=spy_finish):
+            start.advance(svc, dep)  # codex
+            start.advance(svc, dep)  # dsh
+
+        self.assertEqual(svc.attempt(task_id, "dsh", 1)["state"], "delivered")
+        self.assertEqual(svc.branch(task_id, "dsh")["status"], "running")
+        self.assertEqual(called_events, [(disp_step_id, "committed", True)])
+        with svc.store.connect() as conn:
+            self.assertEqual(conn.execute("SELECT state FROM shared_pilot_steps WHERE step_id=?", (disp_step_id,)).fetchone()[0], "committed")
+
 
 class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
     def test_kimicode_utf8_cwd_and_clean_single_line_arguments(self):

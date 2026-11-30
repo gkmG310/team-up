@@ -2766,7 +2766,13 @@ class Service:
                                          deployment_id=deployment['deployment_id'], control_generation=generation,
                                          binding_generation=binding_generation, task_id=task_id,
                                          args_sha256=record['argsSha256'])
-            self._shared_pilot_step_context = {'action': action, 'task_id': task_id, 'args_sha256': record['argsSha256']}
+            self._shared_pilot_step_context = {
+                'action': action,
+                'task_id': task_id,
+                'args_sha256': record['argsSha256'],
+                'step_id': step_id,
+                'role': (payload['roles'][0] if action == 'dispatch' and payload.get('roles') else ''),
+            }
             self.set_operation_grant(grant)
             safe = {'ok': True, 'taskId': task_id, 'action': action}
             if action == 'codex_handback':
@@ -2831,10 +2837,14 @@ class Service:
                 current = conn.execute('SELECT state,result_json FROM shared_pilot_steps WHERE step_id=?', (step_id,)).fetchone()
                 if current and current[0] == 'unknown':
                     steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'], state='committed', result=safe)
-                elif not current or current[0] != 'committed':
+                    committed_result = safe
+                elif current and current[0] == 'committed':
+                    parsed_committed = json.loads(current[1] or '{}')
+                    committed_result = parsed_committed if isinstance(parsed_committed, dict) and parsed_committed else safe
+                else:
                     raise PermissionError('shared step outcome is not committed')
                 conn.execute('COMMIT')
-            return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
+            return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': committed_result}
 
     def _current_desktop_session(self) -> int | None:
         if not getattr(self, "_production_mode", False):
@@ -6637,6 +6647,12 @@ class Service:
         role = branch["role"]
         if not self._same_attempt_target(attempt, binding) or attempt["state"] not in ("delivered", "handed_back"):
             raise DomainError("worktree_claim_not_ready", "独立尝试未确认送达或目标变更", exit_code=EXIT_BLOCKED)
+        self._worktree_validate(attempt)
+        self._assert_isolated_lock(attempt)
+        if self.source == "real":
+            root, acl, frozen = self._manual_worktree_acl(attempt)
+        else:
+            root, acl, frozen = Path(attempt["target_workspace"]), None, None
         current = self._attempt_receipt(task_id, role, no, "claim", "accepted")
         response = {"ok": True, "duplicate": bool(current), "taskId": task_id, "attempt": no,
                     "claimReceiptId": self._claim_receipt_id(task_id, str(endpoint["endpointId"]), no),
@@ -6648,17 +6664,72 @@ class Service:
             response["handbackReceiptId"] = (handback or {}).get("receipt_id", "")
             if handback:
                 response["state"] = "handed_back"
+                return response
+            if acl is not None:
+                try:
+                    acl.verify(root, writable=True, expected_root=frozen)
+                except (PermissionError, OSError, ValueError):
+                    raise DomainError("worktree_acl_sealed", "独立工作树写权已封存或未核实，拒绝续领",
+                                      exit_code=EXIT_BLOCKED) from None
             return response
         if attempt["state"] != "delivered":
             raise DomainError("worktree_claim_not_ready", "已交回尝试缺少领取凭证", exit_code=EXIT_BLOCKED)
-        self._worktree_validate(attempt)
-        self._assert_isolated_lock(attempt)
         receipt = self._mcp_claim_receipt(task_id, branch, endpoint, binding, no, response["claimReceiptId"])
 
         def guard(conn: sqlite3.Connection) -> None:
             self._assert_binding_active_in_tx(conn, str(endpoint["sessionKey"]), str(attempt["binding_generation"]))
+            live = conn.execute(
+                "SELECT b.current_attempt,a.state,b.pause_state,t.cancel_state,t.status "
+                "FROM branches b JOIN attempts a ON a.task_id=b.task_id "
+                "AND a.role=b.role AND a.attempt_no=b.current_attempt JOIN tasks t ON t.task_id=b.task_id "
+                "WHERE b.task_id=? AND b.role=?",
+                (task_id, role),
+            ).fetchone()
+            if (live is None or tuple(live)[:2] != (str(no), "delivered")
+                    or live[2] not in (None, "", "none") or live[3] not in (None, "", "none")
+                    or live[4] in ("accepted", "cancelled", "cancel_requested")):
+                raise DomainError("worktree_claim_not_ready", "独立尝试状态已变化，拒绝领取", exit_code=EXIT_BLOCKED)
             self._assert_frozen_workspace_identity(attempt, attempt["target_workspace"])
             self._assert_isolated_lock(attempt, conn)
+
+        if acl is not None:
+            try:
+                acl.verify(root, writable=True, expected_root=frozen)
+            except (PermissionError, OSError, ValueError):
+                try:
+                    acl.verify(root, writable=False, expected_root=frozen)
+                except (PermissionError, OSError, ValueError):
+                    raise DomainError("worktree_acl_unverified", "独立工作树 ACL 未核实，拒绝领取并保持写锁",
+                                      exit_code=EXIT_BLOCKED) from None
+                if self._pending_proof_consumer is None:
+                    raise DomainError("worktree_acl_sealed", "独立工作树已封存，缺少受保护领取授权证明，拒绝恢复写权",
+                                      exit_code=EXIT_BLOCKED)
+                self._check_pending_op_guard_now()
+                with self.store.connect() as conn:
+                    guard(conn)
+                activated = False
+                try:
+                    acl.activate(root, expected_root=frozen)
+                    acl.verify(root, writable=True, expected_root=frozen)
+                    activated = True
+                except (PermissionError, OSError, ValueError) as exc:
+                    try:
+                        acl.seal(root, expected_root=frozen)
+                    except Exception:
+                        pass
+                    raise DomainError("worktree_acl_activation_failed", "独立工作树写权恢复失败，保持封存与写锁",
+                                      exit_code=EXIT_BLOCKED) from exc
+                try:
+                    self._record("task.claimed", rows={"receipts": receipt}, task_id=task_id, role=role,
+                                 actor=str(endpoint["endpointId"]), extra_tx=guard)
+                except Exception:
+                    if activated:
+                        try:
+                            acl.seal(root, expected_root=frozen)
+                        except Exception:
+                            pass
+                    raise
+                return response
 
         self._record("task.claimed", rows={"receipts": receipt}, task_id=task_id, role=role,
                      actor=str(endpoint["endpointId"]), extra_tx=guard)
@@ -7059,8 +7130,51 @@ class Service:
                                updated_at=utcnow())
                 branch.update(status="blocked",
                               blocker="投递结果未知，必须读回核实", updated_at=utcnow())
+        tx_guard = extra_tx
+        step_ctx = getattr(self, "_shared_pilot_step_context", None)
+        if (isinstance(step_ctx, dict) and step_ctx.get("action") == "dispatch"
+                and step_ctx.get("task_id") == task_id and step_ctx.get("role") == role
+                and step_ctx.get("step_id") and step_ctx.get("args_sha256")):
+            from . import shared_pilot_steps as _steps
+
+            prior_guard = extra_tx
+            step_id_ctx = str(step_ctx["step_id"])
+            fp_ctx = str(step_ctx["args_sha256"])
+
+            def _with_dispatch_step_tx(conn: sqlite3.Connection) -> None:
+                if prior_guard is not None:
+                    prior_guard(conn)
+                row = conn.execute(
+                    "SELECT state FROM shared_pilot_steps WHERE step_id=? AND task_id=? AND action='dispatch'",
+                    (step_id_ctx, task_id),
+                ).fetchone()
+                if not row or row[0] != "unknown":
+                    return
+                att_state = str(attempt.get("state") or "")
+                if att_state == "delivered":
+                    step_safe = {
+                        "ok": True,
+                        "taskId": task_id,
+                        "action": "dispatch",
+                        "role": role,
+                        "phase": "awaiting_readback",
+                        "wakeConfirmed": False,
+                        "claimConfirmed": False,
+                        "attempt": int(attempt_no),
+                    }
+                    if attempt.get("delivery_id"):
+                        step_safe["deliveryIdSha256"] = hashlib.sha256(str(attempt["delivery_id"]).encode()).hexdigest()
+                    _steps.finish(conn, step_id=step_id_ctx, fingerprint=fp_ctx, state="committed", result=step_safe)
+                elif att_state in ("unknown", "needs_verification", "queued"):
+                    _steps.note_unknown(
+                        conn, step_id=step_id_ctx, fingerprint=fp_ctx,
+                        result={"ok": False, "taskId": task_id, "action": "dispatch", "role": role,
+                                "phase": "unknown", "code": att_state, "attempt": int(attempt_no)},
+                    )
+
+            tx_guard = _with_dispatch_step_tx
         self._record("attempt.delivery", rows={"attempts": attempt, "branches": branch},
-                     task_id=task_id, role=role, actor=actor or self.control_role, extra_tx=extra_tx)
+                     task_id=task_id, role=role, actor=actor or self.control_role, extra_tx=tx_guard)
         return attempt, branch
 
     @_state_locked
@@ -7386,17 +7500,45 @@ class Service:
         self._record("task.status_refreshed", rows={"tasks": row}, task_id=task_id, actor="system", consume_proof=False)
         return row
 
+    def _has_unknown_dispatch_step(self, task_id: str, role: str) -> bool:
+        with self.store.connect() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_pilot_steps'"
+            ).fetchone():
+                return False
+            role_row = None
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_pilot_dispatch_roles'"
+            ).fetchone():
+                role_row = conn.execute(
+                    "SELECT step_id FROM shared_pilot_dispatch_roles WHERE task_id=? AND role=?",
+                    (task_id, role),
+                ).fetchone()
+            dispatch_step_id = str(role_row[0]) if role_row else f"run-{task_id}-dispatch-{role}"
+            step_row = conn.execute(
+                "SELECT state FROM shared_pilot_steps WHERE step_id=? AND task_id=? AND action='dispatch'",
+                (dispatch_step_id, task_id),
+            ).fetchone()
+            return bool(step_row and step_row[0] == "unknown")
+
     @_state_locked
     @_serialized
     def verify_delivery(self, *, task_id: str, role: str, actor: str | None = None) -> dict[str, Any]:
         self._check_pending_op_guard_now()
         branch = self.branch(task_id, role)
-        if branch["status"] not in ("blocked", "delivering"):
-            raise DomainError("not_blocked", f"{role} 分支当前不是待核状态：{branch['status']}")
         attempt = self.attempt(task_id, role, int(branch["current_attempt"]))
-        if attempt["state"] not in ("unknown", "delivering", "needs_verification"):
-            raise DomainError("not_unknown",
-                              f"{role} 当前尝试不是投递未知/待核：{attempt['state']}")
+        interrupted_delivered = (
+            branch["status"] == "running"
+            and attempt["state"] == "delivered"
+            and self._has_unknown_dispatch_step(task_id, role)
+        )
+        if not interrupted_delivered:
+            if branch["status"] not in ("blocked", "delivering"):
+                raise DomainError("not_blocked", f"{role} 分支当前不是待核状态：{branch['status']}")
+            if attempt["state"] not in ("unknown", "delivering", "needs_verification"):
+                raise DomainError("not_unknown",
+                                  f"{role} 当前尝试不是投递未知/待核：{attempt['state']}")
         harness = branch.get("harness") or role
         session_key = branch.get("session_key") or role
         binding = self.binding(session_key) or {}
