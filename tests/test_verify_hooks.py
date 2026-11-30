@@ -1,13 +1,24 @@
 """Exercise allowlisted project checks against sealed Git candidate commits."""
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from trisession.attempt_worktree import _git_binary, create_worktree, pin_worktree
-from trisession.verify_hooks import VerifyHookError, verify_handback
+from trisession.verify_hooks import (
+    ALLOWED_EXECUTABLES,
+    MAX_OUTPUT_BYTES,
+    VerifyHookError,
+    load_verify_hooks,
+    run_verify_hooks,
+    verify_handback,
+)
 
 
 class VerifyHooksTests(unittest.TestCase):
@@ -125,6 +136,319 @@ hooks:
             with self.assertRaisesRegex(VerifyHookError, r"^verify_hook_timeout$"):
                 verify_handback(self.repo, self.base, commit, ["valid.py"])
         syntax_check.assert_called_once()
+
+
+class DeclarativeVerifyHooksTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.worktree = Path(scratch.name).resolve() / "wt"
+        self.worktree.mkdir()
+
+    def test_empty_worktree_returns_pass(self):
+        result = run_verify_hooks(self.worktree)
+        self.assertEqual(result, {"ok": True, "passed": True, "blockedHandback": False, "checks": []})
+
+    def test_json_and_yaml_loading_and_required_vs_optional_semantics(self):
+        (self.worktree / "sub").mkdir()
+        (self.worktree / "teamup-verify.json").write_text(
+            json.dumps({
+                "version": 1,
+                "checks": [
+                    {
+                        "name": "pass-check",
+                        "command": [sys.executable, "-c", "print('hello-json')"],
+                        "timeout_sec": 5,
+                        "required": True,
+                        "cwd": "sub",
+                    },
+                    {
+                        "name": "optional-fail",
+                        "command": [sys.executable, "-c", "import sys; print('opt-warn'); sys.exit(2)"],
+                        "timeout_sec": 5,
+                        "required": False,
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+        res = run_verify_hooks(self.worktree)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["passed"])
+        self.assertFalse(res["blockedHandback"])
+        self.assertEqual(len(res["checks"]), 2)
+        self.assertTrue(res["checks"][0]["ok"])
+        self.assertIn("hello-json", res["checks"][0]["outputPreview"])
+        self.assertFalse(res["checks"][1]["ok"])
+        self.assertFalse(res["checks"][1]["required"])
+        self.assertEqual(res["checks"][1]["exitCode"], 2)
+
+        # Now test YAML (both flow list & block list) with a required failure -> blockedHandback=True.
+        (self.worktree / "teamup-verify.json").unlink()
+        (self.worktree / "teamup-verify.yaml").write_text(
+            f"""version: 1
+# declarative checks
+checks:
+  - name: inline-cmd # trailing comment
+    command: ["{sys.executable.replace(chr(92), chr(92)*2)}", "-c", "print('yaml-ok')"]
+    timeout_sec: 5
+    required: true
+  - name: block-cmd-fail
+    command:
+      - "{sys.executable.replace(chr(92), chr(92)*2)}"
+      - -c
+      - "import sys; sys.stderr.write('req-err'); sys.exit(3)"
+    timeout_sec: 5
+    required: true
+""",
+            encoding="utf-8",
+        )
+        yaml_res = run_verify_hooks(self.worktree)
+        self.assertFalse(yaml_res["ok"])
+        self.assertFalse(yaml_res["passed"])
+        self.assertTrue(yaml_res["blockedHandback"])
+        self.assertTrue(yaml_res["checks"][0]["ok"])
+        self.assertFalse(yaml_res["checks"][1]["ok"])
+        self.assertEqual(yaml_res["checks"][1]["exitCode"], 3)
+        self.assertIn("req-err", yaml_res["checks"][1]["outputPreview"])
+
+    def test_orca_yaml_declarative_and_legacy_coexistence(self):
+        (self.worktree / "orca.yaml").write_text(
+            f"""checks:
+  - name: orca-pass
+    command: ["{sys.executable.replace(chr(92), chr(92)*2)}", "-c", "print('orca')"]
+    required: true
+""",
+            encoding="utf-8",
+        )
+        res = run_verify_hooks(self.worktree)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["checks"][0]["name"], "orca-pass")
+
+        # Legacy hooks:-only orca.yaml returns no P1-2 checks instead of failing.
+        (self.worktree / "orca.yaml").write_text("version: 1\nhooks:\n  - command: git-diff-check\n", encoding="utf-8")
+        self.assertEqual(load_verify_hooks(self.worktree), [])
+
+    def test_shell_interpreters_and_untrusted_executables_rejected_unless_injected(self):
+        self.assertIn("python", ALLOWED_EXECUTABLES)
+        self.assertIn("git", ALLOWED_EXECUTABLES)
+        for bad_cmd in (
+            ["cmd", "/c", "echo hi"],
+            ["cmd.exe", "/c", "echo hi"],
+            ["powershell", "-Command", "echo hi"],
+            ["pwsh", "-c", "echo hi"],
+            ["bash", "-c", "echo hi"],
+            ["sh", "-c", "echo hi"],
+            ["unknown-tool", "--flag"],
+            ["./python", "-V"],
+            ["scripts/pytest", "-q"],
+            [str(self.worktree / "python.exe"), "-V"],
+            "python -V",
+            [],
+        ):
+            with self.subTest(bad_cmd=bad_cmd):
+                (self.worktree / "teamup-verify.json").write_text(
+                    json.dumps({"checks": [{"name": "bad", "command": bad_cmd}]}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(VerifyHookError):
+                    run_verify_hooks(self.worktree)
+
+        # Explicit injection permits a custom executable or shell interpreter for tests.
+        (self.worktree / "teamup-verify.json").write_text(
+            json.dumps({"checks": [{"name": "injected", "command": ["cmd.exe", "/c", "echo", "ok"]}]})
+            if os.name == "nt"
+            else json.dumps({"checks": [{"name": "injected", "command": ["sh", "-c", "echo ok"]}]}),
+            encoding="utf-8",
+        )
+        injected = ["cmd.exe"] if os.name == "nt" else ["sh"]
+        res = run_verify_hooks(self.worktree, allowed_executables=injected)
+        self.assertTrue(res["ok"])
+        self.assertIn("ok", res["checks"][0]["outputPreview"])
+
+    def test_path_traversal_and_symlink_reparse_rejected(self):
+        outside_cfg = self.worktree.parent / "outside.json"
+        outside_cfg.write_text(json.dumps({"checks": []}), encoding="utf-8")
+        for bad_cfg in ("../outside.json", str(outside_cfg)):
+            with self.assertRaises(VerifyHookError):
+                run_verify_hooks(self.worktree, config_path=bad_cfg)
+
+        (self.worktree / "teamup-verify.json").write_text(
+            json.dumps({
+                "checks": [{"name": "escape", "command": [sys.executable, "-V"], "cwd": "../outside"}]
+            }),
+            encoding="utf-8",
+        )
+        with self.assertRaises(VerifyHookError):
+            run_verify_hooks(self.worktree)
+
+        # Simulated reparse point / symlink on config file must be rejected.
+        cfg_file = self.worktree / "teamup-verify.json"
+        cfg_file.write_text(json.dumps({"checks": []}), encoding="utf-8")
+        from trisession import verify_hooks
+
+        real_reparse = verify_hooks._is_reparse_or_symlink
+        with patch.object(
+            verify_hooks,
+            "_is_reparse_or_symlink",
+            side_effect=lambda p: True if Path(p) == cfg_file else real_reparse(p),
+        ):
+            with self.assertRaises(VerifyHookError):
+                load_verify_hooks(self.worktree)
+
+        # Unknown keys (e.g. shell=True) and bool timeout must be rejected.
+        cfg_file.write_text(
+            json.dumps({"checks": [{"name": "s", "command": [sys.executable, "-V"], "shell": True}]}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(VerifyHookError):
+            load_verify_hooks(self.worktree)
+
+        cfg_file.write_text(
+            json.dumps({"checks": [{"name": "b", "command": [sys.executable, "-V"], "timeout_sec": True}]}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(VerifyHookError):
+            load_verify_hooks(self.worktree)
+
+    def test_timeout_kills_process_and_blocks_handback(self):
+        (self.worktree / "teamup-verify.json").write_text(
+            json.dumps({
+                "checks": [
+                    {
+                        "name": "hang",
+                        "command": [sys.executable, "-c", "import time; time.sleep(10)"],
+                        "timeout_sec": 0.2,
+                        "required": True,
+                    }
+                ]
+            }),
+            encoding="utf-8",
+        )
+        started = time.monotonic()
+        res = run_verify_hooks(self.worktree)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 3.0)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["passed"])
+        self.assertTrue(res["blockedHandback"])
+        self.assertTrue(res["checks"][0]["timedOut"])
+        self.assertFalse(res["checks"][0]["ok"])
+
+    def test_output_capture_is_bounded(self):
+        (self.worktree / "teamup-verify.json").write_text(
+            json.dumps({
+                "checks": [
+                    {
+                        "name": "noisy",
+                        "command": [sys.executable, "-c", "print('A' * 65536)"],
+                        "timeout_sec": 5,
+                        "required": True,
+                    }
+                ]
+            }),
+            encoding="utf-8",
+        )
+        res = run_verify_hooks(self.worktree)
+        self.assertTrue(res["ok"])
+        preview = res["checks"][0]["outputPreview"]
+        self.assertLessEqual(len(preview.encode("utf-8")), MAX_OUTPUT_BYTES)
+        self.assertIn("[truncated]", preview)
+
+    def test_utf8_truncation_never_exceeds_max_output_bytes_and_handles_spawn_error(self):
+        # 3-byte Chinese characters split mid-sequence must back off cleanly.
+        (self.worktree / "teamup-verify.json").write_text(
+            json.dumps({
+                "checks": [
+                    {
+                        "name": "utf8-noisy",
+                        "command": [sys.executable, "-c", "import sys; sys.stdout.buffer.write(('你好世界' * 50).encode('utf-8'))"],
+                        "timeout_sec": 5,
+                        "required": True,
+                    },
+                    {
+                        "name": "utf8-exact-cut",
+                        "command": [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'A'*19 + '你'.encode('utf-8')[:2])"],
+                        "timeout_sec": 5,
+                        "required": True,
+                    },
+                ]
+            }),
+            encoding="utf-8",
+        )
+        for limit in (20, 21, 22, 23):
+            res = run_verify_hooks(self.worktree, max_output_bytes=limit)
+            for chk in res["checks"]:
+                encoded = chk["outputPreview"].encode("utf-8")
+                self.assertLessEqual(len(encoded), limit)
+                self.assertNotIn("\ufffd", chk["outputPreview"])
+
+        # spawn_error with non-ASCII / long text must also respect max_output_bytes.
+        missing_exe = self.worktree.parent / "missing_检查_tool.exe"
+        res_err = run_verify_hooks(
+            self.worktree,
+            checks=[{"name": "missing", "command": [str(missing_exe)], "required": False}],
+            allowed_executables=[missing_exe.name],
+            max_output_bytes=20,
+        )
+        self.assertFalse(res_err["checks"][0]["ok"])
+        self.assertLessEqual(len(res_err["checks"][0]["outputPreview"].encode("utf-8")), 20)
+
+    def test_yaml_command_block_list_at_same_indent_as_command_key(self):
+        (self.worktree / "teamup-verify.yaml").write_text(
+            f"""version: 1
+checks:
+  - name: same-indent-cmd
+    command:
+    - "{sys.executable.replace(chr(92), chr(92)*2)}"
+    - -c
+    - "print('same-indent-ok')"
+    timeout_sec: 5
+    required: true
+""",
+            encoding="utf-8",
+        )
+        res = run_verify_hooks(self.worktree)
+        self.assertTrue(res["ok"])
+        self.assertIn("same-indent-ok", res["checks"][0]["outputPreview"])
+
+    def test_timeout_kills_descendant_process_tree(self):
+        pid_file = self.worktree / "child.pid"
+        script = (
+            "import subprocess, sys, time; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+            "time.sleep(30)"
+        )
+        (self.worktree / "teamup-verify.json").write_text(
+            json.dumps({
+                "checks": [
+                    {
+                        "name": "tree-hang",
+                        "command": [sys.executable, "-c", script],
+                        "timeout_sec": 0.4,
+                        "required": True,
+                    }
+                ]
+            }),
+            encoding="utf-8",
+        )
+        started = time.monotonic()
+        res = run_verify_hooks(self.worktree)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 4.0)
+        self.assertTrue(res["checks"][0]["timedOut"])
+        self.assertTrue(res["blockedHandback"])
+        if pid_file.exists():
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            if os.name == "nt":
+                probe = subprocess.run(
+                    ["tasklist", "/FI", f"PID eq {grandchild_pid}", "/NH"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotIn(str(grandchild_pid), probe.stdout)
 
 
 if __name__ == "__main__":

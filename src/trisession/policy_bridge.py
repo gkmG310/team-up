@@ -3,9 +3,10 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .admin_auth import verify_protected_path
 
@@ -109,7 +110,7 @@ def _validate_registered_window(
     if expected_title is not None and reg_title != expected_title:
         return False, None, None
     reg_path = registered_window.get("registration_path")
-    if reg_path is not None and (not isinstance(reg_path, str) or not reg_path.strip()):
+    if not isinstance(reg_path, str) or not reg_path.strip():
         return False, None, None
     return True, reg_pid, reg_hwnd
 
@@ -247,12 +248,41 @@ def _win32_probe_process(pid: int, hwnd: int) -> dict | None:
         kernel32.CloseHandle(h_proc)
 
 
+def _normalize_exe_path(path_value: str) -> str:
+    return os.path.normcase(os.path.abspath(path_value))
+
+
+def _registration_payload_matches_window(payload: dict, registered_window: dict) -> bool:
+    if "protected" in payload and payload.get("protected") is not True:
+        return False
+    file_pid = payload.get("pid")
+    file_hwnd = payload.get("hwnd")
+    file_title = payload.get("title")
+    file_ctime = payload.get("creation_time")
+    file_exe = payload.get("executable_path")
+    if (
+        type(file_pid) is not int
+        or file_pid != registered_window["pid"]
+        or type(file_hwnd) is not int
+        or file_hwnd != registered_window["hwnd"]
+        or type(file_ctime) is not int
+        or file_ctime != registered_window["creation_time"]
+        or not isinstance(file_title, str)
+        or file_title != registered_window["title"]
+        or not isinstance(file_exe, str)
+        or not file_exe.strip()
+    ):
+        return False
+    return _normalize_exe_path(file_exe) == _normalize_exe_path(registered_window["executable_path"])
+
+
 def _verify_high_il_process(
     pid: int,
     registered_window: dict | None = None,
     *,
     _probe_process: Callable[[int, int], dict | None] | None = None,
     _path_trusted: Callable[[Path], bool] | None = None,
+    _read_registration: Callable[[Path], Any] | None = None,
 ) -> tuple[bool, str]:
     valid, reg_pid, reg_hwnd = _validate_registered_window(registered_window, pid_arg=pid)
     if not valid or reg_pid is None or reg_hwnd is None:
@@ -260,9 +290,19 @@ def _verify_high_il_process(
     assert registered_window is not None
 
     trust_fn = _path_trusted or (lambda p: verify_protected_path(p, exact_trust=True))
-    reg_path = registered_window.get("registration_path")
-    if reg_path is not None and not trust_fn(Path(reg_path)):
+    reg_path = Path(registered_window["registration_path"])
+    if not trust_fn(reg_path):
         return False, "untrusted_registration_file"
+
+    read_fn = _read_registration or (lambda p: json.loads(Path(p).read_text(encoding="utf-8")))
+    try:
+        file_payload = read_fn(reg_path)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        return False, "untrusted_registration_file"
+    if not isinstance(file_payload, dict) or not _registration_payload_matches_window(
+        file_payload, registered_window
+    ):
+        return False, "registration_binding_mismatch"
 
     probe_fn = _probe_process or _win32_probe_process
     info = probe_fn(reg_pid, reg_hwnd)
@@ -282,8 +322,7 @@ def _verify_high_il_process(
     live_exe = str(info.get("executable_path") or "")
     if (
         not live_exe
-        or os.path.normcase(os.path.abspath(live_exe))
-        != os.path.normcase(os.path.abspath(registered_window["executable_path"]))
+        or _normalize_exe_path(live_exe) != _normalize_exe_path(registered_window["executable_path"])
         or not trust_fn(Path(live_exe))
     ):
         return False, "untrusted_process_image"
@@ -294,6 +333,15 @@ def _verify_high_il_process(
         or info.get("window_title") != registered_window["title"]
     ):
         return False, "window_ownership_mismatch"
+
+    if (
+        info.get("window_pid") != file_payload["pid"]
+        or info.get("window_title") != file_payload["title"]
+        or info.get("creation_time") != file_payload["creation_time"]
+        or _normalize_exe_path(live_exe) != _normalize_exe_path(file_payload["executable_path"])
+        or reg_hwnd != file_payload["hwnd"]
+    ):
+        return False, "registration_binding_mismatch"
 
     return True, "ok"
 

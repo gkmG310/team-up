@@ -45,6 +45,32 @@
     sleeping: ["待命中", "pending"],
     idle: ["空闲", "pending"],
   };
+  const reviewVerdictLabels = {
+    pass: ["审查通过", "is-pass"],
+    concern: ["存在关注项", "is-concern"],
+    blocker: ["阻断放行", "is-blocker"],
+  };
+  const opsOverallLabels = {
+    healthy: ["运行正常", "is-healthy"],
+    action_required: ["需处理", "is-action_required"],
+    locked: ["存在占用锁", "is-locked"],
+    degraded: ["服务异常", "is-degraded"],
+  };
+  const opsHostLabels = {
+    ready: ["就绪", "ok"],
+    needs_attention: ["待处理", "warn"],
+    missing: ["未配置", "danger"],
+  };
+  const sseEventKinds = [
+    "lead_thinking",
+    "lead_plan",
+    "worker_claimed",
+    "worker_progress",
+    "worker_blocked",
+    "worker_handback",
+    "user_followup",
+    "lead_summary",
+  ];
 
   const shell = document.getElementById("teamup-workbench");
   const splitPane = document.getElementById("todos-split");
@@ -71,7 +97,24 @@
   const storedTier = (() => {
     try { return window.localStorage.getItem("teamup_v4_tier"); } catch { return null; }
   })();
-  let approvalTier = ["auto", "strict", "turbo"].includes(storedTier) ? storedTier : "";
+  let approvalTier = normalizePolicyKey(storedTier) || "";
+  let confirmedPolicy = "";
+  let pendingPolicy = (() => {
+    try {
+      const saved = window.sessionStorage.getItem("teamup_v4_pending_policy");
+      const parsed = saved ? JSON.parse(saved) : null;
+      const norm = normalizePolicyKey(parsed?.policy);
+      return norm ? { policy: norm, label: String(parsed?.label || tierLabels[norm] || norm) } : null;
+    } catch { return null; }
+  })();
+
+  function setPendingPolicy(next) {
+    pendingPolicy = next;
+    try {
+      if (next) window.sessionStorage.setItem("teamup_v4_pending_policy", JSON.stringify(next));
+      else window.sessionStorage.removeItem("teamup_v4_pending_policy");
+    } catch {}
+  }
 
   const form = document.getElementById("teamup-draft");
   const action = document.getElementById("composer-send") || form.querySelector("button[type=submit]");
@@ -86,7 +129,10 @@
   const chatTaskTitle = document.getElementById("chat-task-title");
   const chatProjectTag = document.getElementById("chat-project-tag");
   const chatDiffBtn = document.getElementById("chat-diff-btn");
+  const sseStatusPill = document.getElementById("sse-status-pill");
   const pauseBanner = document.getElementById("v4-pause-banner");
+  const connBanner = document.getElementById("v4-conn-banner");
+  const toastEl = document.getElementById("v4-toast");
   const chatIntro = document.getElementById("todos-chat-intro");
   const introChips = document.getElementById("intro-chips");
   const splitter = document.getElementById("todos-splitter");
@@ -99,6 +145,8 @@
   const newTaskBtn = document.getElementById("new-task-btn");
   const navQuotaBtn = document.getElementById("nav-quota-btn");
   const sidebarQuotaPill = document.getElementById("sidebar-quota-pill");
+  const navOpsBtn = document.getElementById("nav-ops-btn");
+  const sidebarOpsPill = document.getElementById("sidebar-ops-pill");
   const quotaView = document.getElementById("quota-view");
   const quotaSidebarExpand = document.getElementById("quota-sidebar-expand");
   const quotaSyncNote = document.getElementById("quota-sync-note");
@@ -109,6 +157,7 @@
   const sidebarExpandBtn = document.getElementById("sidebar-expand-btn");
 
   const approvalTierSelect = document.getElementById("approval-tier");
+  const policyPendingBadge = document.getElementById("policy-pending-badge");
   const approvalAlertBtn = document.getElementById("approval-alert-btn");
   const approvalAlertLabel = document.getElementById("approval-alert-label");
   const approvalModal = document.getElementById("approval-modal");
@@ -123,6 +172,16 @@
   const approvalModalLater = document.getElementById("approval-modal-later");
   const approvalModalConfirm = document.getElementById("approval-modal-confirm");
 
+  const projectModal = document.getElementById("project-modal");
+  const projectCreateForm = document.getElementById("project-create-form");
+  const projectNameInput = document.getElementById("project-name-input");
+  const projectWorkspaceInput = document.getElementById("project-workspace-input");
+  const projectBranchInput = document.getElementById("project-branch-input");
+  const projectModalFeedback = document.getElementById("project-modal-feedback");
+  const projectModalClose = document.getElementById("project-modal-close");
+  const projectModalCancel = document.getElementById("project-modal-cancel");
+  const projectModalSubmit = document.getElementById("project-modal-submit");
+
   const railSessions = document.getElementById("rail-sessions");
   const railSessionsBadge = document.getElementById("rail-sessions-badge");
   const railReview = document.getElementById("rail-review");
@@ -133,6 +192,11 @@
   const sessionsDrawerClose = document.getElementById("sessions-drawer-close");
   const review = document.getElementById("workbench-review");
   const reviewClose = document.getElementById("workbench-review-close");
+  const opsDrawer = document.getElementById("workbench-ops-drawer");
+  const opsDrawerClose = document.getElementById("ops-drawer-close");
+  const opsRefreshBtn = document.getElementById("ops-refresh-btn");
+  const opsStatusMsg = document.getElementById("ops-status-msg");
+  const opsStatusCard = document.getElementById("ops-status-card");
   const noticeAudit = document.getElementById("workbench-notice-audit");
   const diffRole = document.getElementById("diff-role");
   const diffLoad = document.getElementById("diff-load");
@@ -140,6 +204,11 @@
   const diffResults = document.getElementById("diff-results");
   const split = document.getElementById("diff-split");
   const unified = document.getElementById("diff-unified");
+  const reviewModeSelect = document.getElementById("review-mode-select");
+  const reviewRunBtn = document.getElementById("review-run-btn");
+  const reviewStatus = document.getElementById("review-status");
+  const reviewBlockerBanner = document.getElementById("review-blocker-banner");
+  const reviewResults = document.getElementById("review-results");
   const notification = document.getElementById("teamup-notification");
   const sessionList = document.getElementById("teamup-sessions");
 
@@ -156,9 +225,8 @@
   const maxTrackedDrafts = 16;
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
-  // Two-level isolation model: Projects -> Task Sessions
   const projects = [
-    { id: "proj-default", name: "当前工作区", collapsed: false, tasks: [] },
+    { id: "proj-default", name: "当前工作区", workspacePath: "", repoBranch: "", collapsed: false, tasks: [] },
   ];
   let activeProjectId = "proj-default";
   let activeTaskId = "live-task";
@@ -181,13 +249,32 @@
   let shownAttempts = new Map();
   let diffSequence = 0;
   let diffFiles = [];
+  let diffTruncated = false;
   let diffMode = "split";
   let focusedRole = "";
   let originFilter = "all";
   let activeDrawer = "";
   let boardFullscreen = false;
   const seenLiveEventSigs = new Map();
+  const seenChatEventIds = new Set();
   let seenLiveApprovalSig = "";
+  let liveQuotasOverride = null;
+  let latestReviewResult = null;
+  let latestOpsCard = null;
+  let toastTimer = null;
+
+  let eventSource = null;
+  let eventPollTimer = null;
+  let eventReconnectTimer = null;
+  let lastEventSeq = 0;
+  let eventsMode = "init"; // init | sse | polling | disabled
+  let messageLoadSeq = 0;
+  let snapshotFetchFailed = false;
+
+  function isSnapshotStale() {
+    return snapshotFetchFailed || window.SANYUAN_WINDOW_META?.stale === true;
+  }
+
   let activePause = (() => {
     try {
       const saved = window.sessionStorage.getItem("teamup_v4_last_pause");
@@ -196,6 +283,13 @@
     } catch { return null; }
   })();
   const drawerTimers = new WeakMap();
+
+  function normalizePolicyKey(raw) {
+    if (typeof raw !== "string") return "";
+    const key = raw.trim().toLowerCase();
+    if (key === "default") return "auto";
+    return ["auto", "strict", "turbo"].includes(key) ? key : "";
+  }
 
   const node = (tag, text, className) => {
     const item = document.createElement(tag);
@@ -215,13 +309,43 @@
     return svg;
   }
 
+  function showToast(text, tone = "info", durationMs = 5200) {
+    if (!toastEl || !text) return;
+    toastEl.textContent = text;
+    toastEl.className = "v4-toast" + (tone === "warn" ? " is-warn" : tone === "ok" ? " is-ok" : "");
+    toastEl.hidden = false;
+    if (toastTimer) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => { toastEl.hidden = true; }, durationMs);
+  }
+
+  async function apiJson(url, options = {}) {
+    const timeoutMs = options.timeoutMs || 8000;
+    const headers = { ...(options.headers || {}) };
+    if (options.body !== undefined && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+    }
+    try {
+      const response = await fetch(url, {
+        method: options.method || "GET",
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        cache: "no-store",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const data = await response.json().catch(() => null);
+      const unavailable = response.status === 404 || response.status === 501;
+      return { ok: response.ok, status: response.status, unavailable, networkError: false, data };
+    } catch (_) {
+      return { ok: false, status: 0, unavailable: true, networkError: true, data: null };
+    }
+  }
+
   const agentIconDataUris = {
     codex: "data:image/png;base64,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",
     antigravity: "data:image/png;base64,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",
     opencode: "data:image/png;base64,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",
     kimicode: "data:image/png;base64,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",
-    kimiwork: "data:image/png;base64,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",
-    dsh: "data:image/png;base64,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",
+    kimiwork: "data:image/png;base64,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",
   };
   const framedAgentIcons = new Set(["codex", "antigravity", "kimicode"]);
 
@@ -253,6 +377,8 @@
   }
 
   function humanRoleName(roleId, rawName) {
+    if (roleId === "user") return "你";
+    if (roleId === "lead" || roleId === "coordinator") return "主控";
     return roles.find(([id]) => id === roleId)?.[1] || rawName || roleId;
   }
 
@@ -281,6 +407,164 @@
     return proj?.tasks.find((t) => t.id === activeTaskId) || proj?.tasks[0] || null;
   }
 
+  function resolveTaskRef(task) {
+    if (!task) return "";
+    if (typeof task.liveTaskId === "string" && task.liveTaskId) return task.liveTaskId;
+    if (typeof task.taskRef === "string" && task.taskRef) return task.taskRef;
+    if (task.kind === "live" && shownTask) return shownTask;
+    return "";
+  }
+
+  function findTaskByRef(taskRef, projectId) {
+    if (!taskRef) return null;
+    for (const proj of projects) {
+      if (projectId && proj.id !== projectId) continue;
+      const hit = proj.tasks.find((t) =>
+        t.liveTaskId === taskRef ||
+        t.taskRef === taskRef ||
+        (t.kind === "live" && shownTask === taskRef)
+      );
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function ingestChatRecord(task, rec) {
+    if (!task || !rec || typeof rec !== "object") return false;
+    const recId = rec.id || (rec.seq !== undefined ? `seq-${rec.seq}` : "");
+    const dedupeKey = recId ? `${task.id}::${recId}` : "";
+    if (dedupeKey && seenChatEventIds.has(dedupeKey)) return false;
+    if (dedupeKey) seenChatEventIds.add(dedupeKey);
+
+    const kind = rec.kind || rec.msg_kind || "worker_progress";
+    const sender = rec.senderRole || rec.sender_role || "lead";
+    const text = String(rec.text ?? rec.body ?? "").trim();
+    const title = String(rec.title || "").trim();
+    const meta = rec.meta && typeof rec.meta === "object" ? rec.meta : {};
+    const timeText = formatShortTime(rec.ts || rec.created_at || rec.createdAt);
+
+    if (kind === "user_followup" || kind === "user") {
+      if (!text) return false;
+      task.events.push({ kind: "user", text, timeText });
+      return true;
+    }
+
+    if (kind === "lead_thinking") {
+      const steps = Array.isArray(meta.steps) && meta.steps.length
+        ? meta.steps.map((s) => String(s))
+        : (text ? text.split("\n").filter(Boolean) : []);
+      task.events.push({
+        kind: "lead-thinking",
+        done: true,
+        headline: title || meta.headline || "主控已拆解需求",
+        steps,
+        open: false,
+      });
+      return true;
+    }
+
+    if (kind === "lead_plan" || kind === "dispatch") {
+      const plan = {};
+      if (meta.plan && typeof meta.plan === "object") {
+        Object.assign(plan, meta.plan);
+      } else if (Array.isArray(meta.subtasks)) {
+        for (const sub of meta.subtasks) {
+          if (sub?.role && sub?.deliverable) plan[sub.role] = sub.deliverable;
+        }
+      }
+      if (!Object.keys(plan).length && text) plan.codex = text;
+      const subtaskStates = Object.fromEntries(Object.keys(plan).map((r) => [r, "backlog"]));
+      const evObj = {
+        kind: "routing",
+        draft: { title: meta.title || title || task.title || "协作任务", plan },
+        state: meta.state || "committed",
+        subtaskStates,
+        quotaNotes: meta.quotaNotes || {},
+      };
+      task.events.push(evObj);
+      task._routingEvent = evObj;
+      return true;
+    }
+
+    if (kind === "lead_summary") {
+      const blocksRelease = meta.blocksRelease === true || meta.verdict === "blocker";
+      if (meta.verdict) {
+        latestReviewResult = {
+          mode: meta.mode || "committee",
+          taskRef: meta.taskRef || resolveTaskRef(task),
+          verdict: meta.verdict,
+          blocksRelease,
+          summary: text,
+          findings: Array.isArray(meta.findings) ? meta.findings : [],
+          reviewers: Array.isArray(meta.reviewers) ? meta.reviewers : [],
+        };
+        renderReviewResults();
+      }
+      task.events.push({
+        kind: "lead-summary",
+        text: text || (blocksRelease ? "独立审查发现阻断项，请核查后决定是否继续。" : "阶段汇总已就绪，待你确认。"),
+        actionKind: blocksRelease ? "blocker" : "confirm",
+        verdict: meta.verdict || "",
+        blocksRelease,
+      });
+      return true;
+    }
+
+    const roleId = sender === "lead" || sender === "coordinator" ? "codex" : sender;
+    const roleName = humanRoleName(roleId);
+    const toneMap = {
+      worker_claimed: ["已领单", "executing", "executing"],
+      worker_progress: ["进展更新", "executing", "executing"],
+      worker_blocked: ["需要协助", "blocked", "review"],
+      worker_handback: ["已交回", "returned", "review"],
+      status: ["状态更新", "executing", "executing"],
+    };
+    const [badgeText, tone, col] = toneMap[kind] || ["进展", "executing", "executing"];
+    task.cards = task.cards || {};
+    task.cards[roleId] = {
+      col,
+      statusKey: tone,
+      statusText: badgeText,
+      canDiff: roleId !== "codex" && Boolean(shownTask || task.liveTaskId),
+    };
+    if (task._routingEvent?.subtaskStates) {
+      task._routingEvent.subtaskStates[roleId] = col === "review" ? "review" : "executing";
+    }
+    task.events.push({
+      kind: "worker-report",
+      roleId,
+      roleName,
+      tone,
+      badgeText,
+      summaryText: text || title || badgeText,
+      timeText,
+      canDiff: roleId !== "codex" && Boolean(shownTask || task.liveTaskId),
+    });
+    return true;
+  }
+
+  async function loadTaskMessages(task) {
+    const taskRef = resolveTaskRef(task);
+    if (!task || !taskRef) return;
+    const seq = ++messageLoadSeq;
+    const ownerProj = projects.find((p) => p.tasks.includes(task));
+    const projId = ownerProj?.id || activeProjectId;
+    const projParam = projId ? `?project_id=${encodeURIComponent(projId)}` : "";
+    const res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/messages${projParam}`);
+    if (seq !== messageLoadSeq || !res.ok || !res.data) return;
+    const list = Array.isArray(res.data.messages) ? res.data.messages
+      : Array.isArray(res.data.items) ? res.data.items
+      : Array.isArray(res.data) ? res.data : null;
+    if (!list) return;
+    let added = false;
+    for (const item of list) {
+      if (ingestChatRecord(task, item)) added = true;
+    }
+    if (added && activeView === "task") {
+      renderActiveWorkspace();
+    }
+  }
+
   function ensureLiveTaskSession(snapshot, waitingApproval) {
     const mainProj = projects[0];
     let liveTask = mainProj.tasks.find((t) => t.id === "live-task");
@@ -296,6 +580,8 @@
           events: [],
           draftTurns: [],
           draft: null,
+          leadPlan: null,
+          pinnedRoles: new Set(),
           requestId: "",
         };
         mainProj.tasks.push(liveTask);
@@ -310,21 +596,27 @@
       liveTask = {
         id: "live-task",
         kind: "live",
+        taskRef: snapshot.task.id,
+        liveTaskId: snapshot.task.id,
         title: cleanedTitle,
         status: waitingApproval ? "approval" : "executing",
         statusNote: "",
         events: [],
         draftTurns: [],
         draft: null,
+        leadPlan: null,
+        pinnedRoles: new Set(),
         cards: {},
       };
       mainProj.tasks.unshift(liveTask);
     } else {
+      liveTask.taskRef = snapshot.task.id;
+      liveTask.liveTaskId = snapshot.task.id;
       liveTask.title = cleanedTitle;
       liveTask.status = waitingApproval ? "approval" : "executing";
     }
 
-    const stardust = window.SANYUAN_WINDOW_META?.stale !== true ? snapshot.stardust : null;
+    const stardust = !isSnapshotStale() ? snapshot.stardust : null;
     const planMap = Object.fromEntries(active.map((a) => [
       a.id,
       humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1]),
@@ -350,6 +642,7 @@
         { kind: "routing", draft: { title: cleanedTitle, plan: planMap }, state: "committed", subtaskStates },
       );
       liveTask._routingEvent = liveTask.events[liveTask.events.length - 1];
+      void loadTaskMessages(liveTask);
     } else if (liveTask._routingEvent) {
       liveTask._routingEvent.draft = { title: cleanedTitle, plan: planMap };
       liveTask._routingEvent.subtaskStates = subtaskStates;
@@ -405,8 +698,22 @@
       head.append(svgIcon("icon-chevron-down", "project-chevron"), svgIcon("icon-folder"), node("span", proj.name, "project-group-name"));
       head.addEventListener("click", () => {
         proj.collapsed = !proj.collapsed;
+        if (!proj.collapsed && proj.id !== activeProjectId) {
+          activeProjectId = proj.id;
+          if (!proj.tasks.length) {
+            createTaskInProject(proj.id);
+            return;
+          }
+          selectTask(proj.id, proj.tasks[0].id);
+          return;
+        }
         renderSidebarTree();
       });
+      group.append(head);
+      if (proj.workspacePath && !proj.collapsed) {
+        const metaText = proj.repoBranch ? `${proj.workspacePath} (${proj.repoBranch})` : proj.workspacePath;
+        group.append(node("div", metaText, "project-group-meta"));
+      }
 
       const list = node("div", "", "project-task-list");
       for (const task of proj.tasks) {
@@ -418,7 +725,7 @@
         item.addEventListener("click", () => selectTask(proj.id, task.id));
         list.append(item);
       }
-      group.append(head, list);
+      group.append(list);
       nodes.push(group);
     }
     projectTree.replaceChildren(...nodes);
@@ -434,12 +741,17 @@
       navQuotaBtn.setAttribute("aria-pressed", String(isQuota));
     }
     renderSidebarTree();
-    if (isQuota) renderQuotaDashboard();
-    else renderActiveWorkspace();
+    if (isQuota) {
+      void refreshQuotasApi();
+      renderQuotaDashboard();
+    } else {
+      renderActiveWorkspace();
+    }
   }
 
   navQuotaBtn?.addEventListener("click", () => {
     setActiveView(activeView === "quota" ? "task" : "quota");
+    if (window.innerWidth <= 1024) setMobileSidebarOpen(false);
   });
   quotaBackBtn?.addEventListener("click", () => setActiveView("task"));
 
@@ -448,15 +760,15 @@
     activeTaskId = taskId;
     focusedRole = "";
     status.textContent = "";
+    const targetTask = findActiveTask();
+    if (targetTask) void loadTaskMessages(targetTask);
     if (activeView !== "task") {
       setActiveView("task");
     } else {
       renderSidebarTree();
       renderActiveWorkspace();
     }
-    if (window.innerWidth <= 1024 && !shell.classList.contains("is-sidebar-collapsed")) {
-      setSidebarCollapsed(true);
-    }
+    if (window.innerWidth <= 1024) setMobileSidebarOpen(false);
   }
 
   function createTaskInProject(projectId) {
@@ -471,6 +783,8 @@
       events: [],
       draftTurns: [],
       draft: null,
+      leadPlan: null,
+      pinnedRoles: new Set(),
       requestId: "",
     };
     proj.tasks.unshift(nextTask);
@@ -478,35 +792,193 @@
     message.focus();
   }
 
-  newProjectBtn?.addEventListener("click", () => {
-    projectCounter += 1;
-    taskCounter += 1;
-    const firstTask = {
-      id: "task-" + taskCounter,
-      kind: "draft",
-      title: "新任务",
-      status: "draft",
-      events: [],
-      draftTurns: [],
-      draft: null,
-      requestId: "",
-    };
-    const nextProj = {
-      id: "proj-" + projectCounter,
-      name: "新项目 " + projectCounter,
-      collapsed: false,
-      tasks: [firstTask],
-    };
-    projects.push(nextProj);
-    selectTask(nextProj.id, firstTask.id);
-    message.focus();
+  function openProjectModal() {
+    if (!projectModal) return;
+    if (projectNameInput) projectNameInput.value = "";
+    if (projectWorkspaceInput) projectWorkspaceInput.value = "";
+    if (projectBranchInput) projectBranchInput.value = "";
+    if (projectModalFeedback) {
+      projectModalFeedback.hidden = true;
+      projectModalFeedback.textContent = "";
+      projectModalFeedback.className = "approval-modal-feedback";
+    }
+    projectModal.hidden = false;
+    if (reducedMotion.matches) projectModal.classList.add("is-open");
+    else { void projectModal.offsetWidth; projectModal.classList.add("is-open"); }
+    projectNameInput?.focus({ preventScroll: true });
+  }
+
+  function closeProjectModal() {
+    if (!projectModal || projectModal.hidden) return;
+    projectModal.classList.remove("is-open");
+    const finish = () => { if (!projectModal.classList.contains("is-open")) projectModal.hidden = true; };
+    if (reducedMotion.matches) finish();
+    else window.setTimeout(finish, 180);
+  }
+
+  function formatProjectError(data) {
+    const code = String(data?.code || data?.error || data?.detail || "");
+    if (/workspace_path/i.test(code)) return "请输入有效的本地绝对路径（例如 D:\\Work\\project）。";
+    if (/name_empty|name_too_long/i.test(code)) return "项目名称不能为空，且不超过 120 字。";
+    if (/project_id_conflict/i.test(code)) return "项目标识已存在，请换一个名称重试。";
+    return "创建项目失败，请检查输入后重试。";
+  }
+
+  newProjectBtn?.addEventListener("click", () => openProjectModal());
+  projectModalClose?.addEventListener("click", closeProjectModal);
+  projectModalCancel?.addEventListener("click", closeProjectModal);
+  projectModal?.addEventListener("click", (event) => {
+    if (event.target === projectModal) closeProjectModal();
   });
+
+  projectCreateForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const name = String(projectNameInput?.value || "").trim();
+    const workspacePath = String(projectWorkspaceInput?.value || "").trim();
+    const repoBranch = String(projectBranchInput?.value || "").trim();
+    if (!name) {
+      if (projectModalFeedback) {
+        projectModalFeedback.textContent = "请填写项目名称。";
+        projectModalFeedback.className = "approval-modal-feedback is-warn";
+        projectModalFeedback.hidden = false;
+      }
+      projectNameInput?.focus();
+      return;
+    }
+
+    if (projectModalSubmit) projectModalSubmit.disabled = true;
+    const res = await apiJson("/api/projects", {
+      method: "POST",
+      body: { name, workspace_path: workspacePath, repo_branch: repoBranch },
+    });
+    if (projectModalSubmit) projectModalSubmit.disabled = false;
+
+    if (res.ok && res.data?.ok !== false) {
+      const p = res.data?.project || res.data || {};
+      const pid = p.project_id || p.id || ("proj-" + (++projectCounter));
+      let proj = projects.find((item) => item.id === pid);
+      if (!proj) {
+        taskCounter += 1;
+        proj = {
+          id: pid,
+          name: p.name || name,
+          workspacePath: p.workspace_path ?? workspacePath,
+          repoBranch: p.repo_branch ?? repoBranch,
+          collapsed: false,
+          tasks: [{
+            id: "task-" + taskCounter,
+            kind: "draft",
+            title: "新任务",
+            status: "draft",
+            events: [],
+            draftTurns: [],
+            draft: null,
+            leadPlan: null,
+            pinnedRoles: new Set(),
+            requestId: "",
+          }],
+        };
+        projects.push(proj);
+      }
+      closeProjectModal();
+      selectTask(proj.id, proj.tasks[0]?.id || "");
+      showToast(`已创建项目「${proj.name}」`, "ok");
+      return;
+    }
+
+    if (res.unavailable) {
+      projectCounter += 1;
+      taskCounter += 1;
+      const firstTask = {
+        id: "task-" + taskCounter,
+        kind: "draft",
+        title: "新任务",
+        status: "draft",
+        events: [],
+        draftTurns: [],
+        draft: null,
+        leadPlan: null,
+        pinnedRoles: new Set(),
+        requestId: "",
+      };
+      const localProj = {
+        id: "proj-" + projectCounter,
+        name,
+        workspacePath,
+        repoBranch,
+        collapsed: false,
+        tasks: [firstTask],
+      };
+      projects.push(localProj);
+      closeProjectModal();
+      selectTask(localProj.id, firstTask.id);
+      showToast("离线预览：项目仅保存在当前页面", "warn");
+      return;
+    }
+
+    if (projectModalFeedback) {
+      projectModalFeedback.textContent = formatProjectError(res.data);
+      projectModalFeedback.className = "approval-modal-feedback is-danger";
+      projectModalFeedback.hidden = false;
+    }
+  });
+
+  async function loadProjects() {
+    const res = await apiJson("/api/projects");
+    if (!res.ok || !res.data) return;
+    const list = Array.isArray(res.data.projects) ? res.data.projects
+      : Array.isArray(res.data.items) ? res.data.items
+      : Array.isArray(res.data) ? res.data : null;
+    if (!list) return;
+    for (const raw of list) {
+      if (!raw || typeof raw !== "object") continue;
+      const pid = raw.project_id || raw.id;
+      if (!pid) continue;
+      const existing = projects.find((p) => p.id === pid);
+      if (existing) {
+        existing.name = raw.name || existing.name;
+        existing.workspacePath = raw.workspace_path ?? existing.workspacePath ?? "";
+        existing.repoBranch = raw.repo_branch ?? existing.repoBranch ?? "";
+      } else {
+        taskCounter += 1;
+        projects.push({
+          id: pid,
+          name: raw.name || pid,
+          workspacePath: raw.workspace_path || "",
+          repoBranch: raw.repo_branch || "",
+          collapsed: false,
+          tasks: [{
+            id: "task-" + taskCounter,
+            kind: "draft",
+            title: "新任务",
+            status: "draft",
+            events: [],
+            draftTurns: [],
+            draft: null,
+            leadPlan: null,
+            pinnedRoles: new Set(),
+            requestId: "",
+          }],
+        });
+      }
+    }
+    renderSidebarTree();
+    if (activeView === "task") renderActiveWorkspace();
+  }
 
   newTaskBtn?.addEventListener("click", () => {
     createTaskInProject(activeProjectId);
   });
 
+  function setMobileSidebarOpen(open) {
+    shell.classList.toggle("is-mobile-sidebar-open", Boolean(open));
+  }
+
   function setSidebarCollapsed(collapsed) {
+    if (window.innerWidth <= 1024) {
+      setMobileSidebarOpen(!collapsed);
+      return;
+    }
     shell.classList.toggle("is-sidebar-collapsed", collapsed);
     if (sidebarExpandBtn) sidebarExpandBtn.hidden = !collapsed;
     if (quotaSidebarExpand) quotaSidebarExpand.hidden = !collapsed;
@@ -549,8 +1021,9 @@
     }
     el.classList.remove("is-open");
     if (reducedMotion.matches || el.hidden) { el.hidden = true; return; }
+    const drawerName = el === review ? "review" : el === opsDrawer ? "ops" : "sessions";
     const done = () => {
-      if (activeDrawer !== (el === review ? "review" : "sessions")) el.hidden = true;
+      if (activeDrawer !== drawerName) el.hidden = true;
       drawerTimers.delete(el);
     };
     el.addEventListener("transitionend", done, { once: true });
@@ -562,22 +1035,36 @@
     activeDrawer = next === prev ? "" : next;
     const isReview = activeDrawer === "review";
     const isSessions = activeDrawer === "sessions";
+    const isOps = activeDrawer === "ops";
     setDrawerState(review, isReview);
     setDrawerState(sessionsDrawer, isSessions);
+    setDrawerState(opsDrawer, isOps);
     railReview?.setAttribute("aria-expanded", String(isReview));
     railReview?.classList.toggle("is-active", isReview);
     railSessions?.setAttribute("aria-expanded", String(isSessions));
     railSessions?.classList.toggle("is-active", isSessions);
-    if (isReview) reviewClose.focus({ preventScroll: true });
-    else if (isSessions) sessionsDrawerClose.focus({ preventScroll: true });
-    else if (prev === "review") railReview?.focus({ preventScroll: true });
+    navOpsBtn?.setAttribute("aria-expanded", String(isOps));
+    navOpsBtn?.classList.toggle("is-active", isOps);
+    if (isReview) reviewClose?.focus({ preventScroll: true });
+    else if (isSessions) sessionsDrawerClose?.focus({ preventScroll: true });
+    else if (isOps) {
+      opsDrawerClose?.focus({ preventScroll: true });
+      void loadOpsStatus();
+    } else if (prev === "review") railReview?.focus({ preventScroll: true });
     else if (prev === "sessions") railSessions?.focus({ preventScroll: true });
+    else if (prev === "ops") navOpsBtn?.focus({ preventScroll: true });
   }
 
-  reviewClose.addEventListener("click", () => setDrawer(""));
+  reviewClose?.addEventListener("click", () => setDrawer(""));
   railReview?.addEventListener("click", () => setDrawer("review"));
   railSessions?.addEventListener("click", () => setDrawer("sessions"));
   sessionsDrawerClose?.addEventListener("click", () => setDrawer(""));
+  navOpsBtn?.addEventListener("click", () => {
+    setDrawer("ops");
+    if (window.innerWidth <= 1024) setMobileSidebarOpen(false);
+  });
+  opsDrawerClose?.addEventListener("click", () => setDrawer(""));
+  opsRefreshBtn?.addEventListener("click", () => void loadOpsStatus());
   chatDiffBtn?.addEventListener("click", () => {
     const first = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean) || "dsh";
     openDiffForRole(first);
@@ -585,17 +1072,75 @@
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
+      if (projectModal && !projectModal.hidden) { event.preventDefault(); closeProjectModal(); return; }
       if (approvalModal && !approvalModal.hidden) { event.preventDefault(); closeApprovalModal(); return; }
-      if (activeDrawer) { event.preventDefault(); setDrawer(""); }
+      if (activeDrawer) { event.preventDefault(); setDrawer(""); return; }
+      if (shell.classList.contains("is-mobile-sidebar-open")) { event.preventDefault(); setMobileSidebarOpen(false); }
     }
   });
 
+  function syncPolicyUI() {
+    if (approvalTierSelect && approvalTier) {
+      approvalTierSelect.value = approvalTier;
+    }
+    if (policyPendingBadge) {
+      const showPending = Boolean(pendingPolicy && pendingPolicy.policy !== confirmedPolicy);
+      policyPendingBadge.hidden = !showPending;
+      if (showPending) {
+        policyPendingBadge.textContent = "待系统确认";
+        policyPendingBadge.title = `已请求切换为「${pendingPolicy.label}」，待桌面确认窗批准生效`;
+      }
+    }
+  }
+
   if (approvalTierSelect) {
     if (approvalTier) approvalTierSelect.value = approvalTier;
-    approvalTierSelect.addEventListener("change", () => {
-      approvalTier = approvalTierSelect.value;
+    approvalTierSelect.addEventListener("change", async () => {
+      const nextTier = normalizePolicyKey(approvalTierSelect.value);
+      if (!nextTier) return;
+      const previousTier = approvalTier || confirmedPolicy || "auto";
+      approvalTier = nextTier;
       try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
-      status.textContent = "已调整为：" + (tierLabels[approvalTier] || "常规自动 · 关键确认");
+
+      const res = await apiJson("/api/policy/request", {
+        method: "POST",
+        body: {
+          target_policy: nextTier,
+          requested_by: "workbench",
+          reason: "用户从工作台切换确认方式",
+        },
+      });
+
+      if (res.ok && res.data) {
+        const payload = res.data.request || res.data;
+        const applied = payload.applied === true;
+        const statusVal = payload.status;
+        const label = payload.target_label || tierLabels[nextTier] || nextTier;
+        if (!applied || statusVal === "pending_approval") {
+          setPendingPolicy({ policy: payload.target_policy || nextTier, label });
+          status.textContent = `已提交改档请求：${label}（待系统确认窗批准生效）`;
+          syncPolicyUI();
+          return;
+        }
+        setPendingPolicy(null);
+        confirmedPolicy = nextTier;
+        status.textContent = "已调整为：" + label;
+        syncPolicyUI();
+        return;
+      }
+
+      if (res.unavailable) {
+        setPendingPolicy(null);
+        status.textContent = `离线预览模式：已调整为「${tierLabels[nextTier]}」（仅本地生效）`;
+        syncPolicyUI();
+        return;
+      }
+
+      approvalTier = previousTier;
+      approvalTierSelect.value = previousTier;
+      try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
+      status.textContent = "切换确认方式请求未受理，已保留当前档位。";
+      syncPolicyUI();
     });
   }
 
@@ -709,11 +1254,17 @@
     cacheHitRatio: "缓存命中",
   };
 
+  function validQuotaRatio(val) {
+    return typeof val === "number" && Number.isFinite(val) && val >= 0 && val <= 1 ? val : null;
+  }
+
   function quotaMeters(value) {
     const list = node("div", "", "workbench-quota");
+    let reportedCount = 0;
     for (const [key, label] of Object.entries(quotaMetricLabels)) {
-      const ratio = value?.[key];
-      if (!Number.isFinite(ratio) || ratio < 0 || ratio > 1) continue;
+      const ratio = validQuotaRatio(value?.[key]);
+      if (ratio === null) continue;
+      reportedCount += 1;
       const percent = Math.round(ratio * 100) + "%";
       const row = node("div", "", "quota-metric");
       const bar = node("progress", "");
@@ -723,39 +1274,56 @@
       row.append(node("span", label), node("span", percent, "quota-value"), bar);
       list.append(row);
     }
-    if (list.childElementCount && value?.source === "estimate") {
+    if (!reportedCount) {
+      const row = node("div", "", "quota-metric");
+      row.append(node("span", "额度"), node("span", "未上报", "quota-value is-unreported"));
+      list.append(row);
+    } else if (value?.source === "estimate") {
       list.append(node("span", "估算", "workbench-session-meta"));
     }
-    return list.childElementCount ? list : null;
+    return list;
   }
 
   function avgMetricRatio(quotaMap, key) {
     const vals = [];
     for (const [role] of roles) {
-      const n = quotaMap?.[role]?.[key];
-      if (Number.isFinite(n) && n >= 0 && n <= 1) vals.push(n);
+      const n = validQuotaRatio(quotaMap?.[role]?.[key]);
+      if (n !== null) vals.push(n);
     }
     if (!vals.length) return null;
     return vals.reduce((a, b) => a + b, 0) / vals.length;
   }
 
+  async function refreshQuotasApi() {
+    const res = await apiJson("/api/quotas");
+    if (!res.ok || !res.data) return;
+    const raw = res.data.quotas || res.data.projected || res.data;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      liveQuotasOverride = raw;
+      if (activeView === "quota") renderQuotaDashboard();
+    }
+  }
+
   function renderQuotaDashboard() {
     const snapshot = window.SANYUAN_SAMPLE || {};
-    const live = window.SANYUAN_WINDOW_META?.stale !== true;
-    const quotaMap = live ? (snapshot.stardust?.quota || {}) : {};
-    if (quotaSyncNote) quotaSyncNote.textContent = live ? "实时同步" : "快照同步中";
+    const live = !isSnapshotStale();
+    const quotaMap = live ? (liveQuotasOverride || snapshot.stardust?.quota || {}) : (liveQuotasOverride || {});
+    if (quotaSyncNote) {
+      quotaSyncNote.textContent = live ? "实时同步" : "快照离线 · 未虚构数值";
+    }
 
     const reportedRoles = roles.filter(([r]) => {
       const q = quotaMap?.[r];
-      return q && Object.keys(quotaMetricLabels).some((k) => Number.isFinite(q[k]));
+      return q && Object.keys(quotaMetricLabels).some((k) => validQuotaRatio(q[k]) !== null);
     });
     const avgRemain = avgMetricRatio(quotaMap, "remainingRatio");
     const avgContext = avgMetricRatio(quotaMap, "contextRatio");
     const avgCache = avgMetricRatio(quotaMap, "cacheHitRatio");
     const anyLow = reportedRoles.some(([r]) => {
       const q = quotaMap[r];
-      return (Number.isFinite(q?.remainingRatio) && q.remainingRatio < 0.25)
-        || (Number.isFinite(q?.fiveHourRatio) && q.fiveHourRatio < 0.25);
+      const rem = validQuotaRatio(q?.remainingRatio);
+      const fh = validQuotaRatio(q?.fiveHourRatio);
+      return (rem !== null && rem < 0.25) || (fh !== null && fh < 0.25);
     });
 
     if (sidebarQuotaPill) {
@@ -773,12 +1341,12 @@
     const kpis = [
       {
         label: "平均剩余额度",
-        value: avgRemain !== null ? Math.round(avgRemain * 100) + "%" : "暂无",
+        value: avgRemain !== null ? Math.round(avgRemain * 100) + "%" : "—",
         tone: avgRemain !== null && avgRemain < 0.2 ? "is-low" : avgRemain !== null && avgRemain < 0.45 ? "is-warn" : "",
       },
       { label: "已上报成员", value: `${reportedRoles.length} / ${roles.length}`, tone: "" },
-      { label: "平均上下文占用", value: avgContext !== null ? Math.round(avgContext * 100) + "%" : "暂无", tone: "" },
-      { label: "平均缓存命中", value: avgCache !== null ? Math.round(avgCache * 100) + "%" : "暂无", tone: "" },
+      { label: "平均上下文占用", value: avgContext !== null ? Math.round(avgContext * 100) + "%" : "—", tone: "" },
+      { label: "平均缓存命中", value: avgCache !== null ? Math.round(avgCache * 100) + "%" : "—", tone: "" },
     ];
     quotaSummaryGrid.replaceChildren(...kpis.map((kpi) => {
       const card = node("div", "", "quota-kpi-card");
@@ -792,7 +1360,7 @@
     ];
     quotaCardsGrid.replaceChildren(...ordered.map(([roleId, roleName]) => {
       const q = quotaMap?.[roleId];
-      const hasData = q && Object.keys(quotaMetricLabels).some((k) => Number.isFinite(q[k]));
+      const hasData = q && Object.keys(quotaMetricLabels).some((k) => validQuotaRatio(q[k]) !== null);
       const card = node("article", "", "quota-agent-card");
 
       const head = node("div", "", "quota-agent-head");
@@ -803,44 +1371,95 @@
       const badges = node("div", "", "quota-agent-badges");
       if (hasData) {
         if (q.source === "estimate") badges.append(node("span", "估算", "kanban-chip is-muted"));
-        const rem = Number.isFinite(q.remainingRatio) ? q.remainingRatio : q.fiveHourRatio;
-        const statusInfo = !Number.isFinite(rem) ? ["已在线", "info"]
+        const rem = validQuotaRatio(q.remainingRatio) ?? validQuotaRatio(q.fiveHourRatio);
+        const statusInfo = rem === null ? ["已上报", "info"]
           : rem < 0.2 ? ["紧缺", "danger"]
           : rem < 0.5 ? ["偏低", "warn"]
           : ["充足", "ok"];
         badges.append(node("span", statusInfo[0], "kanban-chip is-" + statusInfo[1]));
       } else {
-        badges.append(node("span", "暂未上报", "kanban-chip is-muted"));
+        badges.append(node("span", "未上报", "kanban-chip is-muted"));
       }
       head.append(agentAvatar(roleId, "is-lg"), meta, badges);
       card.append(head);
 
-      if (!hasData) {
-        card.append(node("p", "暂未获取到本端实时额度数据", "quota-empty-note"));
-      } else {
-        const bars = node("div", "", "quota-bars");
-        for (const [key, label] of Object.entries(quotaMetricLabels)) {
-          const ratio = q[key];
-          if (!Number.isFinite(ratio) || ratio < 0 || ratio > 1) continue;
-          const pct = Math.round(ratio * 100);
-          const row = node("div", "", "quota-bar-row");
-          row.append(node("span", label), node("span", pct + "%", "quota-value"));
-          const track = node("div", "", "quota-bar-track");
-          const fill = node("div", "", "quota-bar-fill");
-          if (["remainingRatio", "fiveHourRatio", "weeklyRatio"].includes(key)) {
-            if (ratio < 0.2) fill.classList.add("is-low");
-            else if (ratio < 0.45) fill.classList.add("is-warn");
-            else fill.classList.add("is-ok");
-          }
-          fill.style.width = pct + "%";
-          track.append(fill);
-          row.append(track);
-          bars.append(row);
+      const bars = node("div", "", "quota-bars");
+      for (const [key, label] of Object.entries(quotaMetricLabels)) {
+        const ratio = validQuotaRatio(q?.[key]);
+        const row = node("div", "", "quota-bar-row");
+        if (ratio === null) {
+          row.append(node("span", label), node("span", hasData ? "—" : "未上报", "quota-value is-unreported"));
+          const track = node("div", "", "quota-bar-track is-unreported");
+          bars.append(row, track);
+          continue;
         }
-        card.append(bars);
+        const pct = Math.round(ratio * 100);
+        row.append(node("span", label), node("span", pct + "%", "quota-value"));
+        const track = node("div", "", "quota-bar-track");
+        const fill = node("div", "", "quota-bar-fill");
+        if (["remainingRatio", "fiveHourRatio", "weeklyRatio"].includes(key)) {
+          if (ratio < 0.2) fill.classList.add("is-low");
+          else if (ratio < 0.45) fill.classList.add("is-warn");
+          else fill.classList.add("is-ok");
+        }
+        fill.style.width = pct + "%";
+        track.append(fill);
+        row.append(track);
+        bars.append(row);
       }
+      card.append(bars);
       return card;
     }));
+  }
+
+  function renderPlanList(task, routingEv) {
+    const planList = node("div", "", "chat-plan-list");
+    const subtaskStatusMap = {
+      backlog: ["待开始", "is-backlog"],
+      queued: ["排队中", "is-backlog"],
+      pending: ["待批准", "is-backlog"],
+      executing: ["进行中", "is-executing"],
+      review: ["已完成", "is-review"],
+      done: ["已完成", "is-done"],
+    };
+    const planEntries = Object.entries(routingEv.draft?.plan || {});
+    for (const [roleId, desc] of planEntries) {
+      if (!desc) continue;
+      const roleName = humanRoleName(roleId);
+      const row = node("div", "", "chat-plan-item");
+      const stKey = routingEv.subtaskStates?.[roleId] || "backlog";
+      const [baseLabel, stCls] = subtaskStatusMap[stKey] || ["待开始", "is-backlog"];
+      const stLabel = stKey === "queued" && routingEv.queueLabel ? routingEv.queueLabel : baseLabel;
+
+      const rightWrap = node("div", "", "chat-plan-right");
+      rightWrap.style.display = "inline-flex";
+      rightWrap.style.alignItems = "center";
+      rightWrap.style.gap = "6px";
+      rightWrap.append(node("span", stLabel, "chat-plan-state " + stCls));
+
+      if (task?.kind !== "live") {
+        task.pinnedRoles = task.pinnedRoles || new Set();
+        const isPinned = task.pinnedRoles.has(roleId);
+        const pinBtn = node("button", isPinned ? "已锁定" : "锁定", "chat-plan-pin-btn" + (isPinned ? " is-pinned" : ""));
+        pinBtn.type = "button";
+        pinBtn.title = "多轮调整时保留该成员分工不被覆盖";
+        pinBtn.addEventListener("click", () => {
+          if (task.pinnedRoles.has(roleId)) task.pinnedRoles.delete(roleId);
+          else task.pinnedRoles.add(roleId);
+          renderTaskChatHistory(task);
+        });
+        rightWrap.append(pinBtn);
+      }
+
+      row.append(
+        agentAvatar(roleId, "is-sm"),
+        node("span", roleName, "chat-plan-who"),
+        node("span", desc, "chat-plan-desc"),
+        rightWrap,
+      );
+      planList.append(row);
+    }
+    return planList;
   }
 
   function renderTaskChatHistory(task) {
@@ -853,15 +1472,6 @@
     if (chatIntro) chatIntro.hidden = true;
     history.hidden = false;
 
-    const subtaskStatusMap = {
-      backlog: ["待开始", "is-backlog"],
-      queued: ["排队中", "is-backlog"],
-      pending: ["待批准", "is-backlog"],
-      executing: ["进行中", "is-executing"],
-      review: ["已完成", "is-review"],
-      done: ["已完成", "is-done"],
-    };
-
     for (let idx = 0; idx < task.events.length; idx += 1) {
       const ev = task.events[idx];
       if (ev.kind === "user") {
@@ -869,7 +1479,6 @@
         li.append(node("p", ev.text, "chat-user-bubble"));
         history.append(li);
       } else if (ev.kind === "lead-thinking") {
-        // Pair immediately-following routing event into one unified Lead Agent message.
         const nextEv = task.events[idx + 1]?.kind === "routing" ? task.events[++idx] : null;
         const li = node("li", "", "chat-msg is-lead");
         li.append(agentAvatar("lead", "is-md"));
@@ -890,23 +1499,7 @@
 
         if (nextEv) {
           body.append(node("p", `我把「${nextEv.draft.title}」拆给下面几位成员同步推进：`, "chat-text"));
-          const planList = node("div", "", "chat-plan-list");
-          for (const [roleId, roleName] of roles) {
-            const desc = nextEv.draft.plan?.[roleId];
-            if (!desc) continue;
-            const row = node("div", "", "chat-plan-item");
-            const stKey = nextEv.subtaskStates?.[roleId] || "backlog";
-            const [baseLabel, stCls] = subtaskStatusMap[stKey] || ["待开始", "is-backlog"];
-            const stLabel = stKey === "queued" && nextEv.queueLabel ? nextEv.queueLabel : baseLabel;
-            row.append(
-              agentAvatar(roleId, "is-sm"),
-              node("span", roleName, "chat-plan-who"),
-              node("span", desc, "chat-plan-desc"),
-              node("span", stLabel, "chat-plan-state " + stCls),
-            );
-            planList.append(row);
-          }
-          body.append(planList);
+          body.append(renderPlanList(task, nextEv));
           if (nextEv.state === "strict-wait") {
             const actWrap = node("div", "", "chat-msg-actions");
             const startBtn = node("button", "确认并开始", "chat-link-btn is-pill");
@@ -925,23 +1518,7 @@
         const head = node("div", "", "chat-msg-head");
         head.append(node("strong", "主控"));
         body.append(head, node("p", `我把「${ev.draft.title}」拆给下面几位成员同步推进：`, "chat-text"));
-        const planList = node("div", "", "chat-plan-list");
-        for (const [roleId, roleName] of roles) {
-          const desc = ev.draft.plan?.[roleId];
-          if (!desc) continue;
-          const row = node("div", "", "chat-plan-item");
-          const stKey = ev.subtaskStates?.[roleId] || "backlog";
-          const [baseLabel, stCls] = subtaskStatusMap[stKey] || ["待开始", "is-backlog"];
-          const stLabel = stKey === "queued" && ev.queueLabel ? ev.queueLabel : baseLabel;
-          row.append(
-            agentAvatar(roleId, "is-sm"),
-            node("span", roleName, "chat-plan-who"),
-            node("span", desc, "chat-plan-desc"),
-            node("span", stLabel, "chat-plan-state " + stCls),
-          );
-          planList.append(row);
-        }
-        body.append(planList);
+        body.append(renderPlanList(task, ev));
         li.append(body);
         history.append(li);
       } else if (ev.kind === "worker-report") {
@@ -955,7 +1532,7 @@
         body.append(head, node("p", ev.summaryText, "chat-text"));
         if (ev.canDiff && shownTask) {
           const acts = node("div", "", "chat-msg-actions");
-          const diffBtn = node("button", "查看改动 →", "chat-link-btn");
+          const diffBtn = node("button", "看改动 →", "chat-link-btn");
           diffBtn.type = "button";
           diffBtn.addEventListener("click", () => openDiffForRole(ev.roleId));
           acts.append(diffBtn);
@@ -968,7 +1545,8 @@
         li.append(agentAvatar("lead", "is-md"));
         const body = node("div", "", "chat-msg-body");
         const head = node("div", "", "chat-msg-head");
-        head.append(node("strong", "主控"), node("span", "待你确认", "chat-msg-status-dot"));
+        const statusText = ev.actionKind === "blocker" ? "存在阻断项" : "待你确认";
+        head.append(node("strong", "主控"), node("span", statusText, "chat-msg-status-dot"));
         body.append(head, node("p", ev.text, "chat-text"));
         const acts = node("div", "", "chat-msg-actions");
         if (shownTask) {
@@ -977,7 +1555,12 @@
           diffBtn.addEventListener("click", () => openDiffForRole("dsh"));
           acts.append(diffBtn);
         }
-        if (ev.actionKind === "confirm") {
+        if (ev.actionKind === "blocker") {
+          const revBtn = node("button", "查看审查详情", "chat-link-btn is-warn-pill");
+          revBtn.type = "button";
+          revBtn.addEventListener("click", () => setDrawer("review"));
+          acts.append(revBtn);
+        } else if (ev.actionKind === "confirm") {
           const confirmBtn = node("button", "去确认", "chat-link-btn is-warn-pill");
           confirmBtn.type = "button";
           confirmBtn.addEventListener("click", () => openApprovalModal("high-il-pending", null, task));
@@ -996,10 +1579,13 @@
     const draft = task?.draft || { title: "", scope: "", plan: {} };
     const work = roles.filter(([role]) => draft.plan?.[role])
       .map(([role, name]) => name + " · " + draft.plan[role]).join("\n");
+    const policyText = pendingPolicy
+      ? `${tierLabels[confirmedPolicy || "auto"]}（待系统确认切换为：${pendingPolicy.label}）`
+      : (tierLabels[approvalTier || "auto"] || "常规自动 · 关键确认");
     preview.textContent = [
       "目标\n" + (draft.title || task?.title || "暂无"),
       "分工\n" + (work || "由主协调自动安排"),
-      "确认方式\n" + (tierLabels[approvalTier || "auto"] || "常规自动 · 关键确认"),
+      "确认方式\n" + policyText,
     ].join("\n\n");
   }
 
@@ -1047,7 +1633,7 @@
     container.append(empty);
   }
 
-  function buildKanbanCard({ cardId, title: cardTitle, roleId, avatarChar, statusKey, chips, meta, actionLabel, onAction }) {
+  function buildKanbanCard({ cardId, title: cardTitle, roleId, statusKey, chips, meta, actionLabel, onAction }) {
     const card = node("article", "", "kanban-card");
     card.dataset.cardId = cardId;
     card.dataset.role = roleId;
@@ -1092,7 +1678,7 @@
 
   function renderKanban() {
     const snapshot = window.SANYUAN_SAMPLE || {};
-    const stardust = window.SANYUAN_WINDOW_META?.stale !== true ? snapshot.stardust : null;
+    const stardust = !isSnapshotStale() ? snapshot.stardust : null;
     const activeTask = findActiveTask();
 
     const backlogCards = [];
@@ -1108,11 +1694,11 @@
         if (originFilter !== "all" && originFilter !== originType) continue;
 
         const roleName = humanRoleName(roleId, agent.name);
-        const avatarChar = roles.find(([r]) => r === roleId)?.[2] || roleName[0] || "A";
         const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
-        const col = mapAgentColumn(agent, receipts);
-        const st = receipts.some((r) => r?.kind === "returned") ? "returned" : (agent.activity?.state || "pending");
-        const [stText, stTone] = activityLabels[st] || [st || "待开始", "pending"];
+        const liveOverride = activeTask.cards?.[roleId];
+        const col = liveOverride?.col || mapAgentColumn(agent, receipts);
+        const st = liveOverride?.statusKey || (receipts.some((r) => r?.kind === "returned") ? "returned" : (agent.activity?.state || "pending"));
+        const [stText, stTone] = activityLabels[st] || [liveOverride?.statusText || st || "待开始", "pending"];
         const runtime = stardust?.sessions?.[roleId];
 
         const chips = [
@@ -1128,7 +1714,6 @@
           cardId: "live-" + roleId,
           title: deliverable,
           roleId,
-          avatarChar,
           statusKey: st,
           chips,
           meta: roleName,
@@ -1146,7 +1731,6 @@
           cardId: "live-approval-gate",
           title: "本次推进需要你确认后继续放行",
           roleId: "codex",
-          avatarChar: "!",
           statusKey: "needs-verification",
           chips: [["等待你确认", "warn"]],
           meta: "主协调提醒",
@@ -1161,7 +1745,6 @@
         const [originLabel, originIcon, originType] = hostOrigins[roleId] || ["桌面", "icon-monitor", "desktop"];
         if (originFilter !== "all" && originFilter !== originType) continue;
         const roleName = humanRoleName(roleId);
-        const avatarChar = roles.find(([r]) => r === roleId)?.[2] || roleName[0] || "A";
         const cardState = activeTask.cards?.[roleId];
         const col = cardState?.col || "backlog";
         const statusKey = cardState?.statusKey || (activeTask.status === "approval" ? "needs-verification" : "pending");
@@ -1177,7 +1760,6 @@
           cardId: activeTask.id + "-" + roleId,
           title: taskText,
           roleId,
-          avatarChar,
           statusKey,
           chips,
           meta: roleName,
@@ -1191,6 +1773,19 @@
         else if (col === "review") reviewCards.push(card);
         else backlogCards.push(card);
       }
+    }
+
+    if (latestReviewResult?.blocksRelease) {
+      reviewCards.unshift(buildKanbanCard({
+        cardId: "review-blocker-card",
+        title: "独立审查发现阻断项，已阻止静默放行",
+        roleId: "codex",
+        statusKey: "blocked",
+        chips: [["阻断放行", "danger"]],
+        meta: "独立审查",
+        actionLabel: "看详情",
+        onAction: () => setDrawer("review"),
+      }));
     }
 
     const prevRects = measureCardRects();
@@ -1219,13 +1814,14 @@
     updatePreview();
     syncNewCopyButton();
     syncApprovalAlert();
+    syncPolicyUI();
   }
 
   function syncApprovalAlert() {
     if (!approvalAlertBtn) return;
     const task = findActiveTask();
     const snapshot = window.SANYUAN_SAMPLE || {};
-    const live = window.SANYUAN_WINDOW_META?.stale !== true;
+    const live = !isSnapshotStale();
     const pending = (live ? queueCounts?.pending : 0) || 0;
     const waitingLive = task?.kind === "live" && (pending > 0 || (live && snapshot.stardust?.notification === "pending_approval"));
     const waitingDemoApproval = task?.status === "approval" && Boolean(task.draft);
@@ -1240,6 +1836,7 @@
     approvalModal.classList.remove("is-open");
     approvalModalFeedback.hidden = true;
     approvalModalFeedback.textContent = "";
+    approvalModalFeedback.className = "approval-modal-feedback";
     const finish = () => { if (!approvalModal.classList.contains("is-open")) approvalModal.hidden = true; };
     if (reducedMotion.matches) finish();
     else window.setTimeout(finish, 180);
@@ -1266,6 +1863,7 @@
     modalMode = mode;
     approvalModalFeedback.hidden = true;
     approvalModalFeedback.textContent = "";
+    approvalModalFeedback.className = "approval-modal-feedback";
 
     const snapshot = window.SANYUAN_SAMPLE || {};
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
@@ -1335,8 +1933,27 @@
       await submitDraft(targetDraft, false, targetTask);
       return;
     }
-    approvalModalFeedback.textContent = "请切换到桌面的 Team up 确认窗，点击「批准」即可继续。";
+
+    approvalModalConfirm.disabled = true;
+    const res = await apiJson("/api/approval/focus", {
+      method: "POST",
+      body: { title: "Team up · 人工确认" },
+      timeoutMs: 5000,
+    });
+    approvalModalConfirm.disabled = false;
+
+    if (res.ok && res.data?.ok === true) {
+      approvalModalFeedback.textContent = "已为你切到桌面的「Team up · 人工确认」确认窗，点击「批准」即可继续。";
+      approvalModalFeedback.className = "approval-modal-feedback";
+      approvalModalFeedback.hidden = false;
+      return;
+    }
+
+    const hint = res.data?.hint || "请手动切换到桌面的「Team up · 人工确认」系统确认窗完成批准。";
+    approvalModalFeedback.textContent = hint;
+    approvalModalFeedback.className = "approval-modal-feedback is-warn";
     approvalModalFeedback.hidden = false;
+    showToast(hint, "warn");
   });
 
   function renderPauseBanner() {
@@ -1355,9 +1972,47 @@
     pauseBanner.hidden = false;
   }
 
+  function renderConnectionBanner() {
+    const meta = window.SANYUAN_WINDOW_META || {};
+    const stale = isSnapshotStale();
+    if (sseStatusPill) {
+      if (eventsMode === "sse") {
+        sseStatusPill.textContent = "实时流";
+        sseStatusPill.className = "sse-status-pill is-live";
+        sseStatusPill.hidden = false;
+      } else if (eventsMode === "polling") {
+        sseStatusPill.textContent = "轮询补齐";
+        sseStatusPill.className = "sse-status-pill is-polling";
+        sseStatusPill.hidden = false;
+      } else if (stale) {
+        sseStatusPill.textContent = "快照离线";
+        sseStatusPill.className = "sse-status-pill is-offline";
+        sseStatusPill.hidden = false;
+      } else {
+        sseStatusPill.hidden = true;
+      }
+    }
+    if (!connBanner) return;
+    if (stale) {
+      const lastAt = meta.lastSuccessAt ? `（最后快照 ${meta.lastSuccessAt}）` : "";
+      connBanner.replaceChildren(svgIcon("icon-alert-triangle"), node("span", `协调器连接暂时中断${lastAt}，已保留最近快照并继续尝试重连。`));
+      connBanner.className = "v4-conn-banner is-warn";
+      connBanner.hidden = false;
+      return;
+    }
+    if (eventsMode === "polling") {
+      connBanner.replaceChildren(svgIcon("icon-clock"), node("span", "实时推送暂不可用，已自动切换轮询补齐群聊进展。"));
+      connBanner.className = "v4-conn-banner is-warn";
+      connBanner.hidden = false;
+      return;
+    }
+    connBanner.replaceChildren();
+    connBanner.hidden = true;
+  }
+
   function updateSessions(loaded = true) {
     const snapshot = window.SANYUAN_SAMPLE || {};
-    const live = loaded && window.SANYUAN_WINDOW_META?.stale !== true;
+    const live = loaded && !isSnapshotStale();
     const rawPause = snapshot.task?.pause;
     if (live) {
       if (rawPause && rawPause.pauseActive === true) {
@@ -1371,6 +2026,8 @@
       activePause = rawPause;
     }
     renderPauseBanner();
+    renderConnectionBanner();
+
     const stardust = live ? snapshot.stardust : null;
     const notice = stateBadge(notificationStates, stardust?.notification);
     if (notification.textContent !== (notice?.textContent || "")) {
@@ -1379,12 +2036,21 @@
     notification.hidden = !notice;
     noticeAudit.textContent = notice?.textContent || "暂无提醒";
 
-    if (!approvalTier && typeof snapshot.approvalPolicy === "string") {
-      approvalTier = ["strict", "auto", "turbo"].includes(snapshot.approvalPolicy) ? snapshot.approvalPolicy : "auto";
-      if (approvalTierSelect) approvalTierSelect.value = approvalTier;
+    const snapPolicy = normalizePolicyKey(snapshot.approvalPolicy);
+    if (snapPolicy) {
+      confirmedPolicy = snapPolicy;
+      if (pendingPolicy && pendingPolicy.policy === snapPolicy) {
+        setPendingPolicy(null);
+        approvalTier = snapPolicy;
+        try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
+        showToast("确认方式已生效：" + (tierLabels[snapPolicy] || snapPolicy), "ok");
+      } else if (!approvalTier) {
+        approvalTier = snapPolicy;
+      }
     } else if (!approvalTier) {
       approvalTier = "auto";
     }
+    syncPolicyUI();
 
     const counts = live ? snapshot.taskQueue : null;
     queueCounts = live ? {
@@ -1399,6 +2065,7 @@
 
     const saved = Array.isArray(snapshot.bindingSessions) ? snapshot.bindingSessions : [];
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
+    const quotaMap = liveQuotasOverride || stardust?.quota || {};
     let verifiedCount = 0;
     for (const [role] of roles) {
       const binding = saved.find((item) => item.id === role);
@@ -1419,7 +2086,7 @@
       const runtime = stardust?.sessions?.[role];
       const sleepBadge = stateBadge(sleepStates, runtime?.sleep);
       if (sleepBadge) details.append(sleepBadge);
-      const meters = quotaMeters(stardust?.quota?.[role]);
+      const meters = quotaMeters(quotaMap?.[role]);
       if (meters) details.append(meters);
     }
     if (railSessionsBadge) {
@@ -1440,9 +2107,28 @@
     }
   }
 
+  function renderRedactedText(parent, text) {
+    const raw = typeof text === "string" ? text : "";
+    if (!raw) return;
+    const tokenRe = /(\[SECRET_REDACTED\]|\[REDACTED_HEX\]|\[REDACTED\]|\[redacted\])/g;
+    let lastIndex = 0;
+    let match;
+    while ((match = tokenRe.exec(raw)) !== null) {
+      if (match.index > lastIndex) {
+        parent.append(document.createTextNode(raw.slice(lastIndex, match.index)));
+      }
+      parent.append(node("span", match[0], "diff-redacted-pill"));
+      lastIndex = match.index + match[0].length;
+    }
+    if (lastIndex < raw.length) {
+      parent.append(document.createTextNode(raw.slice(lastIndex)));
+    }
+  }
+
   function clearDiff() {
     diffSequence += 1;
     diffFiles = [];
+    diffTruncated = false;
     diffResults.replaceChildren();
     diffStatus.textContent = "";
     diffLoad.disabled = !shownTask || !diffRole.value;
@@ -1453,8 +2139,9 @@
   function diffSide(lineNumber, content, tone) {
     const present = Number.isInteger(lineNumber) && lineNumber > 0;
     const cell = node("span", "", "diff-side " + (present ? tone : "diff-empty"));
-    cell.append(node("span", present ? String(lineNumber) : "", "diff-line-number"),
-      node("code", present && typeof content === "string" ? content : ""));
+    const codeEl = document.createElement("code");
+    if (present && typeof content === "string") renderRedactedText(codeEl, content);
+    cell.append(node("span", present ? String(lineNumber) : "", "diff-line-number"), codeEl);
     return cell;
   }
 
@@ -1479,18 +2166,23 @@
   }
 
   function renderUnifiedDiff(file) {
+    const patchText = typeof file.unified === "string" && file.unified ? file.unified : (file.diff || "");
     const table = node("div", "", "diff-table diff-unified");
     table.setAttribute("aria-label", file.path + " 改动对比");
     const header = node("div", "", "diff-row diff-header");
     header.append(node("span", "旧"), node("span", "新"), node("span", "变更"));
     table.append(header);
-    for (const row of parseDiffLines(file.diff)) {
+    for (const row of parseDiffLines(patchText)) {
       const line = node("div", "", `diff-row is-${row.kind}`);
-      if (["hunk", "note"].includes(row.kind)) line.append(node("code", row.text));
-      else {
+      const codeEl = document.createElement("code");
+      if (["hunk", "note"].includes(row.kind)) {
+        renderRedactedText(codeEl, row.text);
+        line.append(codeEl);
+      } else {
         const prefix = row.kind === "added" ? "+" : row.kind === "removed" ? "-" : "";
+        renderRedactedText(codeEl, prefix + row.text);
         line.append(node("span", row.oldNumber ?? "", "diff-line-number"),
-          node("span", row.newNumber ?? "", "diff-line-number"), node("code", prefix + row.text));
+          node("span", row.newNumber ?? "", "diff-line-number"), codeEl);
       }
       table.append(line);
     }
@@ -1507,7 +2199,13 @@
       const state = { added: "新增", modified: "修改", deleted: "删除" }[file.status];
       entry.dataset.path = file.path;
       entry.open = open.has(file.path) || diffFiles.length === 1;
-      entry.append(node("summary", (state ? state + " · " : "") + file.path));
+      const sum = document.createElement("summary");
+      renderRedactedText(sum, (state ? state + " · " : "") + file.path);
+      entry.append(sum);
+      const patchText = typeof file.unified === "string" && file.unified ? file.unified : (file.diff || "");
+      if (file.truncated === true) {
+        entry.append(node("p", "该文件内容较大或含未闭合敏感结构，已按安全策略截断。", "diff-truncated-note"));
+      }
       if (file.content === "omitted") {
         entry.append(node("p", "暂无法预览此文件内容。"));
       } else if (diffMode === "split" && Array.isArray(file.rows) && file.rows.length) {
@@ -1523,7 +2221,7 @@
           compared.append(pair);
         }
         entry.append(compared);
-      } else if (file.diff) {
+      } else if (patchText) {
         const scroll = node("div", "", "diff-compare");
         scroll.append(renderUnifiedDiff(file));
         entry.append(scroll);
@@ -1564,8 +2262,12 @@
   }
 
   function openDiffForRole(roleId) {
-    if (diffRole.querySelector(`option[value="${roleId}"]`)) {
-      diffRole.value = roleId;
+    const safeRole = typeof roleId === "string" ? roleId : "";
+    const escapedRole = typeof window.CSS?.escape === "function"
+      ? window.CSS.escape(safeRole)
+      : safeRole.replace(/["\\]/g, "\\$&");
+    if (safeRole && diffRole.querySelector(`option[value="${escapedRole}"]`)) {
+      diffRole.value = safeRole;
     } else if (diffRole.options.length) {
       diffRole.value = diffRole.options[0].value;
     }
@@ -1583,16 +2285,26 @@
     diffLoad.disabled = true;
     diffStatus.textContent = "正在读取改动…";
     try {
-      const query = new URLSearchParams({ task_ref: taskRef, role });
-      const response = await fetch("/api/diff?" + query, { cache: "no-store", signal: AbortSignal.timeout(8000) });
+      const readableQuery = new URLSearchParams({ task_ref: taskRef, role, mode: "readable" });
+      let response = await fetch("/api/diff?" + readableQuery, { cache: "no-store", signal: AbortSignal.timeout(8000) });
       if (sequence !== diffSequence) return;
+      if (response.status === 400) {
+        const legacyQuery = new URLSearchParams({ task_ref: taskRef, role });
+        response = await fetch("/api/diff?" + legacyQuery, { cache: "no-store", signal: AbortSignal.timeout(8000) });
+        if (sequence !== diffSequence) return;
+      }
       if (response.status === 404) { diffStatus.textContent = "暂无已保存改动。"; return; }
       const value = await response.json();
       if (sequence !== diffSequence) return;
       if (!response.ok || value.ok !== true || value.taskRef !== taskRef || value.role !== role || !Array.isArray(value.files)) {
         throw new Error("diff unavailable");
       }
-      diffStatus.textContent = value.files.length ? "已加载改动预览" : "暂无改动文件。";
+      diffTruncated = Boolean(value.truncated);
+      diffStatus.textContent = !value.files.length
+        ? "暂无改动文件。"
+        : diffTruncated
+          ? "已加载安全预览（部分大文件或敏感结构已截断）"
+          : "已加载改动预览";
       diffFiles = value.files.filter((file) => typeof file?.path === "string");
       renderDiff();
     } catch (_) {
@@ -1601,6 +2313,176 @@
       if (sequence === diffSequence) diffLoad.disabled = false;
     }
   });
+
+  function renderReviewResults() {
+    if (!reviewResults || !reviewBlockerBanner) return;
+    const res = latestReviewResult;
+    if (!res) {
+      reviewBlockerBanner.replaceChildren();
+      reviewBlockerBanner.hidden = true;
+      reviewResults.replaceChildren();
+      return;
+    }
+
+    if (res.blocksRelease || res.verdict === "blocker") {
+      const head = node("div", "", "review-blocker-head");
+      head.append(svgIcon("icon-shield-alert"), node("span", "发现阻断项，已阻止静默放行"));
+      const msg = node("p", res.summary || "请先处理下方阻断问题，或到系统确认窗人工复核。");
+      reviewBlockerBanner.replaceChildren(head, msg);
+      reviewBlockerBanner.hidden = false;
+    } else {
+      reviewBlockerBanner.replaceChildren();
+      reviewBlockerBanner.hidden = true;
+    }
+
+    const card = node("div", "", "review-summary-card");
+    const head = node("div", "", "review-summary-head");
+    const [verdictText, verdictCls] = reviewVerdictLabels[res.verdict] || ["待核", "is-concern"];
+    head.append(
+      node("strong", res.mode === "advisor" ? "单端顾问审查" : "多视角委员会审查"),
+      node("span", verdictText, "review-verdict-badge " + verdictCls),
+    );
+    card.append(head);
+    if (res.summary) card.append(node("p", res.summary));
+
+    const findings = Array.isArray(res.findings) ? res.findings : [];
+    if (findings.length) {
+      const flist = node("div", "", "review-finding-list");
+      for (const f of findings) {
+        const sev = f.severity === "blocker" ? "blocker" : f.severity === "concern" ? "concern" : "info";
+        const item = node("div", "", `review-finding-item is-${sev}`);
+        item.append(
+          node("span", `${humanRoleName(f.role || "")} · ${f.lens || "review"} · ${sev}`, "review-finding-meta"),
+          node("span", f.summary || ""),
+        );
+        flist.append(item);
+      }
+      card.append(flist);
+    }
+
+    const reviewers = Array.isArray(res.reviewers) ? res.reviewers : [];
+    if (reviewers.length) {
+      const rlist = node("div", "", "review-reviewer-grid");
+      for (const r of reviewers) {
+        const row = node("div", "", "review-reviewer-row");
+        const stText = r.status === "completed" ? (reviewVerdictLabels[r.verdict]?.[0] || r.verdict)
+          : r.status === "timed_out" ? "超时"
+          : r.status === "error" ? "异常" : "无效输出";
+        row.append(node("span", `${humanRoleName(r.role)}（${r.lens || "review"}）`), node("span", stText));
+        rlist.append(row);
+      }
+      card.append(rlist);
+    }
+
+    reviewResults.replaceChildren(card);
+  }
+
+  reviewRunBtn?.addEventListener("click", async () => {
+    const task = findActiveTask();
+    const taskRef = resolveTaskRef(task) || shownTask;
+    const mode = reviewModeSelect?.value || "committee";
+    reviewRunBtn.disabled = true;
+    if (reviewStatus) reviewStatus.textContent = "正在发起只读独立审查…";
+    const res = await apiJson("/api/reviews/run", {
+      method: "POST",
+      body: { task_ref: taskRef || undefined, project_id: activeProjectId, mode },
+      timeoutMs: 12000,
+    });
+    reviewRunBtn.disabled = false;
+
+    if (res.ok && res.data && (res.data.verdict || res.data.review?.verdict)) {
+      const payload = res.data.review || res.data;
+      latestReviewResult = payload;
+      if (reviewStatus) reviewStatus.textContent = "独立审查已完成";
+      renderReviewResults();
+      renderKanban();
+      return;
+    }
+
+    if (res.unavailable) {
+      if (reviewStatus) reviewStatus.textContent = "独立审查接口暂未启用或当前为离线预览模式。";
+      return;
+    }
+    if (reviewStatus) reviewStatus.textContent = "独立审查未能完成，请稍后重试。";
+  });
+
+  function renderOpsCard(card) {
+    if (!opsStatusCard) return;
+    if (!card || typeof card !== "object") {
+      opsStatusCard.replaceChildren();
+      return;
+    }
+    const overview = node("div", "", "ops-overview");
+    const head = node("div", "", "ops-overview-head");
+    const [ovLabel, ovCls] = opsOverallLabels[card.overallStatus] || [card.overallStatus || "未知", "is-action_required"];
+    head.append(node("strong", card.servicesOk ? "核心服务在线" : "服务异常"), node("span", ovLabel, "ops-overall-badge " + ovCls));
+    overview.append(head);
+    if (card.deploymentId) overview.append(node("span", `部署标识：${card.deploymentId}`, "ops-meta-row"));
+    if (card.recommendedAction && card.recommendedAction !== "none") {
+      overview.append(node("span", `建议：${card.recommendedAction}`, "ops-host-action"));
+    }
+
+    const hostList = node("div", "", "ops-host-list");
+    const hostsMap = card.hosts && typeof card.hosts === "object" ? card.hosts : {};
+    for (const [roleId, roleName] of roles) {
+      const info = hostsMap[roleId];
+      if (!info) continue;
+      const [hLabel, hTone] = opsHostLabels[info.status] || [info.status || "未知", "muted"];
+      const row = node("div", "", "ops-host-row");
+      const hHead = node("div", "", "ops-host-head");
+      hHead.append(node("strong", roleName), node("span", hLabel, "kanban-chip is-" + hTone));
+      row.append(hHead);
+      if (info.reason) row.append(node("span", info.reason, "ops-host-reason"));
+      if (info.suggestedAction && info.suggestedAction !== "none") {
+        row.append(node("span", info.suggestedAction, "ops-host-action"));
+      }
+      hostList.append(row);
+    }
+
+    const blocks = [overview, hostList];
+    if (Array.isArray(card.lockHolders) && card.lockHolders.length) {
+      const lockList = node("div", "", "ops-lock-list");
+      lockList.append(node("strong", `占用锁进程（${card.lockHolders.length}）`));
+      for (const lk of card.lockHolders) {
+        const item = node("div", "", "ops-lock-item");
+        item.append(
+          node("strong", `${lk.component || "process"} · PID ${lk.pid ?? "?"}`),
+          node("span", lk.commandLineRedacted || lk.name || "", "ops-host-reason"),
+        );
+        lockList.append(item);
+      }
+      blocks.push(lockList);
+    }
+
+    opsStatusCard.replaceChildren(...blocks);
+    if (sidebarOpsPill) {
+      sidebarOpsPill.textContent = ovLabel;
+      sidebarOpsPill.className = "sidebar-ops-pill " + (card.overallStatus === "healthy" ? "is-healthy"
+        : card.overallStatus === "action_required" ? "is-warn" : "is-danger");
+      sidebarOpsPill.hidden = false;
+    }
+  }
+
+  async function loadOpsStatus() {
+    if (opsStatusMsg) opsStatusMsg.textContent = "正在读取六端只读自检状态…";
+    if (opsRefreshBtn) opsRefreshBtn.disabled = true;
+    const res = await apiJson("/api/ops/status");
+    if (opsRefreshBtn) opsRefreshBtn.disabled = false;
+
+    const card = res.data?.statusCard || res.data?.card || res.data;
+    if (res.ok && card && card.hosts) {
+      latestOpsCard = card;
+      if (opsStatusMsg) opsStatusMsg.textContent = "已更新只读运行状态（敏感字段已脱敏）";
+      renderOpsCard(latestOpsCard);
+      return;
+    }
+
+    if (res.unavailable) {
+      if (opsStatusMsg) opsStatusMsg.textContent = "当前模式未连接运维自检接口（仅在线联调/生产环境可用）。";
+      return;
+    }
+    if (opsStatusMsg) opsStatusMsg.textContent = "暂无法获取运行状态。";
+  }
 
   function buildLeadReasoning(userText, plan) {
     const parts = Object.entries(plan || {}).map(([roleId, desc]) => {
@@ -1627,7 +2509,7 @@
         if (typeof text === "string" && text.trim()) plan[roleId] = cleanText(text, text.trim());
       }
     }
-    plan.codex = "汇总各方产出并做最终核验";
+    if (!plan.codex) plan.codex = "汇总各方产出并做最终核验";
     if (Object.keys(plan).filter((r) => r !== "codex").length > 0) return plan;
 
     const q = String(userText || "");
@@ -1735,8 +2617,37 @@
     if (!rawText) { message.focus(); return; }
 
     let targetTask = findActiveTask();
-    if (!targetTask || targetTask.kind === "live") {
-      // Sending a new objective from a live task opens an isolated task session so projects/tasks never mix.
+    const liveTaskRef = (targetTask?.kind === "live" || targetTask?.liveTaskId)
+      ? resolveTaskRef(targetTask)
+      : "";
+    if ((targetTask?.kind === "live" || targetTask?.liveTaskId) && liveTaskRef) {
+      const followupRes = await apiJson(`/api/tasks/${encodeURIComponent(liveTaskRef)}/messages`, {
+        method: "POST",
+        body: {
+          project_id: activeProjectId,
+          sender_role: "user",
+          msg_kind: "user_followup",
+          body: rawText,
+        },
+      });
+      if (followupRes.ok) {
+        message.value = "";
+        const saved = followupRes.data?.message || followupRes.data;
+        if (!saved || !ingestChatRecord(targetTask, saved)) {
+          targetTask.events.push({ kind: "user", text: rawText });
+        }
+        status.textContent = "已发送补充指令到当前任务";
+        renderActiveWorkspace();
+        return;
+      }
+      if (!followupRes.unavailable) {
+        status.textContent = "补充指令发送失败，请稍后重试。";
+        return;
+      }
+      // If /api/tasks/<ref>/messages is not wired yet, start an isolated draft task as before.
+      createTaskInProject(activeProjectId);
+      targetTask = findActiveTask();
+    } else if (!targetTask) {
       createTaskInProject(activeProjectId);
       targetTask = findActiveTask();
     }
@@ -1753,23 +2664,73 @@
 
     suggesting = true;
     draftControls();
-    status.textContent = "正在整理分工安排…";
+    status.textContent = "主控正在思考拆单…";
 
     let composed = null;
-    try {
-      const response = await requestSuggestion(context, rawText);
-      if (response.ok) {
-        const value = await response.json();
-        if (value.ok === true && typeof value.title === "string") {
-          composed = {
-            title: cleanText(value.title, rawText.split(/[\n。！？!?]/)[0].trim().slice(0, 40)),
-            scope: (value.scope || rawText).trim(),
-            plan: autoRoutePlan(rawText, value.plan),
-          };
+    let thinkingSteps = null;
+    let plannerHeadline = "";
+
+    const leadRes = await apiJson("/api/lead/plan", {
+      method: "POST",
+      body: {
+        prompt: rawText,
+        project_id: activeProjectId,
+        previous_plan: targetTask.leadPlan || undefined,
+        pinned_roles: [...(targetTask.pinnedRoles || [])],
+        messages: context,
+      },
+      timeoutMs: 10000,
+    });
+
+    const lp = leadRes.data?.plan && Array.isArray(leadRes.data.plan.subtasks)
+      ? leadRes.data.plan
+      : (leadRes.data && Array.isArray(leadRes.data.subtasks) ? leadRes.data : null);
+    if (leadRes.ok && lp) {
+      targetTask.leadPlan = lp;
+      if (Array.isArray(leadRes.data?.events)) {
+        for (const ev of leadRes.data.events) {
+          if (ev?.id) seenChatEventIds.add(`${targetTask.id}::${ev.id}`);
+          if (Number.isInteger(ev?.seq) && ev.seq > lastEventSeq) lastEventSeq = ev.seq;
         }
       }
-    } catch (_) {
-      // Fallback cleanly when chat endpoint is offline.
+      const planMap = {};
+      const quotaNotes = [];
+      for (const sub of lp.subtasks) {
+        if (!sub?.role || !sub?.deliverable) continue;
+        planMap[sub.role] = sub.deliverable;
+        if (sub.quotaNote) {
+          quotaNotes.push(`${humanRoleName(sub.role)}：${sub.quotaNote}`);
+        }
+      }
+      composed = {
+        title: cleanText(lp.title, rawText.split(/[\n。！？!?]/)[0].trim().slice(0, 40)),
+        scope: String(lp.scope || rawText).trim(),
+        plan: autoRoutePlan(rawText, planMap),
+      };
+      thinkingSteps = [
+        lp.thinkingSummary || `主控（${lp.plannerUsed || "lead"}）已完成拆单`,
+        ...(Array.isArray(lp.warnings) ? lp.warnings : []),
+        ...quotaNotes,
+      ].filter(Boolean);
+      plannerHeadline = `主控已拆解需求并路由至 ${Object.keys(composed.plan).length} 位成员`;
+    }
+
+    if (!composed) {
+      try {
+        const response = await requestSuggestion(context, rawText);
+        if (response.ok) {
+          const value = await response.json();
+          if (value.ok === true && typeof value.title === "string") {
+            composed = {
+              title: cleanText(value.title, rawText.split(/[\n。！？!?]/)[0].trim().slice(0, 40)),
+              scope: (value.scope || rawText).trim(),
+              plan: autoRoutePlan(rawText, value.plan),
+            };
+          }
+        }
+      } catch (_) {
+        // Fallback cleanly when chat endpoint is offline.
+      }
     }
 
     if (!composed) {
@@ -1781,17 +2742,17 @@
     }
 
     targetTask.draftTurns.push({ role: "assistant", content: `已整理「${composed.title}」分工。` });
-    if (targetTask.title === "新任务") targetTask.title = composed.title;
+    if (targetTask.title === "新任务" || targetTask.leadPlan) targetTask.title = composed.title;
     targetTask.draft = composed;
 
     const activeTier = approvalTier || "auto";
-    const thinkingSteps = buildLeadReasoning(rawText, composed.plan);
+    const stepsToShow = thinkingSteps && thinkingSteps.length ? thinkingSteps : buildLeadReasoning(rawText, composed.plan);
     const workerCount = Object.keys(composed.plan).length;
     targetTask.events.push({
       kind: "lead-thinking",
       done: true,
-      headline: `主控已拆解需求并路由至 ${workerCount} 位成员`,
-      steps: thinkingSteps,
+      headline: plannerHeadline || `主控已拆解需求并路由至 ${workerCount} 位成员`,
+      steps: stepsToShow,
       open: false,
     });
 
@@ -1945,10 +2906,112 @@
     }
   }
 
+  function handleLiveChatEvent(ev) {
+    if (!ev || typeof ev !== "object") return;
+    if (Number.isInteger(ev.seq) && ev.seq > lastEventSeq) lastEventSeq = ev.seq;
+    const evTaskId = typeof ev.taskId === "string" ? ev.taskId : "";
+    const evProjectId = typeof ev.projectId === "string" ? ev.projectId : "";
+    let targetTask = evTaskId ? findTaskByRef(evTaskId, evProjectId) : null;
+    if (!targetTask && !evTaskId) {
+      const proj = evProjectId ? projects.find((p) => p.id === evProjectId) : findActiveProject();
+      targetTask = proj?.tasks.find((t) => t.kind === "live") || null;
+    }
+    if (!targetTask) return;
+    if (evProjectId) {
+      const ownerProj = projects.find((p) => p.tasks.includes(targetTask));
+      if (ownerProj && ownerProj.id !== evProjectId) return;
+    }
+    if (ingestChatRecord(targetTask, ev) && activeView === "task") {
+      renderActiveWorkspace();
+    }
+  }
+
+  function stopEventTimers() {
+    if (eventPollTimer) { window.clearTimeout(eventPollTimer); eventPollTimer = null; }
+    if (eventReconnectTimer) { window.clearTimeout(eventReconnectTimer); eventReconnectTimer = null; }
+  }
+
+  async function pollEventsOnce() {
+    if (eventsMode === "disabled") return;
+    const res = await apiJson("/api/events?since=" + encodeURIComponent(String(lastEventSeq)));
+    if (res.unavailable && !res.networkError) {
+      eventsMode = "disabled";
+      stopEventTimers();
+      renderConnectionBanner();
+      return;
+    }
+    if (res.ok && res.data) {
+      const list = Array.isArray(res.data.events) ? res.data.events : Array.isArray(res.data) ? res.data : [];
+      for (const ev of list) handleLiveChatEvent(ev);
+      const latestSeq = res.data.latestSeq ?? res.data.latest_seq;
+      if (Number.isInteger(latestSeq) && latestSeq > lastEventSeq) {
+        lastEventSeq = latestSeq;
+      }
+      const fellBehind = res.data.fellBehind ?? res.data.fell_behind;
+      if (fellBehind) {
+        const active = findActiveTask();
+        if (active) void loadTaskMessages(active);
+      }
+    }
+    if (eventsMode === "polling") {
+      eventPollTimer = window.setTimeout(() => void pollEventsOnce(), 3000);
+    }
+  }
+
+  function startPollingFallback() {
+    if (eventsMode === "disabled") return;
+    eventsMode = "polling";
+    renderConnectionBanner();
+    stopEventTimers();
+    void pollEventsOnce();
+    eventReconnectTimer = window.setTimeout(() => {
+      if (eventsMode === "polling") connectEventStream();
+    }, 15000);
+  }
+
+  function connectEventStream() {
+    if (typeof window.EventSource !== "function" || eventsMode === "disabled") {
+      return;
+    }
+    if (eventSource) {
+      try { eventSource.close(); } catch {}
+      eventSource = null;
+    }
+    stopEventTimers();
+    const url = "/api/events?stream=1" + (lastEventSeq > 0 ? "&since=" + encodeURIComponent(String(lastEventSeq)) : "");
+    try {
+      const es = new window.EventSource(url);
+      eventSource = es;
+      es.onopen = () => {
+        eventsMode = "sse";
+        stopEventTimers();
+        renderConnectionBanner();
+      };
+      const onPayload = (msgEvent) => {
+        try {
+          const parsed = JSON.parse(msgEvent.data);
+          handleLiveChatEvent(parsed);
+        } catch (_) {}
+      };
+      es.onmessage = onPayload;
+      for (const kind of sseEventKinds) {
+        es.addEventListener(kind, onPayload);
+      }
+      es.onerror = () => {
+        try { es.close(); } catch {}
+        if (eventSource === es) eventSource = null;
+        startPollingFallback();
+      };
+    } catch (_) {
+      startPollingFallback();
+    }
+  }
+
   function poll() {
     const script = document.createElement("script");
     const finish = (loaded) => {
       script.remove();
+      snapshotFetchFailed = !loaded;
       updateSessions(loaded);
       if (loaded) window.dispatchEvent(new Event("teamup:snapshot"));
       applyFilter();
@@ -1963,5 +3026,7 @@
 
   updateSessions();
   applyFilter();
+  void loadProjects();
+  connectEventStream();
   window.setTimeout(poll, 8000);
 })();

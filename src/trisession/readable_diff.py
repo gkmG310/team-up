@@ -39,19 +39,28 @@ _SENSITIVE_WORD_PATTERN = (
 )
 _SENSITIVE_KEY_RE = re.compile(_SENSITIVE_WORD_PATTERN, re.IGNORECASE)
 
-_JSON_KV_RE = re.compile(
-    r'("(?:\\.|[^"\\\r\n])*")(\s*:\s*)("(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|[^\s,}\]]+)'
+_STRING_PREFIX_RE_PART = r"(?:[rRuUbBfF]|[fF][rR]|[rR][fF]|[bB][rR]|[rR][bB])"
+_TRIPLE_QUOTE_START_RE = re.compile(
+    rf'^({_STRING_PREFIX_RE_PART}?)("""|\'\'\')(.*)$'
 )
+_SINGLE_QUOTE_START_RE = re.compile(
+    rf'^({_STRING_PREFIX_RE_PART}?)(["\'])'
+)
+_CODE_SUFFIXES = frozenset({
+    ".c", ".cpp", ".go", ".h", ".java", ".js", ".json", ".jsx", ".py", ".rs", ".ts", ".tsx",
+})
+_COLON_SEP_RE = re.compile(r"[ \t]*:[ \t]*")
+_UNQUOTED_JSON_VAL_RE = re.compile(r"[^\s,}\]]+")
 _YAML_KV_RE = re.compile(
     rf'^([ \t]*(?:-\s+)?)(["\']?(?:\\.|[^"\':\r\n])*?["\']?)(\s*:\s*)(.*)$'
 )
 _ASSIGN_KV_RE = re.compile(
-    rf'(\b[A-Za-z0-9_]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_]*)'
-    r'(\s*(?::?=|:)\s*)("(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|[^\s,;#"\\\']+)',
+    rf'(\b(?:[A-Za-z0-9_]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_]*|[A-Z0-9_]+_KEY))'
+    rf'(\s*(?::?=|:)\s*)(?:{_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;#"\\\'`]+)',
     re.IGNORECASE,
 )
 _ASSIGN_START_RE = re.compile(
-    rf'^([ \t]*(?:export[ \t]+)?[A-Za-z0-9_]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_]*)'
+    rf'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*(?:[A-Za-z0-9_]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_]*|[A-Z0-9_]+_KEY))'
     r'(\s*(?::?=|:)\s*)(.*)$',
     re.IGNORECASE,
 )
@@ -88,6 +97,46 @@ def safe_path(path: str) -> str:
     return path
 
 
+def _decode_single_quoted_key(inner: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt == "u":
+                if i + 2 < n and inner[i + 2] == "{":
+                    end = inner.find("}", i + 3)
+                    if end != -1:
+                        hex_part = inner[i + 3 : end]
+                        if 1 <= len(hex_part) <= 6 and all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                            cp = int(hex_part, 16)
+                            if cp <= 0x10FFFF:
+                                out.append(chr(cp))
+                                i = end + 1
+                                continue
+                elif i + 6 <= n:
+                    hex_part = inner[i + 2 : i + 6]
+                    if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                        out.append(chr(int(hex_part, 16)))
+                        i += 6
+                        continue
+            elif nxt == "x" and i + 4 <= n:
+                hex_part = inner[i + 2 : i + 4]
+                if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                    out.append(chr(int(hex_part, 16)))
+                    i += 4
+                    continue
+            elif nxt in ("'", '"', "\\", "/"):
+                out.append(nxt)
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _decode_key_token(raw_key: str) -> tuple[str | None, bool]:
     stripped = raw_key.strip()
     if stripped.startswith('"') and stripped.endswith('"'):
@@ -97,42 +146,168 @@ def _decode_key_token(raw_key: str) -> tuple[str | None, bool]:
         except Exception:
             return None, ("\\" in stripped)
     if stripped.startswith("'") and stripped.endswith("'") and len(stripped) >= 2:
-        return stripped[1:-1], False
+        has_escape = "\\u" in stripped or "\\x" in stripped
+        return _decode_single_quoted_key(stripped[1:-1]), has_escape
     return stripped, ("\\u" in stripped or "\\x" in stripped)
 
 
-def _redact_json_kv_line(text: str) -> tuple[str, bool]:
-    ambiguous = False
+def _scan_quoted_end(text: str, start: int, quote_ch: str) -> int | None:
+    pos = start + 1
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\":
+            pos += 2
+            continue
+        if ch == quote_ch:
+            return pos
+        pos += 1
+    return None
 
-    def _sub(match: re.Match[str]) -> str:
-        nonlocal ambiguous
-        raw_key, sep, raw_val = match.groups()
+
+def _scan_balanced_container(text: str, start: int) -> tuple[int | None, int, bool]:
+    opener = text[start]
+    stack = ["}" if opener == "{" else "]" if opener == "[" else ")"]
+    pos = start + 1
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch in ('"', "'"):
+            q_end = _scan_quoted_end(text, pos, ch)
+            if q_end is None:
+                return None, len(stack), False
+            pos = q_end + 1
+            continue
+        if ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch == "(":
+            stack.append(")")
+        elif ch in ("}", "]", ")"):
+            if not stack or stack[-1] != ch:
+                return None, len(stack), True
+            stack.pop()
+            if not stack:
+                return pos, 0, False
+        pos += 1
+    return None, len(stack), False
+
+
+def _redact_json_kv_line_ex(text: str) -> tuple[str, bool, int]:
+    ambiguous = False
+    unclosed_depth = 0
+    parts: list[str] = []
+    n = len(text)
+    i = 0
+
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            parts.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch not in ('"', "'"):
+            parts.append(ch)
+            i += 1
+            continue
+
+        key_end = _scan_quoted_end(text, i, ch)
+        if key_end is None:
+            parts.append(text[i:])
+            break
+
+        raw_key = text[i : key_end + 1]
+        sep_m = _COLON_SEP_RE.match(text, key_end + 1)
+        if sep_m is None:
+            inner = raw_key[1:-1]
+            if ":" in inner and ('"' in inner or "'" in inner):
+                # Inspect JSON/dict text embedded inside an outer string literal (e.g. CFG = '{...}').
+                inner_redacted, inner_ambig, inner_depth = _redact_json_kv_line_ex(
+                    inner.replace('\\"', '"') if '\\"' in inner and '"' not in inner.replace('\\"', '') else inner
+                )
+                if inner_ambig:
+                    ambiguous = True
+                if inner_depth > 0:
+                    unclosed_depth = max(unclosed_depth, inner_depth)
+                parts.append(f"{ch}{inner_redacted}{ch}")
+            else:
+                parts.append(raw_key)
+            i = key_end + 1
+            continue
+
+        sep = sep_m.group(0)
         decoded_key, key_ambig = _decode_key_token(raw_key)
         if key_ambig:
             ambiguous = True
         if decoded_key is None or not _SENSITIVE_KEY_RE.search(decoded_key):
-            return match.group(0)
-        if raw_val in ("[", "{") or (raw_val.startswith(('"', "'")) and len(raw_val) < 2):
+            parts.append(raw_key)
+            parts.append(sep)
+            i = sep_m.end()
+            continue
+
+        val_start = sep_m.end()
+        if val_start >= n:
             ambiguous = True
-        if raw_val.startswith('"'):
-            return f'{raw_key}{sep}"{_REDACTED}"'
-        return f"{raw_key}{sep}{_REDACTED}"
+            parts.append(f"{raw_key}{sep}{_REDACTED}")
+            i = n
+            break
 
-    return _JSON_KV_RE.sub(_sub, text), ambiguous
+        vch = text[val_start]
+        if vch in ("{", "["):
+            end_idx, open_depth, _ = _scan_balanced_container(text, val_start)
+            parts.append(f"{raw_key}{sep}{_REDACTED}")
+            if end_idx is not None:
+                i = end_idx + 1
+            else:
+                ambiguous = True
+                unclosed_depth = max(unclosed_depth, open_depth)
+                i = n
+                break
+        elif vch in ('"', "'"):
+            q_end = _scan_quoted_end(text, val_start, vch)
+            val_rep = f"{vch}{_REDACTED}{vch}"
+            parts.append(f"{raw_key}{sep}{val_rep}")
+            if q_end is not None:
+                i = q_end + 1
+            else:
+                ambiguous = True
+                i = n
+                break
+        else:
+            val_m = _UNQUOTED_JSON_VAL_RE.match(text, val_start)
+            parts.append(f"{raw_key}{sep}{_REDACTED}")
+            if val_m is not None:
+                i = val_m.end()
+            else:
+                ambiguous = True
+                i = val_start
+
+    return "".join(parts), ambiguous, unclosed_depth
 
 
-def _redact_line_checked(text: str) -> tuple[str, bool]:
+def _redact_json_kv_line(text: str) -> tuple[str, bool]:
+    out, ambiguous, _ = _redact_json_kv_line_ex(text)
+    return out, ambiguous
+
+
+def _redact_line_checked_ex(text: str) -> tuple[str, bool, int]:
     if not text:
-        return text, False
+        return text, False, 0
     out = _PEM_BEGIN_RE.sub(_REDACTED, text)
     out = _PEM_END_RE.sub(_REDACTED, out)
     out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", out)
-    out, json_ambig = _redact_json_kv_line(out)
+    out, json_ambig, unclosed_depth = _redact_json_kv_line_ex(out)
     out = _ASSIGN_KV_RE.sub(rf"\1\2{_REDACTED}", out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub(_REDACTED, out)
     out = _PEM_BASE64_LINE_RE.sub(_REDACTED, out)
+    return out, json_ambig, unclosed_depth
+
+
+def _redact_line_checked(text: str) -> tuple[str, bool]:
+    out, json_ambig, _ = _redact_line_checked_ex(text)
     return out, json_ambig
 
 
@@ -145,8 +320,8 @@ def _indent_width(line: str) -> int:
     return len(line) - len(line.lstrip(" \t"))
 
 
-def _has_closing_triple(rest: str, quote: str) -> bool:
-    idx = 3
+def _has_closing_triple(rest: str, quote: str, start: int = 3) -> bool:
+    idx = start
     n = len(rest)
     while idx < n:
         if rest[idx] == "\\":
@@ -187,7 +362,9 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
     out_lines: list[str] = []
     in_pem = False
     triple_quote: str | None = None
+    in_backtick = False
     yaml_block_indent: int | None = None
+    plain_yaml_indent: int | None = None
     continuation_mode: str | None = None
     bracket_depth = 0
 
@@ -205,18 +382,27 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
         if triple_quote is not None:
             out_lines.append(_REDACTED)
             idx = 0
-            closed = False
             while idx < len(line):
                 if line[idx] == "\\":
                     idx += 2
                     continue
                 if line.startswith(triple_quote, idx):
                     triple_quote = None
-                    closed = True
                     break
                 idx += 1
-            if closed:
-                pass
+            continue
+
+        if in_backtick:
+            out_lines.append(_REDACTED)
+            idx = 0
+            while idx < len(line):
+                if line[idx] == "\\":
+                    idx += 2
+                    continue
+                if line[idx] == "`":
+                    in_backtick = False
+                    break
+                idx += 1
             continue
 
         if continuation_mode == "backslash":
@@ -239,20 +425,48 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
             if not stripped:
                 out_lines.append("")
                 continue
-            if _indent_width(line) > yaml_block_indent:
+            indent = _indent_width(line)
+            is_seq_item = stripped == "-" or stripped.startswith(("- ", "-\t"))
+            if indent > yaml_block_indent or (is_seq_item and indent >= yaml_block_indent):
                 out_lines.append(_REDACTED)
                 continue
             yaml_block_indent = None
+
+        if plain_yaml_indent is not None:
+            stripped = line.strip()
+            if not stripped:
+                out_lines.append("")
+                continue
+            if _indent_width(line) > plain_yaml_indent:
+                ambiguous = True
+                out_lines.append(_REDACTED)
+                continue
+            plain_yaml_indent = None
 
         assign_m = _ASSIGN_START_RE.match(line)
         if assign_m:
             lhs, sep, rhs = assign_m.groups()
             rhs_strip = rhs.lstrip()
-            if rhs_strip.startswith('"""') or rhs_strip.startswith("'''"):
-                q = rhs_strip[:3]
+            m_tq = _TRIPLE_QUOTE_START_RE.match(rhs_strip)
+            if m_tq:
+                q = m_tq.group(2)
                 out_lines.append(f"{lhs}{sep}{_REDACTED}")
-                if not _has_closing_triple(rhs_strip, q):
+                if not _has_closing_triple(rhs_strip, q, start=m_tq.end(2)):
                     triple_quote = q
+                continue
+            if rhs_strip.startswith("`"):
+                if _has_closed_single_quote(rhs_strip, "`"):
+                    redacted_line, line_ambig, unclosed_depth = _redact_line_checked_ex(line)
+                    if line_ambig:
+                        ambiguous = True
+                    if unclosed_depth > 0:
+                        ambiguous = True
+                        continuation_mode = "bracket"
+                        bracket_depth = unclosed_depth
+                    out_lines.append(redacted_line)
+                else:
+                    in_backtick = True
+                    out_lines.append(f"{lhs}{sep}{_REDACTED}")
                 continue
             if rhs_strip.endswith("\\"):
                 ambiguous = True
@@ -270,48 +484,70 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                     bracket_depth = depth
                     out_lines.append(f"{lhs}{sep}{_REDACTED}")
                     continue
-            if rhs_strip.startswith(('"', "'")) and not _has_closed_single_quote(rhs_strip, rhs_strip[0]):
+            m_sq = _SINGLE_QUOTE_START_RE.match(rhs_strip)
+            if m_sq and not _has_closed_single_quote(rhs_strip[m_sq.start(2):], m_sq.group(2)):
                 ambiguous = True
+                if sep.strip() == ":":
+                    plain_yaml_indent = _indent_width(line)
                 out_lines.append(f"{lhs}{sep}{_REDACTED}")
                 continue
 
         yaml_m = _YAML_KV_RE.match(line)
         if yaml_m:
             prefix, raw_key, sep, rhs = yaml_m.groups()
-            decoded_key, key_ambig = _decode_key_token(raw_key)
-            if key_ambig:
-                ambiguous = True
-            if decoded_key and _SENSITIVE_KEY_RE.search(decoded_key):
-                rhs_trim = rhs.strip()
-                if _YAML_BLOCK_INDICATOR_RE.match(rhs_trim) or rhs_trim == "" or rhs_trim.startswith("#"):
-                    yaml_block_indent = _indent_width(line)
-                    out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
-                    continue
-                if rhs_trim.startswith(("&", "*", "<<")):
+            raw_key_strip = raw_key.strip()
+            is_quoted_key = (
+                (raw_key_strip.startswith('"') and raw_key_strip.endswith('"'))
+                or (raw_key_strip.startswith("'") and raw_key_strip.endswith("'"))
+            )
+            if is_quoted_key or not any(ch in raw_key_strip for ch in "{[(=;,"):
+                decoded_key, key_ambig = _decode_key_token(raw_key)
+                if key_ambig:
                     ambiguous = True
-                    out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
-                    continue
-                if rhs_trim.startswith(('"', "'")) and not _has_closed_single_quote(rhs_trim, rhs_trim[0]):
-                    ambiguous = True
-                    out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
-                    continue
-                if rhs_trim.startswith(("[", "{")) and (
-                    rhs_trim.count("[") + rhs_trim.count("{") > rhs_trim.count("]") + rhs_trim.count("}")
-                ):
-                    ambiguous = True
-                    continuation_mode = "bracket"
-                    bracket_depth = (
-                        rhs_trim.count("[") + rhs_trim.count("{") - rhs_trim.count("]") - rhs_trim.count("}")
-                    )
-                    out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
-                    continue
+                if decoded_key and _SENSITIVE_KEY_RE.search(decoded_key):
+                    rhs_trim = rhs.strip()
+                    if _YAML_BLOCK_INDICATOR_RE.match(rhs_trim) or rhs_trim == "" or rhs_trim.startswith("#"):
+                        yaml_block_indent = _indent_width(line)
+                        out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
+                        continue
+                    if rhs_trim.startswith(("&", "*", "<<")):
+                        ambiguous = True
+                        out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
+                        continue
+                    if rhs_trim.startswith(('"', "'")) and not _has_closed_single_quote(rhs_trim, rhs_trim[0]):
+                        ambiguous = True
+                        plain_yaml_indent = _indent_width(line)
+                        out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
+                        continue
+                    if rhs_trim.startswith(("[", "{")) and (
+                        rhs_trim.count("[") + rhs_trim.count("{") > rhs_trim.count("]") + rhs_trim.count("}")
+                    ):
+                        ambiguous = True
+                        continuation_mode = "bracket"
+                        bracket_depth = (
+                            rhs_trim.count("[") + rhs_trim.count("{") - rhs_trim.count("]") - rhs_trim.count("}")
+                        )
+                        out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
+                        continue
+                    if (
+                        suffix not in _CODE_SUFFIXES
+                        and not rhs_trim.startswith(('"', "'", "[", "{"))
+                        and not rhs_trim.endswith((",", ";", "{", "[", "("))
+                    ):
+                        plain_yaml_indent = _indent_width(line)
+                        out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
+                        continue
 
-        redacted_line, line_ambig = _redact_line_checked(line)
+        redacted_line, line_ambig, unclosed_depth = _redact_line_checked_ex(line)
         if line_ambig:
             ambiguous = True
+        if unclosed_depth > 0:
+            ambiguous = True
+            continuation_mode = "bracket"
+            bracket_depth = unclosed_depth
         out_lines.append(redacted_line)
 
-    if in_pem or triple_quote is not None or continuation_mode is not None:
+    if in_pem or triple_quote is not None or in_backtick or continuation_mode is not None:
         ambiguous = True
 
     return "\n".join(out_lines), ambiguous

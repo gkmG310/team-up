@@ -2471,6 +2471,8 @@ class Service:
                      and re.fullmatch(r'[a-f0-9]{64}', payload['credential_sha']) is not None)
         elif action == 'verify_binding':
             valid = payload == {'role': 'dsh'}
+        elif action == 'verify_delivery':
+            valid = set(payload) == {'role'} and payload.get('role') in ('dsh', 'opencode')
         elif action == 'confirm_plan':
             valid = (set(payload) <= {'expected_version', 'expected_digest'} and bool(payload)
                      and ('expected_version' not in payload or type(payload['expected_version']) is int)
@@ -2662,6 +2664,61 @@ class Service:
                 with self._with_proof_consumer(finish_verification):
                     self._verify_shared_live_binding('dsh', server.endpoint, method='tls13-pinned-dsh-health')
                 return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
+            if action == 'verify_delivery':
+                role_target = payload['role']
+                binding_generation = str((self.binding('codex') or {}).get('generation') or '0')
+                grant = sign_operation_grant(
+                    secret=secret, issuer_id='shared-setup', role='codex', action='verify_delivery',
+                    ledger_id=deployment['ledger_instance_id'],
+                    deployment_id=deployment['deployment_id'], control_generation=generation,
+                    binding_generation=binding_generation, task_id=task_id,
+                    args_sha256=record['argsSha256'],
+                )
+                try:
+                    _, (check_state_cb, consume_cb, consume_state) = self._verify_coordinator_op_grant(
+                        'verify_delivery', {'task_id': task_id, 'role': role_target}, grant,
+                    )
+                    with self._with_proof_consumer(consume_cb, state_guard=check_state_cb):
+                        result = self.verify_delivery(task_id=task_id, role=role_target, actor='codex')
+                except DomainError as exc:
+                    note = {'ok': False, 'taskId': task_id, 'action': action, 'role': role_target, 'code': exc.code}
+                    with self.store.connect() as conn:
+                        conn.execute('BEGIN IMMEDIATE')
+                        steps.note_unknown(conn, step_id=step_id, fingerprint=record['argsSha256'], result=note)
+                        conn.execute('COMMIT')
+                    return {'ok': False, 'state': 'unknown', 'stepId': step_id, 'code': exc.code, 'result': note}
+                if isinstance(result, dict) and result.get('ok') is True and result.get('state') == 'delivered':
+                    attempt_obj = result.get('attempt') if isinstance(result.get('attempt'), dict) else {}
+                    safe = {'ok': True, 'taskId': task_id, 'action': action, 'role': role_target,
+                            'deliveryState': 'delivered', 'attempt': int(attempt_obj.get('attempt_no') or 1)}
+                    dispatch_step_id = f'run-{task_id}-dispatch-{role_target}'
+                    with self.store.connect() as conn:
+                        conn.execute('BEGIN IMMEDIATE')
+                        if not consume_state['consumed']:
+                            consume_cb(conn)
+                        steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'], state='committed', result=safe)
+                        disp_row = conn.execute(
+                            'SELECT args_sha256,state,result_json FROM shared_pilot_steps '
+                            'WHERE step_id=? AND task_id=? AND action=?',
+                            (dispatch_step_id, task_id, 'dispatch'),
+                        ).fetchone()
+                        if disp_row and disp_row[1] == 'unknown':
+                            disp_result = json.loads(disp_row[2] or '{}')
+                            if not isinstance(disp_result, dict):
+                                disp_result = {}
+                            disp_result.update(phase='delivered', wakeConfirmed=True, verifiedByStep=step_id)
+                            steps.finish(conn, step_id=dispatch_step_id, fingerprint=disp_row[0],
+                                         state='committed', result=disp_result)
+                        conn.execute('COMMIT')
+                    return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
+                delivery_state = str((result or {}).get('state') or 'unknown') if isinstance(result, dict) else 'unknown'
+                note = {'ok': False, 'taskId': task_id, 'action': action, 'role': role_target,
+                        'deliveryState': delivery_state}
+                with self.store.connect() as conn:
+                    conn.execute('BEGIN IMMEDIATE')
+                    steps.note_unknown(conn, step_id=step_id, fingerprint=record['argsSha256'], result=note)
+                    conn.execute('COMMIT')
+                return {'ok': False, 'state': 'unknown', 'stepId': step_id, 'code': delivery_state, 'result': note}
             if action in ('register_opencode', 'register_dsh'):
                 from .approval import register_connection
                 endpoint_id = 'opencode' if action == 'register_opencode' else 'dsh'

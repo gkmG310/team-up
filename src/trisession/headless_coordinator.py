@@ -16,12 +16,86 @@ from .kimiwork_intents import IntentError
 from .mcp_server import EndpointError
 from .shared_task_start import _binding_fresh, _require_approved_plan, enabled
 
-ROLES = ("antigravity", "kimicode")
+ROLES = ("antigravity", "kimicode", "opencode")
 RUN_TIMEOUT = 1800
 IDLE_WAIT_SECONDS = 5
 RUNNER_FRESH_SECONDS = 15
 HEX = re.compile(r"[a-f0-9]{64}")
 OUTCOMES = ("completed", "timed_out", "cancelled", "output_limit", "cli_failed", "launch_failed")
+
+_READONLY_MARKERS = (
+    "只读", "read-only", "readonly", "read only",
+    "分析", "analysis", "analyze", "审查", "review", "audit",
+    "调研", "research", "inspect", "评估", "check only",
+)
+_EDIT_MARKERS = (
+    "修改", "改动", "编写", "实现", "修复", "落盘", "重构",
+    "edit", "write", "modify", "implement", "fix", "patch", "refactor", "create file",
+)
+
+
+def set_event_callback(service, callback) -> None:
+    """Register an optional structured status event callback (e.g. BE-02 bus)."""
+    service._headless_event_callback = callback
+
+
+def _emit_event(service, *, task_id: str, role: str, kind: str, text: str, meta: dict | None = None) -> None:
+    callback = getattr(service, "__dict__", {}).get("_headless_event_callback")
+    if not callable(callback):
+        return
+    event = {
+        "taskId": str(task_id or ""),
+        "senderRole": str(role or ""),
+        "kind": str(kind or "worker_progress"),
+        "text": str(text or ""),
+        "meta": dict(meta or {}),
+    }
+    try:
+        callback(event)
+    except Exception:
+        pass
+
+
+def build_zero_context_handoff(task: dict, branch: dict, attempt: dict) -> dict:
+    """Build a 5-part zero-context handoff packet for fresh CLI worker launches."""
+    task_id = str(task.get("task_id") or attempt.get("task_id") or "")
+    role = str(attempt.get("role") or branch.get("role") or "")
+    title = str(task.get("title") or "")
+    scope = str(task.get("scope") or "")
+    task_role = str(branch.get("task_role") or "")
+    workspace = str(attempt.get("target_workspace") or "")
+    sections = [
+        {"key": "goal", "title": "目标",
+         "items": [f"执行 {task_id} ({title}) 的 {role} 分支：{task_role or scope}".strip()]},
+        {"key": "files", "title": "相关文件",
+         "items": [f"隔离工作树：{workspace}"] if workspace else ["仅限当前分配的隔离工作树"]},
+        {"key": "progress", "title": "已完成进展",
+         "items": [f"attempt={attempt.get('attempt_no', '1')}", "零上下文全新 CLI 启动，不继承桌面历史会话"]},
+        {"key": "constraints", "title": "真实约束",
+         "items": ["只修改当前工作树内文件，禁止 git commit/push 或修改主仓。",
+                   "非交互直接执行，不向用户提问澄清。"]},
+        {"key": "decisions", "title": "已定决策",
+         "items": ["交回由协调器托管封装并封存工作树。", f"任务范围：{scope}" if scope else "按派工单范围执行"]},
+    ]
+    return {"kind": "handoff", "taskId": task_id, "role": role, "zeroContext": True, "sections": sections}
+
+
+def _is_readonly_task(service, task_id: str, role: str) -> bool:
+    try:
+        branch = service.branch(task_id, role)
+    except Exception:
+        return False
+    if not isinstance(branch, dict):
+        return False
+    write_scope = str(branch.get("write_scope") or "").strip().lower()
+    if write_scope in ("scope:readonly", "scope:evidence", "readonly"):
+        return True
+    task_role = str(branch.get("task_role") or "").strip().lower()
+    if not task_role:
+        return False
+    return any(marker in task_role for marker in _READONLY_MARKERS) and not any(
+        marker in task_role for marker in _EDIT_MARKERS
+    )
 
 
 def initialize(service, deployment, config_dir):
@@ -207,11 +281,14 @@ def expire(service):
 def _payload(service, attempt, lease):
     task_id, role = attempt["task_id"], attempt["role"]
     task, branch = service.task(task_id), service.branch(task_id, role)
-    return {"ok": True, "run": {"id": lease["run"], "taskId": task_id,
-                                 "workspace": attempt["target_workspace"],
-                                 "workspaceIdentity": [attempt["target_workspace_dev"], attempt["target_workspace_ino"]],
-                                 "title": task["title"],
-                                 "scope": task["scope"], "taskRole": branch["task_role"]}}
+    payload = {"ok": True, "run": {"id": lease["run"], "taskId": task_id,
+                                    "workspace": attempt["target_workspace"],
+                                    "workspaceIdentity": [attempt["target_workspace_dev"], attempt["target_workspace_ino"]],
+                                    "title": task["title"],
+                                    "scope": task["scope"], "taskRole": branch["task_role"]}}
+    if isinstance(task, dict) and isinstance(branch, dict):
+        payload["run"]["handoff"] = build_zero_context_handoff(task, branch, attempt)
+    return payload
 
 
 def _take(service, deployment, role, runtime, caller, run_id):
@@ -254,7 +331,11 @@ def _take(service, deployment, role, runtime, caller, run_id):
             live = _record(service, live, {**lease, "state": "failed", "diagnostic": diagnostic},
                            "headless.claim_failed")
             service._hold_manual_worktree(live, reason_code=diagnostic["reasonCode"])
+            _emit_event(service, task_id=task_id, role=role, kind="worker_blocked",
+                        text=f"{role} headless claim unverified", meta=diagnostic)
             raise
+        _emit_event(service, task_id=task_id, role=role, kind="worker_claimed",
+                    text=f"{role} headless job claimed", meta={"runId": run_id})
         return _payload(service, attempt, lease)
     return {"ok": True, "run": None, "waitSeconds": IDLE_WAIT_SECONDS}
 
@@ -268,6 +349,8 @@ def _finish(service, runtime, caller, attempt, lease, result):
         attempt = _record(service, attempt, {**lease, "state": "failed", "result": result, "diagnostic": diagnostic},
                           "headless.job_failed")
         service._hold_manual_worktree(attempt, reason_code=diagnostic["reasonCode"])
+        _emit_event(service, task_id=task_id, role=role, kind="worker_blocked",
+                    text=f"{role} headless job failed: {diagnostic['reasonCode']}", meta=diagnostic)
         return {"ok": True, "state": "blocked", "code": diagnostic["reasonCode"]}
     stage = "headless_seal_unverified"
     try:
@@ -282,16 +365,26 @@ def _finish(service, runtime, caller, attempt, lease, result):
         modified = _git(repo, "diff", "--no-renames", "--name-only", "-z", meta["base"], "--", ".", worktree=root, metadata=directory)
         new = _git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", ".", worktree=root, metadata=directory)
         changed = sorted({item.decode("utf-8") for item in (modified + new).split(b"\0") if item})
+        readonly_completion = False
         if not changed:
-            stage = "headless_no_project_changes"
-            raise DomainError(stage, "无头执行未产生工作树差异", exit_code=EXIT_BLOCKED)
-        service._check_exclusive_paths(task_id, role, [{"path": str(root / item)} for item in changed], str(root))
+            if role == "antigravity" and _is_readonly_task(service, task_id, role):
+                readonly_completion = True
+            else:
+                stage = "headless_no_project_changes"
+                raise DomainError(stage, "无头执行未产生工作树差异（代码未落盘告警）", exit_code=EXIT_BLOCKED)
+        if changed:
+            service._check_exclusive_paths(task_id, role, [{"path": str(root / item)} for item in changed], str(root))
         stage = "headless_handback_unverified"
-        sealed = {**lease, "state": "finished", "result": result, "pathsSha256": digest(changed)}
+        completion_kind = "readonly_analysis" if readonly_completion else "code_changes"
+        sealed = {**lease, "state": "finished", "result": result, "pathsSha256": digest(changed),
+                  "completionKind": completion_kind}
         attempt = _record(service, attempt, sealed, "headless.job_completed")
         artifact = root / pin_material(attempt)[0]
-        evidence = canonical({"origin": "headless_cli_job", "taskId": task_id, "role": role,
-                              "base": meta["base"], "changedPaths": changed, "readback": result}).encode("utf-8")
+        evidence = canonical({
+            "origin": "headless_cli_job", "taskId": task_id, "role": role,
+            "base": meta["base"], "changedPaths": changed, "completionKind": completion_kind,
+            "noProjectChangesWarning": False, "readback": result,
+        }).encode("utf-8")
         with artifact.open("xb") as stream:
             stream.write(evidence)
         item = {"path": str(artifact), "sha256": hashlib.sha256(evidence).hexdigest()}
@@ -300,21 +393,33 @@ def _finish(service, runtime, caller, attempt, lease, result):
             raise ValueError("headless claim receipt is missing")
         server = runtime.server(caller, setup=True)
         server._protected_headless = True
+        summary = ("Headless CLI read-only analysis completed (no project file changes)"
+                   if readonly_completion else "Headless CLI result with a managed job readback")
         stored = _run_tool(service, runtime, server, attempt, sealed, "trisession_submit_result",
                            {"taskId": task_id, "claimReceiptId": claim["receipt_id"],
-                            "summary": "Headless CLI result with a managed job readback",
+                            "summary": summary,
                             "artifacts": [item], "evidence": [item],
                             "assertions": [{"name": "Managed CLI exit and scoped Git changes verified", "passed": True}]})
-        return {"ok": True, "state": stored["state"], "receiptId": stored["receiptId"]}
+        _emit_event(service, task_id=task_id, role=role, kind="worker_handback",
+                    text=summary, meta={"completionKind": completion_kind, "changedCount": len(changed),
+                                        "receiptId": stored.get("receiptId")})
+        return {"ok": True, "state": stored["state"], "receiptId": stored["receiptId"],
+                **({"completionKind": "readonly_analysis"} if readonly_completion else {})}
     except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error) as exc:
         if isinstance(exc, DomainError) and exc.code in {
                 "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout"}:
             stage = exc.code
+        diagnostic = {"reasonCode": stage}
+        if stage == "headless_no_project_changes":
+            diagnostic.update({"completionKind": "empty_code_change_warning",
+                               "warning": "code_not_written_to_worktree"})
         latest = service.attempt(task_id, role, 1)
         if latest and latest["state"] != "handed_back":
             latest = _record(service, latest, {**_lease(latest), "state": "failed", "result": result,
-                                               "diagnostic": {"reasonCode": stage}}, "headless.handback_failed")
+                                               "diagnostic": diagnostic}, "headless.handback_failed")
             service._hold_manual_worktree(latest, reason_code=stage)
+        _emit_event(service, task_id=task_id, role=role, kind="worker_blocked",
+                    text=f"{role} headless handback blocked: {stage}", meta=diagnostic)
         raise
 
 

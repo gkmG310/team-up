@@ -1,6 +1,7 @@
 """Bound the lifetime and output of a desktop CLI process tree on Windows."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import ctypes
 from ctypes import wintypes as win
 from dataclasses import dataclass
@@ -86,7 +87,20 @@ def _checked(result):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def _create_suspended(api, job, argv, workspace, streams, process):
+def _build_unicode_env_block(env: Mapping[str, str]):
+    entries: list[tuple[str, str]] = []
+    for raw_key, raw_val in env.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_val, str):
+            raise ValueError("environment keys and values must be strings")
+        if not raw_key or "\0" in raw_key or "\0" in raw_val or "=" in raw_key[1:]:
+            raise ValueError("invalid Windows environment entry")
+        entries.append((raw_key, raw_val))
+    entries.sort(key=lambda item: item[0].upper())
+    payload = ("\0".join(f"{k}={v}" for k, v in entries) + "\0\0") if entries else "\0\0"
+    return ctypes.create_string_buffer(payload.encode("utf-16-le"))
+
+
+def _create_suspended(api, job, argv, workspace, streams, process, env=None):
     import msvcrt
 
     handles = [msvcrt.get_osfhandle(stream.fileno()) for stream in streams]
@@ -98,6 +112,7 @@ def _create_suspended(api, job, argv, workspace, streams, process):
     api.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
     attributes = ctypes.create_string_buffer(size.value)
     _checked(api.InitializeProcThreadAttributeList(attributes, 2, 0, ctypes.byref(size)))
+    env_block = _build_unicode_env_block(env) if env is not None else None
     try:
         allowed = (win.HANDLE * len(handles))(*handles)
         startup.attributes = ctypes.addressof(attributes)
@@ -109,7 +124,9 @@ def _create_suspended(api, job, argv, workspace, streams, process):
         _checked(api.UpdateProcThreadAttribute(attributes, 0, 0x2000D, jobs, ctypes.sizeof(jobs), None, None))
         command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
         flags = 0x4 | 0x08000000 | 0x00080000  # SUSPENDED, NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT
-        _checked(api.CreateProcessW(argv[0], command, None, None, True, flags, None,
+        if env_block is not None:
+            flags |= 0x00000400  # CREATE_UNICODE_ENVIRONMENT
+        _checked(api.CreateProcessW(argv[0], command, None, None, True, flags, env_block,
                                     str(workspace), ctypes.byref(startup), ctypes.byref(process)))
     finally:
         for handle in handles:
@@ -124,10 +141,12 @@ def _active_processes(api, job):
 
 
 def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
-                         output_limit: int = 8 * 1024 * 1024, cancelled=None) -> HeadlessProcessResult:
+                         output_limit: int = 8 * 1024 * 1024, cancelled=None,
+                         env: Mapping[str, str] | None = None) -> HeadlessProcessResult:
     """Run an approved command after enrolling it in a non-breakaway job."""
     if (os.name != "nt" or not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
-            or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024):
+            or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024
+            or (env is not None and not isinstance(env, Mapping))):
         raise ValueError("invalid Windows headless process inputs")
     api = _kernel()
     job = api.CreateJobObjectW(None, None)
@@ -138,7 +157,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         _checked(api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
         with open(os.devnull, "rb") as stdin, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-            _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process)
+            _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process, env=env)
             if api.ResumeThread(process.thread) == 0xFFFFFFFF:
                 raise ctypes.WinError(ctypes.get_last_error())
             status = "exited"

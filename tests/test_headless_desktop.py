@@ -1,6 +1,8 @@
 import hashlib
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import unittest
@@ -9,7 +11,7 @@ from unittest.mock import Mock, patch
 from scripts import headless_desktop as desktop
 from trisession import headless_coordinator as coordinator
 from trisession.admin_auth import directory_physical_identity
-from trisession.headless_job import HeadlessProcessResult
+from trisession.headless_job import HeadlessProcessResult, run_headless_process
 from trisession.core import DomainError
 
 
@@ -90,3 +92,33 @@ class HeadlessDesktopTests(unittest.TestCase):
         self.assertEqual(service._hold_manual_worktree.call_args.kwargs,
                          {"reason_code": "headless_no_project_changes"})
         self.assertIsNotNone(coordinator.public_diagnostic("antigravity", raised.exception.code, {}))
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows CreateProcessW")
+    def test_utf8_child_env_isolated_and_passed_via_unicode_env_block(self):
+        before = dict(os.environ)
+        child_env = desktop._utf8_child_env()
+        self.assertIsNot(child_env, os.environ)
+        for key, expected in (
+            ("PYTHONUTF8", "1"),
+            ("PYTHONIOENCODING", "utf-8"),
+            ("LANG", "C.UTF-8"),
+            ("LC_ALL", "C.UTF-8"),
+            ("NO_COLOR", "1"),
+        ):
+            self.assertEqual(child_env[key], expected)
+        self.assertEqual(dict(os.environ), before)
+
+        with tempfile.TemporaryDirectory() as temp:
+            custom_env = {**child_env, "TRISESSION_TEST_UNICODE": "中文环境_UTF8"}
+            result = run_headless_process(
+                [sys.executable, "-I", "-B", "-c",
+                 "import os, sys; sys.stdout.buffer.write((os.environ['PYTHONUTF8'] + '|' + os.environ['TRISESSION_TEST_UNICODE']).encode('utf-8'))"],
+                Path(temp),
+                timeout=10,
+                env=custom_env,
+            )
+            self.assertEqual(result.status, "exited")
+            self.assertEqual(result.exit_code, 0)
+            self.assertEqual(result.stdout.decode("utf-8"), "1|中文环境_UTF8")
+            self.assertNotIn("TRISESSION_TEST_UNICODE", os.environ)
+            self.assertEqual(dict(os.environ), before)

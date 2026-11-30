@@ -1,0 +1,784 @@
+"""End-to-end tests for BE-10 workbench HTTP APIs and High IL approval window integration."""
+from __future__ import annotations
+
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from scripts import approval_window
+from test_shared_board import load_window
+from trisession import chat_events, policy_bridge
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+class WorkbenchP2ApiTests(unittest.TestCase):
+    def _start_server(self, **handler_kwargs):
+        window = load_window()
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db_path = Path(tmpdir.name) / "workbench.sqlite3"
+        call = handler_kwargs.pop("draft_call", Mock())
+        snapshot = handler_kwargs.pop(
+            "snapshot",
+            {
+                "contractVersion": "2.2.0",
+                "projectId": "proj-default",
+                "task": {"id": "TASK-AABB1234", "title": "P2 联调"},
+                "approvalPolicy": "auto",
+                "source": {"snapshotId": "SNAPSHOT-12345678"},
+                "stardust": {
+                    "quota": {
+                        "dsh": {"remainingRatio": 0.08, "contextRatio": 0.40},
+                        "opencode": {"remainingRatio": 0.90, "contextRatio": 0.20},
+                        "kimicode": {"remainingRatio": 0.85, "contextRatio": 0.30},
+                        "codex": {"remainingRatio": 0.80, "contextRatio": 0.25},
+                    }
+                },
+                "bindingSessions": [
+                    {"id": "codex", "state": "verified"},
+                    {"id": "dsh", "state": "verified"},
+                    {"id": "opencode", "state": "verified"},
+                    {"id": "kimicode", "state": "verified"},
+                    {"id": "kimiwork", "state": "expired"},
+                    {"id": "antigravity", "state": "unbound"},
+                ],
+                "agents": [
+                    {"id": "codex", "activity": {"state": "executing"}},
+                    {
+                        "id": "dsh",
+                        "activity": {"state": "handed-back"},
+                        "assignment": {"currentAttemptId": "ATT-01234567"},
+                        "receipts": [
+                            {
+                                "kind": "returned",
+                                "attemptId": "ATT-01234567",
+                                "publicRef": "RCP-01234567",
+                                "artifacts": [{"publicRef": "ART-01234567"}],
+                            }
+                        ],
+                    },
+                    {
+                        "id": "opencode",
+                        "activity": {"state": "handed-back"},
+                        "assignment": {"currentAttemptId": "ATT-89ABCDEF"},
+                        "receipts": [
+                            {
+                                "kind": "returned",
+                                "attemptId": "ATT-89ABCDEF",
+                                "publicRef": "RCP-89ABCDEF",
+                                "artifacts": [{"publicRef": "ART-89ABCDEF"}],
+                            }
+                        ],
+                    },
+                ],
+            },
+        )
+        state = window.WindowState("", "secret-board-token", "", 0, snapshot_reader=lambda: snapshot)
+        stop_event = threading.Event()
+        self.addCleanup(stop_event.set)
+        handler = window.make_handler(
+            state,
+            False,
+            shared=True,
+            draft_call=call,
+            deployment_id="DEP-SIX-PROD-test",
+            workbench_db_path=db_path,
+            stop_event=stop_event,
+            **handler_kwargs,
+        )
+        server = window.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        return server, origin, call, db_path
+
+    def _req(self, port: int, method: str, path: str, *, body=None, headers=None):
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            if isinstance(body, dict):
+                body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, resp.read(), dict(resp.getheaders())
+        finally:
+            conn.close()
+
+    def test_origin_host_redlines_and_draft_approve_remains_404(self):
+        server, origin, call, _ = self._start_server()
+        port = server.server_port
+        post_headers = {"Origin": origin, "Content-Type": "application/json"}
+
+        # POST /api/drafts/approve must stay strictly 404
+        status, _, _ = self._req(port, "POST", "/api/drafts/approve", body={}, headers=post_headers)
+        self.assertEqual(status, 404)
+
+        # Bad Origin / missing Origin / cross-site / bad Host rejected (403 on APIs, 400 bad host on GET)
+        for route in ("/api/projects", "/api/tasks/TASK-AABB1234/messages", "/api/events", "/api/reviews", "/api/ops/status"):
+            self.assertEqual(self._req(port, "GET", route)[0], 403)
+            self.assertEqual(self._req(port, "GET", route, headers={"Origin": "https://evil.invalid"})[0], 403)
+            self.assertEqual(self._req(port, "GET", route, headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+            self.assertEqual(self._req(port, "GET", route, headers={"Host": "evil.invalid", "Origin": origin})[0], 400)
+
+        for route, payload in (
+            ("/api/projects", {"name": "x", "workspace_path": r"D:\Teamup"}),
+            ("/api/tasks/TASK-AABB1234/messages", {"body": "hi"}),
+            ("/api/lead/plan", {"prompt": "test"}),
+            ("/api/policy/request", {"policy": "strict"}),
+            ("/api/approval/focus", {}),
+            ("/api/reviews/run", {}),
+        ):
+            self.assertEqual(
+                self._req(port, "POST", route, body=payload, headers={"Content-Type": "application/json"})[0],
+                403,
+            )
+            self.assertEqual(
+                self._req(port, "POST", route, body=payload, headers={**post_headers, "Origin": "https://evil.invalid"})[0],
+                403,
+            )
+            self.assertEqual(
+                self._req(port, "POST", route, body=payload, headers={**post_headers, "Host": "evil.invalid"})[0],
+                403,
+            )
+            self.assertEqual(
+                self._req(port, "POST", route, body=payload, headers={**post_headers, "Content-Type": "text/plain"})[0],
+                415,
+            )
+        call.assert_not_called()
+
+    def test_projects_and_task_messages_roundtrip_and_validation(self):
+        server, origin, _, _ = self._start_server()
+        port = server.server_port
+        get_headers = {"Origin": origin}
+        post_headers = {"Origin": origin, "Content-Type": "application/json"}
+
+        status, body, _ = self._req(port, "GET", "/api/projects", headers=get_headers)
+        self.assertEqual(status, 200)
+        projects = json.loads(body)["projects"]
+        self.assertEqual([p["project_id"] for p in projects], ["proj-default"])
+
+        # Reject invalid project creation inputs with 400
+        for bad_proj in (
+            {"name": "  ", "workspace_path": r"D:\Teamup"},
+            {"name": "bad", "workspace_path": "relative/path"},
+            {"name": "bad", "workspace_path": r"D:\repo\..\escape"},
+            {"name": "bad"},
+            {"name": "bad", "workspace_path": r"D:\Teamup", "extra": 1},
+        ):
+            self.assertEqual(
+                self._req(port, "POST", "/api/projects", body=bad_proj, headers=post_headers)[0],
+                400,
+            )
+
+        status, body, _ = self._req(
+            port,
+            "POST",
+            "/api/projects",
+            body={
+                "project_id": "proj-alpha",
+                "name": "Alpha 工作区",
+                "workspace_path": r"D:\Teamup",
+                "repo_branch": "main",
+            },
+            headers=post_headers,
+        )
+        self.assertEqual(status, 201)
+        created = json.loads(body)["project"]
+        self.assertEqual(created["project_id"], "proj-alpha")
+
+        # Duplicate id with different name -> 409
+        self.assertEqual(
+            self._req(
+                port,
+                "POST",
+                "/api/projects",
+                body={"project_id": "proj-alpha", "name": "Conflict", "workspace_path": r"D:\Teamup"},
+                headers=post_headers,
+            )[0],
+            409,
+        )
+
+        # Post messages and verify persistence + ChatEventBus publication
+        status, body, _ = self._req(
+            port,
+            "POST",
+            "/api/tasks/TASK-AABB1234/messages",
+            body={"project_id": "proj-alpha", "body": "请优先检查测试边界", "sender_role": "user"},
+            headers=post_headers,
+        )
+        self.assertEqual(status, 201)
+        msg_res = json.loads(body)
+        self.assertEqual(msg_res["message"]["project_id"], "proj-alpha")
+        self.assertEqual(msg_res["event"]["kind"], "user_followup")
+        first_id = msg_res["message"]["id"]
+
+        # Reject path traversal and empty body
+        self.assertEqual(
+            self._req(port, "POST", "/api/tasks/%2E%2E/messages", body={"body": "x"}, headers=post_headers)[0],
+            400,
+        )
+        self.assertEqual(
+            self._req(port, "POST", "/api/tasks/TASK-AABB1234/messages", body={"body": "  "}, headers=post_headers)[0],
+            400,
+        )
+
+        status, body, _ = self._req(
+            port,
+            "GET",
+            "/api/tasks/TASK-AABB1234/messages?project_id=proj-alpha&since_id=0",
+            headers=get_headers,
+        )
+        self.assertEqual(status, 200)
+        listed = json.loads(body)
+        self.assertEqual(len(listed["messages"]), 1)
+        self.assertEqual(listed["cursor"], first_id)
+
+        # Events JSON includes published user_followup
+        status, body, _ = self._req(port, "GET", "/api/events?since=0&project_id=proj-alpha", headers=get_headers)
+        self.assertEqual(status, 200)
+        ev_payload = json.loads(body)
+        self.assertEqual(len(ev_payload["events"]), 1)
+        self.assertEqual(ev_payload["events"][0]["kind"], "user_followup")
+        self.assertGreaterEqual(ev_payload["cursor"], 1)
+
+    def test_lead_plan_uses_live_quotas_and_publishes_events(self):
+        server, origin, _, _ = self._start_server()
+        port = server.server_port
+        post_headers = {"Origin": origin, "Content-Type": "application/json"}
+        get_headers = {"Origin": origin}
+
+        # Snapshot has dsh remainingRatio=0.08 (<0.15); lead_router should switch dsh -> opencode
+        status, body, _ = self._req(
+            port,
+            "POST",
+            "/api/lead/plan",
+            body={"prompt": "让 dsh 实现后端接口脚本", "project_id": "proj-default", "task_id": "TASK-AABB1234"},
+            headers=post_headers,
+        )
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertTrue(payload["ok"])
+        subtasks = payload["plan"]["subtasks"]
+        self.assertEqual(subtasks[0]["switchedFrom"], "dsh")
+        self.assertEqual(subtasks[0]["role"], "opencode")
+        self.assertEqual([e["kind"] for e in payload["events"]], ["lead_thinking", "lead_plan"])
+
+        status, ev_body, _ = self._req(port, "GET", "/api/events?since=0&task_id=TASK-AABB1234", headers=get_headers)
+        self.assertEqual(status, 200)
+        events = json.loads(ev_body)["events"]
+        self.assertEqual([e["kind"] for e in events], ["lead_thinking", "lead_plan"])
+
+        # Bad prompt -> 400
+        self.assertEqual(
+            self._req(port, "POST", "/api/lead/plan", body={"prompt": ""}, headers=post_headers)[0],
+            400,
+        )
+
+    def test_events_sse_streams_formatted_frames_and_disconnects_cleanly(self):
+        bus = chat_events.ChatEventBus()
+        bus.publish(
+            project_id="proj-default",
+            task_id="TASK-AABB1234",
+            sender_role="codex",
+            kind="lead_thinking",
+            text="初始规划中",
+        )
+        server, origin, _, _ = self._start_server(event_bus=bus, sse_heartbeat_sec=0.2)
+        port = server.server_port
+
+        sock = socket.create_connection(("127.0.0.1", port), timeout=3)
+        try:
+            req = (
+                f"GET /api/events?since=0&stream=1 HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Origin: {origin}\r\n"
+                f"Accept: text/event-stream\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(req)
+            chunks = []
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                data = sock.recv(4096).decode("utf-8", errors="replace")
+                if not data:
+                    break
+                chunks.append(data)
+                joined = "".join(chunks)
+                if "event: lead_thinking" in joined and ": keepalive" in joined:
+                    break
+            joined = "".join(chunks)
+            self.assertIn("text/event-stream", joined)
+            self.assertIn("retry: 3000", joined)
+            self.assertIn("event: lead_thinking", joined)
+            self.assertIn("初始规划中", joined)
+            self.assertIn(": keepalive", joined)
+        finally:
+            sock.close()
+
+    def test_readable_diff_redacts_secrets_and_preserves_sealed_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "config", "user.name", "Test")
+            cfg = repo / "config.py"
+            cfg.write_text("MODE = 'dev'\n", encoding="utf-8")
+            _git(repo, "add", "config.py")
+            _git(repo, "commit", "-m", "base")
+            base_commit = _git(repo, "rev-parse", "HEAD")
+
+            cfg.write_text(
+                "MODE = 'prod'\n"
+                "API_KEY = 'sk-live-secret1234567890abcdef'\n"
+                "PASSWORD = 'super-secret-password'\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "config.py")
+            _git(repo, "commit", "-m", "handback")
+            head_commit = _git(repo, "rev-parse", "HEAD")
+
+            resolver = Mock(return_value={"repo": repo, "base": base_commit, "commit": head_commit})
+            server, origin, call, _ = self._start_server(diff_repo_resolver=resolver)
+            port = server.server_port
+            headers = {"Origin": origin}
+
+            # 1. mode=readable -> returns redacted unified + rows
+            status, body, _ = self._req(
+                port,
+                "GET",
+                "/api/diff?task_ref=TASK-AABB1234&role=dsh&mode=readable",
+                headers=headers,
+            )
+            self.assertEqual(status, 200)
+            payload = json.loads(body)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["mode"], "readable")
+            self.assertFalse(payload["truncated"])
+            self.assertEqual(len(payload["files"]), 1)
+            raw_text = body.decode("utf-8")
+            self.assertIn("[SECRET_REDACTED]", raw_text)
+            self.assertNotIn("sk-live-secret1234567890abcdef", raw_text)
+            self.assertNotIn("super-secret-password", raw_text)
+            call.assert_not_called()
+
+            # 2. mode omitted -> keeps sealed shared_diff path 100% intact
+            sealed = {
+                "ok": True,
+                "taskRef": "TASK-AABB1234",
+                "role": "dsh",
+                "truncated": False,
+                "files": [
+                    {
+                        "path": "FILE-01.py",
+                        "status": "modified",
+                        "content": "redacted",
+                        "diff": "@@ -1 +1 @@\n-[redacted]\n+[redacted]\n",
+                    }
+                ],
+            }
+            call.return_value = sealed
+            status, body, _ = self._req(port, "GET", "/api/diff?task_ref=TASK-AABB1234&role=dsh", headers=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), sealed)
+            call.assert_called_once_with(
+                "board_diff", deployment_id="DEP-SIX-PROD-test", task_ref="TASK-AABB1234", role="dsh"
+            )
+
+        # Without resolver, mode=readable fails closed cleanly with 404
+        server2, origin2, _, _ = self._start_server()
+        status, body, _ = self._req(
+            server2.server_port,
+            "GET",
+            "/api/diff?task_ref=TASK-AABB1234&role=dsh&mode=readable",
+            headers={"Origin": origin2},
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body)["code"], "readable_diff_unavailable")
+
+    def test_policy_request_and_approval_focus_fail_closed(self):
+        server, origin, call, _ = self._start_server()
+        port = server.server_port
+        post_headers = {"Origin": origin, "Content-Type": "application/json"}
+
+        # Policy request queues only, never mutates active policy
+        status, body, _ = self._req(
+            port,
+            "POST",
+            "/api/policy/request",
+            body={"policy": "default", "requested_by": "user", "reason": "常规模式"},
+            headers=post_headers,
+        )
+        self.assertEqual(status, 202)
+        res = json.loads(body)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["applied"])
+        self.assertTrue(res["requires_high_il"])
+        self.assertEqual(res["target_policy"], "auto")
+        self.assertEqual(res["status"], "pending_approval")
+        call.assert_not_called()
+
+        self.assertEqual(
+            self._req(port, "POST", "/api/policy/request", body={"policy": "invalid"}, headers=post_headers)[0],
+            400,
+        )
+
+        # Approval focus without protected High IL registration fails closed gracefully
+        status, body, _ = self._req(
+            port,
+            "POST",
+            "/api/approval/focus",
+            body={"pid": 99999, "hwnd": 12345},  # untrusted client hints must be ignored
+            headers=post_headers,
+        )
+        self.assertEqual(status, 200)
+        focus_res = json.loads(body)
+        self.assertFalse(focus_res["ok"])
+        self.assertEqual(focus_res["reason"], "untrusted_window_identity")
+        self.assertIn("人工确认", focus_res["hint"])
+
+        # With valid registration + focus mock -> succeeds
+        reg = {
+            "protected": True,
+            "pid": 4321,
+            "hwnd": 888,
+            "title": policy_bridge.WINDOW_TITLE,
+            "creation_time": 123456789,
+            "executable_path": r"C:\ProgramData\TeamUp\runtime\python.exe",
+            "registration_path": r"C:\ProgramData\TeamUp\public\approval-window.json",
+        }
+        server2, origin2, _, _ = self._start_server(registration_provider=lambda: reg)
+        with patch.object(
+            policy_bridge,
+            "focus_high_il_window",
+            return_value={"ok": True, "hwnd": 888, "pid": 4321, "title": policy_bridge.WINDOW_TITLE},
+        ) as mocked_focus:
+            status, body, _ = self._req(
+                server2.server_port,
+                "POST",
+                "/api/approval/focus",
+                body={},
+                headers={"Origin": origin2, "Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"ok": True, "hwnd": 888, "pid": 4321, "title": policy_bridge.WINDOW_TITLE})
+            mocked_focus.assert_called_once_with(title=policy_bridge.WINDOW_TITLE, registered_window=reg)
+
+    def test_reviews_run_and_ops_status_redaction(self):
+        secret_tok = "ab" * 32
+        server, origin, _, _ = self._start_server(
+            review_runner_fn=lambda pkt: (
+                {"verdict": "blocker", "findings": [{"severity": "blocker", "summary": "写域越界"}]}
+                if pkt["lens"] == "authority"
+                else {"verdict": "pass", "findings": []}
+            ),
+            ops_provider=lambda: {
+                "deployment_id": "DEP-SIX-PROD-test",
+                "ledger_id": "LEDGER-1",
+                "services_ok": True,
+                "host_configs": {
+                    "codex": {"present": True, "acceptor_registered": True, "token": secret_tok},
+                    "dsh": {"present": True, "pipe_ok": True, "error": f"bridge_token={secret_tok}"},
+                    "opencode": {"plugins": [{"options": {"enabled": True}}]},
+                    "kimicode": {"present": True},
+                    "kimiwork": {"present": True},
+                    "antigravity": {"present": True},
+                },
+                "lock_holders": [
+                    {
+                        "pid": 1234,
+                        "name": "opencode-cli.exe",
+                        "component": "opencode_cli",
+                        "commandLineRedacted": f"opencode-cli.exe --token {secret_tok}",
+                    }
+                ],
+            },
+        )
+        port = server.server_port
+        post_headers = {"Origin": origin, "Content-Type": "application/json"}
+        get_headers = {"Origin": origin}
+
+        # Run review -> blocker verdict + events emitted to bus
+        status, body, _ = self._req(
+            port,
+            "POST",
+            "/api/reviews/run",
+            body={"mode": "committee", "reviewers": ["codex", "opencode", "antigravity"]},
+            headers=post_headers,
+        )
+        self.assertEqual(status, 200)
+        review_payload = json.loads(body)["review"]
+        self.assertEqual(review_payload["verdict"], "blocker")
+        self.assertTrue(review_payload["blocksRelease"])
+
+        status, body, _ = self._req(port, "GET", "/api/reviews?task_ref=TASK-AABB1234", headers=get_headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["latest"]["verdict"], "blocker")
+
+        status, ev_body, _ = self._req(port, "GET", "/api/events?since=0", headers=get_headers)
+        self.assertEqual(status, 200)
+        kinds = [e["kind"] for e in json.loads(ev_body)["events"]]
+        self.assertIn("worker_progress", kinds)
+        self.assertEqual(kinds[-1], "lead_summary")
+
+        # Ops status -> redacted status card & host self-check summary, zero secrets leaked
+        status, ops_body, _ = self._req(port, "GET", "/api/ops/status", headers=get_headers)
+        self.assertEqual(status, 200)
+        ops_payload = json.loads(ops_body)
+        self.assertTrue(ops_payload["ok"])
+        self.assertEqual(ops_payload["statusCard"]["schema"], "teamup.ops.status.v1")
+        self.assertEqual(ops_payload["card"], ops_payload["statusCard"])
+        self.assertEqual(ops_payload["hosts"], ops_payload["statusCard"]["hosts"])
+        self.assertEqual(ops_payload["hostSelfCheck"]["summary"]["total"], 6)
+        self.assertNotIn(secret_tok, ops_body.decode("utf-8"))
+        self.assertIn("[REDACTED", ops_body.decode("utf-8"))
+
+    def test_ui_exact_payloads_for_lead_plan_reviews_run_and_readable_diff_redaction(self):
+        window = load_window()
+        secret_tok = "sk-live-secret1234567890abcdef"
+        pem_body = "MIIEowIBAAKCAQEA0123456789abcdef0123456789abcdef"
+
+        # 1. _redact_readable_files: multiline redaction, ambiguous degradation, MAX_FILES, MAX_ROWS, MAX_DIFF_BYTES
+        sample_files = [
+            {
+                "path": "clean_multiline.py",
+                "status": "modified",
+                "unified": (
+                    "--- a/clean_multiline.py\n"
+                    "+++ b/clean_multiline.py\n"
+                    "@@ -1,1 +1,4 @@\n"
+                    " MODE = 'ok'\n"
+                    "+TOKEN = \"\"\"\n"
+                    f"+{secret_tok}\n"
+                    "+\"\"\"\n"
+                ),
+                "rows": [
+                    {"oldNumber": 1, "oldText": "MODE = 'ok'", "newNumber": 1, "newText": "MODE = 'ok'"},
+                    {"oldNumber": None, "oldText": None, "newNumber": 2, "newText": 'TOKEN = """'},
+                    {"oldNumber": None, "oldText": None, "newNumber": 3, "newText": secret_tok},
+                    {"oldNumber": None, "oldText": None, "newNumber": 4, "newText": '"""'},
+                ],
+                "truncated": False,
+            },
+            {
+                "path": "ambiguous_unclosed.py",
+                "status": "modified",
+                "unified": "@@ -0,0 +1,2 @@\n+SECRET = \"\"\"\n+leak_value_staying_open\n",
+                "rows": [
+                    {"oldNumber": None, "oldText": None, "newNumber": 1, "newText": 'SECRET = """'},
+                    {"oldNumber": None, "oldText": None, "newNumber": 2, "newText": "leak_value_staying_open"},
+                ],
+                "truncated": False,
+            },
+            {
+                "path": "pem_file.txt",
+                "status": "added",
+                "unified": (
+                    "@@ -0,0 +1,3 @@\n"
+                    "+-----BEGIN RSA PRIVATE KEY-----\n"
+                    f"+{pem_body}\n"
+                    "+-----END RSA PRIVATE KEY-----\n"
+                ),
+                "rows": [
+                    {"oldNumber": None, "oldText": None, "newNumber": 1, "newText": "-----BEGIN RSA PRIVATE KEY-----"},
+                    {"oldNumber": None, "oldText": None, "newNumber": 2, "newText": pem_body},
+                    {"oldNumber": None, "oldText": None, "newNumber": 3, "newText": "-----END RSA PRIVATE KEY-----"},
+                ],
+                "truncated": False,
+            },
+        ]
+        redacted = window._redact_readable_files(sample_files)
+        serialized_redacted = json.dumps(redacted, ensure_ascii=False)
+        self.assertNotIn(secret_tok, serialized_redacted)
+        self.assertNotIn("leak_value_staying_open", serialized_redacted)
+        self.assertNotIn(pem_body, serialized_redacted)
+        # Ambiguous entry degraded to metadata-only
+        self.assertEqual(redacted[1]["unified"], "")
+        self.assertEqual(redacted[1]["rows"], [])
+        self.assertTrue(redacted[1]["truncated"])
+
+        # Oversized (>16 files, >1600 rows, >96KB) enforcement
+        many_files = [
+            {
+                "path": f"file_{i:02d}.py",
+                "status": "modified",
+                "unified": "@@ -1 +1 @@\n-old\n+" + ("x" * 9000),
+                "rows": [{"oldNumber": r, "oldText": "a", "newNumber": r, "newText": "b" * 120} for r in range(1, 201)],
+                "truncated": False,
+            }
+            for i in range(20)
+        ]
+        bounded_files, bounded_trunc = window._redact_readable_files_bounded(
+            many_files, task_ref="TASK-AABB1234", role="dsh"
+        )
+        self.assertTrue(bounded_trunc)
+        self.assertLessEqual(len(bounded_files), 16)
+        self.assertLessEqual(sum(len(f["rows"]) for f in bounded_files), 1600)
+        wire_bytes = json.dumps(
+            {
+                "ok": True,
+                "taskRef": "TASK-AABB1234",
+                "role": "dsh",
+                "mode": "readable",
+                "truncated": bounded_trunc,
+                "files": bounded_files,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self.assertLessEqual(len(wire_bytes), 96 * 1024)
+
+        # 2. HTTP exact UI payloads for /api/lead/plan (with messages) and /api/reviews/run (with task_ref)
+        server, origin, _, _ = self._start_server(
+            readable_diff_fn=lambda task_ref, role: {"files": sample_files, "truncated": False},
+            review_runner_fn=lambda pkt: {"verdict": "pass", "findings": []},
+        )
+        port = server.server_port
+        post_headers = {"Origin": origin, "Content-Type": "application/json"}
+        get_headers = {"Origin": origin}
+
+        status, body, _ = self._req(
+            port,
+            "POST",
+            "/api/lead/plan",
+            body={
+                "prompt": "优化看板与接口测试",
+                "project_id": "proj-default",
+                "pinned_roles": ["codex"],
+                "messages": [{"role": "user", "content": "优化看板与接口测试"}],
+            },
+            headers=post_headers,
+        )
+        self.assertEqual(status, 200)
+        plan_payload = json.loads(body)
+        self.assertTrue(plan_payload["ok"])
+        self.assertIsInstance(plan_payload["plan"]["subtasks"], list)
+
+        # Invalid messages on /api/lead/plan -> 400
+        self.assertEqual(
+            self._req(
+                port,
+                "POST",
+                "/api/lead/plan",
+                body={"prompt": "x", "messages": [{"role": "system", "content": "bad"}]},
+                headers=post_headers,
+            )[0],
+            400,
+        )
+
+        # Exact UI payload on /api/reviews/run with task_ref
+        status, body, _ = self._req(
+            port,
+            "POST",
+            "/api/reviews/run",
+            body={"task_ref": "TASK-AABB1234", "project_id": "proj-default", "mode": "committee"},
+            headers=post_headers,
+        )
+        self.assertEqual(status, 200)
+        rev_payload = json.loads(body)
+        self.assertTrue(rev_payload["ok"])
+        self.assertEqual(rev_payload["review"]["taskRef"], "TASK-AABB1234")
+
+        # Invalid task_ref on /api/reviews/run -> 400
+        self.assertEqual(
+            self._req(
+                port,
+                "POST",
+                "/api/reviews/run",
+                body={"task_ref": "../escape", "mode": "committee"},
+                headers=post_headers,
+            )[0],
+            400,
+        )
+
+        # Readable diff over HTTP also hides ambiguous secrets and stays <= 96KB
+        status, body, _ = self._req(
+            port,
+            "GET",
+            "/api/diff?task_ref=TASK-AABB1234&role=dsh&mode=readable",
+            headers=get_headers,
+        )
+        self.assertEqual(status, 200)
+        diff_res = json.loads(body)
+        self.assertTrue(diff_res["truncated"])
+        self.assertNotIn(secret_tok.encode("utf-8"), body)
+        self.assertNotIn(b"leak_value_staying_open", body)
+        self.assertNotIn(pem_body.encode("utf-8"), body)
+
+    def test_approval_window_registration_policy_and_ops_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = Path(tmp) / "approval-window.json"
+            reg = approval_window.build_window_registration(
+                pid=5555,
+                hwnd=9999,
+                creation_time=133700000000000000,
+                executable_path=r"C:\ProgramData\TeamUp\runtime\python.exe",
+                registration_path=reg_path,
+            )
+            written = approval_window.write_window_registration(reg, reg_path)
+            self.assertEqual(written, reg_path)
+
+            probe = {
+                "alive": True,
+                "creation_time": reg["creation_time"],
+                "executable_path": reg["executable_path"],
+                "integrity_rid": 0x3000,
+                "window_pid": reg["pid"],
+                "window_visible": True,
+                "window_title": reg["title"],
+            }
+            res = policy_bridge.focus_high_il_window(
+                registered_window=reg,
+                verify_identity=lambda p, r: policy_bridge._verify_high_il_process(
+                    p, r, _probe_process=lambda _pid, _hwnd: probe, _path_trusted=lambda _p: True
+                ),
+                _focus_impl=lambda pid, title, hwnd: {"ok": True, "pid": pid, "title": title, "hwnd": hwnd},
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["hwnd"], 9999)
+
+            approval_window.clear_window_registration(reg_path)
+            self.assertFalse(reg_path.exists())
+
+        pending = policy_bridge.queue_policy_change("default", requested_by="workbench", reason="routine")
+        preview = approval_window.format_policy_request_preview(pending)
+        self.assertIn("常规自动", preview)
+        self.assertIn("auto", preview)
+
+        mock_call = Mock(return_value={"ok": True, "approvalPolicy": "strict"})
+        activated = approval_window.activate_policy_change(mock_call, "strict")
+        self.assertEqual(activated, {"ok": True, "approvalPolicy": "strict", "label": "每步都问我"})
+        mock_call.assert_called_once_with("approval_set_policy", policy="strict")
+
+        ops_card = approval_window.build_high_il_ops_summary(
+            deployment_id="DEP-1",
+            ledger_id="L-1",
+            services_ok=True,
+            host_configs={role: {"present": True} for role in ("codex", "antigravity", "opencode", "kimicode", "kimiwork", "dsh")},
+        )
+        self.assertEqual(ops_card["overallStatus"], "healthy")
+        self.assertIn("6/6", approval_window.format_ops_summary_line(ops_card))
+
+
+if __name__ == "__main__":
+    unittest.main()

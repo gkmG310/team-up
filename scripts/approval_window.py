@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+from ctypes import wintypes
 import math
 from datetime import datetime
 import json
@@ -14,8 +16,9 @@ from uuid import uuid4
 
 INSTALL_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALL_ROOT / "src"))
+from trisession import ops_engine, policy_bridge  # noqa: E402
 from trisession.admin_auth import (  # noqa: E402
-    call_admin_pipe, get_current_windows_token_identity, load_coordinator_client,
+    call_admin_pipe, get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
 )
 
 
@@ -47,6 +50,7 @@ def main() -> int:
     window = commands.add_parser("window")
     window.add_argument("--same-desktop-high", action="store_true")
     window.add_argument("--detach-console", action="store_true")
+    window.add_argument("--registration-path", type=Path, default=None)
     register = commands.add_parser("register")
     register.add_argument("--connection-id", required=True)
     register.add_argument("--credential-sha", required=True)
@@ -91,8 +95,246 @@ def main() -> int:
     if args.detach_console and os.name == "nt":
         import ctypes
         ctypes.windll.kernel32.FreeConsole()
-    return run_window(call, manual_binding=args.same_desktop_high
-                      and descriptor.get("deployment_id", "").startswith("DEP-SIX-PROD-"))
+    return run_window(
+        call,
+        manual_binding=args.same_desktop_high
+        and descriptor.get("deployment_id", "").startswith("DEP-SIX-PROD-"),
+        registration_path=args.registration_path,
+        require_protected_registration=bool(
+            args.same_desktop_high or (token and (token.elevated or token.integrity_level == "High"))
+        ),
+    )
+
+
+def _current_process_creation_time() -> int:
+    if os.name != "nt":
+        raise OSError("process creation time requires Windows")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    ft_create, ft_exit, ft_kernel, ft_user = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+    if not kernel32.GetProcessTimes(
+        kernel32.GetCurrentProcess(),
+        ctypes.byref(ft_create),
+        ctypes.byref(ft_exit),
+        ctypes.byref(ft_kernel),
+        ctypes.byref(ft_user),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    value = (int(ft_create.dwHighDateTime) << 32) | int(ft_create.dwLowDateTime)
+    if value <= 0:
+        raise OSError("invalid process creation time")
+    return value
+
+
+def _top_level_hwnd(app) -> int:
+    raw_id = int(app.winfo_id())
+    if os.name == "nt":
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            user32.GetAncestor.restype = wintypes.HWND
+            root_hwnd = int(user32.GetAncestor(wintypes.HWND(raw_id), 2) or 0)
+            if root_hwnd > 0:
+                return root_hwnd
+        except Exception:
+            pass
+    try:
+        frame = app.wm_frame()
+        if isinstance(frame, str) and frame not in ("", "0x0"):
+            parsed = int(frame, 16)
+            if parsed > 0:
+                return parsed
+    except Exception:
+        pass
+    return raw_id
+
+
+def build_window_registration(
+    *,
+    pid: int | None = None,
+    hwnd: int,
+    title: str = policy_bridge.WINDOW_TITLE,
+    creation_time: int | None = None,
+    executable_path: str | None = None,
+    registration_path: str | Path,
+    protected: bool = True,
+) -> dict:
+    """Build a registration descriptor compatible with policy_bridge._verify_high_il_process."""
+    if protected is not True:
+        raise ValueError("window registration must set protected=True")
+    resolved_pid = os.getpid() if pid is None else pid
+    if type(resolved_pid) is not int or resolved_pid <= 0:
+        raise ValueError("pid must be a positive integer")
+    if type(hwnd) is not int or hwnd <= 0:
+        raise ValueError("hwnd must be a positive integer")
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError("title must be a non-empty string")
+    resolved_ctime = _current_process_creation_time() if creation_time is None else creation_time
+    if type(resolved_ctime) is not int or resolved_ctime <= 0:
+        raise ValueError("creation_time must be a positive integer")
+    resolved_exe = os.path.abspath(sys.executable) if executable_path is None else str(executable_path)
+    if not resolved_exe.strip():
+        raise ValueError("executable_path must be non-empty")
+    if not isinstance(registration_path, (str, Path)) or not str(registration_path).strip():
+        raise ValueError("registration_path must be non-empty")
+
+    return {
+        "protected": True,
+        "pid": resolved_pid,
+        "hwnd": hwnd,
+        "title": title,
+        "creation_time": resolved_ctime,
+        "executable_path": resolved_exe,
+        "registration_path": str(registration_path),
+    }
+
+
+def write_window_registration(
+    registration: dict,
+    path: str | Path | None = None,
+    *,
+    require_protected: bool = False,
+) -> Path:
+    """Atomically persist a validated High IL window registration JSON descriptor."""
+    target = Path(path if path is not None else registration.get("registration_path", ""))
+    if not str(target).strip():
+        raise ValueError("registration_path required")
+    if require_protected and not verify_protected_path(target.parent, exact_trust=True):
+        raise PermissionError("unprotected registration directory")
+    normalized = build_window_registration(
+        pid=registration.get("pid"),
+        hwnd=registration.get("hwnd"),
+        title=registration.get("title", policy_bridge.WINDOW_TITLE),
+        creation_time=registration.get("creation_time"),
+        executable_path=registration.get("executable_path"),
+        registration_path=str(target),
+        protected=registration.get("protected") is True,
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(normalized, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_path, target)
+    if require_protected and not verify_protected_path(target, exact_trust=True):
+        raise PermissionError("unprotected registration file")
+    return target
+
+
+def clear_window_registration(path: str | Path | None) -> None:
+    if path is None:
+        return
+    try:
+        target = Path(path)
+        if target.is_file():
+            target.unlink()
+    except OSError:
+        pass
+
+
+def normalize_policy_request(request: dict | None) -> dict | None:
+    """Validate and normalize a pending policy-change request for High IL preview."""
+    if not isinstance(request, dict):
+        return None
+    raw_target = request.get("target_policy", request.get("policy"))
+    normalized = policy_bridge.normalize_policy(raw_target)
+    return {
+        "status": "pending_approval",
+        "applied": False,
+        "requires_high_il": True,
+        "target_policy": normalized,
+        "target_label": policy_bridge.policy_label(normalized),
+        "requested_by": str(request.get("requested_by") or "workbench").strip() or "workbench",
+        "reason": str(request.get("reason") or "").strip(),
+        "requested_at": str(request.get("requested_at") or ""),
+    }
+
+
+def format_policy_request_preview(request: dict) -> str:
+    norm = normalize_policy_request(request)
+    if norm is None:
+        return ""
+    parts = [f"待确认改档：{norm['target_label']} ({norm['target_policy']})"]
+    if norm["requested_by"]:
+        parts.append(f"来源 {norm['requested_by']}")
+    if norm["reason"]:
+        parts.append(f"原因 {norm['reason']}")
+    return " · ".join(parts)
+
+
+def activate_policy_change(call, target_policy: str) -> dict:
+    """Apply a policy change strictly via the High IL approval_set_policy pipe op."""
+    normalized = policy_bridge.normalize_policy(target_policy)
+    try:
+        reply = call("approval_set_policy", policy=normalized)
+    except (OSError, ValueError, TypeError):
+        return {"ok": False, "code": "coordinator_unavailable"}
+    if isinstance(reply, dict) and reply.get("ok") is True and reply.get("approvalPolicy") == normalized:
+        return {
+            "ok": True,
+            "approvalPolicy": normalized,
+            "label": policy_bridge.policy_label(normalized),
+        }
+    code = reply.get("code") if isinstance(reply, dict) else None
+    return {"ok": False, "code": str(code or "policy_change_rejected")}
+
+
+def build_high_il_ops_summary(
+    *,
+    deployment_id: str = "",
+    ledger_id: str = "",
+    services_ok: bool = True,
+    host_configs: dict | None = None,
+    lock_holders: list[dict] | None = None,
+) -> dict:
+    """Build a redacted read-only ops/health card for display in the High IL window."""
+    self_check = ops_engine.host_self_check(host_configs or {})
+    return ops_engine.build_ops_status_card(
+        deployment_id=deployment_id,
+        ledger_id=ledger_id,
+        services_ok=services_ok,
+        host_summary=self_check,
+        lock_holders=lock_holders,
+    )
+
+
+def format_ops_summary_line(card: dict) -> str:
+    if not isinstance(card, dict) or card.get("schema") != "teamup.ops.status.v1":
+        return ""
+    counts = card.get("hostCounts") or {}
+    ready = counts.get("ready", 0)
+    total = counts.get("total", 6)
+    locks = card.get("lockCount", 0)
+    overall = {
+        "healthy": "健康",
+        "action_required": "需核查",
+        "locked": "有锁占用",
+        "degraded": "异常降级",
+    }.get(str(card.get("overallStatus") or ""), "未知")
+    return f"运行自检：{overall} · 宿主就绪 {ready}/{total} · 锁占用 {locks}"
+
+
+def bring_window_to_front(app) -> bool:
+    """Safely raise and focus the confirmation window without crashing on platform denials."""
+    try:
+        app.deiconify()
+        app.lift()
+        app.attributes("-topmost", True)
+        app.after(150, lambda: app.attributes("-topmost", False))
+        app.focus_force()
+        return True
+    except Exception:
+        return False
 
 
 class MouseApproval:
@@ -140,19 +382,31 @@ def validated_pending_cards(result, *, now=None):
     return cards
 
 
-def run_window(call, *, manual_binding=False) -> int:
+def run_window(
+    call,
+    *,
+    manual_binding=False,
+    registration_path: Path | None = None,
+    require_protected_registration: bool = False,
+    ops_summary: dict | None = None,
+    pending_policy_request: dict | None = None,
+) -> int:
     import tkinter as tk
     from tkinter import ttk
 
     app = tk.Tk()
-    app.title("Team up · 人工确认")
-    app.geometry("700x470")
+    app.title(policy_bridge.WINDOW_TITLE)
+    app.geometry("700x510")
     frame = ttk.Frame(app, padding=16)
     frame.pack(expand=True, fill=tk.BOTH)
     status = tk.StringVar(value="等待读取")
     ttk.Label(frame, textvariable=status).pack(anchor=tk.W)
+    ops_line = tk.StringVar(value=format_ops_summary_line(ops_summary) if isinstance(ops_summary, dict) else "")
+    ops_label = ttk.Label(frame, textvariable=ops_line)
+    if ops_line.get():
+        ops_label.pack(anchor=tk.W)
     feedback = tk.StringVar()
-    policies = {"strict": "严格审查", "default": "默认", "auto": "Auto", "turbo": "Turbo 极速"}
+    policies = {**policy_bridge.POLICY_LABELS, "default": policy_bridge.POLICY_LABELS["auto"]}
     current_policy = tk.StringVar()
     ttk.Label(frame, textvariable=feedback).pack(anchor=tk.W)
     entries = tk.Listbox(frame, height=5, exportselection=False)
@@ -173,6 +427,10 @@ def run_window(call, *, manual_binding=False) -> int:
     challenge_expires = 0
     start_will_queue = False
     copy = None
+    active_policy_request = normalize_policy_request(pending_policy_request)
+    pending_policy_var = tk.StringVar(
+        value=format_policy_request_preview(active_policy_request) if active_policy_request else ""
+    )
 
     def selected():
         indices = entries.curselection()
@@ -246,13 +504,27 @@ def run_window(call, *, manual_binding=False) -> int:
                           foreground="#15252b" if card else "#6b7377")
 
     def refresh():
-        nonlocal start_will_queue
+        nonlocal start_will_queue, active_policy_request
         try:
             result = call("approval_pending")
             if isinstance(result, dict) and result.get("ok") is True:
                 updated = validated_pending_cards(result)
                 start_will_queue = result.get("startWillQueue") is True
                 status.set(f"待确认 {len(updated)} 项")
+                if isinstance(result.get("opsSummary"), dict):
+                    line = format_ops_summary_line(result["opsSummary"])
+                    if line:
+                        ops_line.set(line)
+                        if not ops_label.winfo_manager():
+                            ops_label.pack(anchor=tk.W, before=entries)
+                if "pendingPolicyRequest" in result:
+                    try:
+                        active_policy_request = normalize_policy_request(result.get("pendingPolicyRequest"))
+                    except ValueError:
+                        active_policy_request = None
+                    pending_policy_var.set(
+                        format_policy_request_preview(active_policy_request) if active_policy_request else ""
+                    )
                 if manual_binding:
                     current_policy.set("当前 " + policies.get(result.get("approvalPolicy"), "待验证"))
                 if updated == cards:
@@ -338,24 +610,57 @@ def run_window(call, *, manual_binding=False) -> int:
             inside = 0 <= event.x < widget.winfo_width() and 0 <= event.y < widget.winfo_height()
             if not policy_mouse.release(policy if inside else None):
                 return
-            try:
-                reply = call("approval_set_policy", policy=policy)
-                if reply.get("ok") is True and reply.get("approvalPolicy") == policy:
-                    current_policy.set("当前 " + policies[policy])
-                    feedback.set("策略已保存，适用于随后提出的新任务。")
-                else:
-                    feedback.set("当前审批策略未修改")
-            except (OSError, ValueError, TypeError):
+            reply = activate_policy_change(call, policy)
+            if reply.get("ok") is True:
+                current_policy.set("当前 " + policies[reply["approvalPolicy"]])
+                feedback.set("策略已保存，适用于随后提出的新任务。")
+            elif reply.get("code") == "coordinator_unavailable":
                 feedback.set("无法验证或连接协调器")
+            else:
+                feedback.set("当前审批策略未修改")
 
-        for policy, title in policies.items():
+        for policy, title in policy_bridge.POLICY_LABELS.items():
             label = tk.Label(policy_controls, text=title, relief="raised", padx=8, takefocus=False)
             label.pack(side=tk.LEFT, padx=(0, 4))
             label.bind("<ButtonPress-1>", lambda _event, p=policy: policy_mouse.press(p))
             label.bind("<ButtonRelease-1>", lambda event, p=policy, widget=label: set_policy(event, p, widget))
             label.bind("<Leave>", lambda _event: policy_mouse.cancel())
-        app.bind("<FocusOut>", lambda _event: policy_mouse.cancel(), add="+")
-        app.bind("<Unmap>", lambda _event: policy_mouse.cancel(), add="+")
+
+        pending_policy_bar = ttk.Frame(frame)
+        pending_policy_bar.pack(fill=tk.X, before=actions, pady=(4, 2))
+        ttk.Label(pending_policy_bar, textvariable=pending_policy_var).pack(side=tk.LEFT, padx=(0, 8))
+        apply_req_mouse = MouseApproval()
+        apply_req_btn = tk.Label(
+            pending_policy_bar, text="确认切换档位", relief="raised", padx=8, takefocus=False
+        )
+        apply_req_btn.pack(side=tk.RIGHT)
+
+        def confirm_pending_policy(event):
+            nonlocal active_policy_request
+            inside = 0 <= event.x < apply_req_btn.winfo_width() and 0 <= event.y < apply_req_btn.winfo_height()
+            req = active_policy_request
+            target = req["target_policy"] if req else None
+            if not apply_req_mouse.release(target if inside and target else None):
+                return
+            reply = activate_policy_change(call, target)
+            if reply.get("ok") is True:
+                current_policy.set("当前 " + policies[reply["approvalPolicy"]])
+                active_policy_request = None
+                pending_policy_var.set("")
+                feedback.set("已物理确认档位变更，适用于随后提出的新任务。")
+            elif reply.get("code") == "coordinator_unavailable":
+                feedback.set("无法验证或连接协调器")
+            else:
+                feedback.set("待确认档位切换未生效")
+
+        apply_req_btn.bind(
+            "<ButtonPress-1>",
+            lambda _event: apply_req_mouse.press(active_policy_request["target_policy"] if active_policy_request else None),
+        )
+        apply_req_btn.bind("<ButtonRelease-1>", confirm_pending_policy)
+        apply_req_btn.bind("<Leave>", lambda _event: apply_req_mouse.cancel())
+        app.bind("<FocusOut>", lambda _event: (policy_mouse.cancel(), apply_req_mouse.cancel()), add="+")
+        app.bind("<Unmap>", lambda _event: (policy_mouse.cancel(), apply_req_mouse.cancel()), add="+")
 
         def issue_binding_challenge(role, name, *, rebind=False):
             nonlocal challenge_text, challenge_expires
@@ -464,9 +769,28 @@ def run_window(call, *, manual_binding=False) -> int:
         refresh()
         app.after(1500, poll)
 
+    app.bind("<<TeamUpFocus>>", lambda _event: bring_window_to_front(app), add="+")
     entries.focus_set()
+    app.update_idletasks()
+    if registration_path is not None and os.name == "nt":
+        try:
+            reg = build_window_registration(
+                hwnd=_top_level_hwnd(app),
+                title=policy_bridge.WINDOW_TITLE,
+                registration_path=registration_path,
+            )
+            write_window_registration(
+                reg,
+                registration_path,
+                require_protected=require_protected_registration,
+            )
+        except (OSError, ValueError, PermissionError):
+            pass
     poll()
-    app.mainloop()
+    try:
+        app.mainloop()
+    finally:
+        clear_window_registration(registration_path)
     return 0
 
 

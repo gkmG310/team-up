@@ -214,6 +214,222 @@ class ReadableDiffTest(unittest.TestCase):
             readable_diff.MAX_DIFF_BYTES,
         )
 
+    def test_redacts_inline_json_object_and_array_secrets_without_leaking(self) -> None:
+        line_plain = '{"credentials": {"user": "alice", "pass": "secret_obj_pass"}, "tokens": ["tok_alpha", "tok_beta"], "ok": 1}'
+        line_escaped = '{"\\u0063redentials": {"nested": {"deep": "escaped_obj_val", "note": "a } b"}}, "auth_\\u0074oken": ["escaped_arr_val", "arr_2"], "public": "visible"}'
+        line_nested_outer = '{"outer": {"api_key": "k_inner_secret", "tokens": ["t_inner_1", "t_inner_2"]}, "safe": "ok"}'
+
+        for fn in (readable_diff.redact, readable_diff.redact_document):
+            out_plain = fn(line_plain)
+            for leak in ("alice", "secret_obj_pass", "tok_alpha", "tok_beta"):
+                self.assertNotIn(leak, out_plain)
+            self.assertIn("[SECRET_REDACTED]", out_plain)
+            self.assertIn('"ok": 1', out_plain)
+
+            out_escaped = fn(line_escaped)
+            for leak in ("escaped_obj_val", "escaped_arr_val", "arr_2"):
+                self.assertNotIn(leak, out_escaped)
+            self.assertIn("[SECRET_REDACTED]", out_escaped)
+            self.assertIn('"public": "visible"', out_escaped)
+
+            out_nested = fn(line_nested_outer)
+            for leak in ("k_inner_secret", "t_inner_1", "t_inner_2"):
+                self.assertNotIn(leak, out_nested)
+            self.assertIn('"safe": "ok"', out_nested)
+
+        multiline_doc = '{"ok": 1, "credentials": {\n  "user": "a",\n  "pass": "multiline_inline_secret"\n}}\n'
+        self.assertNotIn("multiline_inline_secret", readable_diff.redact_document(multiline_doc))
+
+        (self.repo / "base.txt").write_text("init\n", encoding="utf-8")
+        base = self._commit("base")
+        (self.repo / "inline.json").write_text(line_plain + "\n" + line_escaped + "\n", encoding="utf-8")
+        (self.repo / "mixed.py").write_text(f"CFG = '{line_plain}'\n", encoding="utf-8")
+        (self.repo / "unclosed.json").write_text(
+            '{"credentials": {"user": "a", "pass": "unclosed_secret_val"\n',
+            encoding="utf-8",
+        )
+        commit = self._commit("inline json secrets")
+
+        files, truncated = readable_diff.project_readable_diff(self.repo, base, commit)
+        self.assertTrue(truncated)
+        dumped = json.dumps(files, ensure_ascii=False)
+        for leak in (
+            "alice",
+            "secret_obj_pass",
+            "tok_alpha",
+            "tok_beta",
+            "escaped_obj_val",
+            "escaped_arr_val",
+            "arr_2",
+            "unclosed_secret_val",
+        ):
+            self.assertNotIn(leak, dumped)
+        self.assertIn("[SECRET_REDACTED]", dumped)
+        by_path = {f["path"]: f for f in files}
+        self.assertTrue(by_path["unclosed.json"]["truncated"])
+        self.assertEqual(by_path["unclosed.json"]["unified"], "")
+        self.assertEqual(by_path["unclosed.json"]["rows"], [])
+
+    def test_redacts_yaml_same_indent_sequences_and_plain_multiline_scalars(self) -> None:
+        same_indent_yaml = (
+            "service: web\n"
+            "tokens:\n"
+            "- yaml_seq_secret_1\n"
+            "- yaml_seq_secret_2\n"
+            "credentials:\n"
+            "- user: alice\n"
+            "  pass: nested_seq_secret_3\n"
+            "replicas: 3\n"
+        )
+        doc_seq = readable_diff.redact_document(same_indent_yaml)
+        for leak in ("yaml_seq_secret_1", "yaml_seq_secret_2", "alice", "nested_seq_secret_3"):
+            self.assertNotIn(leak, doc_seq)
+        self.assertIn("service: web", doc_seq)
+        self.assertIn("replicas: 3", doc_seq)
+
+        plain_multiline_yaml = (
+            "name: app\n"
+            "password: first_line_secret\n"
+            "  second_line_secret\n"
+            "  third_line_secret\n"
+            "token: \"quoted_line_1\n"
+            "  quoted_line_2\"\n"
+            "public: safe_val\n"
+        )
+        doc_plain = readable_diff.redact_document(plain_multiline_yaml)
+        for leak in ("first_line_secret", "second_line_secret", "third_line_secret", "quoted_line_1", "quoted_line_2"):
+            self.assertNotIn(leak, doc_plain)
+        self.assertIn("name: app", doc_plain)
+        self.assertIn("public: safe_val", doc_plain)
+
+        (self.repo / "base.yml").write_text("service: web\n", encoding="utf-8")
+        base = self._commit("base")
+        (self.repo / "seq.yml").write_text(same_indent_yaml, encoding="utf-8")
+        (self.repo / "plain.yml").write_text(plain_multiline_yaml, encoding="utf-8")
+        commit = self._commit("yaml sequences and plain multiline")
+
+        files, _ = readable_diff.project_readable_diff(self.repo, base, commit)
+        dumped = json.dumps(files, ensure_ascii=False)
+        for leak in (
+            "yaml_seq_secret_1",
+            "yaml_seq_secret_2",
+            "nested_seq_secret_3",
+            "first_line_secret",
+            "second_line_secret",
+            "third_line_secret",
+            "quoted_line_1",
+            "quoted_line_2",
+        ):
+            self.assertNotIn(leak, dumped)
+        by_path = {f["path"]: f for f in files}
+        self.assertFalse(by_path["seq.yml"]["truncated"])
+        self.assertIn("replicas: 3", by_path["seq.yml"]["unified"])
+        self.assertTrue(by_path["plain.yml"]["truncated"])
+
+    def test_redacts_single_quoted_keys_with_hex_unicode_escapes(self) -> None:
+        single_quoted = (
+            "{'api_key': 'sq_secret_1', 'pass\\u0077ord': 'sq_secret_2', "
+            "'sec\\x72et': 'sq_secret_3', 'it\\'s_token': 'sq_secret_4', 'public': 'visible'}\n"
+        )
+        for fn in (readable_diff.redact, readable_diff.redact_document):
+            out = fn(single_quoted)
+            for leak in ("sq_secret_1", "sq_secret_2", "sq_secret_3", "sq_secret_4"):
+                self.assertNotIn(leak, out)
+            self.assertIn("'public': 'visible'", out)
+
+        _, ambig = readable_diff._decode_key_token("'pass\\u0077ord'")
+        self.assertTrue(ambig)
+        _, ambig_x = readable_diff._decode_key_token("'sec\\x72et'")
+        self.assertTrue(ambig_x)
+
+        (self.repo / "base.txt").write_text("init\n", encoding="utf-8")
+        base = self._commit("base")
+        (self.repo / "single_plain.py").write_text("CFG = {'api_key': 'sq_only', 'public': 'ok'}\n", encoding="utf-8")
+        (self.repo / "single_esc.js").write_text(
+            "const c = {'pass\\u0077ord': 'sq_u_leak', 'sec\\x72et': 'sq_x_leak', 'ok': 1};\n",
+            encoding="utf-8",
+        )
+        (self.repo / "single_yaml.yml").write_text("'pass\\u0077ord': yml_u_leak\npublic: ok\n", encoding="utf-8")
+        commit = self._commit("single quoted maps")
+
+        files, truncated = readable_diff.project_readable_diff(self.repo, base, commit)
+        self.assertTrue(truncated)
+        dumped = json.dumps(files, ensure_ascii=False)
+        for leak in ("sq_only", "sq_u_leak", "sq_x_leak", "yml_u_leak"):
+            self.assertNotIn(leak, dumped)
+        by_path = {f["path"]: f for f in files}
+        self.assertFalse(by_path["single_plain.py"]["truncated"])
+        self.assertTrue(by_path["single_esc.js"]["truncated"])
+        self.assertTrue(by_path["single_yaml.yml"]["truncated"])
+
+    def test_redacts_prefixed_triple_quotes_backtick_templates_and_js_keywords(self) -> None:
+        py_prefixed = (
+            'RAW_SECRET = r"""\n'
+            'raw_triple_secret_1\n'
+            'raw_triple_secret_2\n'
+            '"""\n'
+            "F_TOKEN = f'''fstring_secret_{1}'''\n"
+            'RB_KEY = RB"""\n'
+            'rb_secret_3\n'
+            '"""\n'
+            'FR_CREDENTIAL = fr"""fr_unclosed_secret\n'
+        )
+        doc_py = readable_diff.redact_document(py_prefixed)
+        for leak in ("raw_triple_secret_1", "raw_triple_secret_2", "fstring_secret_", "rb_secret_3", "fr_unclosed_secret"):
+            self.assertNotIn(leak, doc_py)
+
+        js_templates = (
+            "export const API_KEY = `single_backtick_secret with spaces`;\n"
+            "let auth_token = `multi_backtick_line_1\n"
+            "multi_backtick_line_2`;\n"
+            "var password = 'var_secret';\n"
+            "readonly client_secret = \"readonly_secret\";\n"
+            "const public_name = 'safe_value';\n"
+        )
+        doc_js = readable_diff.redact_document(js_templates)
+        for leak in (
+            "single_backtick_secret",
+            "multi_backtick_line_1",
+            "multi_backtick_line_2",
+            "var_secret",
+            "readonly_secret",
+        ):
+            self.assertNotIn(leak, doc_js)
+        self.assertIn("const public_name = 'safe_value';", doc_js)
+
+        (self.repo / "base.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        base = self._commit("base")
+        (self.repo / "closed_templates.ts").write_text(js_templates, encoding="utf-8")
+        (self.repo / "closed_py.py").write_text(
+            'RAW_SECRET = r"""\nraw_closed_1\n"""\nF_TOKEN = f\'\'\'f_closed_2\'\'\'\nPUBLIC = 1\n',
+            encoding="utf-8",
+        )
+        (self.repo / "unclosed_backtick.ts").write_text(
+            "export const SECRET_KEY = `unclosed_tpl_1\nunclosed_tpl_2\n",
+            encoding="utf-8",
+        )
+        commit = self._commit("prefixed triple and backticks")
+
+        files, truncated = readable_diff.project_readable_diff(self.repo, base, commit)
+        self.assertTrue(truncated)
+        dumped = json.dumps(files, ensure_ascii=False)
+        for leak in (
+            "single_backtick_secret",
+            "multi_backtick_line_1",
+            "multi_backtick_line_2",
+            "var_secret",
+            "readonly_secret",
+            "raw_closed_1",
+            "f_closed_2",
+            "unclosed_tpl_1",
+            "unclosed_tpl_2",
+        ):
+            self.assertNotIn(leak, dumped)
+        by_path = {f["path"]: f for f in files}
+        self.assertFalse(by_path["closed_templates.ts"]["truncated"])
+        self.assertFalse(by_path["closed_py.py"]["truncated"])
+        self.assertTrue(by_path["unclosed_backtick.ts"]["truncated"])
+
 
 if __name__ == "__main__":
     unittest.main()

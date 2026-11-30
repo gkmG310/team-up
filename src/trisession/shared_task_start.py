@@ -496,8 +496,12 @@ def advance(service, deployment):
         return
 
     def blocked_step(conn, task_id):
-        return conn.execute("SELECT 1 FROM shared_pilot_steps WHERE task_id=? AND state<>'committed' "
-                            "AND action IN ('dispatch','review','codex_handback') LIMIT 1", (task_id,)).fetchone()
+        return conn.execute(
+            "SELECT step_id,action,state,result_json FROM shared_pilot_steps "
+            "WHERE task_id=? AND state<>'committed' AND action IN ('dispatch','review','codex_handback') "
+            "ORDER BY rowid LIMIT 1",
+            (task_id,),
+        ).fetchone()
 
     with service.store.lock(), service.op_lock:
         live, _ = service._load_deployment()
@@ -510,6 +514,21 @@ def advance(service, deployment):
         session = service._current_desktop_session()
         if session is None:
             return
+        task_id = ""
+        roles = ()
+        policy = "auto"
+
+        def step(action, role, payload, suffix=""):
+            request = {"op": "shared_pilot_step", "action": action, "task_id": task_id, "payload": payload,
+                       "step_id": "-".join(("run", task_id, action, role)) + suffix}
+            try:
+                return service._execute_shared_pilot_step(request, deployment)
+            except (DomainError, OSError):
+                # An already reserved operation is held by its persisted step state.
+                return {}
+
+        recover_role = ""
+        retry_epoch = ""
         with service.store.connect() as conn:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
@@ -524,23 +543,56 @@ def advance(service, deployment):
                     roles, policy = _require_approved_plan(conn, service, deployment, task_id)
                 except DomainError:
                     return
-                if blocked_step(conn, task_id):
-                    return
+                blocked = blocked_step(conn, task_id)
+                if blocked:
+                    b_step_id, b_action, b_state, b_result = blocked
+                    if b_action == "dispatch" and b_state == "unknown":
+                        role_hint = ""
+                        try:
+                            parsed = json.loads(b_result or "{}")
+                            if isinstance(parsed, dict) and isinstance(parsed.get("role"), str):
+                                role_hint = parsed["role"]
+                        except ValueError:
+                            pass
+                        if not role_hint:
+                            row = conn.execute(
+                                "SELECT role FROM shared_pilot_dispatch_roles WHERE task_id=? AND step_id=?",
+                                (task_id, b_step_id),
+                            ).fetchone()
+                            if row:
+                                role_hint = str(row[0])
+                        if not role_hint and b_step_id.startswith(f"run-{task_id}-dispatch-"):
+                            role_hint = b_step_id[len(f"run-{task_id}-dispatch-"):]
+                        if role_hint in ("dsh", "opencode"):
+                            existing = conn.execute(
+                                "SELECT count(*) FROM shared_pilot_steps "
+                                "WHERE task_id=? AND action='verify_delivery' AND step_id LIKE ?",
+                                (task_id, f"run-{task_id}-verify_delivery-{role_hint}-%"),
+                            ).fetchone()[0]
+                            if existing < 12:
+                                recover_role = role_hint
+                                retry_epoch = f"r{existing + 1}"
+                            else:
+                                return
+                        else:
+                            return
+                    else:
+                        return
         if not current:
             _promote(service, deployment, session)
             return
+        if recover_role:
+            recovery = step("verify_delivery", recover_role, {"role": recover_role}, "-" + retry_epoch)
+            if not recovery.get("ok"):
+                return
+            with service.store.connect() as conn:
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("BEGIN")
+                if blocked_step(conn, task_id):
+                    return
         branches = {branch["role"]: branch for branch in service.store.rows("branches", task_id=task_id)}
         if set(branches) != {"codex", *roles} or any(service.branch_pause_reason(branch) for branch in branches.values()):
             return
-
-        def step(action, role, payload, suffix=""):
-            request = {"op": "shared_pilot_step", "action": action, "task_id": task_id, "payload": payload,
-                       "step_id": "-".join(("run", task_id, action, role)) + suffix}
-            try:
-                return service._execute_shared_pilot_step(request, deployment)
-            except (DomainError, OSError):
-                # An already reserved operation is held by its persisted step state.
-                return {}
 
         def note_wake_problem(role, code):
             if branches[role].get("blocker") != code:

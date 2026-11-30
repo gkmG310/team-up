@@ -7,24 +7,44 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
 import os
 import re
+import select
 import socket
+import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
+import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, unquote
 
 WINDOW_DIR = Path(__file__).resolve().parent
 sys.path[:0] = [str(WINDOW_DIR.parent / "src"), str(WINDOW_DIR), str(WINDOW_DIR.parent / "scripts")]
 
+from trisession import (
+    chat_events,
+    lead_router,
+    ops_engine,
+    policy_bridge,
+    project_store,
+    readable_diff,
+    review_runner,
+)
 from trisession.adapters import build_registry
-from trisession.admin_auth import call_admin_pipe, get_current_windows_token_identity, load_coordinator_client
+from trisession.admin_auth import (
+    call_admin_pipe,
+    get_current_windows_token_identity,
+    load_coordinator_client,
+    verify_protected_path,
+)
+from trisession.attempt_worktree import GitOutputLimitError
 from trisession.core import Service
 from trisession.kimi_contract import to_kimi_2_2
 from trisession.shared_task_start import DRAFT_ID
@@ -42,6 +62,16 @@ DRAFT_STATUS_PATH = "/api/drafts/status"
 DRAFT_PROPOSE_PATH = "/api/drafts/propose"
 DRAFT_CHAT_PATH = "/api/drafts/chat"
 DIFF_PATH = "/api/diff"
+PROJECTS_PATH = "/api/projects"
+TASK_MESSAGES_RE = re.compile(r"^/api/tasks/([^/]+)/messages$")
+LEAD_PLAN_PATH = "/api/lead/plan"
+EVENTS_PATH = "/api/events"
+POLICY_REQUEST_PATH = "/api/policy/request"
+APPROVAL_FOCUS_PATH = "/api/approval/focus"
+REVIEWS_PATH = "/api/reviews"
+REVIEWS_RUN_PATH = "/api/reviews/run"
+OPS_STATUS_PATH = "/api/ops/status"
+MAX_WORKBENCH_POST_BYTES = MAX_TASK_DRAFT_BYTES
 MAX_DRAFT_CHAT_BYTES = 32768
 MAX_DRAFT_CHAT_CHARS = 2400
 MAX_DRAFT_CHAT_MESSAGES = 12
@@ -207,9 +237,300 @@ def _demo_snapshot() -> dict[str, Any]:
         return _DEMO_CACHE
 
 
-def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *,
-                 shared: bool = False, draft_call=None, deployment_id=""):
+def _safe_task_ref_segment(raw_segment: str) -> str:
+    if "%" in raw_segment:
+        decoded = unquote(raw_segment)
+        if "/" in decoded or "\\" in decoded or ".." in decoded:
+            raise ValueError("invalid_task_id")
+        raw_segment = decoded
+    return project_store._validate_task_id(raw_segment)
+
+
+def _redact_unified_diff_doc(raw_unified: str, suffix: str) -> tuple[str, bool]:
+    if not raw_unified:
+        return "", False
+    raw_redacted, raw_ambig = readable_diff._redact_document_checked(raw_unified, suffix=suffix)
+    if raw_ambig:
+        return "", True
+
+    lines = raw_unified.split("\n")
+    old_lines: list[str] = []
+    new_lines: list[str] = []
+    kinds: list[tuple[str, int, int]] = []
+    for line in lines:
+        if line.startswith(("diff ", "index ", "--- ", "+++ ", "@@ ", "\\")):
+            kinds.append(("hdr", -1, -1))
+        elif line.startswith("-"):
+            old_idx = len(old_lines)
+            old_lines.append(line[1:])
+            kinds.append(("-", old_idx, -1))
+        elif line.startswith("+"):
+            new_idx = len(new_lines)
+            new_lines.append(line[1:])
+            kinds.append(("+", -1, new_idx))
+        elif line.startswith(" "):
+            old_idx = len(old_lines)
+            new_idx = len(new_lines)
+            old_lines.append(line[1:])
+            new_lines.append(line[1:])
+            kinds.append((" ", old_idx, new_idx))
+        else:
+            kinds.append(("raw", -1, -1))
+
+    if not old_lines and not new_lines:
+        return raw_redacted, False
+
+    red_old_doc, old_ambig = readable_diff._redact_document_checked("\n".join(old_lines), suffix=suffix)
+    red_new_doc, new_ambig = readable_diff._redact_document_checked("\n".join(new_lines), suffix=suffix)
+    if old_ambig or new_ambig:
+        return "", True
+
+    red_old = red_old_doc.split("\n") if old_lines else []
+    red_new = red_new_doc.split("\n") if new_lines else []
+    raw_redacted_lines = raw_redacted.split("\n")
+    out: list[str] = []
+    for idx, (kind, o_idx, n_idx) in enumerate(kinds):
+        if kind == "-":
+            out.append("-" + red_old[o_idx])
+        elif kind == "+":
+            out.append("+" + red_new[n_idx])
+        elif kind == " ":
+            if red_old[o_idx] != red_new[n_idx]:
+                return "", True
+            out.append(" " + red_new[n_idx])
+        else:
+            out.append(raw_redacted_lines[idx] if idx < len(raw_redacted_lines) else "")
+    return "\n".join(out), False
+
+
+def _readable_wire_bytes(
+    files: list[dict[str, Any]],
+    truncated: bool,
+    *,
+    task_ref: str = "",
+    role: str = "",
+) -> int:
+    if task_ref or role:
+        payload: dict[str, Any] = {
+            "ok": True,
+            "taskRef": task_ref,
+            "role": role,
+            "mode": "readable",
+            "truncated": bool(truncated),
+            "files": files,
+        }
+    else:
+        payload = {"files": files, "truncated": bool(truncated)}
+    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _redact_readable_files_bounded(
+    files: list[dict[str, Any]],
+    *,
+    initial_truncated: bool = False,
+    task_ref: str = "",
+    role: str = "",
+) -> tuple[list[dict[str, Any]], bool]:
+    if not isinstance(files, list):
+        raise ValueError("invalid_readable_diff_files")
+    truncated = bool(initial_truncated) or (len(files) > readable_diff.MAX_FILES)
+    sanitized: list[dict[str, Any]] = []
+    total_rows = 0
+
+    for item in files[:readable_diff.MAX_FILES]:
+        if not isinstance(item, dict):
+            raise ValueError("invalid_readable_diff_item")
+        raw_path = str(item.get("path") or "")
+        suffix = Path(raw_path).suffix.casefold()
+        display_path = readable_diff.redact(raw_path)
+        status = str(item.get("status") or "modified")
+        item_truncated = bool(item.get("truncated", False))
+
+        raw_unified = str(item.get("unified") or "")
+        unified_text, unified_ambig = _redact_unified_diff_doc(raw_unified, suffix)
+
+        raw_rows = item.get("rows") if isinstance(item.get("rows"), list) else []
+        old_row_texts: list[str] = []
+        new_row_texts: list[str] = []
+        row_slots: list[tuple[Any, int | None, Any, int | None]] = []
+        for row in raw_rows:
+            if not isinstance(row, dict):
+                continue
+            old_val = row.get("oldText")
+            new_val = row.get("newText")
+            o_idx = None
+            n_idx = None
+            if isinstance(old_val, str):
+                o_idx = len(old_row_texts)
+                old_row_texts.append(old_val)
+            if isinstance(new_val, str):
+                n_idx = len(new_row_texts)
+                new_row_texts.append(new_val)
+            row_slots.append((row.get("oldNumber"), o_idx, row.get("newNumber"), n_idx))
+
+        red_old_rows, old_rows_ambig = readable_diff._redact_document_checked(
+            "\n".join(old_row_texts), suffix=suffix
+        )
+        red_new_rows, new_rows_ambig = readable_diff._redact_document_checked(
+            "\n".join(new_row_texts), suffix=suffix
+        )
+
+        if unified_ambig or old_rows_ambig or new_rows_ambig:
+            unified_text = ""
+            safe_rows: list[dict[str, Any]] = []
+            item_truncated = True
+        else:
+            old_red_list = red_old_rows.split("\n") if old_row_texts else []
+            new_red_list = red_new_rows.split("\n") if new_row_texts else []
+            safe_rows = []
+            for old_no, o_idx, new_no, n_idx in row_slots:
+                safe_rows.append({
+                    "oldNumber": old_no,
+                    "oldText": old_red_list[o_idx] if o_idx is not None else None,
+                    "newNumber": new_no,
+                    "newText": new_red_list[n_idx] if n_idx is not None else None,
+                })
+
+        remaining_rows = max(0, readable_diff.MAX_ROWS - total_rows)
+        if len(safe_rows) > remaining_rows:
+            safe_rows = safe_rows[:remaining_rows]
+            item_truncated = True
+
+        candidate = {
+            "path": display_path,
+            "status": status,
+            "unified": unified_text,
+            "rows": safe_rows,
+            "truncated": item_truncated,
+        }
+        candidate_truncated = truncated or item_truncated
+
+        if _readable_wire_bytes(
+            [*sanitized, candidate],
+            candidate_truncated,
+            task_ref=task_ref,
+            role=role,
+        ) <= readable_diff.MAX_DIFF_BYTES:
+            sanitized.append(candidate)
+            total_rows += len(safe_rows)
+            truncated = candidate_truncated
+            continue
+
+        meta_only = {
+            "path": display_path,
+            "status": status,
+            "unified": "",
+            "rows": [],
+            "truncated": True,
+        }
+        truncated = True
+        if _readable_wire_bytes(
+            [*sanitized, meta_only],
+            True,
+            task_ref=task_ref,
+            role=role,
+        ) <= readable_diff.MAX_DIFF_BYTES:
+            sanitized.append(meta_only)
+        else:
+            break
+
+    while sanitized and _readable_wire_bytes(
+        sanitized,
+        truncated,
+        task_ref=task_ref,
+        role=role,
+    ) > readable_diff.MAX_DIFF_BYTES:
+        sanitized.pop()
+        truncated = True
+
+    return sanitized, truncated
+
+
+def _redact_readable_files(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    sanitized, _ = _redact_readable_files_bounded(files)
+    return sanitized
+
+
+def _host_configs_from_snapshot(snapshot: dict[str, Any] | None, *, online: bool) -> dict[str, Any]:
+    if not isinstance(snapshot, dict):
+        return {host: None for host in ops_engine.ALL_HOSTS}
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in snapshot.get("bindingSessions") or []:
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            by_id[row["id"]] = row
+    configs: dict[str, Any] = {}
+    for host in ops_engine.ALL_HOSTS:
+        row = by_id.get(host)
+        if not row:
+            configs[host] = None
+            continue
+        state_val = str(row.get("state") or "")
+        if state_val == "unbound":
+            configs[host] = None
+        else:
+            configs[host] = {
+                "present": True,
+                "pipe_ok": bool(online),
+                "binding_verified": state_val == "verified",
+            }
+    return configs
+
+
+def make_handler(
+    state: WindowState | SharedWindowState | None,
+    demo: bool,
+    *,
+    shared: bool = False,
+    draft_call=None,
+    deployment_id="",
+    shared_config_dir: Path | None = None,
+    workbench_db_path: Path | str | None = None,
+    event_bus: chat_events.ChatEventBus | None = None,
+    readable_diff_fn=None,
+    diff_repo_resolver=None,
+    lead_planner=None,
+    quotas_provider=None,
+    registration_provider=None,
+    review_runner_fn=None,
+    ops_provider=None,
+    sse_heartbeat_sec: float = 5.0,
+    stop_event: threading.Event | None = None,
+):
+    bus = event_bus or chat_events.ChatEventBus()
+    bus_cond = threading.Condition()
+    db_lock = threading.Lock()
+    reviews_lock = threading.Lock()
+    policy_lock = threading.Lock()
+    stored_reviews: list[dict[str, Any]] = []
+    pending_policies: list[dict[str, Any]] = []
+    sse_stop = stop_event or threading.Event()
+    db_state: dict[str, Any] = {
+        "path": Path(workbench_db_path) if workbench_db_path is not None else None,
+        "tmpdir": None,
+        "ready": False,
+    }
+
+    def _publish_event(**kwargs) -> dict[str, Any]:
+        ev = bus.publish(**kwargs)
+        with bus_cond:
+            bus_cond.notify_all()
+        return ev
+
     class Handler(BaseHTTPRequestHandler):
+        def _open_db(self) -> sqlite3.Connection:
+            if db_state["path"] is None:
+                tmpdir = tempfile.TemporaryDirectory(prefix="teamup-wb-")
+                weakref.finalize(Handler, tmpdir.cleanup)
+                db_state["tmpdir"] = tmpdir
+                db_state["path"] = Path(tmpdir.name) / "workbench.sqlite3"
+            path = db_state["path"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(path), timeout=5.0)
+            if not db_state["ready"]:
+                project_store.ensure_schema(conn)
+                db_state["ready"] = True
+            return conn
+
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
@@ -311,9 +632,645 @@ def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *,
                 return
             self._draft_result(result)
 
+        def _read_json_post(self, max_bytes: int = MAX_WORKBENCH_POST_BYTES) -> dict[str, Any] | None:
+            if not self._draft_origin():
+                self._reject_post(403, "draft_origin_denied")
+                return None
+            types = self.headers.get_all("Content-Type", [])
+            if len(types) != 1 or self.headers.get_content_type() != "application/json":
+                self._reject_post(415, "draft_json_required")
+                return None
+            lengths = self.headers.get_all("Content-Length", [])
+            if (self.headers.get_all("Transfer-Encoding") is not None
+                    or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,5}", lengths[0])):
+                self._reject_post(400, "bad_request")
+                return None
+            size = int(lengths[0])
+            if size > max_bytes:
+                self._reject_post(413, "payload_too_large")
+                return None
+            self.connection.settimeout(SHARED_PIPE_TIMEOUT_SECONDS)
+            try:
+                raw = self.rfile.read(size)
+            except OSError:
+                self._draft_error(400, "bad_request")
+                return None
+            if len(raw) != size:
+                self._draft_error(400, "bad_request")
+                return None
+
+            def unique_fields(pairs):
+                fields = {}
+                for key, value in pairs:
+                    if key in fields:
+                        raise ValueError("duplicate_json_key")
+                    fields[key] = value
+                return fields
+
+            try:
+                parsed = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+                self._draft_error(400, "bad_request")
+                return None
+            if not isinstance(parsed, dict):
+                self._draft_error(400, "bad_request")
+                return None
+            return parsed
+
+        def _parse_query(self, query: str, *, max_fields: int = 8) -> dict[str, str]:
+            if len(query) > 512:
+                raise ValueError("query_too_long")
+            if not query:
+                return {}
+            pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=False, max_num_fields=max_fields)
+            out: dict[str, str] = {}
+            for key, value in pairs:
+                if key in out:
+                    raise ValueError("duplicate_query_param")
+                out[key] = value
+            return out
+
+        def _projects_get(self, query: str) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            try:
+                params = self._parse_query(query, max_fields=2)
+                if not set(params) <= {"include_archived"}:
+                    raise ValueError("unexpected_query_param")
+                raw_inc = params.get("include_archived", "0").strip().lower()
+                if raw_inc in ("0", "false", ""):
+                    include_archived = False
+                elif raw_inc in ("1", "true"):
+                    include_archived = True
+                else:
+                    raise ValueError("invalid_include_archived")
+            except ValueError as exc:
+                self._draft_error(400, str(exc) or "bad_request")
+                return
+            with db_lock, closing(self._open_db()) as conn:
+                projects = project_store.list_projects(conn, include_archived=include_archived)
+            self._draft_json(200, {"ok": True, "projects": projects})
+
+        def _projects_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            allowed = {"name", "workspace_path", "project_id", "repo_branch"}
+            if not set(data) <= allowed or "name" not in data or "workspace_path" not in data:
+                self._draft_error(400, "bad_project_request")
+                return
+            try:
+                with db_lock, closing(self._open_db()) as conn:
+                    project = project_store.create_project(
+                        conn,
+                        data["name"],
+                        data["workspace_path"],
+                        project_id=data.get("project_id"),
+                        repo_branch=data.get("repo_branch", ""),
+                    )
+            except ValueError as exc:
+                code = str(exc)
+                self._draft_error(409 if code == "project_id_conflict" else 400, code)
+                return
+            self._draft_json(201, {"ok": True, "project": project})
+
+        def _task_messages_get(self, raw_task_ref: str, query: str) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            try:
+                task_ref = _safe_task_ref_segment(raw_task_ref)
+                params = self._parse_query(query, max_fields=4)
+                if not set(params) <= {"project_id", "since_id", "limit"}:
+                    raise ValueError("unexpected_query_param")
+                project_id = params.get("project_id") or project_store.DEFAULT_PROJECT_ID
+                since_raw = params.get("since_id", "0")
+                limit_raw = params.get("limit", "100")
+                if not re.fullmatch(r"[0-9]{1,10}", since_raw) or not re.fullmatch(r"[0-9]{1,4}", limit_raw):
+                    raise ValueError("invalid_cursor_or_limit")
+                since_id = int(since_raw)
+                limit = int(limit_raw)
+                with db_lock, closing(self._open_db()) as conn:
+                    messages = project_store.list_messages(
+                        conn, project_id, task_id=task_ref, since_id=since_id, limit=limit,
+                    )
+            except ValueError as exc:
+                self._draft_error(400, str(exc) or "bad_request")
+                return
+            cursor = messages[-1]["id"] if messages else since_id
+            self._draft_json(200, {
+                "ok": True,
+                "projectId": project_id,
+                "taskRef": task_ref,
+                "messages": messages,
+                "cursor": cursor,
+            })
+
+        def _task_messages_post(self, raw_task_ref: str) -> None:
+            try:
+                task_ref = _safe_task_ref_segment(raw_task_ref)
+            except ValueError as exc:
+                if not self._draft_origin():
+                    self._reject_post(403, "draft_origin_denied")
+                    return
+                self._reject_post(400, str(exc))
+                return
+            data = self._read_json_post()
+            if data is None:
+                return
+            allowed = {
+                "project_id", "projectId", "sender_role", "senderRole",
+                "kind", "msg_kind", "title", "body", "text", "content", "meta",
+            }
+            if not set(data) <= allowed:
+                self._draft_error(400, "bad_message_request")
+                return
+            body_text = data.get("body", data.get("text", data.get("content")))
+            if not isinstance(body_text, str) or not body_text.strip():
+                self._draft_error(400, "message_body_required")
+                return
+            project_id = data.get("project_id", data.get("projectId", project_store.DEFAULT_PROJECT_ID))
+            sender_role = data.get("sender_role", data.get("senderRole", "user"))
+            msg_kind = data.get("kind", data.get("msg_kind", "user_followup"))
+            title = data.get("title", "")
+            meta = data.get("meta")
+            if meta is None:
+                meta = {}
+            if not isinstance(msg_kind, str) or msg_kind not in chat_events.EVENT_KINDS:
+                self._draft_error(400, "invalid_event_kind")
+                return
+            try:
+                with db_lock, closing(self._open_db()) as conn:
+                    msg = project_store.append_message(
+                        conn,
+                        project_id,
+                        task_ref,
+                        sender_role,
+                        msg_kind,
+                        title=title,
+                        body=body_text,
+                        meta=meta,
+                    )
+                event = _publish_event(
+                    project_id=project_id,
+                    task_id=task_ref,
+                    sender_role=sender_role,
+                    kind=msg_kind,
+                    text=body_text,
+                    meta={**meta, "msgId": msg["id"]},
+                )
+            except ValueError as exc:
+                code = str(exc)
+                status_code = 409 if code == "task_project_mismatch" else 404 if code == "unknown_project" else 400
+                self._draft_error(status_code, code)
+                return
+            self._draft_json(201, {"ok": True, "message": msg, "event": event})
+
+        def _live_quotas(self, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+            if callable(quotas_provider):
+                provided = quotas_provider()
+                if isinstance(provided, dict):
+                    return provided
+            if isinstance(snapshot, dict):
+                stardust = snapshot.get("stardust")
+                if isinstance(stardust, dict) and isinstance(stardust.get("quota"), dict):
+                    return stardust["quota"]
+                if isinstance(snapshot.get("quota"), dict):
+                    return snapshot["quota"]
+            return {}
+
+        def _lead_plan_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            allowed = {
+                "prompt", "message", "messages", "project_id", "projectId",
+                "task_id", "taskId", "task_ref", "taskRef",
+                "previous_plan", "previousPlan",
+                "pinned_roles", "pinnedRoles",
+                "target_roles", "targetRoles",
+            }
+            if not set(data) <= allowed:
+                self._draft_error(400, "bad_lead_plan_request")
+                return
+            messages = data.get("messages")
+            if "messages" in data and messages is not None:
+                if not isinstance(messages, list) or len(messages) > MAX_DRAFT_CHAT_MESSAGES:
+                    self._draft_error(400, "invalid_lead_messages")
+                    return
+                for turn in messages:
+                    if not isinstance(turn, dict):
+                        self._draft_error(400, "invalid_lead_messages")
+                        return
+                    turn_role = turn.get("role")
+                    turn_content = turn.get("content")
+                    if turn_role not in ("user", "assistant") or not isinstance(turn_content, str):
+                        self._draft_error(400, "invalid_lead_messages")
+                        return
+                    if len(turn_content) > MAX_DRAFT_CHAT_CHARS:
+                        self._draft_error(400, "invalid_lead_messages")
+                        return
+            prompt = data.get("prompt", data.get("message"))
+            if prompt is None and isinstance(messages, list):
+                for turn in reversed(messages):
+                    if turn.get("role") == "user" and turn.get("content", "").strip():
+                        prompt = turn["content"]
+                        break
+            project_id = data.get("project_id", data.get("projectId", project_store.DEFAULT_PROJECT_ID))
+            explicit_task = data.get("task_id", data.get("taskId", data.get("task_ref", data.get("taskRef"))))
+            previous_plan = data.get("previous_plan", data.get("previousPlan"))
+            pinned_roles = data.get("pinned_roles", data.get("pinnedRoles"))
+            target_roles = data.get("target_roles", data.get("targetRoles"))
+            snapshot, _, _ = self._snapshot()
+            quotas = self._live_quotas(snapshot)
+            try:
+                if not isinstance(project_id, str) or not project_store._PROJECT_ID_RE.match(project_id):
+                    raise ValueError("invalid_project_id")
+                if explicit_task is not None:
+                    task_id = project_store._validate_task_id(explicit_task)
+                else:
+                    task_id = ""
+                plan = lead_router.plan_task_dispatch(
+                    prompt,
+                    quotas=quotas,
+                    previous_plan=previous_plan,
+                    pinned_roles=pinned_roles,
+                    target_roles=target_roles,
+                    local_planner=lead_planner,
+                )
+                if not task_id:
+                    for sub in plan.get("subtasks") or []:
+                        ho = sub.get("handoff") if isinstance(sub, dict) else None
+                        if isinstance(ho, dict) and isinstance(ho.get("taskRef"), str) and ho["taskRef"]:
+                            task_id = ho["taskRef"]
+                            break
+                if not task_id:
+                    snap_task = snapshot.get("task") if isinstance(snapshot, dict) else None
+                    if isinstance(snap_task, dict) and isinstance(snap_task.get("id"), str) and snap_task["id"]:
+                        task_id = snap_task["id"]
+                    else:
+                        task_id = "TASK-00000000"
+                thinking_event = _publish_event(
+                    project_id=project_id,
+                    task_id=task_id,
+                    sender_role="codex",
+                    kind="lead_thinking",
+                    text=plan["thinkingSummary"],
+                    meta={
+                        "plannerUsed": plan["plannerUsed"],
+                        "scope": plan["scope"],
+                        "warnings": list(plan["warnings"]),
+                    },
+                )
+                plan_event = _publish_event(
+                    project_id=project_id,
+                    task_id=task_id,
+                    sender_role="codex",
+                    kind="lead_plan",
+                    text=f"{plan['title']}（{plan['scope']}）",
+                    meta={
+                        "title": plan["title"],
+                        "scope": plan["scope"],
+                        "plannerUsed": plan["plannerUsed"],
+                        "warnings": list(plan["warnings"]),
+                        "subtasks": list(plan["subtasks"]),
+                    },
+                )
+            except (ValueError, TypeError) as exc:
+                self._draft_error(400, str(exc) or "bad_lead_plan_request")
+                return
+            self._draft_json(200, {
+                "ok": True,
+                "plan": plan,
+                "events": [thinking_event, plan_event],
+            })
+
+        def _client_disconnected(self) -> bool:
+            if sse_stop.is_set():
+                return True
+            try:
+                sock = self.connection
+                readable, _, errored = select.select([sock], [], [sock], 0)
+                if errored:
+                    return True
+                if readable:
+                    peeked = sock.recv(1, socket.MSG_PEEK)
+                    if peeked == b"":
+                        return True
+            except (OSError, ValueError, AttributeError, TypeError):
+                return True
+            return False
+
+        def _events_get(self, query: str) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            try:
+                params = self._parse_query(query, max_fields=6)
+                if not set(params) <= {"since", "project_id", "task_id", "limit", "stream"}:
+                    raise ValueError("unexpected_query_param")
+                since_raw = params.get("since", "0")
+                limit_raw = params.get("limit", "200")
+                if not re.fullmatch(r"[0-9]{1,10}", since_raw) or not re.fullmatch(r"[0-9]{1,4}", limit_raw):
+                    raise ValueError("invalid_cursor_or_limit")
+                since_seq = int(since_raw)
+                limit = int(limit_raw)
+                project_id = params.get("project_id") or None
+                task_id = params.get("task_id") or None
+                stream_param = params.get("stream", "").strip().lower()
+                if stream_param not in ("", "0", "1", "true", "false"):
+                    raise ValueError("invalid_stream_param")
+                accept = (self.headers.get("Accept") or "").lower()
+                sse_mode = ("text/event-stream" in accept) or (stream_param in ("1", "true"))
+                info = bus.replay_info(since_seq, project_id=project_id, task_id=task_id, limit=limit)
+            except ValueError as exc:
+                self._draft_error(400, str(exc) or "bad_events_query")
+                return
+
+            if not sse_mode:
+                events = info["events"]
+                cursor = events[-1]["seq"] if events else max(since_seq, info["latest_seq"])
+                self._draft_json(200, {
+                    "ok": True,
+                    "events": events,
+                    "cursor": cursor,
+                    "fellBehind": info["fell_behind"],
+                    "latestSeq": info["latest_seq"],
+                })
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            if shared:
+                self.send_header("Content-Security-Policy", WORKBENCH_CSP if draft_call is not None else SHARED_CSP)
+                self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            cursor = since_seq
+            try:
+                for ev in info["events"]:
+                    self.wfile.write(chat_events.format_sse(ev).encode("utf-8"))
+                    cursor = max(cursor, int(ev["seq"]))
+                self.wfile.write(chat_events.format_sse_heartbeat().encode("utf-8"))
+                self.wfile.flush()
+                last_beat = time.monotonic()
+                hb_interval = max(0.05, float(sse_heartbeat_sec))
+                while not self._client_disconnected():
+                    with bus_cond:
+                        bus_cond.wait(timeout=0.15)
+                    if self._client_disconnected():
+                        break
+                    pending = bus.since(cursor, project_id=project_id, task_id=task_id, limit=limit)
+                    wrote = False
+                    for ev in pending:
+                        self.wfile.write(chat_events.format_sse(ev).encode("utf-8"))
+                        cursor = max(cursor, int(ev["seq"]))
+                        wrote = True
+                    now = time.monotonic()
+                    if now - last_beat >= hb_interval:
+                        self.wfile.write(chat_events.format_sse_heartbeat().encode("utf-8"))
+                        last_beat = now
+                        wrote = True
+                    if wrote:
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ValueError):
+                return
+
+        def _policy_request_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            allowed = {"policy", "target_policy", "requested_by", "reason"}
+            if not set(data) <= allowed:
+                self._draft_error(400, "bad_policy_request")
+                return
+            target = data.get("target_policy", data.get("policy"))
+            requested_by = data.get("requested_by", "workbench")
+            reason = data.get("reason", "")
+            try:
+                pending = policy_bridge.queue_policy_change(
+                    target,
+                    requested_by=requested_by,
+                    reason=reason,
+                )
+            except ValueError as exc:
+                self._draft_error(400, str(exc) or "invalid_policy")
+                return
+            with policy_lock:
+                pending_policies.append(pending)
+                if len(pending_policies) > 20:
+                    del pending_policies[:-20]
+            self._draft_json(202, {
+                "ok": True,
+                **pending,
+                "hint": policy_bridge.MANUAL_SWITCH_HINT,
+            })
+
+        def _resolve_registered_window(self) -> dict[str, Any] | None:
+            if callable(registration_provider):
+                reg = registration_provider()
+                return reg if isinstance(reg, dict) else None
+            if shared_config_dir is not None:
+                reg_path = Path(shared_config_dir) / "approval-window.json"
+                try:
+                    if reg_path.is_file() and verify_protected_path(reg_path, exact_trust=True):
+                        loaded = json.loads(reg_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            loaded.setdefault("registration_path", str(reg_path))
+                            return loaded
+                except (OSError, ValueError, TypeError):
+                    return None
+            return None
+
+        def _approval_focus_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            # Never trust client-supplied pid/hwnd/registration paths.
+            registered_window = self._resolve_registered_window()
+            result = policy_bridge.focus_high_il_window(
+                title=policy_bridge.WINDOW_TITLE,
+                registered_window=registered_window,
+            )
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                reason = str((result or {}).get("reason") or "untrusted_window_identity")
+                hint = str((result or {}).get("hint") or policy_bridge.MANUAL_SWITCH_HINT)
+                self._draft_json(200, {"ok": False, "reason": reason, "hint": hint})
+                return
+            self._draft_json(200, {
+                "ok": True,
+                **{k: result[k] for k in ("hwnd", "pid", "title") if k in result},
+            })
+
+        def _reviews_get(self, query: str) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            try:
+                params = self._parse_query(query, max_fields=2)
+                if not set(params) <= {"task_ref", "task_id"}:
+                    raise ValueError("unexpected_query_param")
+                task_filter = params.get("task_ref") or params.get("task_id") or None
+                if task_filter is not None:
+                    task_filter = project_store._validate_task_id(task_filter)
+            except ValueError as exc:
+                self._draft_error(400, str(exc) or "bad_request")
+                return
+            with reviews_lock:
+                items = [
+                    dict(r) for r in stored_reviews
+                    if task_filter is None or r.get("taskRef") == task_filter
+                ]
+            self._draft_json(200, {
+                "ok": True,
+                "reviews": items,
+                "latest": items[-1] if items else None,
+            })
+
+        def _reviews_run_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            allowed = {"mode", "reviewers", "project_id", "projectId", "task_ref", "taskRef"}
+            if not set(data) <= allowed:
+                self._draft_error(400, "bad_review_request")
+                return
+            mode = data.get("mode", "committee")
+            reviewers = data.get("reviewers")
+            project_id = data.get("project_id", data.get("projectId"))
+            task_ref = data.get("task_ref", data.get("taskRef"))
+            if mode not in ("advisor", "committee"):
+                self._draft_error(400, "invalid_review_mode")
+                return
+            if project_id is not None and (not isinstance(project_id, str) or not project_store._PROJECT_ID_RE.match(project_id)):
+                self._draft_error(400, "invalid_project_id")
+                return
+            if task_ref is not None:
+                try:
+                    task_ref = project_store._validate_task_id(task_ref)
+                except ValueError:
+                    self._draft_error(400, "invalid_task_id")
+                    return
+            if reviewers is not None:
+                if isinstance(reviewers, str):
+                    if reviewers not in SHARED_ROLE_NAMES:
+                        self._draft_error(400, "invalid_reviewer_role")
+                        return
+                elif isinstance(reviewers, list) and all(isinstance(r, str) and r in SHARED_ROLE_NAMES for r in reviewers):
+                    pass
+                else:
+                    self._draft_error(400, "invalid_reviewers")
+                    return
+            snapshot, _, _ = self._snapshot()
+            if not isinstance(snapshot, dict):
+                self._draft_error(503, "snapshot_unavailable")
+                return
+            snap_for_review = dict(snapshot)
+            if project_id:
+                snap_for_review["projectId"] = project_id
+            if task_ref:
+                snap_task = dict(snap_for_review.get("task") if isinstance(snap_for_review.get("task"), dict) else {})
+                snap_task["id"] = task_ref
+                snap_for_review["task"] = snap_task
+
+            def _emit_to_bus(ev: dict[str, Any]) -> None:
+                _publish_event(
+                    project_id=ev["projectId"],
+                    task_id=ev["taskId"],
+                    sender_role=ev["senderRole"],
+                    kind=ev["kind"],
+                    text=ev["text"],
+                    meta=ev.get("meta"),
+                    event_id=ev.get("id"),
+                    ts=ev.get("ts"),
+                )
+
+            try:
+                result = review_runner.run_review(
+                    snap_for_review,
+                    mode=mode,
+                    reviewers=reviewers,
+                    runner=review_runner_fn,
+                    emit_event=_emit_to_bus,
+                )
+            except (ValueError, TypeError, review_runner.ReviewIsolationError) as exc:
+                self._draft_error(409, str(exc) or "review_unavailable")
+                return
+            record = {**result, "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            with reviews_lock:
+                stored_reviews.append(record)
+                if len(stored_reviews) > 20:
+                    del stored_reviews[:-20]
+            self._draft_json(200, {"ok": True, "review": record})
+
+        def _ops_status_get(self) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            snapshot, online, _ = self._snapshot()
+            dep_id = deployment_id
+            ledger_id = ""
+            services_ok = bool(online and snapshot is not None)
+            host_configs = _host_configs_from_snapshot(snapshot, online=online)
+            lock_holders: list[dict[str, Any]] = []
+            if isinstance(snapshot, dict):
+                source_info = snapshot.get("source")
+                if isinstance(source_info, dict) and isinstance(source_info.get("snapshotId"), str):
+                    ledger_id = source_info["snapshotId"]
+            if callable(ops_provider):
+                provided = ops_provider()
+                if isinstance(provided, dict):
+                    if isinstance(provided.get("deployment_id"), str):
+                        dep_id = provided["deployment_id"]
+                    if isinstance(provided.get("ledger_id"), str):
+                        ledger_id = provided["ledger_id"]
+                    if "services_ok" in provided:
+                        services_ok = bool(provided["services_ok"])
+                    if isinstance(provided.get("host_configs"), dict):
+                        host_configs = provided["host_configs"]
+                    if isinstance(provided.get("lock_holders"), list):
+                        lock_holders = provided["lock_holders"]
+            self_check = ops_engine.host_self_check(host_configs)
+            card = ops_engine.build_ops_status_card(
+                deployment_id=dep_id,
+                ledger_id=ledger_id,
+                services_ok=services_ok,
+                host_summary=self_check,
+                lock_holders=lock_holders,
+            )
+            self._draft_json(200, {
+                "ok": True,
+                "statusCard": card,
+                "card": card,
+                "hosts": card["hosts"],
+                "hostSelfCheck": self_check,
+            })
+
         def do_POST(self) -> None:  # noqa: N802
             if not shared or draft_call is None:
                 self.send_error(501)
+                return
+            path, _, _ = self.path.partition("?")
+            if path == PROJECTS_PATH:
+                self._projects_post()
+                return
+            if match := TASK_MESSAGES_RE.fullmatch(path):
+                self._task_messages_post(match.group(1))
+                return
+            if path == LEAD_PLAN_PATH:
+                self._lead_plan_post()
+                return
+            if path == POLICY_REQUEST_PATH:
+                self._policy_request_post()
+                return
+            if path == APPROVAL_FOCUS_PATH:
+                self._approval_focus_post()
+                return
+            if path == REVIEWS_RUN_PATH:
+                self._reviews_run_post()
                 return
             if self.path not in (DRAFT_PROPOSE_PATH, DRAFT_CHAT_PATH):
                 self._reject_post(404, "not_found")
@@ -357,24 +1314,82 @@ def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *,
             else:
                 self._draft_result(result, submit=True)
 
+        def _readable_diff(self, task_ref: str, role: str) -> None:
+            if readable_diff_fn is None and diff_repo_resolver is None:
+                self._draft_error(404, "readable_diff_unavailable")
+                return
+            try:
+                if diff_repo_resolver is not None:
+                    resolved = diff_repo_resolver(task_ref=task_ref, role=role)
+                    if (not isinstance(resolved, dict)
+                            or not resolved.get("repo")
+                            or not resolved.get("base")
+                            or not resolved.get("commit")):
+                        self._draft_error(404, "readable_diff_unavailable")
+                        return
+                    files, truncated = readable_diff.project_readable_diff(
+                        Path(resolved["repo"]),
+                        str(resolved["base"]),
+                        str(resolved["commit"]),
+                    )
+                else:
+                    result = readable_diff_fn(task_ref=task_ref, role=role)
+                    if isinstance(result, tuple) and len(result) == 2:
+                        files, truncated = result
+                    elif isinstance(result, dict) and {"repo", "base", "commit"} <= result.keys():
+                        files, truncated = readable_diff.project_readable_diff(
+                            Path(result["repo"]),
+                            str(result["base"]),
+                            str(result["commit"]),
+                        )
+                    elif isinstance(result, dict) and isinstance(result.get("files"), list):
+                        files = result["files"]
+                        truncated = bool(result.get("truncated", False))
+                    else:
+                        self._draft_error(404, "readable_diff_unavailable")
+                        return
+                safe_files, bounded_truncated = _redact_readable_files_bounded(
+                    files,
+                    initial_truncated=bool(truncated),
+                    task_ref=task_ref,
+                    role=role,
+                )
+            except (ValueError, TypeError, GitOutputLimitError, OSError):
+                self._draft_error(404, "readable_diff_unavailable")
+                return
+            wire = json.dumps({
+                "ok": True,
+                "taskRef": task_ref,
+                "role": role,
+                "mode": "readable",
+                "truncated": bool(bounded_truncated),
+                "files": safe_files,
+            }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self._send(200, wire, "application/json; charset=utf-8")
+
         def _diff(self, query):
             if not self._draft_origin(browser_read=True):
                 self._draft_error(403, "diff_origin_denied")
                 return
             try:
-                if len(query) > 128:
+                if len(query) > 192:
                     raise ValueError("invalid diff query")
-                pairs = parse_qsl(query, strict_parsing=True, max_num_fields=2)
+                pairs = parse_qsl(query, strict_parsing=True, max_num_fields=3)
                 values = dict(pairs)
-                if (len(pairs) != 2 or set(values) != {"task_ref", "role"}
+                if (len(pairs) != len(values)
+                        or set(values) not in ({"task_ref", "role"}, {"task_ref", "role", "mode"})
                         or not re.fullmatch(r"TASK-[0-9A-F]{8}", values["task_ref"])
                         or values["role"] not in SHARED_ROLE_NAMES.keys() - {"codex"}):
                     raise ValueError("invalid diff query")
             except ValueError:
                 self._draft_error(400, "bad_diff_query")
                 return
+            if values.get("mode") == "readable":
+                self._readable_diff(values["task_ref"], values["role"])
+                return
             try:
-                result = draft_call("board_diff", deployment_id=deployment_id, **values)
+                result = draft_call("board_diff", deployment_id=deployment_id,
+                                    task_ref=values["task_ref"], role=values["role"])
             except (OSError, ValueError, RuntimeError):
                 self._draft_error(503, "diff_unavailable")
                 return
@@ -419,6 +1434,21 @@ def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *,
                 return
             if path == DIFF_PATH and shared and draft_call is not None:
                 self._diff(query)
+                return
+            if path == PROJECTS_PATH and shared and draft_call is not None:
+                self._projects_get(query)
+                return
+            if (match := TASK_MESSAGES_RE.fullmatch(path)) and shared and draft_call is not None:
+                self._task_messages_get(match.group(1), query)
+                return
+            if path == EVENTS_PATH and shared and draft_call is not None:
+                self._events_get(query)
+                return
+            if path == REVIEWS_PATH and shared and draft_call is not None:
+                self._reviews_get(query)
+                return
+            if path == OPS_STATUS_PATH and shared and draft_call is not None:
+                self._ops_status_get()
                 return
             if path in ("/", "/index.html"):
                 page = (VENDOR / "index.html").read_bytes()
@@ -551,6 +1581,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--demo", action="store_true")
     parser.add_argument("--shared-config-dir", type=Path)
+    parser.add_argument("--workbench-db", type=Path)
     parser.add_argument("--detach-console", action="store_true")
     args = parser.parse_args(argv)
     shared = args.shared_config_dir is not None
@@ -569,8 +1600,22 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(exc))
     else:
         state = None if args.demo else WindowState(args.board_url, args.token, args.task, 2, contract="2.2")
-    handler = make_handler(state, args.demo, shared=shared, draft_call=draft_call,
-                           deployment_id=channel[0]["deployment_id"] if shared else "")
+    dep_id = channel[0]["deployment_id"] if shared else ""
+    wb_db = args.workbench_db
+    if shared and draft_call is not None and wb_db is None:
+        safe_dep = re.sub(r"[^A-Za-z0-9._-]", "_", dep_id or "local")
+        wb_db = Path(tempfile.gettempdir()) / "teamup-workbench" / f"{safe_dep}.sqlite3"
+    stop = threading.Event()
+    handler = make_handler(
+        state,
+        args.demo,
+        shared=shared,
+        draft_call=draft_call,
+        deployment_id=dep_id,
+        shared_config_dir=args.shared_config_dir,
+        workbench_db_path=wb_db,
+        stop_event=stop,
+    )
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
     server.daemon_threads = True
     if args.detach_console and shared and os.name == "nt":
@@ -578,7 +1623,6 @@ def main(argv: list[str] | None = None) -> int:
         ctypes.windll.kernel32.FreeConsole()
     else:
         print(f"Kimi 只读窗: http://127.0.0.1:{server.server_port}/", flush=True)
-    stop = threading.Event()
     poller = threading.Thread(target=state.poll, args=(stop,), daemon=True) if shared else None
     if poller:
         poller.start()

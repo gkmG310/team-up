@@ -210,6 +210,8 @@ export function apply(ctx, config) {
   const port = Number(config.port || 39011)
   const lockTimeoutMs = clampInt(config.lock_timeout_ms, DEFAULT_LOCK_TIMEOUT_MS, 100, 120000)
   const lockStaleMs = clampInt(config.lock_stale_ms, DEFAULT_LOCK_STALE_MS, 100, 3600000)
+  const readbackRetryMs = clampInt(config.readback_retry_ms, 1500, 0, 5000)
+  const readbackPollMs = clampInt(config.readback_poll_ms, 100, 20, 500)
   const lockPath = statePath ? `${statePath}.lock` : ''
   const markerPath = statePath ? `${statePath}.initialized` : ''
 
@@ -867,11 +869,32 @@ export function apply(ctx, config) {
     }
   }
 
+  const shouldRetryReadback = (rb) => Boolean(
+    rb && rb.status === 'unknown'
+    && rb.detail === 'accepted_but_native_identity_not_found'
+    && (!Array.isArray(rb.capability_gap) || rb.capability_gap.length === 0)
+  )
+
   const readbackAndPersist = async (receipt, deliveryId) => {
     let readback
     try {
       readback = await readbackDelivery(receipt, deliveryId)
       applyReadback(receipt, readback)
+      if (readbackRetryMs > 0 && shouldRetryReadback(readback)) {
+        const deadline = Date.now() + readbackRetryMs
+        while (!stopped && !expired() && Date.now() < deadline && shouldRetryReadback(readback)) {
+          const remaining = deadline - Date.now()
+          if (remaining <= 0) break
+          await sleep(Math.min(readbackPollMs, remaining))
+          if (stopped || expired()) break
+          const nextReadback = await readbackDelivery(receipt, deliveryId)
+          readback = nextReadback
+          applyReadback(receipt, readback)
+          if (readback.status === 'submitted' || readback.status === 'queued') {
+            break
+          }
+        }
+      }
     } catch (error) {
       receipt.readback_at = nowIso()
       receipt.detail = receipt.detail || 'readback_error'
@@ -965,6 +988,21 @@ export function apply(ctx, config) {
   const keyFile = String(config.tls_key_file || '')
   if (tlsRequired && (!certFile || !keyFile)) throw new Error('bridge_tls_required')
   if (!tlsRequired && (certFile || keyFile)) throw new Error('bridge_tls_mode_invalid')
+  const realDeliveryEnabled = () => {
+    if (process.env.TRISESSION_ALLOW_REAL_DELIVERY === '0') return false
+    if (config.allow_real_delivery === false) return false
+    if (!Boolean(token)) return false
+    if (tlsRequired && Boolean(certFile && keyFile) && (config.allow_real_delivery === true || boundedPilot)) {
+      return true
+    }
+    if (process.env.TRISESSION_ALLOW_REAL_DELIVERY === '1') {
+      if (config.session_rebind === true && (!tlsRequired || config.allow_real_delivery !== true)) {
+        return false
+      }
+      return !tlsRequired || Boolean(certFile && keyFile)
+    }
+    return false
+  }
   const liveTarget = (targetId) => {
     const session = ctx?.sessions?.get?.(targetId)
     const agent = ctx?.agents?.get?.(targetId)
@@ -1057,7 +1095,7 @@ export function apply(ctx, config) {
       }
 
       if (req.method === 'POST' && url.pathname === '/deliver') {
-        if (process.env.TRISESSION_ALLOW_REAL_DELIVERY !== '1' && !(boundedPilot && config.allow_real_delivery === true)) {
+        if (!realDeliveryEnabled()) {
           json(res, 403, { error: 'real_delivery_disabled' })
           return
         }
@@ -1313,7 +1351,7 @@ export function apply(ctx, config) {
       }
 
       if (req.method === 'POST' && url.pathname === '/stop') {
-        if (process.env.TRISESSION_ALLOW_REAL_DELIVERY !== '1') {
+        if (!realDeliveryEnabled()) {
           json(res, 403, { error: 'real_delivery_disabled' }); return
         }
         const body = await readBody(req) || {}

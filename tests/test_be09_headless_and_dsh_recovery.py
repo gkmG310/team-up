@@ -1,0 +1,568 @@
+"""BE-09 regressions: DSH bridge TLS/lag recovery, verify_delivery recovery, and headless tracks."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+import urllib.error
+import urllib.request
+
+IMPL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(IMPL / "src"))
+
+from scripts import headless_desktop as desktop  # noqa: E402
+from scripts.six_host_shared_pilot import make_test_plan  # noqa: E402
+from tests import test_shared_task_start as start_fixture  # noqa: E402
+from trisession import headless_coordinator as coordinator  # noqa: E402
+from trisession import shared_pilot_steps as steps  # noqa: E402
+from trisession import shared_task_start as start  # noqa: E402
+from trisession.adapters import HostBridgeAdapter  # noqa: E402
+from trisession.admin_auth import directory_physical_identity  # noqa: E402
+from trisession.core import DomainError, utcnow  # noqa: E402
+from trisession.headless_job import HeadlessProcessResult  # noqa: E402
+
+BRIDGE_PLUGIN = IMPL / "dsh-host-bridge" / "index.js"
+NODE = os.environ.get("NODE_BINARY", "node")
+OPENSSL = Path(r"C:\Program Files\Git\usr\bin\openssl.exe")
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _envelope(delivery_id: str, *, workspace: str) -> dict:
+    return {
+        "host": "dsh-desktop",
+        "account": "prod-acct",
+        "workspace": workspace,
+        "session_id": "prod-session",
+        "task_id": "T-20261130-120000-abcdef",
+        "attempt_no": 1,
+        "dispatch_id": "T-20261130-120000-abcdef/dsh/a1",
+        "delivery_id": delivery_id,
+        "kind": "dispatch",
+        "task_title": "BE-09 DSH bridge check",
+        "task_role": "dsh",
+        "write_scope": "scope:branch",
+        "scope": "verify delayed event convergence and fixed TLS gate",
+    }
+
+
+_LAG_HARNESS = r"""
+import { pathToFileURL } from 'node:url'
+import { readFileSync, appendFileSync } from 'node:fs'
+
+const pluginPath = process.argv[2]
+const configPath = process.argv[3]
+const config = JSON.parse(readFileSync(configPath, 'utf8'))
+const callsPath = process.env.FAKE_CALLS
+const lagMs = Number(process.env.FAKE_EVENT_LAG_MS || '0')
+
+function logCall(kind, data = {}) {
+  try { appendFileSync(callsPath, JSON.stringify({ kind, at: Date.now(), ...data }) + '\n') } catch {}
+}
+
+let seq = 10
+let counter = 0
+const records = []
+
+const sessionController = {
+  async state(request) {
+    return { cursor: seq, active: true, running: false, queue: [], pendingInput: [], sessionId: request.sessionId }
+  },
+  async events(request) {
+    const through = Number.isSafeInteger(request?.throughSeq) ? request.throughSeq : seq
+    const visible = records.filter((r) => r.seq <= through)
+    logCall('events', { count: visible.length })
+    return {
+      records: visible.map((event) => ({ type: 'event', event })),
+      hasMore: false,
+      cursor: visible.length ? visible[visible.length - 1].seq : through,
+    }
+  },
+  async prompt(request) {
+    logCall('prompt', { requestId: request?.requestId })
+    const publish = () => {
+      seq += 1
+      records.push({
+        type: 'user/message',
+        seq,
+        time: Date.now(),
+        surfaceOp: 'append',
+        data: {
+          role: 'user',
+          id: 'msg-delayed-' + (++counter),
+          content: request.content,
+          source: { kind: 'user', rpcId: request.requestId },
+        },
+      })
+    }
+    if (lagMs > 0) setTimeout(publish, lagMs)
+    else publish()
+    return { accepted: true }
+  },
+  async cancel() {
+    logCall('cancel')
+    return { accepted: true }
+  },
+}
+
+const ctx = { sessionController, effect: (factory) => factory() }
+const { apply } = await import(pathToFileURL(pluginPath).href)
+apply(ctx, config)
+"""
+
+
+@unittest.skipUnless(shutil.which(NODE) and OPENSSL.is_file(), "Node.js and OpenSSL required")
+class DshBridgeProductionGateAndLagTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="be09-dsh-")
+        self.root = Path(self._tmp.name)
+        subprocess.run(
+            [str(OPENSSL), "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+             "-nodes", "-keyout", str(self.root / "bridge.key"), "-out", str(self.root / "bridge.crt"),
+             "-days", "1", "-subj", "/CN=127.0.0.1"],
+            check=True, capture_output=True,
+        )
+        cert_pem = (self.root / "bridge.crt").read_text(encoding="ascii")
+        self.pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert_pem)).hexdigest()
+        (self.root / "bridge.token").write_text("be09-bridge-token", encoding="ascii")
+        self.harness = self.root / "lag_harness.mjs"
+        self.harness.write_text(_LAG_HARNESS, encoding="utf-8")
+        self.procs: list[subprocess.Popen] = []
+
+    def tearDown(self):
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+        self._tmp.cleanup()
+
+    def _start_bridge(self, *, tls_required: bool, allow_real_delivery: bool | None,
+                      env_allow: str | None = None, lag_ms: int = 0, name: str = "b"):
+        port = _free_port()
+        calls = self.root / f"{name}-calls.jsonl"
+        state_file = self.root / f"{name}-state.json"
+        cfg = {
+            "port": port,
+            "token_file": str(self.root / "bridge.token"),
+            "state_file": str(state_file),
+            "host": "dsh-desktop",
+            "account": "prod-acct",
+            "workspace": str(self.root),
+            "session_id": "prod-session",
+            "host_version": "0.2.2-rc.5",
+            "tls_required": tls_required,
+            "session_rebind": True,
+        }
+        if allow_real_delivery is not None:
+            cfg["allow_real_delivery"] = allow_real_delivery
+        if tls_required:
+            cfg["tls_cert_file"] = str(self.root / "bridge.crt")
+            cfg["tls_key_file"] = str(self.root / "bridge.key")
+        cfg_path = self.root / f"{name}-config.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TRISESSION_")}
+        env["FAKE_CALLS"] = str(calls)
+        env["FAKE_EVENT_LAG_MS"] = str(lag_ms)
+        if env_allow is not None:
+            env["TRISESSION_ALLOW_REAL_DELIVERY"] = env_allow
+        proc = subprocess.Popen(
+            [NODE, str(self.harness), str(BRIDGE_PLUGIN), str(cfg_path)],
+            cwd=str(self.root), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.procs.append(proc)
+
+        manifest = {
+            "base_url": f"{'https' if tls_required else 'http'}://127.0.0.1:{port}",
+            "token_file": "bridge.token",
+            "host": "dsh-desktop",
+            "account": "prod-acct",
+            "workspace": str(self.root),
+            "session_id": "prod-session",
+            "capabilities": ["deliver", "readback", "stop"],
+        }
+        if tls_required:
+            manifest["tls_cert_file"] = "bridge.crt"
+            manifest["expected_cert_sha256"] = self.pin
+        (self.root / "dsh.bridge.json").write_text(json.dumps(manifest), encoding="utf-8")
+        adapter = HostBridgeAdapter("dsh", self.root, require_tls=tls_required)
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and proc.poll() is None:
+            health = adapter._request("GET", "/health", require_switch=False)
+            if not health.get("error"):
+                return port, adapter, calls
+            time.sleep(0.05)
+        raise AssertionError(f"bridge {name} failed to start: {proc.stderr.read().decode('utf-8', 'replace')}")
+
+    def test_fixed_tls_and_delayed_native_event_converge_without_env_var(self):
+        port, _, calls = self._start_bridge(
+            tls_required=True, allow_real_delivery=True, env_allow=None, lag_ms=150, name="lag",
+        )
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cafile=str(self.root / "bridge.crt"))
+        req = urllib.request.Request(
+            f"https://127.0.0.1:{port}/deliver",
+            data=json.dumps(_envelope("DEL-be09-lag-1", workspace=str(self.root))).encode("utf-8"),
+            method="POST",
+            headers={"Authorization": "Bearer be09-bridge-token", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            delivered = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(delivered.get("state"), "submitted", delivered)
+        self.assertTrue(str(delivered.get("native_message_id") or "").startswith("msg-delayed-"), delivered)
+        logged = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(sum(1 for item in logged if item["kind"] == "prompt"), 1)
+        self.assertGreaterEqual(sum(1 for item in logged if item["kind"] == "events"), 2)
+
+    def test_explicit_env_zero_and_non_tls_fail_closed_403(self):
+        # 1) TRISESSION_ALLOW_REAL_DELIVERY=0 must deny even with tls_required=True & allow_real_delivery=True
+        port_zero, _, calls_zero = self._start_bridge(
+            tls_required=True, allow_real_delivery=True, env_allow="0", lag_ms=0, name="zero",
+        )
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cafile=str(self.root / "bridge.crt"))
+        req = urllib.request.Request(
+            f"https://127.0.0.1:{port_zero}/deliver",
+            data=json.dumps(_envelope("DEL-be09-zero", workspace=str(self.root))).encode("utf-8"),
+            method="POST",
+            headers={"Authorization": "Bearer be09-bridge-token", "Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            urllib.request.urlopen(req, context=ctx, timeout=5)
+        self.assertEqual(err.exception.code, 403)
+        self.assertEqual(json.loads(err.exception.read())["error"], "real_delivery_disabled")
+        self.assertFalse(calls_zero.exists())
+
+        # 2) tls_required=False must deny even with allow_real_delivery=True and no env var
+        port_plain, _, calls_plain = self._start_bridge(
+            tls_required=False, allow_real_delivery=True, env_allow=None, lag_ms=0, name="plain",
+        )
+        req_plain = urllib.request.Request(
+            f"http://127.0.0.1:{port_plain}/deliver",
+            data=json.dumps(_envelope("DEL-be09-plain", workspace=str(self.root))).encode("utf-8"),
+            method="POST",
+            headers={"Authorization": "Bearer be09-bridge-token", "Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as err_plain:
+            urllib.request.urlopen(req_plain, timeout=5)
+        self.assertEqual(err_plain.exception.code, 403)
+        self.assertEqual(json.loads(err_plain.exception.read())["error"], "real_delivery_disabled")
+        self.assertFalse(calls_plain.exists())
+
+        # 3) TRISESSION_ALLOW_REAL_DELIVERY=1 must NOT bypass tls_required=False or allow_real_delivery!=True
+        port_env_plain, _, calls_env_plain = self._start_bridge(
+            tls_required=False, allow_real_delivery=True, env_allow="1", lag_ms=0, name="env_plain",
+        )
+        req_env_plain = urllib.request.Request(
+            f"http://127.0.0.1:{port_env_plain}/deliver",
+            data=json.dumps(_envelope("DEL-be09-env-plain", workspace=str(self.root))).encode("utf-8"),
+            method="POST",
+            headers={"Authorization": "Bearer be09-bridge-token", "Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as err_env_plain:
+            urllib.request.urlopen(req_env_plain, timeout=5)
+        self.assertEqual(err_env_plain.exception.code, 403)
+        self.assertEqual(json.loads(err_env_plain.exception.read())["error"], "real_delivery_disabled")
+        self.assertFalse(calls_env_plain.exists())
+
+        port_env_noconfig, _, calls_env_noconfig = self._start_bridge(
+            tls_required=True, allow_real_delivery=None, env_allow="1", lag_ms=0, name="env_noconfig",
+        )
+        req_env_noconfig = urllib.request.Request(
+            f"https://127.0.0.1:{port_env_noconfig}/deliver",
+            data=json.dumps(_envelope("DEL-be09-env-noconfig", workspace=str(self.root))).encode("utf-8"),
+            method="POST",
+            headers={"Authorization": "Bearer be09-bridge-token", "Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as err_env_noconfig:
+            urllib.request.urlopen(req_env_noconfig, context=ctx, timeout=5)
+        self.assertEqual(err_env_noconfig.exception.code, 403)
+        self.assertEqual(json.loads(err_env_noconfig.exception.read())["error"], "real_delivery_disabled")
+        self.assertFalse(calls_env_noconfig.exists())
+
+
+class VerifyDeliveryRecoveryTests(unittest.TestCase):
+    def test_advance_recovers_unknown_dsh_dispatch_to_committed_and_resumes(self):
+        fixture = start_fixture.SharedTaskStartTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        svc = fixture.service
+        parent = svc.store.db_path.parent.parent
+        svc.store.root.rename(parent / "real")
+        svc.store.root = parent / "real"
+        svc.store.db_path = svc.store.root / "hub.sqlite3"
+        dep = fixture.deployment
+        issuer = dep["trusted_issuers"]["shared-setup"]
+        issuer["fingerprint_sha256"] = hashlib.sha256(issuer["key_material"].encode()).hexdigest()
+        dep["attempt_worktree"] = {"pilot_base": "a" * 40}
+
+        fixture.draft["plan"] = {"codex": "Review", "dsh": "Implement"}
+        with svc.store.connect() as conn:
+            conn.execute(
+                "INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
+                "transport,verified,verified_at,revoked_at,generation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("dsh", "dsh", "dsh-desktop", "dsh-sess", "acct", str(parent), "0.2.2-rc.5",
+                 "bridge", "1", utcnow(), "", "1"),
+            )
+        self.assertEqual(fixture.propose()["state"], "pending")
+        committed = fixture.decide(fixture.card())
+        self.assertEqual(committed["state"], "committed")
+        task_id = committed["taskId"]
+
+        dsh_ws = parent / "dsh-wt"
+        dsh_ws.mkdir()
+        physical = svc._require_workspace_physical_identity(str(dsh_ws))
+        attempt = {
+            "task_id": task_id, "role": "dsh", "attempt_no": "1",
+            "dispatch_id": f"{task_id}/dsh/a1",
+            "delivery_id": "DEL-abcdef0123456789abcdef01",
+            "target_host": "dsh-desktop", "target_session_id": "dsh-sess",
+            "target_workspace": str(dsh_ws), "binding_generation": "1",
+            "target_workspace_real": physical["realPath"],
+            "target_workspace_dev": str(physical["device"]),
+            "target_workspace_ino": str(physical["inode"]),
+            "state": "unknown", "write_state": "unknown",
+            "worktree_json": "",
+        }
+        svc.store.record(
+            "attempt.unknown",
+            rows={
+                "attempts": attempt,
+                "branches": svc._branch_put(task_id, "dsh", status="blocked", current_attempt="1", blocker="unknown"),
+            },
+            task_id=task_id, role="dsh",
+        )
+        disp_step_id = f"run-{task_id}-dispatch-dsh"
+        disp_args = {"roles": ["dsh"], "isolated_retry": {"expected_attempt": 0, "base": "a" * 40}}
+        with svc.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            steps.ensure_tables(conn)
+            info = steps.begin(conn, step_id=disp_step_id, task_id=task_id, action="dispatch", args=disp_args)
+            steps.note_unknown(conn, step_id=disp_step_id, fingerprint=info["argsSha256"],
+                               result={"ok": False, "role": "dsh", "phase": "unknown"})
+            conn.execute("COMMIT")
+
+        receipt = {
+            "delivery_id": attempt["delivery_id"],
+            "dispatch_id": attempt["dispatch_id"],
+            "task_id": task_id,
+            "attempt_no": 1,
+            "host": "dsh-desktop",
+            "session_id": "dsh-sess",
+            "account": "acct",
+            "workspace": str(parent),
+        }
+        # First tick: still inconclusive -> remains unknown cleanly
+        with patch.object(svc.adapters, "verify", return_value={"state": "unknown", "detail": "lagging"}):
+            start.advance(svc, dep)
+        self.assertEqual(svc.attempt(task_id, "dsh", 1)["state"], "unknown")
+        with svc.store.connect() as conn:
+            row = conn.execute("SELECT state FROM shared_pilot_steps WHERE step_id=?", (disp_step_id,)).fetchone()
+            self.assertEqual(row[0], "unknown")
+
+        # Second tick: native receipt recovered -> verify_delivery & dispatch both commit and advance resumes to codex
+        with patch.object(svc.adapters, "verify", return_value={"state": "delivered", "receipt": receipt}), \
+             patch.object(svc, "_shared_codex_summary_root", return_value=parent), \
+             patch.object(svc, "dispatch", return_value={"ok": True}) as codex_dispatch:
+            start.advance(svc, dep)
+        codex_dispatch.assert_called_once()
+        self.assertEqual(svc.attempt(task_id, "dsh", 1)["state"], "delivered")
+        self.assertEqual(svc.branch(task_id, "dsh")["status"], "running")
+        with svc.store.connect() as conn:
+            rows = dict(conn.execute(
+                "SELECT step_id,state FROM shared_pilot_steps WHERE task_id=?", (task_id,),
+            ).fetchall())
+        self.assertEqual(rows[disp_step_id], "committed")
+        self.assertEqual(rows[f"run-{task_id}-verify_delivery-dsh-r2"], "committed")
+
+
+class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
+    def test_kimicode_utf8_cwd_and_clean_single_line_arguments(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            worktree = root / "attempts" / ("c" * 32)
+            worktree.mkdir(parents=True)
+            identity = directory_physical_identity(str(worktree))
+            cli = root / desktop.CLI_PATHS["kimicode"]
+            cli.parent.mkdir(parents=True)
+            cli.write_bytes(b"pinned kimicode binary")
+            pin = {"path": str(cli), "sha256": hashlib.sha256(cli.read_bytes()).hexdigest()}
+            run = {
+                "id": "d" * 64,
+                "taskId": "T-20261130-120000-abcdef",
+                "title": "中文标题\n第二行",
+                "scope": "只修改\t工作树\x07文件",
+                "taskRole": "修复 UTF-8\n参数",
+                "workspace": str(worktree),
+                "workspaceIdentity": [str(identity["dev"]), str(identity["ino"])],
+            }
+            observed_env = {}
+            parent_snapshot = dict(os.environ)
+
+            def fake_proc(argv, cwd, *, timeout, cancelled, env=None):
+                child_env = dict(env or {})
+                for key in ("PYTHONUTF8", "PYTHONIOENCODING", "LANG", "LC_ALL", "NO_COLOR"):
+                    observed_env[key] = child_env.get(key)
+                out = "\n".join([
+                    json.dumps({"role": "assistant", "content": "已完成修改"}),
+                    json.dumps({"type": "session.resume_hint", "session_id": "kc-utf8-1"}),
+                ]).encode("utf-8-sig")
+                return HeadlessProcessResult("exited", 0, out, b"")
+
+            events = []
+            with patch.object(Path, "home", return_value=root), \
+                 patch.object(desktop, "run_headless_process", side_effect=fake_proc) as proc:
+                receipt = desktop.run_job("kimicode", pin, root, run, threading.Event(), on_event=events.append)
+
+            self.assertEqual(receipt["outcome"], "completed")
+            self.assertEqual(
+                observed_env,
+                {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "NO_COLOR": "1"},
+            )
+            self.assertEqual(dict(os.environ), parent_snapshot)
+            argv, cwd = proc.call_args.args
+            self.assertEqual(cwd, worktree)
+            self.assertNotIn("\n", argv[2])
+            self.assertNotIn("\x07", argv[2])
+            self.assertNotIn("--auto", argv)
+            self.assertEqual([e["kind"] for e in events], ["worker_progress", "worker_handback"])
+
+    def test_antigravity_readonly_completion_vs_empty_code_change_warning(self):
+        root = Path.cwd()
+        base_result = {"outcome": "completed", "reasonCode": "completed", "exitCode": 0,
+                       "outputSha256": "f" * 64, "sessionSha256": "a" * 64}
+
+        # 1) Read-only analysis task completes cleanly without headless_no_project_changes block
+        service_ro = Mock()
+        attempt_ro = {
+            "task_id": "T-ro", "role": "antigravity", "attempt_no": "1", "state": "claimed",
+            "worktree_json": json.dumps({"execution_origin": "headless_cli"}),
+        }
+        service_ro.attempt.return_value = attempt_ro
+        service_ro._record.side_effect = lambda _e, *, rows, **_kw: rows["attempts"]
+        service_ro.branch.return_value = {"role": "antigravity", "task_role": "只读分析问题根因并给出结论", "write_scope": "scope:branch"}
+        service_ro._attempt_receipt.return_value = {"receipt_id": "CLM-1"}
+        service_ro._manual_worktree_acl.return_value = (root, Mock(), (1, 2))
+        service_ro._worktree_validate.return_value = {"staging_repo": str(root), "branch": "fixture", "base": "0" * 40}
+        ro_events = []
+        coordinator.set_event_callback(service_ro, ro_events.append)
+
+        with tempfile.TemporaryDirectory() as td, \
+             patch("trisession.attempt_worktree._verify_tree_paths"), \
+             patch("trisession.attempt_worktree._worktree_metadata"), \
+             patch("trisession.attempt_worktree._git", return_value=b""), \
+             patch.object(coordinator, "_run_tool", return_value={"state": "accepted", "receiptId": "HB-1"}):
+            wt = Path(td)
+            service_ro._manual_worktree_acl.return_value = (wt, Mock(), (1, 2))
+            lease = {"source": "headless_cli_job", "run": "1" * 64}
+            res = coordinator._finish(service_ro, Mock(), Mock(), attempt_ro, lease, base_result)
+        self.assertEqual(res["completionKind"], "readonly_analysis")
+        self.assertEqual(res["state"], "accepted")
+        service_ro._hold_manual_worktree.assert_not_called()
+        self.assertEqual(ro_events[-1]["kind"], "worker_handback")
+
+        # 2) Edit task with no changes fails closed with warning metadata + worker_blocked event
+        service_edit = Mock()
+        attempt_edit = {"task_id": "T-edit", "role": "antigravity", "attempt_no": "1", "state": "claimed"}
+        service_edit.attempt.return_value = attempt_edit
+        service_edit.branch.return_value = {"role": "antigravity", "task_role": "修改代码并修复 Bug", "write_scope": "scope:branch"}
+        service_edit._manual_worktree_acl.return_value = (root, Mock(), (1, 2))
+        service_edit._worktree_validate.return_value = {"staging_repo": str(root), "branch": "fixture", "base": "0" * 40}
+        edit_events = []
+        coordinator.set_event_callback(service_edit, edit_events.append)
+
+        with patch("trisession.attempt_worktree._verify_tree_paths"), \
+             patch("trisession.attempt_worktree._worktree_metadata"), \
+             patch("trisession.attempt_worktree._git", return_value=b""):
+            with self.assertRaises(DomainError) as raised:
+                coordinator._finish(service_edit, Mock(), Mock(), attempt_edit, {"source": "headless_cli_job"}, base_result)
+        self.assertEqual(raised.exception.code, "headless_no_project_changes")
+        service_edit._hold_manual_worktree.assert_called_once()
+        recorded_lease = json.loads(service_edit._record.call_args.kwargs["rows"]["attempts"]["native_delivery_json"])
+        self.assertEqual(recorded_lease["diagnostic"]["completionKind"], "empty_code_change_warning")
+        self.assertEqual(recorded_lease["diagnostic"]["warning"], "code_not_written_to_worktree")
+        self.assertEqual(edit_events[-1]["kind"], "worker_blocked")
+
+    def test_opencode_headless_cli_worker_track_handoff_job_cleanup_and_events(self):
+        self.assertIn("opencode", coordinator.ROLES)
+        self.assertIn("opencode", desktop.CLI_PATHS)
+
+        task = {"task_id": "T-oc", "title": "OpenCode CLI", "scope": "implement isolated backend fix"}
+        branch = {"role": "opencode", "task_role": "后端实现"}
+        attempt = {
+            "task_id": "T-oc", "role": "opencode", "attempt_no": "1",
+            "target_workspace": "C:/wt/oc", "target_workspace_dev": "1", "target_workspace_ino": "2",
+        }
+        svc = Mock()
+        svc.task.return_value = task
+        svc.branch.return_value = branch
+        payload = coordinator._payload(svc, attempt, {"run": "e" * 64})
+        handoff = payload["run"]["handoff"]
+        self.assertTrue(handoff["zeroContext"])
+        self.assertEqual([s["key"] for s in handoff["sections"]],
+                         ["goal", "files", "progress", "constraints", "decisions"])
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            worktree = root / "attempts" / ("f" * 32)
+            worktree.mkdir(parents=True)
+            identity = directory_physical_identity(str(worktree))
+            cli = root / desktop.CLI_PATHS["opencode"]
+            cli.parent.mkdir(parents=True)
+            cli.write_bytes(b"pinned opencode cli")
+            pin = {"path": str(cli), "sha256": hashlib.sha256(cli.read_bytes()).hexdigest()}
+            run = {**payload["run"], "workspace": str(worktree),
+                   "workspaceIdentity": [str(identity["dev"]), str(identity["ino"])]}
+            argv = desktop.command("opencode", cli, worktree, run)
+            self.assertEqual(argv[:5], [str(cli), "run", "--format", "json", "--dir"])
+            self.assertEqual(argv[5], str(worktree))
+            self.assertNotIn("--continue", argv)
+            self.assertNotIn("--session", argv)
+            self.assertIn("[目标]", argv[6])
+            self.assertIn("[真实约束]", argv[6])
+
+            out = "\n".join([
+                json.dumps({"type": "text", "sessionID": "oc-headless-1", "part": {"text": "done"}}),
+                json.dumps({"type": "step_finish", "sessionID": "oc-headless-1"}),
+            ]).encode("utf-8")
+            events = []
+            with patch.object(Path, "home", return_value=root), \
+                 patch.object(desktop, "run_headless_process",
+                              return_value=HeadlessProcessResult("exited", 0, out, b"")) as proc:
+                receipt = desktop.run_job("opencode", pin, root, run, threading.Event(), on_event=events.append)
+            self.assertEqual(receipt["outcome"], "completed")
+            self.assertEqual(receipt["sessionSha256"], hashlib.sha256(b"oc-headless-1").hexdigest())
+            self.assertEqual(proc.call_args.args[1], worktree)
+            self.assertEqual([e["kind"] for e in events], ["worker_progress", "worker_handback"])
+
+
+if __name__ == "__main__":
+    unittest.main()

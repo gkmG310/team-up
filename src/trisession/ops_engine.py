@@ -1,0 +1,613 @@
+"""Phase 3 Zero-CLI self-service operations engine for Team up six-host deployments.
+
+All functions in this module are pure or read-only inspection/planning helpers:
+- Never weakens Windows High IL / UAC / ACL boundaries.
+- Never touches unrelated desktop sessions, ``explorer.exe``, or system processes.
+- Never leaks plaintext secrets, connection proofs, tokens, or raw keys into
+  read-only status cards or host self-check outputs.
+"""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Iterable, Mapping
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import secrets
+import sys
+from typing import Any
+
+ALL_HOSTS: tuple[str, ...] = (
+    "codex",
+    "antigravity",
+    "opencode",
+    "kimicode",
+    "kimiwork",
+    "dsh",
+)
+
+RETIREMENT_PHASES: tuple[str, ...] = (
+    "stop_plugin_components",
+    "stop_services",
+    "stop_child_pids",
+    "seal_worktrees",
+    "rename_to_retired",
+)
+
+_TAG_RE = re.compile(r"^[a-f0-9]{8}$")
+_DIR_TAG_RE = re.compile(
+    r"^TeamUpR9Six(?:Prod|Test)(?:Prep)?-([a-fA-F0-9]{8})(?:-retired(?:-[^-]+)*)?$",
+    re.IGNORECASE,
+)
+_KEY_TAG_RE = re.compile(
+    r"(?:^|[-_\\])([a-fA-F0-9]{8})(?:-(?:retired(?:-[^-]+)*|svc|pipe))*$",
+    re.IGNORECASE,
+)
+
+_SYSTEM_PROCESS_NAMES: frozenset[str] = frozenset({
+    "system",
+    "idle",
+    "system idle process",
+    "explorer.exe",
+    "svchost.exe",
+    "services.exe",
+    "lsass.exe",
+    "csrss.exe",
+    "smss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "dwm.exe",
+    "conhost.exe",
+    "taskmgr.exe",
+    "fontdrvhost.exe",
+    "sihost.exe",
+    "ctfmon.exe",
+    "runtimebroker.exe",
+})
+
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|credential|connectionproof|runnerproof|"
+    r"bridge_token|key_material|private_key|hmac|signature|authorization|bearer)"
+    r"(\s*[:=]\s*|\s+)([^\s\"';,\]\}]+|\"[^\"]*\"|'[^']*')"
+)
+_SECRET_FLAG_RE = re.compile(
+    r"(?i)(--?(?:token|secret|password|credential|proof|key-material|runner-proof|"
+    r"connection-proof|bridge-token))\s+(?:\"[^\"]*\"|'[^']*'|[^\s]+)"
+)
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{8,}")
+_LONG_HEX_SECRET_RE = re.compile(r"\b[a-fA-F0-9]{64,}\b")
+
+
+def _redact_text(value: Any) -> str:
+    """Redact tokens, proofs, passwords, and raw secret hex blobs from text."""
+    if value is None:
+        return ""
+    text = str(value)
+    text = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    text = _SECRET_FLAG_RE.sub(r"\1 [REDACTED]", text)
+    text = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", text)
+    text = _LONG_HEX_SECRET_RE.sub("[REDACTED_HEX]", text)
+    return text
+
+
+def _normalize_win_path(value: str) -> str:
+    """Normalize Windows paths for case-insensitive containment checks."""
+    cleaned = str(value or "").strip().strip('"').strip("'")
+    if not cleaned:
+        return ""
+    cleaned = cleaned.replace("/", "\\")
+    while "\\\\" in cleaned[2:]:
+        cleaned = cleaned[:2] + cleaned[2:].replace("\\\\", "\\")
+    return cleaned.rstrip("\\").lower()
+
+
+def _extract_tag_from_key(key: str) -> str | None:
+    """Extract an 8-hex pilot tag from a directory, pipe, key name, or deployment ID."""
+    text = str(key or "").strip()
+    if not text:
+        return None
+    dir_match = _DIR_TAG_RE.fullmatch(text)
+    if dir_match:
+        return dir_match.group(1).lower()
+    key_match = _KEY_TAG_RE.search(text)
+    if key_match:
+        return key_match.group(1).lower()
+    return None
+
+
+def _collect_used_tags(program_data: Path, existing_keys: Iterable[str] | None) -> set[str]:
+    """Collect all in-use, staged, or retired 8-hex tags from ProgramData and key names."""
+    used: set[str] = set()
+    root = Path(program_data)
+    if root.exists() and root.is_dir():
+        try:
+            for entry in root.iterdir():
+                match = _DIR_TAG_RE.fullmatch(entry.name)
+                if match:
+                    used.add(match.group(1).lower())
+        except OSError:
+            pass
+    if existing_keys is not None:
+        for key in existing_keys:
+            extracted = _extract_tag_from_key(str(key))
+            if extracted:
+                used.add(extracted)
+    return used
+
+
+def allocate_unique_tag(
+    program_data: Path,
+    preferred_tag: str = "",
+    existing_keys: set[str] | None = None,
+    *,
+    max_attempts: int = 256,
+) -> str:
+    """Allocate a lowercase 8-hex tag that never collides with ProgramData or existing keys."""
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
+    used = _collect_used_tags(Path(program_data), existing_keys)
+    candidate = str(preferred_tag or "").strip().lower()
+    if candidate and _TAG_RE.fullmatch(candidate) and candidate not in used:
+        return candidate
+    for _ in range(max_attempts):
+        generated = secrets.token_hex(4).lower()
+        if generated not in used:
+            return generated
+    raise RuntimeError("Unable to allocate a unique 8-hex pilot tag within max_attempts.")
+
+
+def _proc_field(proc: Mapping[str, Any], *names: str) -> Any:
+    for name in names:
+        if name in proc and proc[name] is not None:
+            return proc[name]
+    lower_map = {str(k).lower(): v for k, v in proc.items()}
+    for name in names:
+        val = lower_map.get(name.lower())
+        if val is not None:
+            return val
+    return None
+
+
+def _references_root(text: str, norm_root: str, _root_name_lower: str = "") -> bool:
+    """Check whether an executable path or command line targets this exact deployment root."""
+    if not text or not norm_root:
+        return False
+    norm_text = text.replace("/", "\\").lower()
+    while "\\\\" in norm_text[2:]:
+        norm_text = norm_text[:2] + norm_text[2:].replace("\\\\", "\\")
+    idx = norm_text.find(norm_root)
+    while idx != -1:
+        start_ok = idx == 0 or norm_text[idx - 1] in ('"', "'", " ", "\t", "=", ";", ",")
+        end_idx = idx + len(norm_root)
+        end_ok = end_idx == len(norm_text) or norm_text[end_idx] in ("\\", '"', "'", " ", "\t", ";", ",")
+        if start_ok and end_ok:
+            return True
+        idx = norm_text.find(norm_root, idx + 1)
+    return False
+
+
+def _classify_component(name_lower: str, cmd_lower: str, exe_lower: str, has_dsh_listener: bool) -> tuple[str, str]:
+    """Return (component_kind, shutdown_phase) for a verified root-scoped lock holder."""
+    if "headless_desktop.py" in cmd_lower:
+        return "headless_desktop", "stop_plugin_components"
+    if "kimi_board.py" in cmd_lower:
+        return "kimi_board", "stop_plugin_components"
+    if "approval_window.py" in cmd_lower:
+        return "approval_window", "stop_plugin_components"
+    if "opencode_pipe_entry.py" in cmd_lower:
+        return "opencode_pipe", "stop_plugin_components"
+    if "dsh_shared_mcp_entry.py" in cmd_lower:
+        return "dsh_mcp", "stop_plugin_components"
+    if has_dsh_listener or "dsh-host-bridge" in cmd_lower or "dsh_bridge" in cmd_lower or "dsh-runtime" in cmd_lower:
+        return "dsh_bridge", "stop_plugin_components"
+    if "shared_service.py" in cmd_lower:
+        return "service_worker", "stop_services"
+    if "opencode-cli" in name_lower or "opencode-cli" in exe_lower or "opencode-cli" in cmd_lower:
+        return "opencode_cli", "stop_child_pids"
+    return "child_process", "stop_child_pids"
+
+
+def plan_retirement(
+    deployment_root: Path,
+    running_processes: list[dict],
+    active_listeners: list[dict] | None = None,
+    *,
+    bridge_port: int | None = None,
+) -> dict[str, Any]:
+    """Inspect processes and TCP listeners to build a safe, ordered retirement plan.
+
+    Explicitly ignores ``explorer.exe``, system processes, and processes outside
+    ``deployment_root`` so unrelated desktop sessions are never touched.
+    """
+    root_path = Path(deployment_root)
+    root_str = str(PureWindowsPath(str(root_path)))
+    norm_root = _normalize_win_path(root_str)
+    root_name = PureWindowsPath(root_str).name
+    root_name_lower = root_name.lower()
+    tag_match = _DIR_TAG_RE.fullmatch(root_name)
+    tag = tag_match.group(1).lower() if tag_match else ""
+    retired_name = f"{root_name}-retired"
+    retired_path = str(PureWindowsPath(str(root_path.parent)) / retired_name)
+
+    listeners_by_pid: dict[int, list[dict[str, Any]]] = {}
+    dsh_listener_pids: set[int] = set()
+    for listener in active_listeners or []:
+        if not isinstance(listener, Mapping):
+            continue
+        raw_pid = _proc_field(listener, "OwningProcess", "ProcessId", "pid")
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            continue
+        if pid <= 4:
+            continue
+        port = _proc_field(listener, "LocalPort", "port", "local_port")
+        addr = str(_proc_field(listener, "LocalAddress", "local_address", "address") or "127.0.0.1")
+        role_hint = str(_proc_field(listener, "role", "component", "kind") or "").lower()
+        root_hint = str(_proc_field(listener, "deployment_root", "root") or "")
+        tag_hint = str(_proc_field(listener, "tag") or "").strip().lower()
+        dep_hint = str(_proc_field(listener, "deployment_id", "deploymentId") or "")
+        port_num = int(port) if isinstance(port, (int, str)) and str(port).isdigit() else None
+        entry = {
+            "pid": pid,
+            "localAddress": addr,
+            "localPort": port_num if port_num is not None else port,
+            "role": role_hint or None,
+        }
+        listeners_by_pid.setdefault(pid, []).append(entry)
+
+        matches_root = bool(root_hint and _references_root(root_hint, norm_root))
+        matches_tag = bool(
+            tag
+            and (
+                tag_hint == tag
+                or (root_hint and root_hint.strip().lower() == tag)
+                or (dep_hint and _extract_tag_from_key(dep_hint) == tag)
+            )
+        )
+        matches_port = bool(bridge_port is not None and port_num is not None and port_num == int(bridge_port))
+        if matches_root or matches_tag or matches_port:
+            dsh_listener_pids.add(pid)
+
+    lock_holders: list[dict[str, Any]] = []
+    plugin_targets: list[dict[str, Any]] = []
+    service_targets: list[dict[str, Any]] = []
+    child_pid_targets: list[dict[str, Any]] = []
+    ignored_count = 0
+
+    for proc in running_processes or []:
+        if not isinstance(proc, Mapping):
+            continue
+        raw_pid = _proc_field(proc, "ProcessId", "pid", "Id")
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            continue
+        name = str(_proc_field(proc, "Name", "name", "ProcessName") or "").strip()
+        name_lower = name.lower()
+        exe = str(_proc_field(proc, "ExecutablePath", "executable_path", "Path") or "").strip()
+        cmd = str(_proc_field(proc, "CommandLine", "command_line") or "").strip()
+        session_id = _proc_field(proc, "SessionId", "session_id")
+
+        if pid <= 4 or name_lower in _SYSTEM_PROCESS_NAMES:
+            ignored_count += 1
+            continue
+
+        exe_matches = _references_root(exe, norm_root, root_name_lower)
+        cmd_matches = _references_root(cmd, norm_root, root_name_lower)
+        tag_matches = bool(tag and f"teamup-r9-six-{tag}" in cmd.lower())
+        dsh_listener_match = pid in dsh_listener_pids
+
+        if not (exe_matches or cmd_matches or tag_matches or dsh_listener_match):
+            ignored_count += 1
+            continue
+
+        component, phase = _classify_component(
+            name_lower, cmd.lower(), exe.lower(), dsh_listener_match
+        )
+        proc_listeners = listeners_by_pid.get(pid, [])
+        holder = {
+            "pid": pid,
+            "name": name or "unknown",
+            "component": component,
+            "phase": phase,
+            "sessionId": session_id,
+            "executablePath": exe,
+            "commandLineRedacted": _redact_text(cmd),
+            "listeners": proc_listeners,
+        }
+        lock_holders.append(holder)
+        if phase == "stop_plugin_components":
+            plugin_targets.append(holder)
+        elif phase == "stop_services":
+            service_targets.append(holder)
+        else:
+            child_pid_targets.append(holder)
+
+    services = ["TeamUpSigner", "TeamUpCoordinator"]
+    scheduled_tasks = ["TeamUpApproval"]
+
+    steps = [
+        {
+            "phase": "stop_plugin_components",
+            "description": "Stop desktop board, headless runner, DSH bridge listener, and plugin stdio helpers for this deployment.",
+            "targets": plugin_targets,
+            "bridgeStopSignal": str(PureWindowsPath(root_str) / "public" / "dsh-runtime" / "stop"),
+        },
+        {
+            "phase": "stop_services",
+            "description": "Stop TeamUpSigner and TeamUpCoordinator SCM services cleanly and disable TeamUpApproval task.",
+            "services": services,
+            "scheduledTasks": scheduled_tasks,
+            "workerProcesses": service_targets,
+        },
+        {
+            "phase": "stop_child_pids",
+            "description": "Terminate remaining deployment-scoped child CLI/worker processes holding worktree or archive locks.",
+            "pids": [item["pid"] for item in child_pid_targets],
+            "targets": child_pid_targets,
+        },
+        {
+            "phase": "seal_worktrees",
+            "description": "Revoke worktree write ACLs and verify closeout seal before archiving.",
+            "configDir": str(PureWindowsPath(root_str) / "private"),
+            "helperAction": "closeout-seal",
+        },
+        {
+            "phase": "rename_to_retired",
+            "description": "Archive the deployment root cleanly to its -retired directory.",
+            "sourceRoot": root_str,
+            "retiredRoot": retired_path,
+        },
+    ]
+
+    return {
+        "deploymentRoot": root_str,
+        "retiredRoot": retired_path,
+        "tag": tag,
+        "orderedPhases": list(RETIREMENT_PHASES),
+        "steps": steps,
+        "stop_plugin_components": steps[0],
+        "stop_services": steps[1],
+        "stop_child_pids": steps[2],
+        "seal_worktrees": steps[3],
+        "rename_to_retired": steps[4],
+        "lockHolders": lock_holders,
+        "ignoredProcessCount": ignored_count,
+    }
+
+
+def _check_single_host(host: str, cfg: Any) -> dict[str, str]:
+    """Validate one host configuration in read-only mode without leaking secrets."""
+    if cfg is None or cfg is False:
+        return {
+            "status": "missing",
+            "reason": f"{host} configuration is absent.",
+            "suggestedAction": f"Run TeamUpOps.ps1 -Action Install or preload {host} configuration.",
+        }
+    if not isinstance(cfg, Mapping) or len(cfg) == 0:
+        return {
+            "status": "missing",
+            "reason": f"{host} configuration is empty or unreadable.",
+            "suggestedAction": f"Re-publish preload configuration for {host}.",
+        }
+    if cfg.get("present") is False or cfg.get("exists") is False or cfg.get("missing") is True:
+        return {
+            "status": "missing",
+            "reason": _redact_text(cfg.get("reason")) or f"{host} configuration file was not found.",
+            "suggestedAction": _redact_text(cfg.get("suggestedAction"))
+            or f"Install or preload {host} host integration.",
+        }
+
+    issues: list[str] = []
+    if cfg.get("error"):
+        issues.append(_redact_text(cfg["error"]))
+    if cfg.get("valid") is False:
+        issues.append(f"{host} configuration failed validation")
+    if cfg.get("pin_ok") is False or cfg.get("pinOk") is False:
+        issues.append(f"{host} binary or manifest pin mismatch")
+    if cfg.get("pipe_ok") is False or cfg.get("pipeOk") is False or cfg.get("reachable") is False:
+        issues.append(f"{host} coordinator pipe is not reachable")
+    if cfg.get("binding_verified") is False or cfg.get("verified") is False:
+        issues.append(f"{host} session binding has not been verified")
+    if cfg.get("disabled") is True or cfg.get("enabled") is False:
+        issues.append(f"{host} plugin is disabled")
+
+    if host == "dsh":
+        guard = cfg.get("guard")
+        bridge = cfg.get("bridge")
+        if isinstance(guard, Mapping):
+            if guard.get("sharedLedgerPilot") is not True:
+                issues.append("DSH sharedLedgerPilot guard is not enabled")
+            if not guard.get("targetSessionId"):
+                issues.append("DSH targetSessionId is missing")
+        if isinstance(bridge, Mapping) and bridge.get("tls_required") is False:
+            issues.append("DSH bridge TLS requirement is disabled")
+        if cfg.get("bridge_running") is False:
+            issues.append("DSH bridge listener is not running")
+    elif host == "opencode":
+        plugins = cfg.get("plugins")
+        if isinstance(plugins, list):
+            if not plugins:
+                return {
+                    "status": "missing",
+                    "reason": "opencode plugins list is empty.",
+                    "suggestedAction": "Apply preloaded opencode-config.json.",
+                }
+            first_opts = plugins[0].get("options") if isinstance(plugins[0], Mapping) else None
+            if isinstance(first_opts, Mapping) and first_opts.get("enabled") is False:
+                issues.append("OpenCode plugin option is disabled")
+    elif host == "codex":
+        if cfg.get("acceptor_registered") is False or cfg.get("registered") is False:
+            issues.append("Codex independent acceptor is not registered")
+
+    if issues:
+        default_action = {
+            "dsh": "Enable the Team up DSH plugin component and run TeamUpOps.ps1 -Action Heal.",
+            "opencode": "Reload OpenCode with preloaded opencode-config.json and verify pipe connectivity.",
+            "antigravity": "Import teamupagr9pilot extension and verify coordinator pipe.",
+            "kimicode": "Register Kimi Code plugin manifest and check CLI pin.",
+            "kimiwork": "Register raw Kimi Work manifest via official personal-market command.",
+            "codex": "Verify TeamUpSigner service and Codex acceptor key registration.",
+        }[host]
+        return {
+            "status": "needs_attention",
+            "reason": "; ".join(issues),
+            "suggestedAction": _redact_text(cfg.get("suggestedAction")) or default_action,
+        }
+
+    return {
+        "status": "ready",
+        "reason": _redact_text(cfg.get("reason")) or f"{host} configuration verified.",
+        "suggestedAction": "none",
+    }
+
+
+def host_self_check(host_configs: dict) -> dict[str, Any]:
+    """Validate read-only readiness across all 6 hosts without leaking tokens or secrets."""
+    configs = host_configs if isinstance(host_configs, Mapping) else {}
+    hosts_result: dict[str, dict[str, str]] = {}
+    counts = {"ready": 0, "needs_attention": 0, "missing": 0}
+    for host in ALL_HOSTS:
+        entry = _check_single_host(host, configs.get(host))
+        hosts_result[host] = entry
+        counts[entry["status"]] += 1
+    return {
+        "hosts": hosts_result,
+        "summary": {
+            "ready": counts["ready"],
+            "needs_attention": counts["needs_attention"],
+            "missing": counts["missing"],
+            "total": len(ALL_HOSTS),
+            "all_ready": counts["ready"] == len(ALL_HOSTS),
+        },
+    }
+
+
+def _sanitize_mapping(obj: Mapping[str, Any]) -> dict[str, Any]:
+    """Shallow-to-deep redaction helper for status card fields."""
+    sensitive_keys = frozenset({
+        "token", "secret", "password", "credential", "connectionproof",
+        "runnerproof", "bridge_token", "key_material", "private_key",
+        "hmac", "signature", "authorization",
+    })
+    cleaned: dict[str, Any] = {}
+    for key, val in obj.items():
+        key_str = str(key)
+        if key_str.lower() in sensitive_keys:
+            cleaned[key_str] = "[REDACTED]"
+        elif isinstance(val, Mapping):
+            cleaned[key_str] = _sanitize_mapping(val)
+        elif isinstance(val, list):
+            cleaned[key_str] = [
+                _sanitize_mapping(item) if isinstance(item, Mapping) else _redact_text(item)
+                for item in val
+            ]
+        elif isinstance(val, (bool, int, float)) or val is None:
+            cleaned[key_str] = val
+        else:
+            cleaned[key_str] = _redact_text(val)
+    return cleaned
+
+
+def build_ops_status_card(
+    *,
+    deployment_id: str,
+    ledger_id: str,
+    services_ok: bool,
+    host_summary: dict,
+    lock_holders: list[dict] | None = None,
+) -> dict[str, Any]:
+    """Build a redacted operational status card safe for Medium IL display and High IL prompts."""
+    raw_hosts = host_summary.get("hosts") if isinstance(host_summary, Mapping) and isinstance(host_summary.get("hosts"), Mapping) else host_summary
+    checked = host_self_check(raw_hosts if isinstance(raw_hosts, Mapping) else {})
+
+    safe_locks: list[dict[str, Any]] = []
+    for item in lock_holders or []:
+        if not isinstance(item, Mapping):
+            continue
+        safe_item = _sanitize_mapping({
+            "pid": item.get("pid", item.get("ProcessId")),
+            "name": item.get("name", item.get("Name", "")),
+            "component": item.get("component", "unknown"),
+            "phase": item.get("phase", ""),
+            "commandLineRedacted": item.get("commandLineRedacted", item.get("CommandLine", "")),
+            "listeners": item.get("listeners", []),
+        })
+        safe_locks.append(safe_item)
+
+    counts = checked["summary"]
+    if not services_ok:
+        overall = "degraded"
+        recommended = "Run TeamUpOps.ps1 -Action Heal (single UAC elevation) or Start."
+    elif safe_locks:
+        overall = "locked"
+        recommended = "Inspect lockHolders and run TeamUpOps.ps1 -Action Retire before upgrade."
+    elif not counts["all_ready"]:
+        overall = "action_required"
+        recommended = "Resolve needs_attention/missing hosts listed in hosts."
+    else:
+        overall = "healthy"
+        recommended = "none"
+
+    return {
+        "schema": "teamup.ops.status.v1",
+        "deploymentId": _redact_text(deployment_id),
+        "ledgerId": _redact_text(ledger_id),
+        "servicesOk": bool(services_ok),
+        "overallStatus": overall,
+        "recommendedAction": recommended,
+        "hosts": checked["hosts"],
+        "hostCounts": counts,
+        "lockHolders": safe_locks,
+        "lockCount": len(safe_locks),
+        "redacted": True,
+        "displayMode": "medium_il_readonly",
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Optional read-only CLI entrypoint invoked by TeamUpOps.ps1."""
+    parser = argparse.ArgumentParser(description="Team up Phase 3 ops engine helper")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    alloc = sub.add_parser("allocate-tag")
+    alloc.add_argument("--program-data", type=Path, required=True)
+    alloc.add_argument("--preferred-tag", default="")
+    alloc.add_argument("--existing-key", action="append", default=[])
+
+    retire = sub.add_parser("plan-retirement")
+    retire.add_argument("--deployment-root", type=Path, required=True)
+    retire.add_argument("--input-json", type=Path, required=True)
+
+    check = sub.add_parser("host-self-check")
+    check.add_argument("--input-json", type=Path, required=True)
+
+    args = parser.parse_args(argv)
+    if args.cmd == "allocate-tag":
+        tag = allocate_unique_tag(
+            args.program_data,
+            preferred_tag=args.preferred_tag,
+            existing_keys=set(args.existing_key),
+        )
+        print(json.dumps({"tag": tag}))
+        return 0
+    if args.cmd == "plan-retirement":
+        payload = json.loads(args.input_json.read_text(encoding="utf-8"))
+        plan = plan_retirement(
+            args.deployment_root,
+            payload.get("running_processes") or [],
+            payload.get("active_listeners"),
+        )
+        print(json.dumps(plan, ensure_ascii=False))
+        return 0
+    if args.cmd == "host-self-check":
+        payload = json.loads(args.input_json.read_text(encoding="utf-8"))
+        print(json.dumps(host_self_check(payload), ensure_ascii=False))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -203,6 +203,75 @@ class ProjectStoreTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_migrate_unassigned_tasks_migrates_legacy_messages_and_preserves_bound_projects(self) -> None:
+        legacy_db = Path(self._tmp.name) / "legacy_msgs.db"
+        conn = sqlite3.connect(legacy_db)
+        try:
+            project_store.ensure_schema(conn)
+            project_store.create_project(conn, "Older", "D:/Work/older", project_id="proj-old")
+            project_store.assign_task_project(conn, "T-BOUND", "proj-old")
+            project_store.append_message(
+                conn,
+                "proj-old",
+                "T-BOUND",
+                "coordinator",
+                "dispatch",
+                title="Bound",
+                body="bound message",
+            )
+
+            conn.execute("CREATE TABLE tasks (task_id TEXT PRIMARY KEY, title TEXT)")
+            conn.execute("INSERT INTO tasks (task_id, title) VALUES ('T-LEGACY', 'legacy task')")
+            conn.commit()
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute(
+                """
+                INSERT INTO task_messages (project_id, task_id, sender_role, msg_kind, title, body, meta_json, created_at)
+                VALUES ('legacy-unmigrated', 'T-LEGACY', 'worker', 'note', 'Old', 'historical legacy body', '{}', '2026-11-29T00:00:00+00:00')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO task_messages (project_id, task_id, sender_role, msg_kind, title, body, meta_json, created_at)
+                VALUES ('proj-old', 'T-MSG-ONLY', 'worker', 'note', 'Orphan', 'orphan message body', '{}', '2026-11-29T00:01:00+00:00')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO task_messages (project_id, task_id, sender_role, msg_kind, title, body, meta_json, created_at)
+                VALUES ('legacy-unmigrated', 'T-BOUND', 'attacker', 'note', 'Stale', 'must stay untouched', '{}', '2026-11-29T00:02:00+00:00')
+                """
+            )
+            conn.commit()
+            conn.execute("PRAGMA foreign_keys = ON")
+
+            project_store.ensure_schema(conn)
+
+            default_msgs = project_store.list_messages(conn, project_store.DEFAULT_PROJECT_ID)
+            self.assertEqual(
+                [(m["task_id"], m["project_id"], m["body"]) for m in default_msgs],
+                [
+                    ("T-LEGACY", project_store.DEFAULT_PROJECT_ID, "historical legacy body"),
+                    ("T-MSG-ONLY", project_store.DEFAULT_PROJECT_ID, "orphan message body"),
+                ],
+            )
+
+            old_msgs = project_store.list_messages(conn, "proj-old")
+            self.assertEqual(
+                [(m["task_id"], m["project_id"], m["body"]) for m in old_msgs],
+                [("T-BOUND", "proj-old", "bound message")],
+            )
+
+            bound_raw = conn.execute(
+                "SELECT project_id, body FROM task_messages WHERE task_id = 'T-BOUND' ORDER BY id ASC"
+            ).fetchall()
+            self.assertEqual(
+                bound_raw,
+                [("proj-old", "bound message"), ("legacy-unmigrated", "must stay untouched")],
+            )
+        finally:
+            conn.close()
+
     def test_commit_failure_rolls_back_without_leaving_open_tx(self) -> None:
         class _FailingCommitConn:
             def __init__(self, inner: sqlite3.Connection) -> None:
@@ -234,6 +303,54 @@ class ProjectStoreTest(unittest.TestCase):
         self.assertTrue(self.conn.in_transaction)
         self.conn.commit()
         self.assertIsNotNone(project_store.get_project(self.conn, "proj-outer"))
+
+    def test_assign_task_project_blocks_unmigrated_orphan_message_history_conflict(self) -> None:
+        project_store.create_project(self.conn, "Alpha", "D:/Work/alpha", project_id="proj-a")
+        project_store.create_project(self.conn, "Beta", "D:/Work/beta", project_id="proj-b")
+        # Insert orphan task_messages row before any task_projects mapping exists.
+        self.conn.execute(
+            """
+            INSERT INTO task_messages (project_id, task_id, sender_role, msg_kind, title, body, meta_json, created_at)
+            VALUES ('proj-a', 'T-ORPHAN-1', 'worker', 'note', 'Old', 'orphan body', '{}', '2026-11-30T00:00:00+00:00')
+            """
+        )
+        self.conn.commit()
+
+        with self.assertRaisesRegex(ValueError, "task_has_history_cannot_rebind"):
+            project_store.assign_task_project(self.conn, "T-ORPHAN-1", "proj-b")
+
+        # Binding to the same project_id that owns the existing history succeeds.
+        bound = project_store.assign_task_project(self.conn, "T-ORPHAN-1", "proj-a")
+        self.assertEqual(bound["project_id"], "proj-a")
+
+    def test_ensure_schema_rejects_active_transaction(self) -> None:
+        self.conn.execute("BEGIN")
+        try:
+            with self.assertRaises(RuntimeError):
+                project_store.ensure_schema(self.conn)
+        finally:
+            self.conn.rollback()
+
+    def test_savepoint_cleanup_error_does_not_mask_original_exception(self) -> None:
+        class _BrokenSavepointCleanupConn:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+            def execute(self, sql: str, *args, **kwargs):
+                if sql.startswith("ROLLBACK TO SAVEPOINT") or sql.startswith("RELEASE SAVEPOINT"):
+                    raise sqlite3.OperationalError("simulated savepoint cleanup failure")
+                return self._inner.execute(sql, *args, **kwargs)
+
+        self.conn.execute("BEGIN")
+        try:
+            proxy = _BrokenSavepointCleanupConn(self.conn)
+            with self.assertRaisesRegex(ValueError, "unknown_project"):
+                project_store.append_message(proxy, "proj-missing", "T-SP", "lead", "note", body="x")
+        finally:
+            self.conn.rollback()
 
 
 if __name__ == "__main__":

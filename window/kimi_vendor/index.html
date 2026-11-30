@@ -53,6 +53,9 @@
       <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
       <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
       <symbol id="icon-bar-chart" viewBox="0 0 24 24"><line x1="12" x2="12" y1="20" y2="10"/><line x1="18" x2="18" y1="20" y2="4"/><line x1="6" x2="6" y1="20" y2="16"/></symbol>
+      <symbol id="icon-activity" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></symbol>
+      <symbol id="icon-refresh-cw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+      <symbol id="icon-shield-check" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
       <symbol id="icon-teamup-logo" viewBox="0 0 24 24"><path d="M6.2 17.2 12 6.2l5.8 11"/><path d="M12 19.2V7"/><circle cx="6.2" cy="17.2" r="2.1" fill="currentColor" stroke="none"/><circle cx="17.8" cy="17.2" r="2.1" fill="currentColor" stroke="none"/><circle cx="12" cy="5.8" r="2.3" fill="currentColor" stroke="none"/></symbol>
     </defs>
   </svg>
@@ -98,6 +101,11 @@
               <span>额度统计</span>
               <span class="sidebar-quota-pill" id="sidebar-quota-pill" hidden></span>
             </button>
+            <button class="sidebar-nav-btn" id="nav-ops-btn" type="button" aria-controls="workbench-ops-drawer" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-activity"></use></svg>
+              <span>运行状态</span>
+              <span class="sidebar-ops-pill" id="sidebar-ops-pill" hidden></span>
+            </button>
           </div>
 
           <div class="sidebar-body">
@@ -136,13 +144,17 @@
                 <span class="pane-project-tag" id="chat-project-tag"></span>
                 <h2 id="chat-task-title">新任务</h2>
               </div>
-              <button class="button button-ghost" id="chat-diff-btn" type="button" hidden>
-                <svg class="icon" aria-hidden="true"><use href="#icon-git-compare"></use></svg>
-                <span>查看改动</span>
-              </button>
+              <div class="pane-header-actions">
+                <span class="sse-status-pill" id="sse-status-pill" role="status" hidden></span>
+                <button class="button button-ghost" id="chat-diff-btn" type="button" hidden>
+                  <svg class="icon" aria-hidden="true"><use href="#icon-git-compare"></use></svg>
+                  <span>查看改动</span>
+                </button>
+              </div>
             </div>
 
             <div class="v4-pause-banner" id="v4-pause-banner" role="alert" hidden></div>
+            <div class="v4-conn-banner" id="v4-conn-banner" role="status" hidden></div>
 
             <div class="workbench-stream" id="workbench-stream">
               <div class="todos-chat-intro" id="todos-chat-intro">
@@ -176,6 +188,7 @@
                         <option value="turbo">尽量自动</option>
                       </select>
                     </div>
+                    <span class="policy-pending-badge" id="policy-pending-badge" hidden>待系统确认</span>
                     <button class="approval-alert-pill" id="approval-alert-btn" type="button" hidden>
                       <svg class="icon" aria-hidden="true"><use href="#icon-shield-alert"></use></svg>
                       <span id="approval-alert-label">待你确认</span>
@@ -261,7 +274,7 @@
 
           <aside class="workbench-panel workbench-drawer workbench-review" id="workbench-review" aria-labelledby="workbench-review-title" hidden>
             <div class="workbench-review-header">
-              <h2 id="workbench-review-title">代码改动</h2>
+              <h2 id="workbench-review-title">代码改动与审查</h2>
               <button class="button button-secondary" id="workbench-review-close" type="button">关闭</button>
             </div>
             <details class="workbench-diff" open>
@@ -272,10 +285,25 @@
               </div>
               <div class="diff-modes" role="group" aria-label="对比视图">
                 <button class="button button-secondary" id="diff-split" type="button" aria-pressed="true">并排</button>
-                <button class="button button-secondary" id="diff-unified" type="button" aria-pressed="false">紧凑</button>
+                <button class="button button-secondary" id="diff-unified" type="button" aria-pressed="false">统一</button>
               </div>
               <p id="diff-status" role="status"></p>
               <div id="diff-results"></div>
+            </details>
+            <details class="workbench-review-panel" id="review-runner-panel" open>
+              <summary>独立审查</summary>
+              <div class="review-controls">
+                <label class="review-mode-label">模式
+                  <select id="review-mode-select">
+                    <option value="committee">多视角委员会</option>
+                    <option value="advisor">单端顾问</option>
+                  </select>
+                </label>
+                <button class="button button-secondary" id="review-run-btn" type="button">发起只读审查</button>
+              </div>
+              <p id="review-status" class="review-status-text" role="status"></p>
+              <div id="review-blocker-banner" class="review-blocker-banner" role="alert" hidden></div>
+              <div id="review-results" class="review-results"></div>
             </details>
             <details class="workbench-preview">
               <summary>分工摘要</summary>
@@ -286,6 +314,54 @@
               <p id="workbench-notice-audit"></p>
             </details>
           </aside>
+
+          <aside class="workbench-panel workbench-drawer workbench-ops-drawer" id="workbench-ops-drawer" aria-labelledby="ops-drawer-title" hidden>
+            <div class="workbench-review-header">
+              <h2 id="ops-drawer-title">运行状态自检</h2>
+              <div class="ops-header-actions">
+                <button class="button button-secondary" id="ops-refresh-btn" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#icon-refresh-cw"></use></svg>
+                  <span>自检</span>
+                </button>
+                <button class="button button-secondary" id="ops-drawer-close" type="button">关闭</button>
+              </div>
+            </div>
+            <p id="ops-status-msg" class="ops-status-msg" role="status"></p>
+            <div id="ops-status-card" class="ops-status-card"></div>
+          </aside>
+
+          <div class="approval-modal-backdrop project-modal-backdrop" id="project-modal" role="dialog" aria-modal="true" aria-labelledby="project-modal-title" hidden>
+            <div class="approval-modal-card project-modal-card">
+              <div class="approval-modal-head">
+                <div class="approval-modal-title-group">
+                  <span class="project-modal-icon" aria-hidden="true"><svg class="icon"><use href="#icon-folder"></use></svg></span>
+                  <h2 id="project-modal-title">新建项目</h2>
+                </div>
+                <button class="button button-ghost approval-modal-close" id="project-modal-close" type="button" aria-label="关闭新建项目窗口">
+                  <svg class="icon" aria-hidden="true"><use href="#icon-x"></use></svg>
+                </button>
+              </div>
+              <form id="project-create-form" class="project-create-form" novalidate>
+                <label class="project-field">
+                  <span>项目名称</span>
+                  <input id="project-name-input" type="text" maxlength="120" required placeholder="例如：六端工作台联调">
+                </label>
+                <label class="project-field">
+                  <span>工作区路径</span>
+                  <input id="project-workspace-input" type="text" maxlength="1024" placeholder="例如：D:\Work\my-project">
+                </label>
+                <label class="project-field">
+                  <span>默认分支（可选）</span>
+                  <input id="project-branch-input" type="text" maxlength="120" placeholder="例如：main">
+                </label>
+                <p class="approval-modal-feedback" id="project-modal-feedback" role="status" hidden></p>
+                <div class="approval-modal-actions">
+                  <button class="button button-ghost" id="project-modal-cancel" type="button">取消</button>
+                  <button class="button workbench-primary" id="project-modal-submit" type="submit">创建项目</button>
+                </div>
+              </form>
+            </div>
+          </div>
 
           <div class="approval-modal-backdrop" id="approval-modal" role="dialog" aria-modal="true" aria-labelledby="approval-modal-title" hidden>
             <div class="approval-modal-card">
@@ -354,6 +430,7 @@
     </footer>
   </div>
 
+  <div class="v4-toast" id="v4-toast" role="status" aria-live="polite" hidden></div>
   <div class="sr-only" id="announcer" aria-live="polite"></div>
   <noscript><p class="fatal-message">请启用 JavaScript 以加载本地工作台。</p></noscript>
 </body>

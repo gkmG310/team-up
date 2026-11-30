@@ -37,9 +37,11 @@ def begin(conn: sqlite3.Connection, *, step_id: str, task_id: str, action: str, 
     if (not isinstance(step_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}', step_id)
             or not isinstance(task_id, str) or len(task_id) > 128
             or (not task_id and action != 'issue_binding_challenge')
-            or action not in ('confirm_plan', 'dispatch', 'review', 'codex_handback', 'verify_binding', 'register_opencode', 'register_dsh', 'issue_binding_challenge')
+            or action not in ('confirm_plan', 'dispatch', 'review', 'codex_handback', 'verify_binding', 'verify_delivery', 'register_opencode', 'register_dsh', 'issue_binding_challenge')
             or not isinstance(args, dict)):
         raise ValueError('invalid shared step')
+    if action == 'verify_delivery' and (set(args) != {'role'} or args.get('role') not in ('dsh', 'opencode')):
+        raise ValueError('invalid verify_delivery role')
     raw = canonical_json({'task_id': task_id, 'action': action, 'args': args})
     if len(raw.encode('utf-8')) > 65536:
         raise ValueError('shared step arguments are too large')

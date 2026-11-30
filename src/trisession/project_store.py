@@ -44,8 +44,12 @@ def _write_tx(conn: sqlite3.Connection):
         except BaseException:
             try:
                 conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
-            finally:
+            except Exception:
+                pass
+            try:
                 conn.execute(f"RELEASE SAVEPOINT {sp}")
+            except Exception:
+                pass
             raise
     else:
         conn.execute("BEGIN IMMEDIATE")
@@ -54,7 +58,10 @@ def _write_tx(conn: sqlite3.Connection):
             conn.commit()
         except BaseException:
             if conn.in_transaction:
-                conn.rollback()
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             raise
 
 
@@ -177,35 +184,56 @@ def migrate_unassigned_tasks(conn: sqlite3.Connection) -> int:
     now = _utc_now()
     migrated = 0
     with _write_tx(conn):
+        unassigned_ids: list[str] = []
+        seen: set[str] = set()
         if _tasks_table_has_task_id(conn):
+            rows = conn.execute(
+                """
+                SELECT DISTINCT t.task_id
+                FROM tasks t
+                LEFT JOIN task_projects tp ON tp.task_id = t.task_id
+                WHERE t.task_id IS NOT NULL AND trim(t.task_id) != '' AND tp.task_id IS NULL
+                """
+            ).fetchall()
+            for (tid,) in rows:
+                if tid not in seen:
+                    seen.add(tid)
+                    unassigned_ids.append(tid)
+        rows2 = conn.execute(
+            """
+            SELECT DISTINCT m.task_id
+            FROM task_messages m
+            LEFT JOIN task_projects tp ON tp.task_id = m.task_id
+            WHERE m.task_id IS NOT NULL AND trim(m.task_id) != '' AND tp.task_id IS NULL
+            """
+        ).fetchall()
+        for (tid,) in rows2:
+            if tid not in seen:
+                seen.add(tid)
+                unassigned_ids.append(tid)
+
+        for tid in unassigned_ids:
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO task_projects (task_id, project_id, assigned_at)
-                SELECT task_id, ?, ?
-                FROM tasks
-                WHERE task_id IS NOT NULL AND trim(task_id) != ''
+                VALUES (?, ?, ?)
                 """,
-                (DEFAULT_PROJECT_ID, now),
+                (tid, DEFAULT_PROJECT_ID, now),
             )
             if cur.rowcount and cur.rowcount > 0:
                 migrated += int(cur.rowcount)
-        cur2 = conn.execute(
-            """
-            INSERT OR IGNORE INTO task_projects (task_id, project_id, assigned_at)
-            SELECT DISTINCT task_id, ?, ?
-            FROM task_messages
-            WHERE task_id IS NOT NULL AND trim(task_id) != ''
-            """,
-            (DEFAULT_PROJECT_ID, now),
-        )
-        if cur2.rowcount and cur2.rowcount > 0:
-            migrated += int(cur2.rowcount)
+                conn.execute(
+                    "UPDATE task_messages SET project_id = ? WHERE task_id = ?",
+                    (DEFAULT_PROJECT_ID, tid),
+                )
     return migrated
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA foreign_keys = ON")
+    if conn.in_transaction:
+        raise RuntimeError("ensure_schema_cannot_run_inside_transaction")
     conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA foreign_keys = ON")
     with _write_tx(conn):
         conn.execute(
             """
@@ -394,6 +422,12 @@ def assign_task_project(conn: sqlite3.Connection, task_id: str, project_id: str)
                 (project_id, now, clean_task_id),
             )
         else:
+            has_conflict_history = conn.execute(
+                "SELECT 1 FROM task_messages WHERE task_id = ? AND project_id != ? LIMIT 1",
+                (clean_task_id, project_id),
+            ).fetchone()
+            if has_conflict_history is not None:
+                raise ValueError("task_has_history_cannot_rebind")
             conn.execute(
                 """
                 INSERT INTO task_projects (task_id, project_id, assigned_at)

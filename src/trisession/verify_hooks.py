@@ -5,12 +5,18 @@ form is the versioned hook list documented by the equivalent JSON schema.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
 import json
+import math
+import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import subprocess
 import sys
+from threading import Thread
 from time import monotonic
+from typing import Any
 
 from .attempt_worktree import _git
 
@@ -239,3 +245,726 @@ def verify_handback(repo: Path, base: str, commit: str, changed: list[str]) -> d
             raise VerifyHookError("verify_hook_timeout")
         checked += 1
     return {"state": "passed", "checked": checked}
+
+
+# --- P1-2 Declarative Verification Hooks (worktree_root) ---
+
+MAX_OUTPUT_BYTES = 16 * 1024
+DEFAULT_TIMEOUT_SEC = 30.0
+MAX_TIMEOUT_SEC = 300.0
+_MAX_DECL_CONFIG_BYTES = 64 * 1024
+_MAX_DECL_CHECKS = 32
+_DECLARATIVE_CONFIGS = ("teamup-verify.json", "teamup-verify.yaml", "orca.yaml")
+_DECL_CHECK_KEYS = frozenset({"name", "command", "timeout_sec", "timeoutSeconds", "required", "cwd"})
+_REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+ALLOWED_EXECUTABLES = frozenset({
+    "python", "python.exe",
+    "python3", "python3.exe",
+    "pytest", "pytest.exe",
+    "node", "node.exe",
+    "git", "git.exe",
+    "ruff", "ruff.exe",
+    "mypy", "mypy.exe",
+    "flake8", "flake8.exe",
+    "cargo", "cargo.exe",
+    "go", "go.exe",
+})
+
+SHELL_INTERPRETERS = frozenset({
+    "cmd", "cmd.exe",
+    "powershell", "powershell.exe",
+    "pwsh", "pwsh.exe",
+    "bash", "bash.exe",
+    "sh", "sh.exe",
+    "zsh", "zsh.exe",
+    "fish", "dash", "ksh", "csh", "tcsh",
+    "wscript", "wscript.exe",
+    "cscript", "cscript.exe",
+    "mshta", "mshta.exe",
+})
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(os.path, "isjunction") and os.path.isjunction(path):
+        return True
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _REPARSE_FLAG)
+
+
+def _validate_worktree_root(worktree_root: str | Path) -> Path:
+    if not isinstance(worktree_root, (str, Path)):
+        raise VerifyHookError("verify_hook_config_invalid")
+    raw_str = str(worktree_root)
+    if not raw_str.strip() or "\x00" in raw_str:
+        raise VerifyHookError("verify_hook_config_invalid")
+    raw = Path(worktree_root)
+    if ".." in raw.parts:
+        raise VerifyHookError("verify_hook_config_invalid")
+    if not raw.exists():
+        raise VerifyHookError("verify_hook_config_invalid")
+    for ancestor in (*reversed(raw.parents), raw):
+        if _is_reparse_or_symlink(ancestor):
+            raise VerifyHookError("verify_hook_config_invalid")
+    try:
+        st = raw.lstat()
+    except OSError as exc:
+        raise VerifyHookError("verify_hook_config_invalid") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise VerifyHookError("verify_hook_config_invalid")
+    return raw.resolve(strict=True)
+
+
+def _validate_contained_path(root: Path, candidate: str | Path, *, expect_dir: bool) -> Path:
+    if not isinstance(candidate, (str, Path)):
+        raise VerifyHookError("verify_hook_config_invalid")
+    raw_str = str(candidate)
+    if not raw_str.strip() or "\x00" in raw_str:
+        raise VerifyHookError("verify_hook_config_invalid")
+    cand = Path(candidate)
+    if ".." in cand.parts:
+        raise VerifyHookError("verify_hook_config_invalid")
+    if cand.is_absolute():
+        try:
+            rel = cand.relative_to(root)
+        except ValueError:
+            # Also handle un-resolved prefix matching resolved root when no symlinks are involved.
+            try:
+                rel = cand.resolve(strict=False).relative_to(root)
+            except ValueError as exc:
+                raise VerifyHookError("verify_hook_config_invalid") from exc
+            if _is_reparse_or_symlink(cand):
+                raise VerifyHookError("verify_hook_config_invalid")
+    else:
+        rel = cand
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            raise VerifyHookError("verify_hook_config_invalid")
+    if not cur.exists():
+        raise VerifyHookError("verify_hook_config_invalid")
+    resolved = cur.resolve(strict=True)
+    if not resolved.is_relative_to(root):
+        raise VerifyHookError("verify_hook_config_invalid")
+    try:
+        st = cur.lstat()
+    except OSError as exc:
+        raise VerifyHookError("verify_hook_config_invalid") from exc
+    if expect_dir:
+        if not stat.S_ISDIR(st.st_mode):
+            raise VerifyHookError("verify_hook_config_invalid")
+    else:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise VerifyHookError("verify_hook_config_invalid")
+    return resolved
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quote == '"':
+            escaped = True
+            continue
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if not val:
+        return ""
+    if val[0] == '"' and val[-1] == '"' and len(val) >= 2:
+        try:
+            parsed = json.loads(val)
+        except ValueError as exc:
+            raise ValueError("invalid double-quoted YAML scalar") from exc
+        if not isinstance(parsed, str):
+            raise ValueError("expected string")
+        return parsed
+    if val[0] == "'" and val[-1] == "'" and len(val) >= 2:
+        return val[1:-1].replace("''", "'")
+    if val.startswith(("[", "{", "&", "*", "!")):
+        raise ValueError("unsupported YAML scalar syntax")
+    lower = val.casefold()
+    if lower == "true":
+        return True
+    if lower == "false":
+        return False
+    if re.fullmatch(r"[+-]?[0-9]+", val):
+        return int(val)
+    if re.fullmatch(r"[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)", val):
+        num = float(val)
+        if not math.isfinite(num):
+            raise ValueError("nonfinite float")
+        return num
+    return val
+
+
+def _parse_yaml_flow_list(raw: str) -> list[str]:
+    text = raw.strip()
+    if not (text.startswith("[") and text.endswith("]")):
+        raise ValueError("invalid flow list")
+    inner = text[1:-1].strip()
+    if not inner:
+        return []
+    items: list[str] = []
+    cur: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    for ch in inner:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_quote == '"':
+            cur.append(ch)
+            escaped = True
+            continue
+        if in_quote is not None:
+            cur.append(ch)
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            cur.append(ch)
+        elif ch == ",":
+            token = "".join(cur).strip()
+            if not token:
+                raise ValueError("empty flow list item")
+            parsed = _parse_yaml_scalar(token)
+            if not isinstance(parsed, str):
+                raise ValueError("command items must be strings")
+            items.append(parsed)
+            cur = []
+        else:
+            cur.append(ch)
+    if in_quote is not None:
+        raise ValueError("unclosed quote in flow list")
+    tail = "".join(cur).strip()
+    if tail:
+        parsed = _parse_yaml_scalar(tail)
+        if not isinstance(parsed, str):
+            raise ValueError("command items must be strings")
+        items.append(parsed)
+    return items
+
+
+def _parse_declarative_yaml(text: str) -> dict[str, Any]:
+    raw_lines: list[tuple[int, str]] = []
+    for raw in text.splitlines():
+        if "\t" in raw[: len(raw) - len(raw.lstrip(" \t"))]:
+            raise ValueError("tabs are not allowed in YAML indentation")
+        cleaned = _strip_yaml_comment(raw)
+        if not cleaned.strip() or cleaned.strip() == "---":
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        raw_lines.append((indent, cleaned.lstrip(" ")))
+    if not raw_lines:
+        raise ValueError("empty YAML config")
+
+    top: dict[str, Any] = {}
+    idx = 0
+    while idx < len(raw_lines):
+        indent, line = raw_lines[idx]
+        if indent != 0 or ":" not in line:
+            raise ValueError("expected top-level mapping key")
+        key, rest = line.split(":", 1)
+        key = key.strip()
+        rest = rest.strip()
+        if key in top:
+            raise ValueError(f"duplicate top-level key: {key}")
+        if key == "version":
+            top["version"] = _parse_yaml_scalar(rest)
+            idx += 1
+            continue
+        if key == "hooks" and not rest:
+            # Allow existing verify_handback orca.yaml to be recognized without colliding with checks:.
+            top["hooks"] = []
+            idx += 1
+            while idx < len(raw_lines) and raw_lines[idx][0] > 0:
+                idx += 1
+            continue
+        if key != "checks":
+            raise ValueError(f"unsupported top-level key: {key}")
+        if rest == "[]":
+            top["checks"] = []
+            idx += 1
+            continue
+        if rest:
+            raise ValueError("checks must be a YAML sequence")
+        idx += 1
+        checks: list[dict[str, Any]] = []
+        seq_indent: int | None = None
+        while idx < len(raw_lines):
+            c_indent, c_line = raw_lines[idx]
+            if c_indent == 0:
+                break
+            if seq_indent is None:
+                if not c_line.startswith("- "):
+                    raise ValueError("expected sequence item under checks")
+                seq_indent = c_indent
+            if c_indent != seq_indent or not c_line.startswith("- "):
+                raise ValueError("invalid check item indentation")
+            entry: dict[str, Any] = {}
+            first_kv = c_line[2:].strip()
+            item_indent: int | None = None
+            idx += 1
+
+            def _assign_field(kv_line: str, cur_idx: int) -> int:
+                if ":" not in kv_line:
+                    raise ValueError("expected key: value inside check")
+                f_key, f_rest = kv_line.split(":", 1)
+                f_key = f_key.strip()
+                f_rest = f_rest.strip()
+                if f_key in entry:
+                    raise ValueError(f"duplicate field {f_key}")
+                if f_key == "command":
+                    if f_rest.startswith("["):
+                        entry["command"] = _parse_yaml_flow_list(f_rest)
+                        return cur_idx
+                    if f_rest:
+                        raise ValueError("command must be a list")
+                    cmd_items: list[str] = []
+                    cmd_indent: int | None = None
+                    min_indent = item_indent if item_indent is not None else seq_indent + 1
+                    while cur_idx < len(raw_lines):
+                        n_indent, n_line = raw_lines[cur_idx]
+                        if n_indent < min_indent or not n_line.startswith("- "):
+                            break
+                        if cmd_indent is None:
+                            cmd_indent = n_indent
+                        elif n_indent != cmd_indent:
+                            raise ValueError("inconsistent command list indentation")
+                        parsed_arg = _parse_yaml_scalar(n_line[2:].strip())
+                        if not isinstance(parsed_arg, str):
+                            raise ValueError("command item must be string")
+                        cmd_items.append(parsed_arg)
+                        cur_idx += 1
+                    entry["command"] = cmd_items
+                    return cur_idx
+                entry[f_key] = _parse_yaml_scalar(f_rest)
+                return cur_idx
+
+            if first_kv:
+                idx = _assign_field(first_kv, idx)
+            while idx < len(raw_lines):
+                f_indent, f_line = raw_lines[idx]
+                if f_indent <= seq_indent:
+                    break
+                if item_indent is None:
+                    item_indent = f_indent
+                elif f_indent != item_indent:
+                    raise ValueError("inconsistent field indentation")
+                idx = _assign_field(f_line, idx + 1)
+            checks.append(entry)
+        top["checks"] = checks
+    return top
+
+
+def _normalize_exe_set(items: Iterable[str] | None) -> frozenset[str]:
+    if items is None:
+        return frozenset()
+    out: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise VerifyHookError("verify_hook_config_invalid")
+        base = PurePosixPath(item.strip().replace("\\", "/")).name.casefold()
+        if not base:
+            raise VerifyHookError("verify_hook_config_invalid")
+        out.add(base)
+    return frozenset(out)
+
+
+def _validate_command(
+    command: Any,
+    root: Path,
+    *,
+    allowed_executables: Iterable[str] | None = None,
+) -> list[str]:
+    if not isinstance(command, list) or not command:
+        raise VerifyHookError("verify_hook_config_invalid")
+    cleaned: list[str] = []
+    for arg in command:
+        if not isinstance(arg, str) or "\x00" in arg:
+            raise VerifyHookError("verify_hook_config_invalid")
+        cleaned.append(arg)
+    exe = cleaned[0]
+    if not exe.strip():
+        raise VerifyHookError("verify_hook_config_invalid")
+
+    injected = _normalize_exe_set(allowed_executables)
+    effective_allowlist = ALLOWED_EXECUTABLES | injected
+    basename = PurePosixPath(exe.replace("\\", "/")).name.casefold()
+    if not basename:
+        raise VerifyHookError("verify_hook_config_invalid")
+    if basename in SHELL_INTERPRETERS and basename not in injected:
+        raise VerifyHookError("verify_hook_config_invalid")
+    if basename not in effective_allowlist:
+        raise VerifyHookError("verify_hook_config_invalid")
+
+    if "/" in exe or "\\" in exe or ":" in exe:
+        exe_path = Path(exe)
+        if not exe_path.is_absolute() or ".." in exe_path.parts:
+            raise VerifyHookError("verify_hook_config_invalid")
+        try:
+            if exe_path.resolve(strict=False).is_relative_to(root):
+                raise VerifyHookError("verify_hook_config_invalid")
+        except OSError as exc:
+            raise VerifyHookError("verify_hook_config_invalid") from exc
+    return cleaned
+
+
+def _validate_check_entry(
+    raw: Any,
+    root: Path,
+    *,
+    allowed_executables: Iterable[str] | None = None,
+    default_timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise VerifyHookError("verify_hook_config_invalid")
+    if not set(raw.keys()) <= _DECL_CHECK_KEYS:
+        raise VerifyHookError("verify_hook_config_invalid")
+    name = raw.get("name")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120 or any(ord(ch) < 32 for ch in name):
+        raise VerifyHookError("verify_hook_config_invalid")
+    if "timeout_sec" in raw and "timeoutSeconds" in raw:
+        raise VerifyHookError("verify_hook_config_invalid")
+    timeout_val = raw.get("timeout_sec", raw.get("timeoutSeconds", default_timeout_sec))
+    if (
+        isinstance(timeout_val, bool)
+        or not isinstance(timeout_val, (int, float))
+        or not math.isfinite(timeout_val)
+        or not 0 < float(timeout_val) <= MAX_TIMEOUT_SEC
+    ):
+        raise VerifyHookError("verify_hook_config_invalid")
+    required = raw.get("required", True)
+    if not isinstance(required, bool):
+        raise VerifyHookError("verify_hook_config_invalid")
+    cwd_raw = raw.get("cwd")
+    check_cwd = root if cwd_raw is None else _validate_contained_path(root, cwd_raw, expect_dir=True)
+    cmd = _validate_command(raw.get("command"), root, allowed_executables=allowed_executables)
+    return {
+        "name": name.strip(),
+        "command": cmd,
+        "timeout_sec": float(timeout_val),
+        "required": required,
+        "cwd": check_cwd,
+    }
+
+
+def _parse_declarative_payload(
+    raw: bytes,
+    filename: str,
+    root: Path,
+    *,
+    allowed_executables: Iterable[str] | None = None,
+    default_timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+) -> tuple[list[dict[str, Any]], bool]:
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise VerifyHookError("verify_hook_config_invalid") from exc
+    is_yaml = filename.casefold().endswith((".yaml", ".yml"))
+    try:
+        data = (
+            _parse_declarative_yaml(text)
+            if is_yaml
+            else json.loads(text, object_pairs_hook=_unique, parse_constant=_nonfinite)
+        )
+    except (ValueError, RecursionError) as exc:
+        raise VerifyHookError("verify_hook_config_invalid") from exc
+    if not isinstance(data, dict):
+        raise VerifyHookError("verify_hook_config_invalid")
+    if "version" in data and (type(data["version"]) is not int or data["version"] != 1):
+        raise VerifyHookError("verify_hook_config_invalid")
+    if "checks" not in data:
+        if filename.casefold() == "orca.yaml" and "hooks" in data and set(data.keys()) <= {"version", "hooks"}:
+            return [], False
+        raise VerifyHookError("verify_hook_config_invalid")
+    if not set(data.keys()) <= {"version", "checks"}:
+        raise VerifyHookError("verify_hook_config_invalid")
+    raw_checks = data["checks"]
+    if not isinstance(raw_checks, list) or len(raw_checks) > _MAX_DECL_CHECKS:
+        raise VerifyHookError("verify_hook_config_invalid")
+    seen_names: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    for entry in raw_checks:
+        check = _validate_check_entry(
+            entry,
+            root,
+            allowed_executables=allowed_executables,
+            default_timeout_sec=default_timeout_sec,
+        )
+        if check["name"] in seen_names:
+            raise VerifyHookError("verify_hook_config_invalid")
+        seen_names.add(check["name"])
+        normalized.append(check)
+    return normalized, True
+
+
+def load_verify_hooks(
+    worktree_root: str | Path,
+    *,
+    config_path: str | Path | None = None,
+    allowed_executables: Iterable[str] | None = None,
+    default_timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+) -> list[dict[str, Any]]:
+    """Load and validate declarative verification checks from worktree_root."""
+    root = _validate_worktree_root(worktree_root)
+    if config_path is not None:
+        resolved = _validate_contained_path(root, config_path, expect_dir=False)
+        if resolved.stat().st_size > _MAX_DECL_CONFIG_BYTES:
+            raise VerifyHookError("verify_hook_config_invalid")
+        checks, has_checks = _parse_declarative_payload(
+            resolved.read_bytes(),
+            resolved.name,
+            root,
+            allowed_executables=allowed_executables,
+            default_timeout_sec=default_timeout_sec,
+        )
+        if not has_checks:
+            raise VerifyHookError("verify_hook_config_invalid")
+        return checks
+
+    present: list[tuple[str, Path]] = []
+    for name in _DECLARATIVE_CONFIGS:
+        candidate = root / name
+        if os.path.lexists(candidate):
+            resolved = _validate_contained_path(root, candidate, expect_dir=False)
+            if resolved.stat().st_size > _MAX_DECL_CONFIG_BYTES:
+                raise VerifyHookError("verify_hook_config_invalid")
+            present.append((name, resolved))
+    if not present:
+        return []
+
+    parsed_configs: list[tuple[str, list[dict[str, Any]]]] = []
+    for name, resolved in present:
+        checks, has_checks = _parse_declarative_payload(
+            resolved.read_bytes(),
+            name,
+            root,
+            allowed_executables=allowed_executables,
+            default_timeout_sec=default_timeout_sec,
+        )
+        if has_checks:
+            parsed_configs.append((name, checks))
+
+    if len(parsed_configs) > 1:
+        raise VerifyHookError("verify_hook_config_invalid")
+    return parsed_configs[0][1] if parsed_configs else []
+
+
+def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
+    """Drop an incomplete trailing UTF-8 sequence so decoding does not emit U+FFFD."""
+    end = len(data)
+    for back in range(1, min(4, end) + 1):
+        b = data[end - back]
+        if b < 0x80:
+            return data
+        if (b & 0xE0) == 0xC0:
+            return data if back >= 2 else data[: end - back]
+        if (b & 0xF0) == 0xE0:
+            return data if back >= 3 else data[: end - back]
+        if (b & 0xF8) == 0xF0:
+            return data if back >= 4 else data[: end - back]
+        if (b & 0xC0) != 0x80:
+            return data
+    return data
+
+
+def _truncate_utf8_preview(raw_bytes: bytes, max_output_bytes: int, *, truncated: bool) -> str:
+    marker_bytes = b"\n...[truncated]" if (truncated and max_output_bytes > 16) else b""
+    avail = max(0, max_output_bytes - len(marker_bytes))
+    prefix_bytes = raw_bytes[:avail]
+    if len(raw_bytes) > avail:
+        prefix_bytes = _trim_incomplete_utf8_tail(prefix_bytes)
+    else:
+        prefix_bytes = _trim_incomplete_utf8_tail(prefix_bytes)
+    prefix_str = prefix_bytes.decode("utf-8", errors="replace").replace("\x00", "")
+    marker_str = marker_bytes.decode("ascii")
+    while prefix_str and len((prefix_str + marker_str).encode("utf-8")) > max_output_bytes:
+        prefix_str = prefix_str[:-1]
+    result = prefix_str + marker_str
+    while result and len(result.encode("utf-8")) > max_output_bytes:
+        result = result[:-1]
+    return result
+
+
+def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_bounded_check(
+    check: Mapping[str, Any],
+    *,
+    max_output_bytes: int,
+) -> dict[str, Any]:
+    name = check["name"]
+    cmd = check["command"]
+    cwd = check["cwd"]
+    timeout_sec = check["timeout_sec"]
+    required = check["required"]
+
+    buf = bytearray()
+    truncated = False
+
+    def _drain(pipe: Any) -> None:
+        nonlocal truncated
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                remaining = max_output_bytes - len(buf)
+                if remaining > 0:
+                    buf.extend(chunk[:remaining])
+                    if len(chunk) > remaining:
+                        truncated = True
+                else:
+                    truncated = True
+        except OSError:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    timed_out = False
+    exit_code: int | None = None
+    spawn_error = ""
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+    except OSError as exc:
+        spawn_error = f"{type(exc).__name__}: {exc}"
+        proc = None
+
+    if proc is not None:
+        reader = Thread(target=_drain, args=(proc.stdout,), daemon=True)
+        reader.start()
+        try:
+            exit_code = proc.wait(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _terminate_process_tree(proc)
+        reader.join(timeout=2)
+
+    if spawn_error:
+        err_bytes = spawn_error.encode("utf-8", errors="replace")
+        preview = _truncate_utf8_preview(
+            err_bytes,
+            max_output_bytes,
+            truncated=len(err_bytes) > max_output_bytes,
+        )
+    else:
+        preview = _truncate_utf8_preview(bytes(buf), max_output_bytes, truncated=truncated)
+
+    check_ok = (not spawn_error) and (not timed_out) and (exit_code == 0)
+    return {
+        "name": name,
+        "ok": check_ok,
+        "required": required,
+        "exitCode": exit_code,
+        "timedOut": timed_out,
+        "outputPreview": preview,
+    }
+
+
+def run_verify_hooks(
+    worktree_root: str | Path,
+    *,
+    config_path: str | Path | None = None,
+    checks: Sequence[Mapping[str, Any]] | None = None,
+    allowed_executables: Iterable[str] | None = None,
+    default_timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    max_output_bytes: int = MAX_OUTPUT_BYTES,
+) -> dict[str, Any]:
+    """Run declarative verification hooks in worktree_root with strict security guardrails."""
+    if (
+        isinstance(default_timeout_sec, bool)
+        or not isinstance(default_timeout_sec, (int, float))
+        or not math.isfinite(default_timeout_sec)
+        or not 0 < float(default_timeout_sec) <= MAX_TIMEOUT_SEC
+    ):
+        raise VerifyHookError("verify_hook_config_invalid")
+    if isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int) or max_output_bytes <= 0:
+        raise VerifyHookError("verify_hook_config_invalid")
+
+    root = _validate_worktree_root(worktree_root)
+    if checks is not None:
+        if isinstance(checks, (str, bytes)) or not isinstance(checks, Sequence) or len(checks) > _MAX_DECL_CHECKS:
+            raise VerifyHookError("verify_hook_config_invalid")
+        seen: set[str] = set()
+        resolved_checks: list[dict[str, Any]] = []
+        for entry in checks:
+            item = _validate_check_entry(
+                entry,
+                root,
+                allowed_executables=allowed_executables,
+                default_timeout_sec=default_timeout_sec,
+            )
+            if item["name"] in seen:
+                raise VerifyHookError("verify_hook_config_invalid")
+            seen.add(item["name"])
+            resolved_checks.append(item)
+    else:
+        resolved_checks = load_verify_hooks(
+            root,
+            config_path=config_path,
+            allowed_executables=allowed_executables,
+            default_timeout_sec=default_timeout_sec,
+        )
+
+    results = [_run_bounded_check(check, max_output_bytes=max_output_bytes) for check in resolved_checks]
+    blocked_handback = any((not item["ok"]) and item["required"] for item in results)
+    overall_ok = not blocked_handback
+    return {
+        "ok": overall_ok,
+        "passed": overall_ok,
+        "blockedHandback": blocked_handback,
+        "checks": results,
+    }
