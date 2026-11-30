@@ -142,6 +142,8 @@
               </button>
             </div>
 
+            <div class="v4-pause-banner" id="v4-pause-banner" role="alert" hidden></div>
+
             <div class="workbench-stream" id="workbench-stream">
               <div class="todos-chat-intro" id="todos-chat-intro">
                 <div class="intro-badge"><svg class="icon" aria-hidden="true"><use href="#icon-sparkles"></use></svg><span>开始协作</span></div>
@@ -283,20 +285,6 @@
               <summary>提醒记录</summary>
               <p id="workbench-notice-audit"></p>
             </details>
-            <details class="workbench-raw-snapshot" id="raw-snapshot-details">
-              <summary>详细状态明细</summary>
-              <div id="teamup-task-view">
-                <div class="snapshot-bar" id="snapshot-bar"></div>
-                <div id="current-task"></div>
-                <div id="user-actions"></div>
-                <div id="agent-progress"></div>
-                <div id="extension-scenario"></div>
-                <div id="handoffs"></div>
-                <div id="contract-cases"></div>
-                <div id="exceptions"></div>
-                <div id="status-legend"></div>
-              </div>
-            </details>
           </aside>
 
           <div class="approval-modal-backdrop" id="approval-modal" role="dialog" aria-modal="true" aria-labelledby="approval-modal-title" hidden>
@@ -345,6 +333,18 @@
             <div class="quota-cards-grid" id="quota-cards-grid"></div>
           </div>
         </section>
+      </div>
+
+      <div id="teamup-task-view">
+        <div class="snapshot-bar" id="snapshot-bar"></div>
+        <div id="current-task"></div>
+        <div id="user-actions"></div>
+        <div id="agent-progress"></div>
+        <div id="extension-scenario"></div>
+        <div id="handoffs"></div>
+        <div id="contract-cases"></div>
+        <div id="exceptions"></div>
+        <div id="status-legend"></div>
       </div>
     </main>
 

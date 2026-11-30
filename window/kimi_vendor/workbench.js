@@ -86,6 +86,7 @@
   const chatTaskTitle = document.getElementById("chat-task-title");
   const chatProjectTag = document.getElementById("chat-project-tag");
   const chatDiffBtn = document.getElementById("chat-diff-btn");
+  const pauseBanner = document.getElementById("v4-pause-banner");
   const chatIntro = document.getElementById("todos-chat-intro");
   const introChips = document.getElementById("intro-chips");
   const splitter = document.getElementById("todos-splitter");
@@ -187,6 +188,13 @@
   let boardFullscreen = false;
   const seenLiveEventSigs = new Map();
   let seenLiveApprovalSig = "";
+  let activePause = (() => {
+    try {
+      const saved = window.sessionStorage.getItem("teamup_v4_last_pause");
+      const parsed = saved ? JSON.parse(saved) : null;
+      return parsed && parsed.pauseActive === true ? parsed : null;
+    } catch { return null; }
+  })();
   const drawerTimers = new WeakMap();
 
   const node = (tag, text, className) => {
@@ -1331,9 +1339,38 @@
     approvalModalFeedback.hidden = false;
   });
 
+  function renderPauseBanner() {
+    if (!pauseBanner) return;
+    if (!activePause || activePause.pauseActive !== true) {
+      pauseBanner.replaceChildren();
+      pauseBanner.hidden = true;
+      return;
+    }
+    const head = node("div", "", "v4-pause-head");
+    const roleLabel = activePause.pauseRoleName || "执行端";
+    head.append(svgIcon("icon-alert-triangle"), node("strong", `已暂停派工 · ${roleLabel} 可能仍在写`));
+    const reason = node("p", activePause.pauseReason || "缺少原生停写证据，试点保持写锁。", "v4-pause-reason");
+    const next = node("p", activePause.pauseNextStep || "请到原窗口查看；看板只读，不自动接管或继续派工。", "v4-pause-next");
+    pauseBanner.replaceChildren(head, reason, next);
+    pauseBanner.hidden = false;
+  }
+
   function updateSessions(loaded = true) {
     const snapshot = window.SANYUAN_SAMPLE || {};
     const live = loaded && window.SANYUAN_WINDOW_META?.stale !== true;
+    const rawPause = snapshot.task?.pause;
+    if (live) {
+      if (rawPause && rawPause.pauseActive === true) {
+        activePause = rawPause;
+        try { window.sessionStorage.setItem("teamup_v4_last_pause", JSON.stringify(rawPause)); } catch {}
+      } else {
+        activePause = null;
+        try { window.sessionStorage.removeItem("teamup_v4_last_pause"); } catch {}
+      }
+    } else if (!activePause && rawPause && rawPause.pauseActive === true) {
+      activePause = rawPause;
+    }
+    renderPauseBanner();
     const stardust = live ? snapshot.stardust : null;
     const notice = stateBadge(notificationStates, stardust?.notification);
     if (notification.textContent !== (notice?.textContent || "")) {
@@ -1647,15 +1684,15 @@
       task.status = "executing";
       task.liveTaskId = typeof taskId === "string" ? taskId : "";
       task.statusNote = task.liveTaskId
-        ? `已正式启动（${task.liveTaskId}），等待成员回报进展`
-        : "已正式启动，等待成员回报进展";
+        ? `任务已建立（${task.liveTaskId}），等待成员回报进展`
+        : "任务已建立，等待成员回报进展";
       if (task._routingEvent) {
         task._routingEvent.state = "committed";
         task._routingEvent.queueLabel = "";
-        task._routingEvent.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "executing"]));
+        task._routingEvent.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "backlog"]));
       }
       for (const roleId of planRoles) {
-        task.cards[roleId] = { col: "executing", statusKey: "executing", statusText: "已启动", canDiff: false };
+        task.cards[roleId] = { col: "backlog", statusKey: "pending", statusText: "等待快照回报", canDiff: false };
       }
       return;
     }
@@ -1803,7 +1840,7 @@
     const draft = task?.draft;
     if (!draft?.title) { newCopy.hidden = true; return; }
     const body = JSON.stringify(draft);
-    const previous = [...requests.entries()].find(([, entry]) => entry.body === body);
+    const previous = [...requests.entries()].reverse().find(([, entry]) => entry.body === body);
     newCopy.hidden = !(previous && ["queued", "committed"].includes(previous[1].state));
   }
 
@@ -1818,7 +1855,7 @@
     if (value.state === "pending" && approvalModal?.hidden) {
       openApprovalModal("high-il-pending", null, task || findActiveTask());
     }
-    if (["committed", "rejected", "expired", "stale"].includes(value.state)) requests.delete(id);
+    if (["rejected", "expired", "stale"].includes(value.state)) requests.delete(id);
 
     renderSidebarTree();
     renderActiveWorkspace();
@@ -1834,7 +1871,7 @@
       return;
     }
     const body = JSON.stringify(draft);
-    const previous = forceNew ? null : [...requests.entries()].find(([, entry]) => entry.body === body);
+    const previous = forceNew ? null : [...requests.entries()].reverse().find(([, entry]) => entry.body === body);
     const requestId = previous?.[0] || "start-" + crypto.randomUUID().replaceAll("-", "");
     if (requests.size >= maxTrackedDrafts && !previous) {
       const terminal = [...requests].find(([, entry]) => !outstanding.has(entry.state));
