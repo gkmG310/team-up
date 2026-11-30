@@ -158,6 +158,83 @@ class ProjectStoreTest(unittest.TestCase):
                 project_id="proj-same",
             )
 
+    def test_ensure_schema_migrates_legacy_tasks_and_blocks_cross_project_claim(self) -> None:
+        legacy_db = Path(self._tmp.name) / "legacy.db"
+        conn = sqlite3.connect(legacy_db)
+        try:
+            conn.execute("CREATE TABLE tasks (task_id TEXT PRIMARY KEY, title TEXT)")
+            conn.execute("INSERT INTO tasks (task_id, title) VALUES ('T-LEGACY-1', 'old task')")
+            conn.commit()
+
+            project_store.ensure_schema(conn)
+            project_store.create_project(conn, "Beta", "D:/Work/beta", project_id="proj-b")
+
+            with self.assertRaisesRegex(ValueError, "task_project_mismatch"):
+                project_store.append_message(
+                    conn,
+                    "proj-b",
+                    "T-LEGACY-1",
+                    "worker",
+                    "status",
+                    body="hijack",
+                )
+
+            ok = project_store.append_message(
+                conn,
+                project_store.DEFAULT_PROJECT_ID,
+                "T-LEGACY-1",
+                "coordinator",
+                "dispatch",
+                body="legacy default ok",
+            )
+            self.assertEqual(ok["project_id"], project_store.DEFAULT_PROJECT_ID)
+
+            conn.execute("INSERT INTO tasks (task_id, title) VALUES ('T-LEGACY-2', 'late unowned')")
+            conn.commit()
+            with self.assertRaisesRegex(ValueError, "task_project_mismatch"):
+                project_store.append_message(
+                    conn,
+                    "proj-b",
+                    "T-LEGACY-2",
+                    "worker",
+                    "status",
+                    body="hijack after schema",
+                )
+        finally:
+            conn.close()
+
+    def test_commit_failure_rolls_back_without_leaving_open_tx(self) -> None:
+        class _FailingCommitConn:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+                self.fail_next_commit = False
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+            def commit(self) -> None:
+                if self.fail_next_commit:
+                    raise sqlite3.OperationalError("simulated disk full on commit")
+                self._inner.commit()
+
+        proxy = _FailingCommitConn(self.conn)
+        proxy.fail_next_commit = True
+        with self.assertRaisesRegex(sqlite3.OperationalError, "simulated disk full"):
+            project_store.create_project(proxy, "Ghost", "D:/Work/ghost", project_id="proj-ghost")
+
+        self.assertFalse(self.conn.in_transaction)
+        self.assertIsNone(project_store.get_project(self.conn, "proj-ghost"))
+
+        # Caller-owned outer transaction must stay intact if inner savepoint fails.
+        self.conn.execute("BEGIN")
+        project_store.create_project(self.conn, "Outer", "D:/Work/outer", project_id="proj-outer")
+        self.assertTrue(self.conn.in_transaction)
+        with self.assertRaisesRegex(ValueError, "unknown_project"):
+            project_store.append_message(self.conn, "proj-missing", "T-9", "lead", "note", body="x")
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.commit()
+        self.assertIsNotNone(project_store.get_project(self.conn, "proj-outer"))
+
 
 if __name__ == "__main__":
     unittest.main()

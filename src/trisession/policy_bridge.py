@@ -4,7 +4,10 @@ import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
 import os
+from pathlib import Path
 from typing import Callable
+
+from .admin_auth import verify_protected_path
 
 POLICY_LABELS: dict[str, str] = {
     "strict": "每步都问我",
@@ -20,6 +23,7 @@ WINDOW_TITLE = "Team up · 人工确认"
 MANUAL_SWITCH_HINT = f"请手动切换到“{WINDOW_TITLE}”系统确认窗完成批准。"
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
 _TOKEN_QUERY = 0x0008
 _TOKEN_INTEGRITY_LEVEL = 25
 _SECURITY_MANDATORY_HIGH_RID = 0x3000
@@ -74,16 +78,52 @@ def queue_policy_change(
     }
 
 
-def _verify_high_il_process(
-    pid: int,
-    registered_window: dict | None = None,
-) -> tuple[bool, str]:
-    del registered_window
+def _validate_registered_window(
+    registered_window: dict | None,
+    *,
+    pid_arg: int | None = None,
+    expected_title: str | None = None,
+) -> tuple[bool, int | None, int | None]:
+    if not isinstance(registered_window, dict) or registered_window.get("protected") is not True:
+        return False, None, None
+    reg_pid = registered_window.get("pid")
+    reg_hwnd = registered_window.get("hwnd")
+    reg_title = registered_window.get("title")
+    reg_ctime = registered_window.get("creation_time")
+    reg_exe = registered_window.get("executable_path")
+    if (
+        type(reg_pid) is not int
+        or reg_pid <= 0
+        or type(reg_hwnd) is not int
+        or reg_hwnd <= 0
+        or type(reg_ctime) is not int
+        or reg_ctime <= 0
+        or not isinstance(reg_title, str)
+        or not reg_title
+        or not isinstance(reg_exe, str)
+        or not reg_exe.strip()
+    ):
+        return False, None, None
+    if pid_arg is not None and (type(pid_arg) is not int or pid_arg != reg_pid):
+        return False, None, None
+    if expected_title is not None and reg_title != expected_title:
+        return False, None, None
+    reg_path = registered_window.get("registration_path")
+    if reg_path is not None and (not isinstance(reg_path, str) or not reg_path.strip()):
+        return False, None, None
+    return True, reg_pid, reg_hwnd
+
+
+def _win32_probe_process(pid: int, hwnd: int) -> dict | None:
     if os.name != "nt":
-        return False, "unsupported_platform"
+        return None
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
 
     class _SID_AND_ATTRIBUTES(ctypes.Structure):
         _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
@@ -95,6 +135,24 @@ def _verify_high_il_process(
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
     advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
     advapi32.OpenProcessToken.restype = wintypes.BOOL
     advapi32.GetTokenInformation.argtypes = [
@@ -110,47 +168,140 @@ def _verify_high_il_process(
     advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
     advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
 
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+
     h_proc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not h_proc:
-        return False, "identity_unverified"
+        return None
     h_tok = wintypes.HANDLE()
     try:
-        if not advapi32.OpenProcessToken(h_proc, _TOKEN_QUERY, ctypes.byref(h_tok)):
-            return False, "identity_unverified"
-        needed = wintypes.DWORD(0)
-        advapi32.GetTokenInformation(h_tok, _TOKEN_INTEGRITY_LEVEL, None, 0, ctypes.byref(needed))
-        if needed.value == 0:
-            return False, "identity_unverified"
-        buf = (ctypes.c_ubyte * needed.value)()
-        if not advapi32.GetTokenInformation(
-            h_tok, _TOKEN_INTEGRITY_LEVEL, ctypes.byref(buf), needed.value, ctypes.byref(needed)
+        exit_code = wintypes.DWORD(0)
+        alive = bool(kernel32.GetExitCodeProcess(h_proc, ctypes.byref(exit_code)) and exit_code.value == _STILL_ACTIVE)
+
+        ft_create, ft_exit, ft_kernel, ft_user = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+        creation_time: int | None = None
+        if kernel32.GetProcessTimes(
+            h_proc, ctypes.byref(ft_create), ctypes.byref(ft_exit), ctypes.byref(ft_kernel), ctypes.byref(ft_user)
         ):
-            return False, "identity_unverified"
-        tml = ctypes.cast(buf, ctypes.POINTER(_TOKEN_MANDATORY_LABEL)).contents
-        sid = tml.Label.Sid
-        if not sid:
-            return False, "identity_unverified"
-        count_ptr = advapi32.GetSidSubAuthorityCount(sid)
-        if not count_ptr or count_ptr.contents.value == 0:
-            return False, "identity_unverified"
-        rid_ptr = advapi32.GetSidSubAuthority(sid, count_ptr.contents.value - 1)
-        if not rid_ptr:
-            return False, "identity_unverified"
-        if rid_ptr.contents.value < _SECURITY_MANDATORY_HIGH_RID:
-            return False, "low_or_medium_integrity_rejected"
-        return True, "ok"
+            creation_time = (int(ft_create.dwHighDateTime) << 32) | int(ft_create.dwLowDateTime)
+
+        exe_len = wintypes.DWORD(1024)
+        exe_buf = ctypes.create_unicode_buffer(exe_len.value)
+        executable_path = ""
+        if kernel32.QueryFullProcessImageNameW(h_proc, 0, exe_buf, ctypes.byref(exe_len)):
+            executable_path = exe_buf.value
+
+        integrity_rid: int | None = None
+        if advapi32.OpenProcessToken(h_proc, _TOKEN_QUERY, ctypes.byref(h_tok)):
+            needed = wintypes.DWORD(0)
+            advapi32.GetTokenInformation(h_tok, _TOKEN_INTEGRITY_LEVEL, None, 0, ctypes.byref(needed))
+            if needed.value > 0:
+                buf = (ctypes.c_ubyte * needed.value)()
+                if advapi32.GetTokenInformation(
+                    h_tok, _TOKEN_INTEGRITY_LEVEL, ctypes.byref(buf), needed.value, ctypes.byref(needed)
+                ):
+                    tml = ctypes.cast(buf, ctypes.POINTER(_TOKEN_MANDATORY_LABEL)).contents
+                    sid = tml.Label.Sid
+                    if sid:
+                        count_ptr = advapi32.GetSidSubAuthorityCount(sid)
+                        if count_ptr and count_ptr.contents.value > 0:
+                            rid_ptr = advapi32.GetSidSubAuthority(sid, count_ptr.contents.value - 1)
+                            if rid_ptr:
+                                integrity_rid = int(rid_ptr.contents.value)
+
+        win_visible = bool(user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd))
+        win_pid_dw = wintypes.DWORD(0)
+        if win_visible:
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid_dw))
+        win_title = ""
+        if win_visible:
+            txt_len = user32.GetWindowTextLengthW(hwnd)
+            if 0 < txt_len <= 512:
+                txt_buf = ctypes.create_unicode_buffer(txt_len + 1)
+                user32.GetWindowTextW(hwnd, txt_buf, txt_len + 1)
+                win_title = txt_buf.value
+
+        return {
+            "alive": alive,
+            "creation_time": creation_time,
+            "executable_path": executable_path,
+            "integrity_rid": integrity_rid,
+            "window_pid": int(win_pid_dw.value),
+            "window_visible": win_visible,
+            "window_title": win_title,
+        }
     except Exception:
-        return False, "identity_unverified"
+        return None
     finally:
         if h_tok.value:
             kernel32.CloseHandle(h_tok)
         kernel32.CloseHandle(h_proc)
 
 
+def _verify_high_il_process(
+    pid: int,
+    registered_window: dict | None = None,
+    *,
+    _probe_process: Callable[[int, int], dict | None] | None = None,
+    _path_trusted: Callable[[Path], bool] | None = None,
+) -> tuple[bool, str]:
+    valid, reg_pid, reg_hwnd = _validate_registered_window(registered_window, pid_arg=pid)
+    if not valid or reg_pid is None or reg_hwnd is None:
+        return False, "untrusted_window_identity"
+    assert registered_window is not None
+
+    trust_fn = _path_trusted or (lambda p: verify_protected_path(p, exact_trust=True))
+    reg_path = registered_window.get("registration_path")
+    if reg_path is not None and not trust_fn(Path(reg_path)):
+        return False, "untrusted_registration_file"
+
+    probe_fn = _probe_process or _win32_probe_process
+    info = probe_fn(reg_pid, reg_hwnd)
+    if not isinstance(info, dict):
+        return False, "identity_unverified"
+
+    if info.get("alive") is not True:
+        return False, "process_not_alive"
+
+    rid = info.get("integrity_rid")
+    if type(rid) is not int or rid < _SECURITY_MANDATORY_HIGH_RID:
+        return False, "low_or_medium_integrity_rejected"
+
+    if info.get("creation_time") != registered_window["creation_time"]:
+        return False, "process_identity_mismatch"
+
+    live_exe = str(info.get("executable_path") or "")
+    if (
+        not live_exe
+        or os.path.normcase(os.path.abspath(live_exe))
+        != os.path.normcase(os.path.abspath(registered_window["executable_path"]))
+        or not trust_fn(Path(live_exe))
+    ):
+        return False, "untrusted_process_image"
+
+    if (
+        info.get("window_visible") is not True
+        or info.get("window_pid") != reg_pid
+        or info.get("window_title") != registered_window["title"]
+    ):
+        return False, "window_ownership_mismatch"
+
+    return True, "ok"
+
+
 def _find_and_focus_win32(
     target_pid: int,
     title: str,
-    expected_hwnd: int | None,
+    expected_hwnd: int,
 ) -> dict:
     if os.name != "nt":
         return {"ok": False, "reason": "unsupported_platform", "hint": MANUAL_SWITCH_HINT}
@@ -176,9 +327,7 @@ def _find_and_focus_win32(
 
     def _enum_cb(hwnd: int, _lparam: int) -> bool:
         try:
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            if expected_hwnd is not None and int(hwnd) != expected_hwnd:
+            if int(hwnd) != expected_hwnd or not user32.IsWindowVisible(hwnd):
                 return True
             win_pid = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
@@ -215,33 +364,18 @@ def focus_high_il_window(
     *,
     registered_window: dict | None = None,
     verify_identity: Callable[[int, dict | None], tuple[bool, str]] | None = None,
-    _focus_impl: Callable[[int, str, int | None], dict] | None = None,
+    _focus_impl: Callable[[int, str, int], dict] | None = None,
 ) -> dict:
     if not isinstance(title, str) or not title:
         return {"ok": False, "reason": "untrusted_window_identity", "hint": MANUAL_SWITCH_HINT}
 
-    expected_hwnd: int | None = None
-    if registered_window is not None:
-        if not isinstance(registered_window, dict):
-            return {"ok": False, "reason": "untrusted_window_identity", "hint": MANUAL_SWITCH_HINT}
-        reg_pid = registered_window.get("pid")
-        if type(reg_pid) is not int or reg_pid <= 0:
-            return {"ok": False, "reason": "untrusted_window_identity", "hint": MANUAL_SWITCH_HINT}
-        if pid is not None and (type(pid) is not int or pid != reg_pid):
-            return {"ok": False, "reason": "untrusted_window_identity", "hint": MANUAL_SWITCH_HINT}
-        reg_title = registered_window.get("title")
-        if reg_title is not None and reg_title != title:
-            return {"ok": False, "reason": "untrusted_window_identity", "hint": MANUAL_SWITCH_HINT}
-        reg_hwnd = registered_window.get("hwnd")
-        if reg_hwnd is not None:
-            if type(reg_hwnd) is not int or reg_hwnd <= 0:
-                return {"ok": False, "reason": "untrusted_window_identity", "hint": MANUAL_SWITCH_HINT}
-            expected_hwnd = reg_hwnd
-        target_pid = reg_pid
-    else:
-        if type(pid) is not int or pid <= 0:
-            return {"ok": False, "reason": "untrusted_window_identity", "hint": MANUAL_SWITCH_HINT}
-        target_pid = pid
+    valid, target_pid, expected_hwnd = _validate_registered_window(
+        registered_window,
+        pid_arg=pid,
+        expected_title=title,
+    )
+    if not valid or target_pid is None or expected_hwnd is None:
+        return {"ok": False, "reason": "untrusted_window_identity", "hint": MANUAL_SWITCH_HINT}
 
     verifier = verify_identity or _verify_high_il_process
     try:

@@ -53,15 +53,21 @@ class ReadableDiffTest(unittest.TestCase):
             "MIIEowIBAAKCAQEA1234567890abcdef1234567890abcdef\n"
             "line2_body_secret_payload_here\n"
             "-----END RSA PRIVATE KEY-----\n"
-            "'''\n"
-            "UNCLOSED = (\n"
-            "-----BEGIN PRIVATE KEY-----\n"
-            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC12345\n"
-            "tail_line_must_also_redact\n",
+            "'''\n",
             encoding="utf-8",
         )
         (self.repo / "src" / "config.json").write_text(
-            '{"api_key": "ghp_1234567890abcdef123456", "ok": 1}\n',
+            '{"api_key": "ghp_1234567890abcdef123456", "pass\\u0077ord": "hunter2_secret", "ok": 1}\n',
+            encoding="utf-8",
+        )
+        (self.repo / "src" / "secrets.yml").write_text(
+            "service: app\n"
+            "api_key: |\n"
+            "  yaml_block_secret_line_1\n"
+            "  yaml_block_secret_line_2\n"
+            "password: >-\n"
+            "  yaml_folded_secret_line_3\n"
+            "replicas: 2\n",
             encoding="utf-8",
         )
         commit = self._commit("add secrets")
@@ -75,17 +81,55 @@ class ReadableDiffTest(unittest.TestCase):
             "supersecret",
             "MIIEowIBAAKCAQEA",
             "line2_body_secret_payload_here",
-            "tail_line_must_also_redact",
             "ghp_1234567890abcdef123456",
+            "hunter2_secret",
+            "yaml_block_secret_line_1",
+            "yaml_block_secret_line_2",
+            "yaml_folded_secret_line_3",
             "BEGIN RSA PRIVATE KEY",
-            "BEGIN PRIVATE KEY",
         ):
             self.assertNotIn(leak, dumped)
         self.assertIn("[SECRET_REDACTED]", dumped)
         self.assertEqual(
             [f["path"] for f in files],
-            ["src/config.json", "src/[SECRET_REDACTED].py"],
+            ["src/config.json", "src/secrets.yml", "src/[SECRET_REDACTED].py"],
         )
+
+    def test_unclosed_multiline_and_ambiguous_inputs_fail_closed_to_metadata_only(self) -> None:
+        (self.repo / "clean.py").write_text("x = 1\n", encoding="utf-8")
+        base = self._commit("base")
+
+        (self.repo / "unclosed_multiline.py").write_text(
+            'SECRET = """\n'
+            "raw_unclosed_secret_line_1\n"
+            "raw_unclosed_secret_line_2\n",
+            encoding="utf-8",
+        )
+        (self.repo / "unclosed_pem.py").write_text(
+            "-----BEGIN PRIVATE KEY-----\n"
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC12345\n"
+            "tail_line_must_also_redact\n",
+            encoding="utf-8",
+        )
+        commit = self._commit("ambiguous secrets")
+
+        files, truncated = readable_diff.project_readable_diff(self.repo, base, commit)
+        self.assertTrue(truncated)
+        by_path = {f["path"]: f for f in files}
+        for name in ("unclosed_multiline.py", "unclosed_pem.py"):
+            self.assertTrue(by_path[name]["truncated"])
+            self.assertEqual(by_path[name]["unified"], "")
+            self.assertEqual(by_path[name]["rows"], [])
+
+        dumped = json.dumps(files, ensure_ascii=False)
+        self.assertNotIn("raw_unclosed_secret_line_1", dumped)
+        self.assertNotIn("tail_line_must_also_redact", dumped)
+
+        doc_masked = readable_diff.redact_document(
+            'SECRET = """\nraw_unclosed_secret_line_1\nraw_unclosed_secret_line_2\n'
+        )
+        self.assertNotIn("raw_unclosed_secret_line_1", doc_masked)
+        self.assertNotIn("raw_unclosed_secret_line_2", doc_masked)
 
     def test_line_numbers_preserve_on_pem_crop_and_plus_minus_lines(self) -> None:
         lines = [f"line_{i} = {i}" for i in range(1, 20)]
@@ -157,6 +201,18 @@ class ReadableDiffTest(unittest.TestCase):
             json.dumps({"files": files, "truncated": truncated}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         )
         self.assertLessEqual(total_bytes, readable_diff.MAX_DIFF_BYTES)
+
+        # Verify exact budget when truncated=False ({"truncated":false} is 1 byte longer than true).
+        (self.repo / "small.py").write_text("x = 1\n", encoding="utf-8")
+        b2 = self._commit("small base")
+        (self.repo / "small.py").write_text("x = 2\n", encoding="utf-8")
+        c2 = self._commit("small change")
+        files2, trunc2 = readable_diff.project_readable_diff(self.repo, b2, c2)
+        self.assertFalse(trunc2)
+        self.assertLessEqual(
+            len(json.dumps({"files": files2, "truncated": trunc2}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+            readable_diff.MAX_DIFF_BYTES,
+        )
 
 
 if __name__ == "__main__":

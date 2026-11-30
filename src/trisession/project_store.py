@@ -40,19 +40,22 @@ def _write_tx(conn: sqlite3.Connection):
         conn.execute(f"SAVEPOINT {sp}")
         try:
             yield
-        except BaseException:
-            conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
             conn.execute(f"RELEASE SAVEPOINT {sp}")
+        except BaseException:
+            try:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+            finally:
+                conn.execute(f"RELEASE SAVEPOINT {sp}")
             raise
-        conn.execute(f"RELEASE SAVEPOINT {sp}")
     else:
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield
+            conn.commit()
         except BaseException:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.rollback()
             raise
-        conn.commit()
 
 
 def _non_empty_text(value: object, field: str, max_len: int, *, allow_newlines: bool = False) -> str:
@@ -160,6 +163,46 @@ def _row_to_message(row: sqlite3.Row | tuple) -> dict:
     }
 
 
+def _tasks_table_has_task_id(conn: sqlite3.Connection) -> bool:
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+    ).fetchone()
+    if exists is None:
+        return False
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    return "task_id" in cols
+
+
+def migrate_unassigned_tasks(conn: sqlite3.Connection) -> int:
+    now = _utc_now()
+    migrated = 0
+    with _write_tx(conn):
+        if _tasks_table_has_task_id(conn):
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO task_projects (task_id, project_id, assigned_at)
+                SELECT task_id, ?, ?
+                FROM tasks
+                WHERE task_id IS NOT NULL AND trim(task_id) != ''
+                """,
+                (DEFAULT_PROJECT_ID, now),
+            )
+            if cur.rowcount and cur.rowcount > 0:
+                migrated += int(cur.rowcount)
+        cur2 = conn.execute(
+            """
+            INSERT OR IGNORE INTO task_projects (task_id, project_id, assigned_at)
+            SELECT DISTINCT task_id, ?, ?
+            FROM task_messages
+            WHERE task_id IS NOT NULL AND trim(task_id) != ''
+            """,
+            (DEFAULT_PROJECT_ID, now),
+        )
+        if cur2.rowcount and cur2.rowcount > 0:
+            migrated += int(cur2.rowcount)
+    return migrated
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
@@ -220,6 +263,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             """,
             (DEFAULT_PROJECT_ID, DEFAULT_PROJECT_NAME, _utc_now()),
         )
+        migrate_unassigned_tasks(conn)
 
 
 def get_project(conn: sqlite3.Connection, project_id: str) -> dict | None:
@@ -395,6 +439,23 @@ def append_message(
         if proj_exists is None:
             raise ValueError("unknown_project")
 
+        owner_row = conn.execute(
+            "SELECT project_id FROM task_projects WHERE task_id = ?",
+            (clean_task_id,),
+        ).fetchone()
+        if owner_row is None and _tasks_table_has_task_id(conn):
+            in_tasks = conn.execute(
+                "SELECT 1 FROM tasks WHERE task_id = ? LIMIT 1",
+                (clean_task_id,),
+            ).fetchone()
+            if in_tasks is not None:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO task_projects (task_id, project_id, assigned_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (clean_task_id, DEFAULT_PROJECT_ID, now),
+                )
         conn.execute(
             """
             INSERT OR IGNORE INTO task_projects (task_id, project_id, assigned_at)
