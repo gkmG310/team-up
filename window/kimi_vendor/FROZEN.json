@@ -1,16 +1,16 @@
 {
-  "design": "team-up-m5-workbench-v3",
-  "designManifestSha256": "44B4D09A9FF34B6A8B9D161E96F1BD4D12ADD6F4688636BD2D30978B8D12F742",
-  "contractVersion": "2.2.0",
-  "files": {
-    "app.js": "5AFE3C6BC3C8CA8F14366BBB1E3674390AB5B197B17E208F99CADD8F6E603F7D",
-    "dsh-adapter.js": "102049C9CD619994FC32B2B845DB1BD868E9C101C15A97D31BA3440F0BB4D6E1",
-    "index.html": "2FC15F914CFF07A17B83E6C0611DBC4D38FCA585045C6648459D77598E469C72",
-    "public-projection.js": "B9698EA1FDF9B7BED744F9B8E3584828A23C639191606468DA70E926F434E241",
-    "styles.css": "70C5D871481629217188F5372059F839A91644A60714F7898AA80513893305E7",
-    "window-status.js": "C7C3721180DF2172DDC8A1CB38CE08740DA60CA5A21DE9043E84C8E267800676",
-    "workbench.js": "913AB00EF9420E743CC458148F6C2747D175103CFFF9E413E854F889B0E35A4C"
-  },
-  "note": "Kimi R2 read-only window integrated through trisession.kimi_contract; backend DSH 2.1 projection adapted at window boundary.",
-  "integration": "Team up v3 local cockpit, FIFO status and sealed redacted review"
+    "design":  "team-up-m5-workbench-v3",
+    "designManifestSha256":  "44B4D09A9FF34B6A8B9D161E96F1BD4D12ADD6F4688636BD2D30978B8D12F742",
+    "contractVersion":  "2.2.0",
+    "files":  {
+                  "app.js":  "5AFE3C6BC3C8CA8F14366BBB1E3674390AB5B197B17E208F99CADD8F6E603F7D",
+                  "dsh-adapter.js":  "102049C9CD619994FC32B2B845DB1BD868E9C101C15A97D31BA3440F0BB4D6E1",
+                  "index.html":  "2FC15F914CFF07A17B83E6C0611DBC4D38FCA585045C6648459D77598E469C72",
+                  "public-projection.js":  "B9698EA1FDF9B7BED744F9B8E3584828A23C639191606468DA70E926F434E241",
+                  "styles.css":  "70C5D871481629217188F5372059F839A91644A60714F7898AA80513893305E7",
+                  "window-status.js":  "C7C3721180DF2172DDC8A1CB38CE08740DA60CA5A21DE9043E84C8E267800676",
+                  "workbench.js":  "FB9D3407AA977B64A001FCD784ED6D397A58ED574A9340058B8F5858E4F1097E"
+              },
+    "note":  "Kimi R2 read-only window integrated through trisession.kimi_contract; backend DSH 2.1 projection adapted at window boundary.",
+    "integration":  "Team up v3 local cockpit, FIFO status and sealed redacted review"
 }

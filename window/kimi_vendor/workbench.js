@@ -309,7 +309,6 @@
         draftTurns: [],
         draft: null,
         cards: {},
-        _timers: [],
       };
       mainProj.tasks.unshift(liveTask);
     } else {
@@ -318,26 +317,34 @@
     }
 
     const stardust = window.SANYUAN_WINDOW_META?.stale !== true ? snapshot.stardust : null;
+    const planMap = Object.fromEntries(active.map((a) => [
+      a.id,
+      humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1]),
+    ]));
+    const subtaskStates = Object.fromEntries(active.map((a) => {
+      const receipts = Array.isArray(a.receipts) ? a.receipts : [];
+      const st = receipts.some((r) => r?.kind === "returned") ? "returned" : (a.activity?.state || "pending");
+      return [
+        a.id,
+        ["returned", "accepted"].includes(st) ? "review" : ["executing", "working"].includes(st) ? "executing" : "backlog",
+      ];
+    }));
     if (!liveTask._seeded) {
       liveTask._seeded = true;
-      const planMap = Object.fromEntries(active.map((a) => [
-        a.id,
-        humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1]),
-      ]));
-      const subtaskStates = Object.fromEntries(active.map((a) => [
-        a.id,
-        a.activity?.state === "returned" ? "review" : "executing",
-      ]));
       liveTask.events.push(
-        { kind: "user", text: "把工作台页面交互与协作流理顺，各端并行推进并做好核验" },
+        { kind: "user", text: cleanedTitle },
         {
           kind: "lead-thinking",
           done: true,
           headline: `已拆解为 ${active.length} 项并行分工`,
-          steps: buildLeadReasoning("把工作台页面交互与协作流理顺，各端并行推进并做好核验", planMap),
+          steps: buildLeadReasoning(cleanedTitle, planMap),
         },
         { kind: "routing", draft: { title: cleanedTitle, plan: planMap }, state: "committed", subtaskStates },
       );
+      liveTask._routingEvent = liveTask.events[liveTask.events.length - 1];
+    } else if (liveTask._routingEvent) {
+      liveTask._routingEvent.draft = { title: cleanedTitle, plan: planMap };
+      liveTask._routingEvent.subtaskStates = subtaskStates;
     }
 
     for (const agent of active) {
@@ -366,12 +373,15 @@
       });
     }
 
-    const approvalSig = waitingApproval ? `${snapshot.task.id}:${queueCounts?.pending || 0}:${stardust?.notification || ""}` : "";
+    const nonCodex = active.filter((a) => a.id !== "codex");
+    const allReturned = nonCodex.length > 0 && nonCodex.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
+      || ["returned", "accepted"].includes(a.activity?.state));
+    const approvalSig = waitingApproval ? `${snapshot.task.id}:${queueCounts?.pending || 0}:${stardust?.notification || ""}:${allReturned ? "1" : "0"}` : "";
     if (waitingApproval && approvalSig && seenLiveApprovalSig !== approvalSig) {
       seenLiveApprovalSig = approvalSig;
       liveTask.events.push({
         kind: "lead-summary",
-        text: "各成员已完成当前阶段自查，请核对改动后确认放行。",
+        text: allReturned ? "各成员已交回改动，待你核对后确认放行。" : "当前有待确认事项，请前往桌面 Team up 确认窗核对并决定是否放行。",
         actionKind: "confirm",
       });
     }
@@ -837,6 +847,8 @@
 
     const subtaskStatusMap = {
       backlog: ["待开始", "is-backlog"],
+      queued: ["排队中", "is-backlog"],
+      pending: ["待批准", "is-backlog"],
       executing: ["进行中", "is-executing"],
       review: ["已完成", "is-review"],
       done: ["已完成", "is-done"],
@@ -876,7 +888,8 @@
             if (!desc) continue;
             const row = node("div", "", "chat-plan-item");
             const stKey = nextEv.subtaskStates?.[roleId] || "backlog";
-            const [stLabel, stCls] = subtaskStatusMap[stKey] || ["待开始", "is-backlog"];
+            const [baseLabel, stCls] = subtaskStatusMap[stKey] || ["待开始", "is-backlog"];
+            const stLabel = stKey === "queued" && nextEv.queueLabel ? nextEv.queueLabel : baseLabel;
             row.append(
               agentAvatar(roleId, "is-sm"),
               node("span", roleName, "chat-plan-who"),
@@ -910,7 +923,8 @@
           if (!desc) continue;
           const row = node("div", "", "chat-plan-item");
           const stKey = ev.subtaskStates?.[roleId] || "backlog";
-          const [stLabel, stCls] = subtaskStatusMap[stKey] || ["待开始", "is-backlog"];
+          const [baseLabel, stCls] = subtaskStatusMap[stKey] || ["待开始", "is-backlog"];
+          const stLabel = stKey === "queued" && ev.queueLabel ? ev.queueLabel : baseLabel;
           row.append(
             agentAvatar(roleId, "is-sm"),
             node("span", roleName, "chat-plan-who"),
@@ -1141,9 +1155,9 @@
         const roleName = humanRoleName(roleId);
         const avatarChar = roles.find(([r]) => r === roleId)?.[2] || roleName[0] || "A";
         const cardState = activeTask.cards?.[roleId];
-        const col = cardState?.col || (activeTask.status === "approval" ? "review" : "backlog");
+        const col = cardState?.col || "backlog";
         const statusKey = cardState?.statusKey || (activeTask.status === "approval" ? "needs-verification" : "pending");
-        const statusText = cardState?.statusText || (activeTask.status === "queued" ? "准备中" : activeTask.status === "approval" ? "等你确认" : "待开始");
+        const statusText = cardState?.statusText || (activeTask.status === "queued" ? (activeTask._routingEvent?.queueLabel || "排队中") : activeTask.status === "approval" ? "待批准" : "待开始");
         const chipTone = col === "executing" ? "info" : col === "review" ? (statusKey === "returned" ? "ok" : "warn") : "muted";
 
         const chips = [
@@ -1159,9 +1173,11 @@
           statusKey,
           chips,
           meta: roleName,
-          actionLabel: canDiff ? "看改动" : activeTask.status === "approval" && !cardState?.canDiff ? "去确认" : null,
+          actionLabel: canDiff ? "看改动" : activeTask.status === "approval" ? "去确认" : null,
           onAction: canDiff ? () => openDiffForRole(roleId)
-            : activeTask.status === "approval" ? () => openApprovalModal("strict-dispatch", activeTask.draft, activeTask) : null,
+            : activeTask.status === "approval"
+              ? () => openApprovalModal(activeTask.pendingStrict ? "strict-dispatch" : "high-il-pending", activeTask.draft, activeTask)
+              : null,
         });
         if (col === "executing") executingCards.push(card);
         else if (col === "review") reviewCards.push(card);
@@ -1262,7 +1278,15 @@
       strictPendingTask = null;
       approvalModalTitle.textContent = "需要你确认";
       const taskLabel = cleanText(targetTask?.title || snapshot.task?.title, "当前协作任务");
-      approvalModalSummary.textContent = `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后再确认放行：`;
+      const isPendingDraft = targetTask?.kind !== "live" && targetTask?.status === "approval" && Boolean(targetTask?.draft);
+      const nonCodex = active.filter((a) => a.id !== "codex");
+      const allReturned = nonCodex.length > 0 && nonCodex.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
+        || ["returned", "accepted"].includes(a.activity?.state));
+      approvalModalSummary.textContent = isPendingDraft
+        ? "该草案已提交，请切换到桌面 Team up 确认窗批准后加入队列或开始执行："
+        : allReturned
+          ? `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后再确认放行：`
+          : `「${taskLabel}」当前有待确认事项，请切换到桌面 Team up 确认窗核对后决定是否批准：`;
       const planSummary = targetTask?.draft?.plan
         ? { ...targetTask.draft.plan }
         : Object.fromEntries(active.map((a) => [a.id, humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1])]));
@@ -1586,110 +1610,71 @@
     return plan;
   }
 
-  function clearTaskTimers(task) {
-    if (!task?._timers?.length) return;
-    for (const id of task._timers) window.clearTimeout(id);
-    task._timers.length = 0;
-  }
-
-  function runWorkerDemoChoreography(task, draft) {
-    if (!task || task.kind === "live") return;
-    clearTaskTimers(task);
-    task._timers = [];
-    task.cards = {};
-    const workerIds = Object.keys(draft.plan || {}).filter((id) => id !== "codex");
-    const allIds = [...workerIds, "codex"].filter((id) => draft.plan?.[id]);
-    for (const id of allIds) {
-      task.cards[id] = { col: "backlog", statusKey: "pending", statusText: "准备开工", summary: "等待接单", canDiff: false };
-    }
-    if (task._routingEvent) {
-      task._routingEvent.subtaskStates = Object.fromEntries(allIds.map((id) => [id, "backlog"]));
-    }
-
-    const touch = () => {
-      renderSidebarTree();
-      if (activeTaskId === task.id) renderActiveWorkspace();
-    };
-    const nowTime = () => new Date().toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
-
-    const w1 = workerIds[0] || "dsh";
-    const w2 = workerIds[1] || "codex";
-
-    task._timers.push(window.setTimeout(() => {
-      task.status = "executing";
-      task.statusNote = "成员已接单，正在并行推进…";
+  function syncDraftTaskState(task, state, position, taskId) {
+    if (!task) return;
+    task.cards = task.cards || {};
+    const planRoles = Object.keys(task.draft?.plan || {});
+    if (state === "queued") {
+      const label = Number.isSafeInteger(position) && position > 0 ? "排队 #" + position : "排队中";
+      task.status = "queued";
+      task.statusNote = Number.isSafeInteger(position) && position > 0
+        ? `已加入队列（排队 #${position}），待前序任务结束后自动开始`
+        : "已加入队列，待前序任务结束后自动开始";
       if (task._routingEvent) {
-        task._routingEvent.state = "executing";
-        task._routingEvent.subtaskStates[w1] = "executing";
+        task._routingEvent.state = "queued";
+        task._routingEvent.queueLabel = label;
+        task._routingEvent.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "queued"]));
       }
-      task.cards[w1] = { col: "executing", statusKey: "executing", statusText: "正在处理", summary: "正在推进改动", canDiff: false };
-      task.events.push({
-        kind: "worker-report", roleId: w1, roleName: humanRoleName(w1), tone: "executing",
-        badgeText: "进行中", summaryText: `我先接手「${draft.plan[w1]}」，现在开始推进。`,
-        timeText: nowTime(), canDiff: false,
-      });
-      touch();
-    }, 850));
-
-    task._timers.push(window.setTimeout(() => {
-      if (task._routingEvent) task._routingEvent.subtaskStates[w2] = "executing";
-      task.cards[w2] = { col: "executing", statusKey: "executing", statusText: "正在处理", summary: "并行推进中", canDiff: false };
-      task.events.push({
-        kind: "worker-report", roleId: w2, roleName: humanRoleName(w2), tone: "executing",
-        badgeText: "进行中",
-        summaryText: w2 === "codex" ? "我这边同步跟进进度，准备整合各端产出。" : `我同步接手「${draft.plan[w2]}」，正在推进实现。`,
-        timeText: nowTime(), canDiff: false,
-      });
-      touch();
-    }, 1700));
-
-    task._timers.push(window.setTimeout(() => {
-      if (task._routingEvent) task._routingEvent.subtaskStates[w1] = "review";
-      task.cards[w1] = { col: "review", statusKey: "returned", statusText: "已完成改动", summary: "自查无异常", canDiff: true };
-      task.events.push({
-        kind: "worker-report", roleId: w1, roleName: humanRoleName(w1), tone: "returned",
-        badgeText: "已完成", summaryText: "我这边核心改动和自查都完成了，你可以直接看改动。",
-        timeText: nowTime(), canDiff: true,
-      });
-      touch();
-    }, 2800));
-
-    task._timers.push(window.setTimeout(() => {
-      for (const id of allIds) {
-        if (task._routingEvent) task._routingEvent.subtaskStates[id] = "review";
-        task.cards[id] = {
-          col: "review",
-          statusKey: "returned",
-          statusText: id === "codex" ? "已核验通过" : "已完成 · 检查通过",
-          summary: id === "codex" ? "各端产物已汇总" : "校验通过",
-          canDiff: id !== "codex",
-        };
+      for (const roleId of planRoles) {
+        task.cards[roleId] = { col: "backlog", statusKey: "pending", statusText: label, canDiff: false };
       }
-      if (w2 !== w1) {
-        task.events.push({
-          kind: "worker-report", roleId: w2, roleName: humanRoleName(w2), tone: "accepted",
-          badgeText: "检查通过",
-          summaryText: w2 === "codex" ? "大家的改动都齐了，核验一遍全部通过。" : "边界测试和验证已经全部通过，无异常。",
-          timeText: nowTime(), canDiff: w2 !== "codex",
-        });
-      }
-      touch();
-    }, 3900));
-
-    task._timers.push(window.setTimeout(() => {
+      return;
+    }
+    if (state === "pending") {
       task.status = "approval";
-      task.statusNote = "已完成检查，待你确认放行";
-      if (task._routingEvent) task._routingEvent.state = "done";
-      task.events.push({
-        kind: "lead-summary",
-        text: "大家都交卷而且检查通过了，确认改动没问题就可以放行。",
-        actionKind: "confirm",
-      });
-      touch();
-      if (activeTaskId === task.id && approvalTier !== "turbo" && approvalModal?.hidden) {
-        openApprovalModal("high-il-pending", null, task);
+      task.statusNote = "待在桌面确认窗批准后开始";
+      if (task._routingEvent) {
+        task._routingEvent.state = "pending";
+        task._routingEvent.queueLabel = "";
+        task._routingEvent.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "pending"]));
       }
-    }, 4800));
+      for (const roleId of planRoles) {
+        task.cards[roleId] = { col: "backlog", statusKey: "needs-verification", statusText: "待批准", canDiff: false };
+      }
+      return;
+    }
+    if (state === "committed") {
+      task.status = "executing";
+      task.liveTaskId = typeof taskId === "string" ? taskId : "";
+      task.statusNote = task.liveTaskId
+        ? `已正式启动（${task.liveTaskId}），等待成员回报进展`
+        : "已正式启动，等待成员回报进展";
+      if (task._routingEvent) {
+        task._routingEvent.state = "committed";
+        task._routingEvent.queueLabel = "";
+        task._routingEvent.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "executing"]));
+      }
+      for (const roleId of planRoles) {
+        task.cards[roleId] = { col: "executing", statusKey: "executing", statusText: "已启动", canDiff: false };
+      }
+      return;
+    }
+    task.status = "draft";
+    task.statusNote = state === "rejected"
+      ? "草案未获批准，可调整后重新发送"
+      : state === "expired"
+        ? "草案已过期，请重新发送"
+        : state === "stale"
+          ? "代码基线已变化，请重新发送"
+          : "未启动，可重新发送";
+    if (task._routingEvent) {
+      task._routingEvent.state = state;
+      task._routingEvent.queueLabel = "";
+      task._routingEvent.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "backlog"]));
+    }
+    for (const roleId of planRoles) {
+      task.cards[roleId] = { col: "backlog", statusKey: "pending", statusText: "未启动", canDiff: false };
+    }
   }
 
   async function requestSuggestion(messages, request) {
@@ -1829,27 +1814,11 @@
     request.position = value.state === "queued" && Number.isSafeInteger(value.position) && value.position > 0 ? value.position : null;
     request.observedAt = Date.now();
     const task = request.task;
-    if (task?._routingEvent) task._routingEvent.state = value.state;
-    if (task) {
-      if (value.state === "queued") {
-        if (task.status === "draft" || task.status === "queued") {
-          task.status = "queued";
-          task.statusNote = "已派发，成员正在接单…";
-        }
-      } else if (value.state === "committed") {
-        task.status = "done";
-        task.statusNote = "成员已开始执行";
-      } else if (value.state === "pending") {
-        task.status = "approval";
-        task.statusNote = "需要你在桌面确认窗点击「批准」";
-      } else {
-        task.statusNote = "未启动，可重新发送";
-      }
-    }
+    syncDraftTaskState(task, value.state, request.position, value.taskId);
     if (value.state === "pending" && approvalModal?.hidden) {
       openApprovalModal("high-il-pending", null, task || findActiveTask());
     }
-    if (["rejected", "expired", "stale"].includes(value.state)) requests.delete(id);
+    if (["committed", "rejected", "expired", "stale"].includes(value.state)) requests.delete(id);
 
     renderSidebarTree();
     renderActiveWorkspace();
@@ -1890,9 +1859,7 @@
         status.textContent = task?.statusNote || "";
       } else {
         if (task) task.draftTurns.length = 0;
-        const shouldChoreograph = Boolean(task && task.kind !== "live" && ["queued", "committed"].includes(value.state) && !task._timers?.length);
         report(requestId, value);
-        if (shouldChoreograph) runWorkerDemoChoreography(task, draft);
       }
     } catch (_) {
       status.textContent = "网络波动，正在重新确认状态。";
