@@ -2841,6 +2841,7 @@ class Service:
                                     result['requests'].extend(shared_task_start.pending(conn, desktop_session))
                                     result['requests'].extend(shared_rebind.pending(conn, desktop_session))
                                     result['approvalPolicy'] = shared_task_start.approval_policy(conn)
+                                    result['startWillQueue'] = shared_task_start.start_will_queue(self, conn)
                         if production and result.get("ok") is True:
                             self._desktop_anchor = desktop_session
                         return result
@@ -2956,18 +2957,26 @@ class Service:
                         return read_sealed_diff(self, conn, req["task_ref"], req["role"])
                 awaiting_approval = False
                 runner_states = {}
+                quota = {}
+                task_queue = None
                 if self._production_mode:
                     from .headless_coordinator import public_runner_states
                     from .im_notify import approval_waiting
+                    from .quota_telemetry import read_protected_quota
+                    from .shared_task_start import queue_projection
 
                     runner_states = public_runner_states(self)
+                    quota = read_protected_quota(deployment)
                     with view.store.connect() as conn:
                         conn.execute("PRAGMA query_only=ON")
                         conn.execute("BEGIN")
                         awaiting_approval = approval_waiting(conn, session, self._approval_queue)
+                        task_queue = queue_projection(conn, session)
                 snapshot = to_kimi_2_2(build_shared_snapshot(
                     view, production=self._production_mode, runner_states=runner_states,
-                    awaiting_approval=awaiting_approval))
+                    awaiting_approval=awaiting_approval, quota=quota))
+                if task_queue is not None:
+                    snapshot["taskQueue"] = task_queue
         except (DomainError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             return {"ok": False, "code": unavailable}
         return {"ok": True, "deploymentId": deployment["deployment_id"], "snapshot": snapshot}
@@ -3039,7 +3048,7 @@ class Service:
                 if op not in allowed and not high_decision_path:
                     return {"ok": False, "code": "approval_dsh_scope_denied", "error": "指定 DSH SID 只允许专用调用"}
         if matrix_entry["category"] == "approval":
-            if self._kimiwork_runtime is not None or getattr(self, "_manual_runtimes", None):
+            if self._production_mode or self._kimiwork_runtime is not None or getattr(self, "_manual_runtimes", None):
                 with self.store.lock():
                     return self._handle_approval(op, req, caller_token)
             return self._handle_approval(op, req, caller_token)
@@ -5702,10 +5711,14 @@ class Service:
         actor = self._resolve_controller_actor(actor, "新增任务")
         if not title.strip():
             raise DomainError("bad_task", "任务标题必填", exit_code=EXIT_USAGE)
-        if any(self.branch_pause_reason(branch) for branch in self.store.rows("branches")):
+        protected_start = self.source == "real" and self._production_mode and self._shared_setup_active
+        tasks = self.store.rows("tasks") if protected_start or not allow_multiple else []
+        closed = {task["task_id"] for task in tasks if task["status"] in ("accepted", "cancelled")} if protected_start else set()
+        if any(branch["task_id"] not in closed and self.branch_pause_reason(branch)
+               for branch in self.store.rows("branches")):
             raise DomainError("task_paused", "已有任务暂停待核对，禁止新建任务", exit_code=EXIT_BLOCKED)
         if not allow_multiple:
-            active = [t for t in self.store.rows("tasks") if t["status"] not in ("accepted", "cancelled")]
+            active = [t for t in tasks if t["status"] not in ("accepted", "cancelled")]
             if active:
                 raise DomainError("active_task_exists",
                                   f"首版只支持一条主任务，当前活动任务：{active[0]['task_id']}")

@@ -171,11 +171,15 @@ def run_window(call, *, manual_binding=False) -> int:
     displayed_key = None
     challenge_text = ""
     challenge_expires = 0
+    start_will_queue = False
     copy = None
 
     def selected():
         indices = entries.curselection()
         return cards[indices[0]] if indices else None
+
+    def start_button_label(card):
+        approve.configure(text="批准并排队" if card and card.get("draft") and start_will_queue else "批准本次")
 
     def show(_event=None):
         nonlocal displayed_key
@@ -208,6 +212,7 @@ def run_window(call, *, manual_binding=False) -> int:
                 policy = card.get("approvalPolicy", "default")
                 fields.extend((("任务标题", draft["title"]), ("任务范围", draft["scope"]),
                                ("审批策略", policies.get(policy, "待验证")),
+                               ("起跑", "已有任务或排队项时，本单按批准顺序入队。"),
                                ("预授权", "各执行端仅限当前任务的第一次领取和交回。终验另行批准。"),
                                ("宿主证据", "本单已配对的登记证据可使用预授权。"
                                 if policy in ("auto", "turbo") else "原会话只有登记证据时另请人工批准。")))
@@ -236,18 +241,22 @@ def run_window(call, *, manual_binding=False) -> int:
         if copy is not None:
             copy.configure(state=tk.NORMAL if show_challenge else tk.DISABLED)
         reject.configure(state=tk.NORMAL if card else tk.DISABLED)
+        start_button_label(card)
         approve.configure(relief="raised" if card else "flat",
                           foreground="#15252b" if card else "#6b7377")
 
     def refresh():
+        nonlocal start_will_queue
         try:
             result = call("approval_pending")
             if isinstance(result, dict) and result.get("ok") is True:
                 updated = validated_pending_cards(result)
+                start_will_queue = result.get("startWillQueue") is True
                 status.set(f"待确认 {len(updated)} 项")
                 if manual_binding:
                     current_policy.set("当前 " + policies.get(result.get("approvalPolicy"), "待验证"))
                 if updated == cards:
+                    start_button_label(selected())
                     if challenge_text and challenge_expires <= time.time() and selected() is None:
                         show()
                     return
@@ -298,8 +307,14 @@ def run_window(call, *, manual_binding=False) -> int:
         if result.get("code") == "rebind_native_target_unverified":
             feedback.set("当前无法核验目标会话空闲，请核对宿主后重试批准")
             return
+        if result.get("state") == "queued":
+            position = result.get("position")
+            feedback.set(f"已批准并排队 · 第 {position} 位" if type(position) is int and position > 0
+                         else "已批准并排队")
+            return
         feedback.set({"approved": "已批准，等待该次调用领取凭证",
                       "issued": "该次调用已领取凭证", "rejected": "本次已拒绝",
+                      "stale": "排队授权已失效，请重新核对并提交草案",
                       "committed": ("已完成会话换绑" if card.get("rebind") else "已建单并确认计划"
                                     if card.get("draft") else "本次操作已记账，请在原会话查回执"),
                       "needs_verification": "结果待核，请在原会话查同一请求"}.get(

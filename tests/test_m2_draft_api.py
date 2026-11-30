@@ -2,7 +2,7 @@ from http.client import HTTPConnection
 import json
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_shared_board import load_window
 
@@ -10,6 +10,7 @@ from test_shared_board import load_window
 class DraftApiTests(unittest.TestCase):
     def setUp(self):
         window = load_window()
+        self.window = window
         self.request_id = "start-" + "a" * 32
         self.draft = {
             "request_id": self.request_id,
@@ -135,11 +136,68 @@ class DraftApiTests(unittest.TestCase):
             (400, b'[["message","hello"]]', self.post_headers),
             (400, {"message": "\u202ehello"}, self.post_headers),
             (400, {"message": "a" * 2401}, self.post_headers),
-            (413, b"a" * 8193, self.post_headers),
+            (413, b"a" * 32769, self.post_headers),
         ):
             with self.subTest(status=expected, body=str(body)[:40]):
                 self.assertEqual(self.request("POST", path, body=body, headers=headers)[0], expected)
         self.call.assert_not_called()
+
+    def test_multiturn_chat_updates_user_intent_and_has_safe_fallback(self):
+        fields = {"messages": [
+            {"role": "user", "content": "标题：检查新看板\n范围：初始范围\nDSH：跑一遍"},
+            {"role": "assistant", "content": "标题：错误覆盖\nKimi Work：错误加一端"},
+            {"role": "user", "content": "范围：只检查布局\n移除 DSH\nOpenCode：核对界面"},
+        ]}
+        status, payload, _ = self.request("POST", "/api/drafts/chat", body=fields, headers=self.post_headers)
+        self.assertEqual(status, 200)
+        draft = json.loads(payload)
+        self.assertEqual((draft["title"], draft["scope"]), ("检查新看板", "只检查布局"))
+        self.assertEqual(set(draft["plan"]), {"codex", "opencode"})
+        with patch.object(self.window, "_compose_draft", side_effect=RuntimeError("private diagnostic")):
+            status, payload, _ = self.request("POST", "/api/drafts/chat", body=fields, headers=self.post_headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(json.loads(payload)["plan"]), {"codex"})
+        self.assertNotIn("private", payload.decode())
+        for messages in (
+            [{"role": "assistant", "content": "wrong first role"}],
+            fields["messages"][:-1],
+            [{"role": "system", "content": "unsupported role"}],
+            [{"role": "user", "content": "good", "approved": True}],
+            [{"role": "user" if i % 2 == 0 else "assistant", "content": "extra"} for i in range(13)],
+        ):
+            self.assertEqual(self.request("POST", "/api/drafts/chat", body={"messages": messages},
+                                          headers=self.post_headers)[0], 400)
+        self.call.assert_not_called()
+
+    def test_readback_of_queued_draft_reports_only_position(self):
+        self.call.return_value = {"ok": True, "requestId": self.request_id, "state": "queued", "position": 2,
+                                  "plan": "private", "taskId": None}
+        status, data, _ = self.request("GET", self.status_path, headers={"Origin": self.origin})
+        self.assertEqual((status, json.loads(data)), (200, {
+            "ok": True, "requestId": self.request_id, "state": "queued", "position": 2,
+        }))
+        self.call.return_value["position"] = True
+        self.assertEqual(self.request("GET", self.status_path, headers={"Origin": self.origin})[0], 503)
+
+    def test_parallel_diff_rejects_unredacted_lines(self):
+        path = "/api/diff?task_ref=TASK-AABB1234&role=dsh"
+        rows = [{"oldNumber": 2, "oldText": "[redacted]", "newNumber": 2, "newText": "}"}]
+        file = {"path": "FILE-01.js", "status": "modified", "content": "redacted", "diff": "", "rows": rows}
+        self.call.return_value = {"ok": True, "taskRef": "TASK-AABB1234", "role": "dsh",
+                                  "truncated": False, "files": [file]}
+        headers = {"Origin": self.origin}
+        status, data, _ = self.request("GET", path, headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["files"][0]["rows"], rows)
+        rows[0]["newText"] = "unpublished code"
+        status, data, _ = self.request("GET", path, headers=headers)
+        self.assertEqual(status, 503)
+        self.assertNotIn(b"unpublished code", data)
+        rows[0]["newText"] = "}"
+        file["diff"] = "@@ -1 +1 @@\n+unpublished code"
+        status, data, _ = self.request("GET", path, headers=headers)
+        self.assertEqual(status, 503)
+        self.assertNotIn(b"unpublished code", data)
 
     def test_diff_uses_only_public_task_role_and_read_only_pipe(self):
         accepted = {"ok": True, "taskRef": "TASK-AABB1234", "role": "dsh", "truncated": False,

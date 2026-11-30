@@ -749,7 +749,7 @@ def build_snapshot(service: Service, task_id: str | None = None) -> dict[str, An
 
 
 def build_shared_snapshot(service: Service, *, production: bool = False,
-                          runner_states=None, awaiting_approval=False) -> dict[str, Any]:
+                          runner_states=None, awaiting_approval=False, quota=None) -> dict[str, Any]:
     """Project shared-ledger status without copying user-authored display text."""
     snapshot = _build_snapshot_inner(service, verify_files=False)
     snapshot["snapshotAt"] = utcnow()
@@ -785,7 +785,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
     if task["id"] == "no-task":
         public = publicize_snapshot(snapshot)
         if production:
-            _add_production_status(public, {}, runner_states, awaiting_approval)
+            _add_production_status(public, {}, runner_states, awaiting_approval, quota)
         return public
     roles = {agent["id"] for agent in agents}
     if (len(agents) != len(roles) or not roles <= SHARED_ROLE_NAMES.keys() or "codex" not in roles
@@ -848,11 +848,11 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
                               if item["stop"]["state"] != "confirmed"]
     public = publicize_snapshot(snapshot)
     if production:
-        _add_production_status(public, attempts, runner_states, awaiting_approval)
+        _add_production_status(public, attempts, runner_states, awaiting_approval, quota)
     return public
 
 
-def _add_production_status(public, attempts, runner_states, awaiting_approval):
+def _add_production_status(public, attempts, runner_states, awaiting_approval, quota):
     from .im_notify import notification_cards
     from .mcp_server import TOOL_NAMES
     from .orchestration_primitives import advisor, committee, handoff
@@ -880,6 +880,8 @@ def _add_production_status(public, attempts, runner_states, awaiting_approval):
             states.setdefault(role, {})["hooks"] = "passed" if checked else "skipped"
     cards = notification_cards(public, awaiting_approval=awaiting_approval)
     public["stardust"] = {"sessions": states, **({"notification": cards[0]["kind"]} if cards else {})}
+    if quota:
+        public["stardust"]["quota"] = quota
     if cards:
         public["notificationCard"] = cards[0]
     if attempts:

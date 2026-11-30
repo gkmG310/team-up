@@ -28,6 +28,7 @@ from trisession.admin_auth import call_admin_pipe, get_current_windows_token_ide
 from trisession.core import Service
 from trisession.kimi_contract import to_kimi_2_2
 from trisession.shared_task_start import DRAFT_ID
+from trisession.shared_diff import MAX_DIFF_BYTES, validate_diff_rows, validate_unified_diff
 from trisession.snapshot import SHARED_ROLE_NAMES, build_snapshot
 
 from approval_window import MAX_TASK_DRAFT_BYTES, submit_task_draft
@@ -41,8 +42,9 @@ DRAFT_STATUS_PATH = "/api/drafts/status"
 DRAFT_PROPOSE_PATH = "/api/drafts/propose"
 DRAFT_CHAT_PATH = "/api/drafts/chat"
 DIFF_PATH = "/api/diff"
-MAX_DRAFT_CHAT_BYTES = 8192
+MAX_DRAFT_CHAT_BYTES = 32768
 MAX_DRAFT_CHAT_CHARS = 2400
+MAX_DRAFT_CHAT_MESSAGES = 12
 _DRAFT_LABELS = {"标题": "title", "目标": "title", "范围": "scope", "目标与范围": "scope",
                  **{role: role for role in SHARED_ROLE_NAMES},
                  **{name.lower(): role for role, name in SHARED_ROLE_NAMES.items()}}
@@ -51,7 +53,8 @@ _DRAFT_ASSIGNMENT = re.compile(
                                           if _DRAFT_LABELS[label] in SHARED_ROLE_NAMES)
     + r")(?![a-z0-9_-])\s*(?:负责|来)?\s*(\S.*)", re.I,
 )
-DRAFT_STATES = {"pending", "expired", "rejected", "committed"}
+_DRAFT_REMOVE = re.compile(r"(?:移除|取消|去掉)\s*([^。！？!?]+)[。！？!?]?", re.I)
+DRAFT_STATES = {"pending", "queued", "stale", "expired", "rejected", "committed"}
 DRAFT_ERRORS = {
     "bad_task_draft": 400,
     "worktree_base_mismatch": 409,
@@ -85,38 +88,98 @@ SHARED_STATUS_JS = """
 _DEMO_CACHE: dict[str, Any] | None = None
 
 
-def _draft_suggestion(raw: bytes) -> dict[str, Any]:
+def _draft_messages(raw: bytes) -> list[str]:
     fields = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=tuple)
-    if (not isinstance(fields, tuple) or len(fields) != 1 or fields[0][0] != "message"
-            or not isinstance(fields[0][1], str)):
+    if not isinstance(fields, tuple) or len(fields) != 1:
         raise ValueError("invalid draft message")
-    message = fields[0][1].replace("\r\n", "\n")
-    if (not message.strip() or len(message) > MAX_DRAFT_CHAT_CHARS
-            or any(unicodedata.category(ch).startswith("C") and ch != "\n" for ch in message)):
-        raise ValueError("invalid draft message")
+    field, value = fields[0]
+    if field == "message":
+        value = [(("role", "user"), ("content", value))]
+    if field not in ("message", "messages") or not isinstance(value, list) or not (
+            1 <= len(value) <= MAX_DRAFT_CHAT_MESSAGES and len(value) % 2):
+        raise ValueError("invalid draft conversation")
+    user_turns = []
+    for index, turn in enumerate(value):
+        if not isinstance(turn, tuple) or len(turn) != 2 or set(dict(turn)) != {"role", "content"}:
+            raise ValueError("invalid draft turn")
+        entry = dict(turn)
+        role = "assistant" if index % 2 else "user"
+        if entry["role"] != role or not isinstance(entry["content"], str):
+            raise ValueError("invalid draft role")
+        content = entry["content"].replace("\r\n", "\n")
+        if (not content.strip() or len(content) > MAX_DRAFT_CHAT_CHARS
+                or any(unicodedata.category(ch).startswith("C") and ch != "\n" for ch in content)):
+            raise ValueError("invalid draft message")
+        if role == "user":
+            user_turns.append(content)
+    return user_turns
 
+
+def _draft_turn(message: str):
     entries: dict[str, list[str]] = {"scope": []}
+    removed = set()
+    replace_scope = False
     current = "scope"
     for line in message.splitlines():
+        remove = _DRAFT_REMOVE.fullmatch(line.strip())
+        role = _DRAFT_LABELS.get(remove[1].strip().lower()) if remove else None
+        if role in SHARED_ROLE_NAMES.keys() - {"codex"}:
+            removed.add(role)
+            entries.pop(role, None)
+            current = "scope"
+            continue
         labelled = re.fullmatch(r"\s*([^:：]{1,16})[:：]\s*(.*)", line)
         field = _DRAFT_LABELS.get(labelled[1].strip().lower()) if labelled else None
         if field:
+            removed.discard(field)
+            replace_scope = replace_scope or field == "scope"
             current, line = field, labelled[2]
         elif assignment := _DRAFT_ASSIGNMENT.fullmatch(line.strip()):
             role = _DRAFT_LABELS[assignment[1].lower()]
+            removed.discard(role)
             entries.setdefault(role, []).append(assignment[2])
             current = "scope"
         if line.strip():
             entries.setdefault(current, []).append(line.strip())
         if current == "title":
             current = "scope"
-    scope = "\n".join(entries["scope"]) or message.strip()
-    title = entries.get("title", [scope.splitlines()[0]])[0]
+    return entries, removed, replace_scope
+
+
+def _compose_draft(turns: list[str]) -> dict[str, Any]:
+    title = ""
+    scope_parts = []
+    plan = {}
+    for message in turns:
+        entries, removed, replace_scope = _draft_turn(message)
+        if entries.get("title"):
+            title = entries["title"][-1]
+        if replace_scope and entries["scope"]:
+            scope_parts.clear()
+        scope_parts.extend(entries["scope"])
+        for role in removed:
+            plan.pop(role, None)
+        plan.update({role: "\n".join(entries[role])[:1200] for role in SHARED_ROLE_NAMES if role in entries})
+    scope = "\n".join(scope_parts) or turns[0].strip()
+    title = title or scope.splitlines()[0]
     title = re.split(r"[。！？!?]", title, maxsplit=1)[0].strip() or title
-    plan = {role: "\n".join(entries[role])[:1200] for role in SHARED_ROLE_NAMES if role in entries}
     plan.setdefault("codex", "汇总已交回的成果和验收证据。")
     reply = "已整理到草案。请核对范围和分工。" if len(plan) > 1 else "已整理目标和范围。请选一个执行端并填写分工。"
+    if len(scope) > MAX_DRAFT_CHAT_CHARS:
+        scope = scope[-MAX_DRAFT_CHAT_CHARS:].strip()
+        reply = "范围已保留最近内容。请核对前文和分工。"
     return {"ok": True, "title": title[:160], "scope": scope, "plan": plan, "reply": reply}
+
+
+def _draft_suggestion(raw: bytes) -> dict[str, Any]:
+    turns = _draft_messages(raw)
+    try:
+        return _compose_draft(turns)
+    except (ValueError, RuntimeError):
+        last = turns[-1].strip()
+        return {"ok": True, "title": last.splitlines()[0][:160], "scope": last,
+                "plan": {"codex": "汇总已交回的成果和验收证据。"},
+                "reply": "已保留最后一条需求。请核对前文并填写分工。"}
 
 
 def _demo_snapshot() -> dict[str, Any]:
@@ -219,13 +282,19 @@ def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *,
                 self._draft_error(503, "draft_unavailable")
                 return
             body = {"ok": True, "requestId": request_id, "state": state}
+            if state == "queued":
+                position = result.get("position")
+                if type(position) is not int or not 1 <= position <= 10000:
+                    self._draft_error(503, "draft_unavailable")
+                    return
+                body["position"] = position
             if state == "committed":
                 task_id = result.get("taskId")
                 if not isinstance(task_id, str) or not re.fullmatch(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", task_id):
                     self._draft_error(503, "draft_unavailable")
                     return
                 body["taskId"] = task_id
-            self._draft_json(202 if submit and state == "pending" else 200, body)
+            self._draft_json(202 if submit and state in ("pending", "queued") else 200, body)
 
         def _draft_status(self, query):
             if not self._draft_origin(browser_read=True):
@@ -323,16 +392,22 @@ def make_handler(state: WindowState | SharedWindowState | None, demo: bool, *,
                         or any(part in {"", ".", ".."} for part in item["path"].split("/"))
                         or not isinstance(item.get("diff"), str) or len(item["diff"]) > 49152
                         or not re.fullmatch(r"[\x20-\x7e\n]*", item["diff"])
+                        or not validate_unified_diff(item["diff"], path=item["path"])
+                        or ("rows" in item and not validate_diff_rows(item["rows"], path=item["path"]))
                         or item.get("status") not in ("added", "modified", "deleted")
                         or item.get("content") not in ("redacted", "omitted")
-                        for item in files)
-                    or sum(len(item["path"]) + len(item["diff"]) for item in files) > 49152):
+                        for item in files)):
                 self._draft_error(503, "diff_unavailable")
                 return
-            self._draft_json(200, {"ok": True, "taskRef": values["task_ref"], "role": values["role"],
-                                   "truncated": result["truncated"],
-                                   "files": [{key: item[key] for key in ("path", "status", "content", "diff")}
-                                             for item in files]})
+            projected = [{key: item[key] for key in ("path", "status", "content", "diff", "rows") if key in item}
+                         for item in files]
+            body = {"ok": True, "taskRef": values["task_ref"], "role": values["role"],
+                    "truncated": result["truncated"], "files": projected}
+            wire = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+            if len(wire) > MAX_DIFF_BYTES:
+                self._draft_error(503, "diff_unavailable")
+                return
+            self._send(200, wire, "application/json; charset=utf-8")
 
         def do_GET(self) -> None:  # noqa: N802
             if shared and not self._local_host():

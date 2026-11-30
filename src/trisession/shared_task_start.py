@@ -8,7 +8,7 @@ import re
 import time
 import unicodedata
 
-from .core import DomainError, EXIT_BLOCKED, canonical, digest, parse_timestamp, utcnow
+from .core import DomainError, EXIT_BLOCKED, canonical, canonical_identity, digest, parse_timestamp, utcnow
 
 ROLES = ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
 MANUAL_ROLES = ("kimiwork", "kimicode", "antigravity")
@@ -16,6 +16,13 @@ TOOLS = ("trisession_claim_task", "trisession_submit_result")
 DRAFT_ID = re.compile(r"start-[A-Fa-f0-9]{32}")
 DRAFT_SECONDS = 600
 APPROVAL_POLICIES = ("strict", "default", "auto", "turbo")
+_DRAFT_COLUMNS = "request_id,args_sha,card_json,desktop_session,expires_at,state,task_id"
+_DRAFT_SCHEMA = (
+    "request_id TEXT PRIMARY KEY, args_sha TEXT NOT NULL, card_json TEXT NOT NULL, "
+    "desktop_session INTEGER NOT NULL, expires_at REAL NOT NULL, "
+    "state TEXT NOT NULL CHECK(state IN ('pending','queued','rejected','committed','stale')), "
+    "task_id TEXT UNIQUE"
+)
 
 
 def approval_policy(conn):
@@ -42,11 +49,26 @@ def ensure_tables(conn):
     from .shared_pilot_steps import ensure_tables as ensure_steps
 
     ensure_steps(conn)
-    conn.execute("CREATE TABLE IF NOT EXISTS shared_task_drafts ("
-                 "request_id TEXT PRIMARY KEY, args_sha TEXT NOT NULL, card_json TEXT NOT NULL, "
-                 "desktop_session INTEGER NOT NULL, expires_at REAL NOT NULL, "
-                 "state TEXT NOT NULL CHECK(state IN ('pending','rejected','committed')), "
-                 "task_id TEXT UNIQUE)")
+    schema = conn.execute("SELECT sql FROM sqlite_master WHERE name='shared_task_drafts' AND type='table'").fetchone()
+    if schema is None:
+        conn.execute(f"CREATE TABLE shared_task_drafts ({_DRAFT_SCHEMA})")
+    elif "'queued'" not in schema[0]:
+        conn.execute("SAVEPOINT queue_schema")
+        try:
+            conn.execute(f"CREATE TABLE shared_task_drafts_v3 ({_DRAFT_SCHEMA})")
+            conn.execute(f"INSERT INTO shared_task_drafts_v3 ({_DRAFT_COLUMNS}) "
+                         f"SELECT {_DRAFT_COLUMNS} FROM shared_task_drafts")
+            conn.execute("DROP TABLE shared_task_drafts")
+            conn.execute("ALTER TABLE shared_task_drafts_v3 RENAME TO shared_task_drafts")
+        except Exception:
+            conn.execute("ROLLBACK TO queue_schema")
+            conn.execute("RELEASE queue_schema")
+            raise
+        conn.execute("RELEASE queue_schema")
+    conn.execute("CREATE TABLE IF NOT EXISTS shared_task_queue ("
+                 "seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE, "
+                 "approved_by_sid TEXT NOT NULL, displayed_digest TEXT NOT NULL, "
+                 "plan_digest TEXT NOT NULL, environment_digest TEXT NOT NULL)")
     conn.execute("CREATE TABLE IF NOT EXISTS task_preauthorizations ("
                  "task_id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, deployment_id TEXT NOT NULL, "
                  "ledger_id TEXT NOT NULL, plan_version INTEGER NOT NULL, plan_digest TEXT NOT NULL, "
@@ -84,6 +106,62 @@ def enabled(service, deployment):
 def execution_roles(plan):
     participants = {row["participant"] for row in plan}
     return tuple(role for role in ROLES if role in participants)
+
+
+def _has_table(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def queue_projection(conn, session):
+    """Expose only the requesting desktop's draft counts."""
+    if not _has_table(conn, "shared_task_drafts"):
+        return {"pendingCount": 0, "queuedCount": 0}
+    pending_count, queued_count = conn.execute(
+        "SELECT count(CASE WHEN state='pending' AND expires_at>? THEN 1 END), "
+        "count(CASE WHEN state='queued' THEN 1 END) FROM shared_task_drafts WHERE desktop_session=?",
+        (time.time(), session)).fetchone()
+    return {"pendingCount": pending_count, "queuedCount": queued_count}
+
+
+def _active_task(conn):
+    return conn.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled') LIMIT 1").fetchone()
+
+
+def _can_start(service, conn):
+    if _active_task(conn):
+        return False
+    try:
+        return not service._unconfirmed_write_locks(conn_override=conn)
+    except DomainError as exc:
+        if exc.code == "write_lock_unreadable":
+            return False
+        raise
+
+
+def start_will_queue(service, conn):
+    if (_has_table(conn, "shared_task_drafts")
+            and conn.execute("SELECT 1 FROM shared_task_drafts WHERE state='queued' LIMIT 1").fetchone()):
+        return True
+    return not _can_start(service, conn)
+
+
+def _queue_position(conn, request_id):
+    row = conn.execute("SELECT seq FROM shared_task_queue WHERE request_id=?", (request_id,)).fetchone()
+    if row is None:
+        raise _denied("task_queue_invalid")
+    return conn.execute("SELECT count(*) FROM shared_task_queue WHERE seq<=?", (row[0],)).fetchone()[0]
+
+
+def _reply(conn, request_id, row):
+    expiry, state, task_id = row
+    if state == "pending" and expiry <= time.time():
+        state = "expired"
+    result = {"ok": True, "requestId": request_id, "state": state}
+    if task_id:
+        result["taskId"] = task_id
+    if state == "queued":
+        result["position"] = _queue_position(conn, request_id)
+    return result
 
 
 def propose(service, deployment, request, session):
@@ -127,9 +205,7 @@ def propose(service, deployment, request, session):
         if previous:
             if previous[0] != args_sha or previous[1] != session:
                 raise _denied("task_draft_changed")
-            return {"ok": True, "requestId": card["requestId"],
-                    "state": "expired" if previous[3] == "pending" and previous[2] <= now else previous[3],
-                    "taskId": previous[4]}
+            return _reply(conn, card["requestId"], previous[2:])
         count = conn.execute("SELECT count(*) FROM shared_task_drafts WHERE state='pending' AND expires_at>?",
                              (now,)).fetchone()[0]
         if count >= 8:
@@ -146,15 +222,12 @@ def draft_status(service, request, session):
         raise _denied("bad_task_draft")
     ref = request["request_id"].lower()
     with service.store.connect() as conn:
-        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                              "AND name='shared_task_drafts'").fetchone()
+        exists = _has_table(conn, "shared_task_drafts")
         row = (conn.execute("SELECT expires_at,state,task_id FROM shared_task_drafts "
                             "WHERE request_id=? AND desktop_session=?", (ref, session)).fetchone() if exists else None)
-    if row is None:
-        raise _denied("task_draft_not_found")
-    state = "expired" if row[1] == "pending" and row[0] <= time.time() else row[1]
-    return {"ok": True, "requestId": ref, "state": state,
-            **({"taskId": row[2]} if row[2] else {})}
+        if row is None:
+            raise _denied("task_draft_not_found")
+        return _reply(conn, ref, row)
 
 
 def pending(conn, session):
@@ -163,75 +236,144 @@ def pending(conn, session):
         "AND desktop_session=? ORDER BY expires_at", (time.time(), session))]
 
 
-def decide(service, deployment, request, caller):
-    from .admin_auth import sign_operation_grant
+def _verified_card(raw, args_sha):
+    try:
+        card = json.loads(raw)
+        frozen_digest = card["displayedDigest"]
+        if (frozen_digest != digest({key: value for key, value in card.items() if key != "displayedDigest"})
+                or args_sha != card["argsSha"] or args_sha != digest(card["draft"])):
+            raise ValueError("approval card drift")
+    except (KeyError, TypeError, ValueError):
+        raise _denied("task_draft_changed") from None
+    return card
 
-    request_id = request["request_id"]
-    if not DRAFT_ID.fullmatch(request_id) or request["decision"] not in ("status", "reject", "approve"):
-        raise _denied()
-    with service.store.connect() as conn:
-        row = conn.execute("SELECT card_json,desktop_session,expires_at,state,task_id FROM shared_task_drafts "
-                           "WHERE request_id=?", (request_id,)).fetchone()
-    if not row or row[1] != caller.session_id:
-        raise _denied()
-    card = json.loads(row[0])
-    frozen_digest = card.pop("displayedDigest")
-    if (not hmac.compare_digest(frozen_digest, request["displayed_digest"])
-            or not hmac.compare_digest(frozen_digest, digest(card))):
-        raise _denied("task_draft_changed")
-    state = "expired" if row[3] == "pending" and row[2] <= time.time() else row[3]
-    if request["decision"] == "status" or state != "pending":
-        return {"ok": True, "state": state, "taskId": row[4]}
-    if request["decision"] == "reject":
-        with service.store.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("UPDATE shared_task_drafts SET state='rejected' WHERE request_id=? "
-                            "AND state='pending' AND expires_at>?", (request_id, time.time())).rowcount != 1:
-                raise _denied()
-            conn.execute("COMMIT")
-        return {"ok": True, "state": "rejected"}
+
+def _approval_pins(service, deployment, card, sid):
+    """Bind the approved plan to the exact deployment and participant identities."""
+    if service._active_operation_grant is not None or service._shared_setup_active:
+        raise _denied("task_queue_busy")
     role, generation = service._read_live_control_state()
     binding = service.binding("codex") or {}
     root = service.acceptor_trust_root() or {}
     root_expiry = parse_timestamp(str(root.get("valid_until") or ""))
     if (role != "codex" or generation != card["controlGeneration"]
+            or sid != deployment["approval_client_sid"]
+            or service._controller_binding_problem("codex")[0]
             or str(binding.get("generation")) != card["bindingGeneration"]
             or card["deploymentId"] != deployment["deployment_id"]
             or card["ledgerId"] != deployment["ledger_instance_id"]
-            or ("baseCommit" in card and card["baseCommit"] !=
-                (deployment.get("attempt_worktree") or {}).get("pilot_base"))
+            or card.get("baseCommit", "") != (deployment.get("attempt_worktree") or {}).get("pilot_base", "")
             or root.get("generation") != 1 or root.get("issuer_id") != "codex-independent"
             or root.get("revoked_at") or (root.get("valid_until") and
                 (not root_expiry or root_expiry <= datetime.now(timezone.utc)))
             or root.get("deployment_id") != deployment["deployment_id"]
-            or root.get("ledger_instance_id") != deployment["ledger_instance_id"]
-            or service._active_operation_grant is not None or service._shared_setup_active):
+            or root.get("ledger_instance_id") != deployment["ledger_instance_id"]):
         raise _denied()
+
+    draft = card["draft"]
+    plan_digest = service._task_plan_digest({"scope": draft["scope"], "plan_json": canonical(draft["plan"])})
+    identities = []
+    seen_targets = set()
+    for entry in draft["plan"]:
+        key = entry["session"]
+        target = service.binding(key) or {}
+        if target.get("harness") and target["harness"] != entry["harness"]:
+            raise _denied()
+        if target.get("host") and target.get("session_id"):
+            identity = canonical_identity(target["host"], target["session_id"])
+            if identity in seen_targets:
+                raise _denied()
+            seen_targets.add(identity)
+        identities.append((key, tuple(target.get(field) for field in (
+            "host", "session_id", "workspace", "account", "transport", "harness", "generation", "revoked_at",
+        ))))
+    authority = tuple(root.get(field) for field in (
+        "issuer_id", "generation", "token_sha256", "request_id", "public_session_sha256", "valid_until",
+    ))
+    return plan_digest, digest([authority, identities])
+
+
+def decide(service, deployment, request, caller):
+    request_id = request["request_id"]
+    decision = request["decision"]
+    if not DRAFT_ID.fullmatch(request_id) or decision not in ("status", "reject", "approve"):
+        raise _denied()
+    with service.store.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ensure_tables(conn)
+        row = conn.execute("SELECT card_json,desktop_session,expires_at,state,task_id,args_sha "
+                           "FROM shared_task_drafts WHERE request_id=?", (request_id,)).fetchone()
+        if not row or row[1] != caller.session_id or service._current_desktop_session() != caller.session_id:
+            raise _denied()
+        card = _verified_card(row[0], row[5])
+        if not hmac.compare_digest(card["displayedDigest"], request["displayed_digest"]):
+            raise _denied("task_draft_changed")
+        reply = _reply(conn, request_id, row[2:5])
+        if decision == "status" or reply["state"] != "pending":
+            return reply
+        if decision == "reject":
+            if conn.execute("UPDATE shared_task_drafts SET state='rejected' WHERE request_id=? "
+                            "AND state='pending' AND expires_at>?", (request_id, time.time())).rowcount != 1:
+                raise _denied()
+            conn.execute("COMMIT")
+            return {"ok": True, "requestId": request_id, "state": "rejected"}
+        plan_digest, environment_digest = _approval_pins(service, deployment, card, caller.user_sid)
+        if start_will_queue(service, conn):
+            if conn.execute("UPDATE shared_task_drafts SET state='queued' WHERE request_id=? "
+                            "AND state='pending' AND expires_at>? AND card_json=?",
+                            (request_id, time.time(), row[0])).rowcount != 1:
+                raise _denied()
+            conn.execute("INSERT INTO shared_task_queue (request_id,approved_by_sid,displayed_digest,"
+                         "plan_digest,environment_digest) VALUES (?,?,?,?,?)",
+                         (request_id, caller.user_sid, card["displayedDigest"], plan_digest, environment_digest))
+            reply = _reply(conn, request_id, (row[2], "queued", None))
+            conn.execute("COMMIT")
+            return reply
+        conn.execute("COMMIT")
+    return _commit_start(service, deployment, request_id, card, row[0], caller.user_sid,
+                         caller.session_id, plan_digest)
+
+
+def _commit_start(service, deployment, request_id, card, raw_card, sid, session, plan_digest, *,
+                  queued_environment=None):
+    from .admin_auth import sign_operation_grant
+
+    queued = queued_environment is not None
     issuer = deployment["trusted_issuers"]["shared-setup"]
     grant = sign_operation_grant(secret=issuer["key_material"], issuer_id="shared-setup", role="codex",
                                  action="create_task", ledger_id=card["ledgerId"], deployment_id=card["deploymentId"],
-                                 control_generation=generation, binding_generation=card["bindingGeneration"])
+                                 control_generation=card["controlGeneration"], binding_generation=card["bindingGeneration"])
 
     def commit_start(conn):
         # Store.record already applied task and branch rows in this transaction.
         task = conn.execute("SELECT task_id,source FROM tasks "
                             "WHERE status NOT IN ('accepted','cancelled')").fetchall()
-        if len(task) != 1 or task[0][1] != "real" or service._current_desktop_session() != caller.session_id:
+        if (len(task) != 1 or task[0][1] != "real" or service._current_desktop_session() != session
+                or service._unconfirmed_write_locks(conn_override=conn)):
             raise _denied()
+        head = conn.execute("SELECT request_id,approved_by_sid,displayed_digest,plan_digest,environment_digest "
+                            "FROM shared_task_queue ORDER BY seq LIMIT 1").fetchone()
+        expected = (request_id, sid, card["displayedDigest"], plan_digest, queued_environment) if queued else None
+        if (tuple(head) if head else None) != expected:
+            raise _denied("task_queue_changed")
         task_id = task[0][0]
         plan = conn.execute("SELECT plan_version,plan_digest FROM plan_confirmations WHERE task_id=? "
                             "AND confirmed=0", (task_id,)).fetchone()
-        if not plan or plan[0] != 1 or not re.fullmatch(r"[a-f0-9]{64}", plan[1]):
+        if not plan or tuple(plan) != (1, plan_digest):
             raise _denied()
         if conn.execute("UPDATE shared_task_drafts SET state='committed',task_id=? "
-                        "WHERE request_id=? AND state='pending' AND expires_at>? AND card_json=?",
-                        (task_id, request_id, time.time(), row[0])).rowcount != 1:
+                        "WHERE request_id=? AND state=? AND (? OR expires_at>?) AND task_id IS NULL "
+                        "AND card_json=? AND args_sha=?",
+                        (task_id, request_id, "queued" if queued else "pending", queued,
+                         time.time(), raw_card, card["argsSha"])).rowcount != 1:
             raise _denied()
+        if queued:
+            conn.execute("DELETE FROM shared_task_queue WHERE request_id=?", (request_id,))
         conn.execute("UPDATE plan_confirmations SET confirmed=1,confirmed_by='codex',confirmed_at=? "
                      "WHERE task_id=?", (utcnow(), task_id))
         conn.execute("INSERT INTO task_preauthorizations VALUES (?,?,?,?,?,?,?,?,?,?,1,0)",
                      (task_id, request_id, card["deploymentId"], card["ledgerId"], plan[0], plan[1],
-                      generation, caller.user_sid, canonical(execution_roles(card["draft"]["plan"])),
+                      card["controlGeneration"], sid, canonical(execution_roles(card["draft"]["plan"])),
                       canonical(TOOLS)))
 
     service._shared_setup_active = True
@@ -242,7 +384,47 @@ def decide(service, deployment, request, caller):
     finally:
         service.set_operation_grant(None)
         service._shared_setup_active = False
-    return {"ok": True, "state": "committed", "taskId": result["task"]["task_id"]}
+    return {"ok": True, "requestId": request_id, "state": "committed", "taskId": result["task"]["task_id"]}
+
+
+def _promote(service, deployment, session):
+    """Advance the oldest High-approved draft, or retire a stale authorization."""
+    with service.store.connect() as conn:
+        if not _has_table(conn, "shared_task_queue"):
+            return
+        row = conn.execute(
+            "SELECT q.request_id,q.approved_by_sid,q.displayed_digest,q.plan_digest,q.environment_digest,"
+            "d.card_json,d.args_sha,d.state,d.task_id FROM shared_task_queue q "
+            "LEFT JOIN shared_task_drafts d ON d.request_id=q.request_id ORDER BY q.seq LIMIT 1").fetchone()
+        if row is None:
+            if conn.execute("SELECT 1 FROM shared_task_drafts WHERE state='queued' LIMIT 1").fetchone():
+                raise _denied("task_queue_invalid")
+            return
+        if row[7] != "queued" or row[8] is not None:
+            raise _denied("task_queue_invalid")
+        if not _can_start(service, conn):
+            return
+    request_id, sid, displayed_digest, plan_digest, environment_digest, raw_card, args_sha = row[:7]
+    card = _verified_card(raw_card, args_sha)
+    if card["requestId"] != request_id or card["displayedDigest"] != displayed_digest:
+        raise _denied("task_queue_invalid")
+    try:
+        match = _approval_pins(service, deployment, card, sid) == (plan_digest, environment_digest)
+    except DomainError as exc:
+        if exc.code != "task_start_scope_denied":
+            raise
+        match = False
+    if not match:
+        with service.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("UPDATE shared_task_drafts SET state='stale' WHERE request_id=? "
+                            "AND state='queued' AND card_json=?", (request_id, raw_card)).rowcount != 1:
+                raise _denied("task_queue_changed")
+            conn.execute("DELETE FROM shared_task_queue WHERE request_id=?", (request_id,))
+            conn.execute("COMMIT")
+        return
+    _commit_start(service, deployment, request_id, card, raw_card, sid, session, plan_digest,
+                  queued_environment=environment_digest)
 
 
 def _require_approved_plan(conn, service, deployment, task_id):
@@ -325,7 +507,8 @@ def advance(service, deployment):
             from .headless_coordinator import expire, runner_online
 
             expire(service)
-        if service._current_desktop_session() is None:
+        session = service._current_desktop_session()
+        if session is None:
             return
         with service.store.connect() as conn:
             conn.execute("PRAGMA query_only=ON")
@@ -333,15 +516,19 @@ def advance(service, deployment):
             current = conn.execute("SELECT t.task_id FROM tasks t JOIN task_preauthorizations p "
                                    "ON p.task_id=t.task_id WHERE t.status NOT IN ('accepted','cancelled','paused') "
                                    "AND p.revoked=0").fetchall()
-            if len(current) != 1:
+            if len(current) > 1:
                 return
-            task_id = current[0][0]
-            try:
-                roles, policy = _require_approved_plan(conn, service, deployment, task_id)
-            except DomainError:
-                return
-            if blocked_step(conn, task_id):
-                return
+            if current:
+                task_id = current[0][0]
+                try:
+                    roles, policy = _require_approved_plan(conn, service, deployment, task_id)
+                except DomainError:
+                    return
+                if blocked_step(conn, task_id):
+                    return
+        if not current:
+            _promote(service, deployment, session)
+            return
         branches = {branch["role"]: branch for branch in service.store.rows("branches", task_id=task_id)}
         if set(branches) != {"codex", *roles} or any(service.branch_pause_reason(branch) for branch in branches.values()):
             return

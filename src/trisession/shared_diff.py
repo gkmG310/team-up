@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from difflib import unified_diff
-from itertools import islice
+from itertools import islice, zip_longest
 import json
 from pathlib import Path
 import re
@@ -17,8 +17,12 @@ ROLES = frozenset({"dsh", "opencode", "kimiwork", "kimicode", "antigravity"})
 TASK_REF = re.compile(r"TASK-[A-F0-9]{8}\Z")
 MAX_FILES = 16
 MAX_DIFF_BYTES = 48 * 1024
+_DIFF_ENVELOPE_BYTES = 256
 _MAX_BLOB_BYTES = 16 * 1024
 _MAX_BLOB_LINES = 400
+_WORKBENCH_BLOB_BYTES = 96 * 1024
+_WORKBENCH_BLOB_LINES = 1600
+_MAX_BATCH_BYTES = 1024 * 1024
 _GIT_SECONDS = 3.5
 _RAW_ENTRY = re.compile(
     rb":(000000|100644|100755) (000000|100644|100755) "
@@ -31,6 +35,9 @@ _WORKBENCH_PATHS = frozenset(
 )
 # Never advertise arbitrary tracked paths or rely on secret-pattern recognition.
 _SAFE_LINES = frozenset({"", "{", "}", "};", "});", "else {", "} else {", "return;", "pass"})
+_PUBLIC_LINE_TEXT = _SAFE_LINES | {"[redacted]"}
+_HUNK = re.compile(r"@@ -([0-9]{1,4})(?:,([0-9]{1,4}))? \+([0-9]{1,4})(?:,([0-9]{1,4}))? @@")
+_NO_NEWLINE = r"\ No newline at end of file"
 _STATUS = {b"A": "added", b"D": "deleted", b"M": "modified"}
 
 
@@ -62,9 +69,14 @@ def _changes(repo: Path, base: str, commit: str, deadline: float):
 
 
 def _batch_blobs(repo: Path, changes, deadline: float) -> dict[bytes, bytes]:
-    ids = dict.fromkeys(oid for path, old_oid, new_oid, _ in changes
-                       if Path(path).suffix.casefold() in _TYPES
-                       for oid in (old_oid, new_oid) if oid.strip(b"0"))
+    ids = {}
+    for path, old_oid, new_oid, _ in changes:
+        if Path(path).suffix.casefold() not in _TYPES:
+            continue
+        limit, _ = _blob_limits(path)
+        for oid in (old_oid, new_oid):
+            if oid.strip(b"0"):
+                ids[oid] = max(ids.get(oid, 0), limit)
     if not ids:
         return {}
     headers = _git(repo, "cat-file", "--batch-check", data=b"\n".join(ids) + b"\n",
@@ -72,13 +84,15 @@ def _batch_blobs(repo: Path, changes, deadline: float) -> dict[bytes, bytes]:
     if len(headers) != len(ids):
         raise ValueError("Git blob headers incomplete")
     candidates = {}
+    consumed = 0
     for oid, header in zip(ids, headers):
         fields = header.split()
         if len(fields) != 3 or fields[:2] != [oid, b"blob"] or not fields[2].isdigit():
             raise ValueError("invalid Git blob header")
         size = int(fields[2])
-        if size <= _MAX_BLOB_BYTES:
+        if size <= ids[oid] and consumed + size <= _MAX_BATCH_BYTES:
             candidates[oid] = size
+            consumed += size
     if not candidates:
         return {}
     data = _git(repo, "cat-file", "--batch", data=b"\n".join(candidates) + b"\n",
@@ -100,11 +114,18 @@ def _batch_blobs(repo: Path, changes, deadline: float) -> dict[bytes, bytes]:
     return blobs
 
 
-def _read_lines(blobs: dict[bytes, bytes], oid: bytes) -> list[str]:
+def _blob_limits(path: str) -> tuple[int, int]:
+    if path in _WORKBENCH_PATHS:
+        return _WORKBENCH_BLOB_BYTES, _WORKBENCH_BLOB_LINES
+    return _MAX_BLOB_BYTES, _MAX_BLOB_LINES
+
+
+def _read_lines(blobs: dict[bytes, bytes], oid: bytes, path: str) -> list[str]:
     if not oid.strip(b"0"):
         return []
     data = blobs.get(oid)
-    if data is None or b"\0" in data or data.count(b"\n") >= _MAX_BLOB_LINES:
+    max_bytes, max_lines = _blob_limits(path)
+    if data is None or len(data) > max_bytes or b"\0" in data or data.count(b"\n") >= max_lines:
         raise GitOutputLimitError("Git blob has no bounded text view")
     text = data.decode("utf-8").split("\n")
     return [line + "\n" for line in text[:-1]] + ([text[-1]] if text[-1] else [])
@@ -120,14 +141,99 @@ def _redacted_patch(before: list[str], after: list[str], path: str, status: str)
             body = line[1:].strip(" \t\r\n")
             lines.append(line[0] + (body if body in _SAFE_LINES else "[redacted]"))
             if not line.endswith("\n"):
-                lines.append(r"\ No newline at end of file")
+                lines.append(_NO_NEWLINE)
             continue
         lines.append(line)
     return "\n".join(lines)
 
 
+def _parallel_rows(diff: str) -> list[dict]:
+    """Align removals and additions per hunk using only the public patch."""
+    rows = []
+    deleted, added = [], []
+    old_number = new_number = 0
+
+    def flush() -> None:
+        for old, new in zip_longest(deleted, added, fillvalue=(None, None)):
+            rows.append({"oldNumber": old[0], "oldText": old[1],
+                         "newNumber": new[0], "newText": new[1]})
+        deleted.clear()
+        added.clear()
+
+    for line in diff.split("\n")[2:]:
+        if header := _HUNK.fullmatch(line):
+            flush()
+            old_number, new_number = int(header[1]), int(header[3])
+        elif line.startswith("-"):
+            deleted.append((old_number, line[1:]))
+            old_number += 1
+        elif line.startswith("+"):
+            added.append((new_number, line[1:]))
+            new_number += 1
+    flush()
+    return rows
+
+
+def validate_unified_diff(value: object, *, path: str) -> bool:
+    """Allow only the public Git headers, hunk coordinates and redacted lines."""
+    if not isinstance(value, str) or len(value) > MAX_DIFF_BYTES:
+        return False
+    if not value:
+        return True
+    lines = value.removesuffix("\n").split("\n")
+    if lines[0].startswith("--- "):
+        if (len(lines) < 3 or lines[0] not in (f"--- a/{path}", "--- /dev/null")
+                or lines[1] not in (f"+++ b/{path}", "+++ /dev/null")):
+            return False
+        lines = lines[2:]
+    if not _HUNK.fullmatch(lines[0]):
+        return False
+    _, max_lines = _blob_limits(path)
+    for line in lines:
+        if header := _HUNK.fullmatch(line):
+            if any(int(number) > max_lines for number in header.groups() if number is not None):
+                return False
+        elif line != _NO_NEWLINE and (line[:1] not in ("+", "-", " ") or line[1:] not in _PUBLIC_LINE_TEXT):
+            return False
+    return True
+
+
+def validate_diff_rows(value: object, *, path: str = "") -> bool:
+    """Reject unbounded rows and any text outside the public line alphabet."""
+    _, max_lines = _blob_limits(path)
+    if not isinstance(value, list) or len(value) > 2 * max_lines:
+        return False
+    previous = {"old": 0, "new": 0}
+    for row in value:
+        if not isinstance(row, dict) or set(row) != {"oldNumber", "oldText", "newNumber", "newText"}:
+            return False
+        if row["oldNumber"] is None and row["newNumber"] is None:
+            return False
+        for side in ("old", "new"):
+            number, body = row[side + "Number"], row[side + "Text"]
+            if number is None and body is None:
+                continue
+            if (type(number) is not int or not previous[side] < number <= max_lines
+                    or not isinstance(body, str) or body not in _PUBLIC_LINE_TEXT):
+                return False
+            previous[side] = number
+    return True
+
+
+def _json_size(value: object) -> int:
+    return len(json.dumps(value, separators=(",", ":")))
+
+
+def _file_metadata(path: str, status: str, index: int) -> dict:
+    public = path if path in _WORKBENCH_PATHS else f"FILE-{index:02d}"
+    suffix = Path(path).suffix.casefold()
+    if path not in _WORKBENCH_PATHS and suffix in _TYPES:
+        public += suffix
+    return {"path": public, "diff": "", "status": status, "content": "omitted", "rows": []}
+
+
 def project_git_diff(repo: Path, base: str, commit: str, *,
-                     deadline: float | None = None) -> tuple[list[dict[str, str]], bool]:
+                     deadline: float | None = None) -> tuple[list[dict], bool]:
     if (len(base) != len(commit)
             or any(not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", oid) for oid in (base, commit))):
         raise ValueError("unverified Git range")
@@ -137,8 +243,6 @@ def project_git_diff(repo: Path, base: str, commit: str, *,
                    output_limit=256, deadline=deadline)
     if parents.split() != [commit.encode("ascii"), base.encode("ascii")]:
         raise ValueError("handback commit does not descend directly from its frozen base")
-    files = []
-    total = 0
     try:
         changes = list(islice(_changes(repo, base, commit, deadline), MAX_FILES + 1))
     except GitOutputLimitError:
@@ -146,27 +250,38 @@ def project_git_diff(repo: Path, base: str, commit: str, *,
     truncated = len(changes) > MAX_FILES
     changes = changes[:MAX_FILES]
     blobs = _batch_blobs(repo, changes, deadline)
-    for path, old_id, new_id, status in changes:
+    files = [_file_metadata(path, status, index) for index, (path, _, _, status) in enumerate(changes, 1)]
+    previews = [(item, change) for item, change in zip(files, changes)
+                if Path(change[0]).suffix.casefold() in _TYPES]
+    # Reserve every path/status entry first so one large file cannot hide later files.
+    budget = MAX_DIFF_BYTES - _DIFF_ENVELOPE_BYTES - _json_size(files)
+    for index, (item, (path, old_id, new_id, status)) in enumerate(previews):
         if monotonic() >= deadline:
             raise OSError("Git diff deadline expired")
-        suffix = Path(path).suffix.casefold()
-        public = path if path in _WORKBENCH_PATHS else f"FILE-{len(files) + 1:02d}"
-        if path not in _WORKBENCH_PATHS and suffix in _TYPES:
-            public += suffix
-        diff = ""
-        content = "omitted"
-        if suffix in _TYPES:
-            try:
-                before = _read_lines(blobs, old_id)
-                after = _read_lines(blobs, new_id)
-                diff = _redacted_patch(before, after, public, status)
-                content = "redacted"
-            except (GitOutputLimitError, UnicodeError):
+        try:
+            before = _read_lines(blobs, old_id, path)
+            after = _read_lines(blobs, new_id, path)
+        except (GitOutputLimitError, UnicodeError):
+            truncated = True
+            continue
+        diff = _redacted_patch(before, after, item["path"], status)
+        preview = dict(item, diff=diff, content="redacted")
+        cost = _json_size(preview) - _json_size(item)
+        # Split remaining capacity between remaining text files and carry unused space forward.
+        allowance = budget // (len(previews) - index)
+        if cost > allowance:
+            truncated = True
+            continue
+        rows = []
+        for row in _parallel_rows(diff):
+            row_cost = _json_size(row) + bool(rows)
+            if cost + row_cost > allowance:
                 truncated = True
-        total += len(public) + len(diff)
-        if total > MAX_DIFF_BYTES:
-            return files, True
-        files.append({"path": public, "diff": diff, "status": status, "content": content})
+                break
+            rows.append(row)
+            cost += row_cost
+        item.update(diff=diff, content="redacted", rows=rows)
+        budget -= cost
     return files, truncated
 
 

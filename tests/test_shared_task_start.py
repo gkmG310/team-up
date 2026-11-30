@@ -3,6 +3,7 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -56,10 +57,11 @@ class SharedTaskStartTests(unittest.TestCase):
     def propose(self):
         return self.service.handle_coordinator_pipe_request(self.draft, self.medium)
 
-    def card(self):
+    def card(self, request_id=None):
         with patch("trisession.admin_auth.active_console_session_id", return_value=5):
             pending = self.service.handle_coordinator_pipe_request({"op": "approval_pending"}, self.high)
-        return pending["requests"][0]
+        return (pending["requests"][0] if request_id is None
+                else next(card for card in pending["requests"] if card["requestId"] == request_id))
 
     def decide(self, card, decision="approve", token=None, **change):
         return self.service.handle_coordinator_pipe_request(
@@ -164,6 +166,111 @@ class SharedTaskStartTests(unittest.TestCase):
         self.assertEqual(self.decide(card, "status")["state"], "pending")
         self.assertEqual(self.decide(card, "reject")["state"], "rejected")
         self.assertEqual(self.decide(card)["state"], "rejected")
+
+    def _submit_draft(self, hex_digit, *, plan=None):
+        request = {**self.draft, "request_id": "start-" + hex_digit * 32}
+        if plan is not None:
+            request["plan"] = plan
+        reply = self.service.handle_coordinator_pipe_request(request, self.medium)
+        self.assertEqual(reply["state"], "pending")
+        return self.card(request["request_id"])
+
+    def _draft_status(self, card):
+        return self.service.handle_coordinator_pipe_request(
+            {"op": "task_draft_status", "request_id": card["requestId"]}, self.medium)
+
+    def test_queue_follows_high_approval_order_and_stays_blocked_until_physical_stop(self):
+        active = self.decide(self._submit_draft("c"))["taskId"]
+        first_submitted = self._submit_draft("d")
+        next_submitted = self._submit_draft("e")
+        self.assertFalse(self.decide(next_submitted, token=self.medium)["ok"])
+        self.assertFalse(self.decide(next_submitted, displayed_digest="f" * 64)["ok"])
+        queued = self.decide(next_submitted)
+        self.assertEqual(queued, {"ok": True, "requestId": next_submitted["requestId"],
+                                  "state": "queued", "position": 1})
+        self.assertEqual(self.decide(next_submitted), queued)
+        self.assertEqual(self.decide(first_submitted)["position"], 2)
+        with self.service.store.connect() as conn:
+            self.assertEqual(start.queue_projection(conn, 5), {"pendingCount": 0, "queuedCount": 2})
+            self.assertEqual(start.queue_projection(conn, 6), {"pendingCount": 0, "queuedCount": 0})
+            self.assertEqual(conn.execute("SELECT count(*) FROM consumed_grants").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT count(*) FROM task_preauthorizations").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT count(*) FROM attempts").fetchone()[0], 0)
+            conn.execute("UPDATE tasks SET status='paused' WHERE task_id=?", (active,))
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(next_submitted), queued)
+        with self.service.store.connect() as conn:
+            conn.execute("UPDATE tasks SET status='cancelled' WHERE task_id=?", (active,))
+            conn.execute("UPDATE branches SET status='blocked',pause_state='pending',current_attempt='1', "
+                         "pause_attempt='1',blocker='已暂停派工' WHERE task_id=? AND role='dsh'", (active,))
+            conn.execute("INSERT INTO attempts(task_id,role,attempt_no,state,write_state,stop_state,children_stop_state) "
+                         "VALUES (?,'dsh','1','needs_verification','unknown','','')", (active,))
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(next_submitted), queued)
+        self.assertEqual(len(self.service.store.rows("tasks")), 1)
+        with self.service.store.connect() as conn:
+            conn.execute("UPDATE attempts SET stop_state='confirmed' WHERE task_id=?", (active,))
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(next_submitted), queued)
+        with self.service.store.connect() as conn:
+            conn.execute("UPDATE attempts SET children_stop_state='confirmed',state='stopped',write_state='stopped' "
+                         "WHERE task_id=?", (active,))
+            conn.execute("UPDATE shared_task_drafts SET expires_at=0 WHERE state='queued'")
+        start.advance(self.service, self.deployment)
+        promoted = self._draft_status(next_submitted)
+        self.assertEqual(promoted["state"], "committed")
+        self.assertTrue(self.service._plan_confirmed(promoted["taskId"]))
+        self.assertEqual(self.service.branch(active, "dsh")["pause_state"], "pending")
+        self.assertEqual(self._draft_status(first_submitted)["position"], 1)
+        self.assertEqual(len(self.service.store.rows("tasks")), 2)
+        with self.service.store.connect() as conn:
+            conn.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (promoted["taskId"],))
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(first_submitted)["state"], "committed")
+        self.assertEqual(len(self.service.store.rows("tasks")), 3)
+
+    def test_only_stale_head_retires_and_transaction_error_keeps_fifo_order(self):
+        active = self.decide(self._submit_draft("c"))["taskId"]
+        stale = self._submit_draft("d", plan={"codex": "Review", "kimicode": "Execute"})
+        valid = self._submit_draft("e", plan={"codex": "Review", "dsh": "Execute"})
+        self.assertEqual(self.decide(stale)["position"], 1)
+        self.assertEqual(self.decide(valid)["position"], 2)
+        with self.service.store.connect() as conn:
+            conn.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
+            conn.execute("INSERT INTO bindings(role,generation,harness,host,session_id) "
+                         "VALUES ('kimicode','1','kimicode','kimi-code-desktop','new-binding')")
+            conn.execute("CREATE TRIGGER veto_queue_start BEFORE INSERT ON task_preauthorizations "
+                         "BEGIN SELECT RAISE(ABORT,'synthetic disk failure'); END")
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(stale)["state"], "stale")
+        self.assertEqual(self._draft_status(valid)["position"], 1)
+        with self.assertRaises(sqlite3.IntegrityError):
+            start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(valid)["position"], 1)
+        self.assertEqual(len(self.service.store.rows("tasks")), 1)
+        with self.service.store.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM consumed_grants").fetchone()[0], 1)
+            conn.execute("DROP TRIGGER veto_queue_start")
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(valid)["state"], "committed")
+
+    def test_legacy_draft_migration_preserves_existing_pending_and_committed_rows(self):
+        active_card = self._submit_draft("c")
+        active = self.decide(active_card)
+        next_card = self._submit_draft("d")
+        with self.service.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DROP TABLE shared_task_queue")
+            conn.execute("ALTER TABLE shared_task_drafts RENAME TO fixture_new")
+            conn.execute("CREATE TABLE shared_task_drafts (request_id TEXT PRIMARY KEY,args_sha TEXT NOT NULL,"
+                         "card_json TEXT NOT NULL,desktop_session INTEGER NOT NULL,expires_at REAL NOT NULL,"
+                         "state TEXT NOT NULL CHECK(state IN ('pending','rejected','committed')),task_id TEXT UNIQUE)")
+            conn.execute("INSERT INTO shared_task_drafts SELECT * FROM fixture_new")
+            conn.execute("DROP TABLE fixture_new")
+            conn.execute("COMMIT")
+        self.assertEqual(self._draft_status(next_card)["state"], "pending")
+        self.assertEqual(self.decide(next_card)["position"], 1)
+        self.assertEqual(self._draft_status(active_card), active)
 
     def test_scheduler_waits_for_approval_and_holds_unknown_dispatch(self):
         self.assertTrue(self.propose()["ok"])

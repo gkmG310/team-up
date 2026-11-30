@@ -12,7 +12,9 @@ from unittest.mock import Mock, patch
 from trisession.admin_auth import AdminTokenContext
 from trisession.attempt_worktree import _git_binary, create_worktree, pin_worktree
 from trisession.core import Service, digest
-from trisession.shared_diff import MAX_FILES, project_git_diff
+from trisession.shared_diff import (
+    MAX_DIFF_BYTES, MAX_FILES, project_git_diff, validate_diff_rows, validate_unified_diff,
+)
 from trisession.snapshot import _public_ref
 
 
@@ -62,6 +64,11 @@ class SharedDiffTests(unittest.TestCase):
         self.assertEqual(known["status"], "modified")
         self.assertEqual(known["content"], "redacted")
         self.assertIn("@@ -1 +1,2 @@\n-[redacted]\n+[redacted]\n+return;", known["diff"])
+        self.assertEqual(known["rows"], [
+            {"oldNumber": 1, "newNumber": 1, "oldText": "[redacted]", "newText": "[redacted]"},
+            {"oldNumber": None, "newNumber": 2, "oldText": None, "newText": "return;"},
+        ])
+        self.assertTrue(all(validate_diff_rows(item["rows"]) for item in files))
         self.assertTrue(all(item["path"].startswith("FILE-") for item in files if item is not known))
         public = json.dumps(files)
         for value in ("instance-only-secret", "literal-sensitive-value", "sensitive-filename",
@@ -80,6 +87,69 @@ class SharedDiffTests(unittest.TestCase):
             project_git_diff(self.staging, commit, self.base)
         with self.assertRaisesRegex(OSError, "deadline expired"):
             project_git_diff(self.staging, self.base, commit, deadline=0)
+
+    def test_side_by_side_limits_json_and_rejects_unsafe_rows(self):
+        (self.workspace / self.known).unlink()
+        for index in range(4):
+            (self.workspace / f"large-{index}.js").write_bytes(b"safe-to-mask\n" * 350)
+        files, truncated = project_git_diff(self.staging, self.base, self.pin())
+        self.assertTrue(truncated)
+        envelope = {"ok": True, "taskRef": "TASK-1234ABCD", "role": "antigravity",
+                    "truncated": truncated, "files": files}
+        self.assertLessEqual(len(json.dumps(envelope, separators=(",", ":")).encode("utf-8")), MAX_DIFF_BYTES)
+        row = files[0]["rows"][0]
+        self.assertEqual(row, {"oldNumber": None, "newNumber": 1,
+                               "oldText": None, "newText": "[redacted]"})
+        self.assertFalse(validate_diff_rows([{**row, "newText": "private-token"}]))
+        self.assertFalse(validate_diff_rows([{**row, "newNumber": True}]))
+        self.assertFalse(validate_diff_rows([row, row]))
+
+    def test_unified_projection_rejects_untrusted_public_patch(self):
+        path = self.known
+        hunk = "@@ -1 +1 @@\n-[redacted]\n+return;\n"
+        self.assertTrue(validate_unified_diff("", path=path))
+        self.assertTrue(validate_unified_diff(hunk, path=path))
+        self.assertTrue(validate_unified_diff(f"--- a/{path}\n+++ b/{path}\n" + hunk, path=path))
+        for unsafe in (hunk + "+unpublished source\n", hunk.replace("-1", "-9000"),
+                       "--- a/private.js\n+++ b/private.js\n" + hunk):
+            self.assertFalse(validate_unified_diff(unsafe, path=path))
+
+    def test_exact_workbench_paths_preview_large_files_without_widening_others(self):
+        css = "window/kimi_vendor/styles.css"
+        private = "another/workbench.js"
+        private_source = self.source / private
+        private_source.parent.mkdir()
+        before = [f"private-value-{index:04d} text that must stay masked\n".encode()
+                  for index in range(550)]
+        for name in (self.known, css, private):
+            (self.source / name).write_bytes(b"".join(before))
+        self.git(self.source, "add", ".")
+        self.git(self.source, "-c", "user.name=Test", "-c", "user.email=test@localhost",
+                 "commit", "-qm", "larger vendor base")
+        base = self.git(self.source, "rev-parse", "HEAD")
+        self.git(self.source, "push", "-q", str(self.staging), "HEAD:refs/heads/baseline")
+        worktree = self.parent / ("2" * 32)
+        branch = f"teamup/{self.task_id}/antigravity/a2"
+        create_worktree(self.staging, worktree, branch, base)
+        after = list(before)
+        after[503] = b"changed private line\n"
+        for name in (self.known, css, private):
+            (worktree / name).write_bytes(b"".join(after))
+        commit = pin_worktree(self.staging, worktree, branch, base)
+        files, truncated = project_git_diff(self.staging, base, commit)
+        self.assertTrue(truncated)
+        self.assertEqual(files[0]["content"], "omitted")
+        self.assertEqual(files[0]["rows"], [])
+        for item in files[1:]:
+            self.assertIn(item["path"], (self.known, css))
+            self.assertEqual(item["content"], "redacted")
+            self.assertEqual(item["rows"], [
+                {"oldNumber": 504, "newNumber": 504, "oldText": "[redacted]", "newText": "[redacted]"},
+            ])
+            self.assertTrue(validate_diff_rows(item["rows"], path=item["path"]))
+            self.assertFalse(validate_diff_rows(item["rows"]))
+        self.assertNotIn("private-value", json.dumps(files))
+        self.assertNotIn("changed private line", json.dumps(files))
 
     def test_pipe_diff_requires_original_receipt_acl_and_fixed_commit(self):
         (self.workspace / self.known).write_bytes(b"return;\n")

@@ -47,17 +47,24 @@
         <span class="brand-copy"><strong>Team up</strong><span>工作台</span></span>
       </div>
       <div class="header-actions">
+        <span id="workbench-stage" class="workbench-stage" hidden></span>
+        <span id="workbench-approval" class="workbench-approval" hidden></span>
         <span class="synthetic-badge">合成演示 · 未连接原会话</span>
         <button class="button button-secondary" id="toggle-details" type="button" data-all-open="false">
           <svg class="icon" aria-hidden="true"><use href="#icon-chevron-down"></use></svg>
           <span>展开详情</span>
+        </button>
+        <button class="button button-secondary" id="workbench-review-toggle" type="button"
+                aria-controls="workbench-review" aria-expanded="false" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#icon-scan-search"></use></svg>
+          <span>审查</span>
         </button>
       </div>
     </header>
 
     <main id="main" tabindex="-1">
       <div id="teamup-workbench" class="workbench-grid" hidden>
-        <aside class="card workbench-panel" aria-labelledby="teamup-sessions-title">
+        <aside class="workbench-panel workbench-sidebar" aria-labelledby="teamup-sessions-title">
           <h2 id="teamup-sessions-title">会话</h2>
           <div id="teamup-notification" class="workbench-notification" role="status" hidden></div>
           <ul id="teamup-sessions" class="workbench-sessions"></ul>
@@ -69,42 +76,66 @@
               <li>回人工确认窗核对新会话并批准换绑。</li>
             </ol>
           </details>
-          <details class="workbench-diff">
+        </aside>
+        <section class="workbench-main" aria-label="任务工作台">
+          <div class="workbench-queue" id="teamup-queue" role="status" hidden></div>
+          <div class="workbench-stream" id="workbench-stream">
+            <ol class="draft-history" id="draft-history" aria-label="对话记录"
+                aria-live="polite" aria-relevant="additions" hidden></ol>
+          </div>
+          <section class="workbench-panel workbench-composer" aria-label="任务草案">
+            <form id="teamup-draft" novalidate>
+              <div class="draft-chat">
+                <label class="sr-only" for="draft-message">描述需求</label>
+                <textarea id="draft-message" maxlength="2400" rows="2" placeholder="描述需求，或继续补充分工"></textarea>
+                <p id="draft-reply" role="status"></p>
+              </div>
+              <details class="draft-settings" id="draft-settings">
+                <summary>高级分工</summary>
+                <label>标题<input id="draft-title" required maxlength="160" autocomplete="off"></label>
+                <label>目标与范围<textarea id="draft-scope" required maxlength="2400" rows="3"></textarea></label>
+                <fieldset class="draft-roles">
+                  <legend>端点分工</legend>
+                  <div id="draft-roles"></div>
+                </fieldset>
+              </details>
+              <div class="draft-submit">
+                <button class="button button-secondary" id="draft-suggest" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#icon-send"></use></svg><span>整理草案</span>
+                </button>
+                <button class="button workbench-primary" type="submit">提交草案</button>
+                <p id="draft-status" role="status" aria-live="polite"></p>
+              </div>
+            </form>
+          </section>
+        </section>
+        <aside class="workbench-panel workbench-review" id="workbench-review" aria-labelledby="workbench-review-title" hidden>
+          <div class="workbench-review-header">
+            <h2 id="workbench-review-title">审查</h2>
+            <button class="button button-secondary" id="workbench-review-close" type="button">关闭</button>
+          </div>
+          <details class="workbench-diff" open>
             <summary>工作树差异</summary>
             <div class="workbench-tools">
               <label>执行端<select id="diff-role" disabled></select></label>
-              <button class="button" id="diff-load" type="button" disabled>查看差异</button>
+              <button class="button button-secondary" id="diff-load" type="button" disabled>查看差异</button>
+            </div>
+            <div class="diff-modes" role="group" aria-label="差异视图">
+              <button class="button button-secondary" id="diff-split" type="button" aria-pressed="true">并排</button>
+              <button class="button button-secondary" id="diff-unified" type="button" aria-pressed="false">统一</button>
             </div>
             <p id="diff-status" role="status"></p>
             <div id="diff-results"></div>
           </details>
+          <details class="workbench-preview" open>
+            <summary>交接预览</summary>
+            <pre id="draft-preview"></pre>
+          </details>
+          <details class="workbench-notice-audit">
+            <summary>通知</summary>
+            <p id="workbench-notice-audit"></p>
+          </details>
         </aside>
-        <section class="card workbench-panel" aria-labelledby="teamup-draft-title">
-          <h2 id="teamup-draft-title">任务草案</h2>
-          <div class="draft-chat">
-            <label>描述需求<textarea id="draft-message" maxlength="2400" rows="3"></textarea></label>
-            <div class="workbench-tools">
-              <button class="button" id="draft-suggest" type="button">整理草案</button>
-              <p id="draft-reply" role="status"></p>
-            </div>
-          </div>
-          <form id="teamup-draft">
-            <label>标题<input id="draft-title" required maxlength="160" autocomplete="off"></label>
-            <label>目标与范围<textarea id="draft-scope" required maxlength="2400" rows="3"></textarea></label>
-            <fieldset class="draft-roles">
-              <legend>端点分工</legend>
-              <div id="draft-roles"></div>
-            </fieldset>
-            <details class="workbench-preview">
-              <summary>交接预览</summary>
-              <pre id="draft-preview"></pre>
-            </details>
-            <div class="draft-submit">
-              <button class="button workbench-primary" type="submit">提交草案</button>
-              <p id="draft-status" role="status" aria-live="polite"></p>
-            </div>
-          </form>
-        </section>
       </div>
       <div id="teamup-task-view">
       <div class="snapshot-bar" id="snapshot-bar"></div>
