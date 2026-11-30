@@ -112,14 +112,15 @@ Wave 1（6 单全并行 · 零文件冲突 · 纯后端 OpenCode 3 单 / DSH 3 �
   - 接通 `orchestration_primitives.advisor` 与 `committee`：在关键任务交回或终验前，按白名单工具隔离拉起只读审查端（默认无写权），解析结构化结论 `{verdict: "pass"|"concern"|"blocker", findings: [...]}`。
   - 通过 `BE-02` 写入群聊流（`worker_progress` / `lead_summary` 形式展示审查结果）并写入终验前证据摘要；存在 `blocker` 时阻止静默放行并提示用户确认。
 
-### `BE-09` 无头执行真机 3 断点修复与进度上报（`dsh`）
-- **写域**：`src/trisession/headless_coordinator.py`、`scripts/headless_desktop.py`、对应回归测试
+### `BE-09` 无头执行真机修复、OpenCode CLI 轨道与正式桥放行（`dsh`）
+- **写域**：`src/trisession/headless_coordinator.py`、`scripts/headless_desktop.py`、`bridges/dsh-host-bridge/index.js`、对应回归测试
 - **功能要求**：
-  - 逐一闭合 M4 真机遗留 3 个断点：
+  - 逐一闭合 M4/M5 真机遗留 4 项断点：
     1. `Kimi Code` 无头 CLI 退出码异常（`headless_cli_exit_1`）定位并修复参数/工作目录/编码边界；
-    2. `DSH` 健康核验失败（`dsh_health_unverified`）补齐稳定探测与清晰错误诊断；
+    2. `DSH` 健康核验失败（`dsh_health_unverified`）及正式版桥接（`bridges/dsh-host-bridge/index.js`）在固定 TLS + `session_rebind === true && allow_real_delivery === true` 下的安全启用条件修复（不依赖外置环境变量，保留目标绑定、鉴权、先登记后投递与停写门禁）；
     3. `Antigravity` 无头空改动（`headless_no_project_changes`）区分「只读分析完成」与「代码未落盘告警」，避免静默空交回；
-  - 将领单、执行中节点、交回结果结构化推入 `BE-02` 群聊总线。
+    4. **`OpenCode` 无头 CLI Worker 轨道**：新增并切入 `opencode` 无头 CLI 执行轨道（干净零上下文启动 + 5 段式 `handoff` + Windows Job Object 进程树托管），彻底消除复用桌面老会话的 59K 历史缓存干扰与纯文本 `idle` 假执行盲区；
+  - 将各端领单、执行中节点、退出异常与交回结果结构化推入 `BE-02` 群聊总线。
 
 ### `BE-10` 工作台 HTTP 与 High IL 审批窗全量接线（`opencode` 编写 · `codex` 逐行安全审查）
 - **写域**：`window/kimi_board.py`、`scripts/approval_window.py`、`tests/test_workbench_p2_api.py`
