@@ -13,7 +13,10 @@
 1. **P0-#1 主 Agent 思考拆单与路由**：复用本地已绑定的主控端（`Codex` / `Antigravity`），不接外部付费 LLM Key，支持多轮对话增量修改而不覆盖未提及成员分工。
 2. **P0-#3 「项目 → 任务会话」两级隔离**：采用**单账本多项目切换 + 群聊记录持久化**，按项目隔离目录元数据、历史任务与群聊上下文；实际调度复用 `shared_task_start.py` 的 FIFO 排队与停写顺序晋升机制。
 3. **P0-#5 可读代码 Diff**：本机 `127.0.0.1` 同源工作台直接展示只读真代码 Diff（保留 `connect-src 'self'` 零外链 CSP，强制剥离 API Key / Token / 私钥 / 密码 / DSN）；所有写操作与批准仍严格锁在 High IL 物理确认窗（`POST /api/drafts/approve` 永久保持 `404`）。
-4. **Codex 省额度硬约束**：Codex 仅承担**后端接口冻结、Team up 分波次派工、安全审查与最终合并打包**，不亲自批量编写新业务模块代码；具体研发按下方 `Wave 1 -> Wave 2 -> Wave 3` 拆给 `OpenCode`、`DSH`、`Kimi Code`、`Kimi Work` 并行执行。
+4. **Codex 省额度与前后端严格分工硬约束**：
+   - `Codex` 仅承担**后端接口冻结、Team up 分波次派工、安全审查与最终合并打包**，不亲自批量编写新业务模块代码；
+   - **所有纯后端模块（`BE-01` ~ `BE-10`）全部由 `OpenCode` 与 `DSH` 承接**；
+   - **`Kimi Code` 与 `Kimi Work` 仅承接前端功能、样式状态、文案与前端联调验收任务（`FE-01`、`FE-02`）**，不派发后端 Python 模块。
 5. **模块解耦硬约束**：Wave 1 六张工单全部落在独立新文件 `src/trisession/*.py` + 独立单测 `tests/test_*.py`，零文件重叠、零合入冲突；`window/kimi_board.py` 与 `scripts/approval_window.py` 收口到 Wave 2 的 `BE-10` 统一接线。
 
 ---
@@ -21,18 +24,18 @@
 ## 二、波次依赖拓扑与分工总表
 
 ```text
-Wave 1（6 单全并行 · 零文件冲突）
+Wave 1（6 单全并行 · 零文件冲突 · 纯后端 OpenCode 3 单 / DSH 3 单）
   BE-01 (opencode) project_store.py ────┐
   BE-02 (dsh)      chat_events.py   ────┼──▶ Wave 2
   BE-03 (opencode) readable_diff.py ────┤      ├─ BE-07 (dsh)      lead_router.py (依赖 BE-02, quota_telemetry, handoff)
   BE-04 (dsh)      quota_collector.py ──┤      ├─ BE-08 (opencode) review_runner.py (依赖 BE-02, orchestration_primitives)
   BE-05 (opencode) policy_bridge.py ────┤      ├─ BE-09 (dsh)      无头 3 断点修复 + 状态进 BE-02
-  BE-06 (kimiwork) notify_sinks.py  ────┘      └─ BE-10 (opencode写 / codex审) kimi_board.py + approval_window.py 全接线
+  BE-06 (dsh)      notify_sinks.py  ────┘      └─ BE-10 (opencode写 / codex审) kimi_board.py + approval_window.py 全接线
                                                       │
                                                       ▼
-                                               Wave 3
-                                                 ├─ FE-01 (kimicode) window/kimi_vendor/* 真接口联调 + FROZEN.json
-                                                 ├─ QA-01 (kimiwork) docs/P2-P0-UX-COPY-AND-QA.md 文案与边界验收单
+                                               Wave 3（前端双端协作 + 终审）
+                                                 ├─ FE-01 (kimicode) window/kimi_vendor/{index.html,workbench.js,FROZEN.json} 真接口联调
+                                                 ├─ FE-02 (kimiwork) window/kimi_vendor/styles.css 异常/Diff样式 + P2-P0-UX-COPY-AND-QA.md
                                                  └─ REV-01 (codex + antigravity) 全量回归 + 打包 + 3 视角对抗审查
 ```
 
@@ -83,7 +86,7 @@ Wave 1（6 单全并行 · 零文件冲突）
   - 提供 Win32 本机前景唤醒辅助函数 `focus_high_il_window(pid=None, title="Team up · 人工确认")`，在有待审批单或用户点「去系统确认窗批准」时安全尝试置前聚焦，失败返回结构化诊断码但不抛未捕获异常。
 - **墨菲验收边界**：非法档位值拒绝、Medium 侧无权直接更改生效策略、窗口不存在或无权限置前时降级返回 `{ok: False, reason: "window_not_found"}`。
 
-### `BE-06` 外部只读通知投递器（`kimiwork`）
+### `BE-06` 外部只读通知投递器（`dsh`）
 - **写域**：`src/trisession/notify_sinks.py`、`tests/test_notify_sinks.py`
 - **功能要求**：
   - 实现两个可插拔 sink 函数，直接传给 `im_notify.deliver_notification(card, sink)`：
@@ -133,15 +136,17 @@ Wave 1（6 单全并行 · 零文件冲突）
 
 ## 五、Wave 3 联调、QA 与终验（待 Wave 2 合入后派工）
 
-### `FE-01` v4 工作台接通真后端（`kimicode`）
-- **写域**：`window/kimi_vendor/{index.html,styles.css,workbench.js,FROZEN.json}`
+### `FE-01` v4 工作台核心交互与真后端联调（`kimicode`）
+- **写域**：`window/kimi_vendor/{index.html,workbench.js,FROZEN.json}`
 - **功能要求**：
   - 将目前前端 Demo 状态全部切换到 Wave 2 真实接口：项目列表与群聊消息走持久化 API（仅在离线预览模式降级本地 Demo）、SSE 增量刷新群聊与右栏三列看板、点击「看改动」渲染真实可读代码 Diff（支持并排/统一视图）、左侧档位选择器提交待确认改档请求、弹窗点「去系统确认窗批准」调用 `/api/approval/focus`、Quota 页实时展示 `quotas.json` 数据（未上报端保持诚实提示）。
-  - 重算并更新 `FROZEN.json` 大写 SHA-256，保持零外链 CSP。
+  - 汇总合入 `FE-02` 的样式更新后重算并写入 `FROZEN.json` 大写 SHA-256，保持零外链 CSP。
 
-### `QA-01` 克制文案与墨菲边界验收单（`kimiwork`）
-- **写域**：`docs/P2-P0-UX-COPY-AND-QA.md`
-- **功能要求**：全量校对用户向文案（去工程术语），编写并交付覆盖 9 项 P0 的边界与异常路径验收用例表。
+### `FE-02` 前端状态样式、极简文案与前端边界验收（`kimiwork`）
+- **写域**：`window/kimi_vendor/styles.css`、`docs/P2-P0-UX-COPY-AND-QA.md`
+- **功能要求**：
+  - 完善 v4 工作台在真实业务状态下的 CSS 表现：并排/统一可读代码 Diff（增删行配色与密钥脱敏高亮 `[SECRET_REDACTED]`）、断连降级横幅、独立审查阻断态卡片、改档「待系统确认」微章与深浅色 1280px/375px 自适应；
+  - 输出面向普通用户的极简中文报错/空态/待核文案规范，以及覆盖 9 项 P0 的前端互动与墨菲边界验收清单（与 `FE-01` 在合入 `FROZEN.json` 前对齐）。
 
 ### `REV-01` 最终对抗审查与候选打包（`codex` + `antigravity`）
 - **`codex`**：后端安全边界逐条核验 + 全量 `unittest discover`（0 失败 0 跳过）+ `git diff --check` + 生产候选打包与 SHA-256 核对。
