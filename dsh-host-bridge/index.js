@@ -870,8 +870,9 @@ export function apply(ctx, config) {
   }
 
   const shouldRetryReadback = (rb) => Boolean(
-    rb && rb.status === 'unknown'
-    && rb.detail === 'accepted_but_native_identity_not_found'
+    rb
+    && ((rb.status === 'unknown' && rb.detail === 'accepted_but_native_identity_not_found')
+      || (rb.status === 'queued' && rb.detail === 'native_inbox_item_mapped'))
     && (!Array.isArray(rb.capability_gap) || rb.capability_gap.length === 0)
   )
 
@@ -890,7 +891,7 @@ export function apply(ctx, config) {
           const nextReadback = await readbackDelivery(receipt, deliveryId)
           readback = nextReadback
           applyReadback(receipt, readback)
-          if (readback.status === 'submitted' || readback.status === 'queued') {
+          if (readback.status === 'submitted') {
             break
           }
         }
@@ -992,7 +993,11 @@ export function apply(ctx, config) {
     if (process.env.TRISESSION_ALLOW_REAL_DELIVERY === '0') return false
     if (config.allow_real_delivery === false) return false
     if (!Boolean(token)) return false
-    if (tlsRequired && Boolean(certFile && keyFile) && (config.allow_real_delivery === true || boundedPilot)) {
+    const productionFixedTls = (
+      tlsRequired && Boolean(certFile && keyFile)
+      && config.allow_real_delivery === true && config.session_rebind === true
+    )
+    if (productionFixedTls || (boundedPilot && config.allow_real_delivery === true)) {
       return true
     }
     if (process.env.TRISESSION_ALLOW_REAL_DELIVERY === '1') {

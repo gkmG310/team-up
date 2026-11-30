@@ -30,7 +30,7 @@ from trisession import shared_pilot_steps as steps  # noqa: E402
 from trisession import shared_task_start as start  # noqa: E402
 from trisession.adapters import HostBridgeAdapter  # noqa: E402
 from trisession.admin_auth import directory_physical_identity  # noqa: E402
-from trisession.core import DomainError, utcnow  # noqa: E402
+from trisession.core import DomainError, digest, utcnow  # noqa: E402
 from trisession.headless_job import HeadlessProcessResult  # noqa: E402
 
 BRIDGE_PLUGIN = IMPL / "dsh-host-bridge" / "index.js"
@@ -71,6 +71,7 @@ const configPath = process.argv[3]
 const config = JSON.parse(readFileSync(configPath, 'utf8'))
 const callsPath = process.env.FAKE_CALLS
 const lagMs = Number(process.env.FAKE_EVENT_LAG_MS || '0')
+const queueMs = Number(process.env.FAKE_QUEUE_MS || '0')
 
 function logCall(kind, data = {}) {
   try { appendFileSync(callsPath, JSON.stringify({ kind, at: Date.now(), ...data }) + '\n') } catch {}
@@ -79,10 +80,12 @@ function logCall(kind, data = {}) {
 let seq = 10
 let counter = 0
 const records = []
+let queueItems = []
 
 const sessionController = {
   async state(request) {
-    return { cursor: seq, active: true, running: false, queue: [], pendingInput: [], sessionId: request.sessionId }
+    if (queueMs > 0) logCall('state', { queueCount: queueItems.length })
+    return { cursor: seq, active: true, running: false, queue: queueItems.slice(), pendingInput: [], sessionId: request.sessionId }
   },
   async events(request) {
     const through = Number.isSafeInteger(request?.throughSeq) ? request.throughSeq : seq
@@ -97,6 +100,7 @@ const sessionController = {
   async prompt(request) {
     logCall('prompt', { requestId: request?.requestId })
     const publish = () => {
+      queueItems = queueItems.filter((item) => item.rpcId !== request.requestId)
       seq += 1
       records.push({
         type: 'user/message',
@@ -111,8 +115,14 @@ const sessionController = {
         },
       })
     }
-    if (lagMs > 0) setTimeout(publish, lagMs)
-    else publish()
+    if (queueMs > 0) {
+      queueItems.push({ id: 'inbox-' + request.requestId, rpcId: request.requestId, placement: 'tail' })
+      setTimeout(publish, queueMs)
+    } else if (lagMs > 0) {
+      setTimeout(publish, lagMs)
+    } else {
+      publish()
+    }
     return { accepted: true }
   },
   async cancel() {
@@ -160,7 +170,8 @@ class DshBridgeProductionGateAndLagTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _start_bridge(self, *, tls_required: bool, allow_real_delivery: bool | None,
-                      env_allow: str | None = None, lag_ms: int = 0, name: str = "b"):
+                      env_allow: str | None = None, lag_ms: int = 0, queue_ms: int = 0,
+                      session_rebind: bool = True, name: str = "b"):
         port = _free_port()
         calls = self.root / f"{name}-calls.jsonl"
         state_file = self.root / f"{name}-state.json"
@@ -174,7 +185,7 @@ class DshBridgeProductionGateAndLagTests(unittest.TestCase):
             "session_id": "prod-session",
             "host_version": "0.2.2-rc.5",
             "tls_required": tls_required,
-            "session_rebind": True,
+            "session_rebind": session_rebind,
         }
         if allow_real_delivery is not None:
             cfg["allow_real_delivery"] = allow_real_delivery
@@ -187,6 +198,7 @@ class DshBridgeProductionGateAndLagTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("TRISESSION_")}
         env["FAKE_CALLS"] = str(calls)
         env["FAKE_EVENT_LAG_MS"] = str(lag_ms)
+        env["FAKE_QUEUE_MS"] = str(queue_ms)
         if env_allow is not None:
             env["TRISESSION_ALLOW_REAL_DELIVERY"] = env_allow
         proc = subprocess.Popen(
@@ -308,6 +320,46 @@ class DshBridgeProductionGateAndLagTests(unittest.TestCase):
         self.assertEqual(json.loads(err_env_noconfig.exception.read())["error"], "real_delivery_disabled")
         self.assertFalse(calls_env_noconfig.exists())
 
+        # 4) Non-production TLS (session_rebind=False, not boundedPilot) must require env var
+        port_norebind, _, calls_norebind = self._start_bridge(
+            tls_required=True, allow_real_delivery=True, env_allow=None, session_rebind=False, name="norebind",
+        )
+        req_norebind = urllib.request.Request(
+            f"https://127.0.0.1:{port_norebind}/deliver",
+            data=json.dumps(_envelope("DEL-be09-norebind", workspace=str(self.root))).encode("utf-8"),
+            method="POST",
+            headers={"Authorization": "Bearer be09-bridge-token", "Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as err_norebind:
+            urllib.request.urlopen(req_norebind, context=ctx, timeout=5)
+        self.assertEqual(err_norebind.exception.code, 403)
+        self.assertEqual(json.loads(err_norebind.exception.read())["error"], "real_delivery_disabled")
+        self.assertFalse(calls_norebind.exists())
+
+    def test_queued_readback_polls_until_durable_submitted_with_single_prompt(self):
+        port, _, calls = self._start_bridge(
+            tls_required=True, allow_real_delivery=True, env_allow=None, queue_ms=140, name="queue2sub",
+        )
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cafile=str(self.root / "bridge.crt"))
+        req = urllib.request.Request(
+            f"https://127.0.0.1:{port}/deliver",
+            data=json.dumps(_envelope("DEL-be09-queue-1", workspace=str(self.root))).encode("utf-8"),
+            method="POST",
+            headers={"Authorization": "Bearer be09-bridge-token", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            delivered = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(delivered.get("state"), "submitted", delivered)
+        self.assertEqual(delivered.get("receipt", {}).get("detail"), "durable_user_message_mapped")
+        logged = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(sum(1 for item in logged if item["kind"] == "prompt"), 1)
+        self.assertGreaterEqual(sum(1 for item in logged if item["kind"] == "state" and item.get("queueCount") == 1), 1)
+        self.assertGreaterEqual(sum(1 for item in logged if item["kind"] == "events"), 1)
+
 
 class VerifyDeliveryRecoveryTests(unittest.TestCase):
     def test_advance_recovers_unknown_dsh_dispatch_to_committed_and_resumes(self):
@@ -330,7 +382,7 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
                 "INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
                 "transport,verified,verified_at,revoked_at,generation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 ("dsh", "dsh", "dsh-desktop", "dsh-sess", "acct", str(parent), "0.2.2-rc.5",
-                 "bridge", "1", utcnow(), "", "1"),
+                 "mcp-claim", "1", utcnow(), "", "1"),
             )
         self.assertEqual(fixture.propose()["state"], "pending")
         committed = fixture.decide(fixture.card())
@@ -402,6 +454,157 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
             ).fetchall())
         self.assertEqual(rows[disp_step_id], "committed")
         self.assertEqual(rows[f"run-{task_id}-verify_delivery-dsh-r2"], "committed")
+
+    def test_verify_delivery_step_rollback_preserves_unknown_then_recovers_and_allows_claim_handback(self):
+        import sqlite3
+        fixture = start_fixture.SharedTaskStartTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        svc = fixture.service
+        parent = svc.store.db_path.parent.parent
+        svc.store.root.rename(parent / "real")
+        svc.store.root = parent / "real"
+        svc.store.db_path = svc.store.root / "hub.sqlite3"
+        dep = fixture.deployment
+        issuer = dep["trusted_issuers"]["shared-setup"]
+        issuer["fingerprint_sha256"] = hashlib.sha256(issuer["key_material"].encode()).hexdigest()
+        dep["attempt_worktree"] = {"pilot_base": "a" * 40}
+
+        fixture.draft["plan"] = {"codex": "Review", "dsh": "Implement"}
+        with svc.store.connect() as conn:
+            conn.execute(
+                "INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
+                "transport,verified,verified_at,revoked_at,generation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("dsh", "dsh", "dsh-desktop", "dsh-sess", "acct", str(parent), "0.2.2-rc.5",
+                 "mcp-claim", "1", utcnow(), "", "1"),
+            )
+        self.assertEqual(fixture.propose()["state"], "pending")
+        committed = fixture.decide(fixture.card())
+        self.assertEqual(committed["state"], "committed")
+        task_id = committed["taskId"]
+
+        codex_ws = parent / "codex-summary"
+        codex_ws.mkdir()
+        dsh_ws = parent / "dsh-wt"
+        dsh_ws.mkdir()
+        with svc.store.connect() as conn:
+            conn.execute("UPDATE bindings SET workspace=? WHERE role='codex'", (str(codex_ws),))
+            conn.execute("UPDATE bindings SET workspace=? WHERE role='dsh'", (str(dsh_ws),))
+        physical = svc._require_workspace_physical_identity(str(dsh_ws))
+        del_id = "DEL-" + digest({"dispatch": f"{task_id}/dsh/a1"})[:24]
+        attempt = {
+            "task_id": task_id, "role": "dsh", "attempt_no": "1",
+            "dispatch_id": f"{task_id}/dsh/a1", "delivery_id": del_id,
+            "target_host": "dsh-desktop", "target_session_id": "dsh-sess",
+            "target_workspace": str(dsh_ws), "binding_generation": "1",
+            "target_workspace_real": physical["realPath"],
+            "target_workspace_dev": str(physical["device"]),
+            "target_workspace_ino": str(physical["inode"]),
+            "state": "unknown", "write_state": "unknown", "worktree_json": "",
+        }
+        svc.store.record(
+            "attempt.unknown",
+            rows={
+                "attempts": attempt,
+                "branches": svc._branch_put(task_id, "dsh", status="blocked", current_attempt="1", blocker="unknown"),
+            },
+            task_id=task_id, role="dsh",
+        )
+        disp_step_id = f"run-{task_id}-dispatch-dsh"
+        disp_args = {"roles": ["dsh"], "isolated_retry": {"expected_attempt": 0, "base": "a" * 40}}
+        with svc.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            steps.ensure_tables(conn)
+            info = steps.begin(conn, step_id=disp_step_id, task_id=task_id, action="dispatch", args=disp_args)
+            steps.note_unknown(conn, step_id=disp_step_id, fingerprint=info["argsSha256"],
+                               result={"ok": False, "role": "dsh", "phase": "unknown"})
+            conn.execute("COMMIT")
+
+        receipt = {
+            "delivery_id": del_id, "dispatch_id": attempt["dispatch_id"],
+            "task_id": task_id, "attempt_no": 1, "host": "dsh-desktop",
+            "session_id": "dsh-sess", "account": "acct", "workspace": str(dsh_ws),
+        }
+        orig_finish = steps.finish
+        fail_dispatch_finish = True
+
+        def faulty_finish(conn, *, step_id, fingerprint, state, result):
+            if fail_dispatch_finish and step_id == disp_step_id:
+                raise sqlite3.OperationalError("simulated mid-commit crash on original dispatch step")
+            return orig_finish(conn, step_id=step_id, fingerprint=fingerprint, state=state, result=result)
+
+        # Simulate crash between attempt commit & dispatch step commit: ENTIRE tx must roll back!
+        with patch.object(steps, "finish", side_effect=faulty_finish), \
+             patch.object(svc.adapters, "verify", return_value={"state": "delivered", "receipt": receipt}):
+            start.advance(svc, dep)
+
+        att_after_crash = svc.attempt(task_id, "dsh", 1)
+        self.assertEqual(att_after_crash["state"], "unknown")
+        self.assertEqual(att_after_crash["delivery_id"], del_id)
+        self.assertEqual(svc.branch(task_id, "dsh")["status"], "blocked")
+        with svc.store.connect() as conn:
+            self.assertEqual(conn.execute("SELECT state FROM shared_pilot_steps WHERE step_id=?", (disp_step_id,)).fetchone()[0], "unknown")
+            self.assertEqual(conn.execute("SELECT count(*) FROM consumed_grants WHERE action='verify_delivery'").fetchone()[0], 0)
+
+        # Next advance succeeds atomically with same delivery_id & same a1, zero extra dispatch!
+        fail_dispatch_finish = False
+        with patch.object(svc.adapters, "verify", return_value={"state": "delivered", "receipt": receipt}) as verify_mock, \
+             patch.object(svc, "_shared_codex_summary_root", return_value=parent), \
+             patch.object(svc, "dispatch", return_value={"ok": True}) as codex_dispatch:
+            start.advance(svc, dep)
+        verify_mock.assert_called_once()
+        codex_dispatch.assert_called_once()
+        self.assertEqual(svc.attempt(task_id, "dsh", 1)["state"], "delivered")
+        self.assertEqual(svc.attempt(task_id, "dsh", 1)["delivery_id"], del_id)
+        self.assertEqual(svc.branch(task_id, "dsh")["status"], "running")
+        with svc.store.connect() as conn:
+            rows = dict(conn.execute("SELECT step_id,state FROM shared_pilot_steps WHERE task_id=?", (task_id,)).fetchall())
+            self.assertEqual(conn.execute("SELECT count(*) FROM consumed_grants WHERE action='verify_delivery'").fetchone()[0], 1)
+        self.assertEqual(rows[disp_step_id], "committed")
+        self.assertEqual(rows[f"run-{task_id}-verify_delivery-dsh-r2"], "committed")
+
+        # Duplicate verify step call replays cleanly without re-invoking adapters.verify
+        with patch.object(svc.adapters, "verify") as dup_verify:
+            dup = svc._execute_shared_pilot_step(
+                {"op": "shared_pilot_step", "step_id": f"run-{task_id}-verify_delivery-dsh-r2",
+                 "task_id": task_id, "action": "verify_delivery", "payload": {"role": "dsh"}},
+                dep,
+            )
+        dup_verify.assert_not_called()
+        self.assertTrue(dup["ok"])
+        self.assertEqual(dup["state"], "committed")
+
+        # Verify task recovery allows claim and handback on same dsh a1 via MCP endpoints
+        endpoint = {
+            "endpointId": "dsh",
+            "hostType": "dsh",
+            "sessionKey": "dsh",
+            "sessionId": "dsh-sess",
+            "host": "dsh-desktop",
+            "workspace": str(dsh_ws),
+            "roots": [str(dsh_ws)],
+            "account": "acct",
+        }
+        claimed = svc.claim_mcp_task(endpoint=endpoint, task_id=task_id, expected_binding_generation="1")
+        self.assertEqual(claimed["attempt"], 1)
+        self.assertEqual(claimed["state"], "claimed")
+        artifact = dsh_ws / "dsh_out.txt"
+        artifact.write_text("ok", encoding="utf-8")
+        art_sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        handback = svc.submit_mcp_result(
+            endpoint=endpoint,
+            task_id=task_id,
+            claim_receipt_id=claimed["claimReceiptId"],
+            summary="DSH a1 recovered and completed",
+            artifacts=[{"path": str(artifact), "sha256": art_sha}],
+            evidence=[{"path": str(artifact), "sha256": art_sha}],
+            assertions=[{"name": "dsh_recovered", "passed": True}],
+            expected_binding_generation="1",
+        )
+        self.assertTrue(handback["ok"], handback)
+        self.assertEqual(handback["readback"]["state"], "accepted")
+        self.assertEqual(svc.branch(task_id, "dsh")["status"], "handed_back")
+        self.assertEqual(svc.attempt(task_id, "dsh", 1)["delivery_id"], del_id)
 
 
 class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
@@ -512,8 +715,9 @@ class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
         self.assertEqual(edit_events[-1]["kind"], "worker_blocked")
 
     def test_opencode_headless_cli_worker_track_handoff_job_cleanup_and_events(self):
-        self.assertIn("opencode", coordinator.ROLES)
-        self.assertIn("opencode", desktop.CLI_PATHS)
+        self.assertEqual(coordinator.ROLES, ("antigravity", "kimicode"))
+        self.assertNotIn("opencode", desktop.CLI_PATHS)
+        self.assertIn("opencode", desktop.OPT_IN_CLI_PATHS)
 
         task = {"task_id": "T-oc", "title": "OpenCode CLI", "scope": "implement isolated backend fix"}
         branch = {"role": "opencode", "task_role": "后端实现"}
@@ -535,12 +739,16 @@ class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
             worktree = root / "attempts" / ("f" * 32)
             worktree.mkdir(parents=True)
             identity = directory_physical_identity(str(worktree))
-            cli = root / desktop.CLI_PATHS["opencode"]
+            cli = root / desktop.OPT_IN_CLI_PATHS["opencode"]
             cli.parent.mkdir(parents=True)
             cli.write_bytes(b"pinned opencode cli")
             pin = {"path": str(cli), "sha256": hashlib.sha256(cli.read_bytes()).hexdigest()}
             run = {**payload["run"], "workspace": str(worktree),
                    "workspaceIdentity": [str(identity["dev"]), str(identity["ino"])]}
+            denied = desktop.run_job("opencode", pin, root, run, threading.Event())
+            self.assertEqual(denied["outcome"], "launch_failed")
+            self.assertEqual(denied["reasonCode"], "worktree_identity")
+
             argv = desktop.command("opencode", cli, worktree, run)
             self.assertEqual(argv[:5], [str(cli), "run", "--format", "json", "--dir"])
             self.assertEqual(argv[5], str(worktree))
@@ -557,7 +765,9 @@ class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
             with patch.object(Path, "home", return_value=root), \
                  patch.object(desktop, "run_headless_process",
                               return_value=HeadlessProcessResult("exited", 0, out, b"")) as proc:
-                receipt = desktop.run_job("opencode", pin, root, run, threading.Event(), on_event=events.append)
+                receipt = desktop.run_job(
+                    "opencode", pin, root, run, threading.Event(), on_event=events.append, allow_opt_in=True,
+                )
             self.assertEqual(receipt["outcome"], "completed")
             self.assertEqual(receipt["sessionSha256"], hashlib.sha256(b"oc-headless-1").hexdigest())
             self.assertEqual(proc.call_args.args[1], worktree)

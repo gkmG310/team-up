@@ -2674,29 +2674,34 @@ class Service:
                     binding_generation=binding_generation, task_id=task_id,
                     args_sha256=record['argsSha256'],
                 )
-                try:
-                    _, (check_state_cb, consume_cb, consume_state) = self._verify_coordinator_op_grant(
-                        'verify_delivery', {'task_id': task_id, 'role': role_target}, grant,
-                    )
-                    with self._with_proof_consumer(consume_cb, state_guard=check_state_cb):
-                        result = self.verify_delivery(task_id=task_id, role=role_target, actor='codex')
-                except DomainError as exc:
-                    note = {'ok': False, 'taskId': task_id, 'action': action, 'role': role_target, 'code': exc.code}
-                    with self.store.connect() as conn:
-                        conn.execute('BEGIN IMMEDIATE')
-                        steps.note_unknown(conn, step_id=step_id, fingerprint=record['argsSha256'], result=note)
-                        conn.execute('COMMIT')
-                    return {'ok': False, 'state': 'unknown', 'stepId': step_id, 'code': exc.code, 'result': note}
-                if isinstance(result, dict) and result.get('ok') is True and result.get('state') == 'delivered':
-                    attempt_obj = result.get('attempt') if isinstance(result.get('attempt'), dict) else {}
-                    safe = {'ok': True, 'taskId': task_id, 'action': action, 'role': role_target,
-                            'deliveryState': 'delivered', 'attempt': int(attempt_obj.get('attempt_no') or 1)}
-                    dispatch_step_id = f'run-{task_id}-dispatch-{role_target}'
-                    with self.store.connect() as conn:
-                        conn.execute('BEGIN IMMEDIATE')
-                        if not consume_state['consumed']:
-                            consume_cb(conn)
-                        steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'], state='committed', result=safe)
+                tx_result: dict[str, Any] = {}
+
+                def finish_verify_in_tx(conn: sqlite3.Connection) -> None:
+                    consume_cb(conn)
+                    branch_row = conn.execute(
+                        'SELECT current_attempt,status FROM branches WHERE task_id=? AND role=?',
+                        (task_id, role_target),
+                    ).fetchone()
+                    attempt_no = int(branch_row[0] or 1) if branch_row else 1
+                    cur_attempt = conn.execute(
+                        'SELECT state,write_state,delivery_id FROM attempts '
+                        'WHERE task_id=? AND role=? AND attempt_no=?',
+                        (task_id, role_target, attempt_no),
+                    ).fetchone()
+                    if (cur_attempt and cur_attempt[0] == 'delivered'
+                            and cur_attempt[1] == 'writing' and str(cur_attempt[2] or '')):
+                        safe = {
+                            'ok': True, 'taskId': task_id, 'action': action, 'role': role_target,
+                            'deliveryState': 'delivered', 'attempt': attempt_no,
+                            'deliveryId': str(cur_attempt[2]),
+                        }
+                        steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'],
+                                     state='committed', result=safe)
+                        role_row = conn.execute(
+                            'SELECT step_id FROM shared_pilot_dispatch_roles WHERE task_id=? AND role=?',
+                            (task_id, role_target),
+                        ).fetchone()
+                        dispatch_step_id = str(role_row[0]) if role_row else f'run-{task_id}-dispatch-{role_target}'
                         disp_row = conn.execute(
                             'SELECT args_sha256,state,result_json FROM shared_pilot_steps '
                             'WHERE step_id=? AND task_id=? AND action=?',
@@ -2706,19 +2711,44 @@ class Service:
                             disp_result = json.loads(disp_row[2] or '{}')
                             if not isinstance(disp_result, dict):
                                 disp_result = {}
-                            disp_result.update(phase='delivered', wakeConfirmed=True, verifiedByStep=step_id)
+                            disp_result.update(
+                                phase='delivered', wakeConfirmed=True, verifiedByStep=step_id,
+                                deliveryId=str(cur_attempt[2]), attempt=attempt_no,
+                            )
                             steps.finish(conn, step_id=dispatch_step_id, fingerprint=disp_row[0],
                                          state='committed', result=disp_result)
+                        tx_result['committed'] = True
+                        tx_result['safe'] = safe
+                    else:
+                        delivery_state = str(cur_attempt[0]) if cur_attempt and cur_attempt[0] else 'unknown'
+                        note = {'ok': False, 'taskId': task_id, 'action': action, 'role': role_target,
+                                'deliveryState': delivery_state}
+                        steps.note_unknown(conn, step_id=step_id, fingerprint=record['argsSha256'], result=note)
+                        tx_result['committed'] = False
+                        tx_result['note'] = note
+
+                try:
+                    _, (check_state_cb, consume_cb, _consume_state) = self._verify_coordinator_op_grant(
+                        'verify_delivery', {'task_id': task_id, 'role': role_target}, grant,
+                    )
+                    with self._with_proof_consumer(finish_verify_in_tx, state_guard=check_state_cb):
+                        result = self.verify_delivery(task_id=task_id, role=role_target, actor='codex')
+                except (DomainError, sqlite3.Error) as exc:
+                    err_code = exc.code if isinstance(exc, DomainError) else 'verify_tx_failed'
+                    note = {'ok': False, 'taskId': task_id, 'action': action, 'role': role_target, 'code': err_code}
+                    with self.store.connect() as conn:
+                        conn.execute('BEGIN IMMEDIATE')
+                        steps.note_unknown(conn, step_id=step_id, fingerprint=record['argsSha256'], result=note)
                         conn.execute('COMMIT')
-                    return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
-                delivery_state = str((result or {}).get('state') or 'unknown') if isinstance(result, dict) else 'unknown'
-                note = {'ok': False, 'taskId': task_id, 'action': action, 'role': role_target,
-                        'deliveryState': delivery_state}
-                with self.store.connect() as conn:
-                    conn.execute('BEGIN IMMEDIATE')
-                    steps.note_unknown(conn, step_id=step_id, fingerprint=record['argsSha256'], result=note)
-                    conn.execute('COMMIT')
-                return {'ok': False, 'state': 'unknown', 'stepId': step_id, 'code': delivery_state, 'result': note}
+                    return {'ok': False, 'state': 'unknown', 'stepId': step_id, 'code': err_code, 'result': note}
+                if tx_result.get('committed') and isinstance(tx_result.get('safe'), dict):
+                    return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': tx_result['safe']}
+                note = tx_result.get('note') if isinstance(tx_result.get('note'), dict) else {
+                    'ok': False, 'taskId': task_id, 'action': action, 'role': role_target,
+                    'deliveryState': str((result or {}).get('state') or 'unknown') if isinstance(result, dict) else 'unknown',
+                }
+                return {'ok': False, 'state': 'unknown', 'stepId': step_id,
+                        'code': note.get('deliveryState', 'unknown'), 'result': note}
             if action in ('register_opencode', 'register_dsh'):
                 from .approval import register_connection
                 endpoint_id = 'opencode' if action == 'register_opencode' else 'dsh'
@@ -7353,7 +7383,7 @@ class Service:
         if status == task["status"]:
             return task
         row = self._task_put(task_id, status=status)
-        self._record("task.status_refreshed", rows={"tasks": row}, task_id=task_id, actor="system")
+        self._record("task.status_refreshed", rows={"tasks": row}, task_id=task_id, actor="system", consume_proof=False)
         return row
 
     @_state_locked

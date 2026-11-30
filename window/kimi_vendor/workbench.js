@@ -2440,6 +2440,27 @@
     }
 
     const blocks = [overview, hostList];
+    if (card.capabilities && typeof card.capabilities === "object") {
+      const capLabels = [
+        ["readableDiff", "可读 Diff", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.source || "unknown"}`],
+        ["approvalFocus", "High IL 审批窗聚焦", (c) => `${c.wired ? "受保护登记" : "仅手动切换"} · ${c.source || "unknown"}`],
+        ["policyChange", "改档通道", (c) => `协调器未直连 · ${c.source || "manual"}`],
+        ["reviewCommittee", "审查引擎", (c) => `${c.readOnly ? "只读" : "未知"} · ${c.source || "unknown"}`],
+        ["declarativeVerifyHooks", "声明式验证钩子", (c) => `${c.wiredToProduction ? "已接线" : "未接入生产"} · ${c.isolatedFromCoordinator ? "与协调器隔离" : ""}`],
+        ["quotaTelemetry", "配额来源", (c) => `${c.wired ? "已采集" : "未接入"} · ${c.source || "unavailable"}`],
+        ["notifySinks", "外部通知", (c) => `${c.wiredToProduction ? "已接入" : "未接入生产"}`],
+      ];
+      const capList = node("div", "", "ops-lock-list");
+      capList.append(node("strong", "运行态接线与真实来源"));
+      for (const [key, title, fmt] of capLabels) {
+        const entry = card.capabilities[key];
+        if (!entry || typeof entry !== "object") continue;
+        const item = node("div", "", "ops-lock-item");
+        item.append(node("strong", title), node("span", fmt(entry), "ops-host-reason"));
+        capList.append(item);
+      }
+      blocks.push(capList);
+    }
     if (Array.isArray(card.lockHolders) && card.lockHolders.length) {
       const lockList = node("div", "", "ops-lock-list");
       lockList.append(node("strong", `占用锁进程（${card.lockHolders.length}）`));

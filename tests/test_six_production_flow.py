@@ -298,3 +298,198 @@ class SixProductionFlowTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM task_policy_uses WHERE task_id=?", (task,)).fetchone()[0],
                              2 * len(executors))
             self.assertEqual(db.execute("SELECT sum(used) FROM final_acceptance_approvals").fetchone()[0], 1)
+
+    def test_production_publish_prepared_shared_with_two_headless_clis_and_native_opencode(self):
+        import shutil
+        import ssl
+        import subprocess
+        import tempfile
+        from scripts import six_host_shared_pilot as pilot
+        from trisession.admin_auth import AdminTokenContext
+
+        openssl = Path(r"C:\Program Files\Git\usr\bin\openssl.exe")
+        if not openssl.is_file():
+            openssl = Path(shutil.which("openssl") or "")
+        if not openssl.is_file():
+            self.skipTest("OpenSSL required to verify TLS certificate fingerprint")
+
+        with tempfile.TemporaryDirectory(prefix="prod-pub-") as tmp:
+            prog_data = Path(tmp)
+            tag = "a1b2c3d4"
+            root = prog_data / f"TeamUpR9SixProd-{tag}"
+            prep = prog_data / f"TeamUpR9SixProdPrep-{tag}"
+            for sub in (
+                root / "private" / "mcp",
+                root / "public" / "mcp",
+                root / "public" / "dsh-runtime",
+                root / "public" / "plugins" / "kimiwork",
+                root / "public" / "plugins" / "kimicode",
+                root / "public" / "plugins" / "antigravity" / "teamupagr9pilot",
+                root / "public" / "client" / "runtime",
+                root / "signer-config",
+                prep / "tls",
+            ):
+                sub.mkdir(parents=True, exist_ok=True)
+
+            subprocess.run(
+                [
+                    str(openssl),
+                    "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                    "-nodes", "-keyout", str(prep / "tls" / "dsh-bridge.key"),
+                    "-out", str(prep / "tls" / "dsh-bridge.crt"),
+                    "-days", "1", "-subj", "/CN=127.0.0.1",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            cert_bytes = (prep / "tls" / "dsh-bridge.crt").read_bytes()
+            cert_pin = hashlib.sha256(
+                ssl.PEM_cert_to_DER_cert(cert_bytes.decode("ascii"))
+            ).hexdigest()
+            (root / "private" / "dsh-bridge.crt").write_bytes(cert_bytes)
+            (root / "public" / "dsh-runtime" / "dsh-bridge.crt").write_bytes(cert_bytes)
+
+            targets = {
+                "codex": {
+                    "sessionId": "prod-codex-sess",
+                    "host": "codex-desktop",
+                    "workspace": str(pilot._CODEX_WORKSPACE),
+                    "account": "prod-acct",
+                    "hostVersion": "0.171.0-alpha.13.2",
+                },
+                "dsh": {
+                    "sessionId": "prod-dsh-sess",
+                    "host": "dsh-desktop",
+                    "workspace": str(root),
+                    "account": "prod-acct",
+                    "hostVersion": "0.2.2-rc.5",
+                },
+                "opencode": {
+                    "sessionId": "prod-opencode-sess",
+                    "host": "opencode-desktop",
+                    "workspace": str(root),
+                    "account": "prod-acct",
+                    "hostVersion": "2.4.2",
+                    "projectId": "proj-prod",
+                    "nativeDb": str(root / "native.db"),
+                },
+                "kimiwork": {
+                    "sessionId": "prod-kw-sess",
+                    "host": "kimi-work-desktop",
+                    "workspace": str(root),
+                    "account": "prod-acct",
+                    "hostVersion": pilot._VERSIONS["kimiwork"],
+                },
+                "kimicode": {
+                    "sessionId": "prod-kc-sess",
+                    "host": "kimi-code-desktop",
+                    "workspace": str(root),
+                    "account": "prod-acct",
+                    "hostVersion": pilot._VERSIONS["kimicode"],
+                },
+                "antigravity": {
+                    "sessionId": "prod-ag-sess",
+                    "host": "antigravity-desktop",
+                    "workspace": str(root),
+                    "account": "prod-acct",
+                    "hostVersion": pilot._VERSIONS["antigravity"],
+                },
+            }
+            targets_file = prep / "preflight-targets.json"
+            targets_file.write_text(json.dumps(targets), encoding="utf-8")
+            targets_sha = pilot.shared_targets_digest(targets)
+            sha = lambda role: hashlib.sha256(targets[role]["sessionId"].encode("utf-8")).hexdigest()
+
+            desktop_sid = "S-1-5-21-1000-1000-1000-1001"
+            service_sid = "S-1-5-21-1000-1000-1000-1002"
+            signer_sid = "S-1-5-21-1000-1000-1000-1003"
+            caller = AdminTokenContext(
+                desktop_sid,
+                True,
+                True,
+                "High",
+                "windows_process_token",
+                session_id=1,
+                identity_complete=True,
+                admin_group_present=True,
+                admin_group_enabled=True,
+                admin_group_deny_only=False,
+                ui_access=False,
+            )
+
+            headless_cli = {
+                "antigravity": {
+                    "path": r"C:\Users\Administrator\AppData\Local\agy\bin\agy.exe",
+                    "sha256": "1" * 64,
+                    "version": "2.35.2.0",
+                },
+                "kimicode": {
+                    "path": r"C:\Users\Administrator\.kimi-code\bin\kimi.exe",
+                    "sha256": "2" * 64,
+                    "version": "1.5.1",
+                },
+            }
+            req = {
+                "targets_file": str(targets_file),
+                "targets_sha256": targets_sha,
+                "service_sid": service_sid,
+                "signer_sid": signer_sid,
+                "desktop_sid": desktop_sid,
+                "desktop_session": 1,
+                "codex_public_key": "a" * 128,
+                "manual_public_keys": {"kimiwork": "1" * 128, "kimicode": "2" * 128, "antigravity": "3" * 128},
+                "pilot_base": "b" * 40,
+                "dsh_port": 32123,
+                "dsh_cert_sha256": cert_pin,
+                "headless_cli": headless_cli,
+            }
+
+            def _write_phase(path: Path, data: bytes, _primary: str, additional_read_sids=()):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+
+            with patch.object(pilot, "_PROGRAM_DATA", prog_data), \
+                 patch.object(pilot, "_CODEX_SESSION_SHA", sha("codex")), \
+                 patch.object(pilot, "_DSH_SESSION_SHA", sha("dsh")), \
+                 patch.object(pilot, "_read_initial_phase_input", side_effect=lambda p: Path(p).read_bytes()), \
+                 patch.object(pilot, "_write_protected_phase_temp", side_effect=_write_phase), \
+                 patch("trisession.admin_auth.get_current_windows_token_identity", return_value=caller), \
+                 patch("trisession.admin_auth.verify_protected_path", return_value=True), \
+                 patch("trisession.admin_auth._path_access_is_protected", return_value=True):
+                res = pilot.publish_prepared_shared(req, root=root)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["deploymentId"], f"DEP-SIX-PROD-{tag}")
+
+                pub_runner = json.loads((root / "public" / "headless-runner.json").read_text(encoding="utf-8"))
+                priv_runner = json.loads((root / "private" / "headless-runner.json").read_text(encoding="utf-8"))
+                self.assertEqual(set(pub_runner["cli"]), {"antigravity", "kimicode"})
+                self.assertEqual(
+                    hashlib.sha256(pub_runner["credential"].encode("ascii")).hexdigest(),
+                    priv_runner["credentialSha256"],
+                )
+
+                opencode_cfg = json.loads((root / "public" / "opencode-config.json").read_text(encoding="utf-8"))
+                self.assertTrue(opencode_cfg["plugins"][0]["options"]["sessionRebind"])
+
+                dsh_cfg = json.loads((root / "public" / "dsh-shared-config.json").read_text(encoding="utf-8"))
+                self.assertTrue(dsh_cfg["bridge"]["tls_required"])
+                self.assertTrue(dsh_cfg["bridge"]["allow_real_delivery"])
+                self.assertTrue(dsh_cfg["bridge"]["session_rebind"])
+
+                bad_with_oc = {
+                    **req,
+                    "headless_cli": {
+                        **headless_cli,
+                        "opencode": {
+                            "path": r"C:\Users\Administrator\.opencode\bin\opencode.exe",
+                            "sha256": "3" * 64,
+                            "version": "2.4.2",
+                        },
+                    },
+                }
+                with self.assertRaisesRegex(ValueError, "invalid pinned desktop CLI definitions"):
+                    pilot.publish_prepared_shared(bad_with_oc, root=root)
+
+                bad_missing_kc = {**req, "headless_cli": {"antigravity": headless_cli["antigravity"]}}
+                with self.assertRaisesRegex(ValueError, "invalid pinned desktop CLI definitions"):
+                    pilot.publish_prepared_shared(bad_missing_kc, root=root)

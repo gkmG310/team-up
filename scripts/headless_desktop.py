@@ -26,6 +26,8 @@ from trisession.headless_job import run_headless_process
 CLI_PATHS = {
     "antigravity": "AppData/Local/agy/bin/agy.exe",
     "kimicode": ".kimi-code/bin/kimi.exe",
+}
+OPT_IN_CLI_PATHS = {
     "opencode": ".opencode/bin/opencode.exe",
 }
 
@@ -153,12 +155,14 @@ def _emit_desktop_event(on_event, *, task_id: str, role: str, kind: str, text: s
         pass
 
 
-def run_job(role, pin, root, run, stop, on_event=None):
+def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = False):
     stdout, stderr, code, native_id = b"", b"", 0, None
     reason, win_error = "worktree_identity", None
     task_id = str((run or {}).get("taskId") or "") if isinstance(run, dict) else ""
+    active_paths = {**CLI_PATHS, **OPT_IN_CLI_PATHS} if allow_opt_in else CLI_PATHS
+    active_roles = set(ROLES) | (set(OPT_IN_CLI_PATHS) if allow_opt_in else set())
     try:
-        if role not in ROLES or role not in CLI_PATHS:
+        if role not in active_roles or role not in active_paths:
             raise ValueError("unsupported headless role")
         workspace = Path(run["workspace"])
         if (workspace.parent != root / "attempts" or not re.fullmatch(r"[a-f0-9]{32}", workspace.name)
@@ -175,7 +179,7 @@ def run_job(role, pin, root, run, stop, on_event=None):
             raise ValueError("worktree identity unavailable")
         reason = "cli_pin"
         cli = Path(pin["path"])
-        if (cli != Path.home() / CLI_PATHS[role] or cli.resolve(strict=True) != cli
+        if (cli != Path.home() / active_paths[role] or cli.resolve(strict=True) != cli
                 or not cli.is_file()
                 or hashlib.sha256(cli.read_bytes()).hexdigest() != pin["sha256"]):
             raise ValueError("desktop CLI pin does not match")

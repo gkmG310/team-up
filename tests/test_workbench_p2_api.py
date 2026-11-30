@@ -779,6 +779,158 @@ class WorkbenchP2ApiTests(unittest.TestCase):
         self.assertEqual(ops_card["overallStatus"], "healthy")
         self.assertIn("6/6", approval_window.format_ops_summary_line(ops_card))
 
+    def test_browser_cannot_impersonate_member_and_projects_real_coordinator_receipts(self):
+        current_snapshot = {
+            "contractVersion": "2.2.0",
+            "projectId": "proj-default",
+            "task": {"id": "TASK-AABB1234", "title": "Receipts"},
+            "approvalPolicy": "auto",
+            "agents": [{"id": "dsh", "activity": {"state": "queued"}, "assignment": {"currentAttemptId": "ATT-00000001"}, "receipts": []}],
+        }
+        window = load_window()
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        state = window.WindowState("", "secret", "", 0, snapshot_reader=lambda: current_snapshot)
+        stop_event = threading.Event()
+        self.addCleanup(stop_event.set)
+        handler = window.make_handler(
+            state, False, shared=True, draft_call=Mock(),
+            deployment_id="DEP-SIX-PROD-test", workbench_db_path=Path(tmpdir.name) / "wb.sqlite3",
+            stop_event=stop_event,
+        )
+        server = window.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        port = server.server_port
+        origin = f"http://127.0.0.1:{port}"
+        post_headers = {"Origin": origin, "Content-Type": "application/json"}
+        get_headers = {"Origin": origin}
+
+        # Browser must NEVER impersonate execution roles or fake worker_claimed / worker_handback events
+        for spoof in (
+            {"body": "fake claim", "sender_role": "dsh", "kind": "worker_claimed"},
+            {"body": "fake handback", "senderRole": "opencode", "kind": "worker_handback"},
+            {"body": "fake codex", "sender_role": "codex"},
+            {"body": "fake summary", "sender_role": "user", "kind": "lead_summary"},
+        ):
+            status, body, _ = self._req(port, "POST", "/api/tasks/TASK-AABB1234/messages", body=spoof, headers=post_headers)
+            self.assertEqual(status, 403, (spoof, body))
+            self.assertEqual(json.loads(body)["code"], "browser_impersonation_denied")
+
+        # Valid user followup succeeds strictly as user / user_followup
+        status, body, _ = self._req(port, "POST", "/api/tasks/TASK-AABB1234/messages", body={"body": "请核对边界"}, headers=post_headers)
+        self.assertEqual(status, 201)
+        self.assertEqual(json.loads(body)["event"]["senderRole"], "user")
+        self.assertEqual(json.loads(body)["event"]["kind"], "user_followup")
+
+        # Update protected snapshot receipts -> /api/events projects claimed/handback & deduplicates
+        current_snapshot["agents"][0]["receipts"].append({
+            "kind": "claimed", "attemptId": "ATT-00000001", "publicRef": "CLM-11112222",
+        })
+        current_snapshot["agents"][0]["receipts"].append({
+            "kind": "returned", "attemptId": "ATT-00000001", "publicRef": "RCP-33334444",
+        })
+        status, ev_body, _ = self._req(port, "GET", "/api/events?since=0&task_id=TASK-AABB1234", headers=get_headers)
+        self.assertEqual(status, 200)
+        events = json.loads(ev_body)["events"]
+        projected = [e for e in events if e["kind"] in ("worker_claimed", "worker_handback")]
+        self.assertEqual([(e["senderRole"], e["kind"]) for e in projected], [("dsh", "worker_claimed"), ("dsh", "worker_handback")])
+        self.assertTrue(all(e["meta"]["source"] == "protected_coordinator_snapshot" for e in projected))
+
+        # Repeated poll deduplicates deterministically
+        status, ev_body2, _ = self._req(port, "GET", "/api/events?since=0&task_id=TASK-AABB1234", headers=get_headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(json.loads(ev_body2)["events"]), len(events))
+
+    def test_production_default_wiring_capabilities_and_protected_approval_reg(self):
+        snapshot = {
+            "contractVersion": "2.2.0",
+            "projectId": "proj-default",
+            "task": {"id": "TASK-AABB1234", "title": "Prod Wiring"},
+            "approvalPolicy": "auto",
+            "source": {"snapshotId": "SNAPSHOT-PROD0001"},
+            "bindingSessions": [{"id": "codex", "state": "verified"}],
+            "agents": [{"id": "codex", "activity": {"state": "executing"}}],
+        }
+        window = load_window()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "public"
+            cfg_dir.mkdir(parents=True)
+            state = window.SharedWindowState(lambda: snapshot)
+            state._value = (snapshot, False, "01:00:00")
+            stop_event = threading.Event()
+            self.addCleanup(stop_event.set)
+            handler = window.make_handler(
+                state,
+                False,
+                shared=True,
+                draft_call=Mock(),
+                deployment_id="DEP-SIX-PROD-test",
+                shared_config_dir=cfg_dir,
+                workbench_db_path=Path(tmp) / "wb.sqlite3",
+                stop_event=stop_event,
+            )
+            server = window.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            server.daemon_threads = True
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join, 3)
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            port = server.server_port
+            origin = f"http://127.0.0.1:{port}"
+            get_headers = {"Origin": origin}
+            post_headers = {"Origin": origin, "Content-Type": "application/json"}
+
+            # Truthful unwired production capability surface
+            st, body, _ = self._req(port, "GET", "/api/ops/status", headers=get_headers)
+            self.assertEqual(st, 200)
+            caps = json.loads(body)["capabilities"]
+            self.assertFalse(caps["readableDiff"]["wired"])
+            self.assertEqual(caps["readableDiff"]["source"], "unwired_medium_il_readonly")
+            self.assertFalse(caps["approvalFocus"]["wired"])
+            self.assertEqual(caps["approvalFocus"]["source"], "manual_switch_only")
+            self.assertFalse(caps["policyChange"]["wiredToCoordinator"])
+            self.assertEqual(caps["reviewCommittee"]["source"], "snapshot_state_rules")
+            self.assertFalse(caps["declarativeVerifyHooks"]["wiredToProduction"])
+            self.assertTrue(caps["declarativeVerifyHooks"]["isolatedFromCoordinator"])
+            self.assertEqual(caps["quotaTelemetry"]["source"], "unavailable")
+            self.assertFalse(caps["notifySinks"]["wiredToProduction"])
+
+            self.assertEqual(self._req(port, "GET", "/api/diff?task_ref=TASK-AABB1234&role=dsh&mode=readable", headers=get_headers)[0], 404)
+            st, pol_body, _ = self._req(port, "POST", "/api/policy/request", body={"policy": "strict"}, headers=post_headers)
+            self.assertEqual(st, 202)
+            self.assertFalse(json.loads(pol_body)["applied"])
+            self.assertEqual(json.loads(pol_body)["source"], "local_preview_manual_high_il_only")
+
+            st, rev_body, _ = self._req(port, "POST", "/api/reviews/run", body={"mode": "committee"}, headers=post_headers)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(rev_body)["reviewSource"], "snapshot_state_rules")
+            self.assertEqual(self._req(port, "POST", "/api/drafts/approve", body={}, headers=post_headers)[0], 404)
+
+            # Protected approval-window.json becomes active for focus & capabilities
+            reg_path = cfg_dir / "approval-window.json"
+            reg = approval_window.build_window_registration(
+                pid=4321, hwnd=9988, creation_time=133700000000000001,
+                executable_path=r"C:\ProgramData\TeamUp\runtime\python.exe", registration_path=reg_path,
+            )
+            approval_window.write_window_registration(reg, reg_path)
+            with patch.object(window, "verify_protected_path", return_value=True), \
+                 patch.object(policy_bridge, "focus_high_il_window", return_value={"ok": True, "hwnd": 9988, "pid": 4321}) as focused:
+                st, ops2, _ = self._req(port, "GET", "/api/ops/status", headers=get_headers)
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(ops2)["capabilities"]["approvalFocus"]["source"], "protected_registration")
+                st, foc_body, _ = self._req(port, "POST", "/api/approval/focus", body={}, headers=post_headers)
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(foc_body)["ok"])
+                focused.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

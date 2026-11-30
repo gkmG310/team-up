@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Zero-CLI self-service operations wrapper for Team up six-host Windows production deployments.
 .DESCRIPTION
@@ -15,6 +15,10 @@ param(
     [string]$Bundle = '',
 
     [string]$RuntimeArchive = 'C:\ProgramData\TeamUpR9Pilot-7e8d3a41\runtime.zip',
+
+    [string]$ManifestSha256 = '',
+
+    [string]$LauncherSha256 = '',
 
     [string]$Root = '',
 
@@ -95,6 +99,14 @@ function Invoke-SingleUacElevation {
     if ($RuntimeArchive) {
         $argList.Add('-RuntimeArchive')
         $argList.Add((ConvertTo-Win32Arg $RuntimeArchive))
+    }
+    if ($ManifestSha256) {
+        $argList.Add('-ManifestSha256')
+        $argList.Add((ConvertTo-Win32Arg $ManifestSha256))
+    }
+    if ($LauncherSha256) {
+        $argList.Add('-LauncherSha256')
+        $argList.Add((ConvertTo-Win32Arg $LauncherSha256))
     }
     if ($Root) {
         $argList.Add('-Root')
@@ -440,15 +452,72 @@ function Invoke-TeamUpRetire {
         throw 'Refusing to retire a reparse point.'
     }
 
+    $packageDir = Join-Path $rootFull 'package'
+    $packageRuntimeDir = Join-Path $packageDir 'runtime'
+    $pythonExe = Join-Path $packageRuntimeDir 'python.exe'
+    $pilotHelper = Join-Path $packageDir 'scripts\six_host_shared_pilot.py'
+    $privateDir = Join-Path $rootFull 'private'
+    $privateDeployment = Join-Path $privateDir 'deployment.json'
+    $publicDir = Join-Path $rootFull 'public'
+    $serviceControl = Join-Path $publicDir 'client\scripts\TeamUpServiceControl.ps1'
+    foreach ($reqDir in @($packageDir, $packageRuntimeDir, $privateDir, $publicDir)) {
+        Assert-NotReparsePoint -Path $reqDir -Label $reqDir
+        if (-not (Test-Path -LiteralPath $reqDir -PathType Container)) {
+            throw ('Protected deployment directory missing; refusing unsafe retire: ' + $reqDir)
+        }
+    }
+    foreach ($reqFile in @($privateDeployment, $pythonExe, $pilotHelper, $serviceControl)) {
+        Assert-NotReparsePoint -Path $reqFile -Label $reqFile
+        if (-not (Test-Path -LiteralPath $reqFile -PathType Leaf)) {
+            throw ('Protected deployment file missing; refusing unsafe retire: ' + $reqFile)
+        }
+    }
+
+    # Verify SCM service ownership & scheduled task registration belong to this exact deployment root before stopping/deleting.
+    $scmUnits = @(
+        @{ Name='TeamUpCoordinator'; Package='package'; Worker='coordinator'; Account='teamup_coord' },
+        @{ Name='TeamUpSigner'; Package='signer-package'; Worker='signer'; Account='teamup_signer' }
+    )
+    $existingServices = @()
+    foreach ($unit in $scmUnits) {
+        $svc = Get-Service -Name $unit.Name -ErrorAction SilentlyContinue
+        if ($svc) {
+            $svc.Dispose()
+            $regPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $unit.Name
+            $registered = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+            $pkgPath = Join-Path $rootFull $unit.Package
+            $expectedImage = '"' + (Join-Path $pkgPath 'runtime\python.exe') + '" -I -S -B "' +
+                (Join-Path $pkgPath 'scripts\shared_service.py') + '" ' + $unit.Worker + ' --root "' + $rootFull + '"'
+            $expectedAccounts = @(('.\' + $unit.Account), ($env:COMPUTERNAME + '\' + $unit.Account))
+            if ($registered.ImagePath -cne $expectedImage -or $expectedAccounts -notcontains $registered.ObjectName) {
+                throw ('SCM registration does not match protected deployment root for ' + $unit.Name)
+            }
+            $existingServices += $unit.Name
+        }
+    }
+    $scheduler = New-Object -ComObject 'Schedule.Service'
+    $scheduler.Connect()
+    $taskFolder = $scheduler.GetFolder('\')
+    $approvalTask = $taskFolder.GetTasks(1) | Where-Object { $_.Name -eq 'TeamUpApproval' }
+    if ($approvalTask) {
+        $actionArgs = ''
+        foreach ($act in @($approvalTask.Definition.Actions)) {
+            if ($act.Arguments) { $actionArgs += (' ' + [string]$act.Arguments) }
+        }
+        $expectedConfigArg = '--config-dir "' + $publicDir + '"'
+        if ($actionArgs.IndexOf($expectedConfigArg, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            throw 'TeamUpApproval task does not match protected deployment root.'
+        }
+    }
+
     # Phase 1: stop_plugin_components
-    $bridgeRuntimeDir = Join-Path $rootFull 'public\dsh-runtime'
+    $bridgeRuntimeDir = Join-Path $publicDir 'dsh-runtime'
     $bridgeStopSignal = Join-Path $bridgeRuntimeDir 'stop'
-    Assert-NotReparsePoint -Path (Join-Path $rootFull 'public') -Label 'public'
     Assert-NotReparsePoint -Path $bridgeRuntimeDir -Label 'public\dsh-runtime'
     Assert-NotReparsePoint -Path $bridgeStopSignal -Label 'public\dsh-runtime\stop'
     if (Test-Path -LiteralPath $bridgeRuntimeDir -PathType Container) {
         if (-not (Test-Path -LiteralPath $bridgeStopSignal)) {
-            try { [IO.File]::WriteAllText($bridgeStopSignal, '') } catch { }
+            [IO.File]::WriteAllText($bridgeStopSignal, '')
         }
     }
     $locks = @(Get-TeamUpLockHolders -DeploymentRoot $rootFull)
@@ -456,82 +525,70 @@ function Invoke-TeamUpRetire {
         if ($holder.ProcessId -eq $PID) { continue }
         $proc = Get-Process -Id $holder.ProcessId -ErrorAction SilentlyContinue
         if ($proc -and $SystemExcludedNames -notcontains ($proc.ProcessName + '.exe').ToLowerInvariant()) {
-            try {
-                Stop-Process -Id $proc.Id -ErrorAction Stop
-                $null = $proc.WaitForExit(5000)
-            } catch { Write-Warning ('Plugin component stop warning for PID ' + $proc.Id + ': ' + $_.Exception.Message) }
-        }
-    }
-
-    # Phase 2: stop_services
-    $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
-    $serviceControl = Join-Path $ScriptDir 'TeamUpServiceControl.ps1'
-    foreach ($svcName in @('TeamUpSigner', 'TeamUpCoordinator')) {
-        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-        if ($svc) {
-            try {
-                if ($svc.Status -ne 'Stopped') {
-                    & $sc stop $svcName | Out-Null
-                    $svc.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(45))
-                }
-                & $sc delete $svcName | Out-Null
-            } catch {
-                if (Test-Path -LiteralPath $serviceControl -PathType Leaf) {
-                    Write-Warning ('SCM stop/delete requires review for ' + $svcName + ': ' + $_.Exception.Message)
-                } else {
-                    throw
-                }
-            } finally {
-                $svc.Dispose()
+            Stop-Process -Id $proc.Id -ErrorAction Stop
+            if (-not $proc.WaitForExit(5000)) {
+                throw ('Plugin component did not exit cleanly for PID ' + $proc.Id)
             }
         }
     }
-    try {
-        $scheduler = New-Object -ComObject 'Schedule.Service'
-        $scheduler.Connect()
-        $folder = $scheduler.GetFolder('\')
-        $existingTask = $folder.GetTasks(1) | Where-Object { $_.Name -eq 'TeamUpApproval' }
-        if ($existingTask) {
-            $folder.DeleteTask('TeamUpApproval', 0)
+
+    # Phase 2: stop_services via verified TeamUpServiceControl (CleanStop enforced; fail closed)
+    if ($existingServices.Count -gt 0) {
+        & $serviceControl -Action Stop -Root $rootFull
+        if ($LASTEXITCODE -ne 0) {
+            throw ('TeamUpServiceControl Stop failed with exit code ' + $LASTEXITCODE)
         }
-    } catch {
-        Write-Warning ('Scheduled task cleanup requires review: ' + $_.Exception.Message)
     }
 
-    # Phase 3: stop_child_pids
+    # Phase 3: stop_child_pids & confirm zero remaining deployment lock holders
     $remainingLocks = @(Get-TeamUpLockHolders -DeploymentRoot $rootFull)
-    foreach ($holder in ($remainingLocks | Where-Object { $_.Phase -eq 'stop_child_pids' })) {
-        if ($holder.ProcessId -eq $PID) { continue }
+    foreach ($holder in ($remainingLocks | Where-Object { $_.ProcessId -ne $PID })) {
         $proc = Get-Process -Id $holder.ProcessId -ErrorAction SilentlyContinue
         if ($proc -and $SystemExcludedNames -notcontains ($proc.ProcessName + '.exe').ToLowerInvariant()) {
-            try {
-                Stop-Process -Id $proc.Id -Force -ErrorAction Stop
-                $null = $proc.WaitForExit(5000)
-            } catch { Write-Warning ('Child PID stop warning for PID ' + $proc.Id + ': ' + $_.Exception.Message) }
+            Stop-Process -Id $proc.Id -Force -ErrorAction Stop
+            if (-not $proc.WaitForExit(5000)) {
+                throw ('Child/lock-holder PID did not exit before closeout-seal: ' + $proc.Id)
+            }
+        }
+    }
+    $postStopLocks = @(Get-TeamUpLockHolders -DeploymentRoot $rootFull | Where-Object { $_.ProcessId -ne $PID })
+    if ($postStopLocks.Count -gt 0) {
+        throw ('Deployment still has active lock holders after stop phases: ' + (($postStopLocks | ForEach-Object { $_.ProcessId }) -join ','))
+    }
+
+    # Phase 4: seal_worktrees — require explicit JSON ok=true AND state.writeAccessRevoked=true
+    $sealRaw = (& $pythonExe -I -S -B $pilotHelper closeout-seal --config-dir $privateDir | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw ('Protected worktree closeout-seal failed with exit code ' + $LASTEXITCODE)
+    }
+    $sealObj = $sealRaw | ConvertFrom-Json
+    if ($null -eq $sealObj -or $sealObj.ok -ne $true -or
+        $null -eq $sealObj.state -or $sealObj.state.writeAccessRevoked -ne $true) {
+        throw 'Protected closeout-seal did not confirm writeAccessRevoked=true; aborting retire.'
+    }
+
+    # Phase 5: clean SCM/task/local-account registrations only after writeAccessRevoked=true, then archive root
+    $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
+    foreach ($svcName in @('TeamUpSigner', 'TeamUpCoordinator')) {
+        $svcCheck = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+        if ($svcCheck) {
+            $svcCheck.Dispose()
+            & $sc delete $svcName | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw ('Failed to delete SCM service ' + $svcName + ' (exit ' + $LASTEXITCODE + ')')
+            }
+        }
+    }
+    if ($approvalTask) {
+        $taskFolder.DeleteTask('TeamUpApproval', 0)
+    }
+    foreach ($acct in @('teamup_coord', 'teamup_signer')) {
+        $localAcct = Get-LocalUser -Name $acct -ErrorAction SilentlyContinue
+        if ($localAcct) {
+            Remove-LocalUser -Name $acct -ErrorAction Stop
         }
     }
 
-    # Phase 4: seal_worktrees
-    $packageDir = Join-Path $rootFull 'package'
-    $packageRuntimeDir = Join-Path $packageDir 'runtime'
-    $pythonExe = Join-Path $packageRuntimeDir 'python.exe'
-    $pilotHelper = Join-Path $packageDir 'scripts\six_host_shared_pilot.py'
-    $privateDir = Join-Path $rootFull 'private'
-    Assert-NotReparsePoint -Path $packageDir -Label 'package'
-    Assert-NotReparsePoint -Path $packageRuntimeDir -Label 'package\runtime'
-    Assert-NotReparsePoint -Path $pythonExe -Label 'package\runtime\python.exe'
-    Assert-NotReparsePoint -Path $pilotHelper -Label 'package\scripts\six_host_shared_pilot.py'
-    Assert-NotReparsePoint -Path $privateDir -Label 'private'
-    if ((Test-Path -LiteralPath $pythonExe -PathType Leaf) -and
-        (Test-Path -LiteralPath $pilotHelper -PathType Leaf) -and
-        (Test-Path -LiteralPath $privateDir -PathType Container)) {
-        & $pythonExe -I -S -B $pilotHelper closeout-seal --config-dir $privateDir | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw ('Protected worktree closeout-seal failed with exit code ' + $LASTEXITCODE)
-        }
-    }
-
-    # Phase 5: rename_to_retired
     $retiredName = (Split-Path -Leaf $rootFull) + '-retired'
     $retiredPath = Join-Path $ProgramData $retiredName
     if (Test-Path -LiteralPath $retiredPath) {
@@ -544,7 +601,16 @@ function Invoke-TeamUpRetire {
 }
 
 function Test-TeamUpInstallPrerequisites {
-    param([string]$BundlePath, [string]$RuntimeArchivePath)
+    param(
+        [string]$BundlePath,
+        [string]$RuntimeArchivePath,
+        [string]$ExpectedManifestSha256,
+        [string]$ExpectedLauncherSha256
+    )
+    if ($ExpectedManifestSha256 -cnotmatch '^[A-Fa-f0-9]{64}$' -or
+        $ExpectedLauncherSha256 -cnotmatch '^[A-Fa-f0-9]{64}$') {
+        throw 'External -ManifestSha256 and -LauncherSha256 pins are required.'
+    }
     if (-not $BundlePath -or -not (Test-Path -LiteralPath $BundlePath -PathType Container)) {
         throw 'Valid -Bundle directory is required for Install/Upgrade.'
     }
@@ -554,23 +620,32 @@ function Test-TeamUpInstallPrerequisites {
         throw ('Bundle manifest.json not found in ' + $BundlePath)
     }
     Assert-NotReparsePoint -Path $manifestPath -Label 'manifest.json'
-    $manifestHash = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash
-    $manifestObj = [IO.File]::ReadAllText($manifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
     $launcher = Join-Path $BundlePath 'Start-SixHostSharedPilot.ps1'
     if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
-        $launcher = Join-Path $ScriptDir 'Start-SixHostSharedPilot.ps1'
-    }
-    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
-        throw 'Start-SixHostSharedPilot.ps1 not found in bundle or scripts directory.'
+        throw ('Pinned Start-SixHostSharedPilot.ps1 not found in bundle: ' + $BundlePath)
     }
     Assert-NotReparsePoint -Path $launcher -Label 'Start-SixHostSharedPilot.ps1'
     if (-not $RuntimeArchivePath -or -not (Test-Path -LiteralPath $RuntimeArchivePath -PathType Leaf)) {
         throw ('Runtime archive not found: ' + $RuntimeArchivePath)
     }
     Assert-NotReparsePoint -Path $RuntimeArchivePath -Label 'RuntimeArchive'
+
+    $manifestHash = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($manifestHash -cne $ExpectedManifestSha256.ToUpperInvariant()) {
+        throw 'Manifest pin does not match external -ManifestSha256.'
+    }
+    $launcherHash = (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($launcherHash -cne $ExpectedLauncherSha256.ToUpperInvariant()) {
+        throw 'Launcher pin does not match external -LauncherSha256.'
+    }
+    $manifestObj = [IO.File]::ReadAllText($manifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($manifestObj.production -ne $true -or [string]$manifestObj.tag -cnotmatch '^[a-f0-9]{8}$') {
+        throw 'Production manifest must set production=true and an 8-hex lowercase tag.'
+    }
     return [pscustomobject]@{
         ManifestPath = $manifestPath
         ManifestHash = $manifestHash
+        LauncherHash = $launcherHash
         ManifestObj  = $manifestObj
         Launcher     = $launcher
     }
@@ -580,20 +655,27 @@ function Invoke-TeamUpInstall {
     param(
         [string]$RequestedTag,
         [string]$BundlePath,
+        [string]$ExpectedManifestSha256,
+        [string]$ExpectedLauncherSha256,
         [string[]]$ExcludeTags = @()
     )
     if (-not (Test-IsAdministrator)) {
         throw 'Install requires Administrator (High IL) privilege.'
     }
-    $prereq = Test-TeamUpInstallPrerequisites -BundlePath $BundlePath -RuntimeArchivePath $RuntimeArchive
-    $resolvedTag = if ($RequestedTag) {
-        New-UniquePilotTag -PreferredTag $RequestedTag -ExcludeTags $ExcludeTags
-    } elseif ($prereq.ManifestObj.tag) {
-        New-UniquePilotTag -PreferredTag ([string]$prereq.ManifestObj.tag) -ExcludeTags $ExcludeTags
-    } else {
-        New-UniquePilotTag -ExcludeTags $ExcludeTags
+    $prereq = Test-TeamUpInstallPrerequisites -BundlePath $BundlePath -RuntimeArchivePath $RuntimeArchive `
+        -ExpectedManifestSha256 $ExpectedManifestSha256 -ExpectedLauncherSha256 $ExpectedLauncherSha256
+    $manifestTag = ([string]$prereq.ManifestObj.tag).Trim().ToLowerInvariant()
+    if ($RequestedTag -and $RequestedTag.Trim().ToLowerInvariant() -cne $manifestTag) {
+        throw 'Requested -Tag does not match pinned manifest tag.'
     }
-    & $prereq.Launcher -Tag $resolvedTag -Bundle $BundlePath -ManifestSha256 $prereq.ManifestHash -RuntimeArchive $RuntimeArchive -InstallProduction
+    if ($ExcludeTags -contains $manifestTag) {
+        throw ('Pinned manifest tag ' + $manifestTag + ' collides with retired deployment; provide a fresh bundle.')
+    }
+    $allocated = New-UniquePilotTag -PreferredTag $manifestTag -ExcludeTags $ExcludeTags
+    if ($allocated -cne $manifestTag) {
+        throw ('Pinned manifest tag ' + $manifestTag + ' is already in use; supply a fresh candidate bundle.')
+    }
+    & $prereq.Launcher -Tag $manifestTag -Bundle $BundlePath -ManifestSha256 $prereq.ManifestHash -RuntimeArchive $RuntimeArchive -InstallProduction
     if ($LASTEXITCODE -ne 0) {
         throw ('Start-SixHostSharedPilot.ps1 failed with exit code ' + $LASTEXITCODE)
     }
@@ -642,6 +724,11 @@ function Invoke-TeamUpHeal {
     Write-Output ('Healed production deployment: ' + $DeploymentRoot)
 }
 
+if ($Action -in @('Install', 'Upgrade')) {
+    $null = Test-TeamUpInstallPrerequisites -BundlePath $Bundle -RuntimeArchivePath $RuntimeArchive `
+        -ExpectedManifestSha256 $ManifestSha256 -ExpectedLauncherSha256 $LauncherSha256
+}
+
 $adminRequiredActions = @('Install', 'Upgrade', 'Retire', 'Heal')
 if (($adminRequiredActions -contains $Action) -and -not (Test-IsAdministrator)) {
     Invoke-SingleUacElevation
@@ -682,26 +769,32 @@ switch ($Action) {
         if ($activeRoot) {
             throw ('Active production deployment already exists at ' + $activeRoot + '. Use -Action Upgrade or Retire first.')
         }
-        Invoke-TeamUpInstall -RequestedTag $Tag -BundlePath $Bundle
+        Invoke-TeamUpInstall -RequestedTag $Tag -BundlePath $Bundle `
+            -ExpectedManifestSha256 $ManifestSha256 -ExpectedLauncherSha256 $LauncherSha256
     }
     'Upgrade' {
-        $prereq = Test-TeamUpInstallPrerequisites -BundlePath $Bundle -RuntimeArchivePath $RuntimeArchive
+        $prereq = Test-TeamUpInstallPrerequisites -BundlePath $Bundle -RuntimeArchivePath $RuntimeArchive `
+            -ExpectedManifestSha256 $ManifestSha256 -ExpectedLauncherSha256 $LauncherSha256
         $retiredTag = ''
         if ($activeRoot -and ((Split-Path -Leaf $activeRoot) -match '-([a-fA-F0-9]{8})$')) {
             $retiredTag = $Matches[1].ToLowerInvariant()
         }
-        $exclude = if ($retiredTag) { @($retiredTag) } else { @() }
-        $preferredNextTag = ''
-        if ($Tag -and $Tag.Trim().ToLowerInvariant() -ne $retiredTag) {
-            $preferredNextTag = $Tag
-        } elseif ($prereq.ManifestObj.tag -and ([string]$prereq.ManifestObj.tag).Trim().ToLowerInvariant() -ne $retiredTag) {
-            $preferredNextTag = [string]$prereq.ManifestObj.tag
+        $manifestTag = ([string]$prereq.ManifestObj.tag).Trim().ToLowerInvariant()
+        if ($Tag -and $Tag.Trim().ToLowerInvariant() -cne $manifestTag) {
+            throw 'Requested -Tag does not match pinned manifest tag.'
         }
-        $nextTag = New-UniquePilotTag -PreferredTag $preferredNextTag -ExcludeTags $exclude
+        if ($retiredTag -and $manifestTag -ceq $retiredTag) {
+            throw ('Upgrade requires a bundle with a fresh manifest tag different from ' + $retiredTag)
+        }
+        $exclude = if ($retiredTag) { @($retiredTag) } else { @() }
+        if ((New-UniquePilotTag -PreferredTag $manifestTag -ExcludeTags $exclude) -cne $manifestTag) {
+            throw ('Pinned manifest tag ' + $manifestTag + ' is already in use; supply a fresh candidate bundle.')
+        }
         if ($activeRoot) {
             Invoke-TeamUpRetire -DeploymentRoot $activeRoot
         }
-        Invoke-TeamUpInstall -RequestedTag $nextTag -BundlePath $Bundle -ExcludeTags $exclude
+        Invoke-TeamUpInstall -RequestedTag $manifestTag -BundlePath $Bundle `
+            -ExpectedManifestSha256 $ManifestSha256 -ExpectedLauncherSha256 $LauncherSha256 -ExcludeTags $exclude
     }
     'Heal' {
         Invoke-TeamUpHeal -DeploymentRoot $activeRoot

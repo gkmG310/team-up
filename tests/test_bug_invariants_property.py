@@ -1402,6 +1402,7 @@ function httpsPost(port, cert, path, bodyObj) {
     tls_cert_file: root + '/bridge.crt',
     tls_key_file: root + '/bridge.key',
     allow_real_delivery: true,
+    session_rebind: true,
     readback_retry_ms: 1500,
     readback_poll_ms: 40,
   });
@@ -1476,7 +1477,50 @@ function httpsPost(port, cert, path, bodyObj) {
   }
   checkEqual(promptCalls2, 0);
   if (cleanup2) await cleanup2();
-  console.log(JSON.stringify({ ok: true, lagTrials: lags.length, denyTrials: 4, assertionsExecuted: nodeAssertions }));
+
+  // Part 3: Non-production TLS (tls_required=true, allow_real_delivery=true, session_rebind=false, no env var) fails closed 403.
+  delete process.env.TRISESSION_ALLOW_REAL_DELIVERY;
+  const port3 = await freePort();
+  let promptCalls3 = 0;
+  let cleanup3 = null;
+  const ctx3 = {
+    effect(fn) { cleanup3 = fn(); },
+    sessionController: {
+      async state(req) { return { cursor: 1, active: true, running: false, queue: [], sessionId: req.sessionId }; },
+      async events() { return { records: [], hasMore: false, cursor: 1 }; },
+      async prompt() { promptCalls3 += 1; return { accepted: true }; },
+    },
+  };
+  apply(ctx3, {
+    port: port3,
+    token_file: root + '/bridge.token',
+    state_file: root + '/state3.json',
+    host: 'dsh-desktop',
+    account: 'pbt',
+    workspace: root,
+    session_id: 'pbt-sess',
+    tls_required: true,
+    tls_cert_file: root + '/bridge.crt',
+    tls_key_file: root + '/bridge.key',
+    allow_real_delivery: true,
+    session_rebind: false,
+  });
+  await new Promise((r) => setTimeout(r, 100));
+  const res3 = await httpsPost(port3, cert, '/deliver', {
+    host: 'dsh-desktop',
+    account: 'pbt',
+    workspace: root,
+    session_id: 'pbt-sess',
+    task_id: 'T-PBT-3',
+    attempt_no: 1,
+    delivery_id: 'DEL-deny-nonprod',
+    kind: 'dispatch',
+  });
+  checkEqual(res3.status, 403);
+  checkEqual(res3.body.error, 'real_delivery_disabled');
+  checkEqual(promptCalls3, 0);
+  if (cleanup3) await cleanup3();
+  console.log(JSON.stringify({ ok: true, lagTrials: lags.length, denyTrials: 5, assertionsExecuted: nodeAssertions }));
 })().catch((err) => { console.error(err); process.exit(1); });
 """
             clean_env = {k: v for k, v in os.environ.items() if not k.startswith("TRISESSION_")}

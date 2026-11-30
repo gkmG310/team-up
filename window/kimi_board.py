@@ -516,6 +516,96 @@ def make_handler(
             bus_cond.notify_all()
         return ev
 
+    def _collect_snapshot_events(snapshot: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """Extract deterministic worker claim/handback/block events from a protected snapshot."""
+        if not isinstance(snapshot, dict):
+            return []
+        task_obj = snapshot.get("task")
+        raw_task_id = str(task_obj.get("id") or "").strip() if isinstance(task_obj, dict) else ""
+        if not raw_task_id:
+            return []
+        raw_proj = snapshot.get("projectId")
+        project_id = (
+            raw_proj
+            if isinstance(raw_proj, str) and project_store._PROJECT_ID_RE.match(raw_proj)
+            else project_store.DEFAULT_PROJECT_ID
+        )
+        agents = snapshot.get("agents")
+        if not isinstance(agents, list):
+            return []
+        receipt_kind_map = {"claimed": "worker_claimed", "returned": "worker_handback"}
+        items: list[dict[str, Any]] = []
+        for agent in agents:
+            if not isinstance(agent, dict):
+                continue
+            agent_id = str(agent.get("id") or "").strip().lower()
+            if agent_id not in SHARED_ROLE_NAMES:
+                continue
+            assign = agent.get("assignment") if isinstance(agent.get("assignment"), dict) else {}
+            cur_att = str(assign.get("currentAttemptId") or "att-unknown").strip() or "att-unknown"
+            for rcp in agent.get("receipts") or ():
+                if not isinstance(rcp, dict):
+                    continue
+                ev_kind = receipt_kind_map.get(str(rcp.get("kind") or "").strip())
+                if not ev_kind:
+                    continue
+                pub_ref = str(rcp.get("publicRef") or rcp.get("id") or "").strip()
+                att_ref = str(rcp.get("attemptId") or cur_att).strip() or cur_att
+                ev_id = f"coord:{raw_task_id}:{agent_id}:{att_ref}:{ev_kind}:{pub_ref or 'none'}"
+                label = "已领单" if ev_kind == "worker_claimed" else "已交回"
+                items.append({
+                    "project_id": project_id,
+                    "task_id": raw_task_id,
+                    "sender_role": agent_id,
+                    "kind": ev_kind,
+                    "text": f"{agent_id} {label}（{pub_ref or att_ref}）",
+                    "event_id": ev_id,
+                    "meta": {
+                        "source": "protected_coordinator_snapshot",
+                        "receiptRef": pub_ref,
+                        "attemptId": att_ref,
+                    },
+                })
+            act = agent.get("activity") if isinstance(agent.get("activity"), dict) else {}
+            act_state = str(act.get("state") or "").strip()
+            if act_state in ("blocked", "needs-verification"):
+                ev_id = f"coord:{raw_task_id}:{agent_id}:{cur_att}:worker_blocked:{act_state}"
+                items.append({
+                    "project_id": project_id,
+                    "task_id": raw_task_id,
+                    "sender_role": agent_id,
+                    "kind": "worker_blocked",
+                    "text": f"{agent_id} 受阻（{act_state}）",
+                    "event_id": ev_id,
+                    "meta": {
+                        "source": "protected_coordinator_snapshot",
+                        "attemptId": cur_att,
+                        "state": act_state,
+                    },
+                })
+        return items
+
+    baseline_coord_ids: set[str] = set()
+    if draft_call is not None and state is not None and not isinstance(state, SharedWindowState) and not demo:
+        try:
+            init_snap, _, _ = state.snapshot()
+            baseline_coord_ids = {item["event_id"] for item in _collect_snapshot_events(init_snap)}
+        except Exception:
+            baseline_coord_ids = set()
+
+    def _project_protected_snapshot_events(snapshot: dict[str, Any] | None) -> None:
+        """Project verified member claim/handback/block events strictly from protected coordinator snapshots."""
+        for item in _collect_snapshot_events(snapshot):
+            if item["event_id"] in baseline_coord_ids:
+                continue
+            try:
+                _publish_event(**item)
+            except ValueError:
+                pass
+
+    if isinstance(state, SharedWindowState):
+        state._on_snapshot = _project_protected_snapshot_events
+
     class Handler(BaseHTTPRequestHandler):
         def _open_db(self) -> sqlite3.Connection:
             if db_state["path"] is None:
@@ -791,15 +881,20 @@ def make_handler(
                 self._draft_error(400, "message_body_required")
                 return
             project_id = data.get("project_id", data.get("projectId", project_store.DEFAULT_PROJECT_ID))
-            sender_role = data.get("sender_role", data.get("senderRole", "user"))
-            msg_kind = data.get("kind", data.get("msg_kind", "user_followup"))
+            raw_sender = data.get("sender_role", data.get("senderRole"))
+            if raw_sender is not None and raw_sender != "user":
+                self._draft_error(403, "browser_impersonation_denied")
+                return
+            raw_kind = data.get("kind", data.get("msg_kind"))
+            if raw_kind is not None and raw_kind != "user_followup":
+                self._draft_error(403, "browser_impersonation_denied")
+                return
+            sender_role = "user"
+            msg_kind = "user_followup"
             title = data.get("title", "")
             meta = data.get("meta")
             if meta is None:
                 meta = {}
-            if not isinstance(msg_kind, str) or msg_kind not in chat_events.EVENT_KINDS:
-                self._draft_error(400, "invalid_event_kind")
-                return
             try:
                 with db_lock, closing(self._open_db()) as conn:
                     msg = project_store.append_message(
@@ -818,7 +913,7 @@ def make_handler(
                     sender_role=sender_role,
                     kind=msg_kind,
                     text=body_text,
-                    meta={**meta, "msgId": msg["id"]},
+                    meta={**(meta if isinstance(meta, dict) else {}), "msgId": msg["id"]},
                 )
             except ValueError as exc:
                 code = str(exc)
@@ -983,6 +1078,8 @@ def make_handler(
                     raise ValueError("invalid_stream_param")
                 accept = (self.headers.get("Accept") or "").lower()
                 sse_mode = ("text/event-stream" in accept) or (stream_param in ("1", "true"))
+                snap_val, _, _ = self._snapshot()
+                _project_protected_snapshot_events(snap_val)
                 info = bus.replay_info(since_seq, project_id=project_id, task_id=task_id, limit=limit)
             except ValueError as exc:
                 self._draft_error(400, str(exc) or "bad_events_query")
@@ -1066,8 +1163,50 @@ def make_handler(
             self._draft_json(202, {
                 "ok": True,
                 **pending,
+                "source": "local_preview_manual_high_il_only",
                 "hint": policy_bridge.MANUAL_SWITCH_HINT,
             })
+
+        def _runtime_capabilities(self, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+            reg_win = self._resolve_registered_window()
+            quotas = self._live_quotas(snapshot)
+            return {
+                "readableDiff": {
+                    "wired": bool(readable_diff_fn is not None or diff_repo_resolver is not None),
+                    "source": (
+                        "resolver" if diff_repo_resolver is not None
+                        else ("callback" if readable_diff_fn is not None else "unwired_medium_il_readonly")
+                    ),
+                },
+                "approvalFocus": {
+                    "wired": reg_win is not None,
+                    "source": "protected_registration" if reg_win is not None else "manual_switch_only",
+                },
+                "policyChange": {
+                    "wiredToCoordinator": False,
+                    "applied": False,
+                    "source": "local_preview_manual_high_il_only",
+                },
+                "reviewCommittee": {
+                    "wired": True,
+                    "source": "custom_runner" if callable(review_runner_fn) else "snapshot_state_rules",
+                    "readOnly": True,
+                },
+                "declarativeVerifyHooks": {
+                    "wiredToProduction": False,
+                    "isolatedFromCoordinator": True,
+                },
+                "quotaTelemetry": {
+                    "wired": bool(quotas),
+                    "source": (
+                        "custom_provider" if callable(quotas_provider)
+                        else ("protected_snapshot" if quotas else "unavailable")
+                    ),
+                },
+                "notifySinks": {
+                    "wiredToProduction": False,
+                },
+            }
 
         def _resolve_registered_window(self) -> dict[str, Any] | None:
             if callable(registration_provider):
@@ -1199,12 +1338,17 @@ def make_handler(
             except (ValueError, TypeError, review_runner.ReviewIsolationError) as exc:
                 self._draft_error(409, str(exc) or "review_unavailable")
                 return
-            record = {**result, "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            review_source = "custom_runner" if callable(review_runner_fn) else "snapshot_state_rules"
+            record = {
+                **result,
+                "reviewSource": review_source,
+                "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
             with reviews_lock:
                 stored_reviews.append(record)
                 if len(stored_reviews) > 20:
                     del stored_reviews[:-20]
-            self._draft_json(200, {"ok": True, "review": record})
+            self._draft_json(200, {"ok": True, "review": record, "reviewSource": review_source})
 
         def _ops_status_get(self) -> None:
             if not self._draft_origin(browser_read=True):
@@ -1234,6 +1378,7 @@ def make_handler(
                     if isinstance(provided.get("lock_holders"), list):
                         lock_holders = provided["lock_holders"]
             self_check = ops_engine.host_self_check(host_configs)
+            capabilities = self._runtime_capabilities(snapshot)
             card = ops_engine.build_ops_status_card(
                 deployment_id=dep_id,
                 ledger_id=ledger_id,
@@ -1241,12 +1386,14 @@ def make_handler(
                 host_summary=self_check,
                 lock_holders=lock_holders,
             )
+            card = {**card, "capabilities": capabilities}
             self._draft_json(200, {
                 "ok": True,
                 "statusCard": card,
                 "card": card,
                 "hosts": card["hosts"],
                 "hostSelfCheck": self_check,
+                "capabilities": capabilities,
             })
 
         def do_POST(self) -> None:  # noqa: N802
@@ -1469,6 +1616,7 @@ def make_handler(
                 return
             if path == "/snapshot.js":
                 value, online, last_ok = self._snapshot()
+                _project_protected_snapshot_events(value)
                 meta = {"online": bool(online), "stale": not bool(online),
                         "lastSuccessAt": last_ok}
                 body = ("window.SANYUAN_WINDOW_META = " + json.dumps(meta)
@@ -1513,11 +1661,12 @@ def make_handler(
 class SharedWindowState:
     """Refresh the read-only cache independently of browser requests."""
 
-    def __init__(self, reader, refresh=SHARED_REFRESH_SECONDS):
+    def __init__(self, reader, refresh=SHARED_REFRESH_SECONDS, on_snapshot=None):
         self.reader = reader
         self.refresh = refresh
         self._value = (None, True, "")
         self._lock = threading.Lock()
+        self._on_snapshot = on_snapshot
 
     def snapshot(self):
         with self._lock:
@@ -1534,6 +1683,12 @@ class SharedWindowState:
             else:
                 with self._lock:
                     self._value = (snapshot, False, time.strftime("%H:%M:%S"))
+                cb = getattr(self, "_on_snapshot", None)
+                if callable(cb):
+                    try:
+                        cb(snapshot)
+                    except Exception:
+                        pass
             stop.wait(self.refresh)
 
 

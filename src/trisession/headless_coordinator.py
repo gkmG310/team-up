@@ -16,7 +16,7 @@ from .kimiwork_intents import IntentError
 from .mcp_server import EndpointError
 from .shared_task_start import _binding_fresh, _require_approved_plan, enabled
 
-ROLES = ("antigravity", "kimicode", "opencode")
+ROLES = ("antigravity", "kimicode")
 RUN_TIMEOUT = 1800
 IDLE_WAIT_SECONDS = 5
 RUNNER_FRESH_SECONDS = 15

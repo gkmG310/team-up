@@ -95,11 +95,15 @@ def main() -> int:
     if args.detach_console and os.name == "nt":
         import ctypes
         ctypes.windll.kernel32.FreeConsole()
+    reg_path = args.registration_path
+    if (reg_path is None and args.same_desktop_high
+            and os.name == "nt" and verify_protected_path(args.config_dir, exact_trust=True)):
+        reg_path = args.config_dir / "approval-window.json"
     return run_window(
         call,
         manual_binding=args.same_desktop_high
         and descriptor.get("deployment_id", "").startswith("DEP-SIX-PROD-"),
-        registration_path=args.registration_path,
+        registration_path=reg_path,
         require_protected_registration=bool(
             args.same_desktop_high or (token and (token.elevated or token.integrity_level == "High"))
         ),

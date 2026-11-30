@@ -364,6 +364,8 @@ class OpsEngineTests(unittest.TestCase):
         self.assertIn("pwsh.exe", content)
         self.assertIn("action_required", content)
         self.assertIn("preload", content)
+        for token in ("writeAccessRevoked", "ImagePath", "Remove-LocalUser", "ManifestSha256", "LauncherSha256"):
+            self.assertIn(token, content)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -381,13 +383,22 @@ class OpsEngineTests(unittest.TestCase):
             (dep_root / "public" / "preload" / "kimiwork" / "kimi.plugin.json").write_text("{}", encoding="utf-8")
             (dep_root / "public" / "dsh-shared-config.json").write_text("{}", encoding="utf-8")
 
+            bundle_dir = tmp_path / "bundle"
+            bundle_dir.mkdir()
+            manifest_file = bundle_dir / "manifest.json"
+            launcher_file = bundle_dir / "Start-SixHostSharedPilot.ps1"
+            runtime_file = tmp_path / "runtime.zip"
+            manifest_file.write_text('{"production":true,"tag":"abcdef12"}', encoding="utf-8")
+            launcher_file.write_text("Write-Output 'ok'", encoding="utf-8")
+            runtime_file.write_bytes(b"runtime-bytes")
+
             shell = shells[0]
             ps_check = rf"""
 $src = Get-Content -LiteralPath '{TEAMUP_OPS_PS1}' -Raw
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
 $fnDefs = $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }}, $false)
 foreach ($fn in $fnDefs) {{
-    if ($fn.Name -in @('ConvertTo-Win32Arg', 'Test-PathReferencesRoot', 'Get-RedactedHostReadiness', 'Assert-NotReparsePoint')) {{
+    if ($fn.Name -in @('ConvertTo-Win32Arg', 'Test-PathReferencesRoot', 'Get-RedactedHostReadiness', 'Assert-NotReparsePoint', 'Test-TeamUpInstallPrerequisites')) {{
         . ([scriptblock]::Create($fn.Extent.Text))
     }}
 }}
@@ -405,6 +416,16 @@ $readiness = Get-RedactedHostReadiness '{dep_root}'
 if ($readiness['opencode'].status -ne 'ready') {{
     throw ('Expected opencode ready via public\preload\opencode-config.json, got: ' + $readiness['opencode'].status)
 }}
+$mSha = (Get-FileHash -LiteralPath '{manifest_file}' -Algorithm SHA256).Hash
+$lSha = (Get-FileHash -LiteralPath '{launcher_file}' -Algorithm SHA256).Hash
+$ok = Test-TeamUpInstallPrerequisites -BundlePath '{bundle_dir}' -RuntimeArchivePath '{runtime_file}' -ExpectedManifestSha256 $mSha -ExpectedLauncherSha256 $lSha
+if ($ok.ManifestObj.tag -ne 'abcdef12') {{ throw 'Unexpected tag from prereq' }}
+$failedMissingPin = $false
+try {{ $null = Test-TeamUpInstallPrerequisites -BundlePath '{bundle_dir}' -RuntimeArchivePath '{runtime_file}' -ExpectedManifestSha256 '' -ExpectedLauncherSha256 $lSha }} catch {{ $failedMissingPin = $true }}
+if (-not $failedMissingPin) {{ throw 'Missing external pin was not rejected' }}
+$failedBadLauncherPin = $false
+try {{ $null = Test-TeamUpInstallPrerequisites -BundlePath '{bundle_dir}' -RuntimeArchivePath '{runtime_file}' -ExpectedManifestSha256 $mSha -ExpectedLauncherSha256 ('0' * 64) }} catch {{ $failedBadLauncherPin = $true }}
+if (-not $failedBadLauncherPin) {{ throw 'Bad launcher pin was not rejected' }}
 """
             proc = subprocess.run(
                 [shell, "-NoProfile", "-NonInteractive", "-Command", ps_check],
