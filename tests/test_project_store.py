@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+import unittest
+
+from trisession import project_store
+
+
+class ProjectStoreTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmp.name) / "projects.db"
+        self.conn = sqlite3.connect(self.db_path)
+        project_store.ensure_schema(self.conn)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self._tmp.cleanup()
+
+    def test_default_project_seeded_and_read_queries_do_not_commit(self) -> None:
+        default = project_store.get_project(self.conn, project_store.DEFAULT_PROJECT_ID)
+        self.assertIsNotNone(default)
+        assert default is not None
+        self.assertEqual(default["name"], project_store.DEFAULT_PROJECT_NAME)
+
+        self.conn.execute("BEGIN")
+        self.conn.execute(
+            "INSERT INTO projects (project_id, name, workspace_path, repo_branch, archived, created_at) "
+            "VALUES ('proj-tx', 'TxProj', 'D:/tx', '', 0, '2026-11-30T00:00:00+00:00')"
+        )
+        self.assertTrue(self.conn.in_transaction)
+        self.assertIsNotNone(project_store.get_project(self.conn, "proj-tx"))
+        self.assertTrue(any(p["project_id"] == "proj-tx" for p in project_store.list_projects(self.conn)))
+        self.assertEqual(project_store.list_messages(self.conn, "proj-tx"), [])
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertIsNone(project_store.get_project(self.conn, "proj-tx"))
+
+    def test_cross_project_isolation_and_rebind_history_guard(self) -> None:
+        project_store.create_project(self.conn, "Alpha", "D:/Work/alpha", project_id="proj-a")
+        project_store.create_project(self.conn, "Beta", "D:/Work/beta", project_id="proj-b")
+
+        project_store.assign_task_project(self.conn, "T-001", "proj-a")
+        m1 = project_store.append_message(
+            self.conn,
+            "proj-a",
+            "T-001",
+            "coordinator",
+            "dispatch",
+            title="Start",
+            body="hello",
+            meta={"step": 1},
+        )
+        self.assertEqual(m1["project_id"], "proj-a")
+
+        with self.assertRaisesRegex(ValueError, "task_project_mismatch"):
+            project_store.append_message(
+                self.conn,
+                "proj-b",
+                "T-001",
+                "worker",
+                "status",
+                body="spoof",
+            )
+
+        with self.assertRaisesRegex(ValueError, "task_has_history_cannot_rebind"):
+            project_store.assign_task_project(self.conn, "T-001", "proj-b")
+
+        self.assertEqual(len(project_store.list_messages(self.conn, "proj-a")), 1)
+        self.assertEqual(project_store.list_messages(self.conn, "proj-b"), [])
+
+        # Unused task without message history can still be rebound cleanly.
+        project_store.assign_task_project(self.conn, "T-002", "proj-a")
+        rebound = project_store.assign_task_project(self.conn, "T-002", "proj-b")
+        self.assertEqual(rebound["project_id"], "proj-b")
+
+    def test_list_messages_ignores_stale_cross_project_rows(self) -> None:
+        project_store.create_project(self.conn, "Alpha", "D:/Work/alpha", project_id="proj-a")
+        project_store.create_project(self.conn, "Beta", "D:/Work/beta", project_id="proj-b")
+        project_store.assign_task_project(self.conn, "T-001", "proj-a")
+        self.conn.execute(
+            """
+            INSERT INTO task_messages (project_id, task_id, sender_role, msg_kind, title, body, meta_json, created_at)
+            VALUES ('proj-b', 'T-001', 'attacker', 'leak', 't', 'b', '{}', '2026-11-30T00:00:00+00:00')
+            """
+        )
+        self.conn.commit()
+        self.assertEqual(project_store.list_messages(self.conn, "proj-b"), [])
+
+    def test_windows_and_invalid_workspace_paths_rejected(self) -> None:
+        bad_paths = [
+            "",
+            "relative/path",
+            "C:relative\\path",
+            r"\\server\share\repo",
+            r"\\?\D:\repo",
+            "D:\\repo\\..",
+            "D:\\repo \\sub",
+            "D:\\repo.\\sub",
+            "D:\\Work\\CON",
+            "D:\\Work\\nul.txt",
+            "D:\\Work\\bad*name",
+            "D:\\Work\\bad:seg",
+            " D:\\Work\\leadspace",
+        ]
+        for bad in bad_paths:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    project_store.create_project(self.conn, "Bad", bad)
+
+        ok = project_store.create_project(self.conn, "Win", r"D:\Documents\Work-Dir\repo_1")
+        self.assertEqual(ok["workspace_path"], r"D:\Documents\Work-Dir\repo_1")
+
+    def test_concurrent_create_same_project_id_is_idempotent(self) -> None:
+        results: list[dict] = []
+        errors: list[Exception] = []
+        barrier = threading.Barrier(2)
+
+        def worker() -> None:
+            conn = sqlite3.connect(self.db_path, timeout=5.0)
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            try:
+                barrier.wait()
+                res = project_store.create_project(
+                    conn,
+                    "Concurrent",
+                    "D:/Work/concurrent",
+                    project_id="proj-same",
+                    repo_branch="main",
+                )
+                results.append(res)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+            finally:
+                conn.close()
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["project_id"], "proj-same")
+        self.assertEqual(results[1]["project_id"], "proj-same")
+
+        with self.assertRaisesRegex(ValueError, "project_id_conflict"):
+            project_store.create_project(
+                self.conn,
+                "Other",
+                "D:/Work/other",
+                project_id="proj-same",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

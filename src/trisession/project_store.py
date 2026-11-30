@@ -1,0 +1,478 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import re
+import sqlite3
+import uuid
+
+DEFAULT_PROJECT_ID = "proj-default"
+DEFAULT_PROJECT_NAME = "默认项目"
+
+MAX_NAME = 120
+MAX_PATH = 1024
+MAX_ROLE = 64
+MAX_KIND = 64
+MAX_TITLE = 200
+MAX_BODY = 8000
+MAX_LIMIT = 500
+
+_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_WIN_RESERVED_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_WIN_FORBIDDEN_CHARS = set('<>:"/\\|?*')
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+@contextmanager
+def _write_tx(conn: sqlite3.Connection):
+    if conn.in_transaction:
+        sp = f"sp_ps_{uuid.uuid4().hex[:12]}"
+        conn.execute(f"SAVEPOINT {sp}")
+        try:
+            yield
+        except BaseException:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+            conn.execute(f"RELEASE SAVEPOINT {sp}")
+            raise
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            conn.rollback()
+            raise
+        conn.commit()
+
+
+def _non_empty_text(value: object, field: str, max_len: int, *, allow_newlines: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field}_must_be_str")
+    if "\x00" in value:
+        raise ValueError(f"{field}_contains_nul")
+    if not allow_newlines and any(ord(ch) < 32 for ch in value):
+        raise ValueError(f"{field}_contains_control_chars")
+    if allow_newlines and any(ord(ch) < 32 and ch not in "\r\n\t" for ch in value):
+        raise ValueError(f"{field}_contains_control_chars")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field}_empty")
+    if len(cleaned) > max_len:
+        raise ValueError(f"{field}_too_long")
+    return cleaned
+
+
+def _optional_text(value: object, field: str, max_len: int, *, allow_newlines: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field}_must_be_str")
+    if "\x00" in value:
+        raise ValueError(f"{field}_contains_nul")
+    if not allow_newlines and any(ord(ch) < 32 for ch in value):
+        raise ValueError(f"{field}_contains_control_chars")
+    if allow_newlines and any(ord(ch) < 32 and ch not in "\r\n\t" for ch in value):
+        raise ValueError(f"{field}_contains_control_chars")
+    if len(value) > max_len:
+        raise ValueError(f"{field}_too_long")
+    return value
+
+
+def _validate_project_id(project_id: str | None) -> str:
+    if project_id is None:
+        return f"proj-{uuid.uuid4().hex[:12]}"
+    if not isinstance(project_id, str) or not _PROJECT_ID_RE.match(project_id):
+        raise ValueError("invalid_project_id")
+    return project_id
+
+
+def _validate_task_id(task_id: object) -> str:
+    if not isinstance(task_id, str) or not _TASK_ID_RE.match(task_id):
+        raise ValueError("invalid_task_id")
+    return task_id
+
+
+def _workspace_path(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("workspace_path_must_be_str")
+    if value != value.strip() or not value:
+        raise ValueError("workspace_path_invalid_whitespace_or_empty")
+    if len(value) > MAX_PATH:
+        raise ValueError("workspace_path_too_long")
+    if "\x00" in value or any(ord(ch) < 32 for ch in value):
+        raise ValueError("workspace_path_contains_control_chars")
+    if value.startswith("\\\\") or value.startswith("//"):
+        raise ValueError("workspace_path_unc_or_device_forbidden")
+
+    if _WIN_DRIVE_RE.match(value):
+        if len(value) < 3 or value[2] not in ("\\", "/"):
+            raise ValueError("workspace_path_drive_relative_forbidden")
+        rest = value[3:]
+    elif value.startswith("/"):
+        rest = value[1:]
+    else:
+        raise ValueError("workspace_path_must_be_absolute")
+
+    segments = [seg for seg in re.split(r"[\\/]", rest) if seg != ""]
+    for seg in segments:
+        if seg in (".", ".."):
+            raise ValueError("workspace_path_traversal_forbidden")
+        if seg != seg.strip() or seg.endswith("."):
+            raise ValueError("workspace_path_invalid_segment_affix")
+        if any(ch in _WIN_FORBIDDEN_CHARS for ch in seg):
+            raise ValueError("workspace_path_invalid_chars")
+        stem = seg.split(".", 1)[0].upper()
+        if stem in _WIN_RESERVED_STEMS:
+            raise ValueError("workspace_path_reserved_device_name")
+    return value
+
+
+def _row_to_project(row: sqlite3.Row | tuple) -> dict:
+    return {
+        "project_id": row[0],
+        "name": row[1],
+        "workspace_path": row[2],
+        "repo_branch": row[3],
+        "archived": bool(row[4]),
+        "created_at": row[5],
+    }
+
+
+def _row_to_message(row: sqlite3.Row | tuple) -> dict:
+    return {
+        "id": int(row[0]),
+        "project_id": row[1],
+        "task_id": row[2],
+        "sender_role": row[3],
+        "msg_kind": row[4],
+        "title": row[5],
+        "body": row[6],
+        "meta": json.loads(row[7] or "{}"),
+        "created_at": row[8],
+    }
+
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    with _write_tx(conn):
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS projects (
+                project_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                workspace_path TEXT NOT NULL,
+                repo_branch TEXT NOT NULL DEFAULT '',
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS task_projects (
+                task_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(project_id),
+                assigned_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS task_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL REFERENCES projects(project_id),
+                task_id TEXT NOT NULL,
+                sender_role TEXT NOT NULL,
+                msg_kind TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                meta_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_task_messages_proj_id
+            ON task_messages(project_id, id)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_task_messages_proj_task_id
+            ON task_messages(project_id, task_id, id)
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO projects (
+                project_id, name, workspace_path, repo_branch, archived, created_at
+            ) VALUES (?, ?, '', '', 0, ?)
+            """,
+            (DEFAULT_PROJECT_ID, DEFAULT_PROJECT_NAME, _utc_now()),
+        )
+
+
+def get_project(conn: sqlite3.Connection, project_id: str) -> dict | None:
+    if not isinstance(project_id, str) or not _PROJECT_ID_RE.match(project_id):
+        return None
+    row = conn.execute(
+        """
+        SELECT project_id, name, workspace_path, repo_branch, archived, created_at
+        FROM projects
+        WHERE project_id = ?
+        """,
+        (project_id,),
+    ).fetchone()
+    return _row_to_project(row) if row is not None else None
+
+
+def list_projects(conn: sqlite3.Connection, *, include_archived: bool = False) -> list[dict]:
+    if include_archived:
+        rows = conn.execute(
+            """
+            SELECT project_id, name, workspace_path, repo_branch, archived, created_at
+            FROM projects
+            ORDER BY created_at ASC, project_id ASC
+            """
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT project_id, name, workspace_path, repo_branch, archived, created_at
+            FROM projects
+            WHERE archived = 0
+            ORDER BY created_at ASC, project_id ASC
+            """
+        ).fetchall()
+    return [_row_to_project(row) for row in rows]
+
+
+def create_project(
+    conn: sqlite3.Connection,
+    name: str,
+    workspace_path: str,
+    *,
+    project_id: str | None = None,
+    repo_branch: str = "",
+) -> dict:
+    clean_name = _non_empty_text(name, "name", MAX_NAME)
+    clean_path = _workspace_path(workspace_path)
+    clean_pid = _validate_project_id(project_id)
+    clean_branch = _optional_text(repo_branch, "repo_branch", MAX_NAME).strip()
+    now = _utc_now()
+
+    with _write_tx(conn):
+        existing = conn.execute(
+            """
+            SELECT project_id, name, workspace_path, repo_branch, archived, created_at
+            FROM projects
+            WHERE project_id = ?
+            """,
+            (clean_pid,),
+        ).fetchone()
+        if existing is not None:
+            existing_dict = _row_to_project(existing)
+            if (
+                existing_dict["name"] == clean_name
+                and existing_dict["workspace_path"] == clean_path
+                and existing_dict["repo_branch"] == clean_branch
+            ):
+                return existing_dict
+            raise ValueError("project_id_conflict")
+
+        conn.execute(
+            """
+            INSERT INTO projects (
+                project_id, name, workspace_path, repo_branch, archived, created_at
+            ) VALUES (?, ?, ?, ?, 0, ?)
+            """,
+            (clean_pid, clean_name, clean_path, clean_branch, now),
+        )
+        row = conn.execute(
+            """
+            SELECT project_id, name, workspace_path, repo_branch, archived, created_at
+            FROM projects
+            WHERE project_id = ?
+            """,
+            (clean_pid,),
+        ).fetchone()
+    assert row is not None
+    return _row_to_project(row)
+
+
+def assign_task_project(conn: sqlite3.Connection, task_id: str, project_id: str) -> dict:
+    clean_task_id = _validate_task_id(task_id)
+    if not isinstance(project_id, str) or not _PROJECT_ID_RE.match(project_id):
+        raise ValueError("invalid_project_id")
+    now = _utc_now()
+
+    with _write_tx(conn):
+        proj_exists = conn.execute(
+            "SELECT 1 FROM projects WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        if proj_exists is None:
+            raise ValueError("unknown_project")
+
+        current = conn.execute(
+            "SELECT project_id, assigned_at FROM task_projects WHERE task_id = ?",
+            (clean_task_id,),
+        ).fetchone()
+        if current is not None:
+            if current[0] == project_id:
+                return {
+                    "task_id": clean_task_id,
+                    "project_id": current[0],
+                    "assigned_at": current[1],
+                }
+            has_history = conn.execute(
+                "SELECT 1 FROM task_messages WHERE task_id = ? LIMIT 1",
+                (clean_task_id,),
+            ).fetchone()
+            if has_history is not None:
+                raise ValueError("task_has_history_cannot_rebind")
+            conn.execute(
+                """
+                UPDATE task_projects
+                SET project_id = ?, assigned_at = ?
+                WHERE task_id = ?
+                """,
+                (project_id, now, clean_task_id),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO task_projects (task_id, project_id, assigned_at)
+                VALUES (?, ?, ?)
+                """,
+                (clean_task_id, project_id, now),
+            )
+    return {
+        "task_id": clean_task_id,
+        "project_id": project_id,
+        "assigned_at": now,
+    }
+
+
+def append_message(
+    conn: sqlite3.Connection,
+    project_id: str,
+    task_id: str,
+    sender_role: str,
+    msg_kind: str,
+    *,
+    title: str = "",
+    body: str = "",
+    meta: dict | None = None,
+) -> dict:
+    if not isinstance(project_id, str) or not _PROJECT_ID_RE.match(project_id):
+        raise ValueError("invalid_project_id")
+    clean_task_id = _validate_task_id(task_id)
+    clean_role = _non_empty_text(sender_role, "sender_role", MAX_ROLE)
+    clean_kind = _non_empty_text(msg_kind, "msg_kind", MAX_KIND)
+    clean_title = _optional_text(title, "title", MAX_TITLE).strip()
+    clean_body = _optional_text(body, "body", MAX_BODY, allow_newlines=True)
+    if meta is not None and not isinstance(meta, dict):
+        raise ValueError("meta_must_be_dict")
+    meta_json = json.dumps(meta or {}, ensure_ascii=False, separators=(",", ":"))
+    now = _utc_now()
+
+    with _write_tx(conn):
+        proj_exists = conn.execute(
+            "SELECT 1 FROM projects WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        if proj_exists is None:
+            raise ValueError("unknown_project")
+
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO task_projects (task_id, project_id, assigned_at)
+            VALUES (?, ?, ?)
+            """,
+            (clean_task_id, project_id, now),
+        )
+        owner_row = conn.execute(
+            "SELECT project_id FROM task_projects WHERE task_id = ?",
+            (clean_task_id,),
+        ).fetchone()
+        if owner_row is None or owner_row[0] != project_id:
+            raise ValueError("task_project_mismatch")
+
+        cur = conn.execute(
+            """
+            INSERT INTO task_messages (
+                project_id, task_id, sender_role, msg_kind, title, body, meta_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (clean_project := project_id, clean_task_id, clean_role, clean_kind, clean_title, clean_body, meta_json, now),
+        )
+        msg_id = cur.lastrowid
+        row = conn.execute(
+            """
+            SELECT id, project_id, task_id, sender_role, msg_kind, title, body, meta_json, created_at
+            FROM task_messages
+            WHERE id = ?
+            """,
+            (msg_id,),
+        ).fetchone()
+    assert row is not None and clean_project == project_id
+    return _row_to_message(row)
+
+
+def list_messages(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    task_id: str | None = None,
+    since_id: int = 0,
+    limit: int = 100,
+) -> list[dict]:
+    if not isinstance(project_id, str) or not _PROJECT_ID_RE.match(project_id):
+        raise ValueError("invalid_project_id")
+    if task_id is not None:
+        task_id = _validate_task_id(task_id)
+    if type(since_id) is not int or since_id < 0:
+        raise ValueError("invalid_since_id")
+    if type(limit) is not int or limit < 1 or limit > MAX_LIMIT:
+        raise ValueError("invalid_limit")
+
+    if task_id is not None:
+        rows = conn.execute(
+            """
+            SELECT m.id, m.project_id, m.task_id, m.sender_role, m.msg_kind,
+                   m.title, m.body, m.meta_json, m.created_at
+            FROM task_messages m
+            JOIN task_projects tp
+              ON tp.task_id = m.task_id AND tp.project_id = m.project_id
+            WHERE m.project_id = ? AND m.task_id = ? AND m.id > ?
+            ORDER BY m.id ASC
+            LIMIT ?
+            """,
+            (project_id, task_id, since_id, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT m.id, m.project_id, m.task_id, m.sender_role, m.msg_kind,
+                   m.title, m.body, m.meta_json, m.created_at
+            FROM task_messages m
+            JOIN task_projects tp
+              ON tp.task_id = m.task_id AND tp.project_id = m.project_id
+            WHERE m.project_id = ? AND m.id > ?
+            ORDER BY m.id ASC
+            LIMIT ?
+            """,
+            (project_id, since_id, limit),
+        ).fetchall()
+    return [_row_to_message(row) for row in rows]
