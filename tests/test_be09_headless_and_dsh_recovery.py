@@ -662,38 +662,70 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
         return fixture, svc, dep, committed["taskId"], parent, main_repo, staging_repo, worktree_parent, base_oid
 
     def test_first_delivery_atomic_step_commit_and_interrupted_delivered_recovery_with_sealed_acl(self):
+        from contextlib import contextmanager
         import sqlite3
-        from trisession.admin_auth import directory_physical_identity
+        from trisession import worktree_acl as acl_mod
 
         fixture, svc, dep, task_id, parent, main_repo, staging_repo, worktree_parent, base_oid = self._setup_isolated_dsh_fixture()
 
-        class StatefulFakeAcl:
-            def __init__(self, _svc_sid, _desktop_sid):
-                self.writable_by_path = {}
-                self.corrupted_paths = set()
-                self.seal_calls = 0
-                self.activate_calls = 0
+        real_acl = acl_mod.WindowsWorktreeAcl(dep["service_sid"], dep["dsh_medium_client_sid"])
+        dacl_store: dict[str, tuple[str, bool, list[tuple[str, int, int]]]] = {}
+        corrupted_paths: set[str] = set()
+        counters = {"activate": 0, "seal": 0, "seal_with_handles": 0, "verify": 0}
+        orig_open = acl_mod._open
+        orig_activate = real_acl.activate
+        orig_seal = real_acl.seal
+        orig_verify = real_acl.verify
 
-            def require_protected(self, _path, *, tree=False):
-                return None
+        class HandleBox:
+            def __init__(self, key: str, raw_handle):
+                self.key = key
+                self.raw_handle = raw_handle
 
-            def activate(self, path, *, expected_root=None):
-                self.activate_calls += 1
-                self.writable_by_path[os.path.normcase(str(path))] = True
+        @contextmanager
+        def tracked_open(path, *, access, share=acl_mod._FILE_SHARE_READ | acl_mod._FILE_SHARE_WRITE):
+            if share == acl_mod._FILE_SHARE_READ:
+                # Exercise genuine Windows sharing conflict check in _check_no_writers
+                with orig_open(path, access=access, share=share) as (raw_h, is_dir):
+                    yield HandleBox(os.path.normcase(os.path.abspath(str(path))), raw_h), is_dir
+            else:
+                with orig_open(path, access=acl_mod._READ_CONTROL, share=share) as (raw_h, is_dir):
+                    yield HandleBox(os.path.normcase(os.path.abspath(str(path))), raw_h), is_dir
 
-            def seal(self, path, *, require_no_write_handles=False, expected_root=None):
-                self.seal_calls += 1
-                self.writable_by_path[os.path.normcase(str(path))] = False
+        def fake_assert_identity(handle, expected, path):
+            raw = handle.raw_handle if isinstance(handle, HandleBox) else handle
+            return acl_mod._K32 and orig_assert_identity(raw, expected, path)
 
-            def verify(self, path, *, writable, expected_root=None):
-                key = os.path.normcase(str(path))
-                if key in self.corrupted_paths:
-                    raise PermissionError("worktree_acl_readback_mismatch")
-                current = self.writable_by_path.get(key)
-                if current is not writable:
-                    raise PermissionError("worktree_acl_readback_mismatch")
+        orig_assert_identity = acl_mod._assert_handle_identity
 
-        fake_acl = StatefulFakeAcl(dep["service_sid"], dep["dsh_medium_client_sid"])
+        def fake_set_acl(handle, entries):
+            key = handle.key if isinstance(handle, HandleBox) else str(handle)
+            dacl_store[key] = (acl_mod._ADMINS, True, sorted(entries))
+
+        def fake_read_acl(handle):
+            key = handle.key if isinstance(handle, HandleBox) else str(handle)
+            if key in corrupted_paths:
+                return (dep["dsh_medium_client_sid"], True, [])
+            if key not in dacl_store:
+                is_dir = os.path.isdir(key)
+                is_root = os.path.normcase(os.path.dirname(key)) == os.path.normcase(str(worktree_parent))
+                return (acl_mod._ADMINS, True, real_acl._expected_entries(is_dir, writable=False, root=is_root))
+            return dacl_store[key]
+
+        def tracked_activate(path, *, expected_root=None):
+            counters["activate"] += 1
+            return orig_activate(path, expected_root=expected_root)
+
+        def tracked_seal(path, *, require_no_write_handles=False, expected_root=None):
+            counters["seal"] += 1
+            if require_no_write_handles:
+                counters["seal_with_handles"] += 1
+            return orig_seal(path, require_no_write_handles=require_no_write_handles, expected_root=expected_root)
+
+        def tracked_verify(path, *, writable, expected_root):
+            counters["verify"] += 1
+            return orig_verify(path, writable=writable, expected_root=expected_root)
+
         del_id = "DEL-" + digest({"dispatch": f"{task_id}/dsh/a1"})[:24]
         disp_step_id = f"run-{task_id}-dispatch-dsh"
         receipt = {
@@ -729,9 +761,32 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
                 raise sqlite3.OperationalError("simulated crash during atomic first-delivery step commit")
             return orig_finish(conn, step_id=step_id, fingerprint=fingerprint, state=state, result=result)
 
+        def is_tree_writable(root_path: Path, expected_identity: tuple[int, int]) -> bool:
+            try:
+                orig_verify(root_path, writable=True, expected_root=expected_identity)
+                return True
+            except PermissionError:
+                return False
+
+        def is_tree_sealed(root_path: Path, expected_identity: tuple[int, int]) -> bool:
+            try:
+                orig_verify(root_path, writable=False, expected_root=expected_identity)
+                return True
+            except PermissionError:
+                return False
+
         with patch.dict(os.environ, {"TRISESSION_ALLOW_REAL_DELIVERY": "1"}), \
              patch("trisession.admin_auth.verify_protected_path", return_value=True), \
-             patch("trisession.worktree_acl.WindowsWorktreeAcl", return_value=fake_acl), \
+             patch("trisession.worktree_acl._open", tracked_open), \
+             patch("trisession.worktree_acl._assert_handle_identity", fake_assert_identity), \
+             patch("trisession.worktree_acl._set_acl", fake_set_acl), \
+             patch("trisession.worktree_acl._read_acl", fake_read_acl), \
+             patch.object(real_acl, "_prepare"), \
+             patch.object(real_acl, "require_protected"), \
+             patch.object(real_acl, "activate", tracked_activate), \
+             patch.object(real_acl, "seal", tracked_seal), \
+             patch.object(real_acl, "verify", tracked_verify), \
+             patch("trisession.worktree_acl.WindowsWorktreeAcl", return_value=real_acl), \
              patch.object(svc.adapters, "transport", return_value="bridge"), \
              patch.object(svc.adapters, "probe", return_value=[]), \
              patch.object(svc.adapters, "worktree_idle", return_value=True), \
@@ -752,7 +807,8 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
 
             # 2) Simulate previously split interrupted state (attempt=delivered, branch=running, step=unknown, startup-sealed ACL)
             wt_root = Path(crashed_attempt["target_workspace"])
-            fake_acl.seal(wt_root)
+            wt_frozen = (int(crashed_attempt["target_workspace_dev"]), int(crashed_attempt["target_workspace_ino"]))
+            real_acl.seal(wt_root, expected_root=wt_frozen)
             receipt["execution_workspace"] = str(wt_root)
             delivered_row = dict(crashed_attempt, state="delivered", write_state="writing", detail="prior delivered", updated_at=utcnow())
             svc.store.record(
@@ -782,47 +838,118 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
             with svc.store.connect() as conn:
                 self.assertEqual(conn.execute("SELECT state FROM shared_pilot_steps WHERE step_id=?", (disp_step_id,)).fetchone()[0], "committed")
 
-            # 3) Sealed ACL claim gate + proof requirement + rollback-to-seal + real Git pin handback on same a1
+            # 3) Sealed ACL 2-phase claim gate
             wt_key = os.path.normcase(str(wt_root))
-            self.assertFalse(fake_acl.writable_by_path[wt_key])
+            self.assertTrue(is_tree_sealed(wt_root, wt_frozen))
+            self.assertFalse(is_tree_writable(wt_root, wt_frozen))
             endpoint = {
                 "endpointId": "dsh", "hostType": "dsh", "sessionKey": "dsh",
                 "sessionId": "dsh-sess", "host": "dsh-desktop",
                 "workspace": str(parent / "dsh-host-ws"),
                 "roots": [str(parent / "dsh-host-ws")], "account": "acct",
             }
+
+            # 3a) No proof consumer -> rejected without calling activate
+            act_before = counters["activate"]
             with self.assertRaises(DomainError) as unapproved_err:
                 svc.claim_mcp_task(endpoint=endpoint, task_id=task_id, expected_binding_generation="1")
             self.assertEqual(unapproved_err.exception.code, "worktree_acl_sealed")
-            self.assertFalse(fake_acl.writable_by_path[wt_key])
+            self.assertEqual(counters["activate"], act_before)
+            self.assertTrue(is_tree_sealed(wt_root, wt_frozen))
 
-            fake_acl.corrupted_paths.add(wt_key)
+            # 3b) Corrupted ACL -> rejected without calling activate
+            corrupted_paths.add(wt_key)
             with svc._with_proof_consumer(lambda conn: None):
                 with self.assertRaises(DomainError) as corrupt_err:
                     svc.claim_mcp_task(endpoint=endpoint, task_id=task_id, expected_binding_generation="1")
             self.assertEqual(corrupt_err.exception.code, "worktree_acl_unverified")
-            fake_acl.corrupted_paths.clear()
+            self.assertEqual(counters["activate"], act_before)
+            corrupted_paths.clear()
 
-            def abort_claim_tx(_conn):
-                raise RuntimeError("simulated claim commit failure")
+            # 3c) T1 proof/commit failure MUST NOT call activate; ACL & DB remain cleanly at sealed delivered
+            def abort_t1_tx(_conn):
+                raise RuntimeError("simulated T1 proof/commit failure")
 
-            with svc._with_proof_consumer(abort_claim_tx):
+            with svc._with_proof_consumer(abort_t1_tx):
                 with self.assertRaises(RuntimeError):
                     svc.claim_mcp_task(endpoint=endpoint, task_id=task_id, expected_binding_generation="1")
-            self.assertFalse(fake_acl.writable_by_path[wt_key])
+            self.assertEqual(counters["activate"], act_before)
+            self.assertTrue(is_tree_sealed(wt_root, wt_frozen))
+            self.assertIsNone(svc._attempt_receipt(task_id, "dsh", 1, "claim", "accepted"))
+            self.assertEqual(svc.attempt(task_id, "dsh", 1)["state"], "delivered")
 
-            with svc._with_proof_consumer(lambda conn: None):
+            # 3d) Activation failure with real open write handle inside worktree MUST conservatively hold via _hold_manual_worktree
+            held_file = wt_root / "held_open.txt"
+            held_file.write_text("open handle check\n", encoding="utf-8")
+            seal_handles_before = counters["seal_with_handles"]
+            with held_file.open("a", encoding="utf-8"):
+                # Force T2 DB commit failure after activate while a Windows write handle is open
+                orig_store_record = svc.store.record
+
+                def fail_on_t2_commit(etype, **kw):
+                    if etype == "task.claimed":
+                        raise sqlite3.OperationalError("simulated T2 failure with open write handle")
+                    return orig_store_record(etype, **kw)
+
+                with patch.object(svc.store, "record", side_effect=fail_on_t2_commit):
+                    with svc._with_proof_consumer(lambda conn: None):
+                        with self.assertRaises(DomainError) as hold_err:
+                            svc.claim_mcp_task(endpoint=endpoint, task_id=task_id, expected_binding_generation="1")
+                self.assertEqual(hold_err.exception.code, "worktree_claim_activation_unverified")
+            self.assertGreater(counters["seal_with_handles"], seal_handles_before)
+            held_att = svc.attempt(task_id, "dsh", 1)
+            self.assertEqual(held_att["state"], "needs_verification")
+            self.assertEqual(held_att["write_state"], "unknown")
+            self.assertEqual(svc.branch(task_id, "dsh")["status"], "blocked")
+            self.assertTrue(is_tree_sealed(wt_root, wt_frozen))
+            self.assertFalse(is_tree_writable(wt_root, wt_frozen))
+            held_file.unlink()
+
+            # Restore sealed delivered state (simulating verified recovery) before clean 2-phase claim & handback
+            with svc.store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM receipts WHERE task_id=? AND role='dsh' AND kind='claim'", (task_id,))
+                conn.execute(
+                    "UPDATE attempts SET state='delivered', write_state='writing' WHERE task_id=? AND role='dsh' AND attempt_no='1'",
+                    (task_id,),
+                )
+                conn.execute(
+                    "UPDATE branches SET status='running', blocker='' WHERE task_id=? AND role='dsh'",
+                    (task_id,),
+                )
+                conn.execute("COMMIT")
+
+            # 3e) Clean 2-phase claim: T1 persists claim_activating + receipt BEFORE activate -> T2 commits delivered/writing
+            phase_order: list[str] = []
+            orig_service_record = svc._record
+
+            def spy_t1_record(etype, **kw):
+                if etype == "worktree.claim_activating":
+                    phase_order.append("T1_claim_activating")
+                return orig_service_record(etype, **kw)
+
+            def spy_activate(path, *, expected_root=None):
+                phase_order.append("ACL_activate")
+                return tracked_activate(path, expected_root=expected_root)
+
+            with patch.object(svc, "_record", side_effect=spy_t1_record), \
+                 patch.object(real_acl, "activate", spy_activate), \
+                 svc._with_proof_consumer(lambda conn: None):
                 claimed = svc.claim_mcp_task(endpoint=endpoint, task_id=task_id, expected_binding_generation="1")
+            self.assertEqual(phase_order, ["T1_claim_activating", "ACL_activate"])
             self.assertEqual(claimed["state"], "claimed")
             self.assertEqual(claimed["attempt"], 1)
-            self.assertTrue(fake_acl.writable_by_path[wt_key])
+            self.assertTrue(is_tree_writable(wt_root, wt_frozen))
+            self.assertEqual(svc.attempt(task_id, "dsh", 1)["write_state"], "writing")
+            self.assertEqual(svc.branch(task_id, "dsh")["status"], "running")
 
-            # Duplicate claim fails closed if ACL was resealed before handback
-            fake_acl.seal(wt_root)
+            # Duplicate claim fails closed while maintaining write lock if ACL was resealed after restart
+            real_acl.seal(wt_root, expected_root=wt_frozen)
             with self.assertRaises(DomainError) as resealed_dup:
                 svc.claim_mcp_task(endpoint=endpoint, task_id=task_id, expected_binding_generation="1")
             self.assertEqual(resealed_dup.exception.code, "worktree_acl_sealed")
-            fake_acl.activate(wt_root)
+            self.assertEqual(svc.attempt(task_id, "dsh", 1)["write_state"], "writing")
+            real_acl.activate(wt_root, expected_root=wt_frozen)
 
             # Write inside real isolated Git worktree and complete submit_mcp_result on exact same a1 & delivery_id
             out_file = wt_root / "dsh_isolated_fix.txt"
@@ -840,7 +967,8 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
             )
             self.assertTrue(handback["ok"], handback)
             self.assertEqual(handback["readback"]["state"], "accepted")
-            self.assertFalse(fake_acl.writable_by_path[wt_key])
+            self.assertTrue(is_tree_sealed(wt_root, wt_frozen))
+            self.assertFalse(is_tree_writable(wt_root, wt_frozen))
             final_attempt = svc.attempt(task_id, "dsh", 1)
             self.assertEqual(final_attempt["delivery_id"], del_id)
             meta_after = json.loads(final_attempt["worktree_json"])

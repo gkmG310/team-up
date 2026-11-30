@@ -431,9 +431,10 @@ $fnDefs = $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Languag
 $neededFns = @(
     'Get-BytesSha256', 'ConvertTo-PsSingleQuoted', 'ConvertTo-Win32Arg',
     'Test-PathReferencesRoot', 'Get-RedactedHostReadiness', 'Assert-NotReparsePoint',
-    'Assert-NoReparseAncestors', 'Read-VerifiedFileBytes', 'Assert-TrustedProtectedPath',
-    'Test-TeamUpInstallPrerequisites', 'Get-UsedPilotTags', 'New-UniquePilotTag',
-    'Resolve-ActiveProductionRoot', 'Resolve-ActionTargets', 'New-ElevatedBootstrapScript'
+    'Assert-NoReparseAncestors', 'Read-VerifiedFileBytes', 'Test-TrustedAclDescriptors',
+    'Assert-TrustedProtectedPath', 'Test-TeamUpInstallPrerequisites', 'Get-UsedPilotTags',
+    'New-UniquePilotTag', 'Resolve-ActiveProductionRoot', 'Resolve-ActionTargets',
+    'New-ElevatedBootstrapScript'
 )
 foreach ($fn in $fnDefs) {{
     if ($fn.Name -in $neededFns) {{
@@ -510,10 +511,135 @@ $tamperBlocked = $false
 try {{ $null = & ([scriptblock]::Create($boot)) }} catch {{ if ($_.Exception.Message -like '*Wrapper SHA-256 mismatch*') {{ $tamperBlocked = $true }} }}
 if (-not $tamperBlocked) {{ throw 'Modified wrapper was not rejected by verified-bytes bootstrap' }}
 
-# 5. Unprotected path fail-closed check + prereq negative pin checks
-$unprotectedBlocked = $false
-try {{ Assert-TrustedProtectedPath -Path '{tmp_path}' }} catch {{ $unprotectedBlocked = $true }}
-if (-not $unprotectedBlocked) {{ throw 'Ordinary user temp path passed Assert-TrustedProtectedPath' }}
+# 5. Live Windows ACL + 64-bit mask + InheritOnly + Private ReadOnly Service SID checks
+$psSystemBinary = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$tiSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+Assert-TrustedProtectedPath -Path $psSystemBinary -ExtraTrustedSids @($tiSid)
+
+$svcSid = 'S-1-5-21-1000-2000-3000-1001'
+$otherSid = 'S-1-5-21-1000-2000-3000-9999'
+$creatorOwner = 'S-1-3-0'
+$usersSid = 'S-1-5-32-545'
+$inheritOnlyProp = [Security.AccessControl.PropagationFlags]::InheritOnly
+$noneProp = [Security.AccessControl.PropagationFlags]::None
+
+$realPdItem = Get-Item -LiteralPath $ProgramData -Force
+$realPdAcl = Get-Acl -LiteralPath $ProgramData
+$pdAncestorDesc = [pscustomobject]@{{
+    Path        = $ProgramData
+    IsContainer = [bool]$realPdItem.PSIsContainer
+    OwnerSid    = $realPdAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    AccessRules = @($realPdAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+}}
+$privDirDesc = [pscustomobject]@{{
+    Path        = (Join-Path $ProgramData 'TeamUpR9SixProd-abcdef12\private')
+    IsContainer = $true
+    OwnerSid    = 'S-1-5-32-544'
+    AccessRules = @(
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference='S-1-5-32-544'; FileSystemRights=0x1F01FFL }},
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference='S-1-5-18'; FileSystemRights=0x1F01FFL }},
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference=$svcSid; FileSystemRights=0x1200A9L }}
+    )
+}}
+$privFileDesc = [pscustomobject]@{{
+    Path        = (Join-Path $ProgramData 'TeamUpR9SixProd-abcdef12\private\deployment.json')
+    IsContainer = $false
+    OwnerSid    = 'S-1-5-32-544'
+    AccessRules = @(
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference='S-1-5-32-544'; FileSystemRights=0x1F01FFL }},
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference='S-1-5-18'; FileSystemRights=0x1F01FFL }},
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference=$svcSid; FileSystemRights=0x1200A9L }}
+    )
+}}
+# Positive: real C:\ProgramData ancestor + private target with ReadOnly registered coordinator SID passes 64-bit masks & ExactTrust
+Test-TrustedAclDescriptors -Descriptors @($pdAncestorDesc, $privDirDesc, $privFileDesc) -Private -ExactTrust -ReadOnlyAllowedSids @($svcSid)
+
+# Positive: synthetic ProgramData with CREATOR OWNER InheritOnly GENERIC_ALL passes as ancestor
+$synPdAncestor = [pscustomobject]@{{
+    Path        = 'C:\ProgramData'
+    IsContainer = $true
+    OwnerSid    = 'S-1-5-18'
+    AccessRules = @(
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$inheritOnlyProp; IdentityReference=$creatorOwner; FileSystemRights=0x10000000L }},
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference=$usersSid; FileSystemRights=0x1200AFL }}
+    )
+}}
+Test-TrustedAclDescriptors -Descriptors @($synPdAncestor, $privDirDesc) -Private -ExactTrust -ReadOnlyAllowedSids @($svcSid)
+
+# Negative 1: target with writable ACE for non-trusted SID
+$badWriteTarget = [pscustomobject]@{{
+    Path        = 'C:\ProgramData\TeamUpR9SixProd-abcdef12\public'
+    IsContainer = $true
+    OwnerSid    = 'S-1-5-32-544'
+    AccessRules = @(
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference=$usersSid; FileSystemRights=0x1301BFL }}
+    )
+}}
+$neg1 = ''
+try {{ Test-TrustedAclDescriptors -Descriptors @($synPdAncestor, $badWriteTarget) }} catch {{ $neg1 = $_.Exception.Message }}
+if ($neg1 -notlike '*grants unsafe access*') {{ throw ('Expected unsafe access failure for writable target, got: ' + $neg1) }}
+
+# Negative 2: ancestor with DELETE_CHILD / replaceable ACE
+$badAncestor = [pscustomobject]@{{
+    Path        = 'C:\ProgramData'
+    IsContainer = $true
+    OwnerSid    = 'S-1-5-18'
+    AccessRules = @(
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference=$usersSid; FileSystemRights=0x1200EFL }}
+    )
+}}
+$neg2 = ''
+try {{ Test-TrustedAclDescriptors -Descriptors @($badAncestor, $privDirDesc) }} catch {{ $neg2 = $_.Exception.Message }}
+if ($neg2 -notlike '*grants unsafe access*') {{ throw ('Expected unsafe access failure for replaceable ancestor, got: ' + $neg2) }}
+
+# Negative 3: registered coordinator SID granted Modify on private deployment.json
+$badSvcWriteDesc = [pscustomobject]@{{
+    Path        = $privFileDesc.Path
+    IsContainer = $false
+    OwnerSid    = 'S-1-5-32-544'
+    AccessRules = @(
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference='S-1-5-32-544'; FileSystemRights=0x1F01FFL }},
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference=$svcSid; FileSystemRights=0x1301BFL }}
+    )
+}}
+$neg3 = ''
+try {{ Test-TrustedAclDescriptors -Descriptors @($synPdAncestor, $privDirDesc, $badSvcWriteDesc) -Private -ExactTrust -ReadOnlyAllowedSids @($svcSid) }} catch {{ $neg3 = $_.Exception.Message }}
+if ($neg3 -notlike '*grants unsafe modify access*') {{ throw ('Expected unsafe modify access failure for coordinator SID, got: ' + $neg3) }}
+
+# Negative 4: unapproved user SID granted ReadAndExecute on -Private -ExactTrust target
+$badPrivateReader = [pscustomobject]@{{
+    Path        = $privFileDesc.Path
+    IsContainer = $false
+    OwnerSid    = 'S-1-5-32-544'
+    AccessRules = @(
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference='S-1-5-32-544'; FileSystemRights=0x1F01FFL }},
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$noneProp; IdentityReference=$otherSid; FileSystemRights=0x1200A9L }}
+    )
+}}
+$neg4 = ''
+try {{ Test-TrustedAclDescriptors -Descriptors @($synPdAncestor, $privDirDesc, $badPrivateReader) -Private -ExactTrust -ReadOnlyAllowedSids @($svcSid) }} catch {{ $neg4 = $_.Exception.Message }}
+if ($neg4 -notlike '*grants unexpected access*') {{ throw ('Expected unexpected access failure on ExactTrust private target, got: ' + $neg4) }}
+
+# Negative 5: protected container with InheritOnly writable ACE for Users
+$badInheritTarget = [pscustomobject]@{{
+    Path        = 'C:\ProgramData\TeamUpR9SixProd-abcdef12\package'
+    IsContainer = $true
+    OwnerSid    = 'S-1-5-32-544'
+    AccessRules = @(
+        [pscustomobject]@{{ AccessControlType='Allow'; PropagationFlags=$inheritOnlyProp; IdentityReference=$usersSid; FileSystemRights=0x1301BFL }}
+    )
+}}
+$neg5 = ''
+try {{ Test-TrustedAclDescriptors -Descriptors @($synPdAncestor, $badInheritTarget) }} catch {{ $neg5 = $_.Exception.Message }}
+if ($neg5 -notlike '*grants unsafe access*') {{ throw ('Expected unsafe access failure for InheritOnly writable container ACE, got: ' + $neg5) }}
+
+# Negative 6: ordinary user temp path must fail with Untrusted owner or grants unsafe access (never a type error)
+$negTemp = ''
+try {{ Assert-TrustedProtectedPath -Path '{tmp_path}' }} catch {{ $negTemp = $_.Exception.Message }}
+if ($negTemp -notlike '*Untrusted owner*' -and $negTemp -notlike '*grants unsafe access*') {{
+    throw ('Expected ACL rejection on user temp path, got: ' + $negTemp)
+}}
+
 $failedMissingPin = $false
 try {{ $null = Test-TeamUpInstallPrerequisites -BundlePath '{bundle_dir}' -RuntimeArchivePath '{runtime_file}' -ExpectedManifestSha256 '' -ExpectedLauncherSha256 $lSha }} catch {{ $failedMissingPin = $true }}
 if (-not $failedMissingPin) {{ throw 'Missing external pin was not rejected' }}

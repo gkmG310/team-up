@@ -6669,14 +6669,14 @@ class Service:
                 try:
                     acl.verify(root, writable=True, expected_root=frozen)
                 except (PermissionError, OSError, ValueError):
-                    raise DomainError("worktree_acl_sealed", "独立工作树写权已封存或未核实，拒绝续领",
+                    raise DomainError("worktree_acl_sealed", "独立工作树写权已封存并保持写锁，拒绝续领",
                                       exit_code=EXIT_BLOCKED) from None
             return response
         if attempt["state"] != "delivered":
             raise DomainError("worktree_claim_not_ready", "已交回尝试缺少领取凭证", exit_code=EXIT_BLOCKED)
         receipt = self._mcp_claim_receipt(task_id, branch, endpoint, binding, no, response["claimReceiptId"])
 
-        def guard(conn: sqlite3.Connection) -> None:
+        def guard(conn: sqlite3.Connection, expected_state: str = "delivered") -> None:
             self._assert_binding_active_in_tx(conn, str(endpoint["sessionKey"]), str(attempt["binding_generation"]))
             live = conn.execute(
                 "SELECT b.current_attempt,a.state,b.pause_state,t.cancel_state,t.status "
@@ -6685,7 +6685,7 @@ class Service:
                 "WHERE b.task_id=? AND b.role=?",
                 (task_id, role),
             ).fetchone()
-            if (live is None or tuple(live)[:2] != (str(no), "delivered")
+            if (live is None or tuple(live)[:2] != (str(no), expected_state)
                     or live[2] not in (None, "", "none") or live[3] not in (None, "", "none")
                     or live[4] in ("accepted", "cancelled", "cancel_requested")):
                 raise DomainError("worktree_claim_not_ready", "独立尝试状态已变化，拒绝领取", exit_code=EXIT_BLOCKED)
@@ -6704,35 +6704,44 @@ class Service:
                 if self._pending_proof_consumer is None:
                     raise DomainError("worktree_acl_sealed", "独立工作树已封存，缺少受保护领取授权证明，拒绝恢复写权",
                                       exit_code=EXIT_BLOCKED)
-                self._check_pending_op_guard_now()
-                with self.store.connect() as conn:
-                    guard(conn)
-                activated = False
+                activating = dict(attempt, state="claim_activating", write_state="unknown", updated_at=utcnow())
+                self._record(
+                    "worktree.claim_activating",
+                    rows={
+                        "attempts": activating,
+                        "receipts": receipt,
+                        "branches": self._branch_put(task_id, role, status="claim_activating"),
+                    },
+                    task_id=task_id,
+                    role=role,
+                    actor=str(endpoint["endpointId"]),
+                    extra_tx=lambda conn: guard(conn, "delivered"),
+                )
                 try:
+                    # T1 has committed the only accepted claim and consumed the proof.
+                    # Hold the state lock until T2 or the conservative hold has completed.
+                    self._worktree_validate(activating)
+                    with self.store.connect() as conn:
+                        guard(conn, "claim_activating")
                     acl.activate(root, expected_root=frozen)
                     acl.verify(root, writable=True, expected_root=frozen)
-                    activated = True
-                except (PermissionError, OSError, ValueError) as exc:
-                    try:
-                        acl.seal(root, expected_root=frozen)
-                    except Exception:
-                        pass
-                    raise DomainError("worktree_acl_activation_failed", "独立工作树写权恢复失败，保持封存与写锁",
-                                      exit_code=EXIT_BLOCKED) from exc
-                try:
-                    self._record("task.claimed", rows={"receipts": receipt}, task_id=task_id, role=role,
-                                 actor=str(endpoint["endpointId"]), extra_tx=guard)
-                except Exception:
-                    if activated:
-                        try:
-                            acl.seal(root, expected_root=frozen)
-                        except Exception:
-                            pass
-                    raise
+                    active = dict(activating, state="delivered", write_state="writing", updated_at=utcnow())
+                    self.store.record(
+                        "task.claimed",
+                        rows={"attempts": active, "branches": self._branch_put(task_id, role, status="running", blocker="")},
+                        task_id=task_id,
+                        role=role,
+                        actor=str(endpoint["endpointId"]),
+                        before_commit=lambda conn: guard(conn, "claim_activating"),
+                    )
+                except (DomainError, OSError, ValueError, sqlite3.Error):
+                    self._hold_manual_worktree(activating, reason_code="worktree_claim_activation_unverified")
+                    raise DomainError("worktree_claim_activation_unverified", "独立工作树写权恢复未核实，保持封存与写锁",
+                                      exit_code=EXIT_BLOCKED) from None
                 return response
 
         self._record("task.claimed", rows={"receipts": receipt}, task_id=task_id, role=role,
-                     actor=str(endpoint["endpointId"]), extra_tx=guard)
+                     actor=str(endpoint["endpointId"]), extra_tx=lambda conn: guard(conn, "delivered"))
         return response
 
     def _assert_isolated_lock(self, attempt: dict[str, Any], conn: sqlite3.Connection | None = None) -> None:

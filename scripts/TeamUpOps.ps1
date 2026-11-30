@@ -125,12 +125,105 @@ function Read-VerifiedFileBytes {
     }
 }
 
+function Test-TrustedAclDescriptors {
+    param(
+        [Parameter(Mandatory)][object[]]$Descriptors,
+        [string[]]$ExtraTrustedSids = @(),
+        [string[]]$ReadOnlyAllowedSids = @(),
+        [switch]$Private,
+        [switch]$ExactTrust
+    )
+    if ($null -eq $Descriptors -or $Descriptors.Count -eq 0) {
+        throw 'ACL descriptor chain cannot be empty.'
+    }
+
+    $trustedTarget = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($sid in @('S-1-5-32-544', 'S-1-5-18')) { [void]$trustedTarget.Add($sid) }
+    foreach ($es in $ExtraTrustedSids) { if ($es) { [void]$trustedTarget.Add($es.Trim()) } }
+
+    $trustedAncestor = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($sid in $TrustedInstallSids) { [void]$trustedAncestor.Add($sid) }
+    foreach ($es in $ExtraTrustedSids) { if ($es) { [void]$trustedAncestor.Add($es.Trim()) } }
+
+    $readOnlySet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($rs in $ReadOnlyAllowedSids) { if ($rs) { [void]$readOnlySet.Add($rs.Trim()) } }
+
+    # Align bitmasks with src/trisession/admin_auth.py (_MODIFY_RIGHTS / _REPLACE_CHILD_RIGHTS / _READ_RIGHTS) using 64-bit literals for PS 5.1.
+    [int64]$modifyMask = 0x500D0156L
+    [int64]$replaceChildMask = 0x500D0040L
+    [int64]$readMask = 0x90000009L
+
+    for ($idx = 0; $idx -lt $Descriptors.Count; $idx++) {
+        $node = $Descriptors[$idx]
+        $isTarget = ($idx -eq ($Descriptors.Count - 1))
+        $nodePath = [string]$node.Path
+        $ownerSid = [string]$node.OwnerSid
+        $allowedOwners = if ($isTarget) { $trustedTarget } else { $trustedAncestor }
+        if (-not $ownerSid -or -not $allowedOwners.Contains($ownerSid)) {
+            throw ('Untrusted owner on protected path ' + $nodePath + ': ' + $ownerSid)
+        }
+        $includeInheritedTargets = if ($isTarget) { [bool]$node.IsContainer } else { $false }
+        [int64]$deniedRights = if ($isTarget) {
+            if ($Private) { $modifyMask -bor $readMask } else { $modifyMask }
+        } else {
+            $replaceChildMask
+        }
+
+        foreach ($rule in @($node.AccessRules)) {
+            if ($null -eq $rule) { continue }
+            $isDeny = ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny) -or ([string]$rule.AccessControlType -eq 'Deny')
+            $isAllow = ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow) -or ([string]$rule.AccessControlType -eq 'Allow')
+            $isInheritOnly = (([int]$rule.PropagationFlags -band [int][Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0)
+
+            if ($isTarget) {
+                if (-not $ExactTrust -and ($isDeny -or ($isInheritOnly -and -not $includeInheritedTargets))) { continue }
+            } else {
+                if ($isDeny -or ($isInheritOnly -and -not $includeInheritedTargets)) { continue }
+            }
+            if (-not $isAllow -and -not $isDeny) {
+                throw ('Protected path ' + $nodePath + ' has unsupported ACE type.')
+            }
+
+            $ruleSid = if ($rule.IdentityReference -is [string]) {
+                $rule.IdentityReference
+            } elseif ($null -ne $rule.IdentityReference) {
+                [string]$rule.IdentityReference.Value
+            } else {
+                ''
+            }
+            if (-not $ruleSid) {
+                throw ('Protected path ' + $nodePath + ' has unresolved SID.')
+            }
+            if ($allowedOwners.Contains($ruleSid)) { continue }
+
+            [int64]$rightsVal = ([int64]$rule.FileSystemRights) -band 0xFFFFFFFFL
+            if ($isTarget -and $readOnlySet.Contains($ruleSid)) {
+                if ($isDeny) {
+                    throw ('Protected path ' + $nodePath + ' has deny ACE for read-only SID ' + $ruleSid)
+                }
+                if (($rightsVal -band $modifyMask) -ne 0L) {
+                    throw ('Protected path ' + $nodePath + ' grants unsafe modify access to read-only SID ' + $ruleSid)
+                }
+                continue
+            }
+            if ($isTarget -and $ExactTrust) {
+                throw ('Protected path ' + $nodePath + ' grants unexpected access to ' + $ruleSid)
+            }
+            if (($rightsVal -band $deniedRights) -ne 0L) {
+                throw ('Protected path ' + $nodePath + ' grants unsafe access to ' + $ruleSid)
+            }
+        }
+    }
+}
+
 function Assert-TrustedProtectedPath {
     param(
         [Parameter(Mandatory)][string]$Path,
         [string[]]$ExtraTrustedSids = @(),
+        [string[]]$ReadOnlyAllowedSids = @(),
         [switch]$ExpectContainer,
-        [switch]$Private
+        [switch]$Private,
+        [switch]$ExactTrust
     )
     if (-not $Path) {
         throw 'Protected path cannot be empty.'
@@ -145,19 +238,6 @@ function Assert-TrustedProtectedPath {
         throw ('Protected container expected: ' + $full)
     }
 
-    $trustedTarget = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($sid in @('S-1-5-32-544', 'S-1-5-18')) { [void]$trustedTarget.Add($sid) }
-    foreach ($es in $ExtraTrustedSids) { if ($es) { [void]$trustedTarget.Add($es.Trim()) } }
-
-    $trustedAncestor = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($sid in $TrustedInstallSids) { [void]$trustedAncestor.Add($sid) }
-    foreach ($es in $ExtraTrustedSids) { if ($es) { [void]$trustedAncestor.Add($es.Trim()) } }
-
-    # Align bitmasks with src/trisession/admin_auth.py (_MODIFY_RIGHTS / _REPLACE_CHILD_RIGHTS / _READ_RIGHTS)
-    [uint32]$modifyMask = [uint32]0x500D0156
-    [uint32]$replaceChildMask = [uint32]0x500D0040
-    [uint32]$readMask = [uint32]0x90000009
-
     $ancestors = [System.Collections.Generic.List[string]]::new()
     $cursor = $full
     while ($cursor) {
@@ -168,8 +248,8 @@ function Assert-TrustedProtectedPath {
     }
     $ancestors.Reverse()
 
+    $descriptors = [System.Collections.Generic.List[object]]::new()
     foreach ($nodePath in $ancestors) {
-        $isTarget = ($nodePath -ieq $full)
         $nodeItem = Get-Item -LiteralPath $nodePath -Force -ErrorAction Stop
         if ($nodeItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw ('Protected path or ancestor is a reparse point: ' + $nodePath)
@@ -177,28 +257,17 @@ function Assert-TrustedProtectedPath {
         $acl = Get-Acl -LiteralPath $nodePath -ErrorAction Stop
         $ownerSidObj = $acl.GetOwner([Security.Principal.SecurityIdentifier])
         $ownerSid = if ($ownerSidObj) { $ownerSidObj.Value } else { '' }
-        $allowedOwners = if ($isTarget) { $trustedTarget } else { $trustedAncestor }
-        if (-not $ownerSid -or -not $allowedOwners.Contains($ownerSid)) {
-            throw ('Untrusted owner on protected path ' + $nodePath + ': ' + $ownerSid)
-        }
-        [uint32]$deniedRights = if ($isTarget) {
-            if ($Private) { $modifyMask -bor $readMask } else { $modifyMask }
-        } else {
-            $replaceChildMask
-        }
-        $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-        foreach ($rule in $rules) {
-            if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
-            $isInheritOnly = (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0)
-            if ($isInheritOnly -and -not $nodeItem.PSIsContainer) { continue }
-            $ruleSid = $rule.IdentityReference.Value
-            if ($allowedOwners.Contains($ruleSid)) { continue }
-            [uint32]$rightsVal = [uint32]([int64]$rule.FileSystemRights -band 0xFFFFFFFFL)
-            if (($rightsVal -band $deniedRights) -ne 0) {
-                throw ('Protected path ' + $nodePath + ' grants unsafe access to ' + $ruleSid)
-            }
-        }
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        $descriptors.Add([pscustomobject]@{
+            Path        = $nodePath
+            IsContainer = [bool]$nodeItem.PSIsContainer
+            OwnerSid    = $ownerSid
+            AccessRules = $rules
+        })
     }
+
+    Test-TrustedAclDescriptors -Descriptors $descriptors.ToArray() -ExtraTrustedSids $ExtraTrustedSids `
+        -ReadOnlyAllowedSids $ReadOnlyAllowedSids -Private:$Private -ExactTrust:$ExactTrust
 }
 
 function Test-IsAdministrator {
@@ -700,7 +769,7 @@ function Assert-ProductionDeploymentIdentity {
     if (-not (Test-Path -LiteralPath $privateDeployment -PathType Leaf)) {
         throw ('Protected private deployment.json missing: ' + $privateDeployment)
     }
-    Assert-TrustedProtectedPath -Path $privateDeployment -Private
+    Assert-TrustedProtectedPath -Path $privateDeployment
 
     $depData = Read-VerifiedFileBytes -Path $privateDeployment -Label 'private\deployment.json'
     $d = [Text.Encoding]::UTF8.GetString($depData.Bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
@@ -714,6 +783,8 @@ function Assert-ProductionDeploymentIdentity {
         [string]$d.approval_client_sid -notmatch '^S-1-5-21(?:-[0-9]+){4}$') {
         throw 'Protected deployment identity metadata failed validation.'
     }
+    Assert-TrustedProtectedPath -Path $privateDir -ExpectContainer -Private -ExactTrust -ReadOnlyAllowedSids @([string]$d.service_sid)
+    Assert-TrustedProtectedPath -Path $privateDeployment -Private -ExactTrust -ReadOnlyAllowedSids @([string]$d.service_sid)
     if ($RequireCurrentApprover) {
         $who = [Security.Principal.WindowsIdentity]::GetCurrent()
         if ($null -eq $who -or $null -eq $who.User -or $d.approval_client_sid -cne $who.User.Value) {
