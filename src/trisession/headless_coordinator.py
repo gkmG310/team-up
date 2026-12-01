@@ -7,6 +7,7 @@ import hmac
 import json
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import time
 
@@ -17,6 +18,8 @@ from .mcp_server import EndpointError
 from .shared_task_start import _binding_fresh, _require_approved_plan, enabled
 
 ROLES = ("antigravity", "kimicode")
+OPTIONAL_ROLES = ("dsh",)
+ALL_ROLES = ROLES + OPTIONAL_ROLES
 RUN_TIMEOUT = 1800
 IDLE_WAIT_SECONDS = 5
 RUNNER_FRESH_SECONDS = 15
@@ -80,11 +83,27 @@ def initialize(service, deployment, config_dir):
             or not verify_protected_path(path, service_sid=deployment["service_sid"], private=True, exact_trust=True)):
         raise PermissionError("headless runner registration is unverified")
     record = json.loads(path.read_bytes())
-    if (not isinstance(record, dict) or set(record) != {"credentialSha256"}
+    if (not isinstance(record, dict) or set(record) not in ({"credentialSha256"}, {"credentialSha256", "roles"})
             or not isinstance(record["credentialSha256"], str) or not HEX.fullmatch(record["credentialSha256"])):
         raise ValueError("headless runner registration is invalid")
+    roles = ROLES
+    if "roles" in record:
+        raw_roles = record["roles"]
+        if (not isinstance(raw_roles, list) or any(not isinstance(item, str) for item in raw_roles)
+                or len(raw_roles) != len(set(raw_roles))
+                or not set(ROLES) <= set(raw_roles) <= set(ALL_ROLES)):
+            raise ValueError("headless runner roles are invalid")
+        roles = tuple(item for item in ALL_ROLES if item in raw_roles)
+    issuer = ((deployment or {}).get("trusted_issuers") or {}).get("shared-setup") or {}
+    issuer_key = issuer.get("key_material")
+    if isinstance(issuer_key, str) and issuer_key:
+        service._headless_internal_secret = hashlib.sha256(
+            ("headless-internal:" + issuer_key).encode("utf-8")
+        ).hexdigest()
+    elif not getattr(service, "_headless_internal_secret", ""):
+        service._headless_internal_secret = secrets.token_hex(32)
     service._headless_runner_credential_sha = record["credentialSha256"]
-    service._headless_runner_roles = ROLES
+    service._headless_runner_roles = roles
     service._headless_runner_live = {}
 
 
@@ -154,7 +173,7 @@ _PUBLIC_DIAGNOSTIC_CODES = frozenset(
        "headless_handback_unverified", "headless_result_overdue", "headless_launch_failed",
        "headless_cli_failed", "headless_coordinator_interrupted", "headless_interrupted_hold",
        "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout"}
-    | {f"{role}_headless_{suffix}" for role in ROLES for suffix in ("bridge_unavailable", "dispatch_unverified")}
+    | {f"{role}_headless_{suffix}" for role in ALL_ROLES for suffix in ("bridge_unavailable", "dispatch_unverified")}
 )
 
 
@@ -165,7 +184,7 @@ def public_reason(code):
 
 
 def public_diagnostic(role, blocker, delivery):
-    if role not in ROLES or not public_reason(blocker):
+    if role not in ALL_ROLES or not public_reason(blocker):
         return None
     diagnostic = {"reasonCode": blocker}
     saved = delivery.get("diagnostic")
@@ -263,12 +282,78 @@ def _payload(service, attempt, lease):
     return payload
 
 
+class _HeadlessNativeRuntime:
+    """Adapter exposing a registered non-hook native endpoint (e.g. dsh) to headless broker ops."""
+
+    def __init__(self, service, endpoint_id: str) -> None:
+        self.service = service
+        self.endpoint_id = endpoint_id
+
+    def credentials(self) -> dict[str, str]:
+        binding = self.service.binding(self.endpoint_id) or {}
+        generation = str(binding.get("generation") or "0")
+        secret = str(getattr(self.service, "_headless_internal_secret", "") or "")
+        if not secret:
+            secret = secrets.token_hex(32)
+            self.service._headless_internal_secret = secret
+        conn_id = f"headless-{self.endpoint_id}-g{generation}"
+        conn_proof = hmac.new(secret.encode("ascii"), f"{self.endpoint_id}:{generation}".encode("ascii"),
+                              hashlib.sha256).hexdigest()
+        return {"connection_id": conn_id, "connection_proof": conn_proof}
+
+    def _register_initial_connection(self, server) -> None:
+        from contextlib import closing
+        from .approval import register_connection
+
+        creds = self.credentials()
+        connection_id = creds["connection_id"]
+        exists = None
+        if server.proof_db.exists():
+            with closing(sqlite3.connect(server.proof_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                table = db.execute("SELECT 1 FROM sqlite_master WHERE name='trusted_connections'").fetchone()
+                exists = table and db.execute(
+                    "SELECT 1 FROM trusted_connections WHERE connection_id=?", (connection_id,),
+                ).fetchone()
+        if not exists:
+            register_connection(
+                server,
+                connection_id=connection_id,
+                credential_sha=hashlib.sha256(creds["connection_proof"].encode("ascii")).hexdigest(),
+            )
+
+    def server(self, caller, *, setup: bool = False):
+        return self.service._load_coordinator_mcp_tool(
+            "list_mcp_tasks",
+            {"endpoint_id": self.endpoint_id, "tool_args": {}},
+            caller,
+            approval_setup=setup,
+            kimiwork_internal=False,
+        )[0]
+
+
+def _headless_runtime_for(service, role: str):
+    manual = service._manual_runtime_for(role)
+    if manual is not None:
+        return manual
+    if role in OPTIONAL_ROLES and role in getattr(service, "_headless_runner_roles", ()):
+        cache = getattr(service, "_headless_native_runtimes", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            service._headless_native_runtimes = cache
+        runtime = cache.get(role)
+        if runtime is None:
+            runtime = _HeadlessNativeRuntime(service, role)
+            cache[role] = runtime
+        return runtime
+    return None
+
+
 def _take(service, deployment, role, runtime, caller, run_id):
     binding = service.binding(role) or {}
     if not _binding_fresh(binding):
         server, _, _, _ = service._load_coordinator_mcp_tool(
             "list_mcp_tasks", {"endpoint_id": role, "tool_args": {}}, caller,
-            approval_setup=True, kimiwork_internal=True,
+            approval_setup=True, kimiwork_internal=(service._manual_runtime_for(role) is not None),
         )
         service._verify_shared_live_binding(role, server.endpoint, method="protected-desktop-cli-broker")
     server = runtime.server(caller, setup=True)
@@ -409,7 +494,7 @@ def handle(service, req, caller):
             if not deployment or not enabled(service, deployment):
                 return {"ok": False, "code": "headless_runner_denied"}
             require_medium_dsh(caller, service._medium_dsh_sid, service._current_desktop_session(), no_ui_access=True)
-            runtime = service._manual_runtime_for(role)
+            runtime = _headless_runtime_for(service, role)
             if not runtime:
                 return {"ok": False, "code": "headless_runner_denied"}
             run_id = req["runId"]

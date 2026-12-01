@@ -122,3 +122,310 @@ class HeadlessDesktopTests(unittest.TestCase):
             self.assertEqual(result.stdout.decode("utf-8"), "1|中文环境_UTF8")
             self.assertNotIn("TRISESSION_TEST_UNICODE", os.environ)
             self.assertEqual(dict(os.environ), before)
+
+    def test_dsh_headless_command_env_pins_and_session_readback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            worktree = root / "attempts" / ("c" * 32)
+            worktree.mkdir(parents=True)
+            identity = directory_physical_identity(str(worktree))
+            run = {"id": "d" * 64, "taskId": "task-dsh", "title": "dsh job", "scope": "project",
+                   "taskRole": "edit", "workspace": str(worktree),
+                   "workspaceIdentity": [str(identity["dev"]), str(identity["ino"])]}
+
+            dsh_dir = root / "DSH"
+            cli = dsh_dir / "DeepSeek Harness.exe"
+            asar = dsh_dir / "resources" / "app.asar"
+            asar.parent.mkdir(parents=True)
+            cli.write_bytes(b"pinned dsh electron host")
+            asar.write_bytes(b"asar archive bytes")
+            pin = {
+                "path": str(cli),
+                "sha256": hashlib.sha256(cli.read_bytes()).hexdigest(),
+                "asarSha256": hashlib.sha256(asar.read_bytes()).hexdigest(),
+            }
+
+            before_env = dict(os.environ)
+            with patch.dict(os.environ, {"NODE_OPTIONS": "--require evil.js", "ELECTRON_RUN_AS_NODE": "0"}):
+                dsh_env = desktop._child_env("dsh")
+                ag_env = desktop._child_env("antigravity")
+                self.assertEqual(dsh_env["ELECTRON_RUN_AS_NODE"], "1")
+                self.assertNotIn("NODE_OPTIONS", dsh_env)
+                self.assertNotIn("ELECTRON_RUN_AS_NODE", ag_env)
+                self.assertNotIn("NODE_OPTIONS", ag_env)
+            self.assertEqual(dict(os.environ), before_env)
+
+            ndjson = "\n".join([
+                json.dumps({"type": "session", "sessionId": "session-dsh-1", "cwd": str(worktree)}),
+                json.dumps({"type": "text", "text": "done"}),
+                json.dumps({"type": "final", "sessionId": "session-dsh-1", "reason": {"kind": "completed"}, "text": "OK"}),
+            ]).encode("utf-8")
+            with patch.object(desktop, "run_headless_process",
+                              return_value=HeadlessProcessResult("exited", 0, ndjson, b"")) as process:
+                receipt = desktop.run_job("dsh", pin, root, run, threading.Event())
+            self.assertEqual(receipt["outcome"], "completed")
+            self.assertEqual(receipt["sessionSha256"], hashlib.sha256(b"session-dsh-1").hexdigest())
+            argv, cwd = process.call_args.args
+            self.assertEqual(cwd, worktree)
+            self.assertEqual(argv[:2], [str(cli), "--expose-internals"])
+            self.assertTrue(argv[2].endswith("cli.js"))
+            self.assertIn("--profile", argv)
+            self.assertEqual(argv[argv.index("--profile") + 1], "headless")
+            self.assertIn("--json", argv)
+            self.assertEqual(argv[argv.index("--approval-policy") + 1], "never")
+            self.assertEqual(argv[-3:-1], ["--add-dir", str(worktree)])
+            self.assertEqual(process.call_args.kwargs["env"]["ELECTRON_RUN_AS_NODE"], "1")
+
+            # Murphy's Law negative pin checks
+            asar.unlink()
+            missing_asar = desktop.run_job("dsh", pin, root, run, threading.Event())
+            self.assertEqual(missing_asar["outcome"], "launch_failed")
+            self.assertEqual(missing_asar["reasonCode"], "cli_pin")
+            asar.write_bytes(b"asar archive bytes")
+
+            bad_asar_hash = desktop.run_job("dsh", {**pin, "asarSha256": "0" * 64}, root, run, threading.Event())
+            self.assertEqual(bad_asar_hash["outcome"], "launch_failed")
+            self.assertEqual(bad_asar_hash["reasonCode"], "cli_pin")
+
+            bad_name = dsh_dir / "other.exe"
+            bad_name.write_bytes(cli.read_bytes())
+            wrong_exe = desktop.run_job("dsh", {"path": str(bad_name), "sha256": pin["sha256"]}, root, run, threading.Event())
+            self.assertEqual(wrong_exe["reasonCode"], "cli_pin")
+
+            wrong_sha = desktop.run_job("dsh", {"path": str(cli), "sha256": "0" * 64}, root, run, threading.Event())
+            self.assertEqual(wrong_sha["reasonCode"], "cli_pin")
+
+            # Negative session_id parses
+            self.assertIsNone(desktop.session_id("dsh", json.dumps({"type": "text", "text": "OK"})))
+            self.assertIsNone(desktop.session_id("dsh", json.dumps({"type": "final", "sessionId": "session-1", "reason": {"kind": "error"}})))
+            self.assertIsNone(desktop.session_id("dsh", "\n".join([
+                json.dumps({"type": "session", "sessionId": "session-a"}),
+                json.dumps({"type": "final", "sessionId": "session-b", "reason": {"kind": "completed"}}),
+            ])))
+
+    def test_headless_coordinator_optional_dsh_initialize_runtime_and_approval(self):
+        from trisession import approval as approval_mod
+
+        with tempfile.TemporaryDirectory() as temp:
+            cfg = Path(temp)
+            secret = "e" * 64
+            (cfg / "headless-runner.json").write_text(json.dumps({"credentialSha256": secret}), encoding="utf-8")
+            svc_legacy = Mock()
+            with patch("trisession.admin_auth.verify_protected_path", return_value=True):
+                coordinator.initialize(svc_legacy, {"production_mode": True, "service_sid": "S-1-5-18"}, cfg)
+            self.assertEqual(svc_legacy._headless_runner_roles, ("antigravity", "kimicode"))
+            svc_legacy._manual_runtime_for.return_value = None
+            self.assertIsNone(coordinator._headless_runtime_for(svc_legacy, "dsh"))
+
+            for bad_roles in (["antigravity"], ["antigravity", "kimicode", "codex"], ["antigravity", "antigravity", "kimicode"]):
+                (cfg / "headless-runner.json").write_text(
+                    json.dumps({"credentialSha256": secret, "roles": bad_roles}), encoding="utf-8"
+                )
+                with patch("trisession.admin_auth.verify_protected_path", return_value=True):
+                    with self.assertRaises(ValueError):
+                        coordinator.initialize(Mock(), {"production_mode": True, "service_sid": "S-1-5-18"}, cfg)
+
+            (cfg / "headless-runner.json").write_text(
+                json.dumps({"credentialSha256": secret, "roles": ["antigravity", "kimicode", "dsh"]}),
+                encoding="utf-8",
+            )
+            svc = Mock()
+            svc._manual_runtime_for.return_value = None
+            svc.binding.return_value = {"generation": "2"}
+            mock_mcp_server = Mock()
+            svc._load_coordinator_mcp_tool.return_value = (mock_mcp_server, "", {}, "")
+            with patch("trisession.admin_auth.verify_protected_path", return_value=True):
+                coordinator.initialize(svc, {"production_mode": True, "service_sid": "S-1-5-18"}, cfg)
+            self.assertEqual(svc._headless_runner_roles, ("antigravity", "kimicode", "dsh"))
+            self.assertIsNotNone(coordinator.public_diagnostic("dsh", "dsh_headless_bridge_unavailable", {}))
+            self.assertIsNotNone(coordinator.public_diagnostic("dsh", "headless_cli_exit_2", {}))
+
+            rt = coordinator._headless_runtime_for(svc, "dsh")
+            self.assertIsNotNone(rt)
+            creds = rt.credentials()
+            self.assertEqual(creds["connection_id"], "headless-dsh-g2")
+            mock_srv = Mock(proof_db=cfg / "missing.sqlite")
+            with patch.object(approval_mod, "register_connection") as reg_conn:
+                rt._register_initial_connection(mock_srv)
+            reg_conn.assert_called_once()
+            self.assertIs(rt.server("caller", setup=True), mock_mcp_server)
+            svc._load_coordinator_mcp_tool.assert_called_once_with(
+                "list_mcp_tasks",
+                {"endpoint_id": "dsh", "tool_args": {}},
+                "caller",
+                approval_setup=True,
+                kimiwork_internal=False,
+            )
+
+    def test_dsh_headless_e2e_dispatch_claim_handback_and_external_connection_isolation(self):
+        from copy import copy
+        import sqlite3
+        from tests import test_shared_task_start as start_fixture
+        from trisession import shared_task_start as start
+        from trisession.core import canonical, digest, utcnow
+        from trisession.mcp_server import EndpointError, ToolServer
+
+        fixture = start_fixture.SharedTaskStartTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        svc = fixture.service
+        parent = svc.store.db_path.parent.parent
+        svc.store.root.rename(parent / "real")
+        svc.store.root = parent / "real"
+        svc.store.db_path = svc.store.root / "hub.sqlite3"
+        config = parent / "config"
+        (config / "mcp").mkdir(parents=True)
+        workspace = parent / "dsh-ws"
+        workspace.mkdir()
+        worktree_parent = parent / "attempts"
+        worktree_parent.mkdir()
+
+        fixture.draft["plan"] = {
+            "codex": fixture.draft["plan"]["codex"],
+            "dsh": fixture.draft["plan"]["dsh"],
+        }
+        dep = fixture.deployment
+        dep.update(
+            production_mode=True,
+            state_root=str(parent),
+            service_sid="fixture-coordinator",
+            attempt_worktree={"pilot_base": "0" * 40, "worktree_parent": str(worktree_parent)},
+        )
+        issuer = dep["trusted_issuers"]["shared-setup"]
+        issuer["fingerprint_sha256"] = hashlib.sha256(issuer["key_material"].encode()).hexdigest()
+
+        broker_proof = digest("broker-secret")
+        pub_cfg = {"credentialSha256": hashlib.sha256(broker_proof.encode()).hexdigest(), "roles": ["antigravity", "kimicode", "dsh"]}
+        (config / "headless-runner.json").write_text(json.dumps(pub_cfg), encoding="utf-8")
+        with patch("trisession.admin_auth.verify_protected_path", return_value=True):
+            coordinator.initialize(svc, dep, config)
+        self.assertEqual(svc._headless_runner_roles, ("antigravity", "kimicode", "dsh"))
+
+        with svc.store.connect() as db:
+            db.execute("UPDATE bindings SET workspace=?,account='fixture' WHERE role='codex'", (str(parent / "codex"),))
+            db.execute(
+                "INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
+                "transport,verified,verified_at,revoked_at,generation) VALUES ('dsh','dsh','dsh-desktop','fixture-dsh','fixture',?,"
+                "'fixture','mcp-claim','1',?,'','1')",
+                (str(workspace), utcnow()),
+            )
+
+        self.assertEqual(fixture.propose().get("state"), "pending")
+        decision = fixture.decide(fixture.card())
+        self.assertEqual(decision.get("state"), "committed", decision)
+        task_id = decision["taskId"]
+
+        proof_db = parent / "proof-dsh.sqlite3"
+        proof_db.touch()
+        (config / "mcp" / "dsh.json").write_text(json.dumps({
+            "endpointId": "dsh", "hostType": "dsh", "sessionKey": "dsh", "sessionId": "fixture-dsh",
+            "host": "dsh-desktop", "workspace": str(workspace), "roots": [str(workspace)],
+            "allowedClientSids": [fixture.sid],
+        }), encoding="utf-8")
+        with patch.dict("os.environ", {"TRISESSION_ALLOW_REAL_DELIVERY": "1"}):
+            base_server = ToolServer(
+                parent, config, "dsh", source="real", mode="native", proof_db=proof_db,
+                expected_conv_digest=digest("dsh"), _coordinator_service=svc, _caller_token=fixture.medium,
+            )
+
+        # 1) Dispatch dsh in auto mode with manual_wake=True without calling DSH desktop worktree_idle
+        att_dir = worktree_parent / ("e" * 32)
+        att_dir.mkdir()
+        phys = directory_physical_identity(str(att_dir))
+        acl = Mock()
+        attempt_row = {
+            "task_id": task_id, "role": "dsh", "attempt_no": "1",
+            "dispatch_id": f"{task_id}/dsh/a1", "delivery_id": "DEL-" + digest({"d": task_id})[:24],
+            "target_host": "dsh-desktop", "target_session_id": "fixture-dsh", "binding_generation": "1",
+            "target_workspace": str(att_dir), "target_workspace_real": phys["realPath"],
+            "target_workspace_dev": str(phys["dev"]), "target_workspace_ino": str(phys["ino"]),
+            "state": "manual_awaiting_claim", "write_state": "not_delivered",
+            "worktree_json": canonical({"dispatch_mode": "manual_wake", "execution_origin": "headless_cli",
+                                        "staging_repo": str(parent), "branch": "teamup/dsh-fixture", "base": "0" * 40}),
+            "created_at": utcnow(), "updated_at": utcnow(),
+        }
+        with patch.object(svc, "_load_coordinator_mcp_tool", return_value=(copy(base_server), {}, {}, "")), \
+             patch.object(svc, "_assert_pinned_worktree"), \
+             patch.object(svc, "_worktree_validate", return_value={"staging_repo": str(parent), "branch": "teamup/dsh-fixture", "base": "0" * 40}), \
+             patch.object(svc, "_manual_worktree_acl", return_value=(att_dir, acl, None)), \
+             patch.object(svc, "_pin_attempt_worktree", side_effect=lambda att, _f: {**json.loads(att["worktree_json"]), "commit": digest("dsh-commit")[:40]}), \
+             patch("trisession.admin_auth.verify_protected_path", return_value=True):
+            # 1) Verify _execute_shared_pilot_step skips worktree_idle for manual_wake before dispatch
+            svc.adapters.worktree_idle = Mock(side_effect=AssertionError("worktree_idle must not run for headless manual_wake"))
+            svc._worktree_policy = Mock(return_value=({"staging_repo": str(parent), "worktree_parent": str(worktree_parent)}, acl))
+            with patch("trisession.attempt_worktree._git", return_value=b"0" * 40), \
+                 patch.object(svc, "dispatch", return_value={"ok": True, "outcomes": [{"ok": True, "role": "dsh"}]}) as dispatch_spy:
+                busy_check = svc._execute_shared_pilot_step({
+                    "op": "shared_pilot_step", "action": "dispatch", "task_id": task_id,
+                    "step_id": "probe-skip-idle",
+                    "payload": {"roles": ["dsh"], "isolated_retry": {"expected_attempt": 0, "base": "0" * 40, "manual_wake": True}},
+                }, dep)
+            self.assertTrue(busy_check.get("ok"), busy_check)
+            svc.adapters.worktree_idle.assert_not_called()
+            dispatch_spy.assert_called_once()
+
+            svc.store.record(
+                "fixture.dsh_headless_dispatch",
+                rows={"attempts": attempt_row, "branches": svc._branch_put(task_id, "dsh", status="manual_awaiting_claim", current_attempt="1")},
+                task_id=task_id, role="dsh",
+            )
+
+            # 2) Real headless_take runs ApprovalQueue.request + durable_link_guard + _claim_manual_worktree
+            run_id = digest("dsh-run-1")
+            take = svc.handle_coordinator_pipe_request({"op": "headless_take", "role": "dsh", "runnerProof": broker_proof, "runId": run_id}, fixture.medium)
+            self.assertEqual(take["run"]["id"], run_id, take)
+            self.assertEqual(svc.attempt(task_id, "dsh", 1)["state"], "claimed")
+
+            # 3) External Medium IL caller trying to abuse headless-dsh-g1 credentials is blocked
+            rt = coordinator._headless_runtime_for(svc, "dsh")
+            creds = rt.credentials()
+            self.assertNotIn(pub_cfg["credentialSha256"], json.dumps(creds))
+            ext_srv = copy(base_server)
+            ext_srv._protected_headless = False
+            with self.assertRaises(DomainError):
+                svc._approval_queue.connection(ext_srv, creds["connection_id"], creds["connection_proof"], "1")
+            with self.assertRaises(DomainError):
+                svc._approval_queue.request(ext_srv, tool="trisession_list_tasks", args={"taskId": task_id}, call_id="ext-1", **creds)
+            with self.assertRaises(EndpointError):
+                with sqlite3.connect(proof_db) as pconn:
+                    ext_srv._verify_trusted_connection(pconn, eff_conn=creds["connection_id"], expected_gen="1", now=0.0, connection_proof=creds["connection_proof"])
+
+            # 4) Real headless_finish seals, submits, and passes _verify_shared_handback
+            (att_dir / "change.txt").write_text("dsh headless edit", encoding="utf-8")
+            with patch("trisession.attempt_worktree._verify_tree_paths"), \
+                 patch("trisession.attempt_worktree._worktree_metadata"), \
+                 patch("trisession.attempt_worktree._git", return_value=b"change.txt\0"):
+                finish = svc.handle_coordinator_pipe_request({
+                    "op": "headless_finish", "role": "dsh", "runnerProof": broker_proof, "runId": run_id,
+                    "result": {"outcome": "completed", "exitCode": 0, "outputSha256": digest("dsh-out"), "sessionSha256": digest("dsh-cli-sess")},
+                }, fixture.medium)
+            self.assertTrue(finish.get("ok"), finish)
+            self.assertEqual(finish.get("state"), "accepted")
+            handback = svc._attempt_receipt(task_id, "dsh", 1, "handback", "accepted")
+            with svc.store.connect() as conn:
+                conn.execute("BEGIN")
+                svc._verify_shared_handback(conn, task_id, "dsh", svc.binding("dsh"), svc.attempt(task_id, "dsh", 1), handback)
+
+            # 5) Subsequent task under strict after broker verification does NOT stall on advance() (calls verify_binding)
+            with svc.store.connect() as conn:
+                conn.execute("BEGIN")
+                start.set_approval_policy(conn, "strict")
+                conn.execute("COMMIT")
+            svc._record(
+                "fixture.finish_t1",
+                rows={
+                    "tasks": svc._task_put(task_id, status="accepted"),
+                    "attempts": dict(svc.attempt(task_id, "dsh", 1), write_state="sealed", stop_state="confirmed", children_stop_state="confirmed"),
+                    "branches": svc._branch_put(task_id, "dsh", status="reviewed", review_state="accepted"),
+                },
+                task_id=task_id,
+                consume_proof=False,
+            )
+            fixture.draft["request_id"] = "start-" + ("b" * 32)
+            self.assertEqual(fixture.propose().get("state"), "pending")
+            strict_decision = fixture.decide(fixture.card())
+            self.assertEqual(strict_decision.get("state"), "committed", strict_decision)
+            svc._record("fixture.broker_refresh", rows={"bindings": dict(svc.binding("dsh"), evidence_json=canonical({"method": "protected-desktop-cli-broker"}))}, actor="codex", consume_proof=False)
+            with patch.object(svc, "_execute_shared_pilot_step", return_value={"ok": False}) as step_spy:
+                start.advance(svc, dep)
+            self.assertTrue(any(c.args[0].get("action") == "verify_binding" and c.args[0].get("payload", {}).get("role") == "dsh" for c in step_spy.call_args_list), step_spy.call_args_list)

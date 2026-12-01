@@ -613,8 +613,14 @@ def advance(service, deployment):
                         note_wake_problem(role, f"{role}_headless_bridge_unavailable")
                         continue
                     if policy == "strict" and json.loads(binding.get("evidence_json") or "{}").get("method") == "protected-desktop-cli-broker":
-                        continue
-                if role == "dsh" and not _binding_fresh(binding):
+                        if role != "dsh":
+                            continue
+                if role == "dsh" and (
+                    not _binding_fresh(binding)
+                    or (policy == "strict" and json.loads(binding.get("evidence_json") or "{}").get("method") == "protected-desktop-cli-broker")
+                ) and not (
+                    role in getattr(service, "_headless_runner_roles", ()) and policy != "strict"
+                ):
                     epoch = digest([binding.get("generation"), binding.get("verified_at")])[:16]
                     if not step("verify_binding", role, {"role": role}, "-" + epoch).get("ok"):
                         note_wake_problem(role, "dsh_health_unverified")
@@ -624,7 +630,7 @@ def advance(service, deployment):
                         note_wake_problem(role, "opencode_health_unverified")
                     continue
                 payload["isolated_retry"] = {"expected_attempt": 0, "base": deployment["attempt_worktree"]["pilot_base"]}
-                if role in MANUAL_ROLES:
+                if role in MANUAL_ROLES or (role in getattr(service, "_headless_runner_roles", ()) and policy != "strict"):
                     payload["isolated_retry"]["manual_wake"] = True
             if int(branch["current_attempt"] or 0) == 0:
                 result = step("dispatch", role, payload)

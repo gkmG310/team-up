@@ -380,6 +380,36 @@ if ($InstallProduction) {
         }
         $headlessCli[$role] = @{path=$path; sha256=$entry.sha256; version=$entry.version}
     }
+    if ($null -ne $pins.headlessCli.PSObject.Properties['dsh']) {
+        $dshEntry = $pins.headlessCli.dsh
+        $dshPath = $dshEntry.path
+        if ($dshPath -isnot [string] -or $dshEntry.sha256 -isnot [string] -or
+            $dshEntry.asarSha256 -isnot [string] -or $dshEntry.version -isnot [string] -or
+            $dshPath -notmatch '^[A-Za-z]:\\' -or
+            ([IO.Path]::GetFileName($dshPath) -ine 'DeepSeek Harness.exe') -or
+            $dshEntry.sha256 -cnotmatch '^[a-f0-9]{64}\z' -or
+            $dshEntry.asarSha256 -cnotmatch '^[a-f0-9]{64}\z' -or
+            $dshEntry.version -notmatch '^[A-Za-z0-9._+ -]{1,64}\z') {
+            throw 'Pinned desktop CLI definition is invalid for dsh'
+        }
+        $dshParent = Split-Path -Parent $dshPath
+        $dshResDir = Join-Path $dshParent 'resources'
+        $dshAsar = Join-Path $dshResDir 'app.asar'
+        if (-not (Test-Path -LiteralPath $dshPath -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $dshAsar -PathType Leaf)) {
+            throw 'Pinned desktop CLI is missing for dsh'
+        }
+        foreach ($chk in @($dshParent, $dshResDir, $dshPath, $dshAsar)) {
+            if ((Get-Item -LiteralPath $chk -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'Pinned desktop CLI path uses an untrusted reparse point for dsh'
+            }
+        }
+        if ((Get-FileHash -LiteralPath $dshPath -Algorithm SHA256).Hash -ne $dshEntry.sha256 -or
+            (Get-FileHash -LiteralPath $dshAsar -Algorithm SHA256).Hash -ne $dshEntry.asarSha256) {
+            throw 'Pinned desktop CLI hash mismatch for dsh'
+        }
+        $headlessCli['dsh'] = @{path=$dshPath; sha256=$dshEntry.sha256; asarSha256=$dshEntry.asarSha256; version=$dshEntry.version}
+    }
 }
 if ($ValidateOnly) {
     foreach ($name in $bundleFiles) {

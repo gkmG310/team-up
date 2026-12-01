@@ -1421,19 +1421,30 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
                'public': (request['service_sid'], (request['desktop_sid'],)),
                'signer': (request['signer_sid'], ())}
     if 'headless_cli' in request:
-        from trisession.headless_coordinator import HEX, ROLES
+        from trisession.headless_coordinator import ALL_ROLES, HEX, ROLES
 
         cli = request['headless_cli']
-        if (profile[1] != 'Prod' or not isinstance(cli, dict) or set(cli) != set(ROLES)
-                or any(not isinstance(spec, dict) or set(spec) != {'path', 'sha256', 'version'}
-                       or not all(isinstance(value, str) and value for value in spec.values())
-                       or not Path(spec['path']).is_absolute() or not HEX.fullmatch(spec['sha256'])
-                       or len(spec['version']) > 64 for spec in cli.values())):
+        def _valid_cli_spec(role_name: str, spec: object) -> bool:
+            required = {'path', 'sha256', 'asarSha256', 'version'} if role_name == 'dsh' else {'path', 'sha256', 'version'}
+            return (
+                isinstance(spec, dict)
+                and set(spec) == required
+                and all(isinstance(value, str) and value for value in spec.values())
+                and Path(spec['path']).is_absolute()
+                and HEX.fullmatch(spec['sha256']) is not None
+                and ('asarSha256' not in spec or HEX.fullmatch(spec['asarSha256']) is not None)
+                and len(spec['version']) <= 64
+            )
+        if (profile[1] != 'Prod' or not isinstance(cli, dict) or not set(ROLES) <= set(cli) <= set(ALL_ROLES)
+                or any(not _valid_cli_spec(role_name, spec) for role_name, spec in cli.items())):
             raise ValueError('invalid pinned desktop CLI definitions')
         credential = secrets.token_hex(32)
-        publication['private']['headless-runner.json'] = {
+        private_record = {
             'credentialSha256': hashlib.sha256(credential.encode('ascii')).hexdigest(),
         }
+        if set(cli) != set(ROLES):
+            private_record['roles'] = [role for role in ALL_ROLES if role in cli]
+        publication['private']['headless-runner.json'] = private_record
         publication['public']['headless-runner.json'] = {
             'credential': credential, 'cli': cli, 'desktopSid': request['desktop_sid'],
         }

@@ -51,6 +51,7 @@ def main() -> int:
     window.add_argument("--same-desktop-high", action="store_true")
     window.add_argument("--detach-console", action="store_true")
     window.add_argument("--registration-path", type=Path, default=None)
+    window.add_argument("--no-auto-hide", action="store_true")
     register = commands.add_parser("register")
     register.add_argument("--connection-id", required=True)
     register.add_argument("--credential-sha", required=True)
@@ -107,6 +108,7 @@ def main() -> int:
         require_protected_registration=bool(
             args.same_desktop_high or (token and (token.elevated or token.integrity_level == "High"))
         ),
+        auto_hide_when_idle=bool(args.same_desktop_high and not args.no_auto_hide),
     )
 
 
@@ -341,6 +343,68 @@ def bring_window_to_front(app) -> bool:
         return False
 
 
+def bottom_right_geometry(
+    screen_w: int,
+    screen_h: int,
+    width: int,
+    height: int,
+    *,
+    margin_x: int = 24,
+    margin_y: int = 64,
+) -> str:
+    """Return a clamped lower-right window geometry string."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    x = max(0, int(screen_w) - w - int(margin_x))
+    y = max(0, int(screen_h) - h - int(margin_y))
+    return f"{w}x{h}+{x}+{y}"
+
+
+class IdlePresentationController:
+    """State tracker deciding whether the High IL window should show, hide, or stay put."""
+
+    def __init__(self, *, auto_hide_when_idle: bool = False) -> None:
+        self.auto_hide_when_idle = bool(auto_hide_when_idle)
+        self._seen_cards: frozenset[tuple[str, str]] = frozenset()
+        self._last_policy_target: str | None = None
+        self._manual_pinned: bool = False
+
+    def mark_user_restored(self) -> None:
+        self._manual_pinned = True
+
+    def mark_user_dismissed(self) -> None:
+        self._manual_pinned = False
+
+    def evaluate(
+        self,
+        *,
+        card_keys,
+        policy_target: str | None,
+        challenge_active: bool,
+        drawer_open: bool,
+    ) -> str:
+        keys = frozenset(card_keys)
+        norm_policy = policy_target or None
+        new_arrival = bool(keys - self._seen_cards) or bool(
+            norm_policy and norm_policy != self._last_policy_target
+        )
+        self._seen_cards = keys
+        self._last_policy_target = norm_policy
+        if new_arrival:
+            self._manual_pinned = False
+            return "show"
+        if (
+            self.auto_hide_when_idle
+            and not keys
+            and norm_policy is None
+            and not challenge_active
+            and not drawer_open
+            and not self._manual_pinned
+        ):
+            return "hide"
+        return "keep"
+
+
 class MouseApproval:
     def __init__(self):
         self.pressed = None
@@ -394,37 +458,119 @@ def run_window(
     require_protected_registration: bool = False,
     ops_summary: dict | None = None,
     pending_policy_request: dict | None = None,
+    auto_hide_when_idle: bool = False,
 ) -> int:
     import tkinter as tk
     from tkinter import ttk
 
+    bg_page = "#F7F8FA"
+    bg_card = "#FFFFFF"
+    border_subtle = "#E2E8F0"
+    fg_primary = "#0F172A"
+    fg_muted = "#64748B"
+    fg_accent = "#1D4ED8"
+    bg_banner = "#FEF3C7"
+    fg_banner = "#92400E"
+    font_title = ("Microsoft YaHei UI", 10, "bold")
+    font_body = ("Microsoft YaHei UI", 9)
+    font_small = ("Microsoft YaHei UI", 8)
+
+    compact_w, compact_h = 480, 440
+    expanded_w, expanded_h = 560, 620
+
     app = tk.Tk()
     app.title(policy_bridge.WINDOW_TITLE)
-    app.geometry("700x510")
-    frame = ttk.Frame(app, padding=16)
+    app.configure(bg=bg_page)
+    if auto_hide_when_idle:
+        app.geometry(bottom_right_geometry(app.winfo_screenwidth(), app.winfo_screenheight(), compact_w, compact_h))
+    else:
+        app.geometry(f"{compact_w}x{compact_h}")
+
+    style = ttk.Style()
+    if "clam" in style.theme_names():
+        style.theme_use("clam")
+    style.configure("Surface.TFrame", background=bg_page)
+    style.configure("Card.TFrame", background=bg_card)
+    style.configure("Banner.TFrame", background=bg_banner)
+    style.configure("Title.TLabel", background=bg_page, foreground=fg_primary, font=font_title)
+    style.configure("Muted.TLabel", background=bg_page, foreground=fg_muted, font=font_small)
+    style.configure("Feedback.TLabel", background=bg_page, foreground=fg_accent, font=font_small)
+    style.configure("Banner.TLabel", background=bg_banner, foreground=fg_banner, font=font_small)
+    style.configure("Badge.TLabel", background="#E2E8F0", foreground=fg_primary, font=font_small, padding=(8, 2))
+    style.configure("BadgeActive.TLabel", background="#DBEAFE", foreground="#1E40AF", font=font_small, padding=(8, 2))
+    style.configure("Compact.TLabelframe", background=bg_page)
+    style.configure("Compact.TLabelframe.Label", background=bg_page, foreground=fg_muted, font=font_small)
+    style.configure("Secondary.TButton", font=font_small, padding=(8, 4))
+
+    frame = ttk.Frame(app, padding=14, style="Surface.TFrame")
     frame.pack(expand=True, fill=tk.BOTH)
+
+    header = ttk.Frame(frame, style="Surface.TFrame")
+    header.pack(fill=tk.X)
+    ttk.Label(header, text=policy_bridge.WINDOW_TITLE, style="Title.TLabel").pack(side=tk.LEFT)
     status = tk.StringVar(value="等待读取")
-    ttk.Label(frame, textvariable=status).pack(anchor=tk.W)
-    ops_line = tk.StringVar(value=format_ops_summary_line(ops_summary) if isinstance(ops_summary, dict) else "")
-    ops_label = ttk.Label(frame, textvariable=ops_line)
-    if ops_line.get():
-        ops_label.pack(anchor=tk.W)
+    status_badge = ttk.Label(header, textvariable=status, style="Badge.TLabel")
+    status_badge.pack(side=tk.LEFT, padx=(8, 0))
+
+    header_btns = ttk.Frame(header, style="Surface.TFrame")
+    header_btns.pack(side=tk.RIGHT)
+
     feedback = tk.StringVar()
+    feedback_label = ttk.Label(frame, textvariable=feedback, style="Feedback.TLabel", wraplength=440)
+    feedback_label.pack(anchor=tk.W, pady=(4, 0))
+
     policies = {**policy_bridge.POLICY_LABELS, "default": policy_bridge.POLICY_LABELS["auto"]}
     current_policy = tk.StringVar()
-    ttk.Label(frame, textvariable=feedback).pack(anchor=tk.W)
-    entries = tk.Listbox(frame, height=5, exportselection=False)
-    entries.pack(fill=tk.X, pady=(8, 8))
-    details = ttk.Frame(frame)
+
+    entries = tk.Listbox(
+        frame,
+        height=4,
+        exportselection=False,
+        bg=bg_card,
+        fg=fg_primary,
+        selectbackground="#E2E8F0",
+        selectforeground=fg_primary,
+        highlightthickness=1,
+        highlightbackground=border_subtle,
+        relief="flat",
+        font=font_small,
+    )
+
+    cards: list[dict] = []
+    actions = ttk.Frame(frame, style="Surface.TFrame")
+    actions.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+
+    card_shell = tk.Frame(
+        frame,
+        bg=bg_card,
+        highlightthickness=1,
+        highlightbackground=border_subtle,
+        padx=12,
+        pady=10,
+    )
+    card_shell.pack(expand=True, fill=tk.BOTH, pady=(8, 0))
+
+    details = ttk.Frame(card_shell, style="Card.TFrame")
     details.pack(expand=True, fill=tk.BOTH)
-    body = tk.Text(details, height=11, wrap=tk.CHAR, state=tk.DISABLED)
+    body = tk.Text(
+        details,
+        height=9,
+        wrap=tk.CHAR,
+        state=tk.DISABLED,
+        bg=bg_card,
+        fg=fg_primary,
+        relief="flat",
+        borderwidth=0,
+        highlightthickness=0,
+        font=font_body,
+    )
+    body.tag_configure("idle", foreground=fg_muted)
+    body.tag_configure("key", foreground=fg_muted, font=font_small)
     scroll = ttk.Scrollbar(details, orient=tk.VERTICAL, command=body.yview)
     body.configure(yscrollcommand=scroll.set)
     scroll.pack(side=tk.RIGHT, fill=tk.Y)
     body.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
-    cards: list[dict] = []
-    actions = ttk.Frame(frame)
-    actions.pack(fill=tk.X, pady=(8, 0))
+
     mouse = MouseApproval()
     displayed_key = None
     challenge_text = ""
@@ -436,12 +582,118 @@ def run_window(
         value=format_policy_request_preview(active_policy_request) if active_policy_request else ""
     )
 
+    presenter = IdlePresentationController(auto_hide_when_idle=auto_hide_when_idle)
+    drawer_open = False
+    hide_timer = None
+    clear_prog_timer = None
+    expecting_programmatic_show = False
+    ops_line = tk.StringVar(value=format_ops_summary_line(ops_summary) if isinstance(ops_summary, dict) else "")
+
+    def _resize_and_anchor(width: int, height: int) -> None:
+        if auto_hide_when_idle:
+            app.geometry(bottom_right_geometry(app.winfo_screenwidth(), app.winfo_screenheight(), width, height))
+        else:
+            app.geometry(f"{width}x{height}")
+
+    def cancel_hide_timer() -> None:
+        nonlocal hide_timer
+        if hide_timer is not None:
+            try:
+                app.after_cancel(hide_timer)
+            except Exception:
+                pass
+            hide_timer = None
+
+    def show_window_now() -> None:
+        nonlocal expecting_programmatic_show, clear_prog_timer
+        cancel_hide_timer()
+        if clear_prog_timer is not None:
+            try:
+                app.after_cancel(clear_prog_timer)
+            except Exception:
+                pass
+            clear_prog_timer = None
+        expecting_programmatic_show = True
+        w, h = (expanded_w, expanded_h) if drawer_open else (compact_w, compact_h)
+        _resize_and_anchor(w, h)
+        bring_window_to_front(app)
+        clear_prog_timer = app.after(200, _clear_programmatic_flag)
+
+    def _clear_programmatic_flag() -> None:
+        nonlocal expecting_programmatic_show, clear_prog_timer
+        clear_prog_timer = None
+        expecting_programmatic_show = False
+
+    def dismiss_to_taskbar() -> None:
+        cancel_hide_timer()
+        presenter.mark_user_dismissed()
+        if auto_hide_when_idle:
+            try:
+                app.iconify()
+            except Exception:
+                pass
+
+    def _perform_idle_hide() -> None:
+        nonlocal hide_timer
+        hide_timer = None
+        if not auto_hide_when_idle:
+            return
+        if (
+            not cards
+            and active_policy_request is None
+            and not (challenge_text and challenge_expires > time.time())
+            and not drawer_open
+            and not presenter._manual_pinned
+        ):
+            try:
+                app.iconify()
+            except Exception:
+                pass
+
+    def apply_presentation(*, delay_ms: int = 400) -> None:
+        nonlocal hide_timer
+        challenge_active = bool(challenge_text and challenge_expires > time.time())
+        policy_target = active_policy_request.get("target_policy") if active_policy_request else None
+        card_keys = {(c["requestId"], c["displayedDigest"]) for c in cards}
+        action = presenter.evaluate(
+            card_keys=card_keys,
+            policy_target=policy_target,
+            challenge_active=challenge_active,
+            drawer_open=drawer_open,
+        )
+        if action == "show":
+            show_window_now()
+        elif action == "hide":
+            if hide_timer is None:
+                hide_timer = app.after(delay_ms, _perform_idle_hide)
+        else:
+            if not (not card_keys and policy_target is None and not challenge_active and not drawer_open):
+                cancel_hide_timer()
+
     def selected():
         indices = entries.curselection()
         return cards[indices[0]] if indices else None
 
     def start_button_label(card):
         approve.configure(text="批准并排队" if card and card.get("draft") and start_will_queue else "批准本次")
+
+    def sync_entries_visibility():
+        if len(cards) > 1:
+            if not entries.winfo_manager():
+                entries.pack(fill=tk.X, before=card_shell, pady=(8, 0))
+        else:
+            if entries.winfo_manager():
+                entries.pack_forget()
+
+    def sync_pending_policy_banner():
+        if not manual_binding:
+            return
+        if active_policy_request is not None:
+            if not pending_policy_bar.winfo_manager():
+                pending_policy_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        else:
+            if pending_policy_bar.winfo_manager():
+                pending_policy_bar.pack_forget()
 
     def show(_event=None):
         nonlocal displayed_key
@@ -481,10 +733,15 @@ def run_window(
                 fields.extend((step["participant"], step["task_role"]) for step in draft["plan"])
                 if card.get("baseCommit"):
                     fields.append(("Git 基线", card["baseCommit"]))
-            body.insert(tk.END, "\n".join(f"{label}  {value}" for label, value in fields))
+            for idx, (label, value) in enumerate(fields):
+                if idx > 0:
+                    body.insert(tk.END, "\n")
+                body.insert(tk.END, f"{label}  ", "key")
+                body.insert(tk.END, f"{value}")
             for item in card.get("artifacts", []):
                 label = '主控分支' if item['name'] == 'codex' and not item['sha256'] else '工件'
-                body.insert(tk.END, f"\n{label}  {item['name']}  {item['sha256']}")
+                body.insert(tk.END, f"\n{label}  ", "key")
+                body.insert(tk.END, f"{item['name']}  {item['sha256']}")
                 if item.get("attempt") is not None:
                     body.insert(tk.END, f"  尝试 {item['attempt']}")
                 if item.get("commit"):
@@ -499,28 +756,42 @@ def run_window(
                     body.insert(tk.END, f"\n  交回  {item['handback']}  评审  {item.get('review', '')}")
         elif show_challenge:
             body.insert(tk.END, challenge_text)
+        else:
+            body.insert(tk.END, "当前无待确认请求，有新任务或关键操作时将自动弹出。", "idle")
         body.configure(state=tk.DISABLED)
         if copy is not None:
             copy.configure(state=tk.NORMAL if show_challenge else tk.DISABLED)
         reject.configure(state=tk.NORMAL if card else tk.DISABLED)
         start_button_label(card)
-        approve.configure(relief="raised" if card else "flat",
-                          foreground="#15252b" if card else "#6b7377")
+        approve.configure(
+            relief="flat",
+            background=fg_primary if card else "#E2E8F0",
+            foreground="#FFFFFF" if card else "#94A3B8",
+            cursor="hand2" if card else "",
+        )
 
-    def refresh():
+    def refresh(*, hide_delay_ms: int = 400):
         nonlocal start_will_queue, active_policy_request
         try:
             result = call("approval_pending")
             if isinstance(result, dict) and result.get("ok") is True:
                 updated = validated_pending_cards(result)
                 start_will_queue = result.get("startWillQueue") is True
-                status.set(f"待确认 {len(updated)} 项")
+                if updated:
+                    status.set(f"待确认 {len(updated)} 项")
+                    status_badge.configure(style="BadgeActive.TLabel")
+                else:
+                    status.set("空闲待命" if auto_hide_when_idle else "待确认 0 项")
+                    status_badge.configure(style="Badge.TLabel")
                 if isinstance(result.get("opsSummary"), dict):
                     line = format_ops_summary_line(result["opsSummary"])
                     if line:
                         ops_line.set(line)
                         if not ops_label.winfo_manager():
-                            ops_label.pack(anchor=tk.W, before=entries)
+                            if manual_binding:
+                                ops_label.pack(anchor=tk.W, before=policy_controls, pady=(0, 4))
+                            else:
+                                ops_label.pack(anchor=tk.W, before=card_shell, pady=(4, 0))
                 if "pendingPolicyRequest" in result:
                     try:
                         active_policy_request = normalize_policy_request(result.get("pendingPolicyRequest"))
@@ -531,35 +802,48 @@ def run_window(
                     )
                 if manual_binding:
                     current_policy.set("当前 " + policies.get(result.get("approvalPolicy"), "待验证"))
+                    sync_pending_policy_banner()
                 if updated == cards:
                     start_button_label(selected())
                     if challenge_text and challenge_expires <= time.time() and selected() is None:
                         show()
+                    apply_presentation(delay_ms=hide_delay_ms)
                     return
                 previous = selected()
                 previous_key = (previous['requestId'], previous['displayedDigest']) if previous else None
                 previous_scroll = body.yview()[0]
+                mouse.cancel()
                 cards[:] = updated
                 entries.delete(0, tk.END)
                 for card in cards:
                     entries.insert(tk.END, f"{card['taskId']}  ·  {card['tool']}  ·  a{card['attempt']}")
+                selected_match = False
                 for index, card in enumerate(cards):
                     if (card['requestId'], card['displayedDigest']) == previous_key:
                         entries.selection_set(index)
+                        selected_match = True
                         break
+                if not selected_match and cards:
+                    entries.selection_set(0)
+                sync_entries_visibility()
                 show()
                 if previous_key and displayed_key == previous_key:
                     body.yview_moveto(previous_scroll)
+                apply_presentation(delay_ms=hide_delay_ms)
             else:
                 status.set("无法读取待审卡")
+                status_badge.configure(style="Badge.TLabel")
                 cards.clear()
                 entries.delete(0, tk.END)
+                sync_entries_visibility()
                 mouse.cancel()
                 show()
         except (OSError, ValueError, TypeError, KeyError, OverflowError):
             status.set("无法验证或连接协调器")
+            status_badge.configure(style="Badge.TLabel")
             cards.clear()
             entries.delete(0, tk.END)
+            sync_entries_visibility()
             mouse.cancel()
             show()
 
@@ -579,7 +863,7 @@ def run_window(
             except (OSError, ValueError):
                 feedback.set("审批结果未知")
                 return
-        refresh()
+        refresh(hide_delay_ms=1800)
         if result.get("code") == "rebind_native_target_unverified":
             feedback.set("当前无法核验目标会话空闲，请核对宿主后重试批准")
             return
@@ -596,18 +880,73 @@ def run_window(
                       "needs_verification": "结果待核，请在原会话查同一请求"}.get(
             result.get("state"), "审批未生效，请核对最新待审卡"))
 
-    ttk.Button(actions, text="刷新", command=refresh).pack(side=tk.LEFT)
-    reject = ttk.Button(actions, text="拒绝", command=lambda: decide("reject"))
+    ttk.Button(actions, text="刷新", style="Secondary.TButton", command=refresh).pack(side=tk.LEFT)
+    reject = ttk.Button(actions, text="拒绝", style="Secondary.TButton", command=lambda: decide("reject"))
     reject.pack(side=tk.RIGHT, padx=(8, 0))
     # A label has no built-in keyboard approval or button command.
-    approve = tk.Label(actions, text="批准本次", padx=16, pady=6,
-                       borderwidth=1, takefocus=False, highlightthickness=0)
+    approve = tk.Label(actions, text="批准本次", padx=18, pady=7,
+                       borderwidth=0, takefocus=False, highlightthickness=0, font=font_body)
     approve.pack(side=tk.RIGHT)
 
+    if auto_hide_when_idle:
+        ttk.Button(header_btns, text="收起", style="Secondary.TButton", command=dismiss_to_taskbar).pack(side=tk.RIGHT)
+        app.protocol("WM_DELETE_WINDOW", dismiss_to_taskbar)
+
     if manual_binding:
-        policy_controls = ttk.Frame(frame)
-        policy_controls.pack(fill=tk.X, before=actions)
-        ttk.Label(policy_controls, textvariable=current_policy).pack(side=tk.LEFT, padx=(0, 10))
+        pending_policy_bar = ttk.Frame(frame, padding=(10, 6), style="Banner.TFrame")
+        ttk.Label(pending_policy_bar, textvariable=pending_policy_var, style="Banner.TLabel", wraplength=320).pack(
+            side=tk.LEFT, padx=(0, 8)
+        )
+        apply_req_mouse = MouseApproval()
+        apply_req_btn = tk.Label(
+            pending_policy_bar,
+            text="确认切换档位",
+            relief="flat",
+            padx=10,
+            pady=4,
+            bg="#D97706",
+            fg="#FFFFFF",
+            font=font_small,
+            takefocus=False,
+            cursor="hand2",
+        )
+        apply_req_btn.pack(side=tk.RIGHT)
+
+        def confirm_pending_policy(event):
+            nonlocal active_policy_request
+            inside = 0 <= event.x < apply_req_btn.winfo_width() and 0 <= event.y < apply_req_btn.winfo_height()
+            req = active_policy_request
+            target = req["target_policy"] if req else None
+            if not apply_req_mouse.release(target if inside and target else None):
+                return
+            reply = activate_policy_change(call, target)
+            if reply.get("ok") is True:
+                current_policy.set("当前 " + policies[reply["approvalPolicy"]])
+                active_policy_request = None
+                pending_policy_var.set("")
+                sync_pending_policy_banner()
+                feedback.set("已物理确认档位变更，适用于随后提出的新任务。")
+                apply_presentation(delay_ms=1800)
+            elif reply.get("code") == "coordinator_unavailable":
+                feedback.set("无法验证或连接协调器")
+            else:
+                feedback.set("待确认档位切换未生效")
+
+        apply_req_btn.bind(
+            "<ButtonPress-1>",
+            lambda _event: apply_req_mouse.press(active_policy_request["target_policy"] if active_policy_request else None),
+        )
+        apply_req_btn.bind("<ButtonRelease-1>", confirm_pending_policy)
+        apply_req_btn.bind("<Leave>", lambda _event: apply_req_mouse.cancel())
+
+        admin_drawer = ttk.Frame(frame, style="Surface.TFrame", padding=(0, 8, 0, 0))
+        ops_label = ttk.Label(admin_drawer, textvariable=ops_line, style="Muted.TLabel")
+
+        policy_controls = ttk.LabelFrame(admin_drawer, text="审批档位", style="Compact.TLabelframe", padding=6)
+        policy_controls.pack(fill=tk.X, pady=(0, 6))
+        if ops_line.get():
+            ops_label.pack(anchor=tk.W, before=policy_controls, pady=(0, 4))
+        ttk.Label(policy_controls, textvariable=current_policy, style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 8))
         policy_mouse = MouseApproval()
 
         def set_policy(event, policy, widget):
@@ -624,45 +963,23 @@ def run_window(
                 feedback.set("当前审批策略未修改")
 
         for policy, title in policy_bridge.POLICY_LABELS.items():
-            label = tk.Label(policy_controls, text=title, relief="raised", padx=8, takefocus=False)
+            label = tk.Label(
+                policy_controls,
+                text=title,
+                relief="flat",
+                padx=8,
+                pady=3,
+                bg="#E2E8F0",
+                fg=fg_primary,
+                font=font_small,
+                takefocus=False,
+                cursor="hand2",
+            )
             label.pack(side=tk.LEFT, padx=(0, 4))
             label.bind("<ButtonPress-1>", lambda _event, p=policy: policy_mouse.press(p))
             label.bind("<ButtonRelease-1>", lambda event, p=policy, widget=label: set_policy(event, p, widget))
             label.bind("<Leave>", lambda _event: policy_mouse.cancel())
 
-        pending_policy_bar = ttk.Frame(frame)
-        pending_policy_bar.pack(fill=tk.X, before=actions, pady=(4, 2))
-        ttk.Label(pending_policy_bar, textvariable=pending_policy_var).pack(side=tk.LEFT, padx=(0, 8))
-        apply_req_mouse = MouseApproval()
-        apply_req_btn = tk.Label(
-            pending_policy_bar, text="确认切换档位", relief="raised", padx=8, takefocus=False
-        )
-        apply_req_btn.pack(side=tk.RIGHT)
-
-        def confirm_pending_policy(event):
-            nonlocal active_policy_request
-            inside = 0 <= event.x < apply_req_btn.winfo_width() and 0 <= event.y < apply_req_btn.winfo_height()
-            req = active_policy_request
-            target = req["target_policy"] if req else None
-            if not apply_req_mouse.release(target if inside and target else None):
-                return
-            reply = activate_policy_change(call, target)
-            if reply.get("ok") is True:
-                current_policy.set("当前 " + policies[reply["approvalPolicy"]])
-                active_policy_request = None
-                pending_policy_var.set("")
-                feedback.set("已物理确认档位变更，适用于随后提出的新任务。")
-            elif reply.get("code") == "coordinator_unavailable":
-                feedback.set("无法验证或连接协调器")
-            else:
-                feedback.set("待确认档位切换未生效")
-
-        apply_req_btn.bind(
-            "<ButtonPress-1>",
-            lambda _event: apply_req_mouse.press(active_policy_request["target_policy"] if active_policy_request else None),
-        )
-        apply_req_btn.bind("<ButtonRelease-1>", confirm_pending_policy)
-        apply_req_btn.bind("<Leave>", lambda _event: apply_req_mouse.cancel())
         app.bind("<FocusOut>", lambda _event: (policy_mouse.cancel(), apply_req_mouse.cancel()), add="+")
         app.bind("<Unmap>", lambda _event: (policy_mouse.cancel(), apply_req_mouse.cancel()), add="+")
 
@@ -709,15 +1026,19 @@ def run_window(
                 app.clipboard_clear()
                 app.clipboard_append(challenge_text)
 
-        binding_controls = ttk.LabelFrame(frame, text="绑定手动端")
-        binding_controls.pack(fill=tk.X, before=actions)
-        rebind_controls = ttk.LabelFrame(frame, text="更换会话")
-        rebind_controls.pack(fill=tk.X, before=actions)
+        binding_controls = ttk.LabelFrame(admin_drawer, text="绑定手动端", style="Compact.TLabelframe", padding=6)
+        binding_controls.pack(fill=tk.X, pady=(0, 6))
+        rebind_controls = ttk.LabelFrame(admin_drawer, text="更换会话", style="Compact.TLabelframe", padding=6)
+        rebind_controls.pack(fill=tk.X)
+        rebind_manual_row = ttk.Frame(rebind_controls, style="Surface.TFrame")
+        rebind_manual_row.pack(fill=tk.X, pady=(0, 4))
+        rebind_native_row = ttk.Frame(rebind_controls, style="Surface.TFrame")
+        rebind_native_row.pack(fill=tk.X)
         for role, name in (("kimiwork", "Kimi Work"), ("kimicode", "Kimi Code"), ("antigravity", "Antigravity")):
-            ttk.Button(binding_controls, text=name,
-                       command=lambda r=role, n=name: issue_binding_challenge(r, n)).pack(side=tk.LEFT)
-            ttk.Button(rebind_controls, text=name,
-                       command=lambda r=role, n=name: issue_binding_challenge(r, n, rebind=True)).pack(side=tk.LEFT)
+            ttk.Button(binding_controls, text=name, style="Secondary.TButton",
+                       command=lambda r=role, n=name: issue_binding_challenge(r, n)).pack(side=tk.LEFT, padx=(0, 4))
+            ttk.Button(rebind_manual_row, text=name, style="Secondary.TButton",
+                       command=lambda r=role, n=name: issue_binding_challenge(r, n, rebind=True)).pack(side=tk.LEFT, padx=(0, 4))
 
         def request_native_rebind(role, name):
             mouse.cancel()
@@ -742,14 +1063,36 @@ def run_window(
                 feedback.set("无法验证或连接协调器")
             show()
 
-        ttk.Label(rebind_controls, text="会话 ID").pack(side=tk.LEFT, padx=(8, 2))
-        native_target = ttk.Entry(rebind_controls, width=24)
-        native_target.pack(side=tk.LEFT)
+        ttk.Label(rebind_native_row, text="会话 ID", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 4))
+        native_target = ttk.Entry(rebind_native_row, width=22)
+        native_target.pack(side=tk.LEFT, padx=(0, 4))
         for role, name in (("dsh", "DSH"), ("opencode", "OpenCode")):
-            ttk.Button(rebind_controls, text=name,
-                       command=lambda r=role, n=name: request_native_rebind(r, n)).pack(side=tk.LEFT)
-        copy = ttk.Button(actions, text="复制参数", command=copy_challenge, state=tk.DISABLED)
-        copy.pack(side=tk.RIGHT)
+            ttk.Button(rebind_native_row, text=name, style="Secondary.TButton",
+                       command=lambda r=role, n=name: request_native_rebind(r, n)).pack(side=tk.LEFT, padx=(0, 4))
+        copy = ttk.Button(actions, text="复制参数", style="Secondary.TButton", command=copy_challenge, state=tk.DISABLED)
+        copy.pack(side=tk.LEFT, padx=(6, 0))
+
+        def toggle_drawer():
+            nonlocal drawer_open
+            drawer_open = not drawer_open
+            if drawer_open:
+                cancel_hide_timer()
+                drawer_btn.configure(text="收起管理 ▴")
+                admin_drawer.pack(side=tk.BOTTOM, fill=tk.X)
+                _resize_and_anchor(expanded_w, expanded_h)
+            else:
+                drawer_btn.configure(text="更多管理 ▾")
+                admin_drawer.pack_forget()
+                _resize_and_anchor(compact_w, compact_h)
+                apply_presentation(delay_ms=400)
+
+        drawer_btn = ttk.Button(header_btns, text="更多管理 ▾", style="Secondary.TButton", command=toggle_drawer)
+        drawer_btn.pack(side=tk.RIGHT, padx=(0, 6) if auto_hide_when_idle else 0)
+        sync_pending_policy_banner()
+    else:
+        ops_label = ttk.Label(frame, textvariable=ops_line, style="Muted.TLabel")
+        if ops_line.get():
+            ops_label.pack(anchor=tk.W, before=card_shell, pady=(4, 0))
 
     def card_key():
         card = selected()
@@ -768,12 +1111,30 @@ def run_window(
     approve.bind("<KeyPress>", lambda _event: "break")
     app.bind("<FocusOut>", lambda _event: mouse.cancel(), add="+")
     app.bind("<Unmap>", lambda _event: mouse.cancel(), add="+")
+    if auto_hide_when_idle:
+        def _on_map(_event=None):
+            if _event is not None and _event.widget is not app:
+                return
+            if not expecting_programmatic_show and presenter._seen_cards is not None:
+                try:
+                    if app.state() == "normal":
+                        cancel_hide_timer()
+                        presenter.mark_user_restored()
+                except Exception:
+                    pass
+        app.bind("<Map>", _on_map, add="+")
+
     entries.bind("<<ListboxSelect>>", show)
+
     def poll():
         refresh()
         app.after(1500, poll)
 
-    app.bind("<<TeamUpFocus>>", lambda _event: bring_window_to_front(app), add="+")
+    def _handle_focus_event(_event=None):
+        presenter.mark_user_restored()
+        show_window_now()
+
+    app.bind("<<TeamUpFocus>>", _handle_focus_event, add="+")
     entries.focus_set()
     app.update_idletasks()
     if registration_path is not None and os.name == "nt":
@@ -790,7 +1151,9 @@ def run_window(
             )
         except (OSError, ValueError, PermissionError):
             pass
+    expecting_programmatic_show = True
     poll()
+    app.after(200, _clear_programmatic_flag)
     try:
         app.mainloop()
     finally:

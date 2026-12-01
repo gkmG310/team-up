@@ -82,3 +82,36 @@ class HighApprovalTests(unittest.TestCase):
         click.press(card)
         click.cancel()
         self.assertFalse(click.release(card))
+
+    def test_idle_presentation_controller_and_bottom_right_geometry(self):
+        path = Path(__file__).resolve().parents[1] / "scripts" / "approval_window.py"
+        spec = importlib.util.spec_from_file_location("approval_window_present_test", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(mod.bottom_right_geometry(1920, 1080, 480, 440), "480x440+1416+576")
+        self.assertEqual(mod.bottom_right_geometry(320, 240, 480, 440), "480x440+0+0")
+
+        ctrl = mod.IdlePresentationController(auto_hide_when_idle=True)
+        # Empty startup -> auto-hide
+        self.assertEqual(ctrl.evaluate(card_keys=(), policy_target=None, challenge_active=False, drawer_open=False), "hide")
+        # New pending card wakes up window
+        self.assertEqual(ctrl.evaluate(card_keys={("req-1", "sha-1")}, policy_target=None, challenge_active=False, drawer_open=False), "show")
+        # Same card stays visible without re-stealing focus
+        self.assertEqual(ctrl.evaluate(card_keys={("req-1", "sha-1")}, policy_target=None, challenge_active=False, drawer_open=False), "keep")
+        # Emptied after decision -> auto-hide again
+        self.assertEqual(ctrl.evaluate(card_keys=(), policy_target=None, challenge_active=False, drawer_open=False), "hide")
+        # New policy change request wakes up window
+        self.assertEqual(ctrl.evaluate(card_keys=(), policy_target="strict", challenge_active=False, drawer_open=False), "show")
+        self.assertEqual(ctrl.evaluate(card_keys=(), policy_target="strict", challenge_active=False, drawer_open=False), "keep")
+        self.assertEqual(ctrl.evaluate(card_keys=(), policy_target=None, challenge_active=False, drawer_open=False), "hide")
+        # User restore pins open; active drawer or challenge also keeps open
+        ctrl.mark_user_restored()
+        self.assertEqual(ctrl.evaluate(card_keys=(), policy_target=None, challenge_active=False, drawer_open=False), "keep")
+        ctrl.mark_user_dismissed()
+        self.assertEqual(ctrl.evaluate(card_keys=(), policy_target=None, challenge_active=True, drawer_open=False), "keep")
+        self.assertEqual(ctrl.evaluate(card_keys=(), policy_target=None, challenge_active=False, drawer_open=True), "keep")
+        self.assertEqual(ctrl.evaluate(card_keys=(), policy_target=None, challenge_active=False, drawer_open=False), "hide")
+
+        non_hiding = mod.IdlePresentationController(auto_hide_when_idle=False)
+        self.assertEqual(non_hiding.evaluate(card_keys=(), policy_target=None, challenge_active=False, drawer_open=False), "keep")

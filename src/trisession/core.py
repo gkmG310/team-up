@@ -2487,13 +2487,15 @@ class Service:
                 if not isinstance(spec, dict):
                     return {'ok': False, 'code': 'worktree_dispatch_not_ready'}
                 manual = roles[0] in ('kimiwork', 'kimicode', 'antigravity')
+                headless_native = not manual and roles[0] in getattr(self, '_headless_runner_roles', ())
                 required = {'expected_attempt', 'base'} | ({'manual_wake'} if manual else set())
                 valid = (roles[0] in ('dsh', 'opencode', 'kimiwork', 'kimicode', 'antigravity')
                          and set(payload) == {'roles', 'isolated_retry'} and isinstance(spec, dict)
-                         and set(spec) == required and type(spec.get('expected_attempt')) is int
+                         and (set(spec) == required or (headless_native and set(spec) == {'expected_attempt', 'base', 'manual_wake'}))
+                         and type(spec.get('expected_attempt')) is int
                          and spec['expected_attempt'] == 0 and isinstance(spec.get('base'), str)
                          and re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', spec['base']) is not None
-                         and (not manual or spec.get('manual_wake') is True))
+                         and ((spec.get('manual_wake') is True) if 'manual_wake' in spec else not manual))
         elif action == 'review':
             valid = (set(payload) <= {'role', 'decision', 'note', 'attempt_no', 'handback_id'}
                      and {'role', 'decision', 'attempt_no', 'handback_id'} <= set(payload)
@@ -2577,7 +2579,8 @@ class Service:
                 if (not hmac.compare_digest(base, frozen_base)
                         or not hmac.compare_digest(payload['isolated_retry']['base'], frozen_base)):
                     return {'ok': False, 'code': 'worktree_base_mismatch'}
-                if getattr(self, "_production_task_preauth", False) and payload['roles'][0] in ('dsh', 'opencode'):
+                if (getattr(self, "_production_task_preauth", False) and payload['roles'][0] in ('dsh', 'opencode')
+                        and payload['isolated_retry'].get('manual_wake') is not True):
                     if payload['roles'][0] == 'opencode':
                         from .opencode_pilot import idle_confirmed
                         idle = idle_confirmed(self, target)
@@ -5074,8 +5077,10 @@ class Service:
 
             require_completed(attempt)
         if (manual and mode != "manual_wake"
-                or not manual and (not self._native_mcp_dispatch(attempt, binding)
-                                   or (role == "opencode" and mode != "opencode_native"))):
+                or (not manual and metadata.get("execution_origin") == "headless_cli" and mode != "manual_wake")
+                or (not manual and metadata.get("execution_origin") != "headless_cli"
+                    and (not self._native_mcp_dispatch(attempt, binding)
+                         or (role == "opencode" and mode != "opencode_native")))):
             raise DomainError("branches_not_accepted", "交回缺少该端的真实派工证据", exit_code=EXIT_BLOCKED)
         server, _, _, _ = self._load_coordinator_mcp_tool(
             "list_mcp_tasks", {"endpoint_id": role, "tool_args": {}},
@@ -6303,7 +6308,8 @@ class Service:
         task_id = task["task_id"]
         keys = {"expected_attempt", "base"}
         manual_wake = isinstance(spec, dict) and spec.get("manual_wake") is True
-        if manual_wake and (self.source == "synthetic" or self._kimiwork_runtime is not None or self._manual_runtimes):
+        if manual_wake and (self.source == "synthetic" or self._kimiwork_runtime is not None or self._manual_runtimes
+                           or role in getattr(self, "_headless_runner_roles", ())):
             keys.add("manual_wake")
         if self.source == "synthetic":
             keys.update(("staging_repo", "worktree_parent", "main_repo"))
@@ -6337,13 +6343,26 @@ class Service:
             session_key = branch["session_key"]
             harness = branch["harness"]
             runtime = self._manual_runtime_for(harness)
-            if runtime is None:
+            if runtime is None and harness in getattr(self, "_headless_runner_roles", ()):
+                endpoint = self._load_coordinator_mcp_tool(
+                    "list_mcp_tasks",
+                    {"endpoint_id": harness, "tool_args": {}},
+                    self._service_token,
+                    approval_setup=True,
+                    kimiwork_internal=False,
+                )[0].endpoint
+                binding = self._mcp_binding(endpoint)
+                gaps = [] if (self._mcp_branch(task_id, endpoint)["role"] == role
+                              and session_key == endpoint["sessionKey"]
+                              and harness == endpoint["endpointId"] == binding.get("harness")) else ["wrong headless endpoint"]
+            elif runtime is None:
                 raise DomainError("manual_worktree_scope", "手动端点未登记", exit_code=EXIT_BLOCKED)
-            endpoint = runtime.server(self._service_token, setup=True).endpoint
-            binding = self._mcp_binding(endpoint)
-            gaps = [] if (self._mcp_branch(task_id, endpoint)["role"] == role
-                          and session_key == endpoint["sessionKey"]
-                          and harness == endpoint["endpointId"] == binding.get("harness")) else ["wrong manual endpoint"]
+            else:
+                endpoint = runtime.server(self._service_token, setup=True).endpoint
+                binding = self._mcp_binding(endpoint)
+                gaps = [] if (self._mcp_branch(task_id, endpoint)["role"] == role
+                              and session_key == endpoint["sessionKey"]
+                              and harness == endpoint["endpointId"] == binding.get("harness")) else ["wrong manual endpoint"]
         else:
             session_key = branch.get("session_key") or role
             harness = branch.get("harness") or role
@@ -6356,7 +6375,9 @@ class Service:
                 binding, gaps, session_key, harness = self._binding_problem(task_id, role)
         if gaps or not binding or (old and not self._same_attempt_target(old, binding)):
             raise DomainError("worktree_binding_stale", "原宿主绑定不可用或已变更", exit_code=EXIT_BLOCKED)
-        manual_allowed = harness == "kimiwork" if self.source == "synthetic" else self._manual_runtime_for(harness) is not None
+        manual_allowed = (harness == "kimiwork" if self.source == "synthetic"
+                          else (self._manual_runtime_for(harness) is not None
+                                or harness in getattr(self, "_headless_runner_roles", ())))
         if manual_wake and (not manual_allowed or old_no != 0):
             raise DomainError("manual_worktree_scope", "手动工作树只开放已登记端点的首次尝试", exit_code=EXIT_BLOCKED)
         if self.source == "real" and not manual_wake and not self._uses_mcp_dispatch(binding):
@@ -6568,7 +6589,8 @@ class Service:
     @_serialized
     def recover_manual_worktrees(self) -> dict[str, int]:
         """Recover interrupted ACL activation conservatively; never issue proof or grant access."""
-        if self.source != "synthetic" and self._kimiwork_runtime is None and not self._manual_runtimes:
+        if (self.source != "synthetic" and self._kimiwork_runtime is None
+                and not self._manual_runtimes and not getattr(self, "_headless_runner_roles", ())):
             raise DomainError("manual_recovery_unavailable", "手动领取恢复仅在隔离验收启用", exit_code=EXIT_BLOCKED)
         held = sealed = 0
         for attempt in self.store.rows("attempts"):
@@ -6608,7 +6630,14 @@ class Service:
         native = endpoint.get("hostType") == "opencode"
         manual_host = endpoint.get("hostType")
         manual = manual_host == "kimiwork" if self.source == "synthetic" else self._manual_runtime_for(manual_host) is not None
-        eligible = self._native_mcp_dispatch(attempt, binding) if native else manual
+        headless_native = (
+            not native
+            and not manual
+            and manual_host == endpoint.get("endpointId")
+            and manual_host in getattr(self, "_headless_runner_roles", ())
+            and json.loads(attempt.get("worktree_json") or "{}").get("execution_origin") == "headless_cli"
+        )
+        eligible = self._native_mcp_dispatch(attempt, binding) if native else (manual or headless_native)
         expected = "delivered" if native else "manual_awaiting_claim"
         if not eligible or not self._same_attempt_target(attempt, binding):
             raise DomainError("manual_claim_unavailable", "独立工作树领取入口未放行", exit_code=EXIT_BLOCKED)

@@ -168,7 +168,8 @@ class ApprovalQueue:
         for key, intent in list(self.intents.items()):
             if intent.state in ("pending", "approved") and (
                 now >= intent.deadline or ((intent.server.endpoint.get("hostType") not in ("kimiwork", "kimicode")
-                                               and not getattr(intent.server, "_protected_manual", False))
+                                               and not getattr(intent.server, "_protected_manual", False)
+                                               and not getattr(intent.server, "_protected_headless", False))
                                            and now - intent.last_seen > LIVENESS_SECONDS)
             ):
                 intent.state = "expired"
@@ -204,9 +205,13 @@ class ApprovalQueue:
         task_start = tool in WRITE_TOOLS and getattr(server.service, "_production_task_preauth", False) is True
         manual = getattr(server, "_protected_manual", False)
         headless = getattr(server, "_protected_headless", False) is True
+        headless_allowed = (
+            manual
+            or server.endpoint_id in getattr(server.service, "_headless_runner_roles", ())
+        )
         policy = False
         if ((hook_evidence == "headless_job") != headless
-                or (headless and (not task_start or not manual))):
+                or (headless and (not task_start or not headless_allowed))):
             raise denied("headless_proof_required", "无头写入须关联当前受控运行")
         if (getattr(server.service, "_production_task_preauth", False) is True and manual
                 and not headless and (task_start or tool in MESSAGE_TOOLS)
@@ -238,6 +243,18 @@ class ApprovalQueue:
             runtime = server.service._manual_runtime_for(server.endpoint_id)
             if runtime is not None:
                 eligible = server._protected_manual and runtime.matches_attempt(server, binding, live, tool)
+            elif (headless
+                  and server.endpoint_id == server.endpoint.get("hostType")
+                  and server.endpoint_id in getattr(server.service, "_headless_runner_roles", ())):
+                expected_state = "manual_awaiting_claim" if tool == "trisession_claim_task" else "claimed"
+                meta = json.loads(live.get("worktree_json") or "{}") if live is not None else {}
+                eligible = (
+                    live is not None
+                    and live.get("state") == expected_state
+                    and meta.get("dispatch_mode") == "manual_wake"
+                    and meta.get("execution_origin") == "headless_cli"
+                    and server.service._same_attempt_target(live, binding)
+                )
             else:
                 states = ("delivered", "handed_back")
                 if server.endpoint.get("hostType") == "opencode" and tool == "trisession_submit_result":
@@ -289,7 +306,7 @@ class ApprovalQueue:
                 intent.policy_preauthorized = True
                 intent.state = "approved"
         self.intents[request_id] = intent
-        if policy and not manual:
+        if policy and not manual and not headless:
             self.issue(intent)
         elif (tool in MESSAGE_TOOLS and getattr(server, "_protected_manual", False)
                 and hook_evidence == "registered"):
@@ -303,6 +320,8 @@ class ApprovalQueue:
 
     @staticmethod
     def connection(server: Any, connection_id: str, connection_proof: str, generation: str) -> None:
+        if str(connection_id or "").startswith("headless-") and not getattr(server, "_protected_headless", False):
+            raise denied("mcp_connection_untrusted", "无头托管连接仅限协调器内部使用")
         with closing(sqlite3.connect(server.proof_db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
             server._verify_trusted_connection(
                 conn, eff_conn=connection_id, expected_gen=generation, now=time.time(),
@@ -648,10 +667,15 @@ class ApprovalQueue:
     @contextmanager
     def _durable_link(intent: Intent):
         protected_manual = getattr(intent.server, "_protected_manual", False)
+        protected_headless = getattr(intent.server, "_protected_headless", False) is True
         guarded_tool = intent.tool in WRITE_TOOLS or (intent.tool in MESSAGE_TOOLS and protected_manual)
         guard = intent.durable_link_guard if guarded_tool else None
         if guard is None:
-            if guarded_tool and (intent.server.endpoint.get("hostType") in ("kimiwork", "kimicode") or protected_manual):
+            if guarded_tool and (
+                intent.server.endpoint.get("hostType") in ("kimiwork", "kimicode")
+                or protected_manual
+                or protected_headless
+            ):
                 raise denied("approval_link_required", "原会话审批必须先持久关联原意图")
             yield
             return

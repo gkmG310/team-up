@@ -317,6 +317,8 @@ class ToolServer:
             return
         if not eff_conn:
             raise EndpointError("mcp_connection_untrusted", "缺少受信连接标识（connection_id）")
+        if eff_conn.startswith("headless-") and not getattr(self, "_protected_headless", False):
+            raise EndpointError("mcp_connection_untrusted", "无头托管连接仅限协调器内部使用")
         real = self.source == "real"
         if real:
             cols = {r[1] for r in conn.execute(f"PRAGMA {db}.table_info(trusted_connections)")}

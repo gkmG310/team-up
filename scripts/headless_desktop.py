@@ -19,7 +19,7 @@ from trisession.admin_auth import (
     active_console_session_id, call_admin_pipe, directory_physical_identity,
     get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
 )
-from trisession.headless_coordinator import HEX, IDLE_WAIT_SECONDS, ROLES, RUN_TIMEOUT
+from trisession.headless_coordinator import ALL_ROLES, HEX, IDLE_WAIT_SECONDS, ROLES, RUN_TIMEOUT
 from trisession.headless_job import run_headless_process
 
 
@@ -52,6 +52,27 @@ def _utf8_child_env() -> dict[str, str]:
     env = dict(os.environ)
     env.update(_UTF8_CHILD_ENV)
     return env
+
+
+def _child_env(role: str) -> dict[str, str]:
+    env = _utf8_child_env()
+    for key in ("ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_V8_COVERAGE"):
+        env.pop(key, None)
+    if role == "dsh":
+        env["ELECTRON_RUN_AS_NODE"] = "1"
+    return env
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1048576):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _dsh_cli_js(executable: Path) -> Path:
+    return executable.parent / "resources" / "app.asar" / "dsh" / "node_modules" / "@deepseek-ai" / "dsh-desktop-host" / "lib" / "cli.js"
 
 
 def _zero_context_handoff_prompt(run: dict) -> str:
@@ -101,6 +122,10 @@ def command(role, executable, workspace, run):
     if role == "antigravity":
         return [str(executable), "--print", prompt, "--mode", "accept-edits", "--sandbox",
                 "--disable-slash-commands", "--output-format", "json", "--add-dir", str(workspace)]
+    if role == "dsh":
+        return [str(executable), "--expose-internals", str(_dsh_cli_js(Path(executable))),
+                "--profile", "headless", "--json", "--permission-mode", "workspace-write",
+                "--approval-policy", "never", "--add-dir", str(workspace), prompt]
     return [str(executable), "--prompt", prompt, "--output-format", "stream-json",
             "--add-dir", str(workspace)]
 
@@ -109,6 +134,21 @@ def session_id(role, output):
     if role == "antigravity":
         obj = json.loads(output)
         return obj.get("conversation_id") if isinstance(obj, dict) and obj.get("status") == "SUCCESS" else None
+    if role == "dsh":
+        events = [json.loads(line) for line in output.splitlines() if line.strip()]
+        if not events or not all(isinstance(event, dict) for event in events):
+            return None
+        final = events[-1]
+        reason = final.get("reason")
+        sid = final.get("sessionId")
+        if (final.get("type") != "final" or not isinstance(reason, dict) or reason.get("kind") != "completed"
+                or not isinstance(sid, str) or not sid.strip()):
+            return None
+        sid = sid.strip()
+        session_events = [e.get("sessionId") for e in events if e.get("type") == "session"]
+        if any(not isinstance(item, str) or item.strip() != sid for item in session_events):
+            return None
+        return sid
     if role == "opencode":
         events = [json.loads(line) for line in output.splitlines() if line.strip()]
         if not events or not all(isinstance(event, dict) for event in events):
@@ -160,9 +200,9 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
     reason, win_error = "worktree_identity", None
     task_id = str((run or {}).get("taskId") or "") if isinstance(run, dict) else ""
     active_paths = {**CLI_PATHS, **OPT_IN_CLI_PATHS} if allow_opt_in else CLI_PATHS
-    active_roles = set(ROLES) | (set(OPT_IN_CLI_PATHS) if allow_opt_in else set())
+    active_roles = set(ALL_ROLES) | (set(OPT_IN_CLI_PATHS) if allow_opt_in else set())
     try:
-        if role not in active_roles or role not in active_paths:
+        if role not in active_roles or (role != "dsh" and role not in active_paths):
             raise ValueError("unsupported headless role")
         workspace = Path(run["workspace"])
         if (workspace.parent != root / "attempts" or not re.fullmatch(r"[a-f0-9]{32}", workspace.name)
@@ -179,7 +219,23 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             raise ValueError("worktree identity unavailable")
         reason = "cli_pin"
         cli = Path(pin["path"])
-        if (cli != Path.home() / active_paths[role] or cli.resolve(strict=True) != cli
+        if role == "dsh":
+            cli_dir = directory_physical_identity(str(cli.parent))
+            res_dir = cli.parent / "resources"
+            res_id = directory_physical_identity(str(res_dir))
+            asar = res_dir / "app.asar"
+            expected_asar_sha = str(pin.get("asarSha256") or "")
+            if (not cli.is_absolute() or cli.name.casefold() != "deepseek harness.exe"
+                    or not cli_dir.get("ok") or cli_dir.get("hasReparseAncestor")
+                    or not res_id.get("ok") or res_id.get("hasReparseAncestor")
+                    or Path(res_id["realPath"]) != res_dir
+                    or cli.resolve(strict=True) != cli or not cli.is_file()
+                    or not asar.is_file() or asar.resolve(strict=True) != asar
+                    or not HEX.fullmatch(expected_asar_sha)
+                    or _file_sha256(cli) != pin["sha256"]
+                    or _file_sha256(asar) != expected_asar_sha):
+                raise ValueError("desktop CLI pin does not match")
+        elif (cli != Path.home() / active_paths[role] or cli.resolve(strict=True) != cli
                 or not cli.is_file()
                 or hashlib.sha256(cli.read_bytes()).hexdigest() != pin["sha256"]):
             raise ValueError("desktop CLI pin does not match")
@@ -189,7 +245,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         _emit_desktop_event(on_event, task_id=task_id, role=role, kind="worker_progress",
                             text=f"{role} headless CLI job started", meta={"runId": run.get("id")})
         result = run_headless_process(argv, workspace, timeout=RUN_TIMEOUT, cancelled=stop.is_set,
-                                      env=_utf8_child_env())
+                                      env=_child_env(role))
         stdout, stderr, code = result.stdout, result.stderr, result.exit_code
         if result.status == "exited":
             outcome, reason = "cli_failed", "cli_exit" if code else "output_parse"
@@ -236,13 +292,14 @@ def main():
         raise PermissionError("protected runner enrollment unavailable")
     config = json.loads(config_path.read_bytes())
     caller = get_current_windows_token_identity()
-    configured_roles = tuple(role for role in ROLES if role in (config.get("cli") or {}))
+    configured_roles = tuple(role for role in ALL_ROLES if role in (config.get("cli") or {}))
     if (not caller.identity_complete or caller.source != "windows_process_token"
             or caller.integrity_level != "Medium" or caller.elevated is not False or caller.is_admin is not False
             or caller.ui_access is not False or caller.user_sid != config.get("desktopSid")
             or not caller.session_id or caller.session_id != active_console_session_id()
             or not isinstance(config.get("cli"), dict) or not configured_roles
-            or set(config["cli"]) - set(ROLES) or not HEX.fullmatch(config["credential"])):
+            or not set(ROLES) <= set(config["cli"]) <= set(ALL_ROLES)
+            or not HEX.fullmatch(config["credential"])):
         raise PermissionError("registered Medium desktop required")
 
     def call(role, op, **values):
