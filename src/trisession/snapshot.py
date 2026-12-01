@@ -881,8 +881,12 @@ def _add_production_status(public, attempts, runner_states, awaiting_approval, q
         hook = meta.get("verificationHooks")
         if branch.get("blocker") in ("verify_hook_failed", "verify_hook_timeout", "verify_hook_config_invalid"):
             states.setdefault(role, {})["hooks"] = "failed"
+        elif isinstance(hook, dict) and hook.get("declarativeState") == "failed":
+            states.setdefault(role, {})["hooks"] = "failed"
         elif attempt and attempt.get("state") == "handed_back" and meta.get("commit"):
-            checked = isinstance(hook, dict) and hook.get("state") == "passed"
+            checked = isinstance(hook, dict) and (
+                hook.get("state") == "passed" or hook.get("declarativeState") == "passed"
+            )
             states.setdefault(role, {})["hooks"] = "passed" if checked else "skipped"
     cards = notification_cards(public, awaiting_approval=awaiting_approval)
     public["stardust"] = {"sessions": states, **({"notification": cards[0]["kind"]} if cards else {})}

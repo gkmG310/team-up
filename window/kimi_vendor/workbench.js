@@ -3028,7 +3028,7 @@
 
     const kpiGrid = node("div", "", "analytics-kpi-grid");
     const kpiCards = [
-      ["讨论 → 派工", fmtPct(k.dispatchConversionRate), `${k.draftProposeCount || 0} / ${k.discussCount || 0} 会话`],
+      ["讨论 → 派工", fmtPct(k.dispatchConversionRate), `${k.convertedDiscussCount ?? k.draftProposeCount ?? 0} / ${k.discussCount || 0} 会话`],
       ["验证门禁通过率", fmtPct(k.verifyPassRate), k.verifyTotalCount ? `共 ${k.verifyTotalCount} 次 · 拦截 ${k.verifyFailedCount || 0} 次` : "暂无验证样本"],
       ["前缀稳定 / 复用", `${fmtPct(k.prefixStabilityRate)} / ${fmtPct(k.sessionReuseRate)}`, `整单 ${k.completedTaskCount || 0} · 分支 ${k.handbackBranchCount ?? k.handbackReturnedCount ?? 0}`],
       ["主控耗时 P50 / P95", `${Math.round(Number(k.leadLatencyP50Ms || 0))} / ${Math.round(Number(k.leadLatencyP95Ms || 0))}ms`, `超时 ${k.leadTimeoutCount || 0} 次`],
@@ -3222,19 +3222,24 @@
 
   function cloneDraftSnapshot(draftObj) {
     if (!draftObj || typeof draftObj !== "object") return null;
+    const sortedPlan = {};
+    for (const k of Object.keys(draftObj.plan || {}).sort()) {
+      sortedPlan[k] = draftObj.plan[k];
+    }
     const snap = {
       title: String(draftObj.title || "新建协作任务"),
       scope: String(draftObj.scope || ""),
-      plan: { ...(draftObj.plan || {}) },
+      plan: sortedPlan,
     };
     if (draftObj.taskKind === "bakeoff" || draftObj.taskKind === "standard") {
       snap.taskKind = draftObj.taskKind;
     }
     if (draftObj.exclusivePaths && typeof draftObj.exclusivePaths === "object" && !Array.isArray(draftObj.exclusivePaths)) {
       const excl = {};
-      for (const [roleId, rawPaths] of Object.entries(draftObj.exclusivePaths)) {
+      for (const roleId of Object.keys(draftObj.exclusivePaths).sort()) {
+        const rawPaths = draftObj.exclusivePaths[roleId];
         if (Array.isArray(rawPaths) && rawPaths.length) {
-          excl[roleId] = rawPaths.map((p) => String(p));
+          excl[roleId] = rawPaths.map((p) => String(p)).sort();
         }
       }
       if (Object.keys(excl).length) snap.exclusivePaths = excl;
@@ -3242,8 +3247,15 @@
     return snap;
   }
 
+  function canonicalJson(val) {
+    if (val === null || typeof val !== "object") return JSON.stringify(val);
+    if (Array.isArray(val)) return "[" + val.map((item) => canonicalJson(item)).join(",") + "]";
+    const keys = Object.keys(val).sort();
+    return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(val[k])).join(",") + "}";
+  }
+
   function stableDraftKey(sourceProjectId, sourceTaskId, draftObj) {
-    return `${sourceProjectId || "proj-default"}::${sourceTaskId || ""}::${JSON.stringify(draftObj)}`;
+    return `${sourceProjectId || "proj-default"}::${sourceTaskId || ""}::${canonicalJson(cloneDraftSnapshot(draftObj) || draftObj)}`;
   }
 
   function syncDraftTaskState(requestEntry, state, position, taskId) {
@@ -3346,7 +3358,7 @@
   }
 
   function buildBakeoffDraftForRoles(ev, selectedRoles) {
-    const rolesList = [...new Set((selectedRoles || []).filter((r) => typeof r === "string" && r && r !== "codex"))];
+    const rolesList = [...new Set((selectedRoles || []).filter((r) => typeof r === "string" && r && r !== "codex"))].sort();
     const baseTitle = cleanText(ev?.title, "多端独立比稿").replace(/^比稿[:：]\s*/, "");
     const title = ("比稿：" + baseTitle).slice(0, 60);
     const basePlan = ev?.bakeoffDraft?.plan && typeof ev.bakeoffDraft.plan === "object" ? ev.bakeoffDraft.plan : {};
@@ -3390,7 +3402,7 @@
     }
     return {
       title: baseTitle.slice(0, 60),
-      scope: cleanText(ev?.dispatchDraft?.scope, ev?.reply || baseTitle).slice(0, 400),
+      scope: cleanText(ev?.dispatchDraft?.scope, ev?.reply || baseTitle).slice(0, 2400),
       plan: autoRoutePlan(ev?.reply || baseTitle, partial),
     };
   }
@@ -3408,7 +3420,7 @@
     });
     const ownerProjectId = taskOwnerProjectId(sourceTask) || activeProjectId;
     const ownerProj = projects.find((p) => p.id === ownerProjectId) || projects[0];
-    const draftFp = JSON.stringify(frozenDraft);
+    const draftFp = canonicalJson(frozenDraft);
     const existingChild = !forceNew && sourceTask?.id && ownerProj
       ? ownerProj.tasks.find((t) => (
         t.id !== sourceTask.id
@@ -3443,6 +3455,7 @@
       ? sourceTask
       : createTaskInProject(ownerProjectId);
     targetTask.sourceDiscussionTaskId = sourceTask?.id || targetTask.id;
+    targetTask.sourceDiscussionId = sourceTask?.discussionId || "";
     targetTask._draftFingerprint = draftFp;
     targetTask._hasSubmittedDraft = true;
     const sentProjectId = taskOwnerProjectId(targetTask) || activeProjectId;
@@ -3505,11 +3518,34 @@
       const normalizedTurns = sentTask.draftTurns
         .map((t) => ({ role: t.role, content: sanitizeTurnText(t.content, 2400) }))
         .filter((t) => t.content);
-      const anchoredFirst = normalizedTurns.length ? [normalizedTurns[0]] : [];
-      const tailTurns = normalizedTurns.length > 1 ? normalizedTurns.slice(1).slice(-10) : [];
-      const context = [...anchoredFirst, ...tailTurns];
+      const pinnedTurnRe = /要求|约束|禁止|必须|保留|严禁|不得|不能|不要|仅限|只允许|别派工|不派工|先不要派|先别派|暂不派工|暂不提交|只比较|只对比|先比较|先对比|仅讨论|只讨论|只分析|可以派工|开始派工|发起派工|按此派工|确认派工|批准派工|进入派工|正式派工|可以比稿|开始比稿|发起比稿|确认比稿|正式比稿|确认执行|立即执行|可以开始|定稿派工|解除暂不派工|取消暂不派工|去掉暂不派工限制|(?:确认|按|就按)\s*方案\s*[A-Za-z0-9]+.*?(?:推进|执行|派工|比稿)/;
+      let context = [];
+      if (normalizedTurns.length <= 12) {
+        context = [...normalizedTurns];
+      } else {
+        const firstTurn = normalizedTurns[0];
+        const middleTurns = normalizedTurns.slice(1, -10);
+        const pinnedMiddle = [];
+        const seenMid = new Set([firstTurn.content]);
+        for (const t of middleTurns) {
+          if (t.role === "user" && pinnedTurnRe.test(t.content) && !seenMid.has(t.content)) {
+            seenMid.add(t.content);
+            pinnedMiddle.push(t);
+          }
+        }
+        const pinnedSlice = pinnedMiddle.slice(0, 5);
+        const tailBudget = Math.max(2, 12 - 1 - pinnedSlice.length);
+        const tailSlice = normalizedTurns.slice(1).slice(-tailBudget);
+        context = [firstTurn, ...pinnedSlice, ...tailSlice];
+      }
       while (context.length > 2 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 28672) {
-        context.splice(1, 2);
+        const dropAsst = context.findIndex((t, idx) => idx > 0 && idx < context.length - 1 && t.role === "assistant" && !pinnedTurnRe.test(t.content));
+        if (dropAsst > 0) {
+          context.splice(dropAsst, 1);
+          continue;
+        }
+        const dropUser = context.findIndex((t, idx) => idx > 0 && idx < context.length - 1 && !pinnedTurnRe.test(t.content));
+        context.splice(dropUser > 0 ? dropUser : 1, 1);
       }
       while (context.length > 1 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 28672) {
         context.splice(1, 1);
@@ -3869,8 +3905,13 @@
     if (task) task.statusNote = forceNew ? "正在再次安排该任务…" : "正在安排执行…";
     if (viewingAtReturn()) status.textContent = task?.statusNote || "";
     try {
+      const postHeaders = { "Content-Type": "application/json" };
+      const discRef = String(task?.sourceDiscussionId || task?.discussionId || "").trim();
+      if (/^[A-Za-z0-9_.:-]{1,64}$/.test(discRef)) {
+        postHeaders["X-TeamUp-Discussion-Id"] = discRef;
+      }
       const response = await fetch("/api/drafts/propose", {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST", headers: postHeaders,
         body: JSON.stringify({ request_id: requestId, ...frozenDraft }),
         signal: AbortSignal.timeout(10000),
       });

@@ -579,3 +579,52 @@ class HeadlessDesktopTests(unittest.TestCase):
             self.assertEqual(failed_receipt["sessionSha256"], "")
             self.assertNotIn("verifyConfigSha256", failed_receipt)
             self.assertNotIn("kimicode", session_cache)
+
+    def test_group1_invalid_verify_config_blocks_before_claim_activation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            attempt_ws = root / "attempts" / ("a" * 32)
+            attempt_ws.mkdir(parents=True)
+            staging_repo = root / "missing_repo"
+            task_id = "T-20261201-000001-abcdef"
+            attempt = {
+                "task_id": task_id,
+                "role": "antigravity",
+                "attempt_no": "1",
+                "state": "manual_awaiting_claim",
+                "target_workspace": str(attempt_ws),
+                "target_workspace_dev": "1",
+                "target_workspace_ino": "2",
+                "worktree_json": json.dumps({
+                    "execution_origin": "headless_cli",
+                    "staging_repo": str(staging_repo),
+                    "base": "a" * 40,
+                }),
+                "native_delivery_json": "",
+            }
+            service = Mock()
+            service.binding.return_value = {"generation": "1"}
+            service.branch.return_value = {"task_role": "worker", "pause_state": "", "pause_reason": "", "blocker": "", "current_attempt": "1"}
+            service.branch_pause_reason.return_value = ""
+            service.attempt.return_value = attempt
+            service.store.rows.return_value = [attempt]
+            service._manual_runtime_for.return_value = None
+            service._headless_runner_roles = ("antigravity",)
+            service._headless_runner_live = {}
+            runtime = Mock()
+            caller = Mock(session_id=5)
+            deployment = {}
+
+            with patch.object(coordinator, "_binding_fresh", return_value=True), \
+                 patch.object(coordinator, "_active", return_value=True), \
+                 patch.object(coordinator, "_run_tool") as run_tool_spy, \
+                 patch.object(coordinator, "_record", side_effect=lambda _s, att, lease, _ev: dict(att, native_delivery_json=json.dumps(lease))), \
+                 patch.object(coordinator, "_emit_event") as emit_spy:
+                with self.assertRaises(DomainError) as err:
+                    coordinator._take(service, deployment, "antigravity", runtime, caller, "1" * 64)
+            self.assertEqual(err.exception.code, "verify_hook_config_invalid")
+            run_tool_spy.assert_not_called()
+            service._hold_manual_worktree.assert_called_once()
+            self.assertEqual(service._hold_manual_worktree.call_args.kwargs.get("reason_code"), "verify_hook_config_invalid")
+            emit_spy.assert_called_once()
+            self.assertEqual(emit_spy.call_args.kwargs.get("kind"), "worker_blocked")

@@ -53,7 +53,7 @@ from trisession.core import Service
 from trisession.kimi_contract import to_kimi_2_2
 from trisession.shared_task_start import DRAFT_ID
 from trisession.shared_diff import MAX_DIFF_BYTES, validate_diff_rows, validate_unified_diff
-from trisession.snapshot import SHARED_ROLE_NAMES, build_snapshot
+from trisession.snapshot import SHARED_ROLE_NAMES, _public_ref, build_snapshot
 
 from approval_window import MAX_TASK_DRAFT_BYTES, submit_task_draft
 from board_window import WindowState
@@ -588,6 +588,12 @@ def make_handler(
             db_state["ready"] = True
         return conn
 
+    def _canonical_task_ref(raw_tid: str) -> str:
+        tok = str(raw_tid or "").strip()
+        if re.fullmatch(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", tok):
+            return _public_ref("TASK", tok)
+        return tok
+
     def _record_backend_telemetry(**kwargs) -> None:
         if not (shared or db_state["path"] is not None):
             return
@@ -775,15 +781,16 @@ def make_handler(
                 if isinstance(a, dict) and str(a.get("id") or "") not in ("", "codex")
             ]
             if task_id_snap and task_id_snap not in ("no-task", "TASK-00000000"):
+                canon_tid = _canonical_task_ref(task_id_snap)
                 _record_backend_telemetry(
                     category="draft",
                     action="committed",
                     project_id=proj_id_snap,
-                    task_id=task_id_snap,
+                    task_id=canon_tid,
                     outcome="ok",
                     source="protected_backend",
-                    entity_id=task_id_snap,
-                    dedup_key=f"snap_task_committed:{task_id_snap}",
+                    entity_id=canon_tid,
+                    dedup_key=f"task_committed:{canon_tid}",
                 )
                 if sd.get("notification") == "completed" or (
                     worker_states and all(st == "accepted" for st in worker_states)
@@ -792,11 +799,11 @@ def make_handler(
                         category="ops",
                         action="task_completed",
                         project_id=proj_id_snap,
-                        task_id=task_id_snap,
+                        task_id=canon_tid,
                         outcome="ok",
                         source="protected_backend",
-                        entity_id=task_id_snap,
-                        dedup_key=f"snap_task_completed:{task_id_snap}",
+                        entity_id=canon_tid,
+                        dedup_key=f"snap_task_completed:{canon_tid}",
                     )
             attempt_by_role = {
                 str(a.get("id") or ""): str((a.get("assignment") or {}).get("currentAttemptId") or "a1")
@@ -947,7 +954,7 @@ def make_handler(
                 return origins == [expected]
             return browser_read and site == ["same-origin"]
 
-        def _draft_result(self, result, *, submit=False):
+        def _draft_result(self, result, *, submit=False, discussion_id: str = ""):
             if not isinstance(result, dict):
                 self._draft_error(503, "draft_unavailable")
                 return
@@ -976,28 +983,34 @@ def make_handler(
                     self._draft_error(503, "draft_unavailable")
                     return
                 body["taskId"] = task_id
+            canon_tid = _canonical_task_ref(str(body.get("taskId") or ""))
             if submit:
+                propose_meta: dict[str, Any] = {}
+                if "position" in body:
+                    propose_meta["position"] = int(body["position"])
+                if discussion_id:
+                    propose_meta["discussionId"] = discussion_id
                 _record_backend_telemetry(
                     category="draft",
                     action="propose",
-                    task_id=str(body.get("taskId") or ""),
+                    task_id=canon_tid,
                     outcome="ok" if state in ("pending", "queued", "committed") else "blocked",
                     reason_code="" if state in ("pending", "queued", "committed") else state,
-                    meta={"position": int(body["position"])} if "position" in body else {},
+                    meta=propose_meta,
                     source="protected_backend",
                     entity_id=request_id,
                     dedup_key=f"draft_propose:{request_id}",
                 )
             if state == "committed":
-                commit_dedup_key = str(body.get("taskId") or request_id)
+                commit_key = canon_tid or request_id
                 _record_backend_telemetry(
                     category="draft",
                     action="committed",
-                    task_id=str(body.get("taskId") or ""),
+                    task_id=canon_tid,
                     outcome="ok",
                     source="protected_backend",
-                    entity_id=commit_dedup_key,
-                    dedup_key=f"draft_committed:{commit_dedup_key}",
+                    entity_id=commit_key,
+                    dedup_key=f"task_committed:{commit_key}",
                 )
             self._draft_json(202 if submit and state in ("pending", "queued") else 200, body)
 
@@ -1489,17 +1502,22 @@ def make_handler(
             )
             if len(messages_list) == 1:
                 cached_resume_sid = ""
+                cached_controller = ""
                 with lead_session_lock:
                     lead_session_cache.pop(cache_key, None)
             else:
                 with lead_session_lock:
                     cached_entry = lead_session_cache.get(cache_key)
+                    cached_ctrl = str(cached_entry.get("controller") or "").strip().lower() if isinstance(cached_entry, dict) else ""
                     if (isinstance(cached_entry, dict)
+                            and cached_ctrl == "antigravity"
                             and cached_entry.get("prefixSha256") == expected_prefix_sha):
                         cached_resume_sid = str(cached_entry.get("sessionId") or "")
+                        cached_controller = cached_ctrl
                     else:
                         lead_session_cache.pop(cache_key, None)
                         cached_resume_sid = ""
+                        cached_controller = ""
             try:
                 result = lead_router.discuss_with_lead(
                     messages_list,
@@ -1511,6 +1529,7 @@ def make_handler(
                     cli_pins=resolved_pins,
                     require_pin=bool(enable_local_lead_cli and lead_discusser is None),
                     resume_session_id=cached_resume_sid,
+                    resume_controller=cached_controller,
                     deadline=req_deadline,
                     timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, budget),
                 )
@@ -1569,14 +1588,20 @@ def make_handler(
             with lead_session_lock:
                 if cache_hints.get("shouldResetSession") or result.get("source") == "rules_fallback":
                     lead_session_cache.pop(cache_key, None)
-                elif cache_hints.get("returnedSessionId"):
+                elif (
+                    result.get("source") == "local_cli"
+                    and result.get("controllerUsed") == "antigravity"
+                    and cache_hints.get("returnedSessionId")
+                ):
                     if len(lead_session_cache) >= 64 and cache_key not in lead_session_cache:
                         lead_session_cache.pop(next(iter(lead_session_cache)))
                     lead_session_cache[cache_key] = {
                         "sessionId": str(cache_hints["returnedSessionId"]),
                         "prefixSha256": str(cache_hints.get("prefixSha256") or expected_prefix_sha),
-                        "controller": str(result.get("controllerUsed") or ""),
+                        "controller": "antigravity",
                     }
+                else:
+                    lead_session_cache.pop(cache_key, None)
 
             if not task_id:
                 live_snap_tid = (
@@ -2530,7 +2555,9 @@ def make_handler(
             if chat:
                 self._draft_json(200, result)
             else:
-                self._draft_result(result, submit=True)
+                raw_disc = str(self.headers.get("X-TeamUp-Discussion-Id") or "").strip()
+                disc_hdr = raw_disc if re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", raw_disc) else ""
+                self._draft_result(result, submit=True, discussion_id=disc_hdr)
 
         def _resolve_readable_diff_files(self, task_ref: str, role: str) -> tuple[list[dict[str, Any]], bool] | None:
             if diff_repo_resolver is not None:

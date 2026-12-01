@@ -904,6 +904,7 @@ def _run_bounded_check(
 
     timed_out = False
     was_cancelled = False
+    output_exceeded = False
     exit_code: int | None = None
     spawn_error = ""
     raw_output = b""
@@ -936,7 +937,7 @@ def _run_bounded_check(
                 job_res = run_headless_process(
                     resolved_cmd,
                     cwd,
-                    timeout=max(0.05, eff_timeout),
+                    timeout=eff_timeout,
                     output_limit=max(8 * 1024 * 1024, max_output_bytes * 64),
                     cancelled=cancelled if callable(cancelled) else None,
                 )
@@ -946,7 +947,10 @@ def _run_bounded_check(
                     timed_out = True
                 elif job_res.status == "cancelled":
                     was_cancelled = True
-                elif job_res.status in ("exited", "output_limit"):
+                elif job_res.status == "output_limit":
+                    output_exceeded = True
+                    exit_code = int(job_res.exit_code)
+                elif job_res.status == "exited":
                     exit_code = int(job_res.exit_code)
             except (OSError, ValueError) as exc:
                 spawn_error = f"{type(exc).__name__}: {exc}"
@@ -1023,8 +1027,10 @@ def _run_bounded_check(
         )
     else:
         preview = _truncate_utf8_preview(raw_output, max_output_bytes, truncated=truncated)
+        if output_exceeded and not preview.strip():
+            preview = "output_limit_exceeded"
 
-    check_ok = (not spawn_error) and (not timed_out) and (not was_cancelled) and (exit_code == 0)
+    check_ok = (not spawn_error) and (not timed_out) and (not was_cancelled) and (not output_exceeded) and (exit_code == 0)
     return {
         "name": name,
         "ok": check_ok,
@@ -1032,6 +1038,7 @@ def _run_bounded_check(
         "exitCode": exit_code,
         "timedOut": timed_out,
         "cancelled": was_cancelled,
+        "outputLimitExceeded": output_exceeded,
         "outputPreview": preview,
     }
 
@@ -1237,16 +1244,30 @@ def compute_worktree_content_sha256(
     worktree_root: str | Path,
     *,
     exclude_rel: set[str] | None = None,
+    deadline_mono: float | None = None,
+    cancelled: Any = None,
+    max_files: int = 10000,
+    max_total_bytes: int = 128 * 1024 * 1024,
 ) -> str:
-    """Compute canonical SHA-256 over non-.git regular files in a clean/sealed worktree."""
+    """Compute canonical SHA-256 over non-.git regular files in a clean/sealed worktree within bounded limits."""
+    def _check_budget() -> None:
+        if callable(cancelled) and cancelled():
+            raise VerifyHookError("cancelled")
+        if deadline_mono is not None and monotonic() >= float(deadline_mono):
+            raise VerifyHookError("verify_hook_timeout")
+
+    _check_budget()
     root = _validate_worktree_root(worktree_root)
     excludes = set(exclude_rel or ())
     entries: list[list[str]] = []
+    file_count = 0
+    total_bytes = 0
 
     def _walk_err(err: OSError) -> None:
         raise VerifyHookError("verify_hook_config_invalid") from err
 
     for parent_name, dirs, files in os.walk(root, onerror=_walk_err, followlinks=False):
+        _check_budget()
         parent = Path(parent_name)
         dirs.sort()
         files.sort()
@@ -1262,6 +1283,7 @@ def compute_worktree_content_sha256(
             if d.casefold().rstrip(" .") == ".git" or _is_reparse_or_symlink(dp):
                 raise VerifyHookError("verify_hook_config_invalid")
         for f in files:
+            _check_budget()
             fp = parent / f
             if f.casefold().rstrip(" .") == ".git" or _is_reparse_or_symlink(fp):
                 raise VerifyHookError("verify_hook_config_invalid")
@@ -1274,9 +1296,16 @@ def compute_worktree_content_sha256(
             rel = fp.relative_to(root).as_posix()
             if rel in excludes:
                 continue
+            file_count += 1
+            if file_count > max_files:
+                raise VerifyHookError("verify_hook_failed")
             h = hashlib.sha256()
             with fp.open("rb") as fh:
                 while chunk := fh.read(1048576):
+                    _check_budget()
+                    total_bytes += len(chunk)
+                    if total_bytes > max_total_bytes:
+                        raise VerifyHookError("verify_hook_failed")
                     h.update(chunk)
             entries.append([rel, h.hexdigest()])
     entries.sort(key=lambda pair: pair[0])
@@ -1294,30 +1323,63 @@ def _execute_resolved_checks(
     cancelled: Any = None,
 ) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
-    for check in resolved_checks:
-        res = _run_bounded_check(
-            check,
-            max_output_bytes=max_output_bytes,
-            worktree_root=root,
-            deadline_mono=deadline_mono,
-            cancelled=cancelled,
+    mutated_worktree = False
+    hash_error_code = ""
+    candidate_sha_before = ""
+    try:
+        candidate_sha_before = compute_worktree_content_sha256(
+            root, deadline_mono=deadline_mono, cancelled=cancelled
         )
-        results.append(res)
-        if res.get("cancelled"):
-            break
+    except VerifyHookError as exc:
+        hash_error_code = exc.code
+
+    if not hash_error_code:
+        for check in resolved_checks:
+            res = _run_bounded_check(
+                check,
+                max_output_bytes=max_output_bytes,
+                worktree_root=root,
+                deadline_mono=deadline_mono,
+                cancelled=cancelled,
+            )
+            results.append(res)
+            if res.get("cancelled"):
+                break
+            try:
+                cur_sha = compute_worktree_content_sha256(
+                    root, deadline_mono=deadline_mono, cancelled=cancelled
+                )
+            except VerifyHookError as exc:
+                hash_error_code = exc.code
+                break
+            if cur_sha != candidate_sha_before:
+                res["ok"] = False
+                res["mutatedWorktree"] = True
+                mutated_worktree = True
+                break
+
     failed_required = [item for item in results if (not item["ok"]) and item["required"]]
-    any_cancelled = any(item.get("cancelled") for item in results)
-    blocked_handback = any_cancelled or bool(failed_required)
+    any_cancelled = (hash_error_code == "cancelled") or any(item.get("cancelled") for item in results)
+    blocked_handback = any_cancelled or bool(hash_error_code) or mutated_worktree or bool(failed_required)
     reason_code = ""
     if any_cancelled:
         reason_code = "cancelled"
+    elif hash_error_code:
+        reason_code = hash_error_code
+    elif mutated_worktree:
+        reason_code = "verify_hook_failed"
     elif blocked_handback:
         reason_code = "verify_hook_timeout" if any(item["timedOut"] for item in failed_required) else "verify_hook_failed"
     passed_count = sum(1 for item in results if item["ok"])
     required_passed = sum(1 for item in results if item["ok"] and item["required"])
     overall_ok = not blocked_handback
     failed_summary = ""
-    if failed_required:
+    if mutated_worktree:
+        mut_names = [item["name"] for item in results if item.get("mutatedWorktree")]
+        failed_summary = f"{mut_names[0] if mut_names else 'verify'}: check mutated candidate worktree bytes"
+    elif hash_error_code:
+        failed_summary = hash_error_code
+    elif failed_required:
         snippets = [
             f"{item['name']}(exit={item['exitCode']}): {(item.get('outputPreview') or '').strip()[:120]}"
             for item in failed_required[:3]
@@ -1330,6 +1392,7 @@ def _execute_resolved_checks(
         "blockedHandback": blocked_handback,
         "reasonCode": reason_code,
         "configSha256": config_sha,
+        **({"worktreeSha256": candidate_sha_before} if overall_ok and candidate_sha_before else {}),
         "passedCount": passed_count,
         "requiredPassedCount": required_passed,
         "failedSummary": failed_summary,

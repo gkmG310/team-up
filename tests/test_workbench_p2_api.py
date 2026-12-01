@@ -1647,9 +1647,11 @@ function dumpText(el) {
 }
 
 (async () => {
-  // 1) Initial poll catches up to seq 5
+  // 1) Initial poll catches up to seq 5 (wait up to 1s for async localhost fetch completion)
   esInstance.onerror();
-  await new Promise((r) => setTimeout(r, 80));
+  for (let w = 0; w < 40 && !dumpText(getEl('draft-history')).includes('before-disconnect-5'); w += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
   assert(dumpText(getEl('draft-history')).includes('before-disconnect-5'), 'Initial events 1..5 not loaded');
 
   // 2) While disconnected, server publishes seq 6..8 (done by caller via /api/_seed before or mid-run: wait, trigger HTTP helper? No, use a sub-script or publish from Node via HTTP /messages? Even simpler: Python spawns Node with two phases OR fakeFetch tells server via custom control header? Best: post /api/tasks/TASK-AABB1234/messages right here to mint seq 6..8 on real ChatEventBus!)
@@ -2242,7 +2244,10 @@ function findAll(el, pred, acc = []) {
   injectSseBeforeBakeoffReturn = true;
   const beforeRecCount = findAll(getEl('draft-history'), (n) => String(n.className || '').includes('bakeoff-rec-box')).length;
   getEl('chat-bakeoff-btn').click();
-  await new Promise((r) => setTimeout(r, 80));
+  for (let w = 0; w < 40 && findAll(getEl('draft-history'), (n) => String(n.className || '').includes('bakeoff-rec-box')).length < beforeRecCount + 1; w += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  await new Promise((r) => setTimeout(r, 40));
   const afterRecCount = findAll(getEl('draft-history'), (n) => String(n.className || '').includes('bakeoff-rec-box')).length;
   assert.strictEqual(afterRecCount, beforeRecCount + 1, 'SSE-first race caused duplicate bakeoff-summary card!');
   console.log('PHASE11_VM_OK');
@@ -3079,10 +3084,10 @@ const fakeFetch = async (url, opts = {}) => {
               proposalPaths: { dsh: 'docs/proposals/bakeoff-aabbccdd-dsh.md', opencode: 'docs/proposals/bakeoff-aabbccdd-opencode.md' },
               plan: { codex: '汇总', dsh: '方案1', opencode: '方案2' },
             },
-            dispatchDraft: {
-              title: '派工草案X',
-              scope: '派工原始范围',
-              plan: { codex: '汇总', dsh: '执行1' },
+            'dispatchDraft': {
+              'title': '派工草案X',
+              'scope': 'X'.repeat(515) + 'COMPAT_522_REQ_MUST_SURVIVE',
+              'plan': { 'codex': '汇总', 'dsh': '执行1' },
             },
           },
         };
@@ -3154,26 +3159,30 @@ function dumpText(n) {
 }
 
 (async () => {
-  // 1. Send 8 discuss turns -> Turn 1 stays at messages[0], discussion_id stays identical
+  // 1. Send 14 discuss turns with a Turn-3 middle constraint -> Turn 1 AND Turn-3 constraint stay in 12-turn context!
   getEl('new-task-btn').click();
   getEl('composer-mode').value = 'discuss';
-  for (let i = 1; i <= 8; i += 1) {
-    getEl('draft-message').value = i === 1 ? 'TURN1_HARD_CONSTRAINT: 禁止修改共享锁' : ('后续追问轮次 ' + i);
+  for (let i = 1; i <= 14; i += 1) {
+    getEl('draft-message').value = i === 1
+      ? 'TURN1_HARD_CONSTRAINT: 禁止修改共享锁'
+      : (i === 3 ? '必须保留中间第3轮硬约束' : ('后续追问轮次 ' + i));
     await getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
     await new Promise((r) => setTimeout(r, 20));
   }
-  assert.strictEqual(discussPayloads.length, 8);
+  assert.strictEqual(discussPayloads.length, 14);
   const discId = discussPayloads[0].discussion_id;
   assert(typeof discId === 'string' && discId.length > 0, 'discussion_id must be generated');
   for (const p of discussPayloads) {
     assert.strictEqual(p.discussion_id, discId, 'discussion_id must stay stable across turns');
     assert.strictEqual(p.messages[0].content, 'TURN1_HARD_CONSTRAINT: 禁止修改共享锁', 'Turn 1 must stay anchored at messages[0]');
   }
+  assert(discussPayloads[13].messages.length <= 12, 'Must stay within backend MAX_DRAFT_CHAT_MESSAGES=12');
+  assert(discussPayloads[13].messages.some((m) => m.content.includes('必须保留中间第3轮硬约束')), 'Middle constraint must survive >11 turn window');
 
   // Remember the discussion sidebar nav item
   const discNav = findAll(getEl('project-tree'), (n) => String(n.className || '').includes('task-nav-item') && String(n.className || '').includes('is-active'))[0];
 
-  // 2. Toggle role pill (add Antigravity, toggle OpenCode twice) -> launch bakeoff -> scope MUST stay '原始比稿范围'
+  // 2. Toggle role pill (add Antigravity, remove Antigravity back -> canonical fingerprint MUST match!)
   const agPill = findAll(getEl('draft-history'), (n) => n.textContent === 'Antigravity').pop();
   assert(agPill, 'Antigravity role pill present');
   agPill.click();
@@ -3184,29 +3193,29 @@ function dumpText(n) {
   assert.strictEqual(proposeCalls.length, 1);
   assert(proposeCalls[0].scope.startsWith('原始比稿范围'), 'Toggling roles must preserve original bakeoffDraft.scope');
 
-  // 3. Return to discussion -> send Turn 9 (proving source draftTurns intact!) -> launch dispatch once -> return & click Turn 9 dispatch again -> MUST reuse child card without duplicate propose
+  // Remove & re-add OpenCode pill -> same role set MUST reuse existing dispatch child card even with key reordering!
   discNav.click();
   await new Promise((r) => setTimeout(r, 20));
-  getEl('draft-message').value = '第9轮继续讨论';
-  await getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
-  await new Promise((r) => setTimeout(r, 20));
-  assert.strictEqual(discussPayloads.length, 9);
-  assert.strictEqual(discussPayloads[8].messages[0].content, 'TURN1_HARD_CONSTRAINT: 禁止修改共享锁');
-
   const dispBtn1 = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工').pop();
   dispBtn1.click();
   await new Promise((r) => setTimeout(r, 40));
   assert.strictEqual(proposeCalls.length, 2);
+  assert(proposeCalls[1].scope.includes('COMPAT_522_REQ_MUST_SURVIVE'), '522+ char dispatch scope MUST NOT be clipped at 400 chars');
 
   discNav.click();
   await new Promise((r) => setTimeout(r, 20));
+  const ocPillRemove = findAll(getEl('draft-history'), (n) => n.textContent === 'OpenCode').pop();
+  ocPillRemove.click();
+  await new Promise((r) => setTimeout(r, 15));
+  const ocPillReadd = findAll(getEl('draft-history'), (n) => n.textContent === 'OpenCode').pop();
+  ocPillReadd.click();
+  await new Promise((r) => setTimeout(r, 15));
   const dispBtn2 = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工').pop();
   dispBtn2.click();
   await new Promise((r) => setTimeout(r, 40));
-  // Deduplicated reuse of the existing dispatch child card -> proposeCalls remains 2!
-  assert.strictEqual(proposeCalls.length, 2, 'Duplicate launch of same dispatch draft must reuse existing child card');
+  assert.strictEqual(proposeCalls.length, 2, 'Removing and re-adding same role must reuse existing child card with canonical JSON fingerprint');
 
-  // 4. Clicking #draft-new-copy on the active child card forces a distinct request_id
+  // 4. Clicking #draft-new-copy on the active child card creates a distinct child card & request_id
   getEl('draft-new-copy').click();
   await new Promise((r) => setTimeout(r, 40));
   assert.strictEqual(proposeCalls.length, 3, 'forceNew via #draft-new-copy must issue a new propose');

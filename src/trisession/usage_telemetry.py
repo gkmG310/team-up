@@ -14,7 +14,7 @@ CATEGORIES = frozenset({"ui", "lead", "draft", "bakeoff", "review", "ops", "veri
 OUTCOMES = frozenset({"ok", "blocked", "error", "timeout", "abandoned", "reused", "reset", "skipped"})
 ROLES = frozenset({"", "codex", "antigravity", "dsh", "kimicode", "opencode", "kimiwork", "rules", "custom"})
 MONITORED_HOSTS: tuple[str, ...] = ("codex", "antigravity", "dsh", "kimicode", "opencode", "kimiwork")
-SOURCES = frozenset({"protected_backend", "browser_ui"})
+SOURCES = frozenset({"protected_backend", "browser_ui", "legacy_unknown"})
 
 # Finite allowlist for browser_ui telemetry: (category, action) -> allowed meta key -> allowed set or ("int", lo, hi)
 UI_ALLOWED_EVENTS: dict[tuple[str, str], dict[str, Any]] = {
@@ -54,6 +54,7 @@ META_ALLOWED_KEYS = frozenset({
     "verdict",
     "position",
     "windowHours",
+    "discussionId",
 })
 
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
@@ -91,7 +92,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     )
     cols = {row[1] for row in conn.execute("PRAGMA table_info(telemetry_events)").fetchall()}
     if "source" not in cols:
-        conn.execute("ALTER TABLE telemetry_events ADD COLUMN source TEXT NOT NULL DEFAULT 'protected_backend'")
+        conn.execute("ALTER TABLE telemetry_events ADD COLUMN source TEXT NOT NULL DEFAULT 'legacy_unknown'")
     if "entity_id" not in cols:
         conn.execute("ALTER TABLE telemetry_events ADD COLUMN entity_id TEXT NOT NULL DEFAULT ''")
     conn.execute(
@@ -465,7 +466,9 @@ def analyze_breakpoints(
     discuss_turns = 0
     discuss_entities: set[str] = set()
     discuss_ready_entities: set[str] = set()
+    discuss_by_task: dict[str, set[str]] = {}
     draft_propose_entities: set[str] = set()
+    draft_propose_links: list[tuple[str, str, str]] = []
     approval_committed_entities: set[str] = set()
     handback_branch_entities: set[str] = set()
     completed_task_entities: set[str] = set()
@@ -496,6 +499,7 @@ def analyze_breakpoints(
     }
     ui_action_counts: Counter[str] = Counter()
     backend_event_count = 0
+    legacy_unknown_count = 0
 
     for row_idx, row in enumerate(rows):
         (
@@ -517,6 +521,9 @@ def analyze_breakpoints(
         if row_source == "browser_ui":
             ui_action_counts[f"{category}.{action}"] += 1
             continue
+        if row_source == "legacy_unknown":
+            legacy_unknown_count += 1
+            continue
         backend_event_count += 1
         try:
             meta = json.loads(meta_raw) if meta_raw else {}
@@ -536,11 +543,16 @@ def analyze_breakpoints(
                 discuss_turns += 1
                 d_key = ent_tok or f"anon:{row_idx}"
                 discuss_entities.add(d_key)
+                if task_id:
+                    discuss_by_task.setdefault(task_id, set()).add(d_key)
                 if meta.get("readyToDispatch") is True:
                     discuss_ready_entities.add(d_key)
         elif category == "draft" and action in ("propose", "submit"):
             if outcome == "ok":
-                draft_propose_entities.add(ent_tok or f"req:{row_idx}")
+                p_ent = ent_tok or f"req:{row_idx}"
+                draft_propose_entities.add(p_ent)
+                raw_disc_ref = str(meta.get("discussionId") or "").strip()
+                draft_propose_links.append((p_ent, task_id, raw_disc_ref))
         elif category == "draft" and action == "committed":
             if outcome == "ok":
                 approval_committed_entities.add(ent_tok or f"task:{row_idx}")
@@ -609,7 +621,21 @@ def analyze_breakpoints(
     handback_branch_count = len(handback_branch_entities)
     completed_task_count = len(completed_task_entities)
 
-    dispatch_conversion = round(min(1.0, draft_propose_count / discuss_count), 4) if discuss_count > 0 else None
+    converted_discuss_entities: set[str] = set()
+    for p_ent, _p_tid, p_disc in draft_propose_links:
+        if p_disc and p_disc in discuss_entities:
+            converted_discuss_entities.add(p_disc)
+    for p_ent, p_tid, p_disc in draft_propose_links:
+        if p_disc:
+            continue
+        if p_ent in discuss_entities:
+            converted_discuss_entities.add(p_ent)
+        elif p_tid and p_tid in discuss_by_task and len(discuss_by_task[p_tid]) == 1:
+            only_disc = next(iter(discuss_by_task[p_tid]))
+            converted_discuss_entities.add(only_disc)
+    converted_discuss_count = len(converted_discuss_entities)
+
+    dispatch_conversion = round(min(1.0, converted_discuss_count / discuss_count), 4) if discuss_count > 0 else None
     task_denom = approval_committed_count or draft_propose_count
     handback_completion = round(min(1.0, completed_task_count / task_denom), 4) if task_denom > 0 else None
     verify_total = verify_passed + verify_failed
@@ -618,9 +644,11 @@ def analyze_breakpoints(
     kpis = {
         "totalEvents": backend_event_count,
         "uiEventCount": sum(ui_action_counts.values()),
+        "legacyUnknownEventCount": legacy_unknown_count,
         "totalSnapshots": len(snap_rows),
         "discussTurnCount": discuss_turns,
         "discussCount": discuss_count,
+        "convertedDiscussCount": converted_discuss_count,
         "discussReadyCount": discuss_ready_count,
         "draftProposeCount": draft_propose_count,
         "approvalCommittedCount": approval_committed_count,
@@ -687,7 +715,7 @@ def analyze_breakpoints(
             "severity": "high",
             "code": "discuss_abandon_high",
             "title": "讨论后未转化为正式派工",
-            "metric": f"{draft_propose_count}/{discuss_count} ({round(dispatch_conversion * 100)}%)",
+            "metric": f"{converted_discuss_count}/{discuss_count} ({round(dispatch_conversion * 100)}%)",
             "recommendation": "检查主控收敛提示是否清晰，减少来回澄清轮次或更快给出可直接派工草案。",
         })
     if verify_total >= 1 and verify_pass_rate is not None and (verify_failed >= 2 or verify_pass_rate < 0.85):
@@ -778,7 +806,7 @@ def render_breakpoint_report_md(summary: dict[str, Any]) -> str:
         f"# Team up 使用断点分析报告（近 {summary.get('windowHours', 168)} 小时）",
         "",
         f"- 生成时间：`{summary.get('generatedAt', '')}`",
-        f"- 讨论 → 派工转化率：**{_fmt_pct(k.get('dispatchConversionRate'))}**（{k.get('draftProposeCount', 0)}/{k.get('discussCount', 0)} 独立会话）",
+        f"- 讨论 → 派工转化率：**{_fmt_pct(k.get('dispatchConversionRate'))}**（{k.get('convertedDiscussCount', k.get('draftProposeCount', 0))}/{k.get('discussCount', 0)} 独立会话）",
         f"- 验证门禁通过率：**{_fmt_pct(k.get('verifyPassRate'))}**（共 {k.get('verifyTotalCount', 0)} 次，拦截 {k.get('verifyFailedCount', 0)} 次）",
         f"- 前缀稳定率 / 会话复用率：**{_fmt_pct(k.get('prefixStabilityRate'))}** / **{_fmt_pct(k.get('sessionReuseRate'))}**",
         f"- 整单完成 / 分支交回：**{k.get('completedTaskCount', 0)}** 单 / **{k.get('handbackBranchCount', 0)}** 分支",

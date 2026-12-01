@@ -792,6 +792,123 @@ checks:
                 )
                 self.assertNotIn(str(grandchild_pid), probe.stdout)
 
+    def test_group2_mutating_check_output_limit_and_bounded_hashing_and_snapshot_projection(self):
+        from trisession.verify_hooks import (
+            VerifyHookError,
+            compute_worktree_content_sha256,
+            run_lease_verify_hooks,
+        )
+        from trisession.headless_job import HeadlessProcessResult
+        from trisession.snapshot import _add_production_status
+
+        target_file = self.worktree / "checked.txt"
+        target_file.write_text("clean-bytes\n", encoding="utf-8")
+
+        # 1. Second formatting check mutating file verified by Check 1 MUST block handback!
+        mut_mat = {
+            "configSha256": "b" * 64,
+            "minRequired": 2,
+            "checks": [
+                {
+                    "name": "verify-original",
+                    "command": [sys.executable, "-c", "assert open('checked.txt').read().strip() == 'clean-bytes'"],
+                    "timeoutSec": 5.0,
+                    "required": True,
+                },
+                {
+                    "name": "post-format",
+                    "command": [sys.executable, "-c", "open('checked.txt', 'w').write('mutated\\n')"],
+                    "timeoutSec": 5.0,
+                    "required": True,
+                },
+            ],
+        }
+        mut_res = run_lease_verify_hooks(self.worktree, mut_mat, allowed_executables=[Path(sys.executable).name])
+        self.assertFalse(mut_res["ok"])
+        self.assertTrue(mut_res["blockedHandback"])
+        self.assertEqual(mut_res["reasonCode"], "verify_hook_failed")
+        self.assertNotIn("worktreeSha256", mut_res)
+
+        # 1b. Optional (required=False) check that mutates a file BEFORE timing out MUST STILL block handback!
+        target_file.write_text("clean-bytes\n", encoding="utf-8")
+        opt_mut_mat = {
+            "configSha256": "b" * 64,
+            "minRequired": 1,
+            "checks": [
+                {
+                    "name": "verify-original",
+                    "command": [sys.executable, "-c", "assert open('checked.txt').read().strip() == 'clean-bytes'"],
+                    "timeoutSec": 5.0,
+                    "required": True,
+                },
+                {
+                    "name": "opt-mut-timeout",
+                    "command": [sys.executable, "-c", "import time; open('checked.txt', 'w').write('mutated\\n'); time.sleep(5)"],
+                    "timeoutSec": 0.25,
+                    "required": False,
+                },
+            ],
+        }
+        opt_res = run_lease_verify_hooks(self.worktree, opt_mut_mat, allowed_executables=[Path(sys.executable).name])
+        self.assertFalse(opt_res["ok"])
+        self.assertTrue(opt_res["blockedHandback"])
+        self.assertEqual(opt_res["reasonCode"], "verify_hook_failed")
+        self.assertNotIn("worktreeSha256", opt_res)
+
+        # 2. output_limit with exit_code=0 on Windows Job MUST fail check (never count as passed)
+        target_file.write_text("clean-bytes\n", encoding="utf-8")
+        if os.name == "nt":
+            out_mat = {
+                "configSha256": "c" * 64,
+                "minRequired": 1,
+                "checks": [
+                    {
+                        "name": "noisy-exit0",
+                        "command": [sys.executable, "-c", "print('noisy')"],
+                        "timeoutSec": 5.0,
+                        "required": True,
+                    }
+                ],
+            }
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("output_limit", 0, b"too much", b"")):
+                lim_res = run_lease_verify_hooks(self.worktree, out_mat, allowed_executables=[Path(sys.executable).name])
+            self.assertFalse(lim_res["ok"])
+            self.assertTrue(lim_res["blockedHandback"])
+            self.assertTrue(lim_res["checks"][0]["outputLimitExceeded"])
+
+        # 3. compute_worktree_content_sha256 enforces deadline, cancelled, max_files, max_total_bytes
+        with self.assertRaises(VerifyHookError) as e_exp:
+            compute_worktree_content_sha256(self.worktree, deadline_mono=time.monotonic() - 1.0)
+        self.assertEqual(e_exp.exception.code, "verify_hook_timeout")
+        with self.assertRaises(VerifyHookError) as e_can:
+            compute_worktree_content_sha256(self.worktree, cancelled=lambda: True)
+        self.assertEqual(e_can.exception.code, "cancelled")
+        with self.assertRaises(VerifyHookError) as e_files:
+            compute_worktree_content_sha256(self.worktree, max_files=0)
+        self.assertEqual(e_files.exception.code, "verify_hook_failed")
+        with self.assertRaises(VerifyHookError) as e_bytes:
+            compute_worktree_content_sha256(self.worktree, max_total_bytes=1)
+        self.assertEqual(e_bytes.exception.code, "verify_hook_failed")
+
+        # 4. snapshot._add_production_status projects declarativeState="passed" as hooks="passed" (never skipped)
+        pub = {
+            "task": {"id": "TASK-12345678"},
+            "approvalPolicy": "auto",
+            "agents": [
+                {"id": "codex", "activity": {"state": "executing"}},
+                {"id": "antigravity", "activity": {"state": "handed-back"}},
+            ],
+            "bindingSessions": [],
+            "taskQueue": {},
+        }
+        att_row = {
+            "state": "handed_back",
+            "worktree_json": json.dumps({"commit": "a" * 40, "verificationHooks": {"declarativeState": "passed"}}),
+            "native_delivery_json": "{}",
+        }
+        _add_production_status(pub, {"antigravity": ({"blocker": ""}, att_row)}, {"antigravity": "sleeping"}, 0, {})
+        self.assertEqual(pub["stardust"]["sessions"]["antigravity"]["hooks"], "passed")
+
 
 if __name__ == "__main__":
     unittest.main()

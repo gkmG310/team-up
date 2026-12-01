@@ -147,6 +147,7 @@ class UsageTelemetryUnitTests(unittest.TestCase):
             entity_id="req-thrash-1",
             role="codex",
             outcome="ok",
+            meta={"discussionId": "disc-0"},
             ts_ms=now_ms - 4000,
         )
 
@@ -534,6 +535,108 @@ class TelemetryHttpApiTests(unittest.TestCase):
         self.assertEqual(st_sum2, 200)
         self.assertEqual(sum2_body["summary"]["kpis"]["draftProposeCount"], 1)
         self.assertEqual(sum2_body["summary"]["kpis"]["approvalCommittedCount"], 1)
+
+    def test_group6_conversion_denominator_canonical_task_alignment_and_legacy_unknown_migration(self) -> None:
+        from trisession.snapshot import _public_ref
+
+        # 1. Two discussions where ONLY disc-1 dispatches two drafts MUST report 50% (1/2), NEVER 100%!
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        usage_telemetry.ensure_schema(conn)
+        for did in ("disc-1", "disc-2"):
+            usage_telemetry.record_event(
+                conn, category="lead", action="discuss", task_id="TASK-SHARED", entity_id=did, role="codex", outcome="ok",
+            )
+        for rid in ("req-1a", "req-1b"):
+            usage_telemetry.record_event(
+                conn, category="draft", action="propose", task_id="TASK-SHARED", entity_id=rid, role="codex", outcome="ok",
+                meta={"discussionId": "disc-1"},
+            )
+        # Unlinked draft sharing TASK-SHARED with 2 discussions MUST NOT attribute disc-2
+        usage_telemetry.record_event(
+            conn, category="draft", action="propose", task_id="TASK-SHARED", entity_id="req-unlinked", role="codex", outcome="ok",
+        )
+        full_sum = usage_telemetry.analyze_breakpoints(conn, window_hours=24)
+        s = full_sum["kpis"]
+        self.assertEqual(s["discussCount"], 2)
+        self.assertEqual(s["draftProposeCount"], 3)
+        self.assertEqual(s["convertedDiscussCount"], 1)
+        self.assertAlmostEqual(s["dispatchConversionRate"], 0.5, places=4)
+        self.assertIn("（1/2 独立会话）", usage_telemetry.render_breakpoint_report_md(full_sum))
+
+        # 2. Upgrading a legacy telemetry_events table without `source` labels old rows `legacy_unknown`
+        legacy_conn = sqlite3.connect(":memory:")
+        self.addCleanup(legacy_conn.close)
+        legacy_conn.execute(
+            """
+            CREATE TABLE telemetry_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_ms INTEGER NOT NULL,
+                session_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                action TEXT NOT NULL,
+                role TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                reason_code TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                meta_json TEXT NOT NULL
+            )
+            """
+        )
+        now_ms = int(time.time() * 1000)
+        legacy_conn.execute(
+            "INSERT INTO telemetry_events VALUES (NULL,?,'s1','proj-default','TASK-OLD','verify','worker_handback','dsh','auto','blocked','verify_hook_failed',0,'{}')",
+            (now_ms,),
+        )
+        usage_telemetry.ensure_schema(legacy_conn)
+        src_val = legacy_conn.execute("SELECT source FROM telemetry_events").fetchone()[0]
+        self.assertEqual(src_val, "legacy_unknown")
+        leg_sum = usage_telemetry.analyze_breakpoints(legacy_conn, window_hours=24, now_ms=now_ms)["kpis"]
+        self.assertEqual(leg_sum["legacyUnknownEventCount"], 1)
+        self.assertEqual(leg_sum["totalEvents"], 0)
+        self.assertIsNone(leg_sum["verifyPassRate"])
+
+        # 3. HTTP: committed internal T-... task ID + snapshot TASK-... public ref align cleanly to approvalCommittedCount == 1
+        internal_tid = "T-20261201-123456-abcdef"
+        pub_tid = _public_ref("TASK", internal_tid)
+        snap = {
+            "contractVersion": "2.2.0",
+            "projectId": "proj-default",
+            "task": {"id": pub_tid, "title": "Aligned Task"},
+            "agents": [{"id": "codex", "activity": {"state": "executing"}}],
+        }
+        window = load_window()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "align.sqlite3"
+            state = window.WindowState("", "tok", "", 0, snapshot_reader=lambda: snap)
+            stop_ev = threading.Event()
+            self.addCleanup(stop_ev.set)
+            req_id = "start-" + ("b" * 32)
+            handler = window.make_handler(
+                state, False, shared=True,
+                draft_call=Mock(return_value={"ok": True, "requestId": req_id, "state": "committed", "taskId": internal_tid}),
+                workbench_db_path=db_path, stop_event=stop_ev,
+            )
+            srv = window.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            self.addCleanup(th.join, 3)
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            orig = f"http://127.0.0.1:{srv.server_port}"
+            self.assertEqual(
+                self._req(srv.server_port, "POST", "/api/drafts/propose", origin=orig,
+                          body={"request_id": req_id, "title": "Aligned", "scope": "scope", "plan": {"dsh": "a"}})[0],
+                200,
+            )
+            self.assertEqual(self._req(srv.server_port, "GET", f"/api/drafts/status?request_id={req_id}", origin=orig)[0], 200)
+            self.assertEqual(self._req(srv.server_port, "GET", "/api/events", origin=orig)[0], 200)
+            st_s, s_body = self._req(srv.server_port, "GET", "/api/telemetry/summary?window_hours=24", origin=orig)
+            self.assertEqual(st_s, 200)
+            self.assertEqual(s_body["summary"]["kpis"]["approvalCommittedCount"], 1)
 
 
 if __name__ == "__main__":

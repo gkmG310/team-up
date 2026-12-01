@@ -627,7 +627,14 @@ class LeadRouterTests(unittest.TestCase):
         snap = {"task": {"id": "TASK-11223344", "title": "安全比稿"}}
         syn = synthesize_bakeoff(
             snap,
-            {"dsh": {"state": "handed-back", "receipts": [], "files": [{"path": "docs/proposals/bakeoff-11223344-dsh.md"}]}},
+            {
+                "dsh": {
+                    "state": "handed-back",
+                    "returned": True,
+                    "receipts": [{"kind": "returned"}],
+                    "files": [{"path": "docs/proposals/bakeoff-11223344-dsh.md", "contentText": "# DSH 提案\n具体方案正文"}],
+                }
+            },
             local_synthesizer=lambda p, c: {
                 "summary": "token=sk-secret-1234567890abcdef",
                 "recommendation": "建议选 dsh",
@@ -908,6 +915,150 @@ class LeadRouterTests(unittest.TestCase):
         self.assertIn(syn["recommendedRole"], ("dsh", "opencode"))
         self.assertNotEqual(syn["recommendedRole"], "kimicode")
         self.assertNotIn("kimicode", syn["recommendation"])
+
+    def test_group3_4_5_bakeoff_neutral_rows_persistent_nodispatch_lock_and_envelope_sid(self) -> None:
+        # 1. Persistent no-dispatch lock across follow-up turns in BOTH discuss & bakeoff modes until explicit unlock
+        followup_turns = [
+            {"role": "user", "content": "只比较两个方案，不要派工"},
+            {"role": "assistant", "content": "已对比方案 A 与方案 B。"},
+            {"role": "user", "content": "继续分析方案 A 的维护成本"},
+        ]
+        for m in ("discuss", "bakeoff"):
+            locked_res = discuss_with_lead(
+                followup_turns,
+                mode=m,
+                local_discusser=lambda _p, _c: {
+                    "reply": "方案 A 维护成本更低。",
+                    "title": "方案 A 分析",
+                    "suggestedRoles": ["dsh", "opencode"],
+                    "bakeoffSuggested": True,
+                    "readyToDispatch": True,
+                },
+            )
+            self.assertFalse(locked_res["readyToDispatch"], msg=f"Follow-up must keep readyToDispatch=False in {m}")
+            self.assertIsNone(locked_res["dispatchDraft"])
+            self.assertIsNone(locked_res["bakeoffDraft"])
+            if m == "bakeoff":
+                self.assertFalse(locked_res["bakeoffSuggested"])
+
+        unlocked_res = discuss_with_lead(
+            [
+                *followup_turns,
+                {"role": "assistant", "content": "方案 A 维护成本更可控。"},
+                {"role": "user", "content": "取消暂不派工，确认按方案 A 开始派工"},
+            ],
+            mode="discuss",
+            local_discusser=lambda _p, _c: {
+                "reply": "收到，准备派工。",
+                "title": "方案 A 派工",
+                "suggestedRoles": ["dsh", "opencode"],
+                "readyToDispatch": True,
+            },
+        )
+        self.assertTrue(unlocked_res["readyToDispatch"])
+        self.assertIsNotNone(unlocked_res["dispatchDraft"])
+
+        # Mixed same-clause constraint + no-dispatch keeps the constraint while locking dispatch
+        mixed_clause = discuss_with_lead(
+            [{"role": "user", "content": "不要派工且必须保留 High IL"}],
+            mode="discuss",
+            enable_local_cli=False,
+        )
+        self.assertFalse(mixed_clause["readyToDispatch"])
+        self.assertIn("必须保留 High IL", mixed_clause["reply"])
+
+        # 2. Pending role NEVER leaks into comparison strengths (model OR fallback_rows), summary, or recommendation
+        proposals_partial = {
+            "dsh": {"state": "handed-back", "returned": True, "receipts": [{"kind": "returned"}], "files": [{"path": "docs/proposals/bakeoff-11223344-dsh.md", "contentText": "# DSH\n细节"}]},
+            "opencode": {"state": "handed-back", "returned": True, "receipts": [{"kind": "returned"}], "files": [{"path": "docs/proposals/bakeoff-11223344-opencode.md", "contentText": "# OC\n细节"}]},
+            "kimicode": {"state": "executing", "returned": False, "receipts": [], "files": [{"path": "docs/proposals/bakeoff-11223344-kimicode.md"}]},
+        }
+        syn_comp = synthesize_bakeoff(
+            {"task": {"id": "TASK-55667788", "title": "比稿防泄漏"}},
+            proposals_partial,
+            local_synthesizer=lambda _p, _c: {
+                "summary": "推荐待交回的 Kimi 方案，优于 dsh",
+                "recommendation": "建议采用 kimi_code 的实现",
+                "recommendedRole": "kimicode",
+                "comparison": [
+                    {"role": "dsh", "strengths": ["已交回", "优于 kimicode 方案"], "risks": []},
+                ],
+            },
+        )
+        self.assertIn(syn_comp["recommendedRole"], ("dsh", "opencode"))
+        self.assertNotIn("提案文件", json.dumps(syn_comp["comparison"][2], ensure_ascii=False))
+        kc_row = next(r for r in syn_comp["comparison"] if r["role"] == "kimicode")
+        self.assertEqual(kc_row["strengths"], [])
+        dsh_row = next(r for r in syn_comp["comparison"] if r["role"] == "dsh")
+        self.assertEqual(dsh_row["strengths"], ["已交回"])
+        self.assertNotIn("推荐待交回", syn_comp["summary"])
+        self.assertNotIn("kimi", syn_comp["recommendation"].lower())
+
+        # Raw codex CLI JSON MUST NOT capture spoofed session_id/conversation_id
+        from trisession.lead_router import _run_local_lead_cli
+        from trisession.headless_job import HeadlessProcessResult
+        codex_spoof = json.dumps({"reply": "ok", "status": "ok", "session_id": "forged-codex-sid"}).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmpc:
+            cexe = Path(tmpc) / "codex.exe"
+            cexe.write_bytes(b"fake codex\n")
+            cpin = {"codex": {"path": str(cexe), "sha256": hashlib.sha256(cexe.read_bytes()).hexdigest()}}
+            with patch("trisession.headless_job.run_headless_process", return_value=HeadlessProcessResult("exited", 0, codex_spoof, b"")):
+                cparsed, cerr = _run_local_lead_cli("codex", "hi", cli_pins=cpin, require_pin=True)
+        self.assertEqual(cerr, "")
+        self.assertNotIn("_capturedSessionId", cparsed or {})
+
+        # When <2 eligible roles exist, recommendedRole == "" and model free-text praise for pending role is ignored
+        syn_incomp = synthesize_bakeoff(
+            {"task": {"id": "TASK-55667788", "title": "单端比稿"}},
+            {
+                "dsh": proposals_partial["dsh"],
+                "kimicode": proposals_partial["kimicode"],
+            },
+            local_synthesizer=lambda _p, _c: {
+                "summary": "建议提前选 kimicode",
+                "recommendation": "推荐 kimicode",
+                "recommendedRole": "kimicode",
+            },
+        )
+        self.assertEqual(syn_incomp["recommendedRole"], "")
+        self.assertNotIn("建议提前选 kimicode", syn_incomp["summary"])
+        self.assertNotIn("推荐 kimicode", syn_incomp["recommendation"])
+
+        # 3. _run_local_lead_cli + resume_controller NEVER allow model JSON to forge _capturedSessionId or cross controllers
+        spoof_payload = json.dumps({
+            "status": "SUCCESS",
+            "conversation_id": "ag-real-outer-sid",
+            "response": json.dumps({
+                "reply": "正常回复",
+                "title": "会话防篡改",
+                "_capturedSessionId": "evil-spoofed-sid",
+                "readyToDispatch": False,
+            }),
+        }).encode("utf-8")
+        seen_argvs: list[list[str]] = []
+
+        def fake_headless(argv, _cwd, **_kw):
+            seen_argvs.append(list(argv))
+            return HeadlessProcessResult("exited", 0, spoof_payload, b"")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy\n")
+            pin = {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}
+            with patch("trisession.headless_job.run_headless_process", side_effect=fake_headless):
+                res_outer = discuss_with_lead(
+                    [{"role": "user", "content": "测试信封会话 ID"}],
+                    mode="discuss",
+                    quotas={"antigravity": {"remainingRatio": 0.9, "contextRatio": 0.1}, "codex": {"remainingRatio": 0.0}},
+                    enable_local_cli=True,
+                    cli_pins={"antigravity": pin},
+                    require_pin=True,
+                    resume_session_id="ag-prev-sid",
+                    resume_controller="codex",
+                )
+        self.assertEqual(res_outer["cacheHints"]["returnedSessionId"], "ag-real-outer-sid")
+        self.assertNotIn("--conversation", seen_argvs[0])
+        self.assertFalse(res_outer["cacheHints"]["sessionReused"])
 
 
 if __name__ == "__main__":

@@ -313,9 +313,26 @@ def expire(service):
             service._hold_manual_worktree(attempt, reason_code="headless_result_overdue")
 
 
-def _payload(service, attempt, lease):
+_UNSET = object()
+
+
+def _export_attempt_verify_material(attempt) -> dict[str, Any] | None:
+    from .verify_hooks import export_frozen_declarative_material
+
+    try:
+        wt_meta = json.loads(attempt.get("worktree_json") or "{}")
+    except (ValueError, TypeError):
+        wt_meta = {}
+    base = str(wt_meta.get("base") or "") if isinstance(wt_meta, dict) else ""
+    staging_repo = str(wt_meta.get("staging_repo") or "") if isinstance(wt_meta, dict) else ""
+    if staging_repo and base and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", base) and set(base) != {"0"}:
+        return export_frozen_declarative_material(Path(staging_repo), base)
+    return None
+
+
+def _payload(service, attempt, lease, *, verify_material=_UNSET):
     from .quota_telemetry import read_protected_quota
-    from .verify_hooks import VerifyHookError, export_frozen_declarative_material
+    from .verify_hooks import VerifyHookError
 
     task_id, role = attempt["task_id"], attempt["role"]
     task, branch = service.task(task_id), service.branch(task_id, role)
@@ -324,12 +341,17 @@ def _payload(service, attempt, lease):
     except (ValueError, TypeError):
         wt_meta = {}
     base = str(wt_meta.get("base") or "") if isinstance(wt_meta, dict) else ""
-    staging_repo = str(wt_meta.get("staging_repo") or "") if isinstance(wt_meta, dict) else ""
-    verify_material = None
-    if staging_repo and base and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", base) and set(base) != {"0"}:
+    if verify_material is _UNSET:
         try:
-            verify_material = export_frozen_declarative_material(Path(staging_repo), base)
+            verify_material = _export_attempt_verify_material(attempt)
         except VerifyHookError as exc:
+            diagnostic = {"reasonCode": exc.code}
+            live = service.attempt(task_id, role, 1) or attempt
+            live = _record(service, live, {**lease, "state": "failed", "diagnostic": diagnostic},
+                           "headless.verify_config_invalid")
+            service._hold_manual_worktree(live, reason_code=exc.code)
+            _emit_event(service, task_id=task_id, role=role, kind="worker_blocked",
+                        text=f"{role} verify config invalid ({exc.code})", meta=diagnostic)
             raise DomainError(exc.code, "项目冻结基线验证声明无效", exit_code=EXIT_BLOCKED) from None
     initial_ctx = 0.0
     ctx_source = "transcript_estimate"
@@ -454,6 +476,19 @@ def _take(service, deployment, role, runtime, caller, run_id):
         task_id = attempt["task_id"]
         lease = {"source": "headless_cli_job", "state": "issued", "run": run_id,
                  "desktopSession": caller.session_id, "deadline": time.time() + RUN_TIMEOUT + 60}
+        try:
+            verify_material = _export_attempt_verify_material(attempt)
+        except Exception as exc:
+            from .verify_hooks import VerifyHookError
+            if isinstance(exc, VerifyHookError):
+                diagnostic = {"reasonCode": exc.code}
+                live = _record(service, attempt, {**lease, "state": "failed", "diagnostic": diagnostic},
+                               "headless.verify_config_invalid")
+                service._hold_manual_worktree(live, reason_code=exc.code)
+                _emit_event(service, task_id=task_id, role=role, kind="worker_blocked",
+                            text=f"{role} verify config invalid ({exc.code})", meta=diagnostic)
+                raise DomainError(exc.code, "项目冻结基线验证声明无效", exit_code=EXIT_BLOCKED) from None
+            raise
         attempt = _record(service, attempt, lease, "headless.job_reserved")
         try:
             claim = _run_tool(service, runtime, server, attempt, lease, "trisession_claim_task", {"taskId": task_id})
@@ -470,7 +505,7 @@ def _take(service, deployment, role, runtime, caller, run_id):
             raise
         _emit_event(service, task_id=task_id, role=role, kind="worker_claimed",
                     text=f"{role} headless job claimed", meta={"runId": run_id})
-        return _payload(service, attempt, lease)
+        return _payload(service, attempt, lease, verify_material=verify_material)
     return {"ok": True, "run": None, "waitSeconds": IDLE_WAIT_SECONDS}
 
 

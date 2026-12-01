@@ -457,7 +457,18 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                             continue
                         outcome, reason, native_id = "cli_failed", r_code, None
                         break
-                    wt_sha = verify_hooks.compute_worktree_content_sha256(workspace)
+                    wt_sha = str(v_res.get("worktreeSha256") or "")
+                    if not wt_sha:
+                        try:
+                            wt_sha = verify_hooks.compute_worktree_content_sha256(
+                                workspace, deadline_mono=job_deadline, cancelled=stop.is_set
+                            )
+                        except verify_hooks.VerifyHookError as exc:
+                            if exc.code == "cancelled" or stop.is_set():
+                                outcome, reason, native_id = "cancelled", "cancelled", None
+                            else:
+                                outcome, reason, native_id = "cli_failed", exc.code, None
+                            break
                     verify_extra = {
                         "verifyConfigSha256": v_res["configSha256"],
                         "verifyPassedCount": v_res["passedCount"],
