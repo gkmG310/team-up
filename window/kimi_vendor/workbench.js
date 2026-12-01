@@ -259,10 +259,12 @@
   let boardFullscreen = false;
   const seenLiveEventSigs = new Map();
   const seenChatEventIds = new Set();
+  const seenPostEventIds = new Set();
+  const archivedLiveTasks = new Map();
   let seenLiveApprovalSig = "";
   let liveQuotasOverride = null;
-  let latestReviewResult = null;
   let latestOpsCard = null;
+  let reviewRequestSeq = 0;
   let toastTimer = null;
 
   let eventSource = null;
@@ -417,16 +419,42 @@
     return "";
   }
 
+  function taskOwnerProjectId(task) {
+    if (!task) return "";
+    const owner = projects.find((p) => p.tasks.includes(task));
+    return owner?.id || (typeof task.projectId === "string" ? task.projectId : "");
+  }
+
+  function isCurrentlyViewing(projId, taskId, taskRef = "") {
+    if (activeProjectId !== projId) return false;
+    const cur = findActiveTask();
+    if (!cur || cur.id !== taskId) return false;
+    if (taskRef && resolveTaskRef(cur) !== taskRef) return false;
+    return true;
+  }
+
+  function isActiveLiveSnapshotTask(task = findActiveTask()) {
+    return Boolean(task && task.kind === "live" && task.liveTaskId && shownTask && task.liveTaskId === shownTask);
+  }
+
+  function markPostEventSeen(ev) {
+    if (!ev || typeof ev !== "object") return;
+    if (typeof ev.id === "string" && ev.id) seenPostEventIds.add(ev.id);
+    if (ev.meta && ev.meta.msgId !== undefined && ev.meta.msgId !== null) {
+      seenPostEventIds.add("msg:" + String(ev.meta.msgId));
+    }
+  }
+
   function findTaskByRef(taskRef, projectId) {
     if (!taskRef) return null;
     for (const proj of projects) {
       if (projectId && proj.id !== projectId) continue;
-      const hit = proj.tasks.find((t) =>
-        t.liveTaskId === taskRef ||
-        t.taskRef === taskRef ||
-        (t.kind === "live" && shownTask === taskRef)
-      );
+      const hit = proj.tasks.find((t) => t.liveTaskId === taskRef || t.taskRef === taskRef);
       if (hit) return hit;
+    }
+    for (const archived of archivedLiveTasks.values()) {
+      if (projectId && taskOwnerProjectId(archived) !== projectId) continue;
+      if (archived.liveTaskId === taskRef || archived.taskRef === taskRef) return archived;
     }
     return null;
   }
@@ -434,6 +462,15 @@
   function ingestChatRecord(task, rec) {
     if (!task || !rec || typeof rec !== "object") return false;
     const recId = rec.id || (rec.seq !== undefined ? `seq-${rec.seq}` : "");
+    if (typeof rec.id === "string" && seenPostEventIds.has(rec.id)) return false;
+    if (rec.meta && rec.meta.msgId !== undefined && rec.meta.msgId !== null &&
+        seenPostEventIds.has("msg:" + String(rec.meta.msgId))) {
+      return false;
+    }
+    if ((rec.kind === "user_followup" || rec.msg_kind === "user_followup") &&
+        rec.id !== undefined && rec.id !== null && seenPostEventIds.has("msg:" + String(rec.id))) {
+      return false;
+    }
     const taskScope = resolveTaskRef(task) || task.id;
     const dedupeKey = recId ? `${task.id}::${taskScope}::${recId}` : "";
     if (dedupeKey && seenChatEventIds.has(dedupeKey)) return false;
@@ -492,13 +529,12 @@
 
     if (kind === "lead_summary") {
       const blocksRelease = meta.blocksRelease === true || meta.verdict === "blocker";
-      const activeTask = findActiveTask();
-      const activeRef = resolveTaskRef(activeTask);
-      const taskMatchesActive = !meta.taskRef || !activeRef || meta.taskRef === activeRef;
-      if (meta.verdict && taskMatchesActive) {
-        latestReviewResult = {
+      const targetTaskRef = resolveTaskRef(task);
+      const verdictTaskRef = typeof meta.taskRef === "string" && meta.taskRef ? meta.taskRef : targetTaskRef;
+      if (meta.verdict && (!verdictTaskRef || !targetTaskRef || verdictTaskRef === targetTaskRef)) {
+        task.reviewResult = {
           mode: meta.mode || "committee",
-          taskRef: meta.taskRef || resolveTaskRef(task),
+          taskRef: verdictTaskRef,
           verdict: meta.verdict,
           blocksRelease,
           reviewSource: meta.reviewSource || "",
@@ -508,7 +544,7 @@
           findings: Array.isArray(meta.findings) ? meta.findings : [],
           reviewers: Array.isArray(meta.reviewers) ? meta.reviewers : [],
         };
-        renderReviewResults();
+        if (findActiveTask() === task) renderReviewResults();
       }
       task.events.push({
         kind: "lead-summary",
@@ -558,11 +594,11 @@
     const taskRef = resolveTaskRef(task);
     if (!task || !taskRef) return;
     const seq = ++messageLoadSeq;
-    const ownerProj = projects.find((p) => p.tasks.includes(task));
-    const projId = ownerProj?.id || activeProjectId;
+    const projId = taskOwnerProjectId(task) || activeProjectId;
+    const sentTaskId = task.id;
     const projParam = projId ? `?project_id=${encodeURIComponent(projId)}` : "";
     const res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/messages${projParam}`);
-    if (seq !== messageLoadSeq || !res.ok || !res.data) return;
+    if (seq !== messageLoadSeq || !res.ok || !res.data || resolveTaskRef(task) !== taskRef) return;
     const list = Array.isArray(res.data.messages) ? res.data.messages
       : Array.isArray(res.data.items) ? res.data.items
       : Array.isArray(res.data) ? res.data : null;
@@ -571,22 +607,25 @@
     for (const item of list) {
       if (ingestChatRecord(task, item)) added = true;
     }
-    if (added && activeView === "task") {
+    if (added && activeView === "task" && isCurrentlyViewing(projId, sentTaskId, taskRef)) {
       renderActiveWorkspace();
     }
   }
 
   function ensureLiveTaskSession(snapshot, waitingApproval) {
-    const mainProj = projects[0];
-    let liveTask = mainProj.tasks.find((t) => t.id === "live-task");
+    const liveProjId = typeof snapshot.projectId === "string" && snapshot.projectId.trim()
+      ? snapshot.projectId.trim()
+      : "proj-default";
+    const mainProj = projects.find((p) => p.id === liveProjId) || projects[0];
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
     const hasLiveTask = Boolean(snapshot.task?.id && snapshot.scenarioId !== "no-task" && active.length);
     if (!hasLiveTask) {
       seenLiveEventSigs.clear();
       seenLiveApprovalSig = "";
       if (!mainProj.tasks.length) {
-        liveTask = {
+        const welcomeTask = {
           id: "task-welcome",
+          projectId: mainProj.id,
           kind: "draft",
           title: "新任务",
           status: "draft",
@@ -595,57 +634,68 @@
           draft: null,
           leadPlan: null,
           pinnedRoles: new Set(),
+          reviewResult: null,
           requestId: "",
         };
-        mainProj.tasks.push(liveTask);
-        if (activeTaskId === "live-task") activeTaskId = liveTask.id;
+        mainProj.tasks.push(welcomeTask);
+        if (activeTaskId === "live-task") activeTaskId = welcomeTask.id;
       }
       return;
     }
 
     const cleanedTitle = cleanText(snapshot.task?.title, "工作台联合优化")
       .replace("Kimi 只读窗联合调", "页面交互与协作推进");
+    const liveId = snapshot.task.id;
+    const liveKey = "live:" + liveId;
+    let liveTask = mainProj.tasks.find((t) => t.kind === "live" && t.liveTaskId === liveId);
     if (!liveTask) {
-      liveTask = {
-        id: "live-task",
-        kind: "live",
-        taskRef: snapshot.task.id,
-        liveTaskId: snapshot.task.id,
-        title: cleanedTitle,
-        status: waitingApproval ? "approval" : "executing",
-        statusNote: "",
-        events: [],
-        draftTurns: [],
-        draft: null,
-        leadPlan: null,
-        pinnedRoles: new Set(),
-        cards: {},
-      };
+      const archived = archivedLiveTasks.get(liveKey);
+      const prevLives = mainProj.tasks.filter((t) => t.kind === "live" && t.liveTaskId !== liveId);
+      const wasViewingLive = activeTaskId === "live-task" || prevLives.some((t) => t.id === activeTaskId);
+      for (const prev of prevLives) {
+        archivedLiveTasks.set(prev.id, prev);
+      }
+      if (prevLives.length) {
+        mainProj.tasks = mainProj.tasks.filter((t) => !(t.kind === "live" && t.liveTaskId !== liveId));
+      }
+      if (archived) {
+        archivedLiveTasks.delete(liveKey);
+        liveTask = archived;
+        liveTask.title = cleanedTitle;
+        liveTask.status = waitingApproval ? "approval" : "executing";
+      } else {
+        liveTask = {
+          id: liveKey,
+          projectId: mainProj.id,
+          kind: "live",
+          taskRef: liveId,
+          liveTaskId: liveId,
+          title: cleanedTitle,
+          status: waitingApproval ? "approval" : "executing",
+          statusNote: "",
+          events: [],
+          draftTurns: [],
+          draft: null,
+          leadPlan: null,
+          pinnedRoles: new Set(),
+          reviewResult: null,
+          cards: {},
+        };
+      }
       mainProj.tasks.unshift(liveTask);
-    } else if (liveTask.liveTaskId && liveTask.liveTaskId !== snapshot.task.id) {
-      liveTask.taskRef = snapshot.task.id;
-      liveTask.liveTaskId = snapshot.task.id;
-      liveTask.title = cleanedTitle;
-      liveTask.status = waitingApproval ? "approval" : "executing";
-      liveTask.statusNote = "";
-      liveTask.events = [];
-      liveTask.cards = {};
-      liveTask.draftTurns = [];
-      liveTask.draft = null;
-      liveTask.leadPlan = null;
-      liveTask.requestId = "";
-      liveTask._seeded = false;
-      liveTask._routingEvent = null;
       seenLiveEventSigs.clear();
       seenLiveApprovalSig = "";
-      if (latestReviewResult && latestReviewResult.taskRef && latestReviewResult.taskRef !== snapshot.task.id) {
-        latestReviewResult = null;
-        renderReviewResults();
+      reviewRequestSeq += 1;
+      if (reviewRunBtn) reviewRunBtn.disabled = false;
+      const activeExistsAnywhere = projects.some((p) => p.tasks.some((t) => t.id === activeTaskId));
+      if (wasViewingLive || !activeExistsAnywhere) {
+        activeProjectId = mainProj.id;
+        activeTaskId = liveTask.id;
       }
+      if (reviewStatus) reviewStatus.textContent = "";
       clearDiff();
+      renderReviewResults();
     } else {
-      liveTask.taskRef = snapshot.task.id;
-      liveTask.liveTaskId = snapshot.task.id;
       liveTask.title = cleanedTitle;
       liveTask.status = waitingApproval ? "approval" : "executing";
     }
@@ -795,14 +845,11 @@
     focusedRole = "";
     status.textContent = "";
     const targetTask = findActiveTask();
-    const targetRef = resolveTaskRef(targetTask);
-    if (latestReviewResult && latestReviewResult.taskRef && latestReviewResult.taskRef !== targetRef) {
-      latestReviewResult = null;
-      renderReviewResults();
-    }
-    if (!targetTask || targetTask.kind !== "live" || targetRef !== shownTask) {
-      clearDiff();
-    }
+    reviewRequestSeq += 1;
+    if (reviewRunBtn) reviewRunBtn.disabled = false;
+    if (reviewStatus) reviewStatus.textContent = "";
+    renderReviewResults();
+    clearDiff();
     if (targetTask) void loadTaskMessages(targetTask);
     if (activeView !== "task") {
       setActiveView("task");
@@ -819,6 +866,7 @@
     taskCounter += 1;
     const nextTask = {
       id: "task-" + taskCounter,
+      projectId: proj.id,
       kind: "draft",
       title: "新任务",
       status: "draft",
@@ -827,6 +875,7 @@
       draft: null,
       leadPlan: null,
       pinnedRoles: new Set(),
+      reviewResult: null,
       requestId: "",
     };
     proj.tasks.unshift(nextTask);
@@ -1575,7 +1624,7 @@
         const metaParts = [originLabel, ev.badgeText, ev.timeText].filter(Boolean).join(" · ");
         head.append(node("strong", ev.roleName), node("span", metaParts, "chat-msg-meta"));
         body.append(head, node("p", ev.summaryText, "chat-text"));
-        if (ev.canDiff && shownTask) {
+        if (ev.canDiff && isActiveLiveSnapshotTask(task)) {
           const acts = node("div", "", "chat-msg-actions");
           const diffBtn = node("button", "看改动 →", "chat-link-btn");
           diffBtn.type = "button";
@@ -1594,7 +1643,7 @@
         head.append(node("strong", "主控"), node("span", statusText, "chat-msg-status-dot"));
         body.append(head, node("p", ev.text, "chat-text"));
         const acts = node("div", "", "chat-msg-actions");
-        if (shownTask) {
+        if (isActiveLiveSnapshotTask(task)) {
           const diffBtn = node("button", "查看改动", "chat-link-btn");
           diffBtn.type = "button";
           diffBtn.addEventListener("click", () => openDiffForRole("dsh"));
@@ -1820,10 +1869,11 @@
       }
     }
 
-    if (latestReviewResult?.blocksRelease) {
-      const blockerAdvisory = latestReviewResult.advisoryOnly === true
-        || latestReviewResult.reviewSource === "snapshot_state_rules"
-        || latestReviewResult.independentReview === false;
+    const activeReview = activeTask?.reviewResult || null;
+    if (activeReview?.blocksRelease) {
+      const blockerAdvisory = activeReview.advisoryOnly === true
+        || activeReview.reviewSource === "snapshot_state_rules"
+        || activeReview.independentReview === false;
       reviewCards.unshift(buildKanbanCard({
         cardId: "review-blocker-card",
         title: blockerAdvisory ? "快照状态规则提示阻断，建议核查" : "独立审查发现阻断项，已阻止静默放行",
@@ -1856,7 +1906,7 @@
     if (chatProjectTag) chatProjectTag.textContent = proj?.name || "";
     chatTaskTitle.textContent = task?.title || "新任务";
     status.textContent = task?.statusNote || "";
-    if (chatDiffBtn) chatDiffBtn.hidden = !(task?.kind === "live" && shownTask && diffRole?.options.length);
+    if (chatDiffBtn) chatDiffBtn.hidden = !(isActiveLiveSnapshotTask(task) && diffRole?.options.length);
     renderTaskChatHistory(task);
     renderKanban();
     updatePreview();
@@ -2179,7 +2229,7 @@
     diffTruncated = false;
     diffResults.replaceChildren();
     diffStatus.textContent = "";
-    diffLoad.disabled = !shownTask || !diffRole.value;
+    diffLoad.disabled = !isActiveLiveSnapshotTask() || !diffRole.value;
     split.disabled = true;
     unified.disabled = true;
   }
@@ -2310,6 +2360,12 @@
   }
 
   function openDiffForRole(roleId) {
+    if (!isActiveLiveSnapshotTask()) {
+      clearDiff();
+      if (activeDrawer !== "review") setDrawer("review");
+      diffStatus.textContent = "当前为本地草案，暂无已保存改动。";
+      return;
+    }
     const safeRole = typeof roleId === "string" ? roleId : "";
     const escapedRole = typeof window.CSS?.escape === "function"
       ? window.CSS.escape(safeRole)
@@ -2325,7 +2381,15 @@
 
   diffRole.addEventListener("change", clearDiff);
   diffLoad.addEventListener("click", async () => {
-    const taskRef = shownTask;
+    const activeTask = findActiveTask();
+    if (!isActiveLiveSnapshotTask(activeTask)) {
+      clearDiff();
+      diffStatus.textContent = "当前为本地草案，暂无已保存改动。";
+      return;
+    }
+    const sentTaskId = activeTask.id;
+    const sentProjectId = taskOwnerProjectId(activeTask) || activeProjectId;
+    const taskRef = activeTask.liveTaskId;
     const role = diffRole.value;
     if (!taskRef || !role) return;
     clearDiff();
@@ -2335,15 +2399,15 @@
     try {
       const readableQuery = new URLSearchParams({ task_ref: taskRef, role, mode: "readable" });
       let response = await fetch("/api/diff?" + readableQuery, { cache: "no-store", signal: AbortSignal.timeout(8000) });
-      if (sequence !== diffSequence) return;
+      if (sequence !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
       if (response.status === 400 || response.status === 404) {
         const legacyQuery = new URLSearchParams({ task_ref: taskRef, role });
         response = await fetch("/api/diff?" + legacyQuery, { cache: "no-store", signal: AbortSignal.timeout(8000) });
-        if (sequence !== diffSequence) return;
+        if (sequence !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
       }
       if (response.status === 404) { diffStatus.textContent = "暂无已保存改动。"; return; }
       const value = await response.json();
-      if (sequence !== diffSequence) return;
+      if (sequence !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
       if (!response.ok || value.ok !== true || value.taskRef !== taskRef || value.role !== role || !Array.isArray(value.files)) {
         throw new Error("diff unavailable");
       }
@@ -2356,15 +2420,20 @@
       diffFiles = value.files.filter((file) => typeof file?.path === "string");
       renderDiff();
     } catch (_) {
-      if (sequence === diffSequence) diffStatus.textContent = "暂时无法读取改动。";
+      if (sequence === diffSequence && isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) {
+        diffStatus.textContent = "暂时无法读取改动。";
+      }
     } finally {
-      if (sequence === diffSequence) diffLoad.disabled = false;
+      if (sequence === diffSequence && isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) {
+        diffLoad.disabled = !isActiveLiveSnapshotTask() || !diffRole.value;
+      }
     }
   });
 
   function renderReviewResults() {
     if (!reviewResults || !reviewBlockerBanner) return;
-    const res = latestReviewResult;
+    const activeTask = findActiveTask();
+    const res = activeTask?.reviewResult || null;
     if (!res) {
       reviewBlockerBanner.replaceChildren();
       reviewBlockerBanner.hidden = true;
@@ -2434,36 +2503,56 @@
 
   reviewRunBtn?.addEventListener("click", async () => {
     const task = findActiveTask();
-    const taskRef = resolveTaskRef(task) || shownTask;
+    const taskRef = resolveTaskRef(task);
+    if (!task || task.kind !== "live" || !taskRef) {
+      if (reviewStatus) reviewStatus.textContent = "当前为本地草案，尚无已落账任务可供审查。";
+      return;
+    }
+    const sentTask = task;
+    const sentTaskId = task.id;
+    const sentProjectId = taskOwnerProjectId(task) || activeProjectId;
+    const sentTaskRef = taskRef;
     const mode = reviewModeSelect?.value || "committee";
+    const reqSeq = ++reviewRequestSeq;
     reviewRunBtn.disabled = true;
     if (reviewStatus) reviewStatus.textContent = "正在运行快照审查检查…";
     const res = await apiJson("/api/reviews/run", {
       method: "POST",
-      body: { task_ref: taskRef || undefined, project_id: activeProjectId, mode },
+      body: { task_ref: sentTaskRef, project_id: sentProjectId, mode },
       timeoutMs: 12000,
     });
-    reviewRunBtn.disabled = false;
+    if (reqSeq === reviewRequestSeq) reviewRunBtn.disabled = false;
+    const stillViewing = isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef);
 
     if (res.ok && res.data && (res.data.verdict || res.data.review?.verdict)) {
       const payload = res.data.review || res.data;
+      if (payload.taskRef && payload.taskRef !== sentTaskRef) {
+        if (stillViewing && reviewStatus) {
+          reviewStatus.textContent = "返回审查结果与发出任务不一致，已忽略。";
+        }
+        return;
+      }
       const isAdvisory = payload.advisoryOnly === true
         || res.data.advisoryOnly === true
         || payload.reviewSource === "snapshot_state_rules"
         || res.data.reviewSource === "snapshot_state_rules";
-      latestReviewResult = {
+      sentTask.reviewResult = {
         ...payload,
+        taskRef: payload.taskRef || sentTaskRef,
         advisoryOnly: isAdvisory,
         independentReview: !isAdvisory,
       };
-      if (reviewStatus) {
-        reviewStatus.textContent = isAdvisory ? "已生成快照状态规则建议（非独立审查）" : "独立审查已完成";
+      if (stillViewing) {
+        if (reviewStatus) {
+          reviewStatus.textContent = isAdvisory ? "已生成快照状态规则建议（非独立审查）" : "独立审查已完成";
+        }
+        renderReviewResults();
+        renderKanban();
       }
-      renderReviewResults();
-      renderKanban();
       return;
     }
 
+    if (!stillViewing) return;
     if (res.status === 409 || res.status === 503) {
       if (reviewStatus) reviewStatus.textContent = "当前任务与实时快照不一致或快照未更新，未执行审查。";
       return;
@@ -2731,44 +2820,63 @@
       ? resolveTaskRef(targetTask)
       : "";
     if ((targetTask?.kind === "live" || targetTask?.liveTaskId) && liveTaskRef) {
-      const followupRes = await apiJson(`/api/tasks/${encodeURIComponent(liveTaskRef)}/messages`, {
+      const sentTask = targetTask;
+      const sentTaskId = sentTask.id;
+      const sentTaskRef = liveTaskRef;
+      const sentProjectId = taskOwnerProjectId(sentTask) || activeProjectId;
+      const sentText = rawText;
+      const followupRes = await apiJson(`/api/tasks/${encodeURIComponent(sentTaskRef)}/messages`, {
         method: "POST",
         body: {
-          project_id: activeProjectId,
+          project_id: sentProjectId,
           sender_role: "user",
           msg_kind: "user_followup",
-          body: rawText,
+          body: sentText,
         },
       });
+      const stillViewing = isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef);
       if (followupRes.ok) {
-        message.value = "";
-        const saved = followupRes.data?.message || followupRes.data;
-        if (!saved || !ingestChatRecord(targetTask, saved)) {
-          targetTask.events.push({ kind: "user", text: rawText, localNote: true });
+        if (stillViewing && message.value.trim() === sentText) {
+          message.value = "";
         }
-        targetTask.statusNote = "已保存为本地备注（未派发至宿主）";
-        status.textContent = targetTask.statusNote;
-        renderActiveWorkspace();
+        const saved = followupRes.data?.message || followupRes.data;
+        if (saved && saved.id !== undefined && saved.id !== null) {
+          seenPostEventIds.add("msg:" + String(saved.id));
+        }
+        markPostEventSeen(followupRes.data?.event);
+        if (!saved || !ingestChatRecord(sentTask, saved)) {
+          sentTask.events.push({ kind: "user", text: sentText, localNote: true });
+        }
+        sentTask.statusNote = "已保存为本地备注（未派发至宿主）";
+        if (stillViewing) {
+          status.textContent = sentTask.statusNote;
+          renderActiveWorkspace();
+        }
         return;
       }
       if (!followupRes.unavailable) {
-        status.textContent = "本地备注保存失败，请稍后重试。";
+        sentTask.statusNote = "本地备注保存失败，请稍后重试。";
+        if (stillViewing) status.textContent = sentTask.statusNote;
         return;
       }
+      if (!stillViewing) return;
       // If /api/tasks/<ref>/messages is not wired yet, start an isolated draft task as before.
-      createTaskInProject(activeProjectId);
+      createTaskInProject(sentProjectId);
       targetTask = findActiveTask();
     } else if (!targetTask) {
       createTaskInProject(activeProjectId);
       targetTask = findActiveTask();
     }
 
-    targetTask.events.push({ kind: "user", text: rawText });
-    targetTask.draftTurns.push({ role: "user", content: rawText });
+    const sentDraftTask = targetTask;
+    const sentDraftTaskId = sentDraftTask.id;
+    const sentDraftProjectId = taskOwnerProjectId(sentDraftTask) || activeProjectId;
+    sentDraftTask.events.push({ kind: "user", text: rawText });
+    sentDraftTask.draftTurns.push({ role: "user", content: rawText });
     message.value = "";
     renderActiveWorkspace();
 
-    const context = targetTask.draftTurns.slice(-11);
+    const context = sentDraftTask.draftTurns.slice(-11);
     while (context.length > 1 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 32768) {
       context.splice(0, 2);
     }
@@ -2785,9 +2893,9 @@
       method: "POST",
       body: {
         prompt: rawText,
-        project_id: activeProjectId,
-        previous_plan: targetTask.leadPlan || undefined,
-        pinned_roles: [...(targetTask.pinnedRoles || [])],
+        project_id: sentDraftProjectId,
+        previous_plan: sentDraftTask.leadPlan || undefined,
+        pinned_roles: [...(sentDraftTask.pinnedRoles || [])],
         messages: context,
       },
       timeoutMs: 10000,
@@ -2797,11 +2905,12 @@
       ? leadRes.data.plan
       : (leadRes.data && Array.isArray(leadRes.data.subtasks) ? leadRes.data : null);
     if (leadRes.ok && lp) {
-      targetTask.leadPlan = lp;
+      sentDraftTask.leadPlan = lp;
       if (Array.isArray(leadRes.data?.events)) {
+        const draftScope = resolveTaskRef(sentDraftTask) || sentDraftTask.id;
         for (const ev of leadRes.data.events) {
-          if (ev?.id) seenChatEventIds.add(`${targetTask.id}::${ev.id}`);
-          if (Number.isInteger(ev?.seq) && ev.seq > lastEventSeq) lastEventSeq = ev.seq;
+          markPostEventSeen(ev);
+          if (ev?.id) seenChatEventIds.add(`${sentDraftTask.id}::${draftScope}::${ev.id}`);
         }
       }
       const planMap = {};
@@ -2852,14 +2961,14 @@
       };
     }
 
-    targetTask.draftTurns.push({ role: "assistant", content: `已整理「${composed.title}」分工。` });
-    if (targetTask.title === "新任务" || targetTask.leadPlan) targetTask.title = composed.title;
-    targetTask.draft = composed;
+    sentDraftTask.draftTurns.push({ role: "assistant", content: `已整理「${composed.title}」分工。` });
+    if (sentDraftTask.title === "新任务" || sentDraftTask.leadPlan) sentDraftTask.title = composed.title;
+    sentDraftTask.draft = composed;
 
     const activeTier = approvalTier || "auto";
     const stepsToShow = thinkingSteps && thinkingSteps.length ? thinkingSteps : buildLeadReasoning(rawText, composed.plan);
     const workerCount = Object.keys(composed.plan).length;
-    targetTask.events.push({
+    sentDraftTask.events.push({
       kind: "lead-thinking",
       done: true,
       headline: plannerHeadline || `主控已拆解需求并路由至 ${workerCount} 位成员`,
@@ -2873,26 +2982,30 @@
       state: activeTier === "strict" ? "strict-wait" : "submitting",
       subtaskStates: Object.fromEntries(Object.keys(composed.plan).map((id) => [id, "backlog"])),
     };
-    targetTask.events.push(routingEvent);
-    targetTask._routingEvent = routingEvent;
+    sentDraftTask.events.push(routingEvent);
+    sentDraftTask._routingEvent = routingEvent;
 
     suggesting = false;
     draftControls();
     renderSidebarTree();
-    renderActiveWorkspace();
+    if (isCurrentlyViewing(sentDraftProjectId, sentDraftTaskId)) {
+      renderActiveWorkspace();
+    }
 
     if (activeTier === "strict") {
-      targetTask.status = "approval";
-      targetTask.pendingStrict = true;
-      targetTask.statusNote = "等待确认后开始";
+      sentDraftTask.status = "approval";
+      sentDraftTask.pendingStrict = true;
+      sentDraftTask.statusNote = "等待确认后开始";
       renderSidebarTree();
-      renderActiveWorkspace();
-      openApprovalModal("strict-dispatch", composed, targetTask);
+      if (isCurrentlyViewing(sentDraftProjectId, sentDraftTaskId)) {
+        renderActiveWorkspace();
+        openApprovalModal("strict-dispatch", composed, sentDraftTask);
+      }
       return;
     }
 
-    targetTask.pendingStrict = false;
-    await submitDraft(composed, false, targetTask);
+    sentDraftTask.pendingStrict = false;
+    await submitDraft(composed, false, sentDraftTask);
   }
 
   message.addEventListener("keydown", (event) => {
@@ -3017,9 +3130,11 @@
     }
   }
 
-  function handleLiveChatEvent(ev) {
+  function handleLiveChatEvent(ev, { advanceCursor = false } = {}) {
     if (!ev || typeof ev !== "object") return;
-    if (Number.isInteger(ev.seq) && ev.seq > lastEventSeq) lastEventSeq = ev.seq;
+    if (advanceCursor && Number.isInteger(ev.seq) && ev.seq > lastEventSeq) {
+      lastEventSeq = ev.seq;
+    }
     const evTaskId = typeof ev.taskId === "string" ? ev.taskId : "";
     const evProjectId = typeof ev.projectId === "string" ? ev.projectId : "";
     let targetTask = evTaskId ? findTaskByRef(evTaskId, evProjectId) : null;
@@ -3029,10 +3144,10 @@
     }
     if (!targetTask) return;
     if (evProjectId) {
-      const ownerProj = projects.find((p) => p.tasks.includes(targetTask));
-      if (ownerProj && ownerProj.id !== evProjectId) return;
+      const ownerId = taskOwnerProjectId(targetTask);
+      if (ownerId && ownerId !== evProjectId) return;
     }
-    if (ingestChatRecord(targetTask, ev) && activeView === "task") {
+    if (ingestChatRecord(targetTask, ev) && activeView === "task" && findActiveTask() === targetTask) {
       renderActiveWorkspace();
     }
   }
@@ -3060,7 +3175,7 @@
       let pageMaxSeq = lastEventSeq;
       for (const ev of list) {
         if (Number.isInteger(ev?.seq) && ev.seq > pageMaxSeq) pageMaxSeq = ev.seq;
-        handleLiveChatEvent(ev);
+        handleLiveChatEvent(ev, { advanceCursor: true });
       }
       const pageCursor = res.data.cursor;
       const latestSeq = res.data.latestSeq ?? res.data.latest_seq;
@@ -3115,7 +3230,7 @@
       const onPayload = (msgEvent) => {
         try {
           const parsed = JSON.parse(msgEvent.data);
-          handleLiveChatEvent(parsed);
+          handleLiveChatEvent(parsed, { advanceCursor: true });
         } catch (_) {}
       };
       es.onmessage = onPayload;

@@ -937,6 +937,21 @@ class WorkbenchP2ApiTests(unittest.TestCase):
                 self.assertEqual(rev_json["reviewSource"], "snapshot_state_rules")
                 self.assertTrue(rev_json["advisoryOnly"])
                 self.assertFalse(rev_json["independentReview"])
+            # When formal snapshot omits projectId, browser cannot supply a custom project_id
+            snap_no_proj = {k: v for k, v in snapshot.items() if k != "projectId"}
+            with patch.object(state, "snapshot", return_value=(snap_no_proj, False, "01:00:00")):
+                st, rej_proj, _ = self._req(
+                    port, "POST", "/api/reviews/run",
+                    body={"mode": "committee", "project_id": "proj-custom"}, headers=post_headers,
+                )
+                self.assertEqual(st, 409)
+                self.assertEqual(json.loads(rej_proj)["code"], "project_id_mismatch")
+                st, ok_def, _ = self._req(
+                    port, "POST", "/api/reviews/run",
+                    body={"mode": "committee", "project_id": "proj-default"}, headers=post_headers,
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(ok_def)["review"]["taskRef"], "TASK-AABB1234")
             self.assertEqual(self._req(port, "POST", "/api/drafts/approve", body={}, headers=post_headers)[0], 404)
 
             # Ops status without ops_provider must separate measured snapshotPipe from unverified services/hosts/locks
@@ -1193,7 +1208,13 @@ function dumpText(el) {
   // 1) SSE error falls back to polling & reads ALL 205 events across 2 pages without skipping
   assert(esInstance && typeof esInstance.onerror === 'function', 'SSE not initialized');
   esInstance.onerror();
-  await new Promise((r) => setTimeout(r, 150));
+  const waitUntil = async (pred, timeoutMs = 3000) => {
+    const start = Date.now();
+    while (!pred() && (Date.now() - start) < timeoutMs) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+  await waitUntil(() => dumpText(getEl('draft-history')).includes('progress-item-205'));
   const eventFetches = fetchCalls.filter((c) => c.url.startsWith('/api/events?since='));
   assert(eventFetches.length >= 2, 'Expected >=2 paginated event fetches, got ' + eventFetches.length);
   const chatDump1 = dumpText(getEl('draft-history'));
@@ -1256,6 +1277,427 @@ function dumpText(el) {
         )
         self.assertEqual(proc.returncode, 0, msg=f"workbench.js runtime checks failed:\n{proc.stderr}\n{proc.stdout}")
         self.assertIn("NODE_WORKBENCH_OK", proc.stdout)
+
+    def test_workbench_js_async_switch_draft_isolation_and_disconnected_lead_plan_cursor(self):
+        import shutil
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable")
+        bus = chat_events.ChatEventBus()
+        for idx in range(1, 6):
+            bus.publish(
+                project_id="proj-default",
+                task_id="TASK-AABB1234",
+                sender_role="dsh",
+                kind="worker_progress",
+                text=f"before-disconnect-{idx}",
+            )
+        server, origin, _, _ = self._start_server(event_bus=bus)
+        port = server.server_port
+        wb_js = Path(__file__).resolve().parents[1] / "window" / "kimi_vendor" / "workbench.js"
+
+        # Part A: Delayed A->B note & review responses + local draft Diff/Review isolation
+        async_switch_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const wbCode = fs.readFileSync(process.argv[1], 'utf8');
+
+class FakeNode {
+  constructor(tag, id = '') {
+    this.tagName = String(tag).toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.listeners = {};
+    this.dataset = {};
+    this.style = { setProperty() {} };
+    this.classList = {
+      _set: new Set(),
+      add: (...a) => a.forEach((x) => this.classList._set.add(x)),
+      remove: (...a) => a.forEach((x) => this.classList._set.delete(x)),
+      toggle: (x, f) => (f === undefined ? (this.classList._set.has(x) ? this.classList._set.delete(x) : this.classList._set.add(x)) : (f ? this.classList._set.add(x) : this.classList._set.delete(x))),
+      contains: (x) => this.classList._set.has(x),
+    };
+    this.attributes = {};
+    this.options = [];
+    this.hidden = false;
+    this.disabled = false;
+    this.value = '';
+    this.textContent = '';
+    this.className = '';
+  }
+  append(...items) {
+    for (const item of items) {
+      if (item && typeof item === 'object') this.children.push(item);
+      else if (item !== undefined && item !== null) this.children.push(new FakeNode('#text'));
+    }
+  }
+  replaceChildren(...items) { this.children = []; this.append(...items); }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  focus() {}
+  blur() {}
+  remove() {}
+  querySelector() { return new FakeNode('div'); }
+  querySelectorAll() { return []; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 20 }; }
+  click() { (this.listeners.click || []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} })); }
+}
+
+const byId = new Map();
+const getEl = (id) => {
+  if (!byId.has(id)) {
+    const el = new FakeNode(id.includes('role') || id.includes('select') || id === 'approval-tier' ? 'select' : 'div', id);
+    if (id === 'review-mode-select') el.value = 'committee';
+    if (id === 'diff-role') { el.value = 'dsh'; el.options = [{ value: 'dsh' }]; }
+    byId.set(id, el);
+  }
+  return byId.get(id);
+};
+
+let snapshotPollFn = null;
+const headNode = new FakeNode('head');
+headNode.append = (...items) => {
+  for (const item of items) {
+    if (item && typeof item.onload === 'function') queueMicrotask(() => item.onload());
+  }
+};
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+const noteDeferredA = deferred();
+const reviewDeferredA = deferred();
+const fetchLog = [];
+
+const document = {
+  body: new FakeNode('body'),
+  head: headNode,
+  getElementById: getEl,
+  createElement: (tag) => new FakeNode(tag),
+  createElementNS: (_ns, tag) => new FakeNode(tag),
+  createTextNode: (t) => { const n = new FakeNode('#text'); n.textContent = String(t ?? ''); return n; },
+  querySelector: () => new FakeNode('div'),
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+
+const windowObj = {
+  SANYUAN_SAMPLE: {
+    contractVersion: '2.2.0',
+    projectId: 'proj-default',
+    task: { id: 'TASK-AAAA1111', title: 'Task A' },
+    agents: [{ id: 'codex', activity: { state: 'executing' } }, { id: 'dsh', activity: { state: 'executing' } }],
+    bindingSessions: [{ id: 'codex', state: 'verified' }, { id: 'dsh', state: 'verified' }],
+  },
+  SANYUAN_WINDOW_META: { stale: false },
+  innerWidth: 1280,
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  localStorage: { getItem: () => null, setItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  EventSource: class { addEventListener() {} close() {} },
+  Event: class Event { constructor(t) { this.type = t; } },
+  addEventListener() {},
+  dispatchEvent() {},
+  requestAnimationFrame: () => {},
+  setTimeout: (fn, ms) => { if (ms === 8000 && typeof fn === 'function') snapshotPollFn = fn; return 1; },
+  clearTimeout: () => {},
+  navigator: {},
+};
+
+async function fakeFetch(url, opts = {}) {
+  const full = String(url);
+  fetchLog.push({ url: full, method: opts.method || 'GET', body: opts.body || '' });
+  if (full === '/api/tasks/TASK-AAAA1111/messages' && opts.method === 'POST') {
+    return noteDeferredA.promise;
+  }
+  if (full === '/api/reviews/run') {
+    const parsed = JSON.parse(opts.body || '{}');
+    if (parsed.task_ref === 'TASK-AAAA1111') return reviewDeferredA.promise;
+  }
+  if (full.startsWith('/api/tasks/') || full === '/api/projects') {
+    return new Response(JSON.stringify({ ok: true, projects: [], messages: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
+  return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+}
+
+const sandbox = {
+  window: windowObj, document, fetch: fakeFetch, crypto: globalThis.crypto,
+  AbortSignal: globalThis.AbortSignal, URLSearchParams: globalThis.URLSearchParams,
+  TextEncoder: globalThis.TextEncoder, Event: windowObj.Event, console, Map, Set, WeakMap,
+};
+sandbox.window.document = document;
+sandbox.window.fetch = fakeFetch;
+vm.runInNewContext(wbCode, sandbox);
+
+function dumpText(el) {
+  let out = el.textContent || '';
+  for (const ch of (el.children || [])) out += '\n' + dumpText(ch);
+  return out;
+}
+
+(async () => {
+  // Send note and review on Task A, leaving both in-flight
+  getEl('draft-message').value = 'note for A';
+  getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
+  getEl('review-run-btn').click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Switch to Task B while Task A requests are in flight
+  windowObj.SANYUAN_SAMPLE = {
+    contractVersion: '2.2.0',
+    projectId: 'proj-default',
+    task: { id: 'TASK-BBBB2222', title: 'Task B' },
+    agents: [{ id: 'codex', activity: { state: 'executing' } }, { id: 'dsh', activity: { state: 'executing' } }],
+    bindingSessions: [{ id: 'codex', state: 'verified' }, { id: 'dsh', state: 'verified' }],
+  };
+  snapshotPollFn();
+  await new Promise((r) => setTimeout(r, 30));
+  getEl('draft-message').value = 'typing in B';
+  getEl('draft-status').textContent = '';
+
+  // Release delayed Task A responses
+  noteDeferredA.resolve(new Response(JSON.stringify({
+    ok: true,
+    deliveryMode: 'local_workbench_note',
+    deliveredToHosts: false,
+    message: { id: 901, task_id: 'TASK-AAAA1111', sender_role: 'user', msg_kind: 'user_followup', body: 'note for A', meta: { deliveryMode: 'local_workbench_note', deliveredToHosts: false } },
+    event: { id: 'ev-a-note', seq: 77, taskId: 'TASK-AAAA1111', projectId: 'proj-default', senderRole: 'user', kind: 'user_followup', text: 'note for A', meta: { msgId: 901, deliveryMode: 'local_workbench_note' } },
+  }), { status: 201, headers: { 'Content-Type': 'application/json' } }));
+
+  reviewDeferredA.resolve(new Response(JSON.stringify({
+    ok: true,
+    reviewSource: 'snapshot_state_rules',
+    advisoryOnly: true,
+    independentReview: false,
+    review: {
+      taskRef: 'TASK-AAAA1111', mode: 'committee', verdict: 'blocker', blocksRelease: true,
+      advisoryOnly: true, independentReview: false, reviewSource: 'snapshot_state_rules',
+      summary: 'A blocker should never render on B', findings: [{ severity: 'blocker', role: 'dsh', lens: 'authority', summary: 'A only finding' }],
+      reviewers: [],
+    },
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.strictEqual(getEl('draft-message').value, 'typing in B', 'Task B input was cleared by Task A response!');
+  assert.strictEqual(getEl('draft-status').textContent, '', 'Task B status was overwritten by Task A note response!');
+  assert(!dumpText(getEl('draft-history')).includes('note for A'), 'Task A note rendered in Task B history!');
+  assert.strictEqual(dumpText(getEl('review-results')).trim(), '', 'Task A review rendered on Task B!');
+  assert.strictEqual(dumpText(getEl('review-blocker-banner')).trim(), '', 'Task A blocker banner rendered on Task B!');
+  assert(!dumpText(getEl('kanban-col-review')).includes('review-blocker-card') && !dumpText(getEl('kanban-col-review')).includes('阻断'), 'Task A blocker card leaked to Task B kanban!');
+
+  // Select local draft task -> Diff & Review must refuse without hitting live snapshot TASK-BBBB2222
+  const diffCountBefore = fetchLog.filter((c) => c.url.startsWith('/api/diff')).length;
+  const revCountBefore = fetchLog.filter((c) => c.url === '/api/reviews/run').length;
+  getEl('new-task-btn').click();
+  await new Promise((r) => setTimeout(r, 20));
+  getEl('diff-load').click();
+  getEl('review-run-btn').click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(fetchLog.filter((c) => c.url.startsWith('/api/diff')).length, diffCountBefore, 'Draft clicked diff hit backend!');
+  assert.strictEqual(fetchLog.filter((c) => c.url === '/api/reviews/run').length, revCountBefore, 'Draft clicked review hit backend!');
+  assert(getEl('diff-status').textContent.includes('草案'), 'Expected draft diff guard message');
+  assert(getEl('review-status').textContent.includes('草案'), 'Expected draft review guard message');
+  console.log('ASYNC_SWITCH_OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc_a = subprocess.run(
+            [node, "-e", async_switch_script, str(wb_js)],
+            capture_output=True, text=True, encoding="utf-8", timeout=20, check=False,
+        )
+        self.assertEqual(proc_a.returncode, 0, msg=f"async A->B test failed:\n{proc_a.stderr}\n{proc_a.stdout}")
+        self.assertIn("ASYNC_SWITCH_OK", proc_a.stdout)
+
+        # Part B: Disconnected cursor + real POST /api/lead/plan + unread events 6..8 replay
+        cursor_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const wbCode = fs.readFileSync(process.argv[1], 'utf8');
+const BASE_ORIGIN = process.argv[2];
+
+class FakeNode {
+  constructor(tag, id = '') {
+    this.tagName = String(tag).toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.listeners = {};
+    this.dataset = {};
+    this.style = { setProperty() {} };
+    this.classList = {
+      _set: new Set(),
+      add: (...a) => a.forEach((x) => this.classList._set.add(x)),
+      remove: (...a) => a.forEach((x) => this.classList._set.delete(x)),
+      toggle: (x, f) => (f === undefined ? (this.classList._set.has(x) ? this.classList._set.delete(x) : this.classList._set.add(x)) : (f ? this.classList._set.add(x) : this.classList._set.delete(x))),
+      contains: (x) => this.classList._set.has(x),
+    };
+    this.attributes = {};
+    this.options = [];
+    this.hidden = false;
+    this.disabled = false;
+    this.value = '';
+    this.textContent = '';
+    this.className = '';
+  }
+  append(...items) {
+    for (const item of items) {
+      if (item && typeof item === 'object') this.children.push(item);
+      else if (item !== undefined && item !== null) this.children.push(new FakeNode('#text'));
+    }
+  }
+  replaceChildren(...items) { this.children = []; this.append(...items); }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  focus() {}
+  blur() {}
+  remove() {}
+  querySelector() { return new FakeNode('div'); }
+  querySelectorAll() { return []; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 20 }; }
+  click() { (this.listeners.click || []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} })); }
+}
+
+const byId = new Map();
+const getEl = (id) => {
+  if (!byId.has(id)) {
+    const el = new FakeNode(id.includes('role') || id.includes('select') || id === 'approval-tier' ? 'select' : 'div', id);
+    if (id === 'review-mode-select') el.value = 'committee';
+    if (id === 'diff-role') { el.value = 'dsh'; el.options = [{ value: 'dsh' }]; }
+    byId.set(id, el);
+  }
+  return byId.get(id);
+};
+
+let esInstance = null;
+let pollTimerFn = null;
+const eventSinceCalls = [];
+const document = {
+  body: new FakeNode('body'),
+  head: new FakeNode('head'),
+  getElementById: getEl,
+  createElement: (tag) => new FakeNode(tag),
+  createElementNS: (_ns, tag) => new FakeNode(tag),
+  createTextNode: (t) => { const n = new FakeNode('#text'); n.textContent = String(t ?? ''); return n; },
+  querySelector: () => new FakeNode('div'),
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+
+const windowObj = {
+  SANYUAN_SAMPLE: {
+    contractVersion: '2.2.0',
+    projectId: 'proj-default',
+    task: { id: 'TASK-AABB1234', title: 'Cursor Live Task' },
+    agents: [{ id: 'codex', activity: { state: 'executing' } }, { id: 'dsh', activity: { state: 'executing' } }],
+    bindingSessions: [{ id: 'codex', state: 'verified' }, { id: 'dsh', state: 'verified' }],
+  },
+  SANYUAN_WINDOW_META: { stale: false },
+  innerWidth: 1280,
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  localStorage: { getItem: () => null, setItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  EventSource: class { constructor(u) { this.url = u; esInstance = this; } addEventListener() {} close() {} },
+  Event: class Event { constructor(t) { this.type = t; } },
+  addEventListener() {},
+  dispatchEvent() {},
+  requestAnimationFrame: () => {},
+  setTimeout: (fn, ms) => { if (ms === 3000 && typeof fn === 'function') pollTimerFn = fn; return 1; },
+  clearTimeout: () => {},
+  navigator: {},
+};
+
+async function fakeFetch(url, opts = {}) {
+  const full = String(url);
+  if (full.startsWith('/api/events?')) {
+    eventSinceCalls.push(full);
+    return fetch(BASE_ORIGIN + full, { headers: { Origin: BASE_ORIGIN } });
+  }
+  if (full === '/api/lead/plan') {
+    return fetch(BASE_ORIGIN + full, { method: 'POST', headers: { Origin: BASE_ORIGIN, 'Content-Type': 'application/json' }, body: opts.body });
+  }
+  if (full === '/api/drafts/propose') {
+    return new Response(JSON.stringify({ ok: true, requestId: 'req-' + 'a'.repeat(64), state: 'pending' }), { status: 202, headers: { 'Content-Type': 'application/json' } });
+  }
+  if (full.startsWith('/api/tasks/') || full === '/api/projects') {
+    return new Response(JSON.stringify({ ok: true, projects: [], messages: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
+  return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+}
+
+const sandbox = {
+  window: windowObj, document, fetch: fakeFetch, crypto: globalThis.crypto,
+  AbortSignal: globalThis.AbortSignal, URLSearchParams: globalThis.URLSearchParams,
+  TextEncoder: globalThis.TextEncoder, Event: windowObj.Event, console, Map, Set, WeakMap,
+};
+sandbox.window.document = document;
+sandbox.window.fetch = fakeFetch;
+vm.runInNewContext(wbCode, sandbox);
+
+function dumpText(el) {
+  let out = el.textContent || '';
+  for (const ch of (el.children || [])) out += '\n' + dumpText(ch);
+  return out;
+}
+
+(async () => {
+  // 1) Initial poll catches up to seq 5
+  esInstance.onerror();
+  await new Promise((r) => setTimeout(r, 80));
+  assert(dumpText(getEl('draft-history')).includes('before-disconnect-5'), 'Initial events 1..5 not loaded');
+
+  // 2) While disconnected, server publishes seq 6..8 (done by caller via /api/_seed before or mid-run: wait, trigger HTTP helper? No, use a sub-script or publish from Node via HTTP /messages? Even simpler: Python spawns Node with two phases OR fakeFetch tells server via custom control header? Best: post /api/tasks/TASK-AABB1234/messages right here to mint seq 6..8 on real ChatEventBus!)
+  for (let i = 6; i <= 8; i += 1) {
+    const r = await fetch(BASE_ORIGIN + '/api/tasks/TASK-AABB1234/messages', {
+      method: 'POST',
+      headers: { Origin: BASE_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project_id: 'proj-default', body: 'unread-while-offline-' + i }),
+    });
+    assert.strictEqual(r.status, 201);
+  }
+
+  // 3) Create local draft and run real POST /api/lead/plan (publishes seq 9,10 onto ChatEventBus & returns them)
+  getEl('new-task-btn').click();
+  await new Promise((r) => setTimeout(r, 20));
+  getEl('draft-message').value = '修复工作台游标问题';
+  getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 120));
+
+  // 4) Reconnect poll -> MUST query since=5 (NOT since=10!)
+  const callsBeforeResume = eventSinceCalls.length;
+  assert(typeof pollTimerFn === 'function', 'Poll timer missing');
+  await pollTimerFn();
+  await new Promise((r) => setTimeout(r, 100));
+  const resumedCalls = eventSinceCalls.slice(callsBeforeResume);
+  assert(resumedCalls.some((u) => u.includes('since=5')), 'Resumed poll skipped cursor 5: ' + JSON.stringify(resumedCalls));
+
+  // Switch back to live TASK-AABB1234 in project-tree and confirm seq 6, 7, 8 are all present
+  const navButtons = [];
+  function collectButtons(n) {
+    if (String(n.className || '').includes('task-nav-item')) navButtons.push(n);
+    for (const ch of (n.children || [])) collectButtons(ch);
+  }
+  collectButtons(getEl('project-tree'));
+  const liveNav = navButtons.find((b) => dumpText(b).includes('Cursor Live Task'));
+  assert(liveNav, 'Could not find live task button in sidebar');
+  liveNav.click();
+  await new Promise((r) => setTimeout(r, 40));
+  const liveDump = dumpText(getEl('draft-history'));
+  for (let i = 6; i <= 8; i += 1) {
+    assert(liveDump.includes('unread-while-offline-' + i), 'Missing unread event ' + i);
+  }
+  console.log('CURSOR_RESUME_OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc_b = subprocess.run(
+            [node, "-e", cursor_script, str(wb_js), origin],
+            capture_output=True, text=True, encoding="utf-8", timeout=20, check=False,
+        )
+        self.assertEqual(proc_b.returncode, 0, msg=f"cursor resume test failed:\n{proc_b.stderr}\n{proc_b.stdout}")
+        self.assertIn("CURSOR_RESUME_OK", proc_b.stdout)
 
 
 if __name__ == "__main__":

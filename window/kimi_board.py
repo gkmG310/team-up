@@ -1347,13 +1347,15 @@ def make_handler(
             if task_ref is not None and task_ref != live_task_id:
                 self._draft_error(409, "task_id_mismatch")
                 return
-            live_project_id = str(snapshot.get("projectId") or live_task.get("projectId") or "").strip()
-            if project_id is not None and live_project_id and project_id != live_project_id:
+            trusted_project_id = (
+                str(snapshot.get("projectId") or live_task.get("projectId") or "").strip()
+                or project_store.DEFAULT_PROJECT_ID
+            )
+            if project_id is not None and project_id != trusted_project_id:
                 self._draft_error(409, "project_id_mismatch")
                 return
             snap_for_review = dict(snapshot)
-            if project_id and not live_project_id:
-                snap_for_review["projectId"] = project_id
+            snap_for_review["projectId"] = trusted_project_id
 
             def _emit_to_bus(ev: dict[str, Any]) -> None:
                 _publish_event(
