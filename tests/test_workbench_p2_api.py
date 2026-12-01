@@ -1732,6 +1732,51 @@ function dumpText(el) {
             )
 
         server, origin, _, _ = self._start_server(
+            snapshot={
+                "contractVersion": "2.2.0",
+                "projectId": "proj-default",
+                "task": {
+                    "id": "TASK-AABB1234",
+                    "title": "P2 联调",
+                    "bakeoff": {
+                        "enabled": True,
+                        "participants": ["dsh", "opencode"],
+                        "proposalPaths": {
+                            "dsh": ["docs/proposals/bakeoff-11223344-dsh.md"],
+                            "opencode": ["docs/proposals/bakeoff-11223344-opencode.md"],
+                        },
+                    },
+                },
+                "approvalPolicy": "auto",
+                "source": {"snapshotId": "SNAPSHOT-12345678"},
+                "stardust": {
+                    "quota": {
+                        "dsh": {"remainingRatio": 0.08, "contextRatio": 0.40},
+                        "opencode": {"remainingRatio": 0.90, "contextRatio": 0.20},
+                        "kimicode": {"remainingRatio": 0.85, "contextRatio": 0.30},
+                        "codex": {"remainingRatio": 0.80, "contextRatio": 0.25},
+                    }
+                },
+                "agents": [
+                    {"id": "codex", "activity": {"state": "executing"}},
+                    {
+                        "id": "dsh",
+                        "activity": {"state": "handed-back"},
+                        "assignment": {"currentAttemptId": "ATT-01234567"},
+                        "receipts": [
+                            {"kind": "returned", "attemptId": "ATT-01234567", "publicRef": "RCP-01234567"}
+                        ],
+                    },
+                    {
+                        "id": "opencode",
+                        "activity": {"state": "handed-back"},
+                        "assignment": {"currentAttemptId": "ATT-89ABCDEF"},
+                        "receipts": [
+                            {"kind": "returned", "attemptId": "ATT-89ABCDEF", "publicRef": "RCP-89ABCDEF"}
+                        ],
+                    },
+                ],
+            },
             readable_diff_fn=fake_readable_diff,
             lead_discusser=lambda prompt, ctx: {
                 "reply": f"已就「{prompt[:20]}」分析边界，建议先比稿。",
@@ -1752,8 +1797,11 @@ function dumpText(el) {
         self.assertEqual(st, 400)
         st, _, _ = self._req(port, "POST", "/api/lead/discuss", body={"prompt": "   "}, headers=headers)
         self.assertEqual(st, 400)
-        st, _, _ = self._req(port, "POST", "/api/lead/discuss", body={"prompt": "a\tb"}, headers=headers)
+        st, _, _ = self._req(port, "POST", "/api/lead/discuss", body={"prompt": "a\x00b"}, headers=headers)
         self.assertEqual(st, 400)
+        st, tab_raw, _ = self._req(port, "POST", "/api/lead/discuss", body={"prompt": "a\tb 👨‍💻"}, headers=headers)
+        self.assertEqual(st, 200)
+        self.assertIn("a", json.loads(tab_raw)["discussion"]["reply"])
         st, _, _ = self._req(port, "POST", "/api/lead/discuss", body={"prompt": "test", "preferred_roles": ["codex"]}, headers=headers)
         self.assertEqual(st, 400)
         # Live task_ref supplied on /api/lead/discuss must match live snapshot task & project
@@ -1893,6 +1941,29 @@ function dumpText(el) {
 
         server, origin, _, _ = self._start_server(
             event_bus=event_bus,
+            snapshot={
+                "contractVersion": "2.2.0",
+                "projectId": "proj-default",
+                "task": {
+                    "id": "TASK-AABB1234",
+                    "title": "P2 联调",
+                    "bakeoff": {
+                        "enabled": True,
+                        "participants": ["dsh", "opencode"],
+                        "proposalPaths": {
+                            "dsh": ["docs/proposals/bakeoff-00112233-dsh.md"],
+                            "opencode": ["docs/proposals/bakeoff-00112233-opencode.md"],
+                        },
+                    },
+                },
+                "approvalPolicy": "auto",
+                "source": {"snapshotId": "SNAPSHOT-12345678"},
+                "agents": [
+                    {"id": "codex", "activity": {"state": "executing"}},
+                    {"id": "dsh", "activity": {"state": "handed-back"}, "receipts": [{"kind": "returned", "publicRef": "RCP-1"}]},
+                    {"id": "opencode", "activity": {"state": "handed-back"}, "receipts": [{"kind": "returned", "publicRef": "RCP-2"}]},
+                ],
+            },
             readable_diff_fn=lambda *, task_ref, role: (
                 [{"path": f"docs/proposals/bakeoff-00112233-{role}.md", "status": "added", "unified": f"+# {role} plan", "rows": []}],
                 False,
@@ -1998,7 +2069,18 @@ const windowObj = {
   SANYUAN_SAMPLE: {
     contractVersion: '2.2.0',
     projectId: 'proj-default',
-    task: { id: 'TASK-AABB1234', title: 'Live Task' },
+    task: {
+      id: 'TASK-AABB1234',
+      title: 'Live Task',
+      bakeoff: {
+        enabled: true,
+        participants: ['dsh', 'opencode'],
+        proposalPaths: {
+          dsh: ['docs/proposals/bakeoff-00112233-dsh.md'],
+          opencode: ['docs/proposals/bakeoff-00112233-opencode.md'],
+        },
+      },
+    },
     agents: [
       { id: 'codex', activity: { state: 'executing' } },
       { id: 'dsh', activity: { state: 'handed-back' }, receipts: [{ kind: 'returned', publicRef: 'RCP-1' }] },
@@ -2171,6 +2253,393 @@ function findAll(el, pred, acc = []) {
         )
         self.assertEqual(proc.returncode, 0, msg=f"Phase 11 VM test failed:\n{proc.stderr}\n{proc.stdout}")
         self.assertIn("PHASE11_VM_OK", proc.stdout)
+
+    def test_phase11_1_codex_blockers_http_and_vm_isolation(self):
+        import shutil
+
+        # Blocker 4: kimi_board.main defaults enable_local_lead_cli=False
+        window = load_window()
+        captured_main_kwargs: dict = {}
+
+        class _FakeSrv:
+            server_port = 0
+            daemon_threads = False
+
+            def serve_forever(self):
+                raise KeyboardInterrupt()
+
+            def server_close(self):
+                pass
+
+        def _fake_make_handler(*args, **kwargs):
+            captured_main_kwargs.update(kwargs)
+            return Mock()
+
+        with patch.object(window, "make_handler", side_effect=_fake_make_handler), \
+             patch.object(window, "ThreadingHTTPServer", return_value=_FakeSrv()):
+            window.main(["--demo", "--port", "0"])
+        self.assertFalse(captured_main_kwargs["enable_local_lead_cli"])
+
+        # Blockers 3, 4, 5 HTTP checks:
+        # 1) Normal non-bakeoff task rejects /api/lead/bakeoff-summary with 409 not_a_bakeoff_task
+        # 2) Slow runner hits 504 lead_timeout WITHOUT emitting late ChatEventBus event
+        # 3) Round 1 3300 chars + \t + ZWJ emoji returns <=2400 & succeeds when round-tripped into Round 2
+        bus = chat_events.ChatEventBus()
+        call_counter = {"n": 0}
+
+        def _round_trip_discusser(prompt, ctx):
+            call_counter["n"] += 1
+            if "SLEEP_TIMEOUT" in prompt:
+                time.sleep(0.35)
+                return {"reply": "late-should-never-publish"}
+            if call_counter["n"] == 1:
+                return {
+                    "reply": "第一行\t缩进\t开发👨‍💻：" + ("长" * 3300),
+                    "title": "架构比选",
+                    "suggestedRoles": ["dsh", "kimicode"],
+                    "readyToDispatch": False,
+                }
+            return {
+                "reply": "已记录选择方案B并带上高安全边界。",
+                "title": "架构比选",
+                "suggestedRoles": ["dsh", "kimicode"],
+                "readyToDispatch": True,
+            }
+
+        server, origin, _, _ = self._start_server(
+            event_bus=bus,
+            lead_discusser=_round_trip_discusser,
+            lead_request_budget_sec=0.12,
+        )
+        port = server.server_port
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+
+        st_non_bo, non_bo_raw, _ = self._req(
+            port, "POST", "/api/lead/bakeoff-summary", body={"task_ref": "TASK-AABB1234"}, headers=headers,
+        )
+        self.assertEqual(st_non_bo, 409)
+        self.assertEqual(json.loads(non_bo_raw)["code"], "not_a_bakeoff_task")
+
+        st1, r1_raw, _ = self._req(
+            port, "POST", "/api/lead/discuss", body={"mode": "discuss", "prompt": "讨论认证方案"}, headers=headers,
+        )
+        self.assertEqual(st1, 200)
+        r1 = json.loads(r1_raw)["discussion"]
+        self.assertLessEqual(len(r1["reply"]), 2400)
+        self.assertFalse(r1["readyToDispatch"])
+        self.assertIsNone(r1["bakeoffDraft"])
+        self.assertIsNone(r1["dispatchDraft"])
+        self.assertIn("👨‍💻", r1["reply"])
+
+        st2, r2_raw, _ = self._req(
+            port,
+            "POST",
+            "/api/lead/discuss",
+            body={
+                "mode": "discuss",
+                "messages": [
+                    {"role": "user", "content": "讨论认证方案"},
+                    {"role": "assistant", "content": r1["reply"]},
+                    {"role": "user", "content": "选择方案 B\t并保留 High IL 👨‍💻"},
+                ],
+            },
+            headers=headers,
+        )
+        self.assertEqual(st2, 200)
+        r2 = json.loads(r2_raw)["discussion"]
+        self.assertTrue(r2["readyToDispatch"])
+        self.assertIsNotNone(r2["bakeoffDraft"])
+
+        # Final user turn > 2400 still returns 400
+        st_long, _, _ = self._req(
+            port, "POST", "/api/lead/discuss", body={"prompt": "超" * 2401}, headers=headers,
+        )
+        self.assertEqual(st_long, 400)
+
+        # Timeout returns 504 and publishes ZERO late events
+        ev_count_before = len(bus.replay_info(0)["events"])
+        st_to, to_raw, _ = self._req(
+            port, "POST", "/api/lead/discuss", body={"prompt": "SLEEP_TIMEOUT"}, headers=headers,
+        )
+        self.assertEqual(st_to, 504)
+        self.assertEqual(json.loads(to_raw)["code"], "lead_timeout")
+        time.sleep(0.3)
+        self.assertEqual(len(bus.replay_info(0)["events"]), ev_count_before)
+
+        # Blocker 6 (and Blocker 3 hidden #chat-bakeoff-btn & Blocker 5 readyToDispatch gate) Node VM test
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable")
+        wb_js = Path(__file__).resolve().parents[1] / "window" / "kimi_vendor" / "workbench.js"
+        vm_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const wbCode = fs.readFileSync(process.argv[1], 'utf8');
+
+class FakeNode {
+  constructor(tag, id = '') {
+    this.tagName = String(tag).toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.listeners = {};
+    this.dataset = {};
+    this.style = { setProperty() {} };
+    this.classList = {
+      _set: new Set(),
+      add: (...a) => a.forEach((x) => this.classList._set.add(x)),
+      remove: (...a) => a.forEach((x) => this.classList._set.delete(x)),
+      toggle: (x, f) => (f === undefined ? (this.classList._set.has(x) ? this.classList._set.delete(x) : this.classList._set.add(x)) : (f ? this.classList._set.add(x) : this.classList._set.delete(x))),
+      contains: (x) => this.classList._set.has(x),
+    };
+    this.hidden = false;
+    this.disabled = false;
+    this.textContent = '';
+    this.value = '';
+    this.options = [];
+  }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  removeEventListener(type, fn) { if (this.listeners[type]) this.listeners[type] = this.listeners[type].filter((f) => f !== fn); }
+  append(...items) { for (const x of items) if (x && typeof x === 'object') this.children.push(x); }
+  prepend(...items) { for (const x of items.reverse()) if (x && typeof x === 'object') this.children.unshift(x); }
+  replaceChildren(...items) { this.children = []; this.append(...items); }
+  setAttribute() {}
+  getAttribute() { return null; }
+  removeAttribute() {}
+  focus() {}
+  blur() {}
+  remove() {}
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 20 }; }
+  click() { for (const fn of (this.listeners.click || [])) fn({ target: this, preventDefault() {} }); }
+  closest() { return null; }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+}
+
+const byId = new Map();
+function getEl(id) {
+  if (!byId.has(id)) byId.set(id, new FakeNode('div', id));
+  return byId.get(id);
+}
+['teamup-workbench', 'todos-split', 'teamup-draft', 'composer-send', 'draft-new-copy',
+ 'draft-status', 'draft-preview', 'draft-message', 'draft-history', 'workbench-stream',
+ 'workbench-filter-bar', 'teamup-task-view', 'chat-task-title', 'chat-project-tag',
+ 'chat-bakeoff-btn', 'chat-diff-btn', 'composer-mode', 'kanban-col-backlog',
+ 'kanban-col-executing', 'kanban-col-review', 'kanban-count-backlog', 'kanban-count-executing',
+ 'kanban-count-review', 'teamup-sessions', 'project-tree', 'new-task-btn', 'new-project-btn',
+ 'project-create-form', 'project-name-input', 'diff-role', 'diff-load', 'diff-split',
+ 'diff-unified', 'diff-results', 'diff-status', 'approval-tier', 'review-results', 'review-status',
+ 'approval-modal-plan', 'approval-modal-summary', 'approval-modal-title', 'approval-modal-badge',
+ 'approval-modal-feedback', 'approval-modal-confirm', 'approval-modal-diff'].forEach(getEl);
+getEl('approval-modal').hidden = true;
+getEl('project-modal').hidden = true;
+
+const proposeCalls = [];
+const statusStateByReq = new Map();
+let discussReady = false;
+let discussCall = 0;
+
+const fakeFetch = async (url, opts = {}) => {
+  const path = String(url);
+  if (path === '/api/projects') {
+    if ((opts.method || 'GET') === 'POST') {
+      return { ok: true, status: 201, async json() { return { ok: true, project: { project_id: 'proj-custom1', name: '自定义组' } }; } };
+    }
+    return { ok: true, status: 200, async json() { return { ok: true, projects: [] }; } };
+  }
+  if (path === '/api/lead/discuss') {
+    discussCall += 1;
+    const isReady = discussReady;
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ok: true,
+          event: { id: 'ev-d-' + discussCall },
+          discussion: {
+            reply: isReady ? '已定稿，选方案B' : '尚未定稿，请确认约束',
+            title: '同讨论多草案测试',
+            suggestedRoles: ['dsh', 'kimicode'],
+            bakeoffSuggested: isReady,
+            readyToDispatch: isReady,
+            bakeoffDraft: isReady ? {
+              title: '比稿草案A',
+              scope: '草案A方案范围',
+              participants: ['dsh', 'kimicode'],
+              proposalPaths: { dsh: 'docs/proposals/bakeoff-11111111-dsh.md', kimicode: 'docs/proposals/bakeoff-11111111-kimicode.md' },
+              plan: { codex: '汇总A', dsh: '写A1', kimicode: '写A2' },
+            } : null,
+            dispatchDraft: isReady ? {
+              title: '派工草案B',
+              scope: '草案B方案范围',
+              plan: { codex: '汇总B', antigravity: '协调B', opencode: '测试B' },
+            } : null,
+          },
+        };
+      },
+    };
+  }
+  if (path === '/api/drafts/propose') {
+    const body = JSON.parse(opts.body);
+    proposeCalls.push(body);
+    const reqId = body.request_id;
+    const curState = statusStateByReq.get(reqId) || { state: 'pending' };
+    statusStateByReq.set(reqId, curState);
+    return { ok: true, status: 202, async json() { return { ok: true, requestId: reqId, ...curState }; } };
+  }
+  if (path.startsWith('/api/drafts/status')) {
+    const reqId = decodeURIComponent(path.split('request_id=')[1] || '');
+    const st = statusStateByReq.get(reqId) || { state: 'pending' };
+    return { ok: true, status: 200, async json() { return { ok: true, requestId: reqId, ...st }; } };
+  }
+  if (path.startsWith('/api/events')) return { ok: true, status: 200, async json() { return { ok: true, events: [], cursor: 0, latestSeq: 0 }; } };
+  if (path.includes('/messages')) return { ok: true, status: 200, async json() { return { ok: true, messages: [] }; } };
+  return { ok: false, status: 404, async json() { return {}; } };
+};
+
+let pollTick = null;
+const sandbox = {
+  console, Math, Date, JSON, Set, Map, WeakMap, Array, Object, String, Number, Boolean,
+  TextEncoder, AbortSignal: { timeout: () => undefined },
+  Event: class Event { constructor(t) { this.type = t; } },
+  crypto: { randomUUID: (() => { let i = 0; return () => '00000000-0000-4000-8000-' + String(++i).padStart(12, '0'); })() },
+  fetch: fakeFetch,
+  EventSource: undefined,
+  document: {
+    body: new FakeNode('body'),
+    head: new FakeNode('head'),
+    getElementById: getEl,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (t) => new FakeNode(t),
+    createElementNS: (_ns, t) => new FakeNode(t),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt) }),
+    addEventListener() {},
+  },
+  window: {
+    innerWidth: 1440,
+    SANYUAN_WINDOW_META: { online: true, stale: false },
+    SANYUAN_SAMPLE: {
+      contractVersion: '2.2.0',
+      projectId: 'proj-default',
+      task: { id: 'TASK-AABB1234', title: '普通多端任务' },
+      agents: [{ id: 'codex', activity: { state: 'executing' } }, { id: 'dsh', activity: { state: 'executing' } }, { id: 'opencode', activity: { state: 'executing' } }],
+    },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    matchMedia: () => ({ matches: true }),
+    setTimeout: (fn, ms) => { if (ms === 8000 && !pollTick) pollTick = fn; return 1; },
+    clearTimeout() {},
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    requestAnimationFrame: (fn) => fn(),
+  },
+};
+sandbox.document.defaultView = sandbox.window;
+vm.runInNewContext(wbCode, sandbox);
+
+function dumpText(n) {
+  if (!n) return '';
+  let s = n.textContent || '';
+  for (const ch of (n.children || [])) s += ' ' + dumpText(ch);
+  return s;
+}
+function findAll(el, pred, acc = []) {
+  if (!el || typeof el !== 'object') return acc;
+  if (pred(el)) acc.push(el);
+  for (const ch of (el.children || [])) findAll(ch, pred, acc);
+  return acc;
+}
+
+(async () => {
+  // Blocker 3: Normal multi-worker task MUST hide #chat-bakeoff-btn
+  assert.strictEqual(getEl('chat-bakeoff-btn').hidden, true, 'Bakeoff button must be hidden on non-bakeoff live task');
+
+  // Blocker 5: readyToDispatch=false disables launch buttons
+  getEl('new-task-btn').click();
+  getEl('composer-mode').value = 'discuss';
+  getEl('draft-message').value = '先聊聊方案';
+  await getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 30));
+  const disLaunchA = findAll(getEl('draft-history'), (n) => n.textContent === '发起比稿')[0];
+  const disLaunchB = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工')[0];
+  assert.strictEqual(disLaunchA.disabled, true);
+  assert.strictEqual(disLaunchB.disabled, true);
+
+  // Ready round: submit Draft A (bakeoff), navigate back & submit Draft B (dispatch)
+  discussReady = true;
+  getEl('draft-message').value = '确认方案B';
+  await getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 30));
+  const discussionNav = findAll(getEl('project-tree'), (n) => String(n.className || '').includes('task-nav-item') && String(n.className || '').includes('is-active'))[0];
+
+  const btnA = findAll(getEl('draft-history'), (n) => n.textContent === '发起比稿').pop();
+  assert.strictEqual(btnA.disabled, false);
+  btnA.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(proposeCalls.length, 1);
+  assert.strictEqual(proposeCalls[0].taskKind, 'bakeoff');
+  assert(proposeCalls[0].exclusivePaths && proposeCalls[0].exclusivePaths.dsh);
+
+  // Return to discussion item & submit Draft B from the exact same discussion card
+  discussionNav.click();
+  await new Promise((r) => setTimeout(r, 20));
+  const btnB = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工').pop();
+  btnB.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(proposeCalls.length, 2);
+  assert.notStrictEqual(proposeCalls[0].request_id, proposeCalls[1].request_id, 'Draft A and Draft B MUST have distinct request IDs');
+
+  // Interleave approval of A while B becomes queued -> verify ZERO mixing!
+  statusStateByReq.set(proposeCalls[0].request_id, { state: 'committed', taskId: 'TASK-AAAAAAAA' });
+  statusStateByReq.set(proposeCalls[1].request_id, { state: 'queued', position: 1 });
+  getEl('draft-status'); // ensure initialized
+  await sandbox.fetch('/api/drafts/status?request_id=' + proposeCalls[0].request_id);
+  // Trigger UI draft polling script onload
+  const scriptObj = {};
+  const origAppend = sandbox.document.head.append.bind(sandbox.document.head);
+  sandbox.document.head.append = (s) => { origAppend(s); if (s.onload) setTimeout(() => s.onload(), 5); };
+  pollTick();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const navItems = findAll(getEl('project-tree'), (n) => String(n.className || '').includes('task-nav-item'));
+  const itemA = navItems.find((n) => dumpText(n).includes('比稿：同讨论多草案测试'));
+  const itemB = navItems.find((n) => dumpText(n).includes('派工草案B'));
+  assert(itemA && itemB && itemA !== itemB, 'Draft A and Draft B must stay separate sidebar tasks');
+  itemA.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert(getEl('draft-status').textContent.includes('TASK-AAAAAAAA'), 'Draft A must show its own taskId');
+  assert(!dumpText(getEl('draft-history')).includes('派工草案B'), 'Draft A view must not contain Draft B');
+  itemB.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert(!getEl('draft-status').textContent.includes('TASK-AAAAAAAA'), 'Draft B MUST NOT show Draft A taskId!');
+
+  // Same body submitted in custom project gets a distinct request_id & truthful default queue notice
+  getEl('project-name-input').value = '自定义组';
+  await getEl('project-create-form').listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 30));
+  getEl('composer-mode').value = 'discuss';
+  getEl('draft-message').value = '自定义项目讨论';
+  await getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 30));
+  const customBtnB = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工').pop();
+  customBtnB.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(proposeCalls.length, 3);
+  assert.notStrictEqual(proposeCalls[2].request_id, proposeCalls[1].request_id, 'Cross-project same-body draft must create a distinct request_id');
+  assert(getEl('draft-status').textContent.includes('默认协调器队列'), 'Custom project must truthfully note default coordinator queue');
+
+  console.log('BLOCKER6_VM_OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run(
+            [node, "-e", vm_script, str(wb_js)],
+            capture_output=True, text=True, encoding="utf-8", timeout=20, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Phase 11.1 VM test failed:\n{proc.stderr}\n{proc.stdout}")
+        self.assertIn("BLOCKER6_VM_OK", proc.stdout)
 
 
 if __name__ == "__main__":

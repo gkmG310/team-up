@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 import json
 import os
@@ -516,6 +517,9 @@ def make_handler(
     lead_discusser=None,
     lead_synthesizer=None,
     enable_local_lead_cli: bool = False,
+    lead_cli_pins: Mapping[str, Any] | None = None,
+    bakeoff_proposals_provider: Callable[..., dict[str, Any]] | None = None,
+    lead_request_budget_sec: float = 25.0,
     quotas_provider=None,
     registration_provider=None,
     review_runner_fn=None,
@@ -536,6 +540,46 @@ def make_handler(
         "tmpdir": None,
         "ready": False,
     }
+
+    def _resolve_lead_cli_pins() -> Mapping[str, Any] | None:
+        if isinstance(lead_cli_pins, Mapping):
+            return lead_cli_pins
+        if shared_config_dir is None:
+            return None
+        cfg_dir = Path(shared_config_dir)
+        for candidate, nested_key in (
+            (cfg_dir / "lead-cli-pins.json", None),
+            (cfg_dir.parent / "headless-runner.json", "cli"),
+        ):
+            try:
+                if candidate.is_file() and verify_protected_path(candidate, exact_trust=True):
+                    loaded = json.loads(candidate.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        sub = loaded.get(nested_key) if nested_key else loaded
+                        if isinstance(sub, dict):
+                            return sub
+            except (OSError, ValueError, TypeError):
+                continue
+        return None
+
+    def _normalize_discuss_turn_text(raw_text: object, *, is_final_user_turn: bool) -> str | None:
+        if not isinstance(raw_text, str):
+            return None
+        norm = raw_text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+        for ch in norm:
+            if ch == "\x00":
+                return None
+            cat = unicodedata.category(ch)
+            if cat in ("Cc", "Cs") and ch != "\n":
+                return None
+        stripped = norm.strip()
+        if not stripped:
+            return ""
+        if is_final_user_turn and len(stripped) > MAX_DRAFT_CHAT_CHARS:
+            return None
+        if len(stripped) > MAX_DRAFT_CHAT_CHARS:
+            return lead_router.sanitize_transcript_text(stripped, max_chars=MAX_DRAFT_CHAT_CHARS)
+        return stripped
 
     def _publish_event(**kwargs) -> dict[str, Any]:
         ev = bus.publish(**kwargs)
@@ -1129,28 +1173,34 @@ def make_handler(
                 if not isinstance(raw_messages, list) or not (1 <= len(raw_messages) <= MAX_DRAFT_CHAT_MESSAGES):
                     self._draft_error(400, "invalid_discuss_messages")
                     return
-                for turn in raw_messages:
+                last_user_idx = -1
+                for idx, turn in enumerate(raw_messages):
+                    if isinstance(turn, dict) and turn.get("role") == "user" and isinstance(turn.get("content"), str) and turn["content"].strip():
+                        last_user_idx = idx
+                if last_user_idx < 0:
+                    self._draft_error(400, "invalid_discuss_messages")
+                    return
+                for idx, turn in enumerate(raw_messages):
                     if not isinstance(turn, dict):
                         self._draft_error(400, "invalid_discuss_messages")
                         return
                     t_role = turn.get("role")
                     t_content = turn.get("content")
-                    if (t_role not in ("user", "assistant")
-                            or not isinstance(t_content, str)
-                            or len(t_content) > MAX_DRAFT_CHAT_CHARS
-                            or any(unicodedata.category(ch).startswith("C") and ch != "\n" for ch in t_content)):
+                    if t_role not in ("user", "assistant") or not isinstance(t_content, str):
                         self._draft_error(400, "invalid_discuss_messages")
                         return
-                    if t_content.strip():
-                        messages_list.append({"role": t_role, "content": t_content.strip()})
+                    norm = _normalize_discuss_turn_text(t_content, is_final_user_turn=(idx == last_user_idx))
+                    if norm is None:
+                        self._draft_error(400, "invalid_discuss_messages")
+                        return
+                    if norm:
+                        messages_list.append({"role": t_role, "content": norm})
             elif raw_prompt is not None:
-                if (not isinstance(raw_prompt, str)
-                        or not raw_prompt.strip()
-                        or len(raw_prompt) > MAX_DRAFT_CHAT_CHARS
-                        or any(unicodedata.category(ch).startswith("C") and ch != "\n" for ch in raw_prompt)):
+                norm = _normalize_discuss_turn_text(raw_prompt, is_final_user_turn=True)
+                if not norm:
                     self._draft_error(400, "invalid_discuss_messages")
                     return
-                messages_list = [{"role": "user", "content": raw_prompt.strip()}]
+                messages_list = [{"role": "user", "content": norm}]
             if not any(t["role"] == "user" for t in messages_list):
                 self._draft_error(400, "invalid_discuss_messages")
                 return
@@ -1194,6 +1244,9 @@ def make_handler(
                 snapshot, _, _ = self._snapshot()
 
             quotas = self._live_quotas(snapshot)
+            budget = float(lead_request_budget_sec) if isinstance(lead_request_budget_sec, (int, float)) and lead_request_budget_sec > 0 else 25.0
+            req_deadline = time.monotonic() + budget
+            resolved_pins = _resolve_lead_cli_pins() if enable_local_lead_cli else None
             try:
                 result = lead_router.discuss_with_lead(
                     messages_list,
@@ -1202,9 +1255,20 @@ def make_handler(
                     preferred_roles=preferred_roles,
                     local_discusser=lead_discusser,
                     enable_local_cli=bool(enable_local_lead_cli),
+                    cli_pins=resolved_pins,
+                    require_pin=bool(shared and enable_local_lead_cli and lead_discusser is None),
+                    deadline=req_deadline,
+                    timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, budget),
                 )
+            except TimeoutError:
+                self._draft_error(504, "lead_timeout")
+                return
             except (ValueError, TypeError) as exc:
                 self._draft_error(400, str(exc) or "bad_lead_discuss_request")
+                return
+
+            if time.monotonic() >= req_deadline:
+                self._draft_error(504, "lead_timeout")
                 return
 
             if not task_id:
@@ -1251,31 +1315,32 @@ def make_handler(
                 "event": event,
             })
 
-        def _load_role_proposal_readonly(self, task_ref: str, role: str) -> dict[str, Any]:
+        def _load_role_proposal_readonly(
+            self,
+            task_ref: str,
+            role: str,
+            *,
+            allowed_paths: Iterable[str] | None = None,
+        ) -> dict[str, Any]:
             if role == "codex":
                 return {"files": [], "truncated": False, "diffMode": "none"}
+            allowed_set = {str(p).strip() for p in (allowed_paths or ()) if isinstance(p, str) and p.strip()}
             if readable_diff_fn is not None or diff_repo_resolver is not None:
                 try:
                     resolved = self._resolve_readable_diff_files(task_ref, role)
                     if resolved is not None:
                         safe_files, bounded_truncated = resolved
+                        if allowed_set:
+                            safe_files = [
+                                item for item in safe_files
+                                if isinstance(item, dict) and str(item.get("path") or "").strip() in allowed_set
+                            ]
                         return {
                             "files": safe_files,
                             "truncated": bool(bounded_truncated),
                             "diffMode": "readable",
                         }
                 except (ValueError, TypeError, GitOutputLimitError, OSError):
-                    pass
-            if role != "codex" and callable(draft_call):
-                try:
-                    sealed = self._validated_sealed_diff(task_ref, role)
-                    if sealed is not None:
-                        return {
-                            "files": sealed["files"],
-                            "truncated": bool(sealed["truncated"]),
-                            "diffMode": "redacted",
-                        }
-                except (OSError, ValueError, RuntimeError):
                     pass
             return {"files": [], "truncated": False, "diffMode": "none"}
 
@@ -1303,12 +1368,15 @@ def make_handler(
                 except ValueError:
                     self._draft_error(400, "invalid_task_id")
                     return
-            prompt = data.get("prompt", "")
-            if (not isinstance(prompt, str)
-                    or len(prompt) > MAX_DRAFT_CHAT_CHARS
-                    or any(unicodedata.category(ch).startswith("C") and ch != "\n" for ch in prompt)):
-                self._draft_error(400, "invalid_bakeoff_prompt")
-                return
+            raw_prompt = data.get("prompt", "")
+            if raw_prompt == "":
+                prompt = ""
+            else:
+                norm_prompt = _normalize_discuss_turn_text(raw_prompt, is_final_user_turn=True)
+                if norm_prompt is None:
+                    self._draft_error(400, "invalid_bakeoff_prompt")
+                    return
+                prompt = norm_prompt
             worker_roles = SHARED_ROLE_NAMES.keys() - {"codex"}
             raw_roles = data.get("roles", data.get("participants"))
             requested_roles: list[str] | None = None
@@ -1326,6 +1394,12 @@ def make_handler(
                 return
             snapshot, live_task_id, trusted_project_id = verified
 
+            budget = float(lead_request_budget_sec) if isinstance(lead_request_budget_sec, (int, float)) and lead_request_budget_sec > 0 else 25.0
+            req_deadline = time.monotonic() + budget
+
+            task_obj = snapshot.get("task") if isinstance(snapshot.get("task"), dict) else {}
+            bakeoff_meta = task_obj.get("bakeoff") if isinstance(task_obj.get("bakeoff"), dict) else {}
+
             agent_map: dict[str, dict[str, Any]] = {}
             for agent in snapshot.get("agents") or ():
                 if isinstance(agent, dict):
@@ -1333,24 +1407,109 @@ def make_handler(
                     if aid in worker_roles:
                         agent_map[aid] = agent
 
-            if requested_roles is not None:
-                target_roles = [r for r in requested_roles if r in agent_map]
-            else:
-                target_roles = list(agent_map.keys())
-
             proposals: dict[str, dict[str, Any]] = {}
-            for role in target_roles:
-                agent = agent_map.get(role) or {}
-                act = agent.get("activity") if isinstance(agent.get("activity"), dict) else {}
-                diff_info = self._load_role_proposal_readonly(live_task_id, role)
-                proposals[role] = {
-                    "state": str(act.get("state") or ""),
-                    "receipts": list(agent.get("receipts") or []),
-                    "assignment": dict(agent.get("assignment") or {}) if isinstance(agent.get("assignment"), dict) else {},
-                    **diff_info,
+            sealed_proposals_loaded = False
+            if callable(bakeoff_proposals_provider):
+                try:
+                    provided = bakeoff_proposals_provider(task_ref=live_task_id, roles=requested_roles)
+                except (OSError, ValueError, RuntimeError):
+                    self._draft_error(503, "bakeoff_proposals_unavailable")
+                    return
+                if isinstance(provided, dict) and provided.get("ok") is False:
+                    code = str(provided.get("code") or "not_a_bakeoff_task")
+                    self._draft_error(409 if code == "not_a_bakeoff_task" else 503, code)
+                    return
+                raw_prop_map = provided.get("proposals") if isinstance(provided, dict) and isinstance(provided.get("proposals"), dict) else provided
+                if not isinstance(raw_prop_map, dict) or not raw_prop_map:
+                    self._draft_error(409, "not_a_bakeoff_task")
+                    return
+                proposals = {
+                    k: dict(v) for k, v in raw_prop_map.items()
+                    if isinstance(k, str) and isinstance(v, dict)
+                    and (requested_roles is None or k.strip().lower() in requested_roles)
                 }
+                sealed_proposals_loaded = True
+            elif callable(draft_call):
+                try:
+                    board_res = draft_call(
+                        "board_bakeoff_proposals",
+                        deployment_id=deployment_id,
+                        task_ref=live_task_id,
+                    )
+                except (OSError, ValueError, RuntimeError):
+                    board_res = None
+                if isinstance(board_res, dict):
+                    if board_res.get("ok") is not True:
+                        code = str(board_res.get("code") or "not_a_bakeoff_task")
+                        self._draft_error(409 if code == "not_a_bakeoff_task" else 503, code)
+                        return
+                    raw_prop_map = board_res.get("proposals")
+                    if not isinstance(raw_prop_map, dict):
+                        self._draft_error(503, "bakeoff_proposals_unavailable")
+                        return
+                    for role_key, raw_prop in raw_prop_map.items():
+                        if not isinstance(role_key, str) or not isinstance(raw_prop, dict):
+                            continue
+                        r_norm = role_key.strip().lower()
+                        if requested_roles is not None and r_norm not in requested_roles:
+                            continue
+                        files_list: list[dict[str, Any]] = []
+                        raw_files = raw_prop.get("files") if isinstance(raw_prop.get("files"), list) else []
+                        for fitem in raw_files:
+                            if isinstance(fitem, dict) and isinstance(fitem.get("path"), str):
+                                files_list.append({
+                                    "path": fitem["path"],
+                                    "status": str(fitem.get("status") or "added"),
+                                    "contentText": str(fitem.get("contentText") or ""),
+                                    "truncated": bool(fitem.get("truncated", False)),
+                                })
+                        proposals[r_norm] = {
+                            "state": str(raw_prop.get("state") or (agent_map.get(r_norm, {}).get("activity") or {}).get("state") or ""),
+                            "returned": bool(raw_prop.get("returned", False)),
+                            "receipts": list(agent_map.get(r_norm, {}).get("receipts") or []),
+                            "assignment": dict(agent_map.get(r_norm, {}).get("assignment") or {}),
+                            "files": files_list,
+                            "truncated": bool(raw_prop.get("truncated", False)),
+                            "diffMode": "sealed_bakeoff_proposal",
+                        }
+                    sealed_proposals_loaded = True
+
+            if not sealed_proposals_loaded:
+                if not (isinstance(bakeoff_meta, dict) and bakeoff_meta.get("enabled") is True):
+                    self._draft_error(409, "not_a_bakeoff_task")
+                    return
+                if readable_diff_fn is None and diff_repo_resolver is None:
+                    self._draft_error(503, "bakeoff_proposals_unavailable")
+                    return
+                prop_paths = bakeoff_meta.get("proposalPaths") if isinstance(bakeoff_meta.get("proposalPaths"), dict) else {}
+                participants = (
+                    [r for r in requested_roles if r in agent_map]
+                    if requested_roles is not None
+                    else list(bakeoff_meta.get("participants") or agent_map.keys())
+                )
+                for role in participants:
+                    if role == "codex" or role not in agent_map:
+                        continue
+                    if time.monotonic() >= req_deadline:
+                        self._draft_error(504, "bakeoff_summary_timeout")
+                        return
+                    agent = agent_map.get(role) or {}
+                    act = agent.get("activity") if isinstance(agent.get("activity"), dict) else {}
+                    allowed_paths = prop_paths.get(role) if isinstance(prop_paths.get(role), list) else None
+                    diff_info = self._load_role_proposal_readonly(live_task_id, role, allowed_paths=allowed_paths)
+                    proposals[role] = {
+                        "state": str(act.get("state") or ""),
+                        "receipts": list(agent.get("receipts") or []),
+                        "assignment": dict(agent.get("assignment") or {}) if isinstance(agent.get("assignment"), dict) else {},
+                        **diff_info,
+                    }
+
+            if time.monotonic() >= req_deadline:
+                self._draft_error(504, "bakeoff_summary_timeout")
+                return
 
             quotas = self._live_quotas(snapshot)
+            resolved_pins = _resolve_lead_cli_pins() if enable_local_lead_cli else None
             try:
                 result = lead_router.synthesize_bakeoff(
                     snapshot,
@@ -1359,9 +1518,20 @@ def make_handler(
                     quotas=quotas,
                     local_synthesizer=lead_synthesizer,
                     enable_local_cli=bool(enable_local_lead_cli),
+                    cli_pins=resolved_pins,
+                    require_pin=bool(shared and enable_local_lead_cli and lead_synthesizer is None),
+                    deadline=req_deadline,
+                    timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, max(0.05, req_deadline - time.monotonic())),
                 )
+            except TimeoutError:
+                self._draft_error(504, "bakeoff_summary_timeout")
+                return
             except (ValueError, TypeError) as exc:
                 self._draft_error(409, str(exc) or "bakeoff_summary_unavailable")
+                return
+
+            if time.monotonic() >= req_deadline:
+                self._draft_error(504, "bakeoff_summary_timeout")
                 return
 
             sender_role = (
@@ -2186,6 +2356,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--demo", action="store_true")
     parser.add_argument("--shared-config-dir", type=Path)
     parser.add_argument("--workbench-db", type=Path)
+    parser.add_argument("--enable-pinned-lead-cli", action="store_true")
     parser.add_argument("--detach-console", action="store_true")
     args = parser.parse_args(argv)
     shared = args.shared_config_dir is not None
@@ -2218,7 +2389,7 @@ def main(argv: list[str] | None = None) -> int:
         deployment_id=dep_id,
         shared_config_dir=args.shared_config_dir,
         workbench_db_path=wb_db,
-        enable_local_lead_cli=True,
+        enable_local_lead_cli=bool(args.enable_pinned_lead_cli),
         stop_event=stop,
     )
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)

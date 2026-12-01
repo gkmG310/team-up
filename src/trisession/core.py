@@ -1834,6 +1834,8 @@ class Service:
                            "auth": "registered_medium_desktop_public_snapshot", "task_scoped": False},
         "board_diff": {"category": "readonly", "enabled": True,
                        "auth": "registered_medium_desktop_sealed_diff", "task_scoped": True},
+        "board_bakeoff_proposals": {"category": "readonly", "enabled": True,
+                                    "auth": "registered_medium_desktop_bakeoff_proposals", "task_scoped": True},
     }
 
     @classmethod
@@ -3024,18 +3026,35 @@ class Service:
     def _shared_board_snapshot(self, req: dict[str, Any], caller_token: Any) -> dict[str, Any]:
         from .admin_auth import active_console_session_id
         from .approval import require_medium_dsh
+        from .bakeoff_projection import read_sealed_bakeoff_proposals
         from .kimi_contract import to_kimi_2_2
         from .shared_diff import ROLES, TASK_REF, read_sealed_diff
-        from .snapshot import build_shared_snapshot
+        from .snapshot import SHARED_ROLE_NAMES, build_shared_snapshot
 
-        diff = req.get("op") == "board_diff"
-        unavailable = "board_diff_unavailable" if diff else "board_snapshot_unavailable"
+        op_name = req.get("op")
+        diff = op_name == "board_diff"
+        bakeoff = op_name == "board_bakeoff_proposals"
+        unavailable = (
+            "board_bakeoff_unavailable" if bakeoff
+            else ("board_diff_unavailable" if diff else "board_snapshot_unavailable")
+        )
         if self.source != "real" or not self._shared_ledger_test or not self._coordinator_service:
             return {"ok": False, "code": unavailable}
-        fields = {"op", "deployment_id", "task_ref", "role"} if diff else {"op", "deployment_id"}
-        if (set(req) != fields or req["op"] not in ("board_snapshot", "board_diff")
-                or diff and (not isinstance(req["task_ref"], str) or not TASK_REF.fullmatch(req["task_ref"])
-                             or not isinstance(req["role"], str) or req["role"] not in ROLES)):
+        if op_name == "board_diff":
+            valid_fields = set(req) == {"op", "deployment_id", "task_ref", "role"}
+        elif op_name == "board_bakeoff_proposals":
+            valid_fields = {"op", "deployment_id", "task_ref"} <= set(req) <= {"op", "deployment_id", "task_ref", "roles"}
+        elif op_name == "board_snapshot":
+            valid_fields = set(req) == {"op", "deployment_id"}
+        else:
+            valid_fields = False
+        if (not valid_fields
+                or ((diff or bakeoff) and (not isinstance(req.get("task_ref"), str) or not TASK_REF.fullmatch(req["task_ref"])))
+                or (diff and (not isinstance(req.get("role"), str) or req["role"] not in ROLES))
+                or (bakeoff and "roles" in req and (
+                    not isinstance(req["roles"], list) or not req["roles"]
+                    or any(not isinstance(r, str) or r not in SHARED_ROLE_NAMES.keys() - {"codex"} for r in req["roles"])
+                ))):
             return {"ok": False, "code": "board_bad_request"}
         try:
             session = active_console_session_id() if self._production_mode else self._current_desktop_session()
@@ -3055,6 +3074,12 @@ class Service:
                     with view.store.connect() as conn:
                         conn.execute("BEGIN")
                         return read_sealed_diff(self, conn, req["task_ref"], req["role"])
+                if bakeoff:
+                    with view.store.connect() as conn:
+                        conn.execute("BEGIN")
+                        return read_sealed_bakeoff_proposals(
+                            self, conn, req["task_ref"], roles=req.get("roles"),
+                        )
                 awaiting_approval = False
                 runner_states = {}
                 quota = {}
@@ -3095,7 +3120,7 @@ class Service:
             }
         if op == 'shared_pilot_step' and not self._shared_ledger_test:
             return {'ok': False, 'code': 'approval_endpoint_disabled'}
-        if op in ("board_snapshot", "board_diff"):
+        if op in ("board_snapshot", "board_diff", "board_bakeoff_proposals"):
             return self._shared_board_snapshot(req, caller_token)
         if matrix_entry["category"] == "headless":
             from .headless_coordinator import handle
@@ -4858,8 +4883,40 @@ class Service:
                             )
                     claimed.append((owner, abs_cf, rule))
 
-    def _check_exclusive_paths(self, task_id: str, role: str, artifacts: Iterable[Any],
-                               workspace: str) -> None:
+    @staticmethod
+    def _protected_headless_artifact_paths(
+        attempt: Mapping[str, Any] | None,
+        work_root: str,
+    ) -> set[Path] | None:
+        if not attempt or not work_root:
+            return None
+        try:
+            meta = json.loads(attempt.get("worktree_json") or "{}")
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(meta, dict) or meta.get("execution_origin") != "headless_cli":
+            return None
+        try:
+            from .headless_coordinator import pin_material
+
+            pin_name, _ = pin_material(attempt)
+        except Exception:
+            return None
+        try:
+            resolved = (Path(work_root) / pin_name).resolve()
+        except OSError:
+            return None
+        return {Path(str(resolved).casefold())}
+
+    def _check_exclusive_paths(
+        self,
+        task_id: str,
+        role: str,
+        artifacts: Iterable[Any],
+        workspace: str,
+        *,
+        protected_exact_paths: set[Path] | None = None,
+    ) -> None:
         """双向校验独占路径：按各自所有者绑定工作区解析物理绝对路径，禁写他人独占物理目录。"""
         plan_entries = self.plan(task_id)
         own_rules: list[str] = []
@@ -4906,6 +4963,8 @@ class Service:
                                   f"分支 {role} 提交工件越出工作区根目录",
                                   exit_code=EXIT_BLOCKED)
             art_cf = Path(str(art_resolved).casefold())
+            if protected_exact_paths and art_cf in protected_exact_paths:
+                continue
             if own_roots and not any(art_cf == r or r in art_cf.parents for r in own_roots):
                 raise DomainError("exclusive_path_violation",
                                   f"分支 {role} 提交工件不在自身独占路径白名单内",
@@ -5665,7 +5724,13 @@ class Service:
                               exit_code=EXIT_BLOCKED)
         worktree = json.loads(attempt["worktree_json"]) if attempt.get("worktree_json") else None
         work_root = attempt["target_workspace"] if worktree else str(binding.get("workspace") or endpoint.get("workspace") or "")
-        self._check_exclusive_paths(task_id, branch["role"], artifacts, work_root)
+        self._check_exclusive_paths(
+            task_id,
+            branch["role"],
+            artifacts,
+            work_root,
+            protected_exact_paths=self._protected_headless_artifact_paths(attempt, work_root),
+        )
         result = self.handback(
             task_id=task_id, role=branch["role"], attempt_no=no, handback_state="final",
             summary=summary, assertions=list(assertions), evidence=list(evidence),
@@ -6883,8 +6948,13 @@ class Service:
                 if broker_receipt and (broker_receipt not in changed or
                                        digest(sorted(set(changed) - {broker_receipt})) != paths_sha):
                     raise ValueError("fixed commit does not match the headless job diff")
-                self._check_exclusive_paths(attempt["task_id"], attempt["role"],
-                                            [{"path": str(root / path)} for path in changed], str(root))
+                self._check_exclusive_paths(
+                    attempt["task_id"],
+                    attempt["role"],
+                    [{"path": str(root / path)} for path in changed],
+                    str(root),
+                    protected_exact_paths=self._protected_headless_artifact_paths(attempt, str(root)),
+                )
                 for rel, expected in files:
                     if not expected or pinned_file_sha256(repo, commit, rel) != expected:
                         raise ValueError("固定提交的文件字节与已核验工件或证据不一致")
@@ -8323,10 +8393,16 @@ class Service:
             raise DomainError("plan_unconfirmed", "任务计划尚未确认（或范围已变更待重审），禁止交回",
                               exit_code=EXIT_BLOCKED)
         binding_for_excl = self.binding(skey_hb) or {}
+        excl_root = str(
+            isolated_attempt["target_workspace"] if isolated_attempt.get("worktree_json")
+            else binding_for_excl.get("workspace") or (roots_list[0] if roots_list else "")
+        )
         self._check_exclusive_paths(
-            task_id, role, artifacts_list,
-            str(isolated_attempt["target_workspace"] if isolated_attempt.get("worktree_json") else
-                binding_for_excl.get("workspace") or (roots_list[0] if roots_list else "")),
+            task_id,
+            role,
+            artifacts_list,
+            excl_root,
+            protected_exact_paths=self._protected_headless_artifact_paths(isolated_attempt, excl_root),
         )
         if int(branch["current_attempt"]) != int(attempt_no):
             receipt = self._reject_receipt(task_id=task_id, role=role, attempt_no=attempt_no, rid=rid,

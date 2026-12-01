@@ -39,7 +39,8 @@ def submit_task_draft(call, raw):
 
     draft = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields)
     required = {"request_id", "title", "scope", "plan"}
-    if not isinstance(draft, dict) or not required <= draft.keys() <= required | {"baseCommit"}:
+    optional = {"baseCommit", "taskKind", "exclusivePaths"}
+    if not isinstance(draft, dict) or not required <= draft.keys() <= required | optional:
         raise ValueError("任务草案字段不符")
     return call("propose_task", **draft)
 
@@ -724,13 +725,26 @@ def run_window(
             if card.get("draft"):
                 draft = card["draft"]
                 policy = card.get("approvalPolicy", "default")
+                task_kind_label = (
+                    "多端独立比稿（独占白名单受保护）"
+                    if draft.get("taskKind") == "bakeoff"
+                    else "标准协作"
+                )
                 fields.extend((("任务标题", draft["title"]), ("任务范围", draft["scope"]),
+                               ("任务类型", task_kind_label),
                                ("审批策略", policies.get(policy, "待验证")),
                                ("起跑", "已有任务或排队项时，本单按批准顺序入队。"),
                                ("预授权", "各执行端仅限当前任务的第一次领取和交回。终验另行批准。"),
                                ("宿主证据", "本单已配对的登记证据可使用预授权。"
                                 if policy in ("auto", "turbo") else "原会话只有登记证据时另请人工批准。")))
-                fields.extend((step["participant"], step["task_role"]) for step in draft["plan"])
+                for step in draft["plan"]:
+                    ep = step.get("exclusive_paths") or []
+                    role_desc = (
+                        f"{step['task_role']} [白名单: {', '.join(ep)}]"
+                        if ep
+                        else step["task_role"]
+                    )
+                    fields.append((step["participant"], role_desc))
                 if card.get("baseCommit"):
                     fields.append(("Git 基线", card["baseCommit"]))
             for idx, (label, value) in enumerate(fields):

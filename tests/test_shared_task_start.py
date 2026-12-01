@@ -375,3 +375,170 @@ class SharedTaskStartTests(unittest.TestCase):
                     self.assertEqual(intent.policy_preauthorized, auto)
                     self.assertFalse(intent.human_confirmed)
             issue.assert_not_called()
+
+    def test_bakeoff_exclusive_paths_persisted_and_headless_receipt_exact_allowlist(self):
+        from trisession.bakeoff_projection import read_sealed_bakeoff_proposals
+        import subprocess
+
+        # 1. Blocker 2: propose validates & persists taskKind="bakeoff" and per-role exclusivePaths
+        self.draft["taskKind"] = "bakeoff"
+        self.draft["plan"] = {
+            "codex": "Summarize sealed bakeoff proposals",
+            "dsh": "Write proposal A",
+            "opencode": "Write proposal B",
+        }
+        self.draft["exclusivePaths"] = {
+            "dsh": ["docs/proposals/bakeoff-11223344-dsh.md"],
+            "opencode": ["docs/proposals/bakeoff-11223344-opencode.md"],
+        }
+        res = self.propose()
+        self.assertTrue(res["ok"], msg=str(res))
+        card = self.card()
+        self.assertEqual(card["draft"]["taskKind"], "bakeoff")
+        plan_by_role = {step["participant"]: step for step in card["draft"]["plan"]}
+        self.assertEqual(plan_by_role["dsh"]["exclusive_paths"], ["docs/proposals/bakeoff-11223344-dsh.md"])
+        self.assertEqual(plan_by_role["opencode"]["exclusive_paths"], ["docs/proposals/bakeoff-11223344-opencode.md"])
+        committed = self.decide(card)
+        task_id = committed["taskId"]
+
+        task_row = self.service.task(task_id)
+        stored_plan = {step["participant"]: step for step in json.loads(task_row["plan_json"])}
+        self.assertEqual(stored_plan["dsh"]["exclusive_paths"], ["docs/proposals/bakeoff-11223344-dsh.md"])
+        self.assertEqual(stored_plan["opencode"]["exclusive_paths"], ["docs/proposals/bakeoff-11223344-opencode.md"])
+
+        # 2. _check_exclusive_paths rejects any extra file but allows exact headless pin_material[0]
+        with tempfile.TemporaryDirectory() as ws:
+            ws_path = Path(ws).resolve()
+            attempt = {
+                "task_id": task_id,
+                "role": "dsh",
+                "attempt_no": "1",
+                "worktree_json": json.dumps({"execution_origin": "headless_cli"}),
+                "native_delivery_json": json.dumps({
+                    "source": "headless_cli_job",
+                    "state": "finished",
+                    "run": "a" * 64,
+                    "pathsSha256": "b" * 64,
+                    "result": {
+                        "outcome": "completed",
+                        "exitCode": 0,
+                        "outputSha256": "c" * 64,
+                        "sessionSha256": "d" * 64,
+                    },
+                }),
+            }
+            import os
+            protected = self.service._protected_headless_artifact_paths(attempt, str(ws_path))
+            expected_receipt = Path(os.path.normcase(os.path.realpath(str(ws_path / ("teamup-headless-" + ("a" * 20) + ".json")))))
+            self.assertEqual(protected, {expected_receipt})
+            # Allowed: exact role proposal path + exact protected headless receipt
+            self.service._check_exclusive_paths(
+                task_id,
+                "dsh",
+                [
+                    {"path": str(ws_path / "docs/proposals/bakeoff-11223344-dsh.md")},
+                    {"path": str(ws_path / ("teamup-headless-" + ("a" * 20) + ".json"))},
+                ],
+                str(ws_path),
+                protected_exact_paths=protected,
+            )
+            # Wildcard teamup-headless-*.json or extra file MUST be rejected!
+            with self.assertRaises(DomainError):
+                self.service._check_exclusive_paths(
+                    task_id,
+                    "dsh",
+                    [
+                        {"path": str(ws_path / "docs/proposals/bakeoff-11223344-dsh.md")},
+                        {"path": str(ws_path / "teamup-headless-other.json")},
+                    ],
+                    str(ws_path),
+                    protected_exact_paths=protected,
+                )
+            with self.assertRaises(DomainError):
+                self.service._check_exclusive_paths(
+                    task_id,
+                    "dsh",
+                    [{"path": str(ws_path / "docs/proposals/bakeoff-11223344-opencode.md")}],
+                    str(ws_path),
+                    protected_exact_paths=protected,
+                )
+
+        # 3. Blocker 3: real Git read_sealed_bakeoff_proposals distinguishes 2 sealed proposals & redacts secrets
+        from trisession.attempt_worktree import create_worktree, pin_worktree
+        from trisession.core import digest
+        from trisession.snapshot import _public_ref
+
+        with tempfile.TemporaryDirectory() as git_dir:
+            git_root = Path(git_dir).resolve()
+            src_repo = git_root / "source"
+            staging = git_root / "staging.git"
+            ws_parent = git_root / "attempts"
+            src_repo.mkdir()
+            ws_parent.mkdir()
+            subprocess.run(["git", "init"], cwd=src_repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=src_repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@local"], cwd=src_repo, check=True)
+            (src_repo / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=src_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=src_repo, check=True, stdout=subprocess.DEVNULL)
+            base_oid = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=src_repo, text=True).strip()
+            subprocess.run(["git", "init", "--bare", str(staging)], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["git", "push", str(staging), "HEAD:refs/heads/baseline"], cwd=src_repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            contents_by_role = {
+                "dsh": ("docs/proposals/bakeoff-11223344-dsh.md", "# 方案 A：独立状态机\n强调隔离与强校验\ntoken=sk-live-secret-9988776655443322\n", "RCP-D"),
+                "opencode": ("docs/proposals/bakeoff-11223344-opencode.md", "# 方案 B：流式适配器\n降低延迟、无额外队列\n", "RCP-O"),
+            }
+            for idx_role, (role_name, (path_str, body_text, rcp_id)) in enumerate(contents_by_role.items()):
+                branch_name = f"teamup/{task_id}/{role_name}/a1"
+                role_ws = ws_parent / (str(idx_role + 1) * 32)
+                create_worktree(staging, role_ws, branch_name, base_oid)
+                target_file = role_ws / path_str
+                target_file.parent.mkdir(parents=True, exist_ok=True)
+                target_file.write_text(body_text, encoding="utf-8")
+                commit_oid = pin_worktree(staging, role_ws, branch_name, base_oid)
+                meta = {
+                    "staging_repo": str(staging),
+                    "worktree_parent": str(ws_parent),
+                    "branch": branch_name,
+                    "base": base_oid,
+                    "commit": commit_oid,
+                }
+                refs = {"worktree": meta}
+                arts = [{"path": path_str, "content_sha256": hashlib.sha256(body_text.encode("utf-8")).hexdigest()}]
+                content_sha = digest({"refs": refs, "artifacts": arts, "evidence": [], "assertions": []})
+                with self.service.store.connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "UPDATE branches SET current_attempt='1', handback_state='final' WHERE task_id=? AND role=?",
+                        (task_id, role_name),
+                    )
+                    conn.execute(
+                        "INSERT INTO attempts(task_id,role,attempt_no,state,target_workspace,worktree_json,updated_at) "
+                        "VALUES (?,?,'1','handed_back',?,?,?)",
+                        (task_id, role_name, str(role_ws), json.dumps(meta), start.utcnow()),
+                    )
+                    conn.execute(
+                        "INSERT INTO receipts(receipt_id,handback_id,task_id,role,attempt_no,source,kind,state,"
+                        "refs,artifacts_json,evidence_json,assertions_json,content_sha256) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (rcp_id, rcp_id, task_id, role_name, "1", "real", "handback", "accepted",
+                         json.dumps(refs), json.dumps(arts), "[]", "[]", content_sha),
+                    )
+                    conn.execute("COMMIT")
+
+            with self.service.store.connect() as conn, \
+                 patch.object(self.service, "_assert_frozen_workspace_identity"), \
+                 patch.object(
+                     self.service,
+                     "_manual_worktree_acl",
+                     side_effect=lambda att: (Path(att["target_workspace"]), Mock(), None),
+                 ):
+                projected = read_sealed_bakeoff_proposals(self.service, conn, _public_ref("TASK", task_id))
+            self.assertTrue(projected["ok"], msg=str(projected))
+            dsh_text = projected["proposals"]["dsh"]["files"][0]["contentText"]
+            oc_text = projected["proposals"]["opencode"]["files"][0]["contentText"]
+            self.assertIn("独立状态机", dsh_text)
+            self.assertNotIn("sk-live-secret-9988776655443322", dsh_text)
+            self.assertIn("流式适配器", oc_text)
+            self.assertNotEqual(dsh_text, oc_text)

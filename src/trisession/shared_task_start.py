@@ -166,25 +166,57 @@ def _reply(conn, request_id, row):
 
 def propose(service, deployment, request, session):
     required = {"op", "request_id", "title", "scope", "plan"}
-    if (not required <= set(request) or not set(request) <= required | {"baseCommit"}
+    optional = {"baseCommit", "taskKind", "exclusivePaths"}
+    if (not required <= set(request) or not set(request) <= required | optional
             or not isinstance(request["request_id"], str) or not DRAFT_ID.fullmatch(request["request_id"])
             or not isinstance(request["plan"], dict) or "codex" not in request["plan"]
             or len(request["plan"]) < 2 or not request["plan"].keys() <= {"codex", *ROLES}):
         raise _denied("bad_task_draft")
+    task_kind = request.get("taskKind", "standard")
+    if task_kind not in ("standard", "bakeoff"):
+        raise _denied("bad_task_draft")
+    raw_ep = request.get("exclusivePaths")
+    clean_ep: dict[str, list[str]] = {}
+    if raw_ep is not None:
+        if not isinstance(raw_ep, dict) or not set(raw_ep) <= (set(request["plan"]) - {"codex"}):
+            raise _denied("bad_task_draft")
+        for ep_role, ep_list in raw_ep.items():
+            if (not isinstance(ep_list, list) or not (1 <= len(ep_list) <= 8)
+                    or any(not isinstance(p, str) or not re.fullmatch(r"[A-Za-z0-9_./-]{1,64}", p)
+                           or p.startswith("/") or any(part in ("", ".", "..") for part in p.split("/"))
+                           for p in ep_list)):
+                raise _denied("bad_task_draft")
+            clean_ep[ep_role] = list(dict.fromkeys(ep_list))
+    worker_roles_in_plan = [r for r in ROLES if r in request["plan"]]
+    if task_kind == "bakeoff":
+        if len(worker_roles_in_plan) < 2 or not set(worker_roles_in_plan) <= set(clean_ep):
+            raise _denied("bad_task_draft")
     base_commit = (deployment.get("attempt_worktree") or {}).get("pilot_base", "")
     if "baseCommit" in request and (not base_commit or request["baseCommit"] != base_commit):
         raise _denied("worktree_base_mismatch")
     title = _text(request["title"], 160)
     scope = _text(request["scope"], 2400)
-    plan = service.normalize_plan([{"participant": role, "task_role": _text(request["plan"][role], 1200),
-                                    "write_scope": "scope:merge" if role == "codex" else "scope:branch"}
-                                   for role in ("codex", *ROLES) if role in request["plan"]])
+    plan_inputs = []
+    for role in ("codex", *ROLES):
+        if role not in request["plan"]:
+            continue
+        item: dict[str, Any] = {
+            "participant": role,
+            "task_role": _text(request["plan"][role], 1200),
+            "write_scope": "scope:merge" if role == "codex" else "scope:branch",
+        }
+        if role in clean_ep:
+            item["exclusive_paths"] = clean_ep[role]
+        plan_inputs.append(item)
+    plan = service.normalize_plan(plan_inputs)
     service._require_six_host_plan(plan, allow_subset=True)
     role, generation = service._read_live_control_state()
     binding = service.binding("codex") or {}
     if role != "codex" or service._controller_binding_problem("codex")[0]:
         raise _denied("controller_binding_required")
-    summary = {"title": title, "scope": scope, "plan": plan}
+    summary: dict[str, Any] = {"title": title, "scope": scope, "plan": plan}
+    if task_kind == "bakeoff":
+        summary["taskKind"] = "bakeoff"
     now = time.time()
     args_sha = digest(summary)
     request_id = request["request_id"].lower()
@@ -380,7 +412,13 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
     service.set_operation_grant(grant)
     try:
         with service._with_proof_consumer(commit_start):
-            result = service.create_task(**card["draft"], actor="codex", require_plan_confirm=True)
+            result = service.create_task(
+                title=card["draft"]["title"],
+                scope=card["draft"]["scope"],
+                plan=card["draft"]["plan"],
+                actor="codex",
+                require_plan_confirm=True,
+            )
     finally:
         service.set_operation_grant(None)
         service._shared_setup_active = False

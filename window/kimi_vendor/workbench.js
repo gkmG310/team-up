@@ -1802,17 +1802,23 @@
         body.append(pillsWrap);
 
         const acts = node("div", "", "chat-msg-actions");
+        const isReady = ev.readyToDispatch !== false;
+        if (!isReady) {
+          acts.append(node("span", "讨论尚未收敛，请补充约束或选择方向后再派工。", "chat-msg-meta"));
+        }
         const bakeoffBtn = node("button", "发起比稿", "chat-link-btn is-pill");
         bakeoffBtn.type = "button";
-        bakeoffBtn.disabled = selected.length < 2;
+        bakeoffBtn.disabled = !isReady || selected.length < 2;
         bakeoffBtn.addEventListener("click", () => {
+          if (!isReady) return;
           const boDraft = buildBakeoffDraftForRoles(ev, selected);
           void launchDraftFromDiscussion(task, boDraft);
         });
         const dispatchBtn = node("button", "按此派工", "chat-link-btn");
         dispatchBtn.type = "button";
-        dispatchBtn.disabled = selected.length < 1;
+        dispatchBtn.disabled = !isReady || selected.length < 1 || !ev.dispatchDraft;
         dispatchBtn.addEventListener("click", () => {
+          if (!isReady || !ev.dispatchDraft) return;
           const dispDraft = buildDispatchDraftForRoles(ev, selected);
           void launchDraftFromDiscussion(task, dispDraft);
         });
@@ -2145,8 +2151,9 @@
     const snapshotAgents = Array.isArray(window.SANYUAN_SAMPLE?.agents)
       ? window.SANYUAN_SAMPLE.agents.filter((a) => a?.id && a.id !== "codex")
       : [];
+    const isBoundBakeoff = window.SANYUAN_SAMPLE?.task?.bakeoff?.enabled === true;
     if (chatBakeoffBtn) {
-      chatBakeoffBtn.hidden = !(isActiveLiveSnapshotTask(task) && (snapshotAgents.length >= 2 || (diffRole?.options.length || 0) >= 2));
+      chatBakeoffBtn.hidden = !(isActiveLiveSnapshotTask(task) && isBoundBakeoff && (snapshotAgents.length >= 2 || (diffRole?.options.length || 0) >= 2));
     }
     if (chatDiffBtn) chatDiffBtn.hidden = !(isActiveLiveSnapshotTask(task) && diffRole?.options.length);
     renderTaskChatHistory(task);
@@ -2972,20 +2979,79 @@
     return plan;
   }
 
-  function syncDraftTaskState(task, state, position, taskId) {
+  function sanitizeTurnText(rawText, maxChars = 2400) {
+    if (typeof rawText !== "string") return "";
+    const norm = rawText.replace(/\r\n?/g, "\n").replace(/\t/g, "    ");
+    let out = "";
+    for (let i = 0; i < norm.length; i += 1) {
+      const code = norm.charCodeAt(i);
+      if (code === 0) continue;
+      if (code < 0x20 && code !== 0x0a) continue;
+      if (code === 0x7f || (code >= 0x80 && code <= 0x9f)) continue;
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = norm.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          out += norm[i] + norm[i + 1];
+          i += 1;
+        }
+        continue;
+      }
+      if (code >= 0xdc00 && code <= 0xdfff) continue;
+      out += norm[i];
+    }
+    const trimmed = out.trim();
+    if (trimmed.length > maxChars) {
+      return trimmed.slice(0, Math.max(1, maxChars - 1)).trimEnd() + "…";
+    }
+    return trimmed;
+  }
+
+  function cloneDraftSnapshot(draftObj) {
+    if (!draftObj || typeof draftObj !== "object") return null;
+    const snap = {
+      title: String(draftObj.title || "新建协作任务"),
+      scope: String(draftObj.scope || ""),
+      plan: { ...(draftObj.plan || {}) },
+    };
+    if (draftObj.taskKind === "bakeoff" || draftObj.taskKind === "standard") {
+      snap.taskKind = draftObj.taskKind;
+    }
+    if (draftObj.exclusivePaths && typeof draftObj.exclusivePaths === "object" && !Array.isArray(draftObj.exclusivePaths)) {
+      const excl = {};
+      for (const [roleId, rawPaths] of Object.entries(draftObj.exclusivePaths)) {
+        if (Array.isArray(rawPaths) && rawPaths.length) {
+          excl[roleId] = rawPaths.map((p) => String(p));
+        }
+      }
+      if (Object.keys(excl).length) snap.exclusivePaths = excl;
+    }
+    return snap;
+  }
+
+  function stableDraftKey(sourceProjectId, sourceTaskId, draftObj) {
+    return `${sourceProjectId || "proj-default"}::${sourceTaskId || ""}::${JSON.stringify(draftObj)}`;
+  }
+
+  function syncDraftTaskState(requestEntry, state, position, taskId) {
+    if (!requestEntry) return;
+    const task = requestEntry.task;
+    const routingEv = requestEntry.routingEvent || task?._routingEvent;
+    const frozenDraft = requestEntry.draft || task?.draft;
     if (!task) return;
     task.cards = task.cards || {};
-    const planRoles = Object.keys(task.draft?.plan || {});
+    const planRoles = Object.keys(frozenDraft?.plan || {});
+    const isCustomProject = Boolean(requestEntry.sourceProjectId && requestEntry.sourceProjectId !== "proj-default");
+    const queueNoteSuffix = isCustomProject ? "（正式任务已进入默认协调器队列）" : "";
     if (state === "queued") {
       const label = Number.isSafeInteger(position) && position > 0 ? "排队 #" + position : "排队中";
       task.status = "queued";
-      task.statusNote = Number.isSafeInteger(position) && position > 0
+      task.statusNote = (Number.isSafeInteger(position) && position > 0
         ? `已加入队列（排队 #${position}），待前序任务结束后自动开始`
-        : "已加入队列，待前序任务结束后自动开始";
-      if (task._routingEvent) {
-        task._routingEvent.state = "queued";
-        task._routingEvent.queueLabel = label;
-        task._routingEvent.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "queued"]));
+        : "已加入队列，待前序任务结束后自动开始") + queueNoteSuffix;
+      if (routingEv) {
+        routingEv.state = "queued";
+        routingEv.queueLabel = label;
+        routingEv.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "queued"]));
       }
       for (const roleId of planRoles) {
         task.cards[roleId] = { col: "backlog", statusKey: "pending", statusText: label, canDiff: false };
@@ -2994,11 +3060,11 @@
     }
     if (state === "pending") {
       task.status = "approval";
-      task.statusNote = "待在桌面确认窗批准后开始";
-      if (task._routingEvent) {
-        task._routingEvent.state = "pending";
-        task._routingEvent.queueLabel = "";
-        task._routingEvent.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "pending"]));
+      task.statusNote = "待在桌面确认窗批准后开始" + queueNoteSuffix;
+      if (routingEv) {
+        routingEv.state = "pending";
+        routingEv.queueLabel = "";
+        routingEv.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "pending"]));
       }
       for (const roleId of planRoles) {
         task.cards[roleId] = { col: "backlog", statusKey: "needs-verification", statusText: "待批准", canDiff: false };
@@ -3008,13 +3074,14 @@
     if (state === "committed") {
       task.status = "executing";
       task.liveTaskId = typeof taskId === "string" ? taskId : "";
-      task.statusNote = task.liveTaskId
+      task.statusNote = (task.liveTaskId
         ? `任务已建立（${task.liveTaskId}），等待成员回报进展`
-        : "任务已建立，等待成员回报进展";
-      if (task._routingEvent) {
-        task._routingEvent.state = "committed";
-        task._routingEvent.queueLabel = "";
-        task._routingEvent.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "backlog"]));
+        : "任务已建立，等待成员回报进展") + queueNoteSuffix;
+      if (routingEv) {
+        routingEv.state = "committed";
+        routingEv.queueLabel = "";
+        routingEv.taskId = task.liveTaskId;
+        routingEv.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "backlog"]));
       }
       for (const roleId of planRoles) {
         task.cards[roleId] = { col: "backlog", statusKey: "pending", statusText: "等待快照回报", canDiff: false };
@@ -3029,10 +3096,10 @@
         : state === "stale"
           ? "代码基线已变化，请重新发送"
           : "未启动，可重新发送";
-    if (task._routingEvent) {
-      task._routingEvent.state = state;
-      task._routingEvent.queueLabel = "";
-      task._routingEvent.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "backlog"]));
+    if (routingEv) {
+      routingEv.state = state;
+      routingEv.queueLabel = "";
+      routingEv.subtaskStates = Object.fromEntries(planRoles.map((roleId) => [roleId, "backlog"]));
     }
     for (const roleId of planRoles) {
       task.cards[roleId] = { col: "backlog", statusKey: "pending", statusText: "未启动", canDiff: false };
@@ -3069,13 +3136,21 @@
     const baseTitle = cleanText(ev?.title, "多端独立比稿").replace(/^比稿[:：]\s*/, "");
     const title = ("比稿：" + baseTitle).slice(0, 60);
     const basePlan = ev?.bakeoffDraft?.plan && typeof ev.bakeoffDraft.plan === "object" ? ev.bakeoffDraft.plan : {};
+    const basePaths = ev?.bakeoffDraft?.proposalPaths && typeof ev.bakeoffDraft.proposalPaths === "object"
+      ? ev.bakeoffDraft.proposalPaths
+      : (ev?.bakeoffDraft?.exclusivePaths && typeof ev.bakeoffDraft.exclusivePaths === "object" ? ev.bakeoffDraft.exclusivePaths : {});
     const hashSlug = ev?.bakeoffDraft?.topicHash || topicSlugHash(baseTitle || ev?.reply);
     const plan = {};
+    const exclusivePaths = {};
     for (const rId of rolesList) {
+      const baseRolePath = Array.isArray(basePaths[rId]) ? basePaths[rId][0] : basePaths[rId];
+      const proposalPath = (typeof baseRolePath === "string" && baseRolePath.trim())
+        ? baseRolePath.trim()
+        : `docs/proposals/bakeoff-${hashSlug}-${rId}.md`;
+      exclusivePaths[rId] = [proposalPath];
       if (typeof basePlan[rId] === "string" && basePlan[rId].trim()) {
         plan[rId] = basePlan[rId].trim();
       } else {
-        const proposalPath = `docs/proposals/bakeoff-${hashSlug}-${rId}.md`;
         plan[rId] = `独立完成「${title}」方案并写入 ${proposalPath}（涵盖目标、设计、权衡、风险与验证步骤），严禁修改其他成员的比稿文件。`;
       }
     }
@@ -3084,7 +3159,7 @@
       && rolesList.every((r) => (ev.bakeoffDraft.participants || []).includes(r))
       ? ev.bakeoffDraft.scope
       : `多端独立比稿（参与端：${rolesList.join(", ")}；方案隔离互不覆盖）`;
-    return { title, scope, plan };
+    return { title, scope, plan, taskKind: "bakeoff", exclusivePaths };
   }
 
   function buildDispatchDraftForRoles(ev, selectedRoles) {
@@ -3106,24 +3181,32 @@
 
   async function launchDraftFromDiscussion(sourceTask, draftObj) {
     if (submitting || suggesting || !draftObj) return;
-    const isMutableDraft = sourceTask && sourceTask.kind !== "live" && !sourceTask.liveTaskId;
-    const targetTask = isMutableDraft
+    const frozenDraft = cloneDraftSnapshot(draftObj);
+    if (!frozenDraft) return;
+    const ownerProjectId = taskOwnerProjectId(sourceTask) || activeProjectId;
+    const canReuseEmptySource = Boolean(
+      sourceTask
+      && sourceTask.kind !== "live"
+      && !sourceTask.liveTaskId
+      && !sourceTask.requestId
+      && !sourceTask._hasSubmittedDraft
+      && !sourceTask.draft
+    );
+    const targetTask = canReuseEmptySource
       ? sourceTask
-      : createTaskInProject(taskOwnerProjectId(sourceTask) || activeProjectId);
+      : createTaskInProject(ownerProjectId);
+    targetTask.sourceDiscussionTaskId = sourceTask?.id || targetTask.id;
+    targetTask._hasSubmittedDraft = true;
     const sentProjectId = taskOwnerProjectId(targetTask) || activeProjectId;
     const sentTaskId = targetTask.id;
-    targetTask.title = draftObj.title || targetTask.title;
-    targetTask.draft = {
-      title: String(draftObj.title || "新建协作任务"),
-      scope: String(draftObj.scope || ""),
-      plan: { ...(draftObj.plan || {}) },
-    };
+    targetTask.title = frozenDraft.title || targetTask.title;
+    targetTask.draft = frozenDraft;
     const activeTier = approvalTier || "auto";
     const routingEvent = {
       kind: "routing",
-      draft: targetTask.draft,
+      draft: frozenDraft,
       state: activeTier === "strict" ? "strict-wait" : "submitting",
-      subtaskStates: Object.fromEntries(Object.keys(targetTask.draft.plan).map((id) => [id, "backlog"])),
+      subtaskStates: Object.fromEntries(Object.keys(frozenDraft.plan).map((id) => [id, "backlog"])),
     };
     targetTask.events.push(routingEvent);
     targetTask._routingEvent = routingEvent;
@@ -3138,12 +3221,12 @@
       renderSidebarTree();
       if (isCurrentlyViewing(sentProjectId, sentTaskId)) {
         renderActiveWorkspace();
-        openApprovalModal("strict-dispatch", targetTask.draft, targetTask);
+        openApprovalModal("strict-dispatch", frozenDraft, targetTask);
       }
       return;
     }
     targetTask.pendingStrict = false;
-    await submitDraft(targetTask.draft, false, targetTask);
+    await submitDraft(frozenDraft, false, targetTask, routingEvent);
   }
 
   async function handleChatSend() {
@@ -3161,13 +3244,18 @@
       const sentTaskId = sentTask.id;
       const sentProjectId = taskOwnerProjectId(sentTask) || activeProjectId;
       const sentTaskRef = (sentTask.kind === "live" || sentTask.liveTaskId) ? resolveTaskRef(sentTask) : "";
-      sentTask.events.push({ kind: "user", text: rawText });
-      sentTask.draftTurns.push({ role: "user", content: rawText });
+      const sentUserText = sanitizeTurnText(rawText, 2400);
+      if (!sentUserText) { message.focus(); return; }
+      sentTask.events.push({ kind: "user", text: sentUserText });
+      sentTask.draftTurns.push({ role: "user", content: sentUserText });
       if (message.value.trim() === rawText) message.value = "";
       renderActiveWorkspace();
 
-      const context = sentTask.draftTurns.slice(-11);
-      while (context.length > 1 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 32768) {
+      const context = sentTask.draftTurns
+        .slice(-11)
+        .map((t) => ({ role: t.role, content: sanitizeTurnText(t.content, 2400) }))
+        .filter((t) => t.content);
+      while (context.length > 1 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 28672) {
         context.splice(0, 2);
       }
 
@@ -3198,7 +3286,7 @@
         if (evtId) {
           seenChatEventIds.add(`${sentTask.id}::${evScope}::${evtId}`);
         }
-        sentTask.draftTurns.push({ role: "assistant", content: disc.reply });
+        sentTask.draftTurns.push({ role: "assistant", content: sanitizeTurnText(disc.reply, 2400) });
         if (sentTask.title === "新任务" && disc.title) sentTask.title = disc.title;
         if (!alreadyRendered) {
           const suggested = Array.isArray(disc.suggestedRoles)
@@ -3220,9 +3308,11 @@
             dispatchDraft: disc.dispatchDraft || null,
           });
         }
-        sentTask.statusNote = mode === "bakeoff"
-          ? "已生成多端比稿方案，可调整成员后点击「发起比稿」"
-          : "主控已回复，可继续讨论或点击「发起比稿」/「按此派工」";
+        sentTask.statusNote = disc.readyToDispatch === false
+          ? "主控已整理待确认点，请补充目标或约束后再发起派工"
+          : mode === "bakeoff"
+            ? "已生成多端比稿方案，可调整成员后点击「发起比稿」"
+            : "主控已回复，可继续讨论或点击「发起比稿」/「按此派工」";
         renderSidebarTree();
         if (stillViewing) {
           status.textContent = sentTask.statusNote;
@@ -3449,10 +3539,11 @@
 
   function syncNewCopyButton() {
     const task = findActiveTask();
-    const draft = task?.draft;
+    const draft = cloneDraftSnapshot(task?.draft);
     if (!draft?.title) { newCopy.hidden = true; return; }
-    const body = JSON.stringify(draft);
-    const previous = [...requests.entries()].reverse().find(([, entry]) => entry.body === body);
+    const sourceProjId = task ? (taskOwnerProjectId(task) || activeProjectId) : activeProjectId;
+    const dedupeKey = stableDraftKey(sourceProjId, task?.id || "", draft);
+    const previous = [...requests.entries()].reverse().find(([, entry]) => entry.dedupeKey === dedupeKey);
     newCopy.hidden = !(previous && ["queued", "committed"].includes(previous[1].state));
   }
 
@@ -3461,9 +3552,12 @@
     if (!request) return;
     request.state = value.state;
     request.position = value.state === "queued" && Number.isSafeInteger(value.position) && value.position > 0 ? value.position : null;
+    if (typeof value.taskId === "string" && value.taskId) {
+      request.taskId = value.taskId;
+    }
     request.observedAt = Date.now();
     const task = request.task;
-    syncDraftTaskState(task, value.state, request.position, value.taskId);
+    syncDraftTaskState(request, value.state, request.position, value.taskId);
     if (value.state === "pending" && approvalModal?.hidden) {
       openApprovalModal("high-il-pending", null, task || findActiveTask());
     }
@@ -3474,25 +3568,43 @@
     draftControls();
   }
 
-  async function submitDraft(draftObj, forceNew, targetTask) {
+  async function submitDraft(draftObj, forceNew, targetTask, routingEventArg) {
     if (submitting || suggesting) return;
     const task = targetTask || findActiveTask();
-    const draft = draftObj || task?.draft;
+    const rawDraft = draftObj || task?.draft;
+    const frozenDraft = cloneDraftSnapshot(rawDraft);
     const sentProjectId = task ? (taskOwnerProjectId(task) || activeProjectId) : activeProjectId;
     const sentTaskId = task?.id || "";
     const viewingAtReturn = () => !task || isCurrentlyViewing(sentProjectId, sentTaskId, resolveTaskRef(task));
-    if (!draft?.title || !draft?.scope || !draft?.plan?.codex || Object.keys(draft.plan).length < 2) {
+    if (!frozenDraft?.title || !frozenDraft?.scope || !frozenDraft?.plan?.codex || Object.keys(frozenDraft.plan).length < 2) {
       if (viewingAtReturn()) status.textContent = "请简单说明想要做什么。";
       return;
     }
-    const body = JSON.stringify(draft);
-    const previous = forceNew ? null : [...requests.entries()].reverse().find(([, entry]) => entry.body === body);
+    const body = JSON.stringify(frozenDraft);
+    const dedupeKey = stableDraftKey(sentProjectId, sentTaskId, frozenDraft);
+    const previous = forceNew ? null : [...requests.entries()].reverse().find(([, entry]) => entry.dedupeKey === dedupeKey);
     const requestId = previous?.[0] || "start-" + crypto.randomUUID().replaceAll("-", "");
     if (requests.size >= maxTrackedDrafts && !previous) {
       const terminal = [...requests].find(([, entry]) => !outstanding.has(entry.state));
       requests.delete(terminal?.[0] || requests.keys().next().value);
     }
-    requests.set(requestId, { body, state: previous?.[1]?.state || "", task });
+    const routingEvent = routingEventArg || previous?.[1]?.routingEvent || task?._routingEvent || null;
+    requests.set(requestId, {
+      requestId,
+      body,
+      dedupeKey,
+      state: previous?.[1]?.state || "",
+      task,
+      draft: frozenDraft,
+      routingEvent,
+      sourceProjectId: sentProjectId,
+      sourceTaskId: sentTaskId,
+      taskId: previous?.[1]?.taskId || "",
+    });
+    if (task) {
+      task.requestId = requestId;
+      task._hasSubmittedDraft = true;
+    }
     currentRequest = requestId;
     submitting = true;
     draftControls();
@@ -3502,7 +3614,7 @@
     try {
       const response = await fetch("/api/drafts/propose", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ request_id: requestId, ...draft }),
+        body: JSON.stringify({ request_id: requestId, ...frozenDraft }),
         signal: AbortSignal.timeout(10000),
       });
       const value = await response.json();

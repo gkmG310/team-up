@@ -127,6 +127,7 @@ def to_kimi_2_2(snapshot: dict[str, Any]) -> dict[str, Any]:
             "updatedAt": task.get("updatedAt") or snapshot.get("snapshotAt"),
             "pause": task.get("pause") or {"active": False},
             "historyVerification": task.get("historyVerification") or {},
+            **({"bakeoff": task["bakeoff"]} if isinstance(task.get("bakeoff"), dict) else {}),
         },
         "agents": agents,
         "userActions": snapshot.get("userActions") or [],

@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+import unicodedata
 
 from . import orchestration_primitives, quota_telemetry
 
@@ -51,7 +52,16 @@ FRONTEND_POOL: tuple[str, ...] = ("kimicode", "kimiwork")
 LOW_REMAINING_THRESHOLD = 0.15
 HIGH_CONTEXT_THRESHOLD = 0.85
 DEFAULT_TIMEOUT_SEC = 3.0
-DEFAULT_DISCUSS_TIMEOUT_SEC = 45.0
+DEFAULT_DISCUSS_TIMEOUT_SEC = 20.0
+MAX_DISCUSS_TURN_CHARS = 2400
+MAX_CLI_STDOUT_BYTES = 65536
+_BARELY_CONFIRMED_RE = re.compile(
+    r"^(?:好的|好|行|可以|确认|同意|就这么定|按?(?:方案\s*[A-Za-z0-9]+|第一个|第二个|前者|后者|上面)|continue|ok|yes)[。！!,.，\s]*$",
+    re.IGNORECASE,
+)
+_UNRESOLVED_DISCUSS_HINTS: tuple[str, ...] = (
+    "还没定", "未定", "待确认", "不确定", "暂不派工", "先不派工", "先聊聊", "再讨论", "再看看", "先讨论",
+)
 DEFAULT_BAKEOFF_POOL: tuple[str, ...] = (
     "dsh",
     "kimicode",
@@ -958,22 +968,99 @@ def _controller_order_for_quotas(
     return CONTROLLERS
 
 
+def sanitize_transcript_text(
+    text: object,
+    *,
+    max_chars: int = MAX_DISCUSS_TURN_CHARS,
+) -> str:
+    """Normalize round-trip transcript text: expand tabs, keep ZWJ emoji (Cf), bound length."""
+    if not isinstance(text, str):
+        return ""
+    norm = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    out: list[str] = []
+    for ch in norm:
+        if ch == "\x00":
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cs") and ch != "\n":
+            continue
+        out.append(ch)
+    cleaned = "".join(out).strip()
+    if len(cleaned) > max_chars:
+        return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+    return cleaned
+
+
+def sanitize_draft_text(text: object, *, max_chars: int) -> str:
+    """Normalize text destined for protected task drafts (strip remaining C* chars except newline)."""
+    transcript = sanitize_transcript_text(text, max_chars=max_chars)
+    cleaned = "".join(
+        ch for ch in transcript if not (unicodedata.category(ch).startswith("C") and ch != "\n")
+    ).strip()
+    if len(cleaned) > max_chars:
+        return cleaned[: max(1, max_chars - 1)].rstrip()
+    return cleaned
+
+
+def _verify_pinned_executable(
+    controller: str,
+    cli_pins: Mapping[str, Mapping[str, Any]] | None,
+) -> tuple[Path | None, str]:
+    if not isinstance(cli_pins, Mapping):
+        return None, f"{controller}_cli_pin_missing"
+    pin = cli_pins.get(controller)
+    if not isinstance(pin, Mapping):
+        return None, f"{controller}_cli_pin_missing"
+    raw_path = str(pin.get("path") or "").strip()
+    raw_sha = str(pin.get("sha256") or "").strip().lower()
+    if not raw_path or not re.fullmatch(r"[0-9a-f]{64}", raw_sha):
+        return None, f"{controller}_cli_pin_invalid"
+    cand = Path(raw_path)
+    if not _is_safe_regular_file(cand):
+        return None, f"{controller}_cli_path_unsafe"
+    try:
+        actual = hashlib.sha256(cand.read_bytes()).hexdigest().lower()
+    except OSError:
+        return None, f"{controller}_cli_unreadable"
+    if actual != raw_sha:
+        return None, f"{controller}_cli_sha256_mismatch"
+    return cand, ""
+
+
 def _run_local_lead_cli(
     controller: str,
     prompt_text: str,
     *,
     timeout_sec: float = DEFAULT_DISCUSS_TIMEOUT_SEC,
+    deadline: float | None = None,
+    cli_pins: Mapping[str, Mapping[str, Any]] | None = None,
+    require_pin: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
-    exe = _discover_codex_exe() if controller == "codex" else _discover_agy_exe()
-    if exe is None:
-        return None, f"{controller}_cli_not_found"
+    if require_pin or cli_pins is not None:
+        exe, pin_err = _verify_pinned_executable(controller, cli_pins)
+        if exe is None:
+            return None, pin_err
+    else:
+        exe = _discover_codex_exe() if controller == "codex" else _discover_agy_exe()
+        if exe is None:
+            return None, f"{controller}_cli_not_found"
 
-    safe_prompt = str(prompt_text or "").replace("\x00", "")
+    effective_timeout = float(timeout_sec)
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return None, f"{controller}_cli_deadline_exceeded"
+        effective_timeout = min(effective_timeout, rem)
+
+    safe_prompt = sanitize_transcript_text(prompt_text, max_chars=24000)
+    if not safe_prompt:
+        return None, f"{controller}_empty_prompt"
     if safe_prompt.lstrip().startswith("-"):
         safe_prompt = "\n" + safe_prompt
 
     try:
         with tempfile.TemporaryDirectory(prefix="teamup-lead-ro-") as td:
+            td_path = Path(td)
             if controller == "codex":
                 cmd = [
                     str(exe),
@@ -1000,30 +1087,52 @@ def _run_local_lead_cli(
                     "--add-dir",
                     td,
                 ]
-            cp = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                cwd=td,
-                env=_scrub_cli_env(),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-            )
+            env = _scrub_cli_env()
+            if os.name == "nt":
+                from .headless_job import run_headless_process
+
+                res = run_headless_process(
+                    cmd,
+                    td_path,
+                    timeout=max(0.05, effective_timeout),
+                    output_limit=MAX_CLI_STDOUT_BYTES,
+                    env=env,
+                )
+                if res.status == "timeout":
+                    return None, f"{controller}_cli_timeout"
+                if res.status == "output_limit":
+                    return None, f"{controller}_cli_output_limit"
+                if res.status != "exited":
+                    return None, f"{controller}_cli_{res.status}"
+                returncode = int(res.exit_code)
+                stdout_raw = res.stdout.decode("utf-8", errors="replace")
+            else:
+                cp = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    cwd=td,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=effective_timeout,
+                )
+                returncode = int(cp.returncode)
+                stdout_raw = cp.stdout or ""
     except subprocess.TimeoutExpired:
         return None, f"{controller}_cli_timeout"
     except (OSError, ValueError) as exc:
         return None, f"{controller}_cli_error:{type(exc).__name__}"
 
-    if cp.returncode != 0:
-        return None, f"{controller}_cli_exit_{cp.returncode}"
-    stdout_text = (cp.stdout or "")[:262144].strip()
+    if returncode != 0:
+        return None, f"{controller}_cli_exit_{returncode}"
+    stdout_text = stdout_raw[:MAX_CLI_STDOUT_BYTES].strip()
     parsed = _extract_json_object(stdout_text)
     if parsed is not None:
         return parsed, ""
     if stdout_text and not stdout_text.startswith("{"):
-        return {"reply": stdout_text[:4000]}, ""
+        return {"reply": sanitize_transcript_text(stdout_text, max_chars=MAX_DISCUSS_TURN_CHARS)}, ""
     return None, f"{controller}_cli_unparseable_output"
 
 
@@ -1199,15 +1308,80 @@ def _validate_discuss_messages(messages: object) -> list[dict[str, str]]:
         content = turn.get("content")
         if role not in ("user", "assistant") or not isinstance(content, str):
             raise ValueError("invalid message turn role or content")
-        text = content.strip()
+        text = sanitize_transcript_text(content, max_chars=MAX_DISCUSS_TURN_CHARS)
         if not text:
             continue
         if role == "user":
             has_user = True
-        cleaned.append({"role": role, "content": text[:2400]})
+        cleaned.append({"role": role, "content": text})
     if not has_user:
         raise ValueError("at least one non-empty user message is required")
     return cleaned
+
+
+def _synthesize_discussion_brief(
+    cleaned_messages: list[dict[str, str]],
+    *,
+    model_conclusion: str = "",
+    model_constraints: Iterable[str] | None = None,
+) -> tuple[str, str]:
+    """Build bounded goal + chosen option definition + prior constraints across ALL turns."""
+    user_turns = [t["content"] for t in cleaned_messages if t["role"] == "user"]
+    assistant_turns = [t["content"] for t in cleaned_messages if t["role"] == "assistant"]
+    latest_user = user_turns[-1]
+
+    substantive_goal = ""
+    for msg in user_turns:
+        first_line = sanitize_draft_text(msg.splitlines()[0], max_chars=120)
+        if first_line and not _BARELY_CONFIRMED_RE.match(first_line):
+            substantive_goal = first_line
+            break
+    if not substantive_goal:
+        substantive_goal = sanitize_draft_text(latest_user, max_chars=80)
+
+    # Carry forward earlier user context / constraints + assistant definitions referenced by user selection.
+    prior_notes: list[str] = []
+    for msg in user_turns[:-1]:
+        s = sanitize_draft_text(re.sub(r"\s+", " ", msg), max_chars=260)
+        if s and s not in prior_notes:
+            prior_notes.append(s)
+
+    choice_tokens = re.findall(r"(?:方案\s*[A-Za-z0-9]+|option\s*[A-Za-z0-9]+)", latest_user, re.IGNORECASE)
+    selected_def = sanitize_draft_text(re.sub(r"\s+", " ", model_conclusion), max_chars=360) if model_conclusion else ""
+    if not selected_def and assistant_turns:
+        for asst in reversed(assistant_turns):
+            for line in asst.splitlines():
+                clean_l = sanitize_draft_text(re.sub(r"\s+", " ", line), max_chars=220)
+                if not clean_l:
+                    continue
+                if choice_tokens and any(tok.replace(" ", "").casefold() in clean_l.replace(" ", "").casefold() for tok in choice_tokens):
+                    selected_def = clean_l if not selected_def else f"{selected_def}；{clean_l}"
+            if selected_def:
+                selected_def = selected_def[:360]
+                break
+        if not selected_def:
+            selected_def = sanitize_draft_text(re.sub(r"\s+", " ", assistant_turns[-1]), max_chars=260)
+
+    explicit_constraints: list[str] = []
+    if model_constraints is not None:
+        for c in model_constraints:
+            sc = sanitize_draft_text(c, max_chars=180)
+            if sc and sc not in explicit_constraints:
+                explicit_constraints.append(sc)
+
+    parts = [f"目标：{substantive_goal}"]
+    if selected_def:
+        parts.append(f"已选方案：{selected_def}")
+    if explicit_constraints:
+        parts.append("硬约束：" + "；".join(explicit_constraints[:4]))
+    elif prior_notes:
+        parts.append("前文约束：" + "；".join(prior_notes[-2:]))
+    latest_clean = sanitize_draft_text(re.sub(r"\s+", " ", latest_user), max_chars=240)
+    if latest_clean and latest_clean != substantive_goal:
+        parts.append(f"确认：{latest_clean}")
+
+    brief = sanitize_draft_text(" | ".join(parts), max_chars=1200)
+    return substantive_goal[:60], brief
 
 
 def discuss_with_lead(
@@ -1218,6 +1392,9 @@ def discuss_with_lead(
     preferred_roles: Iterable[str] | None = None,
     local_discusser: Any = None,
     enable_local_cli: bool = False,
+    cli_pins: Mapping[str, Mapping[str, Any]] | None = None,
+    require_pin: bool = False,
+    deadline: float | None = None,
     timeout_sec: float = DEFAULT_DISCUSS_TIMEOUT_SEC,
     today: date | None = None,
 ) -> dict[str, Any]:
@@ -1245,7 +1422,7 @@ def discuss_with_lead(
         raise ValueError("invalid_preferred_role")
 
     rule_baseline = _rule_plan(
-        latest_user,
+        " ".join(t["content"] for t in cleaned_messages if t["role"] == "user")[-800:],
         {
             "target_roles": set(explicit_pref),
             "mentioned_roles": _detect_mentioned_roles(latest_user) - {"codex"},
@@ -1280,9 +1457,11 @@ def discuss_with_lead(
         f"Candidate worker roles: {', '.join(DEFAULT_BAKEOFF_POOL)}\n"
         "Conversation:\n"
         + "\n".join(transcript_lines)
-        + "\n\nReply in concise Chinese with ONLY valid JSON (no markdown fence):\n"
+        + "\n\nReply in concise Chinese (<=2200 chars) with ONLY valid JSON (no markdown fence):\n"
         '{"reply":"<concise helpful analysis & next-step choices>",'
         '"title":"<short title <=40 chars>",'
+        '"conclusion":"<concrete chosen option definition & scope when ready>",'
+        '"constraints":["<hard constraints to preserve in formal draft>"],'
         '"suggestedRoles":["dsh","kimicode"],'
         '"bakeoffSuggested":true,'
         '"readyToDispatch":true}'
@@ -1300,13 +1479,21 @@ def discuss_with_lead(
             and bool(raw["reply"].strip())
         )
 
+    effective_deadline = deadline if deadline is not None else (time.monotonic() + timeout_val)
+    hit_deadline = False
+
     if callable(local_discusser):
-        ok, raw, err = _call_with_timeout(local_discusser, latest_user, ctx, timeout_val)
+        rem = effective_deadline - time.monotonic()
+        if deadline is not None and rem <= 0.0:
+            raise TimeoutError("lead_timeout")
+        ok, raw, err = _call_with_timeout(local_discusser, latest_user, ctx, max(0.01, min(timeout_val, max(0.01, rem))))
         if ok and _valid_discuss(raw):
             raw_resp = dict(raw)
             source = "custom_discusser"
             controller_used = str(raw_resp.get("controllerUsed") or "custom")
         else:
+            if deadline is not None and err.startswith("timed out after"):
+                hit_deadline = True
             warnings.append(f"主控讨论器不可用（{err or 'invalid_output'}），已切换规则辅助。")
     elif isinstance(local_discusser, Mapping):
         candidates: list[tuple[str, Callable[..., Any]]] = []
@@ -1318,7 +1505,12 @@ def discuss_with_lead(
             if name not in controller_order and callable(fn):
                 candidates.append((str(name), fn))
         for name, fn in candidates:
-            ok, raw, err = _call_with_timeout(fn, latest_user, ctx, timeout_val)
+            rem = effective_deadline - time.monotonic()
+            if rem <= 0.0:
+                if deadline is not None:
+                    hit_deadline = True
+                break
+            ok, raw, err = _call_with_timeout(fn, latest_user, ctx, min(timeout_val, rem))
             if ok and raw is None:
                 continue
             if ok and _valid_discuss(raw):
@@ -1326,30 +1518,57 @@ def discuss_with_lead(
                 source = "custom_discusser"
                 controller_used = str(raw_resp.get("controllerUsed") or name)
                 break
+            if deadline is not None and err.startswith("timed out after"):
+                hit_deadline = True
             warnings.append(f"主控 {name} 不可用（{err or 'invalid_output'}），尝试下一端。")
     elif enable_local_cli:
-        deadline = time.monotonic() + timeout_val
         for idx, name in enumerate(controller_order):
-            remaining = deadline - time.monotonic()
+            remaining = effective_deadline - time.monotonic()
             if remaining <= 0.0:
+                if deadline is not None:
+                    hit_deadline = True
                 break
             rem_count = len(controller_order) - idx
             step_timeout = remaining if rem_count <= 1 else max(0.05, min(remaining, timeout_val / rem_count))
-            cli_out, cli_err = _run_local_lead_cli(name, cli_prompt, timeout_sec=step_timeout)
+            cli_out, cli_err = _run_local_lead_cli(
+                name,
+                cli_prompt,
+                timeout_sec=step_timeout,
+                deadline=effective_deadline,
+                cli_pins=cli_pins,
+                require_pin=require_pin,
+            )
             if _valid_discuss(cli_out):
                 raw_resp = cli_out
                 source = "local_cli"
                 controller_used = name
                 break
+            if deadline is not None and (cli_err.endswith("_cli_timeout") or cli_err.endswith("_cli_deadline_exceeded")):
+                hit_deadline = True
             warnings.append(f"主控 CLI {name} 不可用（{cli_err}），尝试回退。")
 
+    if raw_resp is None and deadline is not None and (hit_deadline or time.monotonic() >= effective_deadline):
+        raise TimeoutError("lead_timeout")
+
+    raw_conclusion = str(raw_resp.get("conclusion") or "").strip() if raw_resp else ""
+    raw_constraints = (
+        raw_resp.get("constraints")
+        if raw_resp and isinstance(raw_resp.get("constraints"), list)
+        else None
+    )
+    inferred_title, synthesized_brief = _synthesize_discussion_brief(
+        cleaned_messages,
+        model_conclusion=raw_conclusion,
+        model_constraints=raw_constraints,
+    )
+
     if raw_resp is not None:
-        reply_text = str(raw_resp["reply"]).strip()
+        reply_text = sanitize_transcript_text(raw_resp["reply"], max_chars=MAX_DISCUSS_TURN_CHARS)
         raw_title = raw_resp.get("title")
         clean_title = (
-            re.sub(r"\s+", " ", raw_title).strip()[:60]
+            sanitize_draft_text(raw_title, max_chars=60)
             if isinstance(raw_title, str) and raw_title.strip()
-            else _derive_title(latest_user)
+            else inferred_title
         )
         model_roles = _normalize_role_list(
             raw_resp.get("suggestedRoles")
@@ -1377,61 +1596,70 @@ def discuss_with_lead(
     else:
         source = "rules_fallback"
         controller_used = "rules"
-        clean_title = _derive_title(latest_user)
+        clean_title = inferred_title
         suggested_roles = list(baseline_roles)
-        scope_guess = _infer_scope(latest_user)
+        scope_guess = _infer_scope(synthesized_brief)
         role_quota_notes: list[str] = []
         for r in suggested_roles:
             healthy, q_reason = _assess_role_quota(r, projected)
             if not healthy:
                 role_quota_notes.append(f"{r}：{q_reason}")
         bakeoff_suggested = mode == "bakeoff" or len(suggested_roles) >= 2
-        ready_to_dispatch = True
+        unresolved = any(tok in latest_user for tok in _UNRESOLVED_DISCUSS_HINTS)
+        ready_to_dispatch = False if (mode == "discuss" and unresolved) else True
         if mode == "bakeoff":
-            reply_text = (
-                f"主题「{clean_title}」适合多端独立比稿，已锁定隔离写域（每人仅写入各自的提案文件，互不覆盖）。\n"
-                f"推荐参与端：{', '.join(suggested_roles)}。\n"
-                "建议下一步：调整上方参与成员标签后点击「发起比稿」，交回后点击顶部「比稿汇总」做对比决策。"
+            raw_reply = (
+                f"主题「{clean_title}」已汇总前文约束并适合多端独立比稿（每人仅写入各自提案文件，互不覆盖）。\n"
+                f"建议方案范围：{synthesized_brief}\n"
+                f"推荐参与端：{', '.join(suggested_roles)}。"
+            )
+        elif not ready_to_dispatch:
+            raw_reply = (
+                f"收到讨论进展「{clean_title}」（尚未定稿，暂不生成派工草案）。\n"
+                f"当前待收敛点：{synthesized_brief}\n"
+                "请补充确认目标、方案取舍或约束条件后，再点击发起比稿或派工。"
             )
         else:
-            reply_text = (
-                f"收到需求「{clean_title}」（当前归类：{scope_guess}，当前为规则辅助总结）。\n"
-                f"建议关注三点：1) 目标范围与验收标准；2) 是否需要多端独立出方案对比；3) 建议执行端：{', '.join(suggested_roles)}。\n"
-                "你可以继续补充约束，或直接点击下方「发起比稿」/「按此派工」。"
+            raw_reply = (
+                f"收到需求「{clean_title}」（当前归类：{scope_guess}，规则辅助总结）。\n"
+                f"汇总约束与方案：{synthesized_brief}\n"
+                f"建议执行端：{', '.join(suggested_roles)}。可继续补充约束，或直接「发起比稿」/「按此派工」。"
             )
         if role_quota_notes:
-            reply_text += "\n配额提醒：" + "；".join(role_quota_notes)
+            raw_reply += "\n配额提醒：" + "；".join(role_quota_notes)
+        reply_text = sanitize_transcript_text(raw_reply, max_chars=MAX_DISCUSS_TURN_CHARS)
 
-    bakeoff_draft = (
-        build_bakeoff_draft(
-            latest_user,
-            suggested_roles,
+    bakeoff_draft = None
+    dispatch_draft = None
+    if ready_to_dispatch:
+        if len(suggested_roles) >= 2:
+            bakeoff_draft = build_bakeoff_draft(
+                synthesized_brief,
+                suggested_roles,
+                quotas=quotas,
+                title=f"比稿：{clean_title}",
+                today=today,
+                allow_quota_switch=False,
+            )
+        dispatch_plan = plan_task_dispatch(
+            synthesized_brief,
             quotas=quotas,
-            title=f"比稿：{clean_title}",
+            target_roles=suggested_roles,
+            local_planner=lambda p, c: _rule_plan(p, {**c, "target_roles": set(suggested_roles)}),
             today=today,
-            allow_quota_switch=False,
         )
-        if len(suggested_roles) >= 2
-        else None
-    )
-
-    dispatch_plan = plan_task_dispatch(
-        latest_user,
-        quotas=quotas,
-        target_roles=suggested_roles,
-        local_planner=lambda p, c: _rule_plan(p, {**c, "target_roles": set(suggested_roles)}),
-        today=today,
-    )
-    clean_scope_topic = re.sub(r"[\r\n\t]+", " ", latest_user).strip()[:240]
-    dispatch_draft = {
-        "title": dispatch_plan["title"],
-        "scope": f"{dispatch_plan['scope']} · {clean_scope_topic}",
-        "plan": {
-            sub["role"]: sub["deliverable"]
-            for sub in dispatch_plan["subtasks"]
-            if sub.get("role") and sub.get("deliverable")
-        },
-    }
+        dispatch_draft = {
+            "title": sanitize_draft_text(clean_title or dispatch_plan["title"], max_chars=160),
+            "scope": sanitize_draft_text(
+                f"{dispatch_plan['scope']} | {synthesized_brief}",
+                max_chars=2400,
+            ),
+            "plan": {
+                sub["role"]: sanitize_draft_text(sub["deliverable"], max_chars=1200)
+                for sub in dispatch_plan["subtasks"]
+                if sub.get("role") and sub.get("deliverable")
+            },
+        }
 
     return {
         "reply": reply_text,
@@ -1452,6 +1680,7 @@ def _extract_diff_evidence(proposal: Mapping[str, Any]) -> dict[str, Any]:
     raw_files = proposal.get("files") if isinstance(proposal.get("files"), list) else []
     paths: list[str] = []
     headings: list[str] = []
+    key_points: list[str] = []
     added_lines = 0
     removed_lines = 0
     excerpt_parts: list[str] = []
@@ -1462,14 +1691,32 @@ def _extract_diff_evidence(proposal: Mapping[str, Any]) -> dict[str, Any]:
         p = str(item.get("path") or "").strip()
         if p:
             paths.append(p)
+        content_text = item.get("contentText")
         unified = item.get("unified") if isinstance(item.get("unified"), str) else item.get("diff")
-        if isinstance(unified, str) and unified:
+        if isinstance(content_text, str) and content_text.strip():
+            lines = content_text.splitlines()
+            added_lines += len(lines)
+            for line in lines:
+                body = line.strip()
+                if not body:
+                    continue
+                if body.startswith("#") and len(headings) < 6:
+                    headings.append(body[:80])
+                elif len(key_points) < 4:
+                    key_points.append(body.lstrip("-* ").strip()[:120])
+            if len("\n".join(excerpt_parts)) < 3600:
+                excerpt_parts.append(f"--- {p} ---\n{content_text[:2000]}")
+        elif isinstance(unified, str) and unified:
             for line in unified.splitlines():
                 if line.startswith("+") and not line.startswith("+++"):
                     added_lines += 1
                     body = line[1:].strip()
+                    if not body:
+                        continue
                     if body.startswith("#") and len(headings) < 6:
                         headings.append(body[:80])
+                    elif len(key_points) < 4:
+                        key_points.append(body.lstrip("-* ").strip()[:120])
                 elif line.startswith("-") and not line.startswith("---"):
                     removed_lines += 1
             if len("\n".join(excerpt_parts)) < 3600:
@@ -1485,16 +1732,21 @@ def _extract_diff_evidence(proposal: Mapping[str, Any]) -> dict[str, Any]:
                     stripped = new_text.strip()
                     if stripped.startswith("#") and len(headings) < 6:
                         headings.append(stripped[:80])
+                    elif stripped and len(key_points) < 4:
+                        key_points.append(stripped.lstrip("-* ").strip()[:120])
                 if isinstance(old_text, str) and old_text != new_text:
                     removed_lines += 1
 
     excerpt = "\n".join(excerpt_parts)[:4000]
+    has_content = bool(headings or key_points or excerpt.strip())
     return {
         "files": paths,
         "headings": headings,
+        "keyPoints": key_points,
         "addedLines": added_lines,
         "removedLines": removed_lines,
         "excerpt": excerpt,
+        "hasContent": has_content,
     }
 
 
@@ -1506,6 +1758,9 @@ def synthesize_bakeoff(
     quotas: Mapping[str, Any] | None = None,
     local_synthesizer: Any = None,
     enable_local_cli: bool = False,
+    cli_pins: Mapping[str, Mapping[str, Any]] | None = None,
+    require_pin: bool = False,
+    deadline: float | None = None,
     timeout_sec: float = DEFAULT_DISCUSS_TIMEOUT_SEC,
     today: date | None = None,
 ) -> dict[str, Any]:
@@ -1529,12 +1784,14 @@ def synthesize_bakeoff(
         if not isinstance(raw_role, str):
             continue
         role = raw_role.strip().lower()
-        if role not in ROLES or not isinstance(raw_prop, Mapping):
+        if role not in WORKER_ROLES or not isinstance(raw_prop, Mapping):
             continue
         ev = _extract_diff_evidence(raw_prop)
         receipts = raw_prop.get("receipts") if isinstance(raw_prop.get("receipts"), list) else []
-        returned = str(raw_prop.get("state") or "") == "handed-back" or any(
-            isinstance(r, Mapping) and r.get("kind") == "returned" for r in receipts
+        returned = (
+            raw_prop.get("returned") is True
+            or str(raw_prop.get("state") or "") == "handed-back"
+            or any(isinstance(r, Mapping) and r.get("kind") == "returned" for r in receipts)
         )
         proposals_clean[role] = {
             "role": role,
@@ -1544,9 +1801,11 @@ def synthesize_bakeoff(
             "receiptCount": len(receipts),
             "files": ev["files"],
             "headings": ev["headings"],
+            "keyPoints": ev["keyPoints"],
             "addedLines": ev["addedLines"],
             "removedLines": ev["removedLines"],
             "excerpt": ev["excerpt"],
+            "hasContent": bool(ev["hasContent"]),
         }
     if not proposals_clean:
         raise ValueError("no_bakeoff_proposals")
@@ -1555,11 +1814,11 @@ def synthesize_bakeoff(
     controller_order = _controller_order_for_quotas(projected)
     ctx: dict[str, Any] = {
         "task_ref": task_ref,
-        "prompt": prompt.strip() if isinstance(prompt, str) else "",
+        "prompt": sanitize_transcript_text(prompt, max_chars=800) if isinstance(prompt, str) else "",
         "proposals": proposals_clean,
         "quotas": projected,
     }
-    topic_text = prompt.strip() if isinstance(prompt, str) and prompt.strip() else f"比稿任务 {task_ref}"
+    topic_text = ctx["prompt"] or f"比稿任务 {task_ref}"
 
     digest_blocks = []
     for role, info in proposals_clean.items():
@@ -1577,7 +1836,7 @@ def synthesize_bakeoff(
         '{"summary":"<2-4 sentences overview>",'
         '"recommendation":"<factual recommendation & trade-off>",'
         '"recommendedRole":"<role or empty string>",'
-        '"comparison":[{"role":"dsh","files":["..."],"strengths":["..."],"risks":["..."]}]}'
+        '"comparison":[{"role":"dsh","strengths":["..."],"risks":["..."]}]}'
     )
 
     warnings: list[str] = []
@@ -1592,13 +1851,21 @@ def synthesize_bakeoff(
             and bool(raw["summary"].strip())
         )
 
+    effective_deadline = deadline if deadline is not None else (time.monotonic() + timeout_val)
+    hit_deadline = False
+
     if callable(local_synthesizer):
-        ok, raw, err = _call_with_timeout(local_synthesizer, topic_text, ctx, timeout_val)
+        rem = effective_deadline - time.monotonic()
+        if deadline is not None and rem <= 0.0:
+            raise TimeoutError("bakeoff_summary_timeout")
+        ok, raw, err = _call_with_timeout(local_synthesizer, topic_text, ctx, max(0.01, min(timeout_val, max(0.01, rem))))
         if ok and _valid_syn(raw):
             raw_syn = dict(raw)
             source = "custom_synthesizer"
             controller_used = str(raw_syn.get("controllerUsed") or "custom")
         else:
+            if deadline is not None and err.startswith("timed out after"):
+                hit_deadline = True
             warnings.append(f"比稿汇总器不可用（{err or 'invalid_output'}），已切换规则汇总。")
     elif isinstance(local_synthesizer, Mapping):
         candidates: list[tuple[str, Callable[..., Any]]] = []
@@ -1610,7 +1877,12 @@ def synthesize_bakeoff(
             if name not in controller_order and callable(fn):
                 candidates.append((str(name), fn))
         for name, fn in candidates:
-            ok, raw, err = _call_with_timeout(fn, topic_text, ctx, timeout_val)
+            rem = effective_deadline - time.monotonic()
+            if rem <= 0.0:
+                if deadline is not None:
+                    hit_deadline = True
+                break
+            ok, raw, err = _call_with_timeout(fn, topic_text, ctx, min(timeout_val, rem))
             if ok and raw is None:
                 continue
             if ok and _valid_syn(raw):
@@ -1618,16 +1890,26 @@ def synthesize_bakeoff(
                 source = "custom_synthesizer"
                 controller_used = str(raw_syn.get("controllerUsed") or name)
                 break
+            if deadline is not None and err.startswith("timed out after"):
+                hit_deadline = True
             warnings.append(f"汇总端 {name} 不可用（{err or 'invalid_output'}），尝试回退。")
     elif enable_local_cli:
-        deadline = time.monotonic() + timeout_val
         for idx, name in enumerate(controller_order):
-            remaining = deadline - time.monotonic()
+            remaining = effective_deadline - time.monotonic()
             if remaining <= 0.0:
+                if deadline is not None:
+                    hit_deadline = True
                 break
             rem_count = len(controller_order) - idx
             step_timeout = remaining if rem_count <= 1 else max(0.05, min(remaining, timeout_val / rem_count))
-            cli_out, cli_err = _run_local_lead_cli(name, cli_prompt, timeout_sec=step_timeout)
+            cli_out, cli_err = _run_local_lead_cli(
+                name,
+                cli_prompt,
+                timeout_sec=step_timeout,
+                deadline=effective_deadline,
+                cli_pins=cli_pins,
+                require_pin=require_pin,
+            )
             if _valid_syn(cli_out):
                 raw_syn = cli_out
                 source = "local_cli"
@@ -1638,10 +1920,16 @@ def synthesize_bakeoff(
                 source = "local_cli"
                 controller_used = name
                 break
+            if deadline is not None and (cli_err.endswith("_cli_timeout") or cli_err.endswith("_cli_deadline_exceeded")):
+                hit_deadline = True
             warnings.append(f"汇总 CLI {name} 不可用（{cli_err}），尝试回退。")
+
+    if raw_syn is None and deadline is not None and (hit_deadline or time.monotonic() >= effective_deadline):
+        raise TimeoutError("bakeoff_summary_timeout")
 
     fallback_rows: list[dict[str, Any]] = []
     scored: list[tuple[int, int, str]] = []
+    ready_with_content = 0
     for role, info in proposals_clean.items():
         strengths: list[str] = []
         risks: list[str] = []
@@ -1650,34 +1938,40 @@ def synthesize_bakeoff(
         else:
             risks.append(f"尚未完成交回（当前状态：{info['state'] or 'unknown'}）")
         if info["files"]:
-            strengths.append(f"产出文件 {len(info['files'])} 个（+{info['addedLines']}/-{info['removedLines']} 行）")
+            strengths.append(f"提案文件：{', '.join(info['files'])}（+{info['addedLines']}/-{info['removedLines']} 行）")
         else:
-            risks.append("暂未读取到代码/提案文件改动")
+            risks.append("暂未读取到可读提案内容")
         if info["headings"]:
             strengths.append("方案结构：" + " / ".join(info["headings"][:3]))
-        elif info["files"] and info["diffMode"] == "redacted":
-            risks.append("当前仅获取脱敏 Diff（密闭路径未展开全文）")
+        if info["keyPoints"]:
+            strengths.append("核心要点：" + "；".join(info["keyPoints"][:2]))
+        elif info["files"] and not info["hasContent"]:
+            risks.append("仅取得文件元数据或脱敏占位，未读到具体论证")
+        if info["returned"] and info["hasContent"]:
+            ready_with_content += 1
         fallback_rows.append(
             {
                 "role": role,
                 "returned": info["returned"],
                 "diffMode": info["diffMode"],
-                "files": info["files"],
-                "headings": info["headings"],
+                "files": list(info["files"]),
+                "headings": list(info["headings"]),
+                "keyPoints": list(info["keyPoints"]),
                 "strengths": strengths,
                 "risks": risks,
             }
         )
-        scored.append((1 if info["returned"] else 0, len(info["files"]) * 100 + info["addedLines"], role))
+        scored.append((1 if (info["returned"] and info["hasContent"]) else 0, info["addedLines"], role))
 
     scored.sort(reverse=True)
-    top_role = scored[0][2] if scored and (scored[0][0] > 0 or scored[0][1] > 0) else ""
-    ready_count = sum(1 for info in proposals_clean.values() if info["returned"] or info["files"])
+    comparable = ready_with_content >= 2
+    top_role = scored[0][2] if comparable and scored else ""
+    ready_count = sum(1 for info in proposals_clean.values() if info["returned"])
 
     def _clean_text_out(val: object, limit: int = 1200) -> str:
         if not isinstance(val, str):
             return ""
-        text = val.strip()[:limit]
+        text = sanitize_transcript_text(val, max_chars=limit)
         try:
             from . import readable_diff
             return readable_diff.redact(text)
@@ -1692,18 +1986,25 @@ def synthesize_bakeoff(
 
     if raw_syn is not None:
         summary_text = _clean_text_out(raw_syn["summary"], 2400)
-        raw_rec = raw_syn.get("recommendation")
-        recommendation_text = (
-            _clean_text_out(raw_rec, 1200)
-            if isinstance(raw_rec, str) and raw_rec.strip()
-            else (f"建议优先参考 {top_role} 的方案并人工拍板。" if top_role else "建议等待各端交回完整方案后拍板。")
-        )
-        raw_rec_role = raw_syn.get("recommendedRole")
-        recommended_role = (
-            raw_rec_role.strip().lower()
-            if isinstance(raw_rec_role, str) and raw_rec_role.strip().lower() in proposals_clean
-            else top_role
-        )
+        if comparable:
+            raw_rec = raw_syn.get("recommendation")
+            recommendation_text = (
+                _clean_text_out(raw_rec, 1200)
+                if isinstance(raw_rec, str) and raw_rec.strip()
+                else (f"建议优先参考 {top_role} 的方案并人工拍板。" if top_role else "请结合各端对比结果人工拍板。")
+            )
+            raw_rec_role = raw_syn.get("recommendedRole")
+            recommended_role = (
+                raw_rec_role.strip().lower()
+                if isinstance(raw_rec_role, str) and raw_rec_role.strip().lower() in proposals_clean
+                else top_role
+            )
+        else:
+            recommended_role = ""
+            recommendation_text = (
+                f"当前已有 {ready_with_content}/{len(proposals_clean)} 端交回可读比稿提案，"
+                "其余参与端仍在推进或尚无完整正文，暂不推荐胜者；待各端交回后再比较定稿。"
+            )
         raw_comp = raw_syn.get("comparison")
         if isinstance(raw_comp, list) and raw_comp:
             comp_by_role: dict[str, dict[str, Any]] = {}
@@ -1713,12 +2014,14 @@ def synthesize_bakeoff(
                 r = str(row.get("role") or "").strip().lower()
                 if r not in proposals_clean:
                     continue
+                # SECURITY: Always source file list strictly from sealed protected evidence, never model output.
                 comp_by_role[r] = {
                     "role": r,
                     "returned": proposals_clean[r]["returned"],
                     "diffMode": proposals_clean[r]["diffMode"],
-                    "files": _clean_list_out(row.get("files"), proposals_clean[r]["files"], limit=120, max_items=16),
-                    "headings": proposals_clean[r]["headings"],
+                    "files": list(proposals_clean[r]["files"]),
+                    "headings": list(proposals_clean[r]["headings"]),
+                    "keyPoints": list(proposals_clean[r]["keyPoints"]),
                     "strengths": _clean_list_out(row.get("strengths"), [], limit=240, max_items=6),
                     "risks": _clean_list_out(row.get("risks"), [], limit=240, max_items=6),
                 }
@@ -1732,18 +2035,21 @@ def synthesize_bakeoff(
         source = "rules_fallback"
         controller_used = "rules"
         summary_text = (
-            f"已完成任务 {task_ref} 的只读比稿汇总（参与端：{', '.join(proposals_clean.keys())}，"
-            f"已有实质产出/回执：{ready_count}/{len(proposals_clean)}）。"
+            f"已完成任务 {task_ref} 的只读比稿进展汇总（参与端：{', '.join(proposals_clean.keys())}，"
+            f"已交回：{ready_count}/{len(proposals_clean)}，可读提案：{ready_with_content}/{len(proposals_clean)}）。"
         )
-        if top_role:
+        if comparable and top_role:
             recommended_role = top_role
             recommendation_text = (
-                f"当前 {top_role} 已提供相对完整的产出证据（改动文件与回执较充分），可作为基准方案，"
-                "再结合其余参与端的补充思路人工定稿。"
+                f"已有 {ready_with_content} 端提交封存比稿提案，其中 {top_role} 论证较充分，"
+                "可结合上方各端结构与要点对比后由人工定稿。"
             )
         else:
             recommended_role = ""
-            recommendation_text = "各端尚无足够提案改动可供优劣裁定，建议待成员交回后再汇总。"
+            recommendation_text = (
+                f"当前已有 {ready_with_content}/{len(proposals_clean)} 端交回可读提案，"
+                "尚不足两份可对比方案，暂不推荐胜者；请等待成员交回后重新汇总。"
+            )
         comparison_rows = fallback_rows
 
     return {

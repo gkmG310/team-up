@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from trisession.headless_job import HeadlessProcessResult
 from trisession.lead_router import (
     _extract_json_object,
     _is_safe_regular_file,
@@ -17,6 +19,7 @@ from trisession.lead_router import (
     build_bakeoff_draft,
     discuss_with_lead,
     plan_task_dispatch,
+    sanitize_transcript_text,
     synthesize_bakeoff,
 )
 
@@ -494,13 +497,30 @@ class LeadRouterTests(unittest.TestCase):
                 "files": [],
             },
         }
-        fb = synthesize_bakeoff(snap, proposals, enable_local_cli=False)
-        self.assertEqual(fb["taskRef"], "TASK-CAFEBABE")
-        self.assertEqual(fb["source"], "rules_fallback")
-        self.assertEqual(fb["recommendedRole"], "dsh")
-        self.assertEqual(len(fb["comparison"]), 2)
-        dsh_row = next(r for r in fb["comparison"] if r["role"] == "dsh")
+        # Only 1 of 2 roles returned -> progress-only recommendation (recommendedRole MUST be "")
+        fb_partial = synthesize_bakeoff(snap, proposals, enable_local_cli=False)
+        self.assertEqual(fb_partial["taskRef"], "TASK-CAFEBABE")
+        self.assertEqual(fb_partial["source"], "rules_fallback")
+        self.assertEqual(fb_partial["recommendedRole"], "")
+        self.assertEqual(len(fb_partial["comparison"]), 2)
+        dsh_row = next(r for r in fb_partial["comparison"] if r["role"] == "dsh")
         self.assertIn("# 方案 A：状态机分层", dsh_row["headings"])
+
+        # Add 2nd returned readable proposal -> comparison completes & winner selection active
+        proposals["kimicode"] = {
+            "state": "handed-back",
+            "receipts": [{"kind": "returned", "publicRef": "RCP-2"}],
+            "diffMode": "readable",
+            "files": [
+                {
+                    "path": "docs/proposals/bakeoff-11223344-kimicode.md",
+                    "contentText": "# 方案 B：单层直连\n减少抽象层",
+                }
+            ],
+        }
+        fb = synthesize_bakeoff(snap, proposals, enable_local_cli=False)
+        self.assertIn(fb["recommendedRole"], {"dsh", "kimicode"})
+        self.assertNotEqual(fb["recommendedRole"], "")
 
         custom = synthesize_bakeoff(
             snap,
@@ -510,14 +530,22 @@ class LeadRouterTests(unittest.TestCase):
                 "recommendation": "建议采用 dsh 的状态机分层方案。",
                 "recommendedRole": "dsh",
                 "comparison": [
-                    {"role": "dsh", "strengths": ["结构完整"], "risks": ["需补单测"]},
-                    {"role": "kimicode", "strengths": [], "risks": ["尚未交回"]},
+                    {
+                        "role": "dsh",
+                        "files": ["model/invented-file.md"],
+                        "strengths": ["结构完整"],
+                        "risks": ["需补单测"],
+                    },
+                    {"role": "kimicode", "strengths": ["快速落地"], "risks": ["扩展性弱"]},
                 ],
             },
         )
         self.assertEqual(custom["source"], "custom_synthesizer")
         self.assertEqual(custom["recommendedRole"], "dsh")
         self.assertIn("dsh", custom["recommendation"])
+        # Security: model output MUST NOT overwrite comparison[*].files
+        custom_dsh = next(r for r in custom["comparison"] if r["role"] == "dsh")
+        self.assertEqual(custom_dsh["files"], ["docs/proposals/bakeoff-11223344-dsh.md"])
 
     def test_adversarial_security_and_boundary_invariants(self) -> None:
         # 1. Deeply nested JSON never raises RecursionError
@@ -539,18 +567,45 @@ class LeadRouterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             fake_exe = Path(td) / "codex.exe"
             fake_exe.write_bytes(b"MZ")
-            with patch.dict(os.environ, {"TEAMUP_LEAD_CODEX_EXE": str(fake_exe)}), patch(
-                "trisession.lead_router.subprocess.run",
-                return_value=subprocess.CompletedProcess(
-                    args=["codex.exe"],
-                    returncode=2,
-                    stdout='{"reply":"auth failed"}',
-                    stderr="",
-                ),
-            ):
-                parsed, err = _run_local_lead_cli("codex", "-h")
-                self.assertIsNone(parsed)
-                self.assertEqual(err, "codex_cli_exit_2")
+            if os.name == "nt":
+                with patch.dict(os.environ, {"TEAMUP_LEAD_CODEX_EXE": str(fake_exe)}), patch(
+                    "trisession.headless_job.run_headless_process",
+                    return_value=HeadlessProcessResult(
+                        "exited",
+                        2,
+                        b'{"reply":"auth failed"}',
+                        b"",
+                    ),
+                ):
+                    parsed, err = _run_local_lead_cli("codex", "-h")
+                    self.assertIsNone(parsed)
+                    self.assertEqual(err, "codex_cli_exit_2")
+            else:
+                with patch.dict(os.environ, {"TEAMUP_LEAD_CODEX_EXE": str(fake_exe)}), patch(
+                    "trisession.lead_router.subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        args=["codex.exe"],
+                        returncode=2,
+                        stdout='{"reply":"auth failed"}',
+                        stderr="",
+                    ),
+                ):
+                    parsed, err = _run_local_lead_cli("codex", "-h")
+                    self.assertIsNone(parsed)
+                    self.assertEqual(err, "codex_cli_exit_2")
+
+            # 3b. Pinned SHA verification blocks tampered/unpinned executables (Blocker 4)
+            bad_pin = {"codex": {"path": str(fake_exe), "sha256": "0" * 64}}
+            parsed_pin, err_pin = _run_local_lead_cli(
+                "codex", "hi", cli_pins=bad_pin, require_pin=True,
+            )
+            self.assertIsNone(parsed_pin)
+            self.assertEqual(err_pin, "codex_cli_sha256_mismatch")
+            parsed_missing, err_missing = _run_local_lead_cli(
+                "codex", "hi", cli_pins={}, require_pin=True,
+            )
+            self.assertIsNone(parsed_missing)
+            self.assertEqual(err_missing, "codex_cli_pin_missing")
 
         # 4. Bake-off rejects/excludes codex even when backend peer pool exhausted
         with self.assertRaises(ValueError):
@@ -586,6 +641,46 @@ class LeadRouterTests(unittest.TestCase):
         self.assertEqual(dsh_row["files"], ["docs/proposals/bakeoff-11223344-dsh.md"])
         self.assertEqual(dsh_row["strengths"], [])
         self.assertEqual(dsh_row["risks"], ["ok"])
+
+    def test_phase11_1_multiturn_carryforward_ready_gate_and_transcript_parity(self) -> None:
+        # Blocker 1: unresolved -> drafts remain None & readyToDispatch=False
+        unresolved = discuss_with_lead(
+            [{"role": "user", "content": "重构缓存和路由，具体方案还没定，先聊聊"}],
+            mode="discuss",
+            enable_local_cli=False,
+        )
+        self.assertFalse(unresolved["readyToDispatch"])
+        self.assertIsNone(unresolved["bakeoffDraft"])
+        self.assertIsNone(unresolved["dispatchDraft"])
+
+        # Blocker 1: Multi-turn carry-forward preserves option B definition & prior constraints in BOTH drafts
+        turns = [
+            {"role": "user", "content": "优化状态机，要求零外网依赖且保留 High IL 审批边界"},
+            {
+                "role": "assistant",
+                "content": "方案 A：全量内存重算\n方案 B：WAL 增量索引 + 只读快照校验",
+            },
+            {"role": "user", "content": "按方案 B"},
+        ]
+        confirmed = discuss_with_lead(
+            turns,
+            mode="discuss",
+            preferred_roles=["dsh", "opencode"],
+            enable_local_cli=False,
+        )
+        self.assertTrue(confirmed["readyToDispatch"])
+        self.assertIn("WAL", confirmed["bakeoffDraft"]["scope"])
+        self.assertIn("High IL", confirmed["bakeoffDraft"]["scope"])
+        self.assertIn("WAL", confirmed["dispatchDraft"]["scope"])
+        self.assertIn("High IL", confirmed["dispatchDraft"]["scope"])
+
+        # Blocker 5: tabs -> 4 spaces, ZWJ emoji preserved, bounded <= 2400 chars
+        noisy = "第一行\t缩进\t" + ("字" * 2600) + "👨‍💻"
+        norm = sanitize_transcript_text(noisy)
+        self.assertLessEqual(len(norm), 2400)
+        self.assertNotIn("\t", norm)
+        emoji_norm = sanitize_transcript_text("缩进:\t开发 👨‍💻 完成")
+        self.assertEqual(emoji_norm, "缩进:    开发 👨‍💻 完成")
 
 
 if __name__ == "__main__":

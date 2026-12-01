@@ -787,6 +787,12 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
         if production:
             _add_production_status(public, {}, runner_states, awaiting_approval, quota)
         return public
+    from .bakeoff_projection import detect_bound_bakeoff
+
+    with service.store.connect() as conn:
+        bound_bakeoff = detect_bound_bakeoff(service, conn, snapshot["scenarioId"])
+    if bound_bakeoff is not None:
+        task["bakeoff"] = bound_bakeoff
     roles = {agent["id"] for agent in agents}
     if (len(agents) != len(roles) or not roles <= SHARED_ROLE_NAMES.keys() or "codex" not in roles
             or len(roles) < 2 or (not production and roles != SHARED_ROLE_NAMES.keys())):
