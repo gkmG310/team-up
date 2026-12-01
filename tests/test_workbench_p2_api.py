@@ -2672,7 +2672,12 @@ function findAll(el, pred, acc = []) {
             port,
             "POST",
             "/api/lead/discuss",
-            body={"project_id": "proj-default", "task_id": "TASK-AABB1234", "prompt": "保持 High IL 边界"},
+            body={
+                "project_id": "proj-default",
+                "task_id": "TASK-AABB1234",
+                "discussion_id": "disc-p12-1",
+                "prompt": "保持 High IL 边界",
+            },
             headers=headers,
         )
         self.assertEqual(st1, 200)
@@ -2684,6 +2689,7 @@ function findAll(el, pred, acc = []) {
             body={
                 "project_id": "proj-default",
                 "task_id": "TASK-AABB1234",
+                "discussion_id": "disc-p12-1",
                 "messages": [
                     {"role": "user", "content": "保持 High IL 边界"},
                     {"role": "assistant", "content": d1["reply"]},
@@ -2699,7 +2705,8 @@ function findAll(el, pred, acc = []) {
 
         with closing(sqlite3.connect(db_path)) as conn:
             summary = usage_telemetry.analyze_breakpoints(conn, window_hours=24)
-            self.assertEqual(summary["kpis"]["discussCount"], 2)
+            self.assertEqual(summary["kpis"]["discussCount"], 1)
+            self.assertEqual(summary["kpis"]["discussTurnCount"], 2)
 
         # Node VM check for #workbench-analytics-drawer, copy report, and trackUiEvent
         node = shutil.which("node")
@@ -2773,6 +2780,7 @@ getEl('analytics-window-select').value = '168';
 
 const postedTelemetry = [];
 let copiedMarkdown = '';
+let summaryMode = 'populated';
 
 const fakeFetch = async (url, opts = {}) => {
   const path = String(url);
@@ -2784,6 +2792,23 @@ const fakeFetch = async (url, opts = {}) => {
     return {
       ok: true, status: 200,
       async json() {
+        if (summaryMode === 'empty_verify') {
+          return {
+            ok: true,
+            summary: {
+              windowHours: 168,
+              kpis: {
+                dispatchConversionRate: null, draftProposeCount: 0, discussCount: 0,
+                verifyPassRate: null, verifyTotalCount: 0, verifyFailedCount: 0,
+                prefixStabilityRate: null, sessionReuseRate: null,
+                totalSnapshots: 0, leadLatencyP50Ms: 0, leadLatencyP95Ms: 0, leadTimeoutCount: 0,
+              },
+              funnel: [],
+              breakpoints: [],
+              hostReliability: [],
+            },
+          };
+        }
         return {
           ok: true,
           summary: {
@@ -2882,6 +2907,14 @@ function dumpText(n) {
 
   assert(postedTelemetry.some((e) => e.category === 'ui' && e.action === 'mode_switch' && e.meta?.toMode === 'discuss'));
   assert(postedTelemetry.some((e) => e.category === 'ui' && e.action === 'drawer_open' && e.meta?.drawer === 'analytics'));
+
+  // 4. Null telemetry rates render 暂无样本 honestly (not 100%)
+  summaryMode = 'empty_verify';
+  getEl('analytics-refresh-btn').click();
+  await new Promise((r) => setTimeout(r, 40));
+  const emptyRendered = dumpText(getEl('analytics-content'));
+  assert(emptyRendered.includes('暂无样本'), 'Null verify/conversion rates MUST render 暂无样本');
+
   console.log('PHASE12_ANALYTICS_VM_OK');
 })().catch((err) => { console.error(err); process.exit(1); });
 """
@@ -2891,6 +2924,304 @@ function dumpText(n) {
         )
         self.assertEqual(proc.returncode, 0, msg=f"Phase 12 VM test failed:\n{proc.stderr}\n{proc.stdout}")
         self.assertIn("PHASE12_ANALYTICS_VM_OK", proc.stdout)
+
+    def test_phase12_pinned_cli_resolution_capabilities_and_turn1_anchor_draft_dedup_vm(self) -> None:
+        from contextlib import closing
+        import hashlib
+        import shutil
+        import sqlite3
+        from trisession import usage_telemetry
+
+        with tempfile.TemporaryDirectory() as cfg_tmp:
+            cfg_dir = Path(cfg_tmp)
+            fake_exe = cfg_dir / "codex.exe"
+            fake_exe.write_text("stub", encoding="utf-8")
+            fake_sha = hashlib.sha256(fake_exe.read_bytes()).hexdigest()
+
+            # Invalid pin schema (missing path / 64-hex sha256) MUST NOT report pinnedCliReady=True
+            (cfg_dir / "lead-cli-pins.json").write_text(
+                json.dumps({"codex": {"executable": str(fake_exe)}}),
+                encoding="utf-8",
+            )
+            with patch("trisession.admin_auth.verify_protected_path", return_value=True):
+                srv_bad, orig_bad, _c_bad, _db_bad = self._start_server(
+                    shared_config_dir=cfg_dir,
+                    enable_local_lead_cli=True,
+                )
+                st_b, raw_b, _ = self._req(srv_bad.server_port, "GET", "/api/ops/status", headers={"Origin": orig_bad})
+                self.assertEqual(st_b, 200)
+                self.assertFalse(json.loads(raw_b)["capabilities"]["leadDiscuss"]["pinnedCliReady"])
+
+            # Valid schema under public/headless-runner.json or public/lead-cli-pins.json activates pinnedCliReady=True
+            (cfg_dir / "lead-cli-pins.json").unlink()
+            (cfg_dir / "headless-runner.json").write_text(
+                json.dumps({"roles": ["codex"], "cli": {"codex": {"path": str(fake_exe), "sha256": fake_sha}}}),
+                encoding="utf-8",
+            )
+            with patch("trisession.admin_auth.verify_protected_path", return_value=True):
+                hb_snapshot = {
+                    "contractVersion": "2.2.0",
+                    "projectId": "proj-default",
+                    "task": {"id": "TASK-HB112233", "title": "Branch Handback Not Accepted Yet"},
+                    "agents": [
+                        {"id": "codex", "activity": {"state": "executing"}},
+                        {"id": "dsh", "activity": {"state": "handed-back"}, "assignment": {"currentAttemptId": "ATT-1"}},
+                    ],
+                }
+                server, origin, _call, db_path = self._start_server(
+                    snapshot=hb_snapshot,
+                    shared_config_dir=cfg_dir,
+                    enable_local_lead_cli=True,
+                )
+                port = server.server_port
+                st, raw, _ = self._req(port, "GET", "/api/ops/status", headers={"Origin": origin})
+                self.assertEqual(st, 200)
+                caps = json.loads(raw)["capabilities"]
+                self.assertTrue(caps["leadDiscuss"]["localCliEnabled"])
+                self.assertTrue(caps["leadDiscuss"]["pinnedCliReady"])
+                self.assertEqual(caps["declarativeVerifyHooks"]["scope"], "headless_cli_only")
+                self.assertEqual(caps["declarativeVerifyHooks"]["nativeTrack"], "legacy_hooks_only")
+                self.assertTrue(caps["workerSessionReuse"]["withinLeaseRework"])
+                self.assertEqual(caps["workerSessionReuse"]["contextResetThreshold"], 0.70)
+                # Poll /api/events and confirm handed-back worker state did NOT emit premature task_completed
+                self._req(port, "GET", "/api/events", headers={"Origin": origin})
+                with closing(sqlite3.connect(db_path)) as conn:
+                    k = usage_telemetry.analyze_breakpoints(conn, window_hours=24)["kpis"]
+                    self.assertEqual(k["completedTaskCount"], 0)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable")
+        wb_js = Path(__file__).resolve().parents[1] / "window" / "kimi_vendor" / "workbench.js"
+        vm_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const wbCode = fs.readFileSync(process.argv[1], 'utf8');
+
+class FakeNode {
+  constructor(tag, id = '') {
+    this.tagName = String(tag).toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.listeners = {};
+    this.dataset = {};
+    this.className = '';
+    this.style = { setProperty() {} };
+    this.classList = {
+      _set: new Set(),
+      add: (...a) => a.forEach((x) => this.classList._set.add(x)),
+      remove: (...a) => a.forEach((x) => this.classList._set.delete(x)),
+      toggle: (x, f) => (f === undefined ? (this.classList._set.has(x) ? this.classList._set.delete(x) : this.classList._set.add(x)) : (f ? this.classList._set.add(x) : this.classList._set.delete(x))),
+      contains: (x) => this.classList._set.has(x),
+    };
+    this.hidden = false;
+    this.disabled = false;
+    this.textContent = '';
+    this.value = '';
+    this.options = [];
+  }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  removeEventListener() {}
+  append(...items) { for (const x of items) if (x && typeof x === 'object') this.children.push(x); }
+  prepend(...items) { for (const x of items.reverse()) if (x && typeof x === 'object') this.children.unshift(x); }
+  replaceChildren(...items) { this.children = []; this.append(...items); }
+  setAttribute() {}
+  getAttribute() { return null; }
+  removeAttribute() {}
+  focus() {}
+  blur() {}
+  remove() {}
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 20 }; }
+  click() { for (const fn of (this.listeners.click || [])) fn({ target: this, preventDefault() {} }); }
+  closest() { return null; }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+}
+
+const byId = new Map();
+function getEl(id) {
+  if (!byId.has(id)) byId.set(id, new FakeNode('div', id));
+  return byId.get(id);
+}
+['teamup-workbench', 'todos-split', 'teamup-draft', 'composer-send', 'draft-new-copy',
+ 'draft-status', 'draft-preview', 'draft-message', 'draft-history', 'workbench-stream',
+ 'workbench-filter-bar', 'teamup-task-view', 'chat-task-title', 'chat-project-tag',
+ 'chat-bakeoff-btn', 'chat-diff-btn', 'composer-mode', 'kanban-col-backlog',
+ 'kanban-col-executing', 'kanban-col-review', 'kanban-count-backlog', 'kanban-count-executing',
+ 'kanban-count-review', 'teamup-sessions', 'project-tree', 'new-task-btn', 'new-project-btn'].forEach(getEl);
+getEl('approval-modal').hidden = true;
+getEl('project-modal').hidden = true;
+
+const discussPayloads = [];
+const proposeCalls = [];
+const fakeFetch = async (url, opts = {}) => {
+  const path = String(url);
+  if (path === '/api/lead/discuss') {
+    const body = JSON.parse(opts.body);
+    discussPayloads.push(body);
+    return {
+      ok: true, status: 200,
+      async json() {
+        return {
+          ok: true,
+          event: { id: 'ev-' + discussPayloads.length },
+          discussion: {
+            reply: '第 ' + discussPayloads.length + ' 轮回应',
+            title: 'Turn1锚定与草案复用测试',
+            suggestedRoles: ['dsh', 'opencode'],
+            bakeoffSuggested: true,
+            readyToDispatch: true,
+            bakeoffDraft: {
+              title: '原始比稿草案',
+              scope: '原始比稿范围',
+              participants: ['dsh', 'opencode'],
+              proposalPaths: { dsh: 'docs/proposals/bakeoff-aabbccdd-dsh.md', opencode: 'docs/proposals/bakeoff-aabbccdd-opencode.md' },
+              plan: { codex: '汇总', dsh: '方案1', opencode: '方案2' },
+            },
+            dispatchDraft: {
+              title: '派工草案X',
+              scope: '派工原始范围',
+              plan: { codex: '汇总', dsh: '执行1' },
+            },
+          },
+        };
+      },
+    };
+  }
+  if (path === '/api/drafts/propose') {
+    const body = JSON.parse(opts.body);
+    proposeCalls.push(body);
+    return { ok: true, status: 202, async json() { return { ok: true, requestId: body.request_id, state: 'pending' }; } };
+  }
+  if (path.startsWith('/api/drafts/status')) {
+    const reqId = decodeURIComponent(path.split('request_id=')[1] || '');
+    return { ok: true, status: 200, async json() { return { ok: true, requestId: reqId, state: 'pending' }; } };
+  }
+  if (path === '/api/telemetry/event') return { ok: true, status: 202, async json() { return { ok: true, id: 1 }; } };
+  if (path.startsWith('/api/events')) return { ok: true, status: 200, async json() { return { ok: true, events: [], cursor: 0, latestSeq: 0 }; } };
+  if (path === '/api/projects') return { ok: true, status: 200, async json() { return { ok: true, projects: [] }; } };
+  return { ok: false, status: 404, async json() { return {}; } };
+};
+
+const sandbox = {
+  console, Math, Date, JSON, Set, Map, WeakMap, Array, Object, String, Number, Boolean,
+  TextEncoder, AbortSignal: { timeout: () => undefined },
+  Event: class Event { constructor(t) { this.type = t; } },
+  crypto: { randomUUID: (() => { let i = 0; return () => '00000000-0000-4000-8000-' + String(++i).padStart(12, '0'); })() },
+  fetch: fakeFetch,
+  EventSource: undefined,
+  document: {
+    body: new FakeNode('body'),
+    head: new FakeNode('head'),
+    getElementById: getEl,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (t) => new FakeNode(t),
+    createElementNS: (_ns, t) => new FakeNode(t),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt) }),
+    addEventListener() {},
+  },
+  window: {
+    innerWidth: 1440,
+    SANYUAN_WINDOW_META: { online: true, stale: false },
+    SANYUAN_SAMPLE: { contractVersion: '2.2.0', projectId: 'proj-default', task: { id: 'TASK-P12', title: 'Live' }, agents: [] },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    matchMedia: () => ({ matches: true }),
+    setTimeout,
+    clearTimeout,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    requestAnimationFrame: (fn) => fn(),
+  },
+};
+sandbox.document.defaultView = sandbox.window;
+vm.runInNewContext(wbCode, sandbox);
+
+function findAll(el, pred, acc = []) {
+  if (!el || typeof el !== 'object') return acc;
+  if (pred(el)) acc.push(el);
+  for (const ch of (el.children || [])) findAll(ch, pred, acc);
+  return acc;
+}
+function dumpText(n) {
+  if (!n) return '';
+  let s = n.textContent || '';
+  for (const ch of (n.children || [])) s += ' ' + dumpText(ch);
+  return s;
+}
+
+(async () => {
+  // 1. Send 8 discuss turns -> Turn 1 stays at messages[0], discussion_id stays identical
+  getEl('new-task-btn').click();
+  getEl('composer-mode').value = 'discuss';
+  for (let i = 1; i <= 8; i += 1) {
+    getEl('draft-message').value = i === 1 ? 'TURN1_HARD_CONSTRAINT: 禁止修改共享锁' : ('后续追问轮次 ' + i);
+    await getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.strictEqual(discussPayloads.length, 8);
+  const discId = discussPayloads[0].discussion_id;
+  assert(typeof discId === 'string' && discId.length > 0, 'discussion_id must be generated');
+  for (const p of discussPayloads) {
+    assert.strictEqual(p.discussion_id, discId, 'discussion_id must stay stable across turns');
+    assert.strictEqual(p.messages[0].content, 'TURN1_HARD_CONSTRAINT: 禁止修改共享锁', 'Turn 1 must stay anchored at messages[0]');
+  }
+
+  // Remember the discussion sidebar nav item
+  const discNav = findAll(getEl('project-tree'), (n) => String(n.className || '').includes('task-nav-item') && String(n.className || '').includes('is-active'))[0];
+
+  // 2. Toggle role pill (add Antigravity, toggle OpenCode twice) -> launch bakeoff -> scope MUST stay '原始比稿范围'
+  const agPill = findAll(getEl('draft-history'), (n) => n.textContent === 'Antigravity').pop();
+  assert(agPill, 'Antigravity role pill present');
+  agPill.click();
+  await new Promise((r) => setTimeout(r, 15));
+  const boBtn = findAll(getEl('draft-history'), (n) => n.textContent === '发起比稿').pop();
+  boBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(proposeCalls.length, 1);
+  assert(proposeCalls[0].scope.startsWith('原始比稿范围'), 'Toggling roles must preserve original bakeoffDraft.scope');
+
+  // 3. Return to discussion -> send Turn 9 (proving source draftTurns intact!) -> launch dispatch once -> return & click Turn 9 dispatch again -> MUST reuse child card without duplicate propose
+  discNav.click();
+  await new Promise((r) => setTimeout(r, 20));
+  getEl('draft-message').value = '第9轮继续讨论';
+  await getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(discussPayloads.length, 9);
+  assert.strictEqual(discussPayloads[8].messages[0].content, 'TURN1_HARD_CONSTRAINT: 禁止修改共享锁');
+
+  const dispBtn1 = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工').pop();
+  dispBtn1.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(proposeCalls.length, 2);
+
+  discNav.click();
+  await new Promise((r) => setTimeout(r, 20));
+  const dispBtn2 = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工').pop();
+  dispBtn2.click();
+  await new Promise((r) => setTimeout(r, 40));
+  // Deduplicated reuse of the existing dispatch child card -> proposeCalls remains 2!
+  assert.strictEqual(proposeCalls.length, 2, 'Duplicate launch of same dispatch draft must reuse existing child card');
+
+  // 4. Clicking #draft-new-copy on the active child card forces a distinct request_id
+  getEl('draft-new-copy').click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(proposeCalls.length, 3, 'forceNew via #draft-new-copy must issue a new propose');
+  assert.notStrictEqual(proposeCalls[2].request_id, proposeCalls[1].request_id);
+
+  console.log('PHASE12_ANCHOR_DEDUP_VM_OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run(
+            [node, "-e", vm_script, str(wb_js)],
+            capture_output=True, text=True, encoding="utf-8", timeout=20, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Phase 12 Anchor/Dedup VM test failed:\n{proc.stderr}\n{proc.stdout}")
+        self.assertIn("PHASE12_ANCHOR_DEDUP_VM_OK", proc.stdout)
+
 
 
 if __name__ == "__main__":

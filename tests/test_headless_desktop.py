@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
@@ -479,25 +480,41 @@ class HeadlessDesktopTests(unittest.TestCase):
                 bad_cmd = desktop.command("antigravity", ag_cli, worktree, {**base_run, "resumeSessionId": unsafe_sid, "resumeTaskId": "TASK-P12"})
                 self.assertNotIn("--conversation", bad_cmd)
 
-            # run_job session_cache reuse + verify_hooks pass/fail integration
+            # run_job executes lease verifyMaterial ZERO staging.git reads + supports within-lease multi-turn rework
             session_cache = {}
+            verify_mat = {
+                "configSha256": "1" * 64,
+                "minRequired": 1,
+                "checks": [{"name": "c1", "command": ["python", "-V"], "timeoutSec": 5.0, "required": True}],
+            }
+            mat_run = {**base_run, "verifyMaterial": verify_mat, "maxReworkTurns": 3, "remainingSeconds": 300.0}
             ag_out = json.dumps({"status": "SUCCESS", "conversation_id": "ag-s-new"}).encode("utf-8")
+            # Simulate production staging.git ACL denial by ensuring run_frozen_verify_hooks is NEVER called!
             with patch.object(Path, "home", return_value=root), \
+                 patch.object(desktop.verify_hooks, "run_frozen_verify_hooks", side_effect=AssertionError("staging.git ACL denied")), \
                  patch.object(desktop, "run_headless_process", return_value=HeadlessProcessResult("exited", 0, ag_out, b"")) as proc_spy, \
-                 patch.object(desktop.verify_hooks, "run_frozen_verify_hooks", return_value={"configured": True, "ok": True, "passed": True, "blockedHandback": False, "reasonCode": "", "configSha256": "1" * 64, "passedCount": 2}):
-                r1 = desktop.run_job("antigravity", ag_pin, root, base_run, threading.Event(), session_cache=session_cache)
+                 patch.object(
+                     desktop.verify_hooks,
+                     "run_lease_verify_hooks",
+                     return_value={
+                         "configured": True, "ok": True, "passed": True, "blockedHandback": False,
+                         "reasonCode": "", "configSha256": "1" * 64, "passedCount": 2, "requiredPassedCount": 1, "failedSummary": "",
+                     },
+                 ):
+                # Even without verifyMaterial (base without checks), zero staging.git read happens
+                r_nomat = desktop.run_job("antigravity", ag_pin, root, base_run, threading.Event(), session_cache=session_cache)
+                self.assertEqual(r_nomat["outcome"], "completed")
+                self.assertNotIn("verifyConfigSha256", r_nomat)
+
+                # With verifyMaterial: passes & attaches 5-tuple attestation
+                r1 = desktop.run_job("antigravity", ag_pin, root, mat_run, threading.Event(), session_cache=session_cache)
                 self.assertEqual(r1["outcome"], "completed")
                 self.assertEqual(r1["verifyConfigSha256"], "1" * 64)
                 self.assertEqual(r1["verifyPassedCount"], 2)
-                self.assertEqual(session_cache["antigravity"], {"taskId": "TASK-P12", "sessionId": "ag-s-new", "turns": 1})
-
-                # Turn 2 on same task injects --conversation ag-s-new
-                r2 = desktop.run_job("antigravity", ag_pin, root, base_run, threading.Event(), session_cache=session_cache)
-                self.assertEqual(r2["outcome"], "completed")
-                argv2 = proc_spy.call_args_list[1].args[0]
-                self.assertIn("--conversation", argv2)
-                self.assertEqual(argv2[argv2.index("--conversation") + 1], "ag-s-new")
-                self.assertEqual(session_cache["antigravity"]["turns"], 2)
+                self.assertEqual(r1["verifyRequiredPassed"], 1)
+                self.assertEqual(r1["verifyRunId"], base_run["id"])
+                self.assertTrue(re.fullmatch(r"[a-f0-9]{64}", r1["verifyWorktreeSha256"]))
+                self.assertEqual(session_cache["antigravity"], {"taskId": "TASK-P12", "sessionId": "ag-s-new", "turns": 2})
 
                 # Different task clears prior session_cache entry and does NOT inject --conversation
                 other_task_run = {**base_run, "taskId": "TASK-OTHER"}
@@ -505,12 +522,49 @@ class HeadlessDesktopTests(unittest.TestCase):
                 argv3 = proc_spy.call_args_list[2].args[0]
                 self.assertNotIn("--conversation", argv3)
 
-                # Reaching SESSION_REUSE_MAX_TURNS evicts cache cleanly
-                session_cache["antigravity"] = {"taskId": "TASK-P12", "sessionId": "ag-s-new", "turns": desktop.SESSION_REUSE_MAX_TURNS - 1}
-                desktop.run_job("antigravity", ag_pin, root, base_run, threading.Event(), session_cache=session_cache)
-                self.assertNotIn("antigravity", session_cache)
+            # Within-lease multi-turn rework: Turn 1 fails verify -> Turn 2 reuses --conversation with feedback & passes!
+            ag_t1 = json.dumps({"status": "SUCCESS", "conversation_id": "ag-rw-1", "usage": {"context_ratio": 0.25}}).encode("utf-8")
+            ag_t2 = json.dumps({"status": "SUCCESS", "conversation_id": "ag-rw-1", "usage": {"context_ratio": 0.45}}).encode("utf-8")
+            with patch.object(Path, "home", return_value=root), \
+                 patch.object(desktop, "run_headless_process", side_effect=[
+                     HeadlessProcessResult("exited", 0, ag_t1, b""),
+                     HeadlessProcessResult("exited", 0, ag_t2, b""),
+                 ]) as rework_proc, \
+                 patch.object(desktop.verify_hooks, "run_lease_verify_hooks", side_effect=[
+                     {"configured": True, "ok": False, "passed": False, "blockedHandback": True, "reasonCode": "verify_hook_failed", "configSha256": "1" * 64, "passedCount": 0, "requiredPassedCount": 0, "failedSummary": "c1 failed"},
+                     {"configured": True, "ok": True, "passed": True, "blockedHandback": False, "reasonCode": "", "configSha256": "1" * 64, "passedCount": 1, "requiredPassedCount": 1, "failedSummary": ""},
+                 ]):
+                rework_rcp = desktop.run_job("antigravity", ag_pin, root, mat_run, threading.Event())
+            self.assertEqual(rework_rcp["outcome"], "completed")
+            self.assertEqual(rework_rcp["reworkTurns"], 2)
+            self.assertEqual(rework_rcp["sessionReusedCount"], 1)
+            self.assertEqual(rework_rcp["sessionResetCount"], 0)
+            self.assertEqual(rework_rcp["contextRatioMilli"], 450)
+            rw_argv2 = rework_proc.call_args_list[1].args[0]
+            self.assertIn("--conversation", rw_argv2)
+            self.assertEqual(rw_argv2[rw_argv2.index("--conversation") + 1], "ag-rw-1")
+            self.assertIn("[VERIFY_REWORK_FEEDBACK]", rw_argv2[rw_argv2.index("--print") + 1])
 
-            # Medium-IL frozen verify hook failure blocks completion and clears cache
+            # When contextRatio >= 0.70 on Turn 1, Turn 2 RESETS fresh session (no --conversation)
+            ag_high = json.dumps({"status": "SUCCESS", "conversation_id": "ag-hi-1", "usage": {"context_ratio": 0.75}}).encode("utf-8")
+            ag_fresh = json.dumps({"status": "SUCCESS", "conversation_id": "ag-fresh-2", "usage": {"context_ratio": 0.20}}).encode("utf-8")
+            with patch.object(Path, "home", return_value=root), \
+                 patch.object(desktop, "run_headless_process", side_effect=[
+                     HeadlessProcessResult("exited", 0, ag_high, b""),
+                     HeadlessProcessResult("exited", 0, ag_fresh, b""),
+                 ]) as reset_proc, \
+                 patch.object(desktop.verify_hooks, "run_lease_verify_hooks", side_effect=[
+                     {"configured": True, "ok": False, "passed": False, "blockedHandback": True, "reasonCode": "verify_hook_failed", "configSha256": "1" * 64, "passedCount": 0, "requiredPassedCount": 0, "failedSummary": "c1 failed"},
+                     {"configured": True, "ok": True, "passed": True, "blockedHandback": False, "reasonCode": "", "configSha256": "1" * 64, "passedCount": 1, "requiredPassedCount": 1, "failedSummary": ""},
+                 ]):
+                reset_rcp = desktop.run_job("antigravity", ag_pin, root, mat_run, threading.Event())
+            self.assertEqual(reset_rcp["outcome"], "completed")
+            self.assertEqual(reset_rcp["reworkTurns"], 2)
+            self.assertEqual(reset_rcp["sessionReusedCount"], 0)
+            self.assertEqual(reset_rcp["sessionResetCount"], 1)
+            self.assertNotIn("--conversation", reset_proc.call_args_list[1].args[0])
+
+            # Single-turn lease verify failure blocks completion and clears cache
             session_cache["kimicode"] = {"taskId": "TASK-P12", "sessionId": "kc-old", "turns": 1}
             kc_out = ("\n".join([
                 json.dumps({"role": "assistant", "content": "Done"}),
@@ -518,8 +572,8 @@ class HeadlessDesktopTests(unittest.TestCase):
             ])).encode("utf-8")
             with patch.object(Path, "home", return_value=root), \
                  patch.object(desktop, "run_headless_process", return_value=HeadlessProcessResult("exited", 0, kc_out, b"")), \
-                 patch.object(desktop.verify_hooks, "run_frozen_verify_hooks", return_value={"configured": True, "ok": False, "passed": False, "blockedHandback": True, "reasonCode": "verify_hook_failed", "configSha256": "2" * 64, "passedCount": 0}):
-                failed_receipt = desktop.run_job("kimicode", kc_pin, root, base_run, threading.Event(), session_cache=session_cache)
+                 patch.object(desktop.verify_hooks, "run_lease_verify_hooks", return_value={"configured": True, "ok": False, "passed": False, "blockedHandback": True, "reasonCode": "verify_hook_failed", "configSha256": "2" * 64, "passedCount": 0, "requiredPassedCount": 0, "failedSummary": "c1 failed"}):
+                failed_receipt = desktop.run_job("kimicode", kc_pin, root, {**base_run, "verifyMaterial": verify_mat, "maxReworkTurns": 1}, threading.Event(), session_cache=session_cache)
             self.assertEqual(failed_receipt["outcome"], "cli_failed")
             self.assertEqual(failed_receipt["reasonCode"], "verify_hook_failed")
             self.assertEqual(failed_receipt["sessionSha256"], "")

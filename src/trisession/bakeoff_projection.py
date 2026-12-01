@@ -12,7 +12,7 @@ from .attempt_worktree import GitOutputLimitError
 from .core import digest
 from .shared_diff import _public_ref
 
-BAKEOFF_PATH_RE = re.compile(r"^docs/proposals/bakeoff-[0-9a-f]{8}-[a-z]+\.md$")
+BAKEOFF_PATH_RE = re.compile(r"^docs/proposals/bakeoff-([0-9a-f]{8})-([a-z0-9_-]+)\.md$")
 _MAX_CONTENT_CHARS = 4000
 _GIT_SECONDS = 12.0
 
@@ -47,23 +47,32 @@ def detect_bound_bakeoff(service, conn, task_id: str) -> dict[str, Any] | None:
         return None
     worker_paths: dict[str, list[str]] = {}
     participants: list[str] = []
+    all_workers: list[str] = []
     for entry in plan:
         role = str(entry.get("participant") or "").strip().lower()
         if not role or role == "codex":
             continue
+        all_workers.append(role)
         paths = [str(p).strip() for p in (entry.get("exclusive_paths") or []) if isinstance(p, str) and p.strip()]
         if paths:
             worker_paths[role] = paths
             participants.append(role)
-    if len(participants) < 2:
+    if len(participants) < 2 or len(participants) != len(all_workers):
         return None
     bound_draft = _load_bound_draft(conn, task_id)
     explicit_bakeoff = bool(bound_draft and bound_draft.get("taskKind") == "bakeoff")
-    all_match_bakeoff_re = all(
-        all(BAKEOFF_PATH_RE.fullmatch(p) for p in paths)
-        for paths in worker_paths.values()
-    )
-    if not explicit_bakeoff and not all_match_bakeoff_re:
+    if not explicit_bakeoff:
+        return None
+    round_hashes: set[str] = set()
+    for role in participants:
+        paths = worker_paths.get(role) or []
+        if len(paths) != 1:
+            return None
+        m = BAKEOFF_PATH_RE.fullmatch(paths[0])
+        if m is None or m.group(2) != role:
+            return None
+        round_hashes.add(m.group(1))
+    if len(round_hashes) != 1:
         return None
     return {
         "enabled": True,

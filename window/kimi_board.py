@@ -540,7 +540,7 @@ def make_handler(
     reviews_lock = threading.Lock()
     policy_lock = threading.Lock()
     lead_session_lock = threading.Lock()
-    lead_session_cache: dict[tuple[str, str, str], str] = {}
+    lead_session_cache: dict[tuple[str, str, str, str], dict[str, str]] = {}
     stored_reviews: list[dict[str, Any]] = []
     pending_policies: list[dict[str, Any]] = []
     sse_stop = stop_event or threading.Event()
@@ -557,6 +557,7 @@ def make_handler(
         "committed_ids": set(),
         "committed_order": deque(),
         "verify_hook_states": {},
+        "verify_hook_epochs": {},
     }
 
     def _mark_seen_bounded(set_key: str, order_key: str, item_key: str, *, maxlen: int = 2048) -> bool:
@@ -605,14 +606,22 @@ def make_handler(
         cfg_dir = Path(shared_config_dir)
         for candidate, nested_key in (
             (cfg_dir / "lead-cli-pins.json", None),
-            (cfg_dir.parent / "headless-runner.json", "cli"),
+            (cfg_dir / "headless-runner.json", "cli"),
         ):
             try:
-                if candidate.is_file() and verify_protected_path(candidate, exact_trust=True):
+                if candidate.is_file() and verify_protected_path(candidate):
                     loaded = json.loads(candidate.read_text(encoding="utf-8"))
                     if isinstance(loaded, dict):
                         sub = loaded.get(nested_key) if nested_key else loaded
-                        if isinstance(sub, dict):
+                        if isinstance(sub, dict) and any(
+                            k in ("codex", "antigravity")
+                            and isinstance(v, Mapping)
+                            and isinstance(v.get("path"), str)
+                            and bool(v["path"].strip())
+                            and isinstance(v.get("sha256"), str)
+                            and bool(re.fullmatch(r"[0-9a-fA-F]{64}", v["sha256"].strip()))
+                            for k, v in sub.items()
+                        ):
                             return sub
             except (OSError, ValueError, TypeError):
                 continue
@@ -735,14 +744,20 @@ def make_handler(
                     meta_info = item.get("meta") if isinstance(item.get("meta"), dict) else {}
                     state_tok = str(meta_info.get("state") or "")
                     cat = "verify" if state_tok.startswith("verify_") else "ops"
+                    t_ref = str(item.get("task_id") or "")
+                    r_ref = str(item.get("sender_role") or "")
+                    dedup = f"coord_{ev_kind}:{item['event_id']}" if ev_kind == "worker_handback" else ""
                     _record_backend_telemetry(
                         category=cat,
                         action=ev_kind,
                         project_id=str(item.get("project_id") or project_store.DEFAULT_PROJECT_ID),
-                        task_id=str(item.get("task_id") or ""),
-                        role=str(item.get("sender_role") or ""),
+                        task_id=t_ref,
+                        role=r_ref,
                         outcome="ok" if ev_kind == "worker_handback" else "blocked",
                         reason_code=state_tok,
+                        source="protected_backend",
+                        entity_id=f"{t_ref}:{r_ref}" if (t_ref or r_ref) else str(item["event_id"]),
+                        dedup_key=dedup,
                     )
         if isinstance(snapshot, dict) and db_state["path"] is not None:
             task_id_snap = str((snapshot.get("task") or {}).get("id") or "") if isinstance(snapshot.get("task"), dict) else ""
@@ -753,21 +768,85 @@ def make_handler(
             raw_pending = task_q.get("pendingCount") if "pendingCount" in task_q else q_counts.get("pending")
             pending_cnt = int(raw_pending or 0) if not isinstance(raw_pending, bool) else 0
             sessions_map = sd.get("sessions") if isinstance(sd.get("sessions"), dict) else {}
-            verify_transitions: list[tuple[str, str]] = []
-            with telemetry_lock:
-                hook_states = telemetry_state["verify_hook_states"]
-                for r_id, s_val in sessions_map.items():
-                    if not isinstance(s_val, dict):
-                        continue
-                    hk = str(s_val.get("hooks") or "").strip()
-                    if hk in ("passed", "failed"):
-                        t_key = f"{task_id_snap}:{r_id}"
-                        if hook_states.get(t_key) != hk:
-                            if len(hook_states) >= 1024 and t_key not in hook_states:
-                                hook_states.pop(next(iter(hook_states)))
-                            hook_states[t_key] = hk
-                            verify_transitions.append((str(r_id), hk))
-            for r_id, hk in verify_transitions:
+            agents_list = snapshot.get("agents") if isinstance(snapshot.get("agents"), list) else []
+            worker_states = [
+                str((a.get("activity") or {}).get("state") or "")
+                for a in agents_list
+                if isinstance(a, dict) and str(a.get("id") or "") not in ("", "codex")
+            ]
+            if task_id_snap and task_id_snap not in ("no-task", "TASK-00000000"):
+                _record_backend_telemetry(
+                    category="draft",
+                    action="committed",
+                    project_id=proj_id_snap,
+                    task_id=task_id_snap,
+                    outcome="ok",
+                    source="protected_backend",
+                    entity_id=task_id_snap,
+                    dedup_key=f"snap_task_committed:{task_id_snap}",
+                )
+                if sd.get("notification") == "completed" or (
+                    worker_states and all(st == "accepted" for st in worker_states)
+                ):
+                    _record_backend_telemetry(
+                        category="ops",
+                        action="task_completed",
+                        project_id=proj_id_snap,
+                        task_id=task_id_snap,
+                        outcome="ok",
+                        source="protected_backend",
+                        entity_id=task_id_snap,
+                        dedup_key=f"snap_task_completed:{task_id_snap}",
+                    )
+            attempt_by_role = {
+                str(a.get("id") or ""): str((a.get("assignment") or {}).get("currentAttemptId") or "a1")
+                for a in agents_list
+                if isinstance(a, dict) and str(a.get("id") or "")
+            }
+            verify_transitions: list[tuple[str, str, int, str]] = []
+            for r_id, s_val in sessions_map.items():
+                if not isinstance(s_val, dict):
+                    continue
+                hk = str(s_val.get("hooks") or "").strip()
+                if hk not in ("passed", "failed"):
+                    continue
+                t_key = f"{task_id_snap}:{r_id}"
+                init_epoch: int | None = None
+                init_last_hk: str | None = None
+                with telemetry_lock:
+                    known = t_key in telemetry_state["verify_hook_states"]
+                if not known and (shared or db_state["path"] is not None):
+                    try:
+                        with db_lock, closing(_open_wb_db()) as conn:
+                            prior_rows = conn.execute(
+                                "SELECT outcome FROM telemetry_events "
+                                "WHERE category='verify' AND action='worker_handback' AND task_id=? AND role=? "
+                                "ORDER BY id DESC",
+                                (task_id_snap, str(r_id)),
+                            ).fetchall()
+                        init_epoch = len(prior_rows)
+                        if prior_rows:
+                            init_last_hk = "passed" if prior_rows[0][0] == "ok" else "failed"
+                    except Exception:
+                        init_epoch = 0
+                with telemetry_lock:
+                    hook_states = telemetry_state["verify_hook_states"]
+                    hook_epochs = telemetry_state["verify_hook_epochs"]
+                    if t_key not in hook_states:
+                        hook_epochs[t_key] = init_epoch or 0
+                        if init_last_hk is not None:
+                            hook_states[t_key] = init_last_hk
+                    if hook_states.get(t_key) != hk:
+                        if len(hook_states) >= 1024 and t_key not in hook_states:
+                            evict_k = next(iter(hook_states))
+                            hook_states.pop(evict_k, None)
+                            hook_epochs.pop(evict_k, None)
+                        next_ep = int(hook_epochs.get(t_key, 0)) + 1
+                        hook_states[t_key] = hk
+                        hook_epochs[t_key] = next_ep
+                        att_tok = attempt_by_role.get(str(r_id), "a1") or "a1"
+                        verify_transitions.append((str(r_id), hk, next_ep, att_tok))
+            for r_id, hk, ep, att_tok in verify_transitions:
                 _record_backend_telemetry(
                     category="verify",
                     action="worker_handback",
@@ -776,6 +855,9 @@ def make_handler(
                     role=r_id,
                     outcome="ok" if hk == "passed" else "blocked",
                     reason_code="" if hk == "passed" else "verify_hook_failed",
+                    source="protected_backend",
+                    entity_id=f"{task_id_snap}:{r_id}" if task_id_snap else r_id,
+                    dedup_key=f"snap_verify:{task_id_snap}:{r_id}:{att_tok}:v{ep}:{hk}" if task_id_snap else "",
                 )
             sig_parts = [
                 task_id_snap,
@@ -902,16 +984,21 @@ def make_handler(
                     outcome="ok" if state in ("pending", "queued", "committed") else "blocked",
                     reason_code="" if state in ("pending", "queued", "committed") else state,
                     meta={"position": int(body["position"])} if "position" in body else {},
+                    source="protected_backend",
+                    entity_id=request_id,
+                    dedup_key=f"draft_propose:{request_id}",
                 )
             if state == "committed":
                 commit_dedup_key = str(body.get("taskId") or request_id)
-                if _mark_seen_bounded("committed_ids", "committed_order", commit_dedup_key):
-                    _record_backend_telemetry(
-                        category="draft",
-                        action="committed",
-                        task_id=str(body.get("taskId") or ""),
-                        outcome="ok",
-                    )
+                _record_backend_telemetry(
+                    category="draft",
+                    action="committed",
+                    task_id=str(body.get("taskId") or ""),
+                    outcome="ok",
+                    source="protected_backend",
+                    entity_id=commit_dedup_key,
+                    dedup_key=f"draft_committed:{commit_dedup_key}",
+                )
             self._draft_json(202 if submit and state in ("pending", "queued") else 200, body)
 
         def _draft_status(self, query):
@@ -1293,6 +1380,7 @@ def make_handler(
                 "messages", "message", "prompt", "mode",
                 "project_id", "projectId",
                 "task_id", "taskId", "task_ref", "taskRef",
+                "discussion_id", "discussionId",
                 "preferred_roles", "preferredRoles",
             }
             if not set(data) <= allowed:
@@ -1379,18 +1467,39 @@ def make_handler(
                         return
                 snapshot, _, _ = self._snapshot()
 
+            explicit_disc = data.get("discussion_id", data.get("discussionId"))
+            discussion_id = ""
+            if explicit_disc is not None and explicit_disc != "":
+                if not isinstance(explicit_disc, str) or not re.fullmatch(r"[A-Za-z0-9_:-]{4,64}", explicit_disc.strip()):
+                    self._draft_error(400, "invalid_discussion_id")
+                    return
+                discussion_id = explicit_disc.strip()
+
             quotas = self._live_quotas(snapshot)
             budget = float(lead_request_budget_sec) if isinstance(lead_request_budget_sec, (int, float)) and lead_request_budget_sec > 0 else 25.0
             started_mono = time.monotonic()
             req_deadline = started_mono + budget
             resolved_pins = _resolve_lead_cli_pins() if enable_local_lead_cli else None
             first_turn_sig = hashlib.sha256(messages_list[0]["content"].encode("utf-8")).hexdigest()[:16]
-            cache_key = (project_id, task_id or first_turn_sig, mode)
+            disc_scope = discussion_id or first_turn_sig
+            cache_key = (project_id, task_id or "", disc_scope, mode)
+            expected_prefix_sha = lead_router.compute_prefix_sha256(
+                lead_router.LEAD_DISCUSS_STATIC_PREFIX,
+                lead_router._extract_pinned_spec(messages_list, mode=mode),
+            )
             if len(messages_list) == 1:
                 cached_resume_sid = ""
+                with lead_session_lock:
+                    lead_session_cache.pop(cache_key, None)
             else:
                 with lead_session_lock:
-                    cached_resume_sid = lead_session_cache.get(cache_key, "")
+                    cached_entry = lead_session_cache.get(cache_key)
+                    if (isinstance(cached_entry, dict)
+                            and cached_entry.get("prefixSha256") == expected_prefix_sha):
+                        cached_resume_sid = str(cached_entry.get("sessionId") or "")
+                    else:
+                        lead_session_cache.pop(cache_key, None)
+                        cached_resume_sid = ""
             try:
                 result = lead_router.discuss_with_lead(
                     messages_list,
@@ -1400,7 +1509,7 @@ def make_handler(
                     local_discusser=lead_discusser,
                     enable_local_cli=bool(enable_local_lead_cli),
                     cli_pins=resolved_pins,
-                    require_pin=bool(shared and enable_local_lead_cli and lead_discusser is None),
+                    require_pin=bool(enable_local_lead_cli and lead_discusser is None),
                     resume_session_id=cached_resume_sid,
                     deadline=req_deadline,
                     timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, budget),
@@ -1417,6 +1526,8 @@ def make_handler(
                     outcome="timeout",
                     reason_code="lead_timeout",
                     duration_ms=int((time.monotonic() - started_mono) * 1000),
+                    source="protected_backend",
+                    entity_id=disc_scope,
                 )
                 self._draft_error(504, "lead_timeout")
                 return
@@ -1430,6 +1541,8 @@ def make_handler(
                     outcome="error",
                     reason_code=str(exc) or "bad_lead_discuss_request",
                     duration_ms=int((time.monotonic() - started_mono) * 1000),
+                    source="protected_backend",
+                    entity_id=disc_scope,
                 )
                 self._draft_error(400, str(exc) or "bad_lead_discuss_request")
                 return
@@ -1446,6 +1559,8 @@ def make_handler(
                     outcome="timeout",
                     reason_code="lead_timeout",
                     duration_ms=int((time.monotonic() - started_mono) * 1000),
+                    source="protected_backend",
+                    entity_id=disc_scope,
                 )
                 self._draft_error(504, "lead_timeout")
                 return
@@ -1457,7 +1572,11 @@ def make_handler(
                 elif cache_hints.get("returnedSessionId"):
                     if len(lead_session_cache) >= 64 and cache_key not in lead_session_cache:
                         lead_session_cache.pop(next(iter(lead_session_cache)))
-                    lead_session_cache[cache_key] = str(cache_hints["returnedSessionId"])
+                    lead_session_cache[cache_key] = {
+                        "sessionId": str(cache_hints["returnedSessionId"]),
+                        "prefixSha256": str(cache_hints.get("prefixSha256") or expected_prefix_sha),
+                        "controller": str(result.get("controllerUsed") or ""),
+                    }
 
             if not task_id:
                 live_snap_tid = (
@@ -1486,6 +1605,8 @@ def make_handler(
                 mode=result["mode"],
                 outcome="reused" if cache_hints.get("sessionReused") else "ok",
                 duration_ms=int((time.monotonic() - started_mono) * 1000),
+                source="protected_backend",
+                entity_id=disc_scope,
                 meta={
                     "prefixSha256": str(cache_hints.get("prefixSha256") or ""),
                     "contextRatio": float(cache_hints.get("contextRatio") or 0.0),
@@ -1725,7 +1846,7 @@ def make_handler(
                     local_synthesizer=lead_synthesizer,
                     enable_local_cli=bool(enable_local_lead_cli),
                     cli_pins=resolved_pins,
-                    require_pin=bool(shared and enable_local_lead_cli and lead_synthesizer is None),
+                    require_pin=bool(enable_local_lead_cli and lead_synthesizer is None),
                     deadline=req_deadline,
                     timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, max(0.05, req_deadline - time.monotonic())),
                 )
@@ -1954,8 +2075,11 @@ def make_handler(
                 "declarativeVerifyHooks": {
                     "wiredToProduction": True,
                     "isolatedFromCoordinator": True,
+                    "scope": "headless_cli_only",
+                    "nativeTrack": "legacy_hooks_only",
                     "executionTier": "medium_il_headless_runner",
                     "coordinatorBaseShaVerified": True,
+                    "attestation": "authorized_medium_il_runner_bound",
                 },
                 "usageTelemetry": {
                     "wired": True,
@@ -1974,6 +2098,8 @@ def make_handler(
                 "leadDiscuss": {
                     "wired": True,
                     "localCliEnabled": bool(enable_local_lead_cli),
+                    "pinnedCliReady": bool(_resolve_lead_cli_pins() if enable_local_lead_cli else False),
+                    "sessionReuse": "discussion_scoped_turn1_anchored",
                     "source": (
                         "custom_discusser"
                         if (callable(lead_discusser) or isinstance(lead_discusser, dict))
@@ -1983,6 +2109,12 @@ def make_handler(
                             else "rules_fallback"
                         )
                     ),
+                },
+                "workerSessionReuse": {
+                    "withinLeaseRework": True,
+                    "maxReworkTurns": 3,
+                    "contextResetThreshold": 0.70,
+                    "crossAttemptSchedule": "single_attempt_a1_only",
                 },
                 "bakeoffSynthesis": {
                     "wired": True,
@@ -2182,6 +2314,7 @@ def make_handler(
                         reason_code=data.get("reason_code", data.get("reasonCode", "")),
                         duration_ms=data.get("duration_ms", data.get("durationMs", 0)),
                         meta=data.get("meta"),
+                        source="browser_ui",
                         strict=True,
                     )
                     conn.commit()

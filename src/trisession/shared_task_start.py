@@ -189,7 +189,19 @@ def propose(service, deployment, request, session):
             clean_ep[ep_role] = list(dict.fromkeys(ep_list))
     worker_roles_in_plan = [r for r in ROLES if r in request["plan"]]
     if task_kind == "bakeoff":
-        if len(worker_roles_in_plan) < 2 or not set(worker_roles_in_plan) <= set(clean_ep):
+        bakeoff_path_re = re.compile(r"^docs/proposals/bakeoff-([0-9a-f]{8})-([a-z0-9_-]+)\.md$")
+        if len(worker_roles_in_plan) < 2 or set(clean_ep) != set(worker_roles_in_plan):
+            raise _denied("bad_task_draft")
+        round_hashes: set[str] = set()
+        for ep_role in worker_roles_in_plan:
+            role_paths = clean_ep[ep_role]
+            if len(role_paths) != 1:
+                raise _denied("bad_task_draft")
+            m = bakeoff_path_re.fullmatch(role_paths[0])
+            if m is None or m.group(2) != ep_role:
+                raise _denied("bad_task_draft")
+            round_hashes.add(m.group(1))
+        if len(round_hashes) != 1:
             raise _denied("bad_task_draft")
     base_commit = (deployment.get("attempt_worktree") or {}).get("pilot_base", "")
     if "baseCommit" in request and (not base_commit or request["baseCommit"] != base_commit):

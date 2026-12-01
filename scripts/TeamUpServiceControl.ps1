@@ -76,10 +76,14 @@ public static class TeamUpServiceStatus {
 }
 $boardRoot = Join-Path $full 'public\client'
 $boardPython = Join-Path $boardRoot 'runtime\python.exe'
-$boardArgs = '-I -S -B "' + (Join-Path $boardRoot 'window\kimi_board.py') +
-    '" --shared-config-dir "' + (Join-Path $full 'public') + '" --detach-console'
 $desktopSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $headlessConfig = Join-Path $full 'public\headless-runner.json'
+$leadPinsConfig = Join-Path $full 'public\lead-cli-pins.json'
+$boardArgs = '-I -S -B "' + (Join-Path $boardRoot 'window\kimi_board.py') +
+    '" --shared-config-dir "' + (Join-Path $full 'public') + '" --detach-console'
+if ((Test-Path -LiteralPath $headlessConfig -PathType Leaf) -or (Test-Path -LiteralPath $leadPinsConfig -PathType Leaf)) {
+    $boardArgs += ' --enable-pinned-lead-cli'
+}
 $headlessArgs = '-I -S -B "' + (Join-Path $boardRoot 'scripts\headless_desktop.py') +
     '" --public "' + (Join-Path $full 'public') + '"'
 function Get-TeamUpHeadless {

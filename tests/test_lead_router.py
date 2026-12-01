@@ -815,6 +815,100 @@ class LeadRouterTests(unittest.TestCase):
         self.assertEqual(reset_res["cacheHints"]["returnedSessionId"], "")
         self.assertNotIn("--conversation", seen_argvs[0])
 
+    def test_blocker3_4_5_explicit_no_dispatch_early_constraints_and_unreturned_bakeoff(self) -> None:
+        # 1. Explicit no-dispatch / compare-only intent must block draft generation even if model says readyToDispatch=True
+        no_disp = discuss_with_lead(
+            [{"role": "user", "content": "只比较两个方案，不要派工"}],
+            mode="discuss",
+            local_discusser=lambda _p, _c: {
+                "reply": "已比较方案 A 与方案 B。",
+                "title": "仅比较方案",
+                "suggestedRoles": ["dsh", "opencode"],
+                "bakeoffSuggested": True,
+                "readyToDispatch": True,
+            },
+        )
+        self.assertFalse(no_disp["readyToDispatch"])
+        self.assertIsNone(no_disp["dispatchDraft"])
+        self.assertIsNone(no_disp["bakeoffDraft"])
+
+        no_disp_bakeoff = discuss_with_lead(
+            [{"role": "user", "content": "不得改动账本表结构，先只比较两个方案，不要派工"}],
+            mode="bakeoff",
+            local_discusser=lambda _p, _c: {
+                "reply": "只比较方案 A 与方案 B，暂不派工。",
+                "title": "仅比较比稿",
+                "suggestedRoles": ["dsh", "opencode"],
+                "bakeoffSuggested": True,
+                "readyToDispatch": True,
+            },
+        )
+        self.assertFalse(no_disp_bakeoff["readyToDispatch"])
+        self.assertFalse(no_disp_bakeoff["bakeoffSuggested"])
+        self.assertIsNone(no_disp_bakeoff["bakeoffDraft"])
+
+        # 2. Early Turn-1 hard constraints (including comma-joined & 不得/不能/仅限) survive 7+ turns
+        seven_turns = [
+            {"role": "user", "content": "目标：重构任务派单。不得改动账本表结构，先只比较两个方案，不能引入新依赖"},
+            {"role": "assistant", "content": "方案 A：全量内存；方案 B：WAL 增量索引"},
+        ]
+        for idx_t in range(2, 7):
+            seven_turns.append({"role": "user", "content": f"第 {idx_t} 轮细节确认" if idx_t < 6 else "好的，按方案 B 推进"})
+            if idx_t < 6:
+                seven_turns.append({"role": "assistant", "content": f"已确认第 {idx_t} 轮"})
+        seen_ctxs: list[dict[str, object]] = []
+        confirmed = discuss_with_lead(
+            seven_turns,
+            mode="discuss",
+            preferred_roles=["dsh", "opencode"],
+            local_discusser=lambda _p, ctx: (
+                seen_ctxs.append(dict(ctx)),
+                {
+                    "reply": "已按方案 B 与全部历史约束收敛。",
+                    "title": "重构任务派单",
+                    "conclusion": "方案 B：WAL 增量索引",
+                    "constraints": ["补充仅限局部测试"],
+                    "suggestedRoles": ["dsh", "opencode"],
+                    "readyToDispatch": True,
+                },
+            )[1],
+        )
+        self.assertTrue(confirmed["readyToDispatch"])
+        pinned_init = json.dumps(seen_ctxs[0]["pinnedSpec"], ensure_ascii=False)
+        carry_json = json.dumps(seen_ctxs[0]["carryforward"], ensure_ascii=False)
+        self.assertIn("不得改动账本表结构", pinned_init)
+        self.assertIn("不能引入新依赖", pinned_init)
+        self.assertIn("不得改动账本表结构", carry_json)
+        self.assertIn("不能引入新依赖", carry_json)
+        from trisession.lead_router import _build_discuss_cli_prompt
+        cli_prompt = _build_discuss_cli_prompt(
+            seen_ctxs[0]["pinnedSpec"], seven_turns, carryforward=seen_ctxs[0]["carryforward"]
+        )
+        self.assertIn("不得改动账本表结构", cli_prompt)
+        self.assertIn("不能引入新依赖", cli_prompt)
+        for key in ("dispatchDraft", "bakeoffDraft"):
+            scope_text = confirmed[key]["scope"]
+            self.assertIn("不得改动账本表结构", scope_text)
+            self.assertIn("不能引入新依赖", scope_text)
+
+        # 3. synthesize_bakeoff NEVER recommends or echoes recommendation text for an unreturned member
+        syn = synthesize_bakeoff(
+            {"task": {"id": "TASK-55667788", "title": "三人比稿"}},
+            {
+                "dsh": {"state": "handed-back", "returned": True, "receipts": [{"kind": "returned"}], "files": [{"path": "docs/proposals/bakeoff-11223344-dsh.md", "contentText": "# DSH\n方案细节"}]},
+                "opencode": {"state": "handed-back", "returned": True, "receipts": [{"kind": "returned"}], "files": [{"path": "docs/proposals/bakeoff-11223344-opencode.md", "contentText": "# OpenCode\n方案细节"}]},
+                "kimicode": {"state": "executing", "returned": False, "receipts": [], "files": []},
+            },
+            local_synthesizer=lambda _p, _c: {
+                "summary": "汇总完成",
+                "recommendation": "建议 kimicode",
+                "recommendedRole": "kimicode",
+            },
+        )
+        self.assertIn(syn["recommendedRole"], ("dsh", "opencode"))
+        self.assertNotEqual(syn["recommendedRole"], "kimicode")
+        self.assertNotIn("kimicode", syn["recommendation"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

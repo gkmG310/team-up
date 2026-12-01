@@ -14,6 +14,24 @@ CATEGORIES = frozenset({"ui", "lead", "draft", "bakeoff", "review", "ops", "veri
 OUTCOMES = frozenset({"ok", "blocked", "error", "timeout", "abandoned", "reused", "reset", "skipped"})
 ROLES = frozenset({"", "codex", "antigravity", "dsh", "kimicode", "opencode", "kimiwork", "rules", "custom"})
 MONITORED_HOSTS: tuple[str, ...] = ("codex", "antigravity", "dsh", "kimicode", "opencode", "kimiwork")
+SOURCES = frozenset({"protected_backend", "browser_ui"})
+
+# Finite allowlist for browser_ui telemetry: (category, action) -> allowed meta key -> allowed set or ("int", lo, hi)
+UI_ALLOWED_EVENTS: dict[tuple[str, str], dict[str, Any]] = {
+    ("ui", "view_switch"): {"view": frozenset({"task", "quota"})},
+    ("ui", "drawer_open"): {"drawer": frozenset({"review", "sessions", "ops", "analytics"})},
+    ("ui", "mode_switch"): {
+        "fromMode": frozenset({"dispatch", "discuss", "bakeoff"}),
+        "toMode": frozenset({"dispatch", "discuss", "bakeoff"}),
+    },
+    ("ui", "diff_open"): {},
+    ("ui", "approval_focus"): {},
+    ("draft", "launch"): {
+        "taskKind": frozenset({"dispatch", "bakeoff"}),
+        "roleCount": ("int", 1, 10),
+    },
+    ("bakeoff", "summary_click"): {},
+}
 
 META_ALLOWED_KEYS = frozenset({
     "turnCount",
@@ -65,15 +83,33 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             outcome TEXT NOT NULL,
             reason_code TEXT NOT NULL,
             duration_ms INTEGER NOT NULL,
-            meta_json TEXT NOT NULL
+            meta_json TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'protected_backend',
+            entity_id TEXT NOT NULL DEFAULT ''
         )
         """
     )
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(telemetry_events)").fetchall()}
+    if "source" not in cols:
+        conn.execute("ALTER TABLE telemetry_events ADD COLUMN source TEXT NOT NULL DEFAULT 'protected_backend'")
+    if "entity_id" not in cols:
+        conn.execute("ALTER TABLE telemetry_events ADD COLUMN entity_id TEXT NOT NULL DEFAULT ''")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_telemetry_events_ts ON telemetry_events(ts_ms)"
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_telemetry_events_cat_act ON telemetry_events(category, action)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_telemetry_events_src ON telemetry_events(source, ts_ms)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS telemetry_dedup (
+            dedup_key TEXT PRIMARY KEY,
+            ts_ms INTEGER NOT NULL
+        )
+        """
     )
     conn.execute(
         """
@@ -155,6 +191,53 @@ def _prune_table(conn: sqlite3.Connection, table: str, max_rows: int) -> None:
         )
 
 
+def _validate_browser_ui_event(
+    category: str,
+    action: str,
+    outcome: str,
+    reason_code: str,
+    duration_ms: int,
+    mode: str,
+    meta: dict[str, Any] | None,
+) -> dict[str, Any]:
+    spec = UI_ALLOWED_EVENTS.get((category, action))
+    if spec is None:
+        raise ValueError("disallowed_ui_telemetry_event")
+    if outcome != "ok" or reason_code != "" or duration_ms != 0:
+        raise ValueError("disallowed_ui_telemetry_fields")
+    if mode and mode not in ("dispatch", "discuss", "bakeoff", "strict", "high_il", "auto", "turbo"):
+        raise ValueError("invalid_ui_telemetry_mode")
+    if meta is None:
+        return {}
+    if not isinstance(meta, dict):
+        raise ValueError("invalid_telemetry_meta")
+    if not set(meta.keys()) <= set(spec.keys()):
+        raise ValueError("disallowed_telemetry_meta_key")
+    clean_meta: dict[str, Any] = {}
+    for k, val in meta.items():
+        rule = spec[k]
+        if isinstance(rule, tuple) and rule[0] == "int":
+            if type(val) is not int or not rule[1] <= val <= rule[2]:
+                raise ValueError("invalid_telemetry_meta_value")
+            clean_meta[k] = val
+        else:
+            if not isinstance(val, str) or val.strip() not in rule:
+                raise ValueError("invalid_telemetry_meta_value")
+            clean_meta[k] = val.strip()
+    return clean_meta
+
+
+def _prune_dedup(conn: sqlite3.Connection) -> None:
+    count = conn.execute("SELECT count(*) FROM telemetry_dedup").fetchone()[0]
+    if count > MAX_EVENTS:
+        overflow = (count - MAX_EVENTS) + min(_PRUNE_BATCH, MAX_EVENTS // 10)
+        conn.execute(
+            "DELETE FROM telemetry_dedup WHERE dedup_key IN "
+            "(SELECT dedup_key FROM telemetry_dedup ORDER BY ts_ms ASC LIMIT ?)",
+            (overflow,),
+        )
+
+
 def record_event(
     conn: sqlite3.Connection,
     *,
@@ -170,9 +253,14 @@ def record_event(
     duration_ms: int = 0,
     meta: dict[str, Any] | None = None,
     ts_ms: int | None = None,
+    source: str = "protected_backend",
+    entity_id: str = "",
+    dedup_key: str = "",
     strict: bool = True,
 ) -> int:
     """Validate and insert a single PII-free usage telemetry event."""
+    if source not in SOURCES:
+        raise ValueError("invalid_telemetry_source")
     if category not in CATEGORIES:
         raise ValueError("invalid_telemetry_category")
     if not isinstance(action, str) or not _ACTION_RE.fullmatch(action.strip()):
@@ -194,6 +282,7 @@ def record_event(
     task_clean = _clean_token(task_id, default="", max_len=64)
     if not _TASK_ID_RE.fullmatch(task_clean):
         raise ValueError("invalid_telemetry_task")
+    entity_clean = _clean_token(entity_id, default="", max_len=64)
     mode_clean = _clean_token(mode, default="", max_len=32).lower()
     reason_clean = _clean_token(reason_code, default="", max_len=64)
 
@@ -201,16 +290,33 @@ def record_event(
         raise ValueError("invalid_telemetry_duration")
     dur_val = max(0, min(3_600_000, int(round(duration_ms))))
 
-    safe_meta = sanitize_meta(meta, strict=strict)
+    if source == "browser_ui":
+        safe_meta = _validate_browser_ui_event(
+            category, action_clean, outcome_clean, reason_clean, dur_val, mode_clean, meta
+        )
+    else:
+        safe_meta = sanitize_meta(meta, strict=strict)
     ts_val = int(ts_ms) if isinstance(ts_ms, int) and ts_ms > 0 else int(time.time() * 1000)
 
     ensure_schema(conn)
+    dedup_clean = str(dedup_key or "").strip()
+    if dedup_clean:
+        if len(dedup_clean) > 128 or "\n" in dedup_clean or "\r" in dedup_clean or "\x00" in dedup_clean:
+            raise ValueError("invalid_telemetry_dedup_key")
+        dedup_cur = conn.execute(
+            "INSERT OR IGNORE INTO telemetry_dedup (dedup_key, ts_ms) VALUES (?, ?)",
+            (dedup_clean, ts_val),
+        )
+        if dedup_cur.rowcount == 0:
+            return 0
+        _prune_dedup(conn)
+
     cur = conn.execute(
         """
         INSERT INTO telemetry_events (
             ts_ms, session_id, project_id, task_id, category, action,
-            role, mode, outcome, reason_code, duration_ms, meta_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            role, mode, outcome, reason_code, duration_ms, meta_json, source, entity_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             ts_val,
@@ -225,6 +331,8 @@ def record_event(
             reason_clean,
             dur_val,
             json.dumps(safe_meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            source,
+            entity_clean,
         ),
     )
     _prune_table(conn, "telemetry_events", MAX_EVENTS)
@@ -336,7 +444,7 @@ def analyze_breakpoints(
     rows = conn.execute(
         """
         SELECT ts_ms, session_id, project_id, task_id, category, action,
-               role, mode, outcome, reason_code, duration_ms, meta_json
+               role, mode, outcome, reason_code, duration_ms, meta_json, source, entity_id
         FROM telemetry_events
         WHERE ts_ms >= ?
         ORDER BY id ASC
@@ -354,11 +462,13 @@ def analyze_breakpoints(
         (cutoff_ms,),
     ).fetchall()
 
-    discuss_count = 0
-    discuss_ready_count = 0
-    draft_propose_count = 0
-    approval_committed_count = 0
-    handback_returned_count = 0
+    discuss_turns = 0
+    discuss_entities: set[str] = set()
+    discuss_ready_entities: set[str] = set()
+    draft_propose_entities: set[str] = set()
+    approval_committed_entities: set[str] = set()
+    handback_branch_entities: set[str] = set()
+    completed_task_entities: set[str] = set()
     bakeoff_or_review_count = 0
 
     lead_latencies: list[int] = []
@@ -384,9 +494,30 @@ def analyze_breakpoints(
         }
         for h in MONITORED_HOSTS
     }
+    ui_action_counts: Counter[str] = Counter()
+    backend_event_count = 0
 
-    for row in rows:
-        _ts, _sess, _proj, task_id, category, action, role, _mode, outcome, reason_code, duration_ms, meta_raw = row
+    for row_idx, row in enumerate(rows):
+        (
+            _ts,
+            _sess,
+            _proj,
+            task_id,
+            category,
+            action,
+            role,
+            _mode,
+            outcome,
+            reason_code,
+            duration_ms,
+            meta_raw,
+            row_source,
+            entity_id,
+        ) = row
+        if row_source == "browser_ui":
+            ui_action_counts[f"{category}.{action}"] += 1
+            continue
+        backend_event_count += 1
         try:
             meta = json.loads(meta_raw) if meta_raw else {}
             if not isinstance(meta, dict):
@@ -394,6 +525,7 @@ def analyze_breakpoints(
         except ValueError:
             meta = {}
 
+        ent_tok = entity_id or task_id
         if category == "lead" and action in ("discuss", "plan"):
             lead_total += 1
             if duration_ms > 0:
@@ -401,17 +533,24 @@ def analyze_breakpoints(
             if outcome == "timeout":
                 lead_timeouts += 1
             if action == "discuss":
-                discuss_count += 1
+                discuss_turns += 1
+                d_key = ent_tok or f"anon:{row_idx}"
+                discuss_entities.add(d_key)
                 if meta.get("readyToDispatch") is True:
-                    discuss_ready_count += 1
+                    discuss_ready_entities.add(d_key)
         elif category == "draft" and action in ("propose", "submit"):
             if outcome == "ok":
-                draft_propose_count += 1
+                draft_propose_entities.add(ent_tok or f"req:{row_idx}")
         elif category == "draft" and action == "committed":
-            approval_committed_count += 1
+            if outcome == "ok":
+                approval_committed_entities.add(ent_tok or f"task:{row_idx}")
         elif category in ("ops", "session") and action == "worker_handback":
             if outcome == "ok":
-                handback_returned_count += 1
+                b_key = ent_tok or (f"{task_id}:{role}" if (task_id or role) else f"hb:{row_idx}")
+                handback_branch_entities.add(b_key)
+        elif category == "ops" and action == "task_completed":
+            if outcome == "ok":
+                completed_task_entities.add(ent_tok or task_id or f"done:{row_idx}")
         elif category in ("bakeoff", "review") and action in ("summary", "run"):
             if outcome == "ok":
                 bakeoff_or_review_count += 1
@@ -424,7 +563,7 @@ def analyze_breakpoints(
 
         prefix_sha = meta.get("prefixSha256")
         if isinstance(prefix_sha, str) and prefix_sha:
-            key = task_id or "_global"
+            key = ent_tok or "_global"
             prefixes_by_task.setdefault(key, []).append(prefix_sha)
 
         if "sessionReused" in meta:
@@ -453,7 +592,6 @@ def analyze_breakpoints(
         if pending_app > 0:
             pending_snap_count += 1
 
-    # Compute prefix stability: across tasks with >=2 turns carrying prefixSha256, what fraction stayed equal to prior turn
     prefix_transitions = 0
     prefix_matches = 0
     for seq in prefixes_by_task.values():
@@ -461,29 +599,38 @@ def analyze_breakpoints(
             prefix_transitions += 1
             if prev == cur:
                 prefix_matches += 1
-    prefix_stability = round(prefix_matches / prefix_transitions, 4) if prefix_transitions > 0 else 1.0
-    session_reuse_rate = round(session_reuse_hits / session_reuse_checks, 4) if session_reuse_checks > 0 else 0.0
+    prefix_stability = round(prefix_matches / prefix_transitions, 4) if prefix_transitions > 0 else None
+    session_reuse_rate = round(session_reuse_hits / session_reuse_checks, 4) if session_reuse_checks > 0 else None
 
-    dispatch_conversion = round(min(1.0, draft_propose_count / discuss_count), 4) if discuss_count > 0 else 0.0
-    handback_completion = (
-        round(min(1.0, handback_returned_count / max(1, approval_committed_count or draft_propose_count)), 4)
-        if (approval_committed_count > 0 or draft_propose_count > 0)
-        else 0.0
-    )
+    discuss_count = len(discuss_entities)
+    discuss_ready_count = len(discuss_ready_entities)
+    draft_propose_count = len(draft_propose_entities)
+    approval_committed_count = len(approval_committed_entities)
+    handback_branch_count = len(handback_branch_entities)
+    completed_task_count = len(completed_task_entities)
+
+    dispatch_conversion = round(min(1.0, draft_propose_count / discuss_count), 4) if discuss_count > 0 else None
+    task_denom = approval_committed_count or draft_propose_count
+    handback_completion = round(min(1.0, completed_task_count / task_denom), 4) if task_denom > 0 else None
     verify_total = verify_passed + verify_failed
-    verify_pass_rate = round(verify_passed / verify_total, 4) if verify_total > 0 else 1.0
+    verify_pass_rate = round(verify_passed / verify_total, 4) if verify_total > 0 else None
 
     kpis = {
-        "totalEvents": len(rows),
+        "totalEvents": backend_event_count,
+        "uiEventCount": sum(ui_action_counts.values()),
         "totalSnapshots": len(snap_rows),
+        "discussTurnCount": discuss_turns,
         "discussCount": discuss_count,
         "discussReadyCount": discuss_ready_count,
         "draftProposeCount": draft_propose_count,
         "approvalCommittedCount": approval_committed_count,
-        "handbackReturnedCount": handback_returned_count,
+        "handbackReturnedCount": handback_branch_count,
+        "handbackBranchCount": handback_branch_count,
+        "completedTaskCount": completed_task_count,
         "bakeoffOrReviewCount": bakeoff_or_review_count,
         "dispatchConversionRate": dispatch_conversion,
         "handbackCompletionRate": handback_completion,
+        "verifyTotalCount": verify_total,
         "verifyPassedCount": verify_passed,
         "verifyFailedCount": verify_failed,
         "verifyPassRate": verify_pass_rate,
@@ -494,31 +641,37 @@ def analyze_breakpoints(
         "leadTimeoutCount": lead_timeouts,
     }
 
-    base_funnel = max(1, discuss_count or draft_propose_count or 1)
+    base_funnel = max(1, discuss_count or draft_propose_count or approval_committed_count or 1)
     funnel = [
         {
             "key": "discuss_started",
-            "label": "方案讨论",
+            "label": "方案讨论（会话）",
             "count": discuss_count,
             "pct": 100 if discuss_count > 0 else 0,
         },
         {
             "key": "draft_proposed",
-            "label": "提交草案",
+            "label": "提交草案（请求）",
             "count": draft_propose_count,
             "pct": round(min(100, (draft_propose_count / base_funnel) * 100)),
         },
         {
             "key": "approval_committed",
-            "label": "High IL 批准",
+            "label": "High IL 批准（任务）",
             "count": approval_committed_count,
             "pct": round(min(100, (approval_committed_count / base_funnel) * 100)),
         },
         {
             "key": "handback_returned",
-            "label": "成员交回",
-            "count": handback_returned_count,
-            "pct": round(min(100, (handback_returned_count / base_funnel) * 100)),
+            "label": "成员分支交回",
+            "count": handback_branch_count,
+            "pct": round(min(100, (handback_branch_count / base_funnel) * 100)),
+        },
+        {
+            "key": "task_completed",
+            "label": "整单完成",
+            "count": completed_task_count,
+            "pct": round(min(100, (completed_task_count / base_funnel) * 100)),
         },
         {
             "key": "bakeoff_or_review_done",
@@ -529,7 +682,7 @@ def analyze_breakpoints(
     ]
 
     breakpoints: list[dict[str, str]] = []
-    if discuss_count >= 3 and dispatch_conversion < 0.45:
+    if discuss_count >= 3 and dispatch_conversion is not None and dispatch_conversion < 0.45:
         breakpoints.append({
             "severity": "high",
             "code": "discuss_abandon_high",
@@ -537,7 +690,7 @@ def analyze_breakpoints(
             "metric": f"{draft_propose_count}/{discuss_count} ({round(dispatch_conversion * 100)}%)",
             "recommendation": "检查主控收敛提示是否清晰，减少来回澄清轮次或更快给出可直接派工草案。",
         })
-    if verify_total >= 1 and (verify_failed >= 2 or verify_pass_rate < 0.85):
+    if verify_total >= 1 and verify_pass_rate is not None and (verify_failed >= 2 or verify_pass_rate < 0.85):
         breakpoints.append({
             "severity": "high" if verify_pass_rate < 0.7 else "medium",
             "code": "verify_hook_rework",
@@ -553,7 +706,7 @@ def analyze_breakpoints(
             "metric": f"超时 {lead_timeouts} / {lead_total} 次（P95 {kpis['leadLatencyP95Ms']}ms）",
             "recommendation": "保持静态前缀固化与精简摘要输入，必要时切换默认规则辅助或检查 CLI 负载。",
         })
-    if prefix_transitions >= 3 and prefix_stability < 0.60:
+    if prefix_transitions >= 3 and prefix_stability is not None and prefix_stability < 0.60:
         breakpoints.append({
             "severity": "medium",
             "code": "prefix_cache_thrash",
@@ -605,7 +758,17 @@ def analyze_breakpoints(
         "funnel": funnel,
         "breakpoints": breakpoints,
         "hostReliability": host_reliability,
+        "uiInteractions": {
+            "total": sum(ui_action_counts.values()),
+            "byAction": dict(sorted(ui_action_counts.items())),
+        },
     }
+
+
+def _fmt_pct(val: Any) -> str:
+    if val is None:
+        return "暂无样本"
+    return f"{round(float(val) * 100)}%"
 
 
 def render_breakpoint_report_md(summary: dict[str, Any]) -> str:
@@ -615,9 +778,10 @@ def render_breakpoint_report_md(summary: dict[str, Any]) -> str:
         f"# Team up 使用断点分析报告（近 {summary.get('windowHours', 168)} 小时）",
         "",
         f"- 生成时间：`{summary.get('generatedAt', '')}`",
-        f"- 讨论 → 派工转化率：**{round(float(k.get('dispatchConversionRate', 0)) * 100)}%**（{k.get('draftProposeCount', 0)}/{k.get('discussCount', 0)}）",
-        f"- 验证门禁通过率：**{round(float(k.get('verifyPassRate', 1)) * 100)}%**（拦截 {k.get('verifyFailedCount', 0)} 次）",
-        f"- 前缀稳定率 / 会话复用率：**{round(float(k.get('prefixStabilityRate', 1)) * 100)}%** / **{round(float(k.get('sessionReuseRate', 0)) * 100)}%**",
+        f"- 讨论 → 派工转化率：**{_fmt_pct(k.get('dispatchConversionRate'))}**（{k.get('draftProposeCount', 0)}/{k.get('discussCount', 0)} 独立会话）",
+        f"- 验证门禁通过率：**{_fmt_pct(k.get('verifyPassRate'))}**（共 {k.get('verifyTotalCount', 0)} 次，拦截 {k.get('verifyFailedCount', 0)} 次）",
+        f"- 前缀稳定率 / 会话复用率：**{_fmt_pct(k.get('prefixStabilityRate'))}** / **{_fmt_pct(k.get('sessionReuseRate'))}**",
+        f"- 整单完成 / 分支交回：**{k.get('completedTaskCount', 0)}** 单 / **{k.get('handbackBranchCount', 0)}** 分支",
         f"- 主控响应耗时 P50 / P95：`{k.get('leadLatencyP50Ms', 0)}ms` / `{k.get('leadLatencyP95Ms', 0)}ms`",
         "",
         "## 协作漏斗",

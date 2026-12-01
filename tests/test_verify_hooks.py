@@ -253,11 +253,44 @@ hooks:
             Service._pin_attempt_worktree(stub, bad_attempt_missing, items)
         self.assertEqual(err1.exception.code, "verify_hook_failed")
 
-        # Tampered verifyConfigSha256 -> rejected
-        tampered_lease = {
+        # Incomplete verify tuple -> _result_valid rejects with headless_result_unverified
+        partial_lease = {
             **base_lease,
             "result": {**base_lease["result"], "verifyConfigSha256": "0" * 64, "verifyPassedCount": 1},
         }
+        with self.assertRaises(DomainError) as err_partial:
+            Service._pin_attempt_worktree(stub, {**bad_attempt_missing, "native_delivery_json": json.dumps(partial_lease)}, items)
+        self.assertEqual(err_partial.exception.code, "headless_result_unverified")
+
+        # Complete 5-tuple with tampered verifyConfigSha256 -> SYSTEM coordinator rejects with verify_hook_failed
+        from trisession.verify_hooks import (
+            compute_worktree_content_sha256,
+            export_frozen_declarative_material,
+            run_lease_verify_hooks,
+        )
+        wt_sha = compute_worktree_content_sha256(self.worktree, exclude_rel={receipt_rel})
+        tampered_lease = {
+            **base_lease,
+            "result": {
+                **base_lease["result"],
+                "verifyConfigSha256": "0" * 64,
+                "verifyPassedCount": 1,
+                "verifyRequiredPassed": 1,
+                "verifyRunId": run_id,
+                "verifyWorktreeSha256": wt_sha,
+            },
+        }
+        # Also verify export_frozen_declarative_material + run_lease_verify_hooks work WITHOUT repo=
+        mat = export_frozen_declarative_material(self.repo, self.base)
+        self.assertIsNotNone(mat)
+        self.assertEqual(mat["configSha256"], cfg_sha)
+        self.assertEqual(mat["minRequired"], 1)
+        lease_res = run_lease_verify_hooks(
+            self.worktree, mat, allowed_executables=[Path(sys.executable).name]
+        )
+        self.assertTrue(lease_res["ok"])
+        self.assertEqual(lease_res["requiredPassedCount"], 1)
+
         with self.assertRaises(DomainError) as err2:
             Service._pin_attempt_worktree(stub, {**bad_attempt_missing, "native_delivery_json": json.dumps(tampered_lease)}, items)
         self.assertEqual(err2.exception.code, "verify_hook_failed")
@@ -265,16 +298,62 @@ hooks:
         # Zero verifyPassedCount when required check exists -> rejected
         zero_passed_lease = {
             **base_lease,
-            "result": {**base_lease["result"], "verifyConfigSha256": cfg_sha, "verifyPassedCount": 0},
+            "result": {
+                **base_lease["result"],
+                "verifyConfigSha256": cfg_sha,
+                "verifyPassedCount": 0,
+                "verifyRequiredPassed": 0,
+                "verifyRunId": run_id,
+                "verifyWorktreeSha256": wt_sha,
+            },
         }
         with self.assertRaises(DomainError) as err3:
             Service._pin_attempt_worktree(stub, {**bad_attempt_missing, "native_delivery_json": json.dumps(zero_passed_lease)}, items)
         self.assertEqual(err3.exception.code, "verify_hook_failed")
 
-        # Valid paired verifyConfigSha256 & verifyPassedCount -> accepted & pinned
+        # Mismatched verifyRunId -> rejected
+        bad_run_lease = {
+            **base_lease,
+            "result": {
+                **base_lease["result"],
+                "verifyConfigSha256": cfg_sha,
+                "verifyPassedCount": 1,
+                "verifyRequiredPassed": 1,
+                "verifyRunId": "9" * 64,
+                "verifyWorktreeSha256": wt_sha,
+            },
+        }
+        with self.assertRaises(DomainError) as err4:
+            Service._pin_attempt_worktree(stub, {**bad_attempt_missing, "native_delivery_json": json.dumps(bad_run_lease)}, items)
+        self.assertEqual(err4.exception.code, "verify_hook_failed")
+
+        # Valid 64-hex verifyWorktreeSha256 that does NOT match actual sealed worktree -> rejected
+        bad_wt_sha_lease = {
+            **base_lease,
+            "result": {
+                **base_lease["result"],
+                "verifyConfigSha256": cfg_sha,
+                "verifyPassedCount": 1,
+                "verifyRequiredPassed": 1,
+                "verifyRunId": run_id,
+                "verifyWorktreeSha256": "2" * 64,
+            },
+        }
+        with self.assertRaises(DomainError) as err5:
+            Service._pin_attempt_worktree(stub, {**bad_attempt_missing, "native_delivery_json": json.dumps(bad_wt_sha_lease)}, items)
+        self.assertEqual(err5.exception.code, "verify_hook_failed")
+
+        # Valid paired 5-tuple -> accepted & pinned
         good_lease = {
             **base_lease,
-            "result": {**base_lease["result"], "verifyConfigSha256": cfg_sha, "verifyPassedCount": 1},
+            "result": {
+                **base_lease["result"],
+                "verifyConfigSha256": cfg_sha,
+                "verifyPassedCount": 1,
+                "verifyRequiredPassed": 1,
+                "verifyRunId": run_id,
+                "verifyWorktreeSha256": wt_sha,
+            },
         }
         pinned = Service._pin_attempt_worktree(
             stub, {**bad_attempt_missing, "native_delivery_json": json.dumps(good_lease)}, items
@@ -282,6 +361,101 @@ hooks:
         self.assertEqual(pinned["verificationHooks"]["declarativeState"], "passed")
         self.assertEqual(pinned["verificationHooks"]["declarativeChecked"], 1)
         self.assertEqual(pinned["verificationHooks"]["declarativeConfigSha256"], cfg_sha)
+        self.assertEqual(pinned["verificationHooks"]["declarativeAttestation"], "authorized_medium_il_runner_bound")
+
+    def test_phase12_dual_orca_yaml_schemas_and_lease_cancel_job_object(self):
+        from trisession.verify_hooks import (
+            declarative_config_sha256,
+            export_frozen_declarative_material,
+            run_lease_verify_hooks,
+        )
+
+        # 1. Valid declarative orca.yaml (checks:) MUST NOT fail legacy verify_handback()!
+        self.freeze({
+            "orca.yaml": (
+                f"version: 1\n"
+                f"checks:\n"
+                f"  - name: orca-decl\n"
+                f"    command: [\"{sys.executable.replace(chr(92), chr(92)*2)}\", \"-c\", \"print('orca-ok')\"]\n"
+                f"    required: true\n"
+            ).encode("utf-8"),
+        })
+        self.assertIsNotNone(declarative_config_sha256(self.repo, self.base))
+        self.assertIsNotNone(export_frozen_declarative_material(self.repo, self.base))
+        (self.worktree / "note.txt").write_text("hi\n", encoding="utf-8")
+        # pin() invokes verify_handback(self.repo, self.base, candidate, changed) — must pass cleanly!
+        vh_res = self.pin()
+        self.assertIsNone(vh_res)
+
+        # 2. Lease cancellation stops running check & kills descendant process tree inside Job Object
+        import threading
+        pid_file = self.worktree / "lease_child.pid"
+        script = (
+            "import subprocess, sys, time; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+            "time.sleep(30)"
+        )
+        material = {
+            "configSha256": "a" * 64,
+            "minRequired": 1,
+            "checks": [
+                {
+                    "name": "cancellable-tree",
+                    "command": [sys.executable, "-c", script],
+                    "timeoutSec": 15.0,
+                    "required": True,
+                }
+            ],
+        }
+        stop = threading.Event()
+        threading.Timer(0.35, stop.set).start()
+        res_cancel = run_lease_verify_hooks(
+            self.worktree,
+            material,
+            allowed_executables=[Path(sys.executable).name],
+            cancelled=stop.is_set,
+        )
+        self.assertTrue(res_cancel["blockedHandback"])
+        self.assertEqual(res_cancel["reasonCode"], "cancelled")
+        self.assertTrue(res_cancel["checks"][0]["cancelled"])
+        if pid_file.exists():
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            if os.name == "nt":
+                probe = subprocess.run(
+                    ["tasklist", "/FI", f"PID eq {grandchild_pid}", "/NH"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotIn(str(grandchild_pid), probe.stdout)
+
+        # 3. Expired lease deadline stops check cleanly before spawn
+        res_expired = run_lease_verify_hooks(
+            self.worktree,
+            material,
+            allowed_executables=[Path(sys.executable).name],
+            deadline_mono=time.monotonic() - 1.0,
+        )
+        self.assertTrue(res_expired["blockedHandback"])
+        self.assertEqual(res_expired["reasonCode"], "verify_hook_timeout")
+
+        # 4. Reject Windows drive-relative (C:subdir) and root-relative (\foo, /foo) cwdRel
+        for bad_cwd in ("C:subdir", "\\foo", "/foo", "../escape"):
+            bad_mat = {
+                "configSha256": "a" * 64,
+                "minRequired": 1,
+                "checks": [
+                    {
+                        "name": "bad-cwd",
+                        "command": [sys.executable, "-c", "print('ok')"],
+                        "timeoutSec": 5.0,
+                        "required": True,
+                        "cwdRel": bad_cwd,
+                    }
+                ],
+            }
+            with self.assertRaises(VerifyHookError) as cw_err:
+                run_lease_verify_hooks(self.worktree, bad_mat, allowed_executables=[Path(sys.executable).name])
+            self.assertEqual(cw_err.exception.code, "verify_hook_config_invalid")
 
     def test_phase12_frozen_base_timeout_returns_verify_hook_timeout(self):
         self.freeze({

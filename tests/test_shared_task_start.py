@@ -542,3 +542,67 @@ class SharedTaskStartTests(unittest.TestCase):
             self.assertNotIn("sk-live-secret-9988776655443322", dsh_text)
             self.assertIn("流式适配器", oc_text)
             self.assertNotEqual(dsh_text, oc_text)
+
+    def test_blocker3_bakeoff_rejects_arbitrary_paths_mismatched_hashes_and_non_bakeoff_tasks(self):
+        from trisession.bakeoff_projection import detect_bound_bakeoff
+        from trisession.shared_task_start import DomainError, propose
+
+        base_req = {
+            "op": "task_draft_propose",
+            "title": "非法比稿路径拦截测试",
+            "scope": "只允许规范比稿路径",
+            "taskKind": "bakeoff",
+            "plan": {
+                "codex": "汇总对比",
+                "dsh": "写比稿 A",
+                "opencode": "写比稿 B",
+            },
+        }
+
+        # 1. Arbitrary relative path rejected
+        with self.assertRaises(DomainError):
+            propose(
+                self.service, self.deployment,
+                {**base_req, "request_id": "start-" + "1" * 32, "exclusivePaths": {"dsh": ["src/any.py"], "opencode": ["docs/proposals/bakeoff-11223344-opencode.md"]}},
+                self.medium.session_id,
+            )
+
+        # 2. Mismatched round hashes across roles rejected
+        with self.assertRaises(DomainError):
+            propose(
+                self.service, self.deployment,
+                {**base_req, "request_id": "start-" + "2" * 32, "exclusivePaths": {"dsh": ["docs/proposals/bakeoff-11223344-dsh.md"], "opencode": ["docs/proposals/bakeoff-aabbccdd-opencode.md"]}},
+                self.medium.session_id,
+            )
+
+        # 3. Multiple paths for one role rejected
+        with self.assertRaises(DomainError):
+            propose(
+                self.service, self.deployment,
+                {**base_req, "request_id": "start-" + "3" * 32, "exclusivePaths": {"dsh": ["docs/proposals/bakeoff-11223344-dsh.md", "docs/proposals/bakeoff-11223344-extra.md"], "opencode": ["docs/proposals/bakeoff-11223344-opencode.md"]}},
+                self.medium.session_id,
+            )
+
+        # 4. Non-bakeoff standard task using bakeoff-shaped filenames MUST NOT be detected as bakeoff
+        std_req = {
+            "op": "propose_task",
+            "request_id": "start-" + "4" * 32,
+            "title": "普通任务借用同名路径",
+            "scope": "ordinary task",
+            "taskKind": "standard",
+            "plan": {
+                "codex": "汇总",
+                "dsh": "改文档 1",
+                "opencode": "改文档 2",
+            },
+            "exclusivePaths": {
+                "dsh": ["docs/proposals/bakeoff-11223344-dsh.md"],
+                "opencode": ["docs/proposals/bakeoff-11223344-opencode.md"],
+            },
+        }
+        std_out = propose(self.service, self.deployment, std_req, self.medium.session_id)
+        self.assertEqual(std_out["state"], "pending")
+        dec = self.decide(self.card(std_out["requestId"]))
+        self.assertEqual(dec["state"], "committed")
+        with self.service.store.connect() as conn:
+            self.assertIsNone(detect_bound_bakeoff(self.service, conn, dec["taskId"]))

@@ -1,6 +1,7 @@
 """Unit and HTTP tests for local SQLite usage telemetry and breakpoint analytics."""
 from __future__ import annotations
 
+from contextlib import closing
 from http.client import HTTPConnection
 import json
 from pathlib import Path
@@ -102,24 +103,39 @@ class UsageTelemetryUnitTests(unittest.TestCase):
         self.addCleanup(conn.close)
         now_ms = int(time.time() * 1000)
 
-        # 1 + 3 + 4: 5 lead.discuss events (2 timeouts), changing prefixSha256 (thrash), mixed reuse
+        # 1 + 3 + 4: 5 distinct lead.discuss sessions (3 timeouts, 8 total turns with changing prefixSha256 on disc-0)
         for idx in range(5):
-            is_timeout = idx < 2
+            is_timeout = idx < 3
             usage_telemetry.record_event(
                 conn,
                 category="lead",
                 action="discuss",
                 task_id="TASK-THRASH",
+                entity_id=f"disc-{idx}",
                 role="codex",
                 mode="discuss",
                 outcome="timeout" if is_timeout else ("reused" if idx == 4 else "ok"),
                 duration_ms=1000 + idx * 500,
                 meta={
-                    "prefixSha256": f"sha-{idx}",
+                    "prefixSha256": f"sha-init-{idx}",
                     "sessionReused": idx == 4,
                     "readyToDispatch": idx == 4,
                 },
-                ts_ms=now_ms - (1000 * (10 - idx)),
+                ts_ms=now_ms - (1000 * (12 - idx)),
+            )
+        for extra in range(3):
+            usage_telemetry.record_event(
+                conn,
+                category="lead",
+                action="discuss",
+                task_id="TASK-THRASH",
+                entity_id="disc-0",
+                role="codex",
+                mode="discuss",
+                outcome="ok",
+                duration_ms=1200 + extra * 100,
+                meta={"prefixSha256": f"sha-drift-{extra}", "sessionReused": False},
+                ts_ms=now_ms - (1000 * (6 - extra)),
             )
 
         # Only 1 draft propose -> 1/5 = 20% < 45% -> triggers discuss_abandon_high
@@ -128,6 +144,7 @@ class UsageTelemetryUnitTests(unittest.TestCase):
             category="draft",
             action="propose",
             task_id="TASK-THRASH",
+            entity_id="req-thrash-1",
             role="codex",
             outcome="ok",
             ts_ms=now_ms - 4000,
@@ -166,13 +183,14 @@ class UsageTelemetryUnitTests(unittest.TestCase):
         summary = usage_telemetry.analyze_breakpoints(conn, window_hours=24, now_ms=now_ms)
         kpis = summary["kpis"]
         self.assertEqual(kpis["discussCount"], 5)
+        self.assertEqual(kpis["discussTurnCount"], 8)
         self.assertEqual(kpis["draftProposeCount"], 1)
-        self.assertEqual(kpis["leadTimeoutCount"], 2)
+        self.assertEqual(kpis["leadTimeoutCount"], 3)
         self.assertEqual(kpis["verifyPassedCount"], 1)
         self.assertEqual(kpis["verifyFailedCount"], 2)
         self.assertAlmostEqual(kpis["dispatchConversionRate"], 0.2, places=3)
         self.assertAlmostEqual(kpis["prefixStabilityRate"], 0.0, places=3)
-        self.assertAlmostEqual(kpis["sessionReuseRate"], 0.2, places=3)
+        self.assertAlmostEqual(kpis["sessionReuseRate"], 1 / 8, places=3)
         self.assertGreaterEqual(kpis["leadLatencyP95Ms"], kpis["leadLatencyP50Ms"])
 
         codes = [bp["code"] for bp in summary["breakpoints"]]
@@ -231,6 +249,122 @@ class UsageTelemetryUnitTests(unittest.TestCase):
         dumped = json.dumps(list(row))
         self.assertNotIn("SUPER_SECRET_USER_PROMPT", dumped)
         self.assertNotIn("RAW_DIFF_SHOULD_NOT_STORE", dumped)
+
+    def test_blocker6_browser_ui_allowlist_entity_funnel_null_rates_and_persistent_dedup(self) -> None:
+        conn = self._mem_conn()
+        self.addCleanup(conn.close)
+
+        # 1. browser_ui strict allowlist rejects forged business events, bad outcomes, reason codes, durations, & bad meta
+        with self.assertRaisesRegex(ValueError, "disallowed_ui_telemetry_event"):
+            usage_telemetry.record_event(conn, category="verify", action="worker_handback", source="browser_ui")
+        with self.assertRaisesRegex(ValueError, "disallowed_ui_telemetry_event"):
+            usage_telemetry.record_event(conn, category="lead", action="discuss", source="browser_ui")
+        with self.assertRaisesRegex(ValueError, "disallowed_ui_telemetry_fields"):
+            usage_telemetry.record_event(conn, category="ui", action="mode_switch", source="browser_ui", outcome="blocked")
+        with self.assertRaisesRegex(ValueError, "disallowed_ui_telemetry_fields"):
+            usage_telemetry.record_event(conn, category="ui", action="mode_switch", source="browser_ui", reason_code="x")
+        with self.assertRaisesRegex(ValueError, "disallowed_ui_telemetry_fields"):
+            usage_telemetry.record_event(conn, category="ui", action="mode_switch", source="browser_ui", duration_ms=12)
+        with self.assertRaisesRegex(ValueError, "invalid_telemetry_meta_value"):
+            usage_telemetry.record_event(
+                conn, category="ui", action="mode_switch", source="browser_ui",
+                meta={"fromMode": "hacked", "toMode": "discuss"},
+            )
+
+        # Empty denominator honesty: None rates + "暂无样本" in Markdown
+        empty_sum = usage_telemetry.analyze_breakpoints(conn, window_hours=24)
+        self.assertIsNone(empty_sum["kpis"]["verifyPassRate"])
+        self.assertIsNone(empty_sum["kpis"]["dispatchConversionRate"])
+        self.assertIsNone(empty_sum["kpis"]["prefixStabilityRate"])
+        self.assertIsNone(empty_sum["kpis"]["sessionReuseRate"])
+        empty_md = usage_telemetry.render_breakpoint_report_md(empty_sum)
+        self.assertIn("暂无样本", empty_md)
+        self.assertNotIn("100%", empty_md)
+        self.assertNotIn("100.0%", empty_md)
+
+        # 2. 3 discuss turns sharing 1 discussion entity_id + 1 draft.propose -> 100% conversion (not 33.33%)
+        for _turn in range(3):
+            usage_telemetry.record_event(
+                conn,
+                category="lead",
+                action="discuss",
+                task_id="TASK-FUNNEL",
+                entity_id="disc-shared-1",
+                role="codex",
+                outcome="ok",
+                meta={"prefixSha256": "p" * 64, "sessionReused": _turn > 0},
+            )
+        usage_telemetry.record_event(
+            conn,
+            category="draft",
+            action="propose",
+            task_id="TASK-FUNNEL",
+            entity_id="req-shared-1",
+            role="codex",
+            outcome="ok",
+        )
+        # 1 branch worker_handback MUST NOT count as task_completed
+        usage_telemetry.record_event(
+            conn,
+            category="ops",
+            action="worker_handback",
+            task_id="TASK-FUNNEL",
+            entity_id="TASK-FUNNEL:dsh",
+            role="dsh",
+            outcome="ok",
+        )
+        funnel_mid = usage_telemetry.analyze_breakpoints(conn, window_hours=24)["kpis"]
+        self.assertEqual(funnel_mid["discussTurnCount"], 3)
+        self.assertEqual(funnel_mid["discussCount"], 1)
+        self.assertEqual(funnel_mid["draftProposeCount"], 1)
+        self.assertAlmostEqual(funnel_mid["dispatchConversionRate"], 1.0, places=4)
+        self.assertEqual(funnel_mid["handbackBranchCount"], 1)
+        self.assertEqual(funnel_mid["completedTaskCount"], 0)
+        self.assertAlmostEqual(funnel_mid["handbackCompletionRate"], 0.0, places=4)
+
+        # Funnel monotonicity: with 2 discuss sessions & 1 handback branch, handback_returned pct MUST be 50 (< 100)
+        usage_telemetry.record_event(
+            conn, category="lead", action="discuss", task_id="TASK-FUNNEL-2", entity_id="disc-shared-2", role="codex", outcome="ok",
+        )
+        funnel_check = usage_telemetry.analyze_breakpoints(conn, window_hours=24)["funnel"]
+        hb_row = next(r for r in funnel_check if r["key"] == "handback_returned")
+        self.assertEqual(hb_row["count"], 1)
+        self.assertEqual(hb_row["pct"], 50)
+
+        usage_telemetry.record_event(
+            conn,
+            category="ops",
+            action="task_completed",
+            task_id="TASK-FUNNEL",
+            entity_id="TASK-FUNNEL",
+            role="codex",
+            outcome="ok",
+        )
+        funnel_done = usage_telemetry.analyze_breakpoints(conn, window_hours=24)["kpis"]
+        self.assertEqual(funnel_done["completedTaskCount"], 1)
+        self.assertAlmostEqual(funnel_done["handbackCompletionRate"], 1.0, places=4)
+
+        # 3. Persistent SQLite telemetry_dedup survives connection close & reopen
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "dedup.sqlite3"
+            with closing(sqlite3.connect(db_file)) as c1:
+                usage_telemetry.ensure_schema(c1)
+                id1 = usage_telemetry.record_event(
+                    c1, category="ops", action="task_completed",
+                    task_id="TASK-D1", entity_id="TASK-D1", dedup_key="snap:task_completed:TASK-D1",
+                )
+                c1.commit()
+                self.assertGreater(id1, 0)
+            with closing(sqlite3.connect(db_file)) as c2:
+                usage_telemetry.ensure_schema(c2)
+                id2 = usage_telemetry.record_event(
+                    c2, category="ops", action="task_completed",
+                    task_id="TASK-D1", entity_id="TASK-D1", dedup_key="snap:task_completed:TASK-D1",
+                )
+                c2.commit()
+                self.assertEqual(id2, 0)
+                cnt = c2.execute("SELECT count(*) FROM telemetry_events").fetchone()[0]
+                self.assertEqual(cnt, 1)
 
 
 class TelemetryHttpApiTests(unittest.TestCase):
@@ -352,11 +486,23 @@ class TelemetryHttpApiTests(unittest.TestCase):
         self.assertEqual(status_pii, 400)
         self.assertEqual(pii_body["code"], "disallowed_telemetry_meta_key")
 
-        # Summary & report endpoints return valid payload
+        # Forged business event via browser UI telemetry endpoint is rejected with HTTP 400
+        st_forged, forged_body = self._req(
+            port,
+            "POST",
+            "/api/telemetry/event",
+            origin=origin,
+            body={"category": "verify", "action": "worker_handback", "outcome": "ok"},
+        )
+        self.assertEqual(st_forged, 400)
+        self.assertEqual(forged_body["code"], "disallowed_ui_telemetry_event")
+
+        # Summary & report endpoints return valid payload; browser_ui events stay out of backend KPIs
         status_sum, sum_body = self._req(port, "GET", "/api/telemetry/summary?window_hours=24", origin=origin)
         self.assertEqual(status_sum, 200)
         self.assertTrue(sum_body["ok"])
-        self.assertGreaterEqual(sum_body["summary"]["kpis"]["totalEvents"], 1)
+        self.assertGreaterEqual(sum_body["summary"]["kpis"]["uiEventCount"], 1)
+        self.assertEqual(sum_body["summary"]["kpis"]["totalEvents"], 0)
 
         status_rep, rep_body = self._req(port, "GET", "/api/telemetry/report?window_hours=24", origin=origin)
         self.assertEqual(status_rep, 200)

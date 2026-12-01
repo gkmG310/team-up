@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -155,12 +156,50 @@ def _zero_context_handoff_prompt(run: dict) -> str:
     )
 
 
+def _measure_worker_context_ratio(stdout_bytes: bytes, cumulative_chars: int, initial_ratio: float = 0.0) -> float:
+    """Measure real worker context ratio from CLI usage fields if present, falling back to transcript pressure."""
+    ratio = max(0.0, min(1.0, float(initial_ratio or 0.0)))
+    try:
+        text = stdout_bytes.decode("utf-8", errors="ignore")
+    except Exception:
+        text = ""
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        for key in ("contextRatio", "context_ratio"):
+            val = obj.get(key)
+            if type(val) in (int, float) and 0.0 <= float(val) <= 1.0:
+                ratio = max(ratio, float(val))
+        usage = obj.get("usage")
+        if isinstance(usage, dict):
+            u_ratio = usage.get("context_ratio", usage.get("contextRatio"))
+            if type(u_ratio) in (int, float) and 0.0 <= float(u_ratio) <= 1.0:
+                ratio = max(ratio, float(u_ratio))
+            inp = usage.get("input_tokens")
+            win = usage.get("context_window")
+            if type(inp) is int and type(win) is int and win > 0 and inp >= 0:
+                ratio = max(ratio, min(1.0, inp / float(win)))
+    est = min(1.0, max(0.0, cumulative_chars / 120000.0))
+    return round(max(ratio, est), 4)
+
+
 def command(role, executable, workspace, run):
     if role == "opencode":
         prompt = _zero_context_handoff_prompt(run)
+        if isinstance(run, dict) and run.get("reworkFeedback"):
+            prompt += "\nRework Feedback:\n" + _sanitize_cli_text(run["reworkFeedback"])
         return [str(executable), "run", "--format", "json", "--dir", str(workspace), prompt]
     payload = _stable_pinned_spec(run if isinstance(run, dict) else {})
     prompt = WORKER_STATIC_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if isinstance(run, dict) and run.get("reworkFeedback"):
+        prompt += "\n[VERIFY_REWORK_FEEDBACK]\n" + _sanitize_cli_text(run["reworkFeedback"])
     resume_sid = _valid_resume_session_id(role, run if isinstance(run, dict) else {})
     if role == "antigravity":
         argv = [str(executable), "--print", prompt, "--mode", "accept-edits", "--sandbox",
@@ -301,45 +340,137 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 or hashlib.sha256(cli.read_bytes()).hexdigest() != pin["sha256"]):
             raise ValueError("desktop CLI pin does not match")
         reason = "prompt_invalid"
-        argv = command(role, cli, workspace, effective_run)
+        _ = command(role, cli, workspace, effective_run)
         reason = "spawn_error"
-        reused = bool(_valid_resume_session_id(role, effective_run))
-        _emit_desktop_event(on_event, task_id=task_id, role=role, kind="worker_progress",
-                            text=f"{role} headless CLI job started",
-                            meta={"runId": effective_run.get("id"),
-                                  "prefixSha256": prefix_fingerprint(role, effective_run),
-                                  "sessionReused": reused})
-        result = run_headless_process(argv, workspace, timeout=RUN_TIMEOUT, cancelled=stop.is_set,
-                                      env=_child_env(role))
-        stdout, stderr, code = result.stdout, result.stderr, result.exit_code
-        if result.status == "exited":
-            outcome, reason = "cli_failed", "cli_exit" if code else "output_parse"
+        verify_material = effective_run.get("verifyMaterial") if isinstance(effective_run, dict) else None
+        raw_deadline = effective_run.get("deadline") if isinstance(effective_run, dict) else None
+        if raw_deadline is not None and type(raw_deadline) in (int, float) and math.isfinite(float(raw_deadline)):
+            raw_rem = float(raw_deadline) - time.time()
+            job_budget = 0.0 if raw_rem <= 0.0 else min(float(RUN_TIMEOUT), float(raw_rem))
         else:
-            outcome = reason = {"timeout": "timed_out", "cancelled": "cancelled",
-                                "output_limit": "output_limit"}[result.status]
-        if outcome == "cli_failed" and code == 0:
-            try:
-                native_id = session_id(role, stdout.decode("utf-8-sig"))
-            except (UnicodeError, ValueError):
-                pass
-            if isinstance(native_id, str) and 0 < len(native_id) <= 256:
-                outcome, reason = "completed", "completed"
-        if outcome == "completed" and isinstance(effective_run.get("base"), str) and _BASE_OID_RE.fullmatch(effective_run["base"]):
-            try:
-                v_res = verify_hooks.run_frozen_verify_hooks(workspace, effective_run["base"])
-            except verify_hooks.VerifyHookError as exc:
-                outcome, reason, native_id = "cli_failed", exc.code, None
+            raw_rem = effective_run.get("remainingSeconds", RUN_TIMEOUT) if isinstance(effective_run, dict) else RUN_TIMEOUT
+            if type(raw_rem) in (int, float) and math.isfinite(float(raw_rem)):
+                job_budget = 0.0 if float(raw_rem) <= 0.0 else min(float(RUN_TIMEOUT), float(raw_rem))
             else:
+                job_budget = float(RUN_TIMEOUT)
+        job_deadline = time.monotonic() + job_budget
+        raw_max_rework = effective_run.get("maxReworkTurns", 1) if verify_material is not None else 1
+        try:
+            max_turns = max(1, min(SESSION_REUSE_MAX_TURNS, int(raw_max_rework)))
+        except (TypeError, ValueError):
+            max_turns = 1
+        try:
+            cur_ctx_ratio = max(0.0, min(1.0, float(effective_run.get("initialContextRatio") or 0.0)))
+        except (TypeError, ValueError):
+            cur_ctx_ratio = 0.0
+        rework_turns = 0
+        session_reused_count = 0
+        session_reset_count = 0
+        cumulative_chars = 0
+        last_turn_sid = ""
+        rework_feedback = ""
+
+        for turn_idx in range(1, max_turns + 1):
+            if stop.is_set():
+                outcome, reason, native_id = "cancelled", "cancelled", None
+                break
+            rem_budget = job_deadline - time.monotonic()
+            if rem_budget <= 1.0:
+                outcome, reason, native_id = "timed_out", "timed_out", None
+                break
+
+            turn_run = dict(effective_run)
+            if turn_idx > 1:
+                turn_run["reworkFeedback"] = rework_feedback
+                if (
+                    role in ("antigravity", "kimicode")
+                    and last_turn_sid
+                    and _SAFE_SESSION_ID_RE.fullmatch(last_turn_sid)
+                    and cur_ctx_ratio < SESSION_REUSE_CONTEXT_CAP
+                ):
+                    turn_run["resumeSessionId"] = last_turn_sid
+                    turn_run["resumeTaskId"] = task_id
+                    session_reused_count += 1
+                else:
+                    turn_run.pop("resumeSessionId", None)
+                    session_reset_count += 1
+
+            argv = command(role, cli, workspace, turn_run)
+            reused = bool(_valid_resume_session_id(role, turn_run))
+            rework_turns = turn_idx
+            _emit_desktop_event(on_event, task_id=task_id, role=role, kind="worker_progress",
+                                text=f"{role} headless CLI job started (turn {turn_idx})",
+                                meta={"runId": effective_run.get("id"),
+                                      "prefixSha256": prefix_fingerprint(role, turn_run),
+                                      "sessionReused": reused})
+            cli_rem = job_deadline - time.monotonic()
+            if cli_rem <= 0.0:
+                outcome, reason, native_id = "timed_out", "timed_out", None
+                break
+            cli_timeout = min(float(RUN_TIMEOUT), cli_rem)
+            result = run_headless_process(argv, workspace, timeout=cli_timeout, cancelled=stop.is_set,
+                                          env=_child_env(role))
+            stdout, stderr, code = result.stdout, result.stderr, result.exit_code
+            cumulative_chars += sum(len(str(part)) for part in argv) + len(stdout)
+            cur_ctx_ratio = _measure_worker_context_ratio(stdout, cumulative_chars, cur_ctx_ratio)
+
+            if result.status == "exited":
+                outcome, reason = "cli_failed", "cli_exit" if code else "output_parse"
+            else:
+                outcome = reason = {"timeout": "timed_out", "cancelled": "cancelled",
+                                    "output_limit": "output_limit"}[result.status]
+            native_id = None
+            if outcome == "cli_failed" and code == 0:
+                try:
+                    native_id = session_id(role, stdout.decode("utf-8-sig"))
+                except (UnicodeError, ValueError):
+                    pass
+                if isinstance(native_id, str) and 0 < len(native_id) <= 256:
+                    outcome, reason = "completed", "completed"
+            if outcome != "completed":
+                break
+
+            last_turn_sid = native_id.strip()
+            if verify_material is not None:
+                try:
+                    v_res = verify_hooks.run_lease_verify_hooks(
+                        workspace,
+                        verify_material,
+                        deadline_mono=job_deadline,
+                        cancelled=stop.is_set,
+                    )
+                except verify_hooks.VerifyHookError as exc:
+                    outcome, reason, native_id = "cli_failed", exc.code, None
+                    break
                 if v_res.get("configured"):
                     if v_res.get("blockedHandback"):
-                        outcome = "cli_failed"
-                        reason = str(v_res.get("reasonCode") or "verify_hook_failed")
-                        native_id = None
-                    else:
-                        verify_extra = {
-                            "verifyConfigSha256": v_res["configSha256"],
-                            "verifyPassedCount": v_res["passedCount"],
-                        }
+                        r_code = str(v_res.get("reasonCode") or "verify_hook_failed")
+                        rework_feedback = str(v_res.get("failedSummary") or r_code)
+                        if r_code == "cancelled" or stop.is_set():
+                            outcome, reason, native_id = "cancelled", "cancelled", None
+                            break
+                        if r_code == "verify_hook_timeout":
+                            outcome, reason, native_id = "cli_failed", "verify_hook_timeout", None
+                            break
+                        if turn_idx < max_turns and (job_deadline - time.monotonic()) > 30.0:
+                            outcome, reason, native_id = "cli_failed", r_code, None
+                            continue
+                        outcome, reason, native_id = "cli_failed", r_code, None
+                        break
+                    wt_sha = verify_hooks.compute_worktree_content_sha256(workspace)
+                    verify_extra = {
+                        "verifyConfigSha256": v_res["configSha256"],
+                        "verifyPassedCount": v_res["passedCount"],
+                        "verifyRequiredPassed": v_res["requiredPassedCount"],
+                        "verifyRunId": str(effective_run.get("id") or ""),
+                        "verifyWorktreeSha256": wt_sha,
+                        "reworkTurns": rework_turns,
+                        "sessionReusedCount": session_reused_count,
+                        "sessionResetCount": session_reset_count,
+                        "contextRatioMilli": max(0, min(1000, int(round(cur_ctx_ratio * 1000)))),
+                    }
+                    break
+            break
     except (KeyError, OSError, TypeError, ValueError) as exc:
         outcome = "launch_failed"
         win_error = getattr(exc, "winerror", None)

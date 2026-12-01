@@ -94,6 +94,13 @@ _BARELY_CONFIRMED_RE = re.compile(
 _UNRESOLVED_DISCUSS_HINTS: tuple[str, ...] = (
     "还没定", "未定", "待确认", "不确定", "暂不派工", "先不派工", "先聊聊", "再讨论", "再看看", "先讨论",
 )
+_EXPLICIT_NO_DISPATCH_HINTS: tuple[str, ...] = (
+    "不要派工", "别派工", "不派工", "先不要派", "先别派", "暂不派工", "暂不提交",
+    "只比较", "只对比", "先比较", "先对比", "仅讨论", "只讨论", "只分析",
+)
+_CONSTRAINT_LINE_MARKERS: tuple[str, ...] = (
+    "要求", "约束", "禁止", "必须", "保留", "严禁", "不要", "不得", "不能", "仅限", "只允许",
+)
 DEFAULT_BAKEOFF_POOL: tuple[str, ...] = (
     "dsh",
     "kimicode",
@@ -1094,15 +1101,17 @@ def _extract_pinned_spec(
         first_line = sanitize_draft_text(first_user.splitlines()[0], max_chars=120)
         goal = first_line or sanitize_draft_text(first_user, max_chars=80)
     initial_constraints: list[str] = []
-    for line in first_user.splitlines():
-        cl = sanitize_draft_text(re.sub(r"\s+", " ", line), max_chars=140)
-        if cl and any(k in cl for k in ("要求", "约束", "禁止", "必须", "保留", "严禁")):
+    for seg in re.split(r"[\n。；;，,]+", first_user):
+        cl = sanitize_draft_text(re.sub(r"\s+", " ", seg), max_chars=180)
+        if cl and any(k in cl for k in _CONSTRAINT_LINE_MARKERS) and not any(
+            nd in cl for nd in _EXPLICIT_NO_DISPATCH_HINTS
+        ):
             if cl not in initial_constraints:
                 initial_constraints.append(cl)
     return {
         "anchor": "turn1",
         "goal": goal,
-        "initialConstraints": initial_constraints[:6],
+        "initialConstraints": initial_constraints[:8],
         "candidateRoles": list(DEFAULT_BAKEOFF_POOL),
     }
 
@@ -1129,15 +1138,17 @@ def _extract_dynamic_carryforward(cleaned_messages: list[dict[str, str]], *, mod
                 break
     constraints: list[str] = []
     for msg in user_turns:
-        for line in msg.splitlines():
-            cl = sanitize_draft_text(re.sub(r"\s+", " ", line), max_chars=140)
-            if cl and any(k in cl for k in ("要求", "约束", "禁止", "必须", "保留", "严禁")):
+        for seg in re.split(r"[\n。；;，,]+", msg):
+            cl = sanitize_draft_text(re.sub(r"\s+", " ", seg), max_chars=180)
+            if cl and any(k in cl for k in _CONSTRAINT_LINE_MARKERS) and not any(
+                nd in cl for nd in _EXPLICIT_NO_DISPATCH_HINTS
+            ):
                 if cl not in constraints:
                     constraints.append(cl)
     return {
         "mode": mode,
         "chosenOption": chosen_option,
-        "constraints": constraints[:6],
+        "constraints": constraints[:8],
     }
 
 
@@ -1442,8 +1453,8 @@ def build_bakeoff_draft(
         "title": clean_title,
         "scope": (
             f"多端独立比稿（参与端：{', '.join(final_roles)}；"
-            f"评审维度：{'、'.join(criteria_list)}；主题：{clean_topic[:240]}）"
-        ),
+            f"评审维度：{'、'.join(criteria_list)}；主题：{clean_topic[:1200]}）"
+        )[:2400],
         "taskRef": task_ref,
         "topicHash": topic_hash,
         "participants": final_roles,
@@ -1498,7 +1509,17 @@ def _synthesize_discussion_brief(
     if not substantive_goal:
         substantive_goal = sanitize_draft_text(latest_user, max_chars=80)
 
-    # Carry forward earlier user context / constraints + assistant definitions referenced by user selection.
+    # Carry forward ALL early mandatory constraints across every turn (from Turn 1 onward)
+    early_mandatory: list[str] = []
+    for msg in user_turns:
+        for seg in re.split(r"[\n。；;，,]+", msg):
+            cl = sanitize_draft_text(re.sub(r"\s+", " ", seg), max_chars=200)
+            if cl and any(k in cl for k in _CONSTRAINT_LINE_MARKERS) and not any(
+                nd in cl for nd in _EXPLICIT_NO_DISPATCH_HINTS
+            ):
+                if cl not in early_mandatory:
+                    early_mandatory.append(cl)
+
     prior_notes: list[str] = []
     for msg in user_turns[:-1]:
         s = sanitize_draft_text(re.sub(r"\s+", " ", msg), max_chars=260)
@@ -1521,18 +1542,18 @@ def _synthesize_discussion_brief(
         if not selected_def:
             selected_def = sanitize_draft_text(re.sub(r"\s+", " ", assistant_turns[-1]), max_chars=260)
 
-    explicit_constraints: list[str] = []
+    merged_constraints: list[str] = list(early_mandatory)
     if model_constraints is not None:
         for c in model_constraints:
             sc = sanitize_draft_text(c, max_chars=180)
-            if sc and sc not in explicit_constraints:
-                explicit_constraints.append(sc)
+            if sc and sc not in merged_constraints:
+                merged_constraints.append(sc)
 
     parts = [f"目标：{substantive_goal}"]
     if selected_def:
         parts.append(f"已选方案：{selected_def}")
-    if explicit_constraints:
-        parts.append("硬约束：" + "；".join(explicit_constraints[:4]))
+    if merged_constraints:
+        parts.append("硬约束：" + "；".join(merged_constraints[:8]))
     elif prior_notes:
         parts.append("前文约束：" + "；".join(prior_notes[-2:]))
     latest_clean = sanitize_draft_text(re.sub(r"\s+", " ", latest_user), max_chars=240)
@@ -1754,10 +1775,15 @@ def discuss_with_lead(
             if isinstance(raw_resp.get("bakeoffSuggested"), bool)
             else (mode == "bakeoff" or len(suggested_roles) >= 2)
         )
+        no_dispatch_intent = any(tok in latest_user for tok in _EXPLICIT_NO_DISPATCH_HINTS)
+        if no_dispatch_intent and mode == "bakeoff":
+            bakeoff_suggested = False
         ready_to_dispatch = (
-            bool(raw_resp["readyToDispatch"])
-            if isinstance(raw_resp.get("readyToDispatch"), bool)
-            else True
+            False if no_dispatch_intent else (
+                bool(raw_resp["readyToDispatch"])
+                if isinstance(raw_resp.get("readyToDispatch"), bool)
+                else True
+            )
         )
     else:
         source = "rules_fallback"
@@ -1771,9 +1797,18 @@ def discuss_with_lead(
             if not healthy:
                 role_quota_notes.append(f"{r}：{q_reason}")
         bakeoff_suggested = mode == "bakeoff" or len(suggested_roles) >= 2
+        no_dispatch_intent = any(tok in latest_user for tok in _EXPLICIT_NO_DISPATCH_HINTS)
         unresolved = any(tok in latest_user for tok in _UNRESOLVED_DISCUSS_HINTS)
-        ready_to_dispatch = False if (mode == "discuss" and unresolved) else True
-        if mode == "bakeoff":
+        ready_to_dispatch = False if (no_dispatch_intent or (mode == "discuss" and unresolved)) else True
+        if no_dispatch_intent and mode == "bakeoff":
+            bakeoff_suggested = False
+        if not ready_to_dispatch:
+            raw_reply = (
+                f"收到讨论进展「{clean_title}」（当前仅做方案比较/讨论，暂不生成派工草案）。\n"
+                f"当前已记录要点：{synthesized_brief}\n"
+                "如需正式发起比稿或派工，请明确确认方案或去掉暂不派工限制。"
+            )
+        elif mode == "bakeoff":
             raw_reply = (
                 f"主题「{clean_title}」已汇总前文约束并适合多端独立比稿（每人仅写入各自提案文件，互不覆盖）。\n"
                 f"建议方案范围：{synthesized_brief}\n"
@@ -2126,6 +2161,7 @@ def synthesize_bakeoff(
             risks.append("仅取得文件元数据或脱敏占位，未读到具体论证")
         if info["returned"] and info["hasContent"]:
             ready_with_content += 1
+            scored.append((1, info["addedLines"], role))
         fallback_rows.append(
             {
                 "role": role,
@@ -2138,11 +2174,11 @@ def synthesize_bakeoff(
                 "risks": risks,
             }
         )
-        scored.append((1 if (info["returned"] and info["hasContent"]) else 0, info["addedLines"], role))
 
+    eligible_roles = {r for r, info in proposals_clean.items() if info["returned"] and info["hasContent"]}
     scored.sort(reverse=True)
     comparable = ready_with_content >= 2
-    top_role = scored[0][2] if comparable and scored else ""
+    top_role = scored[0][2] if comparable and scored and scored[0][2] in eligible_roles else ""
     ready_count = sum(1 for info in proposals_clean.values() if info["returned"])
 
     def _clean_text_out(val: object, limit: int = 1200) -> str:
@@ -2164,17 +2200,16 @@ def synthesize_bakeoff(
     if raw_syn is not None:
         summary_text = _clean_text_out(raw_syn["summary"], 2400)
         if comparable:
+            raw_rec_role = raw_syn.get("recommendedRole")
+            rec_cand = raw_rec_role.strip().lower() if isinstance(raw_rec_role, str) else ""
+            role_overridden = bool(rec_cand and rec_cand not in eligible_roles)
+            recommended_role = rec_cand if rec_cand in eligible_roles else top_role
             raw_rec = raw_syn.get("recommendation")
+            fallback_rec = f"建议优先参考 {recommended_role} 的方案并人工拍板。" if recommended_role else "请结合各端对比结果人工拍板。"
             recommendation_text = (
                 _clean_text_out(raw_rec, 1200)
-                if isinstance(raw_rec, str) and raw_rec.strip()
-                else (f"建议优先参考 {top_role} 的方案并人工拍板。" if top_role else "请结合各端对比结果人工拍板。")
-            )
-            raw_rec_role = raw_syn.get("recommendedRole")
-            recommended_role = (
-                raw_rec_role.strip().lower()
-                if isinstance(raw_rec_role, str) and raw_rec_role.strip().lower() in proposals_clean
-                else top_role
+                if (isinstance(raw_rec, str) and raw_rec.strip() and not role_overridden)
+                else fallback_rec
             )
         else:
             recommended_role = ""

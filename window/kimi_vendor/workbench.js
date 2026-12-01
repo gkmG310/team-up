@@ -954,6 +954,7 @@
     taskCounter += 1;
     const nextTask = {
       id: "task-" + taskCounter,
+      discussionId: "disc-" + (crypto?.randomUUID ? crypto.randomUUID().slice(0, 12) : String(Date.now()) + "-" + taskCounter),
       projectId: proj.id,
       kind: "draft",
       title: "新任务",
@@ -2956,11 +2957,12 @@
         ["approvalFocus", "High IL 审批窗聚焦", (c) => `${c.wired ? "受保护登记" : "仅手动切换"} · ${c.source || "unknown"}`],
         ["policyChange", "改档通道", (c) => `协调器未直连 · ${c.source || "manual"}`],
         ["reviewCommittee", "审查引擎", (c) => `${c.readOnly ? "只读" : "未知"} · ${c.source || "unknown"}`],
-        ["declarativeVerifyHooks", "声明式验证钩子", (c) => `${c.wiredToProduction ? "已接线（Medium IL）" : "未接入生产"} · ${c.isolatedFromCoordinator ? "与协调器隔离" : ""}`],
+        ["declarativeVerifyHooks", "声明式验证钩子", (c) => `${c.wiredToProduction ? "已接线（仅无头 CLI 轨道 · 原生沿用旧钩子）" : "未接入生产"} · ${c.isolatedFromCoordinator ? "与协调器隔离" : ""}`],
         ["usageTelemetry", "本地断点埋点", (c) => `${c.wired ? "已采集" : "未启用"} · ${c.storage || "local_sqlite"}`],
         ["quotaTelemetry", "配额来源", (c) => `${c.wired ? "已采集" : "未接入"} · ${c.source || "unavailable"}`],
         ["notifySinks", "外部通知", (c) => `${c.wiredToProduction ? "已接入" : "未接入生产"}`],
-        ["leadDiscuss", "主控方案讨论", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.source || "rules_fallback"}`],
+        ["leadDiscuss", "主控方案讨论", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.localCliEnabled ? (c.pinnedCliReady ? "固定 pin 本机 CLI + 规则回退" : "待固定 pin（规则回退）") : (c.source || "rules_fallback")}`],
+        ["workerSessionReuse", "Worker 会话复用", (c) => c.withinLeaseRework ? `单租约内自动返工复用（<= ${c.maxReworkTurns || 3} 轮 · >=${Math.round((c.contextResetThreshold || 0.7) * 100)}% 重置）· 跨尝试仅 a1` : "未启用"],
         ["bakeoffSynthesis", "只读比稿汇总", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.localCliEnabled ? "本机主控+规则回退" : "规则汇总"}`],
       ];
       const capList = node("div", "", "ops-lock-list");
@@ -3021,13 +3023,14 @@
   function renderAnalyticsSummary(summary) {
     if (!analyticsContent || !summary || typeof summary !== "object") return;
     const k = summary.kpis || {};
+    const fmtPct = (v) => (v === null || v === undefined ? "暂无样本" : `${Math.round(Number(v) * 100)}%`);
     const blocks = [];
 
     const kpiGrid = node("div", "", "analytics-kpi-grid");
     const kpiCards = [
-      ["讨论 → 派工", `${Math.round(Number(k.dispatchConversionRate || 0) * 100)}%`, `${k.draftProposeCount || 0} / ${k.discussCount || 0}`],
-      ["验证门禁通过率", `${Math.round(Number(k.verifyPassRate ?? 1) * 100)}%`, `拦截 ${k.verifyFailedCount || 0} 次`],
-      ["前缀稳定 / 复用", `${Math.round(Number(k.prefixStabilityRate ?? 1) * 100)}% / ${Math.round(Number(k.sessionReuseRate || 0) * 100)}%`, `快照 ${k.totalSnapshots || 0}`],
+      ["讨论 → 派工", fmtPct(k.dispatchConversionRate), `${k.draftProposeCount || 0} / ${k.discussCount || 0} 会话`],
+      ["验证门禁通过率", fmtPct(k.verifyPassRate), k.verifyTotalCount ? `共 ${k.verifyTotalCount} 次 · 拦截 ${k.verifyFailedCount || 0} 次` : "暂无验证样本"],
+      ["前缀稳定 / 复用", `${fmtPct(k.prefixStabilityRate)} / ${fmtPct(k.sessionReuseRate)}`, `整单 ${k.completedTaskCount || 0} · 分支 ${k.handbackBranchCount ?? k.handbackReturnedCount ?? 0}`],
       ["主控耗时 P50 / P95", `${Math.round(Number(k.leadLatencyP50Ms || 0))} / ${Math.round(Number(k.leadLatencyP95Ms || 0))}ms`, `超时 ${k.leadTimeoutCount || 0} 次`],
     ];
     for (const [label, val, sub] of kpiCards) {
@@ -3366,9 +3369,11 @@
       }
     }
     plan.codex = "主控汇总各端独立比稿产出、对比权衡并提交人审";
-    const scope = ev?.bakeoffDraft?.scope && rolesList.length === (ev.bakeoffDraft.participants || []).length
-      && rolesList.every((r) => (ev.bakeoffDraft.participants || []).includes(r))
-      ? ev.bakeoffDraft.scope
+    const origScope = cleanText(ev?.bakeoffDraft?.scope, "").trim();
+    const rolesChanged = !(rolesList.length === (ev?.bakeoffDraft?.participants || []).length
+      && rolesList.every((r) => (ev?.bakeoffDraft?.participants || []).includes(r)));
+    const scope = origScope
+      ? (rolesChanged ? `${origScope}（已调整参与端：${rolesList.join(", ")}）`.slice(0, 2400) : origScope)
       : `多端独立比稿（参与端：${rolesList.join(", ")}；方案隔离互不覆盖）`;
     return { title, scope, plan, taskKind: "bakeoff", exclusivePaths };
   }
@@ -3390,7 +3395,7 @@
     };
   }
 
-  async function launchDraftFromDiscussion(sourceTask, draftObj) {
+  async function launchDraftFromDiscussion(sourceTask, draftObj, forceNew = false) {
     if (submitting || suggesting || !draftObj) return;
     const frozenDraft = cloneDraftSnapshot(draftObj);
     if (!frozenDraft) return;
@@ -3402,6 +3407,29 @@
       },
     });
     const ownerProjectId = taskOwnerProjectId(sourceTask) || activeProjectId;
+    const ownerProj = projects.find((p) => p.id === ownerProjectId) || projects[0];
+    const draftFp = JSON.stringify(frozenDraft);
+    const existingChild = !forceNew && sourceTask?.id && ownerProj
+      ? ownerProj.tasks.find((t) => (
+        t.id !== sourceTask.id
+        && t.sourceDiscussionTaskId === sourceTask.id
+        && t._draftFingerprint === draftFp
+      ))
+      : null;
+    if (existingChild) {
+      selectTask(ownerProjectId, existingChild.id);
+      if (existingChild.pendingStrict) {
+        openApprovalModal("strict-dispatch", frozenDraft, existingChild);
+        return;
+      }
+      const existingState = existingChild.requestId ? requests.get(existingChild.requestId)?.state : "";
+      if (existingChild.liveTaskId || ["pending", "queued", "committed"].includes(existingState)) {
+        if (status) status.textContent = existingChild.statusNote || "已切换到该草案对应任务";
+        return;
+      }
+      await submitDraft(frozenDraft, false, existingChild, existingChild._routingEvent);
+      return;
+    }
     const canReuseEmptySource = Boolean(
       sourceTask
       && sourceTask.kind !== "live"
@@ -3409,11 +3437,13 @@
       && !sourceTask.requestId
       && !sourceTask._hasSubmittedDraft
       && !sourceTask.draft
+      && (!Array.isArray(sourceTask.draftTurns) || sourceTask.draftTurns.length === 0)
     );
     const targetTask = canReuseEmptySource
       ? sourceTask
       : createTaskInProject(ownerProjectId);
     targetTask.sourceDiscussionTaskId = sourceTask?.id || targetTask.id;
+    targetTask._draftFingerprint = draftFp;
     targetTask._hasSubmittedDraft = true;
     const sentProjectId = taskOwnerProjectId(targetTask) || activeProjectId;
     const sentTaskId = targetTask.id;
@@ -3444,7 +3474,7 @@
       return;
     }
     targetTask.pendingStrict = false;
-    await submitDraft(frozenDraft, false, targetTask, routingEvent);
+    await submitDraft(frozenDraft, Boolean(forceNew), targetTask, routingEvent);
   }
 
   async function handleChatSend() {
@@ -3458,6 +3488,9 @@
       if (!discTask) {
         discTask = createTaskInProject(activeProjectId);
       }
+      if (!discTask.discussionId) {
+        discTask.discussionId = "disc-" + (crypto?.randomUUID ? crypto.randomUUID().slice(0, 12) : String(Date.now()) + "-" + String(discTask.id || "t").replace(/[^A-Za-z0-9_-]/g, ""));
+      }
       const sentTask = discTask;
       const sentTaskId = sentTask.id;
       const sentProjectId = taskOwnerProjectId(sentTask) || activeProjectId;
@@ -3469,12 +3502,17 @@
       if (message.value.trim() === rawText) message.value = "";
       renderActiveWorkspace();
 
-      const context = sentTask.draftTurns
-        .slice(-11)
+      const normalizedTurns = sentTask.draftTurns
         .map((t) => ({ role: t.role, content: sanitizeTurnText(t.content, 2400) }))
         .filter((t) => t.content);
+      const anchoredFirst = normalizedTurns.length ? [normalizedTurns[0]] : [];
+      const tailTurns = normalizedTurns.length > 1 ? normalizedTurns.slice(1).slice(-10) : [];
+      const context = [...anchoredFirst, ...tailTurns];
+      while (context.length > 2 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 28672) {
+        context.splice(1, 2);
+      }
       while (context.length > 1 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 28672) {
-        context.splice(0, 2);
+        context.splice(1, 1);
       }
 
       suggesting = true;
@@ -3488,6 +3526,7 @@
           mode,
           project_id: sentProjectId,
           task_ref: sentTaskRef || undefined,
+          discussion_id: sentTask.discussionId,
         },
         timeoutMs: 50000,
       });
@@ -3840,7 +3879,6 @@
         if (task) task.statusNote = "暂时没能加入队列，请稍后重试。";
         if (viewingAtReturn()) status.textContent = task?.statusNote || "";
       } else {
-        if (task) task.draftTurns.length = 0;
         report(requestId, value);
       }
     } catch (_) {
@@ -3859,6 +3897,14 @@
   });
   newCopy.addEventListener("click", () => {
     const task = findActiveTask();
+    if (task?.sourceDiscussionTaskId) {
+      const ownerProj = projects.find((p) => p.id === (taskOwnerProjectId(task) || activeProjectId)) || projects[0];
+      const sourceTask = ownerProj?.tasks?.find((t) => t.id === task.sourceDiscussionTaskId) || null;
+      if (sourceTask && task.draft) {
+        void launchDraftFromDiscussion(sourceTask, task.draft, true);
+        return;
+      }
+    }
     void submitDraft(task?.draft, true, task);
   });
 

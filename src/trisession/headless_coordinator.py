@@ -146,7 +146,12 @@ def _result_valid(result):
     if not isinstance(result, dict):
         return False
     required = {"outcome", "exitCode", "outputSha256", "sessionSha256"}
-    optional = {"reasonCode", "win32Error", "verifyConfigSha256", "verifyPassedCount"}
+    verify_fields = {
+        "verifyConfigSha256", "verifyPassedCount", "verifyRequiredPassed",
+        "verifyRunId", "verifyWorktreeSha256",
+    }
+    telemetry_fields = {"reworkTurns", "sessionReusedCount", "sessionResetCount", "contextRatioMilli"}
+    optional = {"reasonCode", "win32Error"} | verify_fields | telemetry_fields
     if not required <= result.keys() <= required | optional:
         return False
     outcome, code = result["outcome"], result["exitCode"]
@@ -162,15 +167,32 @@ def _result_valid(result):
     if "win32Error" in result and (outcome != "launch_failed" or "reasonCode" not in result
             or type(result["win32Error"]) is not int or not 0 < result["win32Error"] < 2**32):
         return False
-    has_vsha = "verifyConfigSha256" in result
-    has_vcnt = "verifyPassedCount" in result
-    if has_vsha != has_vcnt:
-        return False
-    if has_vsha:
+    present_verify = verify_fields & set(result)
+    if present_verify:
+        if present_verify != verify_fields or outcome != "completed":
+            return False
         vsha = result["verifyConfigSha256"]
         vcnt = result["verifyPassedCount"]
-        if outcome != "completed" or not isinstance(vsha, str) or not HEX.fullmatch(vsha) or type(vcnt) is not int or not 0 <= vcnt <= 32:
+        vreq = result["verifyRequiredPassed"]
+        vrun = result["verifyRunId"]
+        vwts = result["verifyWorktreeSha256"]
+        if (not isinstance(vsha, str) or not HEX.fullmatch(vsha)
+                or not isinstance(vrun, str) or not HEX.fullmatch(vrun)
+                or not isinstance(vwts, str) or not HEX.fullmatch(vwts)
+                or type(vcnt) is not int or type(vreq) is not int
+                or not (0 <= vreq <= vcnt <= 32)):
             return False
+    telemetry_bounds = {
+        "reworkTurns": (1, 4),
+        "sessionReusedCount": (0, 3),
+        "sessionResetCount": (0, 3),
+        "contextRatioMilli": (0, 1000),
+    }
+    for tk, (lo, hi) in telemetry_bounds.items():
+        if tk in result:
+            tv = result[tk]
+            if type(tv) is not int or not lo <= tv <= hi:
+                return False
     if outcome == "completed":
         return code == 0 and HEX.fullmatch(native) is not None
     zero_exit_reasons = ("output_parse", "verify_hook_failed", "verify_hook_timeout", "verify_hook_config_invalid")
@@ -292,6 +314,9 @@ def expire(service):
 
 
 def _payload(service, attempt, lease):
+    from .quota_telemetry import read_protected_quota
+    from .verify_hooks import VerifyHookError, export_frozen_declarative_material
+
     task_id, role = attempt["task_id"], attempt["role"]
     task, branch = service.task(task_id), service.branch(task_id, role)
     try:
@@ -299,11 +324,35 @@ def _payload(service, attempt, lease):
     except (ValueError, TypeError):
         wt_meta = {}
     base = str(wt_meta.get("base") or "") if isinstance(wt_meta, dict) else ""
+    staging_repo = str(wt_meta.get("staging_repo") or "") if isinstance(wt_meta, dict) else ""
+    verify_material = None
+    if staging_repo and base and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", base) and set(base) != {"0"}:
+        try:
+            verify_material = export_frozen_declarative_material(Path(staging_repo), base)
+        except VerifyHookError as exc:
+            raise DomainError(exc.code, "项目冻结基线验证声明无效", exit_code=EXIT_BLOCKED) from None
+    initial_ctx = 0.0
+    ctx_source = "transcript_estimate"
+    try:
+        dep_cfg, _ = service._load_deployment()
+        if isinstance(dep_cfg, dict):
+            q = read_protected_quota(dep_cfg)
+            role_q = q.get(role) if isinstance(q, dict) else None
+            if isinstance(role_q, dict) and type(role_q.get("contextRatio")) in (int, float):
+                initial_ctx = round(max(0.0, min(1.0, float(role_q["contextRatio"]))), 4)
+                ctx_source = "quota_telemetry"
+    except Exception:
+        pass
     payload = {"ok": True, "run": {"id": lease["run"], "taskId": task_id,
                                     "workspace": attempt["target_workspace"],
                                     "workspaceIdentity": [attempt["target_workspace_dev"], attempt["target_workspace_ino"]],
                                     "title": task["title"],
                                     "scope": task["scope"], "taskRole": branch["task_role"],
+                                    **({"deadline": float(lease["deadline"])} if type(lease.get("deadline")) in (int, float) else {}),
+                                    "maxReworkTurns": 3,
+                                    "initialContextRatio": initial_ctx,
+                                    "contextRatioSource": ctx_source,
+                                    "verifyMaterial": verify_material,
                                     **({"base": base} if base else {})}}
     if isinstance(task, dict) and isinstance(branch, dict):
         payload["run"]["handoff"] = build_zero_context_handoff(task, branch, attempt)
@@ -427,6 +476,11 @@ def _take(service, deployment, role, runtime, caller, run_id):
 
 def _finish(service, runtime, caller, attempt, lease, result):
     from .attempt_worktree import _git, _verify_tree_paths, _worktree_metadata
+    from .verify_hooks import (
+        VerifyHookError,
+        compute_worktree_content_sha256,
+        declarative_config_info,
+    )
 
     task_id, role = attempt["task_id"], attempt["role"]
     if result["outcome"] != "completed":
@@ -446,6 +500,28 @@ def _finish(service, runtime, caller, attempt, lease, result):
         stage = "headless_diff_unverified"
         _verify_tree_paths(root)
         repo = Path(meta["staging_repo"])
+        decl_info = None
+        base_oid = str(meta.get("base") or "")
+        if re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", base_oid) and set(base_oid) != {"0"}:
+            try:
+                decl_info = declarative_config_info(repo, meta["base"])
+            except VerifyHookError as exc:
+                stage = exc.code
+                raise DomainError(exc.code, "项目冻结基线验证声明无效", exit_code=EXIT_BLOCKED) from None
+        if decl_info is not None:
+            decl_sha, min_required = decl_info
+            sealed_wt_sha = compute_worktree_content_sha256(root)
+            req_ok = (
+                result.get("verifyRunId") == lease.get("run")
+                and result.get("verifyConfigSha256") == decl_sha
+                and result.get("verifyWorktreeSha256") == sealed_wt_sha
+                and result.get("verifyRequiredPassed") == min_required
+                and type(result.get("verifyPassedCount")) is int
+                and result["verifyPassedCount"] >= min_required
+            )
+            if not req_ok:
+                stage = "verify_hook_failed"
+                raise DomainError("verify_hook_failed", "项目验证声明证据缺失或与封存工作树不一致", exit_code=EXIT_BLOCKED)
         directory = _worktree_metadata(repo, root, meta["branch"], meta["base"], meta["base"])
         modified = _git(repo, "diff", "--no-renames", "--name-only", "-z", meta["base"], "--", ".", worktree=root, metadata=directory)
         new = _git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", ".", worktree=root, metadata=directory)
@@ -483,9 +559,17 @@ def _finish(service, runtime, caller, attempt, lease, result):
                             "summary": summary,
                             "artifacts": [item], "evidence": [item],
                             "assertions": [{"name": "Managed CLI exit and scoped Git changes verified", "passed": True}]})
+        handback_meta = {
+            "completionKind": completion_kind,
+            "changedCount": len(changed),
+            "receiptId": stored.get("receiptId"),
+            "declarativeVerified": bool(decl_info is not None),
+        }
+        for tk in ("reworkTurns", "sessionReusedCount", "sessionResetCount", "contextRatioMilli"):
+            if tk in result:
+                handback_meta[tk] = result[tk]
         _emit_event(service, task_id=task_id, role=role, kind="worker_handback",
-                    text=summary, meta={"completionKind": completion_kind, "changedCount": len(changed),
-                                        "receiptId": stored.get("receiptId")})
+                    text=summary, meta=handback_meta)
         return {"ok": True, "state": stored["state"], "receiptId": stored["receiptId"]}
     except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error) as exc:
         if isinstance(exc, DomainError) and exc.code in {

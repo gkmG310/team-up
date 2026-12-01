@@ -6912,7 +6912,12 @@ class Service:
 
     def _pin_attempt_worktree(self, attempt: dict[str, Any], items: Iterable[dict[str, Any]]) -> dict[str, Any]:
         from .attempt_worktree import pin_worktree, pinned_file_sha256
-        from .verify_hooks import VerifyHookError, declarative_config_info, verify_handback
+        from .verify_hooks import (
+            VerifyHookError,
+            compute_worktree_content_sha256,
+            declarative_config_info,
+            verify_handback,
+        )
 
         meta = self._worktree_validate(attempt)
         root = Path(attempt["target_workspace"])
@@ -6970,14 +6975,27 @@ class Service:
                             lease = {}
                         res = lease.get("result") if isinstance(lease, dict) and isinstance(lease.get("result"), dict) else {}
                         passed_cnt = res.get("verifyPassedCount")
+                        req_passed = res.get("verifyRequiredPassed")
+                        run_id = res.get("verifyRunId")
+                        wt_sha = res.get("verifyWorktreeSha256")
                         if (res.get("verifyConfigSha256") != decl_sha
+                                or run_id != lease.get("run")
+                                or not isinstance(wt_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", wt_sha)
+                                or wt_sha != compute_worktree_content_sha256(
+                                    root, exclude_rel={broker_receipt} if broker_receipt else None
+                                )
+                                or type(req_passed) is not int or req_passed != min_required
                                 or type(passed_cnt) is not int or passed_cnt < min_required):
                             raise VerifyHookError("verify_hook_failed")
                         hook_summary = {
                             **(hook_summary or {}),
                             "declarativeState": "passed",
                             "declarativeChecked": passed_cnt,
+                            "declarativeRequiredChecked": req_passed,
                             "declarativeConfigSha256": decl_sha,
+                            "declarativeRunId": run_id,
+                            "declarativeWorktreeSha256": wt_sha,
+                            "declarativeAttestation": "authorized_medium_il_runner_bound",
                         }
 
             commit = pin_worktree(repo, root, meta["branch"], meta["base"], verify=verify, broker_receipt=broker_receipt)

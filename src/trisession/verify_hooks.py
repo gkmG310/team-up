@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -152,13 +153,27 @@ def _load_config(repo: Path, base: str, deadline: float) -> list[tuple[str, int]
     declarations = _tree_files(repo, base, list(_CONFIGS), deadline, code)
     if not declarations:
         return []
-    if len(declarations) != 1:
+    raw_blobs: dict[str, bytes] = {}
+    for name, (oid, size) in declarations.items():
+        limit = _MAX_DECL_CONFIG_BYTES if name == "orca.yaml" else _MAX_CONFIG_BYTES
+        if not 1 <= size <= limit:
+            raise VerifyHookError(code)
+        raw = _read_git(repo, deadline, code, "cat-file", "blob", oid.decode("ascii"), limit=size)
+        if len(raw) != size:
+            raise VerifyHookError(code)
+        raw_blobs[name] = raw
+
+    if "orca.yaml" in raw_blobs:
+        _, is_decl_orca = _parse_declarative_payload(raw_blobs["orca.yaml"], "orca.yaml", None)
+        if is_decl_orca:
+            raw_blobs.pop("orca.yaml")
+            if not raw_blobs:
+                return []
+
+    if len(raw_blobs) != 1:
         raise VerifyHookError(code)
-    name, (oid, size) = next(iter(declarations.items()))
-    if not 1 <= size <= _MAX_CONFIG_BYTES:
-        raise VerifyHookError(code)
-    raw = _read_git(repo, deadline, code, "cat-file", "blob", oid.decode("ascii"), limit=size)
-    if len(raw) != size:
+    name, raw = next(iter(raw_blobs.items()))
+    if name == "teamup-hooks.json" and len(raw) > _MAX_CONFIG_BYTES:
         raise VerifyHookError(code)
     try:
         return _declarations(raw, name)
@@ -667,11 +682,13 @@ def _validate_check_entry(
             if not isinstance(cwd_raw, str) or not cwd_raw.strip() or "\x00" in cwd_raw:
                 raise VerifyHookError("verify_hook_config_invalid")
             cand = Path(cwd_raw)
-            if cand.is_absolute() or ".." in cand.parts:
+            if cand.is_absolute() or cand.drive or cand.root or ".." in cand.parts:
                 raise VerifyHookError("verify_hook_config_invalid")
         check_cwd: Path | None = None
+        cwd_rel: str | None = cwd_raw.strip() if isinstance(cwd_raw, str) else None
     else:
         check_cwd = root if cwd_raw is None else _validate_contained_path(root, cwd_raw, expect_dir=True)
+        cwd_rel = cwd_raw.strip() if isinstance(cwd_raw, str) else None
     cmd = _validate_command(raw.get("command"), root, allowed_executables=allowed_executables)
     return {
         "name": name.strip(),
@@ -679,6 +696,7 @@ def _validate_check_entry(
         "timeout_sec": float(timeout_val),
         "required": required,
         "cwd": check_cwd,
+        "cwd_rel": cwd_rel,
     }
 
 
@@ -846,63 +864,155 @@ def _run_bounded_check(
     check: Mapping[str, Any],
     *,
     max_output_bytes: int,
+    worktree_root: Path | None = None,
+    deadline_mono: float | None = None,
+    cancelled: Any = None,
 ) -> dict[str, Any]:
     name = check["name"]
-    cmd = check["command"]
+    cmd = list(check["command"])
     cwd = check["cwd"]
-    timeout_sec = check["timeout_sec"]
-    required = check["required"]
+    timeout_sec = float(check["timeout_sec"])
+    required = bool(check["required"])
 
-    buf = bytearray()
-    truncated = False
+    if callable(cancelled) and cancelled():
+        msg = "cancelled".encode("utf-8")
+        return {
+            "name": name,
+            "ok": False,
+            "required": required,
+            "exitCode": None,
+            "timedOut": False,
+            "cancelled": True,
+            "outputPreview": _truncate_utf8_preview(msg, max_output_bytes, truncated=len(msg) > max_output_bytes),
+        }
 
-    def _drain(pipe: Any) -> None:
-        nonlocal truncated
-        try:
-            while True:
-                chunk = pipe.read(4096)
-                if not chunk:
-                    break
-                remaining = max_output_bytes - len(buf)
-                if remaining > 0:
-                    buf.extend(chunk[:remaining])
-                    if len(chunk) > remaining:
-                        truncated = True
-                else:
-                    truncated = True
-        except OSError:
-            pass
-        finally:
-            try:
-                pipe.close()
-            except OSError:
-                pass
+    eff_timeout = timeout_sec
+    if deadline_mono is not None:
+        rem = float(deadline_mono) - monotonic()
+        if rem < 0.05:
+            msg = "lease_budget_expired".encode("utf-8")
+            return {
+                "name": name,
+                "ok": False,
+                "required": required,
+                "exitCode": None,
+                "timedOut": True,
+                "cancelled": False,
+                "outputPreview": _truncate_utf8_preview(msg, max_output_bytes, truncated=len(msg) > max_output_bytes),
+            }
+        eff_timeout = min(eff_timeout, rem)
 
     timed_out = False
+    was_cancelled = False
     exit_code: int | None = None
     spawn_error = ""
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-    except OSError as exc:
-        spawn_error = f"{type(exc).__name__}: {exc}"
-        proc = None
+    raw_output = b""
+    truncated = False
 
-    if proc is not None:
-        reader = Thread(target=_drain, args=(proc.stdout,), daemon=True)
-        reader.start()
+    exe = cmd[0]
+    resolved_cmd = list(cmd)
+    if "/" not in exe and "\\" not in exe and ":" not in exe:
+        which = shutil.which(exe)
+        if not which:
+            spawn_error = f"FileNotFoundError: executable not found: {exe}"
+        else:
+            resolved_path = Path(which)
+            if worktree_root is not None:
+                try:
+                    if resolved_path.resolve(strict=False).is_relative_to(worktree_root):
+                        spawn_error = f"PermissionError: in-worktree executable rejected: {exe}"
+                except OSError:
+                    spawn_error = f"OSError: executable path check failed: {exe}"
+            resolved_cmd[0] = which
+
+    if not spawn_error and os.name == "nt":
+        from .headless_job import run_headless_process
+
+        exe_path = Path(resolved_cmd[0])
+        if not exe_path.is_absolute():
+            spawn_error = f"FileNotFoundError: executable path must be absolute: {exe}"
+        else:
+            try:
+                job_res = run_headless_process(
+                    resolved_cmd,
+                    cwd,
+                    timeout=max(0.05, eff_timeout),
+                    output_limit=max(8 * 1024 * 1024, max_output_bytes * 64),
+                    cancelled=cancelled if callable(cancelled) else None,
+                )
+                raw_output = (job_res.stdout or b"") + (job_res.stderr or b"")
+                truncated = len(raw_output) > max_output_bytes or job_res.status == "output_limit"
+                if job_res.status == "timeout":
+                    timed_out = True
+                elif job_res.status == "cancelled":
+                    was_cancelled = True
+                elif job_res.status in ("exited", "output_limit"):
+                    exit_code = int(job_res.exit_code)
+            except (OSError, ValueError) as exc:
+                spawn_error = f"{type(exc).__name__}: {exc}"
+    elif not spawn_error:
+        buf = bytearray()
+
+        def _drain(pipe: Any) -> None:
+            nonlocal truncated
+            try:
+                while True:
+                    chunk = pipe.read(4096)
+                    if not chunk:
+                        break
+                    remaining = max_output_bytes - len(buf)
+                    if remaining > 0:
+                        buf.extend(chunk[:remaining])
+                        if len(chunk) > remaining:
+                            truncated = True
+                    else:
+                        truncated = True
+            except OSError:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
         try:
-            exit_code = proc.wait(timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _terminate_process_tree(proc)
-        reader.join(timeout=2)
+            proc = subprocess.Popen(
+                resolved_cmd,
+                cwd=str(cwd),
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        except OSError as exc:
+            spawn_error = f"{type(exc).__name__}: {exc}"
+            proc = None
+
+        if proc is not None:
+            reader = Thread(target=_drain, args=(proc.stdout,), daemon=True)
+            reader.start()
+            wait_deadline = monotonic() + eff_timeout
+            while True:
+                polled = proc.poll()
+                if polled is not None:
+                    exit_code = polled
+                    break
+                if callable(cancelled) and cancelled():
+                    was_cancelled = True
+                    _terminate_process_tree(proc)
+                    break
+                rem_wait = wait_deadline - monotonic()
+                if rem_wait <= 0.0:
+                    timed_out = True
+                    _terminate_process_tree(proc)
+                    break
+                try:
+                    exit_code = proc.wait(timeout=min(0.05, rem_wait))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            reader.join(timeout=2)
+            raw_output = bytes(buf)
 
     if spawn_error:
         err_bytes = spawn_error.encode("utf-8", errors="replace")
@@ -912,15 +1022,16 @@ def _run_bounded_check(
             truncated=len(err_bytes) > max_output_bytes,
         )
     else:
-        preview = _truncate_utf8_preview(bytes(buf), max_output_bytes, truncated=truncated)
+        preview = _truncate_utf8_preview(raw_output, max_output_bytes, truncated=truncated)
 
-    check_ok = (not spawn_error) and (not timed_out) and (exit_code == 0)
+    check_ok = (not spawn_error) and (not timed_out) and (not was_cancelled) and (exit_code == 0)
     return {
         "name": name,
         "ok": check_ok,
         "required": required,
         "exitCode": exit_code,
         "timedOut": timed_out,
+        "cancelled": was_cancelled,
         "outputPreview": preview,
     }
 
@@ -1091,6 +1202,215 @@ def load_frozen_declarative_hooks(
     return parsed_configs[0] if parsed_configs else ([], None)
 
 
+def export_frozen_declarative_material(repo: Path, base: str) -> dict[str, Any] | None:
+    """Coordinator-safe export: read declarative verify material exclusively from frozen base commit."""
+    deadline = monotonic() + _BUDGET_SECONDS
+    blobs = _read_frozen_declarative_blobs(repo, base, deadline)
+    if not blobs:
+        return None
+    matched: list[dict[str, Any]] = []
+    for name, raw in blobs:
+        checks, has_checks = _parse_declarative_payload(raw, name, None)
+        if not has_checks:
+            continue
+        req_count = sum(1 for item in checks if item.get("required", True))
+        matched.append({
+            "configSha256": hashlib.sha256(raw).hexdigest(),
+            "minRequired": req_count,
+            "checks": [
+                {
+                    "name": item["name"],
+                    "command": list(item["command"]),
+                    "timeoutSec": float(item["timeout_sec"]),
+                    "required": bool(item["required"]),
+                    **({"cwdRel": item["cwd_rel"]} if item.get("cwd_rel") is not None else {}),
+                }
+                for item in checks
+            ],
+        })
+    if len(matched) > 1:
+        raise VerifyHookError("verify_hook_config_invalid")
+    return matched[0] if matched else None
+
+
+def compute_worktree_content_sha256(
+    worktree_root: str | Path,
+    *,
+    exclude_rel: set[str] | None = None,
+) -> str:
+    """Compute canonical SHA-256 over non-.git regular files in a clean/sealed worktree."""
+    root = _validate_worktree_root(worktree_root)
+    excludes = set(exclude_rel or ())
+    entries: list[list[str]] = []
+
+    def _walk_err(err: OSError) -> None:
+        raise VerifyHookError("verify_hook_config_invalid") from err
+
+    for parent_name, dirs, files in os.walk(root, onerror=_walk_err, followlinks=False):
+        parent = Path(parent_name)
+        dirs.sort()
+        files.sort()
+        if parent == root and ".git" in dirs:
+            dirs.remove(".git")
+        if parent == root and ".git" in files:
+            git_entry = parent / ".git"
+            if _is_reparse_or_symlink(git_entry):
+                raise VerifyHookError("verify_hook_config_invalid")
+            files.remove(".git")
+        for d in dirs:
+            dp = parent / d
+            if d.casefold().rstrip(" .") == ".git" or _is_reparse_or_symlink(dp):
+                raise VerifyHookError("verify_hook_config_invalid")
+        for f in files:
+            fp = parent / f
+            if f.casefold().rstrip(" .") == ".git" or _is_reparse_or_symlink(fp):
+                raise VerifyHookError("verify_hook_config_invalid")
+            try:
+                st = fp.lstat()
+            except OSError as exc:
+                raise VerifyHookError("verify_hook_config_invalid") from exc
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise VerifyHookError("verify_hook_config_invalid")
+            rel = fp.relative_to(root).as_posix()
+            if rel in excludes:
+                continue
+            h = hashlib.sha256()
+            with fp.open("rb") as fh:
+                while chunk := fh.read(1048576):
+                    h.update(chunk)
+            entries.append([rel, h.hexdigest()])
+    entries.sort(key=lambda pair: pair[0])
+    encoded = json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _execute_resolved_checks(
+    root: Path,
+    resolved_checks: list[dict[str, Any]],
+    *,
+    config_sha: str,
+    max_output_bytes: int,
+    deadline_mono: float | None = None,
+    cancelled: Any = None,
+) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    for check in resolved_checks:
+        res = _run_bounded_check(
+            check,
+            max_output_bytes=max_output_bytes,
+            worktree_root=root,
+            deadline_mono=deadline_mono,
+            cancelled=cancelled,
+        )
+        results.append(res)
+        if res.get("cancelled"):
+            break
+    failed_required = [item for item in results if (not item["ok"]) and item["required"]]
+    any_cancelled = any(item.get("cancelled") for item in results)
+    blocked_handback = any_cancelled or bool(failed_required)
+    reason_code = ""
+    if any_cancelled:
+        reason_code = "cancelled"
+    elif blocked_handback:
+        reason_code = "verify_hook_timeout" if any(item["timedOut"] for item in failed_required) else "verify_hook_failed"
+    passed_count = sum(1 for item in results if item["ok"])
+    required_passed = sum(1 for item in results if item["ok"] and item["required"])
+    overall_ok = not blocked_handback
+    failed_summary = ""
+    if failed_required:
+        snippets = [
+            f"{item['name']}(exit={item['exitCode']}): {(item.get('outputPreview') or '').strip()[:120]}"
+            for item in failed_required[:3]
+        ]
+        failed_summary = "; ".join(snippets)[:400]
+    return {
+        "configured": True,
+        "ok": overall_ok,
+        "passed": overall_ok,
+        "blockedHandback": blocked_handback,
+        "reasonCode": reason_code,
+        "configSha256": config_sha,
+        "passedCount": passed_count,
+        "requiredPassedCount": required_passed,
+        "failedSummary": failed_summary,
+        "checks": results,
+    }
+
+
+def run_lease_verify_hooks(
+    worktree_root: str | Path,
+    verify_material: Mapping[str, Any] | None,
+    *,
+    allowed_executables: Iterable[str] | None = None,
+    max_output_bytes: int = MAX_OUTPUT_BYTES,
+    deadline_mono: float | None = None,
+    cancelled: Any = None,
+) -> dict[str, Any]:
+    """Run declarative verify checks purely from coordinator-supplied lease verifyMaterial (zero staging.git ACL)."""
+    if isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int) or max_output_bytes <= 0:
+        raise VerifyHookError("verify_hook_config_invalid")
+    root = _validate_worktree_root(worktree_root)
+    if verify_material is None:
+        return {
+            "configured": False,
+            "ok": True,
+            "passed": True,
+            "blockedHandback": False,
+            "reasonCode": "",
+            "configSha256": "",
+            "passedCount": 0,
+            "requiredPassedCount": 0,
+            "failedSummary": "",
+            "checks": [],
+        }
+    if not isinstance(verify_material, Mapping):
+        raise VerifyHookError("verify_hook_config_invalid")
+    cfg_sha = verify_material.get("configSha256")
+    min_req = verify_material.get("minRequired")
+    raw_checks = verify_material.get("checks")
+    if (not isinstance(cfg_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", cfg_sha)
+            or type(min_req) is not int or min_req < 0
+            or not isinstance(raw_checks, Sequence) or isinstance(raw_checks, (str, bytes))
+            or len(raw_checks) > _MAX_DECL_CHECKS):
+        raise VerifyHookError("verify_hook_config_invalid")
+    resolved_checks: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for raw_entry in raw_checks:
+        if not isinstance(raw_entry, Mapping):
+            raise VerifyHookError("verify_hook_config_invalid")
+        if not set(raw_entry.keys()) <= {"name", "command", "timeoutSec", "required", "cwdRel"}:
+            raise VerifyHookError("verify_hook_config_invalid")
+        cwd_rel_val = raw_entry.get("cwdRel")
+        if cwd_rel_val is not None:
+            if not isinstance(cwd_rel_val, str) or not cwd_rel_val.strip() or "\x00" in cwd_rel_val:
+                raise VerifyHookError("verify_hook_config_invalid")
+            cand_rel = Path(cwd_rel_val)
+            if cand_rel.is_absolute() or cand_rel.drive or cand_rel.root or ".." in cand_rel.parts:
+                raise VerifyHookError("verify_hook_config_invalid")
+        translated = {
+            "name": raw_entry.get("name"),
+            "command": raw_entry.get("command"),
+            "timeout_sec": raw_entry.get("timeoutSec", DEFAULT_TIMEOUT_SEC),
+            "required": raw_entry.get("required", True),
+            **({"cwd": cwd_rel_val} if "cwdRel" in raw_entry else {}),
+        }
+        chk = _validate_check_entry(translated, root, allowed_executables=allowed_executables)
+        if chk["name"] in seen_names:
+            raise VerifyHookError("verify_hook_config_invalid")
+        seen_names.add(chk["name"])
+        resolved_checks.append(chk)
+    if sum(1 for item in resolved_checks if item["required"]) != min_req:
+        raise VerifyHookError("verify_hook_config_invalid")
+    return _execute_resolved_checks(
+        root,
+        resolved_checks,
+        config_sha=cfg_sha,
+        max_output_bytes=max_output_bytes,
+        deadline_mono=deadline_mono,
+        cancelled=cancelled,
+    )
+
+
 def run_frozen_verify_hooks(
     worktree_root: str | Path,
     base_commit: str,
@@ -1099,6 +1419,8 @@ def run_frozen_verify_hooks(
     allowed_executables: Iterable[str] | None = None,
     default_timeout_sec: float = DEFAULT_TIMEOUT_SEC,
     max_output_bytes: int = MAX_OUTPUT_BYTES,
+    deadline_mono: float | None = None,
+    cancelled: Any = None,
 ) -> dict[str, Any]:
     """Run declarative verify checks declared on frozen base_commit inside Medium-IL worktree_root."""
     if (
@@ -1129,24 +1451,15 @@ def run_frozen_verify_hooks(
             "reasonCode": "",
             "configSha256": "",
             "passedCount": 0,
+            "requiredPassedCount": 0,
+            "failedSummary": "",
             "checks": [],
         }
-
-    results = [_run_bounded_check(check, max_output_bytes=max_output_bytes) for check in resolved_checks]
-    failed_required = [item for item in results if (not item["ok"]) and item["required"]]
-    blocked_handback = bool(failed_required)
-    reason_code = ""
-    if blocked_handback:
-        reason_code = "verify_hook_timeout" if any(item["timedOut"] for item in failed_required) else "verify_hook_failed"
-    passed_count = sum(1 for item in results if item["ok"])
-    overall_ok = not blocked_handback
-    return {
-        "configured": True,
-        "ok": overall_ok,
-        "passed": overall_ok,
-        "blockedHandback": blocked_handback,
-        "reasonCode": reason_code,
-        "configSha256": config_sha,
-        "passedCount": passed_count,
-        "checks": results,
-    }
+    return _execute_resolved_checks(
+        root,
+        resolved_checks,
+        config_sha=config_sha,
+        max_output_bytes=max_output_bytes,
+        deadline_mono=deadline_mono,
+        cancelled=cancelled,
+    )
