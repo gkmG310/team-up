@@ -6,6 +6,7 @@ form is the versioned hook list documented by the equivalent JSON schema.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+import hashlib
 import json
 import math
 import os
@@ -595,7 +596,7 @@ def _normalize_exe_set(items: Iterable[str] | None) -> frozenset[str]:
 
 def _validate_command(
     command: Any,
-    root: Path,
+    root: Path | None,
     *,
     allowed_executables: Iterable[str] | None = None,
 ) -> list[str]:
@@ -624,17 +625,18 @@ def _validate_command(
         exe_path = Path(exe)
         if not exe_path.is_absolute() or ".." in exe_path.parts:
             raise VerifyHookError("verify_hook_config_invalid")
-        try:
-            if exe_path.resolve(strict=False).is_relative_to(root):
-                raise VerifyHookError("verify_hook_config_invalid")
-        except OSError as exc:
-            raise VerifyHookError("verify_hook_config_invalid") from exc
+        if root is not None:
+            try:
+                if exe_path.resolve(strict=False).is_relative_to(root):
+                    raise VerifyHookError("verify_hook_config_invalid")
+            except OSError as exc:
+                raise VerifyHookError("verify_hook_config_invalid") from exc
     return cleaned
 
 
 def _validate_check_entry(
     raw: Any,
-    root: Path,
+    root: Path | None,
     *,
     allowed_executables: Iterable[str] | None = None,
     default_timeout_sec: float = DEFAULT_TIMEOUT_SEC,
@@ -660,7 +662,16 @@ def _validate_check_entry(
     if not isinstance(required, bool):
         raise VerifyHookError("verify_hook_config_invalid")
     cwd_raw = raw.get("cwd")
-    check_cwd = root if cwd_raw is None else _validate_contained_path(root, cwd_raw, expect_dir=True)
+    if root is None:
+        if cwd_raw is not None:
+            if not isinstance(cwd_raw, str) or not cwd_raw.strip() or "\x00" in cwd_raw:
+                raise VerifyHookError("verify_hook_config_invalid")
+            cand = Path(cwd_raw)
+            if cand.is_absolute() or ".." in cand.parts:
+                raise VerifyHookError("verify_hook_config_invalid")
+        check_cwd: Path | None = None
+    else:
+        check_cwd = root if cwd_raw is None else _validate_contained_path(root, cwd_raw, expect_dir=True)
     cmd = _validate_command(raw.get("command"), root, allowed_executables=allowed_executables)
     return {
         "name": name.strip(),
@@ -674,7 +685,7 @@ def _validate_check_entry(
 def _parse_declarative_payload(
     raw: bytes,
     filename: str,
-    root: Path,
+    root: Path | None,
     *,
     allowed_executables: Iterable[str] | None = None,
     default_timeout_sec: float = DEFAULT_TIMEOUT_SEC,
@@ -966,5 +977,176 @@ def run_verify_hooks(
         "ok": overall_ok,
         "passed": overall_ok,
         "blockedHandback": blocked_handback,
+        "checks": results,
+    }
+
+
+def _read_frozen_declarative_blobs(repo: Path, base: str, deadline: float) -> list[tuple[str, bytes]]:
+    if not _OID.fullmatch(base):
+        raise VerifyHookError("verify_hook_config_invalid")
+    code = "verify_hook_config_invalid"
+    declarations = _tree_files(repo, base, list(_DECLARATIVE_CONFIGS), deadline, code)
+    if not declarations:
+        return []
+    blobs: list[tuple[str, bytes]] = []
+    for name in _DECLARATIVE_CONFIGS:
+        item = declarations.get(name)
+        if not item:
+            continue
+        oid, size = item
+        if not 1 <= size <= _MAX_DECL_CONFIG_BYTES:
+            raise VerifyHookError(code)
+        raw = _read_git(repo, deadline, code, "cat-file", "blob", oid.decode("ascii"), limit=size)
+        if len(raw) != size:
+            raise VerifyHookError(code)
+        blobs.append((name, raw))
+    return blobs
+
+
+def declarative_config_info(repo: Path, base: str) -> tuple[str, int] | None:
+    """Pure git-tree check safe for SYSTEM coordinator: returns (SHA-256, min_required_checks) or None."""
+    deadline = monotonic() + _BUDGET_SECONDS
+    blobs = _read_frozen_declarative_blobs(repo, base, deadline)
+    if not blobs:
+        return None
+    matched: list[tuple[str, int]] = []
+    for name, raw in blobs:
+        checks, has_checks = _parse_declarative_payload(raw, name, None)
+        if has_checks:
+            req_count = sum(1 for item in checks if item.get("required", True))
+            matched.append((hashlib.sha256(raw).hexdigest(), req_count))
+    if len(matched) > 1:
+        raise VerifyHookError("verify_hook_config_invalid")
+    return matched[0] if matched else None
+
+
+def declarative_config_sha256(repo: Path, base: str) -> str | None:
+    """Pure git-tree check safe for SYSTEM coordinator: returns SHA-256 of frozen base checks or None."""
+    info = declarative_config_info(repo, base)
+    return info[0] if info is not None else None
+
+
+def _resolve_frozen_repo(root: Path, repo: Path | None) -> Path:
+    """Resolve the backing Git directory when executing from a linked Git worktree."""
+    if repo is not None:
+        return repo
+    pointer = root / ".git"
+    if _is_reparse_or_symlink(pointer):
+        raise VerifyHookError("verify_hook_config_invalid")
+    if pointer.is_file():
+        try:
+            raw_line = pointer.read_bytes().decode("utf-8").splitlines()[0]
+        except (OSError, UnicodeDecodeError, IndexError) as exc:
+            raise VerifyHookError("verify_hook_config_invalid") from exc
+        if not raw_line.startswith("gitdir: "):
+            raise VerifyHookError("verify_hook_config_invalid")
+        meta = Path(raw_line.removeprefix("gitdir: ").strip())
+        if not meta.is_absolute() or ".." in meta.parts or _is_reparse_or_symlink(meta):
+            raise VerifyHookError("verify_hook_config_invalid")
+        commondir = meta / "commondir"
+        if not commondir.is_file() or _is_reparse_or_symlink(commondir):
+            raise VerifyHookError("verify_hook_config_invalid")
+        try:
+            rel_common = commondir.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise VerifyHookError("verify_hook_config_invalid") from exc
+        if rel_common != "../..":
+            raise VerifyHookError("verify_hook_config_invalid")
+        backing = meta.parent.parent
+        if not backing.is_dir() or _is_reparse_or_symlink(backing):
+            raise VerifyHookError("verify_hook_config_invalid")
+        return backing
+    if pointer.is_dir():
+        return pointer
+    return root
+
+
+def load_frozen_declarative_hooks(
+    repo: Path,
+    base: str,
+    worktree_root: str | Path,
+    *,
+    allowed_executables: Iterable[str] | None = None,
+    default_timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Load declarative verify checks exclusively from the frozen base Git commit."""
+    root = _validate_worktree_root(worktree_root)
+    deadline = monotonic() + _BUDGET_SECONDS
+    blobs = _read_frozen_declarative_blobs(repo, base, deadline)
+    if not blobs:
+        return [], None
+    parsed_configs: list[tuple[list[dict[str, Any]], str]] = []
+    for name, raw in blobs:
+        checks, has_checks = _parse_declarative_payload(
+            raw,
+            name,
+            root,
+            allowed_executables=allowed_executables,
+            default_timeout_sec=default_timeout_sec,
+        )
+        if has_checks:
+            parsed_configs.append((checks, hashlib.sha256(raw).hexdigest()))
+    if len(parsed_configs) > 1:
+        raise VerifyHookError("verify_hook_config_invalid")
+    return parsed_configs[0] if parsed_configs else ([], None)
+
+
+def run_frozen_verify_hooks(
+    worktree_root: str | Path,
+    base_commit: str,
+    *,
+    repo: Path | None = None,
+    allowed_executables: Iterable[str] | None = None,
+    default_timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    max_output_bytes: int = MAX_OUTPUT_BYTES,
+) -> dict[str, Any]:
+    """Run declarative verify checks declared on frozen base_commit inside Medium-IL worktree_root."""
+    if (
+        isinstance(default_timeout_sec, bool)
+        or not isinstance(default_timeout_sec, (int, float))
+        or not math.isfinite(default_timeout_sec)
+        or not 0 < float(default_timeout_sec) <= MAX_TIMEOUT_SEC
+    ):
+        raise VerifyHookError("verify_hook_config_invalid")
+    if isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int) or max_output_bytes <= 0:
+        raise VerifyHookError("verify_hook_config_invalid")
+
+    root = _validate_worktree_root(worktree_root)
+    backing_repo = _resolve_frozen_repo(root, repo)
+    resolved_checks, config_sha = load_frozen_declarative_hooks(
+        backing_repo,
+        base_commit,
+        root,
+        allowed_executables=allowed_executables,
+        default_timeout_sec=default_timeout_sec,
+    )
+    if config_sha is None:
+        return {
+            "configured": False,
+            "ok": True,
+            "passed": True,
+            "blockedHandback": False,
+            "reasonCode": "",
+            "configSha256": "",
+            "passedCount": 0,
+            "checks": [],
+        }
+
+    results = [_run_bounded_check(check, max_output_bytes=max_output_bytes) for check in resolved_checks]
+    failed_required = [item for item in results if (not item["ok"]) and item["required"]]
+    blocked_handback = bool(failed_required)
+    reason_code = ""
+    if blocked_handback:
+        reason_code = "verify_hook_timeout" if any(item["timedOut"] for item in failed_required) else "verify_hook_failed"
+    passed_count = sum(1 for item in results if item["ok"])
+    overall_ok = not blocked_handback
+    return {
+        "configured": True,
+        "ok": overall_ok,
+        "passed": overall_ok,
+        "blockedHandback": blocked_handback,
+        "reasonCode": reason_code,
+        "configSha256": config_sha,
+        "passedCount": passed_count,
         "checks": results,
     }

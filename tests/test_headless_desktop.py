@@ -429,3 +429,99 @@ class HeadlessDesktopTests(unittest.TestCase):
             with patch.object(svc, "_execute_shared_pilot_step", return_value={"ok": False}) as step_spy:
                 start.advance(svc, dep)
             self.assertTrue(any(c.args[0].get("action") == "verify_binding" and c.args[0].get("payload", {}).get("role") == "dsh" for c in step_spy.call_args_list), step_spy.call_args_list)
+
+    def test_phase12_worker_session_reuse_prefix_fingerprint_and_verify_gate(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            worktree = root / "attempts" / ("e" * 32)
+            worktree.mkdir(parents=True)
+            identity = directory_physical_identity(str(worktree))
+            base_run = {
+                "id": "e" * 64,
+                "taskId": "TASK-P12",
+                "title": "Prefix & Reuse",
+                "scope": "only src/trisession",
+                "taskRole": "edit",
+                "base": "f" * 40,
+                "workspace": str(worktree),
+                "workspaceIdentity": [str(identity["dev"]), str(identity["ino"])],
+            }
+
+            self.assertIn("Non-interactive Team up job approved", desktop.WORKER_STATIC_PREFIX)
+            self.assertIn("zero-context OpenCode CLI job approved", desktop.OPENCODE_STATIC_PREFIX)
+            fp1 = desktop.prefix_fingerprint("antigravity", base_run)
+            fp2 = desktop.prefix_fingerprint("antigravity", {**base_run, "attemptNo": 2})
+            self.assertEqual(fp1, fp2)
+            self.assertEqual(len(fp1), 64)
+
+            ag_cli = root / desktop.CLI_PATHS["antigravity"]
+            kc_cli = root / desktop.CLI_PATHS["kimicode"]
+            ag_cli.parent.mkdir(parents=True, exist_ok=True)
+            kc_cli.parent.mkdir(parents=True, exist_ok=True)
+            ag_cli.write_bytes(b"pinned agy")
+            kc_cli.write_bytes(b"pinned kimi")
+            ag_pin = {"path": str(ag_cli), "sha256": hashlib.sha256(ag_cli.read_bytes()).hexdigest()}
+            kc_pin = {"path": str(kc_cli), "sha256": hashlib.sha256(kc_cli.read_bytes()).hexdigest()}
+
+            # command() places --conversation / --session BEFORE --add-dir, preserving trailing [--add-dir, workspace]
+            ag_cmd = desktop.command("antigravity", ag_cli, worktree, {**base_run, "resumeSessionId": "ag-s1", "resumeTaskId": "TASK-P12"})
+            self.assertIn("--conversation", ag_cmd)
+            self.assertEqual(ag_cmd[ag_cmd.index("--conversation") + 1], "ag-s1")
+            self.assertEqual(ag_cmd[-2:], ["--add-dir", str(worktree)])
+
+            kc_cmd = desktop.command("kimicode", kc_cli, worktree, {**base_run, "resumeSessionId": "kc-s1", "resumeTaskId": "TASK-P12"})
+            self.assertIn("--session", kc_cmd)
+            self.assertEqual(kc_cmd[kc_cmd.index("--session") + 1], "kc-s1")
+            self.assertEqual(kc_cmd[-2:], ["--add-dir", str(worktree)])
+
+            # Unsafe session ID (including leading dash) is ignored cleanly
+            for unsafe_sid in ("bad;sid", "--inject-flag"):
+                bad_cmd = desktop.command("antigravity", ag_cli, worktree, {**base_run, "resumeSessionId": unsafe_sid, "resumeTaskId": "TASK-P12"})
+                self.assertNotIn("--conversation", bad_cmd)
+
+            # run_job session_cache reuse + verify_hooks pass/fail integration
+            session_cache = {}
+            ag_out = json.dumps({"status": "SUCCESS", "conversation_id": "ag-s-new"}).encode("utf-8")
+            with patch.object(Path, "home", return_value=root), \
+                 patch.object(desktop, "run_headless_process", return_value=HeadlessProcessResult("exited", 0, ag_out, b"")) as proc_spy, \
+                 patch.object(desktop.verify_hooks, "run_frozen_verify_hooks", return_value={"configured": True, "ok": True, "passed": True, "blockedHandback": False, "reasonCode": "", "configSha256": "1" * 64, "passedCount": 2}):
+                r1 = desktop.run_job("antigravity", ag_pin, root, base_run, threading.Event(), session_cache=session_cache)
+                self.assertEqual(r1["outcome"], "completed")
+                self.assertEqual(r1["verifyConfigSha256"], "1" * 64)
+                self.assertEqual(r1["verifyPassedCount"], 2)
+                self.assertEqual(session_cache["antigravity"], {"taskId": "TASK-P12", "sessionId": "ag-s-new", "turns": 1})
+
+                # Turn 2 on same task injects --conversation ag-s-new
+                r2 = desktop.run_job("antigravity", ag_pin, root, base_run, threading.Event(), session_cache=session_cache)
+                self.assertEqual(r2["outcome"], "completed")
+                argv2 = proc_spy.call_args_list[1].args[0]
+                self.assertIn("--conversation", argv2)
+                self.assertEqual(argv2[argv2.index("--conversation") + 1], "ag-s-new")
+                self.assertEqual(session_cache["antigravity"]["turns"], 2)
+
+                # Different task clears prior session_cache entry and does NOT inject --conversation
+                other_task_run = {**base_run, "taskId": "TASK-OTHER"}
+                desktop.run_job("antigravity", ag_pin, root, other_task_run, threading.Event(), session_cache=session_cache)
+                argv3 = proc_spy.call_args_list[2].args[0]
+                self.assertNotIn("--conversation", argv3)
+
+                # Reaching SESSION_REUSE_MAX_TURNS evicts cache cleanly
+                session_cache["antigravity"] = {"taskId": "TASK-P12", "sessionId": "ag-s-new", "turns": desktop.SESSION_REUSE_MAX_TURNS - 1}
+                desktop.run_job("antigravity", ag_pin, root, base_run, threading.Event(), session_cache=session_cache)
+                self.assertNotIn("antigravity", session_cache)
+
+            # Medium-IL frozen verify hook failure blocks completion and clears cache
+            session_cache["kimicode"] = {"taskId": "TASK-P12", "sessionId": "kc-old", "turns": 1}
+            kc_out = ("\n".join([
+                json.dumps({"role": "assistant", "content": "Done"}),
+                json.dumps({"type": "session.resume_hint", "session_id": "kc-s2"}),
+            ])).encode("utf-8")
+            with patch.object(Path, "home", return_value=root), \
+                 patch.object(desktop, "run_headless_process", return_value=HeadlessProcessResult("exited", 0, kc_out, b"")), \
+                 patch.object(desktop.verify_hooks, "run_frozen_verify_hooks", return_value={"configured": True, "ok": False, "passed": False, "blockedHandback": True, "reasonCode": "verify_hook_failed", "configSha256": "2" * 64, "passedCount": 0}):
+                failed_receipt = desktop.run_job("kimicode", kc_pin, root, base_run, threading.Event(), session_cache=session_cache)
+            self.assertEqual(failed_receipt["outcome"], "cli_failed")
+            self.assertEqual(failed_receipt["reasonCode"], "verify_hook_failed")
+            self.assertEqual(failed_receipt["sessionSha256"], "")
+            self.assertNotIn("verifyConfigSha256", failed_receipt)
+            self.assertNotIn("kimicode", session_cache)

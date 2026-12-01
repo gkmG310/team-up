@@ -1,0 +1,394 @@
+"""Unit and HTTP tests for local SQLite usage telemetry and breakpoint analytics."""
+from __future__ import annotations
+
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from test_shared_board import load_window
+from trisession import usage_telemetry
+
+
+class UsageTelemetryUnitTests(unittest.TestCase):
+    def _mem_conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(":memory:")
+        usage_telemetry.ensure_schema(conn)
+        return conn
+
+    def test_record_event_rejects_pii_and_disallowed_fields(self) -> None:
+        conn = self._mem_conn()
+        self.addCleanup(conn.close)
+
+        with self.assertRaisesRegex(ValueError, "invalid_telemetry_category"):
+            usage_telemetry.record_event(conn, category="unknown", action="click")
+        with self.assertRaisesRegex(ValueError, "invalid_telemetry_action"):
+            usage_telemetry.record_event(conn, category="ui", action="Bad Action!")
+        with self.assertRaisesRegex(ValueError, "invalid_telemetry_role"):
+            usage_telemetry.record_event(conn, category="ui", action="click", role="hacker")
+        with self.assertRaisesRegex(ValueError, "disallowed_telemetry_meta_key"):
+            usage_telemetry.record_event(
+                conn,
+                category="ui",
+                action="click",
+                meta={"prompt": "secret prompt text"},
+            )
+        with self.assertRaisesRegex(ValueError, "invalid_telemetry_meta_value"):
+            usage_telemetry.record_event(
+                conn,
+                category="ui",
+                action="click",
+                meta={"view": "hello\nworld with spaces"},
+            )
+        with self.assertRaisesRegex(ValueError, "invalid_telemetry_meta_value"):
+            usage_telemetry.record_event(
+                conn,
+                category="ui",
+                action="click",
+                meta={"contextRatio": float("nan")},
+            )
+
+        # Non-strict mode strips unrecognized meta keys & role without storing PII.
+        row_id = usage_telemetry.record_event(
+            conn,
+            category="ui",
+            action="mode_switch",
+            role="unknown_host",
+            meta={"fromMode": "dispatch", "toMode": "discuss", "secretBody": "drop me"},
+            strict=False,
+        )
+        self.assertGreater(row_id, 0)
+        stored_role, stored_meta = conn.execute(
+            "SELECT role, meta_json FROM telemetry_events WHERE id = ?",
+            (row_id,),
+        ).fetchone()
+        self.assertEqual(stored_role, "")
+        self.assertEqual(json.loads(stored_meta), {"fromMode": "dispatch", "toMode": "discuss"})
+
+    def test_retention_pruning_caps_events_and_snapshots(self) -> None:
+        conn = self._mem_conn()
+        self.addCleanup(conn.close)
+
+        with patch.object(usage_telemetry, "MAX_EVENTS", 10), patch.object(
+            usage_telemetry, "MAX_SNAPSHOTS", 6
+        ), patch.object(usage_telemetry, "_PRUNE_BATCH", 2):
+            for i in range(15):
+                usage_telemetry.record_event(
+                    conn,
+                    category="ui",
+                    action="view_switch",
+                    meta={"view": f"v{i}"},
+                )
+            for i in range(10):
+                usage_telemetry.record_snapshot(
+                    conn,
+                    {"task": {"id": f"TASK-{i:04d}"}, "agents": [], "stardust": {}},
+                )
+
+        ev_count = conn.execute("SELECT count(*) FROM telemetry_events").fetchone()[0]
+        snap_count = conn.execute("SELECT count(*) FROM telemetry_snapshots").fetchone()[0]
+        self.assertLessEqual(ev_count, 10)
+        self.assertGreater(ev_count, 0)
+        self.assertLessEqual(snap_count, 6)
+        self.assertGreater(snap_count, 0)
+
+    def test_analyze_breakpoints_triggers_all_six_rules_and_markdown(self) -> None:
+        conn = self._mem_conn()
+        self.addCleanup(conn.close)
+        now_ms = int(time.time() * 1000)
+
+        # 1 + 3 + 4: 5 lead.discuss events (2 timeouts), changing prefixSha256 (thrash), mixed reuse
+        for idx in range(5):
+            is_timeout = idx < 2
+            usage_telemetry.record_event(
+                conn,
+                category="lead",
+                action="discuss",
+                task_id="TASK-THRASH",
+                role="codex",
+                mode="discuss",
+                outcome="timeout" if is_timeout else ("reused" if idx == 4 else "ok"),
+                duration_ms=1000 + idx * 500,
+                meta={
+                    "prefixSha256": f"sha-{idx}",
+                    "sessionReused": idx == 4,
+                    "readyToDispatch": idx == 4,
+                },
+                ts_ms=now_ms - (1000 * (10 - idx)),
+            )
+
+        # Only 1 draft propose -> 1/5 = 20% < 45% -> triggers discuss_abandon_high
+        usage_telemetry.record_event(
+            conn,
+            category="draft",
+            action="propose",
+            task_id="TASK-THRASH",
+            role="codex",
+            outcome="ok",
+            ts_ms=now_ms - 4000,
+        )
+
+        # 2 + 5: verify rework & unstable dsh host (2 blocked + 1 ok)
+        for outcome in ("blocked", "blocked", "ok"):
+            usage_telemetry.record_event(
+                conn,
+                category="verify",
+                action="worker_handback",
+                task_id="TASK-VERIFY",
+                role="dsh",
+                outcome=outcome,
+                reason_code="verify_hook_failed" if outcome == "blocked" else "",
+                meta={"checkCount": 2, "passedCount": 0 if outcome == "blocked" else 2},
+                ts_ms=now_ms - 2000,
+            )
+
+        # 6: 5 pending approval snapshots with 0 approval_committed events
+        for i in range(5):
+            usage_telemetry.record_snapshot(
+                conn,
+                {
+                    "task": {"id": "TASK-THRASH"},
+                    "agents": [{"id": "dsh", "activity": {"state": "blocked"}}],
+                    "stardust": {
+                        "notification": "pending_approval",
+                        "queueCounts": {"pending": 1},
+                        "sessions": {"dsh": {"hooks": "failed"}},
+                    },
+                },
+                ts_ms=now_ms - 1000 + i,
+            )
+
+        summary = usage_telemetry.analyze_breakpoints(conn, window_hours=24, now_ms=now_ms)
+        kpis = summary["kpis"]
+        self.assertEqual(kpis["discussCount"], 5)
+        self.assertEqual(kpis["draftProposeCount"], 1)
+        self.assertEqual(kpis["leadTimeoutCount"], 2)
+        self.assertEqual(kpis["verifyPassedCount"], 1)
+        self.assertEqual(kpis["verifyFailedCount"], 2)
+        self.assertAlmostEqual(kpis["dispatchConversionRate"], 0.2, places=3)
+        self.assertAlmostEqual(kpis["prefixStabilityRate"], 0.0, places=3)
+        self.assertAlmostEqual(kpis["sessionReuseRate"], 0.2, places=3)
+        self.assertGreaterEqual(kpis["leadLatencyP95Ms"], kpis["leadLatencyP50Ms"])
+
+        codes = [bp["code"] for bp in summary["breakpoints"]]
+        self.assertEqual(
+            set(codes),
+            {
+                "discuss_abandon_high",
+                "verify_hook_rework",
+                "lead_timeout_spike",
+                "prefix_cache_thrash",
+                "host_unstable_dsh",
+                "host_unstable_codex",
+                "approval_queue_stall",
+            },
+        )
+        severities = [bp["severity"] for bp in summary["breakpoints"]]
+        sev_rank = {"high": 0, "medium": 1, "low": 2}
+        self.assertEqual(severities, sorted(severities, key=sev_rank.__getitem__))
+
+        md = usage_telemetry.render_breakpoint_report_md(summary)
+        self.assertIn("Team up 使用断点分析报告", md)
+        self.assertIn("交回门禁触发验证返工", md)
+        self.assertIn("讨论后未转化为正式派工", md)
+
+    def test_record_snapshot_extracts_safe_state_without_raw_prompts(self) -> None:
+        conn = self._mem_conn()
+        self.addCleanup(conn.close)
+        row_id = usage_telemetry.record_snapshot(
+            conn,
+            {
+                "task": {"id": "TASK-SAFE1", "title": "SUPER_SECRET_USER_PROMPT"},
+                "taskQueue": {"pendingCount": 2},
+                "agents": [
+                    {"id": "dsh", "activity": {"state": "needs-verification"}},
+                    {"id": "codex", "activity": {"state": "executing"}},
+                ],
+                "stardust": {
+                    "notification": "pending_approval",
+                    "quota": {"dsh": {"remainingRatio": 0.42, "contextRatio": 0.55}},
+                    "sessions": {"dsh": {"hooks": "failed", "notes": "RAW_DIFF_SHOULD_NOT_STORE"}},
+                },
+            },
+        )
+        self.assertGreater(row_id, 0)
+        row = conn.execute(
+            "SELECT task_id, active_roles_json, pending_approvals, blocked_roles_json, quota_pressure_json, verify_state "
+            "FROM telemetry_snapshots WHERE id = ?",
+            (row_id,),
+        ).fetchone()
+        self.assertEqual(row[0], "TASK-SAFE1")
+        self.assertEqual(json.loads(row[1]), ["codex", "dsh"])
+        self.assertEqual(row[2], 2)
+        self.assertEqual(json.loads(row[3]), {"dsh": "needs-verification"})
+        self.assertEqual(json.loads(row[4]), {"dsh": {"contextRatio": 0.55, "remainingRatio": 0.42}})
+        self.assertEqual(row[5], "failed")
+        dumped = json.dumps(list(row))
+        self.assertNotIn("SUPER_SECRET_USER_PROMPT", dumped)
+        self.assertNotIn("RAW_DIFF_SHOULD_NOT_STORE", dumped)
+
+
+class TelemetryHttpApiTests(unittest.TestCase):
+    def _start_server(self):
+        window = load_window()
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db_path = Path(tmpdir.name) / "workbench.sqlite3"
+        snapshot = {
+            "contractVersion": "2.2.0",
+            "projectId": "proj-default",
+            "task": {"id": "TASK-TELE1", "title": "Telemetry Test"},
+            "approvalPolicy": "auto",
+            "source": {"snapshotId": "SNAPSHOT-TELE1"},
+            "stardust": {"quota": {}, "sessions": {}},
+            "bindingSessions": [{"id": "codex", "state": "verified"}],
+            "agents": [{"id": "codex", "activity": {"state": "executing"}}],
+        }
+        state = window.WindowState("", "secret-board-token", "", 0, snapshot_reader=lambda: snapshot)
+        stop_event = threading.Event()
+        self.addCleanup(stop_event.set)
+        draft_call = Mock(return_value={
+            "ok": True,
+            "requestId": "start-" + ("a" * 32),
+            "state": "committed",
+            "taskId": "T-20261201-083500-abcdef",
+        })
+        handler = window.make_handler(
+            state,
+            False,
+            shared=True,
+            draft_call=draft_call,
+            deployment_id="DEP-TELE-TEST",
+            workbench_db_path=db_path,
+            stop_event=stop_event,
+        )
+        server = window.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server, f"http://127.0.0.1:{server.server_port}"
+
+    def _req(self, port: int, method: str, path: str, *, body=None, origin: str | None = None):
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            headers = {}
+            payload = None
+            if body is not None:
+                payload = body if isinstance(body, (str, bytes)) else json.dumps(body)
+                headers["Content-Type"] = "application/json"
+            if origin is not None:
+                headers["Origin"] = origin
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(raw) if raw.strip() else {}
+        finally:
+            conn.close()
+
+    def test_telemetry_http_endpoints_and_security_limits(self) -> None:
+        server, origin = self._start_server()
+        port = server.server_port
+
+        status, body = self._req(
+            port,
+            "POST",
+            "/api/telemetry/event",
+            origin=origin,
+            body={
+                "category": "ui",
+                "action": "mode_switch",
+                "mode": "discuss",
+                "role": "codex",
+                "outcome": "ok",
+                "meta": {"fromMode": "dispatch", "toMode": "discuss"},
+            },
+        )
+        self.assertEqual(status, 202)
+        self.assertTrue(body["ok"])
+        self.assertGreater(body["id"], 0)
+
+        # Untrusted origin rejected
+        status_bad_origin, _ = self._req(
+            port,
+            "POST",
+            "/api/telemetry/event",
+            origin="http://evil.example",
+            body={"category": "ui", "action": "mode_switch"},
+        )
+        self.assertEqual(status_bad_origin, 403)
+
+        # Payload > 4096 bytes rejected with 413
+        oversize = json.dumps({"category": "ui", "action": "mode_switch", "session_id": "a" * 4500})
+        status_big, big_body = self._req(
+            port,
+            "POST",
+            "/api/telemetry/event",
+            origin=origin,
+            body=oversize,
+        )
+        self.assertEqual(status_big, 413)
+        self.assertEqual(big_body["code"], "payload_too_large")
+
+        # Disallowed meta key rejected with 400
+        status_pii, pii_body = self._req(
+            port,
+            "POST",
+            "/api/telemetry/event",
+            origin=origin,
+            body={
+                "category": "ui",
+                "action": "mode_switch",
+                "meta": {"prompt": "leak"},
+            },
+        )
+        self.assertEqual(status_pii, 400)
+        self.assertEqual(pii_body["code"], "disallowed_telemetry_meta_key")
+
+        # Summary & report endpoints return valid payload
+        status_sum, sum_body = self._req(port, "GET", "/api/telemetry/summary?window_hours=24", origin=origin)
+        self.assertEqual(status_sum, 200)
+        self.assertTrue(sum_body["ok"])
+        self.assertGreaterEqual(sum_body["summary"]["kpis"]["totalEvents"], 1)
+
+        status_rep, rep_body = self._req(port, "GET", "/api/telemetry/report?window_hours=24", origin=origin)
+        self.assertEqual(status_rep, 200)
+        self.assertTrue(rep_body["ok"])
+        self.assertIn("Team up 使用断点分析报告", rep_body["markdown"])
+
+        # Ops capabilities advertise Phase 12 wiring accurately
+        status_ops, ops_body = self._req(port, "GET", "/api/ops/status", origin=origin)
+        self.assertEqual(status_ops, 200)
+        caps = ops_body["statusCard"]["capabilities"]
+        self.assertTrue(caps["usageTelemetry"]["wired"])
+        self.assertTrue(caps["declarativeVerifyHooks"]["wiredToProduction"])
+        self.assertTrue(caps["declarativeVerifyHooks"]["isolatedFromCoordinator"])
+
+        # Direct committed draft propose emits 1 propose + 1 deduplicated committed even across status polls
+        req_id = "start-" + ("a" * 32)
+        st_prop, _ = self._req(
+            port,
+            "POST",
+            "/api/drafts/propose",
+            origin=origin,
+            body={"request_id": req_id, "title": "Direct Commit", "scope": "scope", "plan": {"dsh": "a"}},
+        )
+        self.assertEqual(st_prop, 200)
+        for _ in range(3):
+            st_poll, _ = self._req(port, "GET", f"/api/drafts/status?request_id={req_id}", origin=origin)
+            self.assertEqual(st_poll, 200)
+        st_sum2, sum2_body = self._req(port, "GET", "/api/telemetry/summary?window_hours=24", origin=origin)
+        self.assertEqual(st_sum2, 200)
+        self.assertEqual(sum2_body["summary"]["kpis"]["draftProposeCount"], 1)
+        self.assertEqual(sum2_body["summary"]["kpis"]["approvalCommittedCount"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

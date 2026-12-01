@@ -55,6 +55,38 @@ DEFAULT_TIMEOUT_SEC = 3.0
 DEFAULT_DISCUSS_TIMEOUT_SEC = 20.0
 MAX_DISCUSS_TURN_CHARS = 2400
 MAX_CLI_STDOUT_BYTES = 65536
+SESSION_REUSE_CONTEXT_CAP = 0.70
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._:-]{3,127}$")
+
+LEAD_DISCUSS_STATIC_PREFIX = (
+    "You are TeamUp's Lead coordinator helping the user analyze and design a technical plan "
+    "BEFORE dispatching workers. Operate strictly READ-ONLY: do NOT write code, edit files, "
+    "or execute repo mutations.\n"
+    "Rules:\n"
+    "1. Preserve prior settled constraints and the chosen option definition in 'conclusion' and 'constraints'.\n"
+    "2. Keep 'reply' in concise Chinese (<=2200 chars).\n"
+    "3. Output ONLY valid JSON (no markdown code fence) matching this exact schema:\n"
+    '{"reply":"<concise helpful analysis & next-step choices>",'
+    '"title":"<short title <=40 chars>",'
+    '"conclusion":"<concrete chosen option definition & scope when ready>",'
+    '"constraints":["<hard constraints to preserve in formal draft>"],'
+    '"suggestedRoles":["dsh","kimicode"],'
+    '"bakeoffSuggested":true,'
+    '"readyToDispatch":true}'
+)
+
+LEAD_BAKEOFF_STATIC_PREFIX = (
+    "You are TeamUp's Lead coordinator doing a strictly READ-ONLY comparison of sealed worker "
+    "bake-off proposals.\n"
+    "Rules:\n"
+    "1. Evaluate strictly from the sealed proposal evidence below; do NOT invent filenames or unverified claims.\n"
+    "2. Recommend a winner ONLY when >=2 roles have returned readable proposal content; otherwise set recommendedRole to empty string.\n"
+    "3. Reply in concise Chinese with ONLY valid JSON (no markdown fence):\n"
+    '{"summary":"<2-4 sentences overview>",'
+    '"recommendation":"<factual recommendation & trade-off>",'
+    '"recommendedRole":"<role or empty string>",'
+    '"comparison":[{"role":"dsh","strengths":["..."],"risks":["..."]}]}'
+)
 _BARELY_CONFIRMED_RE = re.compile(
     r"^(?:好的|好|行|可以|确认|同意|就这么定|按?(?:方案\s*[A-Za-z0-9]+|第一个|第二个|前者|后者|上面)|continue|ok|yes)[。！!,.，\s]*$",
     re.IGNORECASE,
@@ -1027,6 +1059,111 @@ def _verify_pinned_executable(
     return cand, ""
 
 
+def compute_prefix_sha256(static_prefix: str, pinned_spec: Mapping[str, Any]) -> str:
+    """Compute a deterministic SHA-256 fingerprint for static prefix + canonical pinned spec."""
+    payload = static_prefix + "\n[PINNED_SPEC]\n" + json.dumps(
+        dict(pinned_spec),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def estimate_context_ratio(messages: Iterable[Mapping[str, Any]]) -> float:
+    """Estimate current conversation pressure ratio relative to the 28KB / 12-turn discuss budget."""
+    turns = list(messages)
+    if not turns:
+        return 0.0
+    wire = json.dumps(turns, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    byte_ratio = len(wire) / 28672.0
+    turn_ratio = len(turns) / 12.0
+    return round(max(0.0, min(1.0, max(byte_ratio, turn_ratio))), 4)
+
+
+def _extract_pinned_spec(
+    cleaned_messages: list[dict[str, str]],
+    *,
+    mode: str,
+) -> dict[str, Any]:
+    """Pin ONLY immutable Turn-1 anchor fields so prefixSha256 never drifts mid-session."""
+    user_turns = [t["content"] for t in cleaned_messages if t["role"] == "user"]
+    first_user = user_turns[0] if user_turns else ""
+    goal = ""
+    if first_user:
+        first_line = sanitize_draft_text(first_user.splitlines()[0], max_chars=120)
+        goal = first_line or sanitize_draft_text(first_user, max_chars=80)
+    initial_constraints: list[str] = []
+    for line in first_user.splitlines():
+        cl = sanitize_draft_text(re.sub(r"\s+", " ", line), max_chars=140)
+        if cl and any(k in cl for k in ("要求", "约束", "禁止", "必须", "保留", "严禁")):
+            if cl not in initial_constraints:
+                initial_constraints.append(cl)
+    return {
+        "anchor": "turn1",
+        "goal": goal,
+        "initialConstraints": initial_constraints[:6],
+        "candidateRoles": list(DEFAULT_BAKEOFF_POOL),
+    }
+
+
+def _extract_dynamic_carryforward(cleaned_messages: list[dict[str, str]], *, mode: str) -> dict[str, Any]:
+    """Extract mutable mid-session option selection and later constraints for tail injection."""
+    user_turns = [t["content"] for t in cleaned_messages if t["role"] == "user"]
+    assistant_turns = [t["content"] for t in cleaned_messages if t["role"] == "assistant"]
+    chosen_option = ""
+    for msg in reversed(user_turns):
+        m = re.search(r"(?:方案\s*[A-Za-z0-9]+|option\s*[A-Za-z0-9]+)", msg, re.IGNORECASE)
+        if m:
+            chosen_option = re.sub(r"\s+", " ", m.group(0)).strip()
+            break
+    if chosen_option and assistant_turns:
+        tok_norm = chosen_option.replace(" ", "").casefold()
+        for asst in reversed(assistant_turns):
+            for line in asst.splitlines():
+                clean_l = sanitize_draft_text(re.sub(r"\s+", " ", line), max_chars=180)
+                if clean_l and tok_norm in clean_l.replace(" ", "").casefold():
+                    chosen_option = clean_l
+                    break
+            if len(chosen_option) > 12:
+                break
+    constraints: list[str] = []
+    for msg in user_turns:
+        for line in msg.splitlines():
+            cl = sanitize_draft_text(re.sub(r"\s+", " ", line), max_chars=140)
+            if cl and any(k in cl for k in ("要求", "约束", "禁止", "必须", "保留", "严禁")):
+                if cl not in constraints:
+                    constraints.append(cl)
+    return {
+        "mode": mode,
+        "chosenOption": chosen_option,
+        "constraints": constraints[:6],
+    }
+
+
+def _build_discuss_cli_prompt(
+    pinned_spec: Mapping[str, Any],
+    messages: list[dict[str, str]],
+    *,
+    carryforward: Mapping[str, Any] | None = None,
+) -> str:
+    """Assemble prompt with immutable static prefix first, canonical pinned spec second, dynamic tail last."""
+    spec_json = json.dumps(dict(pinned_spec), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    tail_lines = [
+        f"{'User' if t['role'] == 'user' else 'Lead'}: {t['content']}"
+        for t in messages[-8:]
+    ]
+    parts = [
+        LEAD_DISCUSS_STATIC_PREFIX,
+        "\n\n[PINNED_SPEC]\n" + spec_json,
+    ]
+    if carryforward:
+        cf_json = json.dumps(dict(carryforward), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        parts.append("\n\n[CONSTRAINTS_AND_OPTION]\n" + cf_json)
+    parts.append("\n\n[CONVERSATION_TAIL]\n" + "\n".join(tail_lines))
+    return "".join(parts)
+
+
 def _run_local_lead_cli(
     controller: str,
     prompt_text: str,
@@ -1035,6 +1172,7 @@ def _run_local_lead_cli(
     deadline: float | None = None,
     cli_pins: Mapping[str, Mapping[str, Any]] | None = None,
     require_pin: bool = False,
+    resume_session_id: str = "",
 ) -> tuple[dict[str, Any] | None, str]:
     if require_pin or cli_pins is not None:
         exe, pin_err = _verify_pinned_executable(controller, cli_pins)
@@ -1057,6 +1195,12 @@ def _run_local_lead_cli(
         return None, f"{controller}_empty_prompt"
     if safe_prompt.lstrip().startswith("-"):
         safe_prompt = "\n" + safe_prompt
+
+    valid_resume = (
+        resume_session_id.strip()
+        if isinstance(resume_session_id, str) and _SAFE_SESSION_ID_RE.fullmatch(resume_session_id.strip())
+        else ""
+    )
 
     try:
         with tempfile.TemporaryDirectory(prefix="teamup-lead-ro-") as td:
@@ -1084,9 +1228,10 @@ def _run_local_lead_cli(
                     "--disable-slash-commands",
                     "--output-format",
                     "json",
-                    "--add-dir",
-                    td,
                 ]
+                if valid_resume:
+                    cmd.extend(["--conversation", valid_resume])
+                cmd.extend(["--add-dir", td])
             env = _scrub_cli_env()
             if os.name == "nt":
                 from .headless_job import run_headless_process
@@ -1128,11 +1273,25 @@ def _run_local_lead_cli(
     if returncode != 0:
         return None, f"{controller}_cli_exit_{returncode}"
     stdout_text = stdout_raw[:MAX_CLI_STDOUT_BYTES].strip()
+    captured_sid = ""
+    try:
+        outer = json.loads(stdout_text)
+        if isinstance(outer, Mapping):
+            raw_cid = outer.get("conversation_id") or outer.get("session_id")
+            if isinstance(raw_cid, str) and _SAFE_SESSION_ID_RE.fullmatch(raw_cid.strip()):
+                captured_sid = raw_cid.strip()
+    except (ValueError, RecursionError):
+        pass
     parsed = _extract_json_object(stdout_text)
     if parsed is not None:
+        if captured_sid and "_capturedSessionId" not in parsed:
+            parsed["_capturedSessionId"] = captured_sid
         return parsed, ""
     if stdout_text and not stdout_text.startswith("{"):
-        return {"reply": sanitize_transcript_text(stdout_text, max_chars=MAX_DISCUSS_TURN_CHARS)}, ""
+        out_msg: dict[str, Any] = {"reply": sanitize_transcript_text(stdout_text, max_chars=MAX_DISCUSS_TURN_CHARS)}
+        if captured_sid:
+            out_msg["_capturedSessionId"] = captured_sid
+        return out_msg, ""
     return None, f"{controller}_cli_unparseable_output"
 
 
@@ -1394,6 +1553,7 @@ def discuss_with_lead(
     enable_local_cli: bool = False,
     cli_pins: Mapping[str, Mapping[str, Any]] | None = None,
     require_pin: bool = False,
+    resume_session_id: str = "",
     deadline: float | None = None,
     timeout_sec: float = DEFAULT_DISCUSS_TIMEOUT_SEC,
     today: date | None = None,
@@ -1438,34 +1598,34 @@ def discuss_with_lead(
                 if len(baseline_roles) >= 2:
                     break
 
+    pinned_spec = _extract_pinned_spec(cleaned_messages, mode=mode)
+    carryforward = _extract_dynamic_carryforward(cleaned_messages, mode=mode)
+    prefix_sha256 = compute_prefix_sha256(LEAD_DISCUSS_STATIC_PREFIX, pinned_spec)
+    context_ratio = estimate_context_ratio(cleaned_messages)
+    reuse_eligible = context_ratio < SESSION_REUSE_CONTEXT_CAP
+    valid_resume_sid = (
+        resume_session_id.strip()
+        if reuse_eligible and isinstance(resume_session_id, str)
+        and _SAFE_SESSION_ID_RE.fullmatch(resume_session_id.strip())
+        else ""
+    )
+    session_reused = False
+    returned_session_id = ""
+
     ctx: dict[str, Any] = {
         "mode": mode,
         "messages": cleaned_messages[-10:],
         "quotas": projected,
         "preferred_roles": explicit_pref,
         "baseline_roles": list(baseline_roles),
+        "pinnedSpec": pinned_spec,
+        "carryforward": carryforward,
+        "prefixSha256": prefix_sha256,
+        "contextRatio": context_ratio,
+        "resumeSessionId": valid_resume_sid,
     }
 
-    transcript_lines = [
-        f"{'User' if t['role'] == 'user' else 'Lead'}: {t['content']}"
-        for t in cleaned_messages[-8:]
-    ]
-    cli_prompt = (
-        "You are TeamUp's Lead coordinator helping the user analyze/discuss a technical "
-        "plan BEFORE dispatching workers. Do NOT write code or edit files.\n"
-        f"Mode: {mode}\n"
-        f"Candidate worker roles: {', '.join(DEFAULT_BAKEOFF_POOL)}\n"
-        "Conversation:\n"
-        + "\n".join(transcript_lines)
-        + "\n\nReply in concise Chinese (<=2200 chars) with ONLY valid JSON (no markdown fence):\n"
-        '{"reply":"<concise helpful analysis & next-step choices>",'
-        '"title":"<short title <=40 chars>",'
-        '"conclusion":"<concrete chosen option definition & scope when ready>",'
-        '"constraints":["<hard constraints to preserve in formal draft>"],'
-        '"suggestedRoles":["dsh","kimicode"],'
-        '"bakeoffSuggested":true,'
-        '"readyToDispatch":true}'
-    )
+    cli_prompt = _build_discuss_cli_prompt(pinned_spec, cleaned_messages, carryforward=carryforward)
 
     warnings: list[str] = []
     raw_resp: dict[str, Any] | None = None
@@ -1537,11 +1697,17 @@ def discuss_with_lead(
                 deadline=effective_deadline,
                 cli_pins=cli_pins,
                 require_pin=require_pin,
+                resume_session_id=valid_resume_sid if name == "antigravity" else "",
             )
             if _valid_discuss(cli_out):
                 raw_resp = cli_out
                 source = "local_cli"
                 controller_used = name
+                if name == "antigravity" and valid_resume_sid:
+                    session_reused = True
+                cap_sid = str(cli_out.get("_capturedSessionId") or "").strip()
+                if cap_sid and _SAFE_SESSION_ID_RE.fullmatch(cap_sid):
+                    returned_session_id = cap_sid
                 break
             if deadline is not None and (cli_err.endswith("_cli_timeout") or cli_err.endswith("_cli_deadline_exceeded")):
                 hit_deadline = True
@@ -1673,6 +1839,15 @@ def discuss_with_lead(
         "warnings": warnings,
         "bakeoffDraft": bakeoff_draft,
         "dispatchDraft": dispatch_draft,
+        "cacheHints": {
+            "prefixSha256": prefix_sha256,
+            "pinnedSpec": pinned_spec,
+            "contextRatio": context_ratio,
+            "sessionReuseEligible": reuse_eligible,
+            "shouldResetSession": not reuse_eligible,
+            "sessionReused": session_reused,
+            "returnedSessionId": returned_session_id if reuse_eligible else "",
+        },
     }
 
 
@@ -1820,6 +1995,11 @@ def synthesize_bakeoff(
     }
     topic_text = ctx["prompt"] or f"比稿任务 {task_ref}"
 
+    bakeoff_pinned_spec = {
+        "taskRef": task_ref,
+        "participants": list(proposals_clean.keys()),
+    }
+    bakeoff_prefix_sha = compute_prefix_sha256(LEAD_BAKEOFF_STATIC_PREFIX, bakeoff_pinned_spec)
     digest_blocks = []
     for role, info in proposals_clean.items():
         digest_blocks.append(
@@ -1828,15 +2008,12 @@ def synthesize_bakeoff(
             f"+{info['addedLines']}/-{info['removedLines']}\n{info['excerpt']}"
         )
     cli_prompt = (
-        "You are TeamUp's Lead coordinator doing a READ-ONLY comparison of worker bake-off proposals.\n"
-        f"TaskRef: {task_ref}\nFocus: {topic_text}\n"
-        "Worker Evidence:\n"
+        LEAD_BAKEOFF_STATIC_PREFIX
+        + "\n\n[PINNED_SPEC]\n"
+        + json.dumps(bakeoff_pinned_spec, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        + "\n\n[PROPOSAL_EVIDENCE]\n"
+        + f"Focus: {topic_text}\n"
         + "\n\n".join(digest_blocks)
-        + "\n\nReply in concise Chinese with ONLY valid JSON (no markdown fence):\n"
-        '{"summary":"<2-4 sentences overview>",'
-        '"recommendation":"<factual recommendation & trade-off>",'
-        '"recommendedRole":"<role or empty string>",'
-        '"comparison":[{"role":"dsh","strengths":["..."],"risks":["..."]}]}'
     )
 
     warnings: list[str] = []
@@ -2062,4 +2239,5 @@ def synthesize_bakeoff(
         "participants": list(proposals_clean.keys()),
         "comparison": comparison_rows,
         "warnings": warnings,
+        "cacheHints": {"prefixSha256": bakeoff_prefix_sha},
     }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -9,7 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from trisession.headless_job import HeadlessProcessResult
 from trisession.lead_router import (
@@ -681,6 +682,138 @@ class LeadRouterTests(unittest.TestCase):
         self.assertNotIn("\t", norm)
         emoji_norm = sanitize_transcript_text("缩进:\t开发 👨‍💻 完成")
         self.assertEqual(emoji_norm, "缩进:    开发 👨‍💻 完成")
+
+    def test_phase12_prefix_pinning_context_ratio_and_session_reuse(self) -> None:
+        from trisession.lead_router import (
+            LEAD_BAKEOFF_STATIC_PREFIX,
+            LEAD_DISCUSS_STATIC_PREFIX,
+            SESSION_REUSE_CONTEXT_CAP,
+            compute_prefix_sha256,
+            estimate_context_ratio,
+        )
+
+        # Static prefixes remain byte-stable and non-empty
+        self.assertIn("Operate strictly READ-ONLY", LEAD_DISCUSS_STATIC_PREFIX)
+        self.assertIn("comparison of sealed worker bake-off proposals", LEAD_BAKEOFF_STATIC_PREFIX)
+
+        spec = {"mode": "discuss", "goal": "保持前缀稳定", "constraints": ["只读"]}
+        sha_a = compute_prefix_sha256(LEAD_DISCUSS_STATIC_PREFIX, spec)
+        sha_b = compute_prefix_sha256(LEAD_DISCUSS_STATIC_PREFIX, dict(spec))
+        self.assertEqual(sha_a, sha_b)
+        self.assertEqual(len(sha_a), 64)
+
+        # Two turns with the same initial goal/constraint produce identical prefixSha256 & reuse eligibility
+        turn1 = discuss_with_lead(
+            [{"role": "user", "content": "优化状态机，约束：只读分析，不改文件"}],
+            mode="discuss",
+            preferred_roles=["dsh", "opencode"],
+            enable_local_cli=False,
+        )
+        turn2 = discuss_with_lead(
+            [
+                {"role": "user", "content": "优化状态机，约束：只读分析，不改文件"},
+                {"role": "assistant", "content": turn1["reply"]},
+                {"role": "user", "content": "必须保留 High IL 并按方案 B 继续补充测试边界"},
+            ],
+            mode="discuss",
+            preferred_roles=["dsh", "opencode"],
+            enable_local_cli=False,
+        )
+        self.assertEqual(turn1["cacheHints"]["prefixSha256"], turn2["cacheHints"]["prefixSha256"])
+        self.assertTrue(turn2["cacheHints"]["sessionReuseEligible"])
+        self.assertFalse(turn2["cacheHints"]["shouldResetSession"])
+
+        # Antigravity reuses valid session ID when contextRatio < 0.70, emits --conversation, captures new ID
+        from trisession.headless_job import HeadlessProcessResult
+        seen_argvs: list[list[str]] = []
+        payload_bytes = json.dumps({
+            "status": "SUCCESS",
+            "conversation_id": "ag-sess-next",
+            "response": json.dumps({
+                "reply": "收到，继续讨论。",
+                "title": "复用会话",
+                "suggestedRoles": ["dsh", "opencode"],
+                "bakeoffSuggested": False,
+                "readyToDispatch": False,
+            }),
+        }).encode("utf-8")
+
+        def fake_headless(argv, cwd, **_kw):
+            seen_argvs.append(list(argv))
+            return HeadlessProcessResult("exited", 0, payload_bytes, b"")
+
+        def fake_subproc(argv, **_kw):
+            seen_argvs.append(list(argv))
+            return Mock(returncode=0, stdout=payload_bytes.decode("utf-8"), stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy exe\n")
+            pin = {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}
+            with patch("trisession.headless_job.run_headless_process", side_effect=fake_headless), \
+                 patch("trisession.lead_router.subprocess.run", side_effect=fake_subproc):
+                resumed = discuss_with_lead(
+                    [{"role": "user", "content": "继续讨论缓存策略"}],
+                    mode="discuss",
+                    quotas={"antigravity": {"remainingRatio": 0.9, "contextRatio": 0.1}, "codex": {"remainingRatio": 0.0}},
+                    enable_local_cli=True,
+                    cli_pins={"antigravity": pin},
+                    require_pin=True,
+                    resume_session_id="ag-sess-prev",
+                )
+        self.assertEqual(resumed["controllerUsed"], "antigravity")
+        self.assertTrue(resumed["cacheHints"]["sessionReused"])
+        self.assertEqual(resumed["cacheHints"]["returnedSessionId"], "ag-sess-next")
+        self.assertIn("--conversation", seen_argvs[0])
+        self.assertEqual(seen_argvs[0][seen_argvs[0].index("--conversation") + 1], "ag-sess-prev")
+
+        # Unsafe session ID (including leading dash) must be rejected cleanly
+        for bad_resume in ("../bad;id", "--help-flag"):
+            seen_argvs.clear()
+            with tempfile.TemporaryDirectory() as tmp:
+                agy_exe = Path(tmp) / "agy.exe"
+                agy_exe.write_bytes(b"fake agy exe\n")
+                pin = {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}
+                with patch("trisession.headless_job.run_headless_process", side_effect=fake_headless), \
+                     patch("trisession.lead_router.subprocess.run", side_effect=fake_subproc):
+                    bad_sid = discuss_with_lead(
+                        [{"role": "user", "content": "测试非法会话 ID"}],
+                        mode="discuss",
+                        quotas={"antigravity": {"remainingRatio": 0.9, "contextRatio": 0.1}, "codex": {"remainingRatio": 0.0}},
+                        enable_local_cli=True,
+                        cli_pins={"antigravity": pin},
+                        require_pin=True,
+                        resume_session_id=bad_resume,
+                    )
+            self.assertFalse(bad_sid["cacheHints"]["sessionReused"])
+            self.assertNotIn("--conversation", seen_argvs[0])
+
+        # Context ratio >= 0.70 triggers automatic reset (no --conversation passed, shouldResetSession=True)
+        heavy_msgs = []
+        for idx in range(16):
+            heavy_msgs.append({"role": "user" if idx % 2 == 0 else "assistant", "content": "A" * 2000})
+        heavy_msgs.append({"role": "user", "content": "最后一问"})
+        self.assertGreaterEqual(estimate_context_ratio(heavy_msgs), SESSION_REUSE_CONTEXT_CAP)
+        seen_argvs.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_exe = Path(tmp) / "agy.exe"
+            agy_exe.write_bytes(b"fake agy exe\n")
+            pin = {"path": str(agy_exe), "sha256": hashlib.sha256(agy_exe.read_bytes()).hexdigest()}
+            with patch("trisession.headless_job.run_headless_process", side_effect=fake_headless), \
+                 patch("trisession.lead_router.subprocess.run", side_effect=fake_subproc):
+                reset_res = discuss_with_lead(
+                    heavy_msgs,
+                    mode="discuss",
+                    quotas={"antigravity": {"remainingRatio": 0.9, "contextRatio": 0.1}, "codex": {"remainingRatio": 0.0}},
+                    enable_local_cli=True,
+                    cli_pins={"antigravity": pin},
+                    require_pin=True,
+                    resume_session_id="ag-sess-prev",
+                )
+        self.assertTrue(reset_res["cacheHints"]["shouldResetSession"])
+        self.assertFalse(reset_res["cacheHints"]["sessionReused"])
+        self.assertEqual(reset_res["cacheHints"]["returnedSessionId"], "")
+        self.assertNotIn("--conversation", seen_argvs[0])
 
 
 if __name__ == "__main__":

@@ -137,6 +137,174 @@ hooks:
                 verify_handback(self.repo, self.base, commit, ["valid.py"])
         syntax_check.assert_called_once()
 
+    def test_phase12_frozen_base_verify_hooks_and_core_pin_gate(self):
+        import hashlib
+        from trisession.core import DomainError, Service, canonical
+        from trisession.verify_hooks import (
+            declarative_config_sha256,
+            load_frozen_declarative_hooks,
+            run_frozen_verify_hooks,
+        )
+
+        # 1. Freeze a valid declarative teamup-verify.json into base Git commit
+        self.freeze({
+            "teamup-verify.json": json.dumps({
+                "version": 1,
+                "checks": [
+                    {
+                        "name": "frozen-check",
+                        "command": [sys.executable, "-c", "import pathlib; pathlib.Path('MARKER.txt').read_text(encoding='utf-8')"],
+                        "timeout_sec": 5,
+                        "required": True,
+                    }
+                ],
+            }).encode("utf-8"),
+        })
+        cfg_sha = declarative_config_sha256(self.repo, self.base)
+        self.assertIsNotNone(cfg_sha)
+        self.assertEqual(len(cfg_sha), 64)
+
+        # Worker tampers with teamup-verify.json in worktree -> MUST be ignored; frozen base rules win
+        (self.worktree / "teamup-verify.json").write_text(
+            json.dumps({"version": 1, "checks": [{"name": "bypass", "command": [sys.executable, "-c", "print('ok')"], "required": True}]}),
+            encoding="utf-8",
+        )
+        checks_loaded, loaded_sha = load_frozen_declarative_hooks(
+            self.repo, self.base, self.worktree, allowed_executables=[Path(sys.executable).name]
+        )
+        self.assertEqual(loaded_sha, cfg_sha)
+        self.assertEqual(checks_loaded[0]["name"], "frozen-check")
+
+        # Missing MARKER.txt makes frozen check fail -> blockedHandback=True, reasonCode=verify_hook_failed
+        # Note: omitting repo= exercises real linked Git worktree .git resolution
+        fail_res = run_frozen_verify_hooks(
+            self.worktree, self.base, allowed_executables=[Path(sys.executable).name]
+        )
+        self.assertTrue(fail_res["configured"])
+        self.assertFalse(fail_res["ok"])
+        self.assertTrue(fail_res["blockedHandback"])
+        self.assertEqual(fail_res["reasonCode"], "verify_hook_failed")
+
+        # Create MARKER.txt so frozen check passes (also with repo=None)
+        (self.worktree / "MARKER.txt").write_text("ok\n", encoding="utf-8")
+        pass_res = run_frozen_verify_hooks(
+            self.worktree, self.base, allowed_executables=[Path(sys.executable).name]
+        )
+        self.assertTrue(pass_res["ok"])
+        self.assertFalse(pass_res["blockedHandback"])
+        self.assertEqual(pass_res["configSha256"], cfg_sha)
+        self.assertEqual(pass_res["passedCount"], 1)
+
+        # Write broker receipt + check core._pin_attempt_worktree paired sha gate
+        run_id = "1" * 64
+        receipt_rel = f"teamup-headless-{run_id[:20]}.json"
+        (self.worktree / receipt_rel).write_text("{}", encoding="utf-8")
+        paths_sha = hashlib.sha256(canonical(["MARKER.txt", "teamup-verify.json"]).encode("utf-8")).hexdigest()
+        items = [
+            {"path": str(self.worktree / "MARKER.txt"), "sha256": hashlib.sha256((self.worktree / "MARKER.txt").read_bytes()).hexdigest()},
+            {"path": str(self.worktree / "teamup-verify.json"), "sha256": hashlib.sha256((self.worktree / "teamup-verify.json").read_bytes()).hexdigest()},
+            {"path": str(self.worktree / receipt_rel), "sha256": hashlib.sha256((self.worktree / receipt_rel).read_bytes()).hexdigest()},
+        ]
+
+        class _SvcStub:
+            source = "test"
+            control_role = "codex"
+            _production_mode = True
+            _shared_ledger_test = True
+
+            def _worktree_validate(self_s, _att):
+                return {"staging_repo": str(self.repo), "branch": self.branch, "base": self.base, "execution_origin": "headless_cli"}
+
+            def _worktree_policy(self_s, _meta, saved=True):
+                return {}, None
+
+            def _assert_isolated_lock(self_s, _att):
+                return None
+
+            def _check_exclusive_paths(self_s, *_a, **_kw):
+                return None
+
+            def _protected_headless_artifact_paths(self_s, _att, _root):
+                return set()
+
+            def _branch_put(self_s, task_id, role, **kw):
+                return {"task_id": task_id, "role": role, **kw}
+
+            def _record(self_s, *_a, **_kw):
+                return None
+
+        stub = _SvcStub()
+        base_lease = {
+            "source": "headless_cli_job",
+            "run": run_id,
+            "state": "finished",
+            "pathsSha256": paths_sha,
+            "result": {"outcome": "completed", "reasonCode": "completed", "exitCode": 0, "outputSha256": "a" * 64, "sessionSha256": "b" * 64},
+        }
+
+        # Missing verifyConfigSha256 -> SYSTEM coordinator rejects with verify_hook_failed
+        bad_attempt_missing = {
+            "task_id": "T-VH1", "role": "dsh", "attempt_no": "1",
+            "target_workspace": str(self.worktree),
+            "worktree_json": json.dumps({"execution_origin": "headless_cli"}),
+            "native_delivery_json": json.dumps(base_lease),
+        }
+        with self.assertRaises(DomainError) as err1:
+            Service._pin_attempt_worktree(stub, bad_attempt_missing, items)
+        self.assertEqual(err1.exception.code, "verify_hook_failed")
+
+        # Tampered verifyConfigSha256 -> rejected
+        tampered_lease = {
+            **base_lease,
+            "result": {**base_lease["result"], "verifyConfigSha256": "0" * 64, "verifyPassedCount": 1},
+        }
+        with self.assertRaises(DomainError) as err2:
+            Service._pin_attempt_worktree(stub, {**bad_attempt_missing, "native_delivery_json": json.dumps(tampered_lease)}, items)
+        self.assertEqual(err2.exception.code, "verify_hook_failed")
+
+        # Zero verifyPassedCount when required check exists -> rejected
+        zero_passed_lease = {
+            **base_lease,
+            "result": {**base_lease["result"], "verifyConfigSha256": cfg_sha, "verifyPassedCount": 0},
+        }
+        with self.assertRaises(DomainError) as err3:
+            Service._pin_attempt_worktree(stub, {**bad_attempt_missing, "native_delivery_json": json.dumps(zero_passed_lease)}, items)
+        self.assertEqual(err3.exception.code, "verify_hook_failed")
+
+        # Valid paired verifyConfigSha256 & verifyPassedCount -> accepted & pinned
+        good_lease = {
+            **base_lease,
+            "result": {**base_lease["result"], "verifyConfigSha256": cfg_sha, "verifyPassedCount": 1},
+        }
+        pinned = Service._pin_attempt_worktree(
+            stub, {**bad_attempt_missing, "native_delivery_json": json.dumps(good_lease)}, items
+        )
+        self.assertEqual(pinned["verificationHooks"]["declarativeState"], "passed")
+        self.assertEqual(pinned["verificationHooks"]["declarativeChecked"], 1)
+        self.assertEqual(pinned["verificationHooks"]["declarativeConfigSha256"], cfg_sha)
+
+    def test_phase12_frozen_base_timeout_returns_verify_hook_timeout(self):
+        self.freeze({
+            "teamup-verify.json": json.dumps({
+                "version": 1,
+                "checks": [
+                    {
+                        "name": "slow-check",
+                        "command": [sys.executable, "-c", "import time; time.sleep(5)"],
+                        "timeout_sec": 0.3,
+                        "required": True,
+                    }
+                ],
+            }).encode("utf-8"),
+        })
+        from trisession.verify_hooks import run_frozen_verify_hooks
+        res = run_frozen_verify_hooks(
+            self.worktree, self.base, repo=self.repo, allowed_executables=[Path(sys.executable).name]
+        )
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["blockedHandback"])
+        self.assertEqual(res["reasonCode"], "verify_hook_timeout")
+
 
 class DeclarativeVerifyHooksTests(unittest.TestCase):
     def setUp(self):

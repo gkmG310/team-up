@@ -21,6 +21,24 @@ from trisession.admin_auth import (
 )
 from trisession.headless_coordinator import ALL_ROLES, HEX, IDLE_WAIT_SECONDS, ROLES, RUN_TIMEOUT
 from trisession.headless_job import run_headless_process
+from trisession import verify_hooks
+
+WORKER_STATIC_PREFIX = (
+    "Non-interactive Team up job approved for direct execution. Do not ask clarifying questions or wait "
+    "for replies. Use reasonable assumptions and make the requested file changes in this worktree now. "
+    "Apply this instruction in place of any interactive preference to ask questions first. "
+    "Modify files only in this working directory. "
+    "Leave the changes in the worktree for Team up to seal and commit. Do not commit, push, "
+    "change the main repository, or act on any other task. "
+)
+OPENCODE_STATIC_PREFIX = (
+    "Non-interactive zero-context OpenCode CLI job approved for direct execution. "
+    "Do not inherit prior desktop sessions or ask clarifying questions. "
+)
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._:-]{3,127}$")
+_BASE_OID_RE = re.compile(r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")
+SESSION_REUSE_MAX_TURNS = 4
+SESSION_REUSE_CONTEXT_CAP = 0.70
 
 
 CLI_PATHS = {
@@ -75,6 +93,43 @@ def _dsh_cli_js(executable: Path) -> Path:
     return executable.parent / "resources" / "app.asar" / "dsh" / "node_modules" / "@deepseek-ai" / "dsh-desktop-host" / "lib" / "cli.js"
 
 
+def _stable_pinned_spec(run: dict) -> dict[str, str]:
+    return {
+        "taskId": _sanitize_cli_text(run.get("taskId")),
+        "title": _sanitize_cli_text(run.get("title")),
+        "scope": _sanitize_cli_text(run.get("scope")),
+        "taskRole": _sanitize_cli_text(run.get("taskRole")),
+    }
+
+
+def prefix_fingerprint(role: str, run: dict) -> str:
+    """Compute stable SHA-256 fingerprint for KV cache prefix consistency per role & task."""
+    prefix = OPENCODE_STATIC_PREFIX if role == "opencode" else WORKER_STATIC_PREFIX
+    spec_json = json.dumps(_stable_pinned_spec(run if isinstance(run, dict) else {}),
+                           ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256((prefix + spec_json).encode("utf-8")).hexdigest()
+
+
+def _valid_resume_session_id(role: str, run: dict) -> str:
+    if role not in ("antigravity", "kimicode") or not isinstance(run, dict):
+        return ""
+    raw_sid = run.get("resumeSessionId")
+    if not isinstance(raw_sid, str):
+        return ""
+    sid = raw_sid.strip()
+    if not _SAFE_SESSION_ID_RE.fullmatch(sid):
+        return ""
+    if str(run.get("resumeTaskId") or "") != str(run.get("taskId") or ""):
+        return ""
+    ctx_ratio = run.get("contextRatio", 0.0)
+    if isinstance(ctx_ratio, bool) or not isinstance(ctx_ratio, (int, float)) or float(ctx_ratio) >= SESSION_REUSE_CONTEXT_CAP:
+        return ""
+    turns = run.get("resumeTurns", 0)
+    if type(turns) is not int or turns >= SESSION_REUSE_MAX_TURNS:
+        return ""
+    return sid
+
+
 def _zero_context_handoff_prompt(run: dict) -> str:
     handoff = run.get("handoff")
     if isinstance(handoff, dict) and isinstance(handoff.get("sections"), list) and len(handoff["sections"]) == 5:
@@ -87,21 +142,16 @@ def _zero_context_handoff_prompt(run: dict) -> str:
             if title and items:
                 parts.append(f"[{title}] {items}")
         if len(parts) == 5:
-            return (
-                "Non-interactive zero-context OpenCode CLI job approved for direct execution. "
-                "Do not inherit prior desktop sessions or ask clarifying questions. "
-                + " | ".join(parts)
-            )
-    payload = {key: _sanitize_cli_text(run.get(key)) for key in ("taskId", "title", "scope", "taskRole")}
+            return OPENCODE_STATIC_PREFIX + " | ".join(parts)
+    payload = _stable_pinned_spec(run)
     return (
-        "Non-interactive zero-context OpenCode CLI job approved for direct execution. "
-        "Do not inherit prior desktop sessions or ask clarifying questions. "
-        f"[目标] 执行 {payload['taskId']} ({payload['title']})：{payload['taskRole']} "
-        f"| [相关文件] 仅限当前隔离工作树 "
-        f"| [已完成进展] 零上下文全新启动 "
-        f"| [真实约束] 仅修改当前工作树，禁止 git commit/push "
+        OPENCODE_STATIC_PREFIX
+        + f"[目标] 执行 {payload['taskId']} ({payload['title']})：{payload['taskRole']} "
+        "| [相关文件] 仅限当前隔离工作树 "
+        "| [已完成进展] 零上下文全新启动 "
+        "| [真实约束] 仅修改当前工作树，禁止 git commit/push "
         f"| [已定决策] 范围：{payload['scope']} "
-        + json.dumps(payload, ensure_ascii=False)
+        + json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     )
 
 
@@ -109,25 +159,25 @@ def command(role, executable, workspace, run):
     if role == "opencode":
         prompt = _zero_context_handoff_prompt(run)
         return [str(executable), "run", "--format", "json", "--dir", str(workspace), prompt]
-    payload = {key: _sanitize_cli_text(run.get(key)) for key in ("taskId", "title", "scope", "taskRole")}
-    prompt = (
-        "Non-interactive Team up job approved for direct execution. Do not ask clarifying questions or wait "
-        "for replies. Use reasonable assumptions and make the requested file changes in this worktree now. "
-        "Apply this instruction in place of any interactive preference to ask questions first. "
-        "Modify files only in this working directory. "
-        "Leave the changes in the worktree for Team up to seal and commit. Do not commit, push, "
-        "change the main repository, or act on any other task. "
-        + json.dumps(payload, ensure_ascii=False)
-    )
+    payload = _stable_pinned_spec(run if isinstance(run, dict) else {})
+    prompt = WORKER_STATIC_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    resume_sid = _valid_resume_session_id(role, run if isinstance(run, dict) else {})
     if role == "antigravity":
-        return [str(executable), "--print", prompt, "--mode", "accept-edits", "--sandbox",
-                "--disable-slash-commands", "--output-format", "json", "--add-dir", str(workspace)]
+        argv = [str(executable), "--print", prompt, "--mode", "accept-edits", "--sandbox",
+                "--disable-slash-commands", "--output-format", "json"]
+        if resume_sid:
+            argv.extend(["--conversation", resume_sid])
+        argv.extend(["--add-dir", str(workspace)])
+        return argv
     if role == "dsh":
         return [str(executable), "--expose-internals", str(_dsh_cli_js(Path(executable))),
                 "--profile", "headless", "--json", "--permission-mode", "workspace-write",
                 "--approval-policy", "never", "--add-dir", str(workspace), prompt]
-    return [str(executable), "--prompt", prompt, "--output-format", "stream-json",
-            "--add-dir", str(workspace)]
+    argv = [str(executable), "--prompt", prompt, "--output-format", "stream-json"]
+    if resume_sid:
+        argv.extend(["--session", resume_sid])
+    argv.extend(["--add-dir", str(workspace)])
+    return argv
 
 
 def session_id(role, output):
@@ -195,18 +245,29 @@ def _emit_desktop_event(on_event, *, task_id: str, role: str, kind: str, text: s
         pass
 
 
-def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = False):
+def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = False, session_cache=None):
     stdout, stderr, code, native_id = b"", b"", 0, None
     reason, win_error = "worktree_identity", None
+    verify_extra: dict[str, object] = {}
     task_id = str((run or {}).get("taskId") or "") if isinstance(run, dict) else ""
     active_paths = {**CLI_PATHS, **OPT_IN_CLI_PATHS} if allow_opt_in else CLI_PATHS
     active_roles = set(ALL_ROLES) | (set(OPT_IN_CLI_PATHS) if allow_opt_in else set())
+    effective_run = dict(run) if isinstance(run, dict) else run
+    if isinstance(session_cache, dict) and isinstance(effective_run, dict):
+        cached = session_cache.get(role)
+        if isinstance(cached, dict) and cached.get("taskId") == task_id:
+            if not effective_run.get("resumeSessionId"):
+                effective_run.setdefault("resumeSessionId", cached.get("sessionId"))
+                effective_run.setdefault("resumeTaskId", cached.get("taskId"))
+                effective_run.setdefault("resumeTurns", cached.get("turns", 0))
+        elif cached is not None:
+            session_cache.pop(role, None)
     try:
         if role not in active_roles or (role != "dsh" and role not in active_paths):
             raise ValueError("unsupported headless role")
-        workspace = Path(run["workspace"])
+        workspace = Path(effective_run["workspace"])
         if (workspace.parent != root / "attempts" or not re.fullmatch(r"[a-f0-9]{32}", workspace.name)
-                or not HEX.fullmatch(run["id"])):
+                or not HEX.fullmatch(effective_run["id"])):
             raise ValueError("worktree is outside the registered parent")
         parent = directory_physical_identity(str(workspace.parent))
         identity = directory_physical_identity(str(workspace))
@@ -215,7 +276,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 or not identity.get("ok") or identity.get("hasReparseAncestor")
                 or Path(identity["realPath"]) != workspace
                 or not workspace.is_dir()
-                or run["workspaceIdentity"] != [str(identity["dev"]), str(identity["ino"])]):
+                or effective_run["workspaceIdentity"] != [str(identity["dev"]), str(identity["ino"])]):
             raise ValueError("worktree identity unavailable")
         reason = "cli_pin"
         cli = Path(pin["path"])
@@ -240,10 +301,14 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 or hashlib.sha256(cli.read_bytes()).hexdigest() != pin["sha256"]):
             raise ValueError("desktop CLI pin does not match")
         reason = "prompt_invalid"
-        argv = command(role, cli, workspace, run)
+        argv = command(role, cli, workspace, effective_run)
         reason = "spawn_error"
+        reused = bool(_valid_resume_session_id(role, effective_run))
         _emit_desktop_event(on_event, task_id=task_id, role=role, kind="worker_progress",
-                            text=f"{role} headless CLI job started", meta={"runId": run.get("id")})
+                            text=f"{role} headless CLI job started",
+                            meta={"runId": effective_run.get("id"),
+                                  "prefixSha256": prefix_fingerprint(role, effective_run),
+                                  "sessionReused": reused})
         result = run_headless_process(argv, workspace, timeout=RUN_TIMEOUT, cancelled=stop.is_set,
                                       env=_child_env(role))
         stdout, stderr, code = result.stdout, result.stderr, result.exit_code
@@ -259,16 +324,45 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 pass
             if isinstance(native_id, str) and 0 < len(native_id) <= 256:
                 outcome, reason = "completed", "completed"
+        if outcome == "completed" and isinstance(effective_run.get("base"), str) and _BASE_OID_RE.fullmatch(effective_run["base"]):
+            try:
+                v_res = verify_hooks.run_frozen_verify_hooks(workspace, effective_run["base"])
+            except verify_hooks.VerifyHookError as exc:
+                outcome, reason, native_id = "cli_failed", exc.code, None
+            else:
+                if v_res.get("configured"):
+                    if v_res.get("blockedHandback"):
+                        outcome = "cli_failed"
+                        reason = str(v_res.get("reasonCode") or "verify_hook_failed")
+                        native_id = None
+                    else:
+                        verify_extra = {
+                            "verifyConfigSha256": v_res["configSha256"],
+                            "verifyPassedCount": v_res["passedCount"],
+                        }
     except (KeyError, OSError, TypeError, ValueError) as exc:
         outcome = "launch_failed"
         win_error = getattr(exc, "winerror", None)
+    if isinstance(session_cache, dict):
+        if (outcome == "completed" and role in ("antigravity", "kimicode")
+                and isinstance(native_id, str) and _SAFE_SESSION_ID_RE.fullmatch(native_id.strip())):
+            prev_turns = int(effective_run.get("resumeTurns") or 0) if _valid_resume_session_id(role, effective_run) else 0
+            next_turns = prev_turns + 1
+            if next_turns >= SESSION_REUSE_MAX_TURNS:
+                session_cache.pop(role, None)
+            else:
+                session_cache[role] = {"taskId": task_id, "sessionId": native_id.strip(), "turns": next_turns}
+        else:
+            session_cache.pop(role, None)
     receipt = {"outcome": outcome, "reasonCode": reason, "exitCode": code,
                "outputSha256": hashlib.sha256(len(stdout).to_bytes(8, "big") + stdout + stderr).hexdigest(),
                "sessionSha256": hashlib.sha256(native_id.encode()).hexdigest() if outcome == "completed" else "",
+               **verify_extra,
                **({"win32Error": win_error} if type(win_error) is int and 0 < win_error < 2**32 else {})}
     if outcome == "completed":
         _emit_desktop_event(on_event, task_id=task_id, role=role, kind="worker_handback",
-                            text=f"{role} headless CLI job finished", meta={"exitCode": code})
+                            text=f"{role} headless CLI job finished",
+                            meta={"exitCode": code, **verify_extra})
     else:
         _emit_desktop_event(on_event, task_id=task_id, role=role, kind="worker_blocked",
                             text=f"{role} headless CLI failed ({reason})",
@@ -316,6 +410,7 @@ def main():
     running = {}
     requests = {}
     idle_until = {}
+    session_cache = {}
     with ThreadPoolExecutor(max_workers=len(configured_roles)) as workers:
         try:
             while caller.session_id == active_console_session_id():
@@ -340,7 +435,10 @@ def main():
                     run = response.get("run")
                     if response.get("ok") and run and run.get("id") == requests[role]:
                         stop = threading.Event()
-                        result = workers.submit(run_job, role, config["cli"][role], public.parent, run, stop)
+                        result = workers.submit(
+                            run_job, role, config["cli"][role], public.parent, run, stop,
+                            session_cache=session_cache,
+                        )
                         running[role] = (run["id"], result, stop)
                     elif response:
                         del requests[role]

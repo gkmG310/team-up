@@ -151,6 +151,7 @@
   const sidebarQuotaPill = document.getElementById("sidebar-quota-pill");
   const navOpsBtn = document.getElementById("nav-ops-btn");
   const sidebarOpsPill = document.getElementById("sidebar-ops-pill");
+  const navAnalyticsBtn = document.getElementById("nav-analytics-btn");
   const quotaView = document.getElementById("quota-view");
   const quotaSidebarExpand = document.getElementById("quota-sidebar-expand");
   const quotaSyncNote = document.getElementById("quota-sync-note");
@@ -201,6 +202,13 @@
   const opsRefreshBtn = document.getElementById("ops-refresh-btn");
   const opsStatusMsg = document.getElementById("ops-status-msg");
   const opsStatusCard = document.getElementById("ops-status-card");
+  const analyticsDrawer = document.getElementById("workbench-analytics-drawer");
+  const analyticsDrawerClose = document.getElementById("analytics-drawer-close");
+  const analyticsRefreshBtn = document.getElementById("analytics-refresh-btn");
+  const analyticsCopyBtn = document.getElementById("analytics-copy-btn");
+  const analyticsWindowSelect = document.getElementById("analytics-window-select");
+  const analyticsStatusMsg = document.getElementById("analytics-status-msg");
+  const analyticsContent = document.getElementById("analytics-content");
   const noticeAudit = document.getElementById("workbench-notice-audit");
   const diffRole = document.getElementById("diff-role");
   const diffLoad = document.getElementById("diff-load");
@@ -266,6 +274,8 @@
   let seenLiveApprovalSig = "";
   let liveQuotasOverride = null;
   let latestOpsCard = null;
+  let latestAnalyticsSummary = null;
+  let analyticsRequestSeq = 0;
   let reviewRequestSeq = 0;
   let toastTimer = null;
 
@@ -343,6 +353,40 @@
       return { ok: response.ok, status: response.status, unavailable, networkError: false, data };
     } catch (_) {
       return { ok: false, status: 0, unavailable: true, networkError: true, data: null };
+    }
+  }
+
+  function trackUiEvent(category, action, extra = {}) {
+    if (typeof fetch !== "function") return;
+    const task = typeof findActiveTask === "function" ? findActiveTask() : null;
+    const rawProject = typeof extra.project_id === "string"
+      ? extra.project_id
+      : (typeof taskOwnerProjectId === "function" ? taskOwnerProjectId(task) : "") || activeProjectId || "";
+    const rawTask = typeof extra.task_id === "string"
+      ? extra.task_id
+      : String(task?.liveTaskId || task?.id || "");
+    const payload = {
+      category: String(category || "").trim(),
+      action: String(action || "").trim(),
+      outcome: typeof extra.outcome === "string" && extra.outcome ? extra.outcome : "ok",
+      role: typeof extra.role === "string" ? extra.role : "",
+      mode: typeof extra.mode === "string" ? extra.mode : (composerModeSelect?.value || ""),
+      project_id: String(rawProject).replace(/[^A-Za-z0-9_:-]/g, "_").slice(0, 64),
+      task_id: String(rawTask).replace(/[^A-Za-z0-9_:-]/g, "_").slice(0, 64),
+      session_id: "workbench-v4",
+    };
+    if (extra.meta && typeof extra.meta === "object" && !Array.isArray(extra.meta)) {
+      payload.meta = extra.meta;
+    }
+    try {
+      void fetch("/api/telemetry/event", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      }).catch(() => {});
+    } catch (_) {
+      // Ignore telemetry fire-and-forget failures.
     }
   }
 
@@ -856,6 +900,7 @@
   }
 
   function setActiveView(view) {
+    const prevView = activeView;
     activeView = view === "quota" ? "quota" : "task";
     const isQuota = activeView === "quota";
     splitPane.hidden = isQuota;
@@ -863,6 +908,9 @@
     if (navQuotaBtn) {
       navQuotaBtn.classList.toggle("is-active", isQuota);
       navQuotaBtn.setAttribute("aria-pressed", String(isQuota));
+    }
+    if (prevView !== activeView) {
+      trackUiEvent("ui", "view_switch", { meta: { view: activeView } });
     }
     renderSidebarTree();
     if (isQuota) {
@@ -1153,7 +1201,7 @@
     }
     el.classList.remove("is-open");
     if (reducedMotion.matches || el.hidden) { el.hidden = true; return; }
-    const drawerName = el === review ? "review" : el === opsDrawer ? "ops" : "sessions";
+    const drawerName = el === review ? "review" : el === opsDrawer ? "ops" : el === analyticsDrawer ? "analytics" : "sessions";
     const done = () => {
       if (activeDrawer !== drawerName) el.hidden = true;
       drawerTimers.delete(el);
@@ -1168,23 +1216,34 @@
     const isReview = activeDrawer === "review";
     const isSessions = activeDrawer === "sessions";
     const isOps = activeDrawer === "ops";
+    const isAnalytics = activeDrawer === "analytics";
     setDrawerState(review, isReview);
     setDrawerState(sessionsDrawer, isSessions);
     setDrawerState(opsDrawer, isOps);
+    setDrawerState(analyticsDrawer, isAnalytics);
     railReview?.setAttribute("aria-expanded", String(isReview));
     railReview?.classList.toggle("is-active", isReview);
     railSessions?.setAttribute("aria-expanded", String(isSessions));
     railSessions?.classList.toggle("is-active", isSessions);
     navOpsBtn?.setAttribute("aria-expanded", String(isOps));
     navOpsBtn?.classList.toggle("is-active", isOps);
+    navAnalyticsBtn?.setAttribute("aria-expanded", String(isAnalytics));
+    navAnalyticsBtn?.classList.toggle("is-active", isAnalytics);
+    if (activeDrawer && activeDrawer !== prev) {
+      trackUiEvent("ui", "drawer_open", { meta: { drawer: activeDrawer } });
+    }
     if (isReview) reviewClose?.focus({ preventScroll: true });
     else if (isSessions) sessionsDrawerClose?.focus({ preventScroll: true });
     else if (isOps) {
       opsDrawerClose?.focus({ preventScroll: true });
       void loadOpsStatus();
+    } else if (isAnalytics) {
+      analyticsDrawerClose?.focus({ preventScroll: true });
+      void loadAnalyticsSummary();
     } else if (prev === "review") railReview?.focus({ preventScroll: true });
     else if (prev === "sessions") railSessions?.focus({ preventScroll: true });
     else if (prev === "ops") navOpsBtn?.focus({ preventScroll: true });
+    else if (prev === "analytics") navAnalyticsBtn?.focus({ preventScroll: true });
   }
 
   reviewClose?.addEventListener("click", () => setDrawer(""));
@@ -1197,6 +1256,14 @@
   });
   opsDrawerClose?.addEventListener("click", () => setDrawer(""));
   opsRefreshBtn?.addEventListener("click", () => void loadOpsStatus());
+  navAnalyticsBtn?.addEventListener("click", () => {
+    setDrawer("analytics");
+    if (window.innerWidth <= 1024) setMobileSidebarOpen(false);
+  });
+  analyticsDrawerClose?.addEventListener("click", () => setDrawer(""));
+  analyticsRefreshBtn?.addEventListener("click", () => void loadAnalyticsSummary());
+  analyticsWindowSelect?.addEventListener("change", () => void loadAnalyticsSummary());
+  analyticsCopyBtn?.addEventListener("click", () => void copyAnalyticsReport());
   chatDiffBtn?.addEventListener("click", () => {
     const first = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean) || "dsh";
     openDiffForRole(first);
@@ -1208,11 +1275,22 @@
     bakeoff: "描述比稿主题，主控将安排多端写入各自独立方案文件以便对比…",
   };
   if (composerModeSelect && message) {
+    let lastComposerMode = composerModeSelect.value || "dispatch";
     const syncModePlaceholder = () => {
       const m = composerModeSelect.value || "dispatch";
       if (composerModePlaceholders[m]) message.placeholder = composerModePlaceholders[m];
     };
-    composerModeSelect.addEventListener("change", syncModePlaceholder);
+    composerModeSelect.addEventListener("change", () => {
+      const nextMode = composerModeSelect.value || "dispatch";
+      if (nextMode !== lastComposerMode) {
+        trackUiEvent("ui", "mode_switch", {
+          mode: nextMode,
+          meta: { fromMode: lastComposerMode, toMode: nextMode },
+        });
+        lastComposerMode = nextMode;
+      }
+      syncModePlaceholder();
+    });
     syncModePlaceholder();
   }
 
@@ -1285,6 +1363,7 @@
   }
 
   chatBakeoffBtn?.addEventListener("click", () => {
+    trackUiEvent("bakeoff", "summary_click", { role: "codex" });
     void runBakeoffSummary();
   });
 
@@ -2271,6 +2350,9 @@
     openDiffForRole(firstNonCodex);
   });
   approvalModalConfirm?.addEventListener("click", async () => {
+    trackUiEvent("ui", "approval_focus", {
+      mode: modalMode === "strict-dispatch" ? "strict" : "high_il",
+    });
     if (modalMode === "strict-dispatch" && strictPendingDraft) {
       const targetDraft = strictPendingDraft;
       const targetTask = strictPendingTask || findActiveTask();
@@ -2609,13 +2691,14 @@
   }
 
   function openDiffForRole(roleId) {
+    const safeRole = typeof roleId === "string" ? roleId : "";
+    trackUiEvent("ui", "diff_open", { role: safeRole });
     if (!isActiveLiveSnapshotTask()) {
       clearDiff();
       if (activeDrawer !== "review") setDrawer("review");
       diffStatus.textContent = "当前为本地草案，暂无已保存改动。";
       return;
     }
-    const safeRole = typeof roleId === "string" ? roleId : "";
     const escapedRole = typeof window.CSS?.escape === "function"
       ? window.CSS.escape(safeRole)
       : safeRole.replace(/["\\]/g, "\\$&");
@@ -2873,7 +2956,8 @@
         ["approvalFocus", "High IL 审批窗聚焦", (c) => `${c.wired ? "受保护登记" : "仅手动切换"} · ${c.source || "unknown"}`],
         ["policyChange", "改档通道", (c) => `协调器未直连 · ${c.source || "manual"}`],
         ["reviewCommittee", "审查引擎", (c) => `${c.readOnly ? "只读" : "未知"} · ${c.source || "unknown"}`],
-        ["declarativeVerifyHooks", "声明式验证钩子", (c) => `${c.wiredToProduction ? "已接线" : "未接入生产"} · ${c.isolatedFromCoordinator ? "与协调器隔离" : ""}`],
+        ["declarativeVerifyHooks", "声明式验证钩子", (c) => `${c.wiredToProduction ? "已接线（Medium IL）" : "未接入生产"} · ${c.isolatedFromCoordinator ? "与协调器隔离" : ""}`],
+        ["usageTelemetry", "本地断点埋点", (c) => `${c.wired ? "已采集" : "未启用"} · ${c.storage || "local_sqlite"}`],
         ["quotaTelemetry", "配额来源", (c) => `${c.wired ? "已采集" : "未接入"} · ${c.source || "unavailable"}`],
         ["notifySinks", "外部通知", (c) => `${c.wiredToProduction ? "已接入" : "未接入生产"}`],
         ["leadDiscuss", "主控方案讨论", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.source || "rules_fallback"}`],
@@ -2932,6 +3016,133 @@
       return;
     }
     if (opsStatusMsg) opsStatusMsg.textContent = "暂无法获取运行状态。";
+  }
+
+  function renderAnalyticsSummary(summary) {
+    if (!analyticsContent || !summary || typeof summary !== "object") return;
+    const k = summary.kpis || {};
+    const blocks = [];
+
+    const kpiGrid = node("div", "", "analytics-kpi-grid");
+    const kpiCards = [
+      ["讨论 → 派工", `${Math.round(Number(k.dispatchConversionRate || 0) * 100)}%`, `${k.draftProposeCount || 0} / ${k.discussCount || 0}`],
+      ["验证门禁通过率", `${Math.round(Number(k.verifyPassRate ?? 1) * 100)}%`, `拦截 ${k.verifyFailedCount || 0} 次`],
+      ["前缀稳定 / 复用", `${Math.round(Number(k.prefixStabilityRate ?? 1) * 100)}% / ${Math.round(Number(k.sessionReuseRate || 0) * 100)}%`, `快照 ${k.totalSnapshots || 0}`],
+      ["主控耗时 P50 / P95", `${Math.round(Number(k.leadLatencyP50Ms || 0))} / ${Math.round(Number(k.leadLatencyP95Ms || 0))}ms`, `超时 ${k.leadTimeoutCount || 0} 次`],
+    ];
+    for (const [label, val, sub] of kpiCards) {
+      const card = node("div", "", "analytics-kpi-card");
+      card.append(
+        node("span", label, "analytics-kpi-label"),
+        node("span", val, "analytics-kpi-val"),
+        node("span", sub, "analytics-kpi-label"),
+      );
+      kpiGrid.append(card);
+    }
+    blocks.push(kpiGrid);
+
+    const funnelSec = node("div", "", "analytics-section");
+    funnelSec.append(node("div", "协作漏斗", "analytics-section-title"));
+    const funnelRows = Array.isArray(summary.funnel) ? summary.funnel : [];
+    for (const stage of funnelRows) {
+      const row = node("div", "", "analytics-funnel-row");
+      const track = node("div", "", "analytics-bar-track");
+      const fill = node("div", "", "analytics-bar-fill");
+      const pct = Math.max(0, Math.min(100, Math.round(Number(stage?.pct || 0))));
+      fill.style.width = `${pct}%`;
+      track.append(fill);
+      row.append(
+        node("span", String(stage?.label || stage?.key || "")),
+        track,
+        node("span", `${Number(stage?.count || 0)} (${pct}%)`, "analytics-kpi-label"),
+      );
+      funnelSec.append(row);
+    }
+    blocks.push(funnelSec);
+
+    const bpSec = node("div", "", "analytics-section");
+    bpSec.append(node("div", "产品断点识别", "analytics-section-title"));
+    const bps = Array.isArray(summary.breakpoints) ? summary.breakpoints : [];
+    if (!bps.length) {
+      bpSec.append(node("p", "当前时间窗内暂未触发异常断点。", "analytics-kpi-label"));
+    } else {
+      for (const bp of bps) {
+        const sev = bp?.severity === "high" ? "is-high" : bp?.severity === "medium" ? "is-medium" : "";
+        const card = node("div", "", "analytics-bp-card" + (sev ? ` ${sev}` : ""));
+        const head = node("div", "", "analytics-bp-head");
+        head.append(
+          node("strong", String(bp?.title || bp?.code || "")),
+          node("span", String(bp?.metric || ""), "analytics-kpi-label"),
+        );
+        card.append(head, node("span", String(bp?.recommendation || ""), "analytics-kpi-label"));
+        bpSec.append(card);
+      }
+    }
+    blocks.push(bpSec);
+
+    const hostSec = node("div", "", "analytics-section");
+    hostSec.append(node("div", "六端宿主稳定性", "analytics-section-title"));
+    const hosts = Array.isArray(summary.hostReliability) ? summary.hostReliability : [];
+    for (const hr of hosts) {
+      const row = node("div", "", "analytics-host-row");
+      const detail = `总 ${Number(hr?.total || 0)} · 阻断 ${Number(hr?.blockedCount || 0)} · 超时 ${Number(hr?.timeoutCount || 0)} · 复用 ${Number(hr?.reusedCount || 0)}${hr?.topReason ? ` · ${hr.topReason}` : ""}`;
+      row.append(
+        node("strong", humanRoleName(String(hr?.role || ""))),
+        node("span", detail, "analytics-kpi-label"),
+      );
+      hostSec.append(row);
+    }
+    blocks.push(hostSec);
+
+    analyticsContent.replaceChildren(...blocks);
+  }
+
+  async function loadAnalyticsSummary() {
+    const seq = ++analyticsRequestSeq;
+    const rawHours = Number(analyticsWindowSelect?.value || 168);
+    const windowHours = Math.max(1, Math.min(2160, Number.isFinite(rawHours) ? rawHours : 168));
+    if (analyticsStatusMsg) analyticsStatusMsg.textContent = "正在汇总本地行为日志与断点指标…";
+    if (analyticsRefreshBtn) analyticsRefreshBtn.disabled = true;
+    const res = await apiJson(`/api/telemetry/summary?window_hours=${windowHours}`);
+    if (seq !== analyticsRequestSeq) return;
+    if (analyticsRefreshBtn) analyticsRefreshBtn.disabled = false;
+
+    const summary = res.data?.summary;
+    if (res.ok && summary && typeof summary === "object") {
+      latestAnalyticsSummary = summary;
+      if (analyticsStatusMsg) analyticsStatusMsg.textContent = `已加载近 ${windowHours} 小时真实使用数据（仅本地 SQLite，无原文外传）`;
+      renderAnalyticsSummary(latestAnalyticsSummary);
+      return;
+    }
+    if (res.unavailable) {
+      if (analyticsStatusMsg) analyticsStatusMsg.textContent = "当前模式未连接统计接口（仅在线工作台服务可用）。";
+      return;
+    }
+    if (analyticsStatusMsg) analyticsStatusMsg.textContent = "暂无法读取使用洞察数据。";
+  }
+
+  async function copyAnalyticsReport() {
+    const rawHours = Number(analyticsWindowSelect?.value || 168);
+    const windowHours = Math.max(1, Math.min(2160, Number.isFinite(rawHours) ? rawHours : 168));
+    if (analyticsCopyBtn) analyticsCopyBtn.disabled = true;
+    const res = await apiJson(`/api/telemetry/report?window_hours=${windowHours}`);
+    if (analyticsCopyBtn) analyticsCopyBtn.disabled = false;
+    const markdown = typeof res.data?.markdown === "string" ? res.data.markdown : "";
+    if (!res.ok || !markdown) {
+      if (analyticsStatusMsg) analyticsStatusMsg.textContent = "导出报告失败，请稍后重试。";
+      return;
+    }
+    if (navigator?.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(markdown);
+        if (analyticsStatusMsg) analyticsStatusMsg.textContent = "已复制 Markdown 断点分析报告";
+        showToast("已复制 Markdown 断点分析报告", "ok");
+        return;
+      } catch (_) {
+        // Fall through to status hint when clipboard API is blocked.
+      }
+    }
+    if (analyticsStatusMsg) analyticsStatusMsg.textContent = "当前环境无法自动写入剪贴板，请通过报告接口读取 Markdown。";
   }
 
   function buildLeadReasoning(userText, plan) {
@@ -3183,6 +3394,13 @@
     if (submitting || suggesting || !draftObj) return;
     const frozenDraft = cloneDraftSnapshot(draftObj);
     if (!frozenDraft) return;
+    trackUiEvent("draft", "launch", {
+      role: "codex",
+      meta: {
+        taskKind: frozenDraft.taskKind === "bakeoff" ? "bakeoff" : "dispatch",
+        roleCount: Object.keys(frozenDraft.plan || {}).length,
+      },
+    });
     const ownerProjectId = taskOwnerProjectId(sourceTask) || activeProjectId;
     const canReuseEmptySource = Boolean(
       sourceTask

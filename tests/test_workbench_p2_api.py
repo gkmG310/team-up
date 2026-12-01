@@ -900,8 +900,9 @@ class WorkbenchP2ApiTests(unittest.TestCase):
             self.assertEqual(caps["approvalFocus"]["source"], "manual_switch_only")
             self.assertFalse(caps["policyChange"]["wiredToCoordinator"])
             self.assertEqual(caps["reviewCommittee"]["source"], "snapshot_state_rules")
-            self.assertFalse(caps["declarativeVerifyHooks"]["wiredToProduction"])
+            self.assertTrue(caps["declarativeVerifyHooks"]["wiredToProduction"])
             self.assertTrue(caps["declarativeVerifyHooks"]["isolatedFromCoordinator"])
+            self.assertTrue(caps["usageTelemetry"]["wired"])
             self.assertEqual(caps["quotaTelemetry"]["source"], "unavailable")
             self.assertFalse(caps["notifySinks"]["wiredToProduction"])
 
@@ -2640,6 +2641,256 @@ function findAll(el, pred, acc = []) {
         )
         self.assertEqual(proc.returncode, 0, msg=f"Phase 11.1 VM test failed:\n{proc.stderr}\n{proc.stdout}")
         self.assertIn("BLOCKER6_VM_OK", proc.stdout)
+
+    def test_phase12_telemetry_session_reuse_and_analytics_drawer_vm(self) -> None:
+        from contextlib import closing
+        import shutil
+        from trisession import usage_telemetry
+        import sqlite3
+
+        observed_resumes: list[str] = []
+
+        def fake_discusser(_prompt, ctx):
+            observed_resumes.append(str(ctx.get("resumeSessionId") or ""))
+            return {
+                "reply": "收到讨论约束，请继续。",
+                "title": "缓存与监控闭环",
+                "suggestedRoles": ["dsh", "opencode"],
+                "bakeoffSuggested": False,
+                "readyToDispatch": False,
+            }
+
+        server, origin, _call, db_path = self._start_server(
+            lead_discusser=fake_discusser,
+            enable_local_lead_cli=False,
+        )
+        port = server.server_port
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+
+        # Two discuss turns on the same task return stable prefixSha256 and write telemetry rows
+        st1, raw1, _ = self._req(
+            port,
+            "POST",
+            "/api/lead/discuss",
+            body={"project_id": "proj-default", "task_id": "TASK-AABB1234", "prompt": "保持 High IL 边界"},
+            headers=headers,
+        )
+        self.assertEqual(st1, 200)
+        d1 = json.loads(raw1)["discussion"]
+        st2, raw2, _ = self._req(
+            port,
+            "POST",
+            "/api/lead/discuss",
+            body={
+                "project_id": "proj-default",
+                "task_id": "TASK-AABB1234",
+                "messages": [
+                    {"role": "user", "content": "保持 High IL 边界"},
+                    {"role": "assistant", "content": d1["reply"]},
+                    {"role": "user", "content": "确认只读分析"},
+                ],
+            },
+            headers=headers,
+        )
+        self.assertEqual(st2, 200)
+        d2 = json.loads(raw2)["discussion"]
+        self.assertEqual(d1["cacheHints"]["prefixSha256"], d2["cacheHints"]["prefixSha256"])
+        self.assertTrue(d2["cacheHints"]["sessionReuseEligible"])
+
+        with closing(sqlite3.connect(db_path)) as conn:
+            summary = usage_telemetry.analyze_breakpoints(conn, window_hours=24)
+            self.assertEqual(summary["kpis"]["discussCount"], 2)
+
+        # Node VM check for #workbench-analytics-drawer, copy report, and trackUiEvent
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable")
+        wb_js = Path(__file__).resolve().parents[1] / "window" / "kimi_vendor" / "workbench.js"
+        vm_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const wbCode = fs.readFileSync(process.argv[1], 'utf8');
+
+class FakeNode {
+  constructor(tag, id = '') {
+    this.tagName = String(tag).toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.listeners = {};
+    this.dataset = {};
+    this.style = { setProperty() {} };
+    this.classList = {
+      _set: new Set(),
+      add: (...a) => a.forEach((x) => this.classList._set.add(x)),
+      remove: (...a) => a.forEach((x) => this.classList._set.delete(x)),
+      toggle: (x, f) => (f === undefined ? (this.classList._set.has(x) ? this.classList._set.delete(x) : this.classList._set.add(x)) : (f ? this.classList._set.add(x) : this.classList._set.delete(x))),
+      contains: (x) => this.classList._set.has(x),
+    };
+    this.hidden = false;
+    this.disabled = false;
+    this.textContent = '';
+    this.value = '';
+    this.options = [];
+  }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  removeEventListener() {}
+  append(...items) { for (const x of items) if (x && typeof x === 'object') this.children.push(x); }
+  prepend(...items) { for (const x of items.reverse()) if (x && typeof x === 'object') this.children.unshift(x); }
+  replaceChildren(...items) { this.children = []; this.append(...items); }
+  setAttribute() {}
+  getAttribute() { return null; }
+  removeAttribute() {}
+  focus() {}
+  blur() {}
+  remove() {}
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 20 }; }
+  click() { for (const fn of (this.listeners.click || [])) fn({ target: this, preventDefault() {} }); }
+  closest() { return null; }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+}
+
+const byId = new Map();
+function getEl(id) {
+  if (!byId.has(id)) byId.set(id, new FakeNode('div', id));
+  return byId.get(id);
+}
+['teamup-workbench', 'todos-split', 'teamup-draft', 'composer-send', 'draft-new-copy',
+ 'draft-status', 'draft-preview', 'draft-message', 'draft-history', 'workbench-stream',
+ 'workbench-filter-bar', 'teamup-task-view', 'chat-task-title', 'chat-project-tag',
+ 'chat-bakeoff-btn', 'chat-diff-btn', 'composer-mode', 'kanban-col-backlog',
+ 'kanban-col-executing', 'kanban-col-review', 'kanban-count-backlog', 'kanban-count-executing',
+ 'kanban-count-review', 'teamup-sessions', 'project-tree', 'new-task-btn', 'new-project-btn',
+ 'nav-analytics-btn', 'workbench-analytics-drawer', 'analytics-drawer-close',
+ 'analytics-refresh-btn', 'analytics-copy-btn', 'analytics-window-select',
+ 'analytics-status-msg', 'analytics-content'].forEach(getEl);
+getEl('workbench-analytics-drawer').hidden = true;
+getEl('approval-modal').hidden = true;
+getEl('project-modal').hidden = true;
+getEl('composer-mode').value = 'dispatch';
+getEl('analytics-window-select').value = '168';
+
+const postedTelemetry = [];
+let copiedMarkdown = '';
+
+const fakeFetch = async (url, opts = {}) => {
+  const path = String(url);
+  if (path === '/api/telemetry/event') {
+    postedTelemetry.push(JSON.parse(opts.body));
+    return { ok: true, status: 202, async json() { return { ok: true, id: postedTelemetry.length }; } };
+  }
+  if (path.startsWith('/api/telemetry/summary')) {
+    return {
+      ok: true, status: 200,
+      async json() {
+        return {
+          ok: true,
+          summary: {
+            windowHours: 168,
+            kpis: {
+              dispatchConversionRate: 0.5, draftProposeCount: 2, discussCount: 4,
+              verifyPassRate: 0.75, verifyFailedCount: 1, prefixStabilityRate: 0.9,
+              sessionReuseRate: 0.6, totalSnapshots: 3, leadLatencyP50Ms: 120,
+              leadLatencyP95Ms: 320, leadTimeoutCount: 0,
+            },
+            funnel: [
+              { key: 'discuss_started', label: '方案讨论', count: 4, pct: 100 },
+              { key: 'draft_proposed', label: '提交草案', count: 2, pct: 50 },
+            ],
+            breakpoints: [
+              { severity: 'medium', code: 'verify_hook_rework', title: '交回门禁触发验证返工', metric: '失败 1/4', recommendation: '自检优先' },
+            ],
+            hostReliability: [
+              { role: 'dsh', total: 4, blockedCount: 1, timeoutCount: 0, reusedCount: 0, topReason: 'verify_hook_failed' },
+            ],
+          },
+        };
+      },
+    };
+  }
+  if (path.startsWith('/api/telemetry/report')) {
+    return { ok: true, status: 200, async json() { return { ok: true, markdown: '# Team up 报告\n- OK' }; } };
+  }
+  if (path.startsWith('/api/events')) return { ok: true, status: 200, async json() { return { ok: true, events: [], cursor: 0, latestSeq: 0 }; } };
+  if (path === '/api/projects') return { ok: true, status: 200, async json() { return { ok: true, projects: [] }; } };
+  return { ok: false, status: 404, async json() { return {}; } };
+};
+
+const sandbox = {
+  console, Math, Date, JSON, Set, Map, WeakMap, Array, Object, String, Number, Boolean,
+  TextEncoder, AbortSignal: { timeout: () => undefined },
+  Event: class Event { constructor(t) { this.type = t; } },
+  crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000001' },
+  fetch: fakeFetch,
+  EventSource: undefined,
+  navigator: { clipboard: { async writeText(txt) { copiedMarkdown = txt; } } },
+  document: {
+    body: new FakeNode('body'),
+    head: new FakeNode('head'),
+    getElementById: getEl,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (t) => new FakeNode(t),
+    createElementNS: (_ns, t) => new FakeNode(t),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt) }),
+    addEventListener() {},
+  },
+  window: {
+    innerWidth: 1440,
+    SANYUAN_WINDOW_META: { online: true, stale: false },
+    SANYUAN_SAMPLE: { contractVersion: '2.2.0', projectId: 'proj-default', task: { id: 'TASK-P12', title: 'Telemetry VM' }, agents: [] },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    matchMedia: () => ({ matches: true }),
+    setTimeout,
+    clearTimeout,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    requestAnimationFrame: (fn) => fn(),
+  },
+};
+sandbox.document.defaultView = sandbox.window;
+vm.runInNewContext(wbCode, sandbox);
+
+function dumpText(n) {
+  if (!n) return '';
+  let s = n.textContent || '';
+  for (const ch of (n.children || [])) s += ' ' + dumpText(ch);
+  return s;
+}
+
+(async () => {
+  // 1. Composer mode switch records telemetry event
+  getEl('composer-mode').value = 'discuss';
+  for (const fn of (getEl('composer-mode').listeners.change || [])) fn({ target: getEl('composer-mode') });
+
+  // 2. Open analytics drawer via #nav-analytics-btn
+  getEl('nav-analytics-btn').click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(getEl('workbench-analytics-drawer').hidden, false);
+  const rendered = dumpText(getEl('analytics-content'));
+  assert(rendered.includes('50%'), 'KPI dispatch conversion rendered');
+  assert(rendered.includes('交回门禁触发验证返工'), 'Breakpoint title rendered');
+  assert(rendered.includes('verify_hook_failed'), 'Host reliability rendered');
+
+  // 3. Copy Markdown report
+  getEl('analytics-copy-btn').click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(copiedMarkdown, '# Team up 报告\n- OK');
+
+  assert(postedTelemetry.some((e) => e.category === 'ui' && e.action === 'mode_switch' && e.meta?.toMode === 'discuss'));
+  assert(postedTelemetry.some((e) => e.category === 'ui' && e.action === 'drawer_open' && e.meta?.drawer === 'analytics'));
+  console.log('PHASE12_ANALYTICS_VM_OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run(
+            [node, "-e", vm_script, str(wb_js)],
+            capture_output=True, text=True, encoding="utf-8", timeout=20, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Phase 12 VM test failed:\n{proc.stderr}\n{proc.stdout}")
+        self.assertIn("PHASE12_ANALYTICS_VM_OK", proc.stdout)
 
 
 if __name__ == "__main__":

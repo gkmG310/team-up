@@ -106,6 +106,10 @@
               <span>运行状态</span>
               <span class="sidebar-ops-pill" id="sidebar-ops-pill" hidden></span>
             </button>
+            <button class="sidebar-nav-btn" id="nav-analytics-btn" type="button" aria-controls="workbench-analytics-drawer" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-bar-chart"></use></svg>
+              <span>数据洞察</span>
+            </button>
           </div>
 
           <div class="sidebar-body">
@@ -339,6 +343,27 @@
             </div>
             <p id="ops-status-msg" class="ops-status-msg" role="status"></p>
             <div id="ops-status-card" class="ops-status-card"></div>
+          </aside>
+
+          <aside class="workbench-panel workbench-drawer workbench-analytics-drawer" id="workbench-analytics-drawer" aria-labelledby="analytics-drawer-title" hidden>
+            <div class="workbench-review-header">
+              <h2 id="analytics-drawer-title">使用与断点分析</h2>
+              <div class="ops-header-actions">
+                <select id="analytics-window-select" class="approval-tier-select" aria-label="统计周期">
+                  <option value="24">24 小时</option>
+                  <option value="168" selected>7 天</option>
+                  <option value="720">30 天</option>
+                </select>
+                <button class="button button-secondary" id="analytics-refresh-btn" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#icon-refresh-cw"></use></svg>
+                  <span>刷新</span>
+                </button>
+                <button class="button button-secondary" id="analytics-copy-btn" type="button">复制报告</button>
+                <button class="button button-secondary" id="analytics-drawer-close" type="button">关闭</button>
+              </div>
+            </div>
+            <p id="analytics-status-msg" class="ops-status-msg" role="status"></p>
+            <div id="analytics-content" class="analytics-content"></div>
           </aside>
 
           <div class="approval-modal-backdrop project-modal-backdrop" id="project-modal" role="dialog" aria-modal="true" aria-labelledby="project-modal-title" hidden>

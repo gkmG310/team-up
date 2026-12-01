@@ -131,7 +131,13 @@ _RESULT_REASONS = {
     "timed_out": {"timed_out"},
     "cancelled": {"cancelled"},
     "output_limit": {"output_limit"},
-    "cli_failed": {"cli_exit", "output_parse"},
+    "cli_failed": {
+        "cli_exit",
+        "output_parse",
+        "verify_hook_failed",
+        "verify_hook_timeout",
+        "verify_hook_config_invalid",
+    },
     "launch_failed": {"worktree_identity", "cli_pin", "prompt_invalid", "spawn_error"},
 }
 
@@ -140,7 +146,8 @@ def _result_valid(result):
     if not isinstance(result, dict):
         return False
     required = {"outcome", "exitCode", "outputSha256", "sessionSha256"}
-    if not required <= result.keys() <= required | {"reasonCode", "win32Error"}:
+    optional = {"reasonCode", "win32Error", "verifyConfigSha256", "verifyPassedCount"}
+    if not required <= result.keys() <= required | optional:
         return False
     outcome, code = result["outcome"], result["exitCode"]
     if (not isinstance(outcome, str) or outcome not in OUTCOMES
@@ -155,14 +162,29 @@ def _result_valid(result):
     if "win32Error" in result and (outcome != "launch_failed" or "reasonCode" not in result
             or type(result["win32Error"]) is not int or not 0 < result["win32Error"] < 2**32):
         return False
+    has_vsha = "verifyConfigSha256" in result
+    has_vcnt = "verifyPassedCount" in result
+    if has_vsha != has_vcnt:
+        return False
+    if has_vsha:
+        vsha = result["verifyConfigSha256"]
+        vcnt = result["verifyPassedCount"]
+        if outcome != "completed" or not isinstance(vsha, str) or not HEX.fullmatch(vsha) or type(vcnt) is not int or not 0 <= vcnt <= 32:
+            return False
     if outcome == "completed":
         return code == 0 and HEX.fullmatch(native) is not None
-    return native == "" and (reason != "cli_exit" or code != 0) and (reason != "output_parse" or code == 0)
+    zero_exit_reasons = ("output_parse", "verify_hook_failed", "verify_hook_timeout", "verify_hook_config_invalid")
+    return native == "" and (reason != "cli_exit" or code != 0) and (reason not in zero_exit_reasons or code == 0)
 
 
 def _result_diagnostic(result):
     reason = result.get("reasonCode", result["outcome"])
-    code = f"headless_cli_exit_{result['exitCode']}" if reason == "cli_exit" else "headless_" + reason
+    if reason in ("verify_hook_failed", "verify_hook_timeout", "verify_hook_config_invalid"):
+        code = reason
+    elif reason == "cli_exit":
+        code = f"headless_cli_exit_{result['exitCode']}"
+    else:
+        code = "headless_" + reason
     return {"reasonCode": code, **({"win32Error": result["win32Error"]} if "win32Error" in result else {})}
 
 
@@ -272,11 +294,17 @@ def expire(service):
 def _payload(service, attempt, lease):
     task_id, role = attempt["task_id"], attempt["role"]
     task, branch = service.task(task_id), service.branch(task_id, role)
+    try:
+        wt_meta = json.loads(attempt.get("worktree_json") or "{}")
+    except (ValueError, TypeError):
+        wt_meta = {}
+    base = str(wt_meta.get("base") or "") if isinstance(wt_meta, dict) else ""
     payload = {"ok": True, "run": {"id": lease["run"], "taskId": task_id,
                                     "workspace": attempt["target_workspace"],
                                     "workspaceIdentity": [attempt["target_workspace_dev"], attempt["target_workspace_ino"]],
                                     "title": task["title"],
-                                    "scope": task["scope"], "taskRole": branch["task_role"]}}
+                                    "scope": task["scope"], "taskRole": branch["task_role"],
+                                    **({"base": base} if base else {})}}
     if isinstance(task, dict) and isinstance(branch, dict):
         payload["run"]["handoff"] = build_zero_context_handoff(task, branch, attempt)
     return payload

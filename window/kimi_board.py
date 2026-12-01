@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
+import hashlib
 import json
 import os
 import re
@@ -37,6 +39,7 @@ from trisession import (
     project_store,
     readable_diff,
     review_runner,
+    usage_telemetry,
 )
 from trisession.adapters import build_registry
 from trisession.admin_auth import (
@@ -74,6 +77,10 @@ APPROVAL_FOCUS_PATH = "/api/approval/focus"
 REVIEWS_PATH = "/api/reviews"
 REVIEWS_RUN_PATH = "/api/reviews/run"
 OPS_STATUS_PATH = "/api/ops/status"
+TELEMETRY_EVENT_PATH = "/api/telemetry/event"
+TELEMETRY_SUMMARY_PATH = "/api/telemetry/summary"
+TELEMETRY_REPORT_PATH = "/api/telemetry/report"
+MAX_TELEMETRY_EVENT_BYTES = 4096
 MAX_WORKBENCH_POST_BYTES = MAX_TASK_DRAFT_BYTES
 MAX_DRAFT_CHAT_BYTES = 32768
 MAX_DRAFT_CHAT_CHARS = 2400
@@ -532,6 +539,8 @@ def make_handler(
     db_lock = threading.Lock()
     reviews_lock = threading.Lock()
     policy_lock = threading.Lock()
+    lead_session_lock = threading.Lock()
+    lead_session_cache: dict[tuple[str, str, str], str] = {}
     stored_reviews: list[dict[str, Any]] = []
     pending_policies: list[dict[str, Any]] = []
     sse_stop = stop_event or threading.Event()
@@ -540,6 +549,53 @@ def make_handler(
         "tmpdir": None,
         "ready": False,
     }
+    telemetry_lock = threading.Lock()
+    telemetry_state: dict[str, Any] = {
+        "last_snap_sig": "",
+        "recorded_coord_ids": set(),
+        "recorded_coord_order": deque(),
+        "committed_ids": set(),
+        "committed_order": deque(),
+        "verify_hook_states": {},
+    }
+
+    def _mark_seen_bounded(set_key: str, order_key: str, item_key: str, *, maxlen: int = 2048) -> bool:
+        with telemetry_lock:
+            seen = telemetry_state[set_key]
+            if item_key in seen:
+                return False
+            order = telemetry_state[order_key]
+            if len(order) >= maxlen:
+                oldest = order.popleft()
+                seen.discard(oldest)
+            seen.add(item_key)
+            order.append(item_key)
+            return True
+
+    def _open_wb_db() -> sqlite3.Connection:
+        if db_state["path"] is None:
+            tmpdir = tempfile.TemporaryDirectory(prefix="teamup-wb-")
+            weakref.finalize(bus, tmpdir.cleanup)
+            db_state["tmpdir"] = tmpdir
+            db_state["path"] = Path(tmpdir.name) / "workbench.sqlite3"
+        path = db_state["path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(path), timeout=5.0)
+        if not db_state["ready"]:
+            project_store.ensure_schema(conn)
+            usage_telemetry.ensure_schema(conn)
+            db_state["ready"] = True
+        return conn
+
+    def _record_backend_telemetry(**kwargs) -> None:
+        if not (shared or db_state["path"] is not None):
+            return
+        try:
+            with db_lock, closing(_open_wb_db()) as conn:
+                usage_telemetry.record_event(conn, strict=False, **kwargs)
+                conn.commit()
+        except Exception:
+            pass
 
     def _resolve_lead_cli_pins() -> Mapping[str, Any] | None:
         if isinstance(lead_cli_pins, Mapping):
@@ -673,24 +729,86 @@ def make_handler(
                 _publish_event(**item)
             except ValueError:
                 pass
+            if _mark_seen_bounded("recorded_coord_ids", "recorded_coord_order", str(item["event_id"])):
+                ev_kind = item.get("kind") or ""
+                if ev_kind in ("worker_handback", "worker_blocked"):
+                    meta_info = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+                    state_tok = str(meta_info.get("state") or "")
+                    cat = "verify" if state_tok.startswith("verify_") else "ops"
+                    _record_backend_telemetry(
+                        category=cat,
+                        action=ev_kind,
+                        project_id=str(item.get("project_id") or project_store.DEFAULT_PROJECT_ID),
+                        task_id=str(item.get("task_id") or ""),
+                        role=str(item.get("sender_role") or ""),
+                        outcome="ok" if ev_kind == "worker_handback" else "blocked",
+                        reason_code=state_tok,
+                    )
+        if isinstance(snapshot, dict) and db_state["path"] is not None:
+            task_id_snap = str((snapshot.get("task") or {}).get("id") or "") if isinstance(snapshot.get("task"), dict) else ""
+            proj_id_snap = str(snapshot.get("projectId") or (snapshot.get("task") or {}).get("projectId") or project_store.DEFAULT_PROJECT_ID)
+            sd = snapshot.get("stardust") if isinstance(snapshot.get("stardust"), dict) else {}
+            task_q = snapshot.get("taskQueue") if isinstance(snapshot.get("taskQueue"), dict) else {}
+            q_counts = sd.get("queueCounts") if isinstance(sd.get("queueCounts"), dict) else {}
+            raw_pending = task_q.get("pendingCount") if "pendingCount" in task_q else q_counts.get("pending")
+            pending_cnt = int(raw_pending or 0) if not isinstance(raw_pending, bool) else 0
+            sessions_map = sd.get("sessions") if isinstance(sd.get("sessions"), dict) else {}
+            verify_transitions: list[tuple[str, str]] = []
+            with telemetry_lock:
+                hook_states = telemetry_state["verify_hook_states"]
+                for r_id, s_val in sessions_map.items():
+                    if not isinstance(s_val, dict):
+                        continue
+                    hk = str(s_val.get("hooks") or "").strip()
+                    if hk in ("passed", "failed"):
+                        t_key = f"{task_id_snap}:{r_id}"
+                        if hook_states.get(t_key) != hk:
+                            if len(hook_states) >= 1024 and t_key not in hook_states:
+                                hook_states.pop(next(iter(hook_states)))
+                            hook_states[t_key] = hk
+                            verify_transitions.append((str(r_id), hk))
+            for r_id, hk in verify_transitions:
+                _record_backend_telemetry(
+                    category="verify",
+                    action="worker_handback",
+                    project_id=proj_id_snap,
+                    task_id=task_id_snap,
+                    role=r_id,
+                    outcome="ok" if hk == "passed" else "blocked",
+                    reason_code="" if hk == "passed" else "verify_hook_failed",
+                )
+            sig_parts = [
+                task_id_snap,
+                str(pending_cnt),
+                json.dumps(
+                    {str(k): str((v or {}).get("hooks") or "") for k, v in sessions_map.items() if isinstance(v, dict)},
+                    sort_keys=True,
+                ),
+                json.dumps({
+                    str(a.get("id") or ""): str((a.get("activity") or {}).get("state") or "")
+                    for a in (snapshot.get("agents") or []) if isinstance(a, dict)
+                }, sort_keys=True),
+            ]
+            snap_sig = "|".join(sig_parts)
+            should_record_snap = False
+            with telemetry_lock:
+                if snap_sig != telemetry_state["last_snap_sig"]:
+                    telemetry_state["last_snap_sig"] = snap_sig
+                    should_record_snap = True
+            if should_record_snap:
+                try:
+                    with db_lock, closing(_open_wb_db()) as conn:
+                        usage_telemetry.record_snapshot(conn, snapshot)
+                        conn.commit()
+                except Exception:
+                    pass
 
     if isinstance(state, SharedWindowState):
         state._on_snapshot = _project_protected_snapshot_events
 
     class Handler(BaseHTTPRequestHandler):
         def _open_db(self) -> sqlite3.Connection:
-            if db_state["path"] is None:
-                tmpdir = tempfile.TemporaryDirectory(prefix="teamup-wb-")
-                weakref.finalize(Handler, tmpdir.cleanup)
-                db_state["tmpdir"] = tmpdir
-                db_state["path"] = Path(tmpdir.name) / "workbench.sqlite3"
-            path = db_state["path"]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(path), timeout=5.0)
-            if not db_state["ready"]:
-                project_store.ensure_schema(conn)
-                db_state["ready"] = True
-            return conn
+            return _open_wb_db()
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -776,6 +894,24 @@ def make_handler(
                     self._draft_error(503, "draft_unavailable")
                     return
                 body["taskId"] = task_id
+            if submit:
+                _record_backend_telemetry(
+                    category="draft",
+                    action="propose",
+                    task_id=str(body.get("taskId") or ""),
+                    outcome="ok" if state in ("pending", "queued", "committed") else "blocked",
+                    reason_code="" if state in ("pending", "queued", "committed") else state,
+                    meta={"position": int(body["position"])} if "position" in body else {},
+                )
+            if state == "committed":
+                commit_dedup_key = str(body.get("taskId") or request_id)
+                if _mark_seen_bounded("committed_ids", "committed_order", commit_dedup_key):
+                    _record_backend_telemetry(
+                        category="draft",
+                        action="committed",
+                        task_id=str(body.get("taskId") or ""),
+                        outcome="ok",
+                    )
             self._draft_json(202 if submit and state in ("pending", "queued") else 200, body)
 
         def _draft_status(self, query):
@@ -1245,8 +1381,16 @@ def make_handler(
 
             quotas = self._live_quotas(snapshot)
             budget = float(lead_request_budget_sec) if isinstance(lead_request_budget_sec, (int, float)) and lead_request_budget_sec > 0 else 25.0
-            req_deadline = time.monotonic() + budget
+            started_mono = time.monotonic()
+            req_deadline = started_mono + budget
             resolved_pins = _resolve_lead_cli_pins() if enable_local_lead_cli else None
+            first_turn_sig = hashlib.sha256(messages_list[0]["content"].encode("utf-8")).hexdigest()[:16]
+            cache_key = (project_id, task_id or first_turn_sig, mode)
+            if len(messages_list) == 1:
+                cached_resume_sid = ""
+            else:
+                with lead_session_lock:
+                    cached_resume_sid = lead_session_cache.get(cache_key, "")
             try:
                 result = lead_router.discuss_with_lead(
                     messages_list,
@@ -1257,19 +1401,63 @@ def make_handler(
                     enable_local_cli=bool(enable_local_lead_cli),
                     cli_pins=resolved_pins,
                     require_pin=bool(shared and enable_local_lead_cli and lead_discusser is None),
+                    resume_session_id=cached_resume_sid,
                     deadline=req_deadline,
                     timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, budget),
                 )
             except TimeoutError:
+                with lead_session_lock:
+                    lead_session_cache.pop(cache_key, None)
+                _record_backend_telemetry(
+                    category="lead",
+                    action="discuss",
+                    project_id=project_id,
+                    task_id=task_id,
+                    mode=mode,
+                    outcome="timeout",
+                    reason_code="lead_timeout",
+                    duration_ms=int((time.monotonic() - started_mono) * 1000),
+                )
                 self._draft_error(504, "lead_timeout")
                 return
             except (ValueError, TypeError) as exc:
+                _record_backend_telemetry(
+                    category="lead",
+                    action="discuss",
+                    project_id=project_id,
+                    task_id=task_id,
+                    mode=mode,
+                    outcome="error",
+                    reason_code=str(exc) or "bad_lead_discuss_request",
+                    duration_ms=int((time.monotonic() - started_mono) * 1000),
+                )
                 self._draft_error(400, str(exc) or "bad_lead_discuss_request")
                 return
 
             if time.monotonic() >= req_deadline:
+                with lead_session_lock:
+                    lead_session_cache.pop(cache_key, None)
+                _record_backend_telemetry(
+                    category="lead",
+                    action="discuss",
+                    project_id=project_id,
+                    task_id=task_id,
+                    mode=mode,
+                    outcome="timeout",
+                    reason_code="lead_timeout",
+                    duration_ms=int((time.monotonic() - started_mono) * 1000),
+                )
                 self._draft_error(504, "lead_timeout")
                 return
+
+            cache_hints = result.get("cacheHints") if isinstance(result.get("cacheHints"), dict) else {}
+            with lead_session_lock:
+                if cache_hints.get("shouldResetSession") or result.get("source") == "rules_fallback":
+                    lead_session_cache.pop(cache_key, None)
+                elif cache_hints.get("returnedSessionId"):
+                    if len(lead_session_cache) >= 64 and cache_key not in lead_session_cache:
+                        lead_session_cache.pop(next(iter(lead_session_cache)))
+                    lead_session_cache[cache_key] = str(cache_hints["returnedSessionId"])
 
             if not task_id:
                 live_snap_tid = (
@@ -1288,6 +1476,24 @@ def make_handler(
                 result["controllerUsed"]
                 if result.get("controllerUsed") in SHARED_ROLE_NAMES
                 else "codex"
+            )
+            _record_backend_telemetry(
+                category="lead",
+                action="discuss",
+                project_id=project_id,
+                task_id=task_id,
+                role=sender_role if result.get("controllerUsed") in SHARED_ROLE_NAMES else "rules",
+                mode=result["mode"],
+                outcome="reused" if cache_hints.get("sessionReused") else "ok",
+                duration_ms=int((time.monotonic() - started_mono) * 1000),
+                meta={
+                    "prefixSha256": str(cache_hints.get("prefixSha256") or ""),
+                    "contextRatio": float(cache_hints.get("contextRatio") or 0.0),
+                    "sessionReused": bool(cache_hints.get("sessionReused")),
+                    "readyToDispatch": bool(result["readyToDispatch"]),
+                    "source": str(result["source"]),
+                    "controllerUsed": str(result["controllerUsed"]),
+                },
             )
             event = _publish_event(
                 project_id=project_id,
@@ -1524,6 +1730,14 @@ def make_handler(
                     timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, max(0.05, req_deadline - time.monotonic())),
                 )
             except TimeoutError:
+                _record_backend_telemetry(
+                    category="bakeoff",
+                    action="summary",
+                    project_id=trusted_project_id,
+                    task_id=live_task_id,
+                    outcome="timeout",
+                    reason_code="bakeoff_summary_timeout",
+                )
                 self._draft_error(504, "bakeoff_summary_timeout")
                 return
             except (ValueError, TypeError) as exc:
@@ -1531,6 +1745,14 @@ def make_handler(
                 return
 
             if time.monotonic() >= req_deadline:
+                _record_backend_telemetry(
+                    category="bakeoff",
+                    action="summary",
+                    project_id=trusted_project_id,
+                    task_id=live_task_id,
+                    outcome="timeout",
+                    reason_code="bakeoff_summary_timeout",
+                )
                 self._draft_error(504, "bakeoff_summary_timeout")
                 return
 
@@ -1538,6 +1760,21 @@ def make_handler(
                 result["controllerUsed"]
                 if result.get("controllerUsed") in SHARED_ROLE_NAMES
                 else "codex"
+            )
+            bo_cache = result.get("cacheHints") if isinstance(result.get("cacheHints"), dict) else {}
+            _record_backend_telemetry(
+                category="bakeoff",
+                action="summary",
+                project_id=trusted_project_id,
+                task_id=live_task_id,
+                role=sender_role if result.get("controllerUsed") in SHARED_ROLE_NAMES else "rules",
+                outcome="ok",
+                meta={
+                    "prefixSha256": str(bo_cache.get("prefixSha256") or ""),
+                    "participantCount": len(result.get("participants") or []),
+                    "recommendedRole": str(result.get("recommendedRole") or ""),
+                    "source": str(result.get("source") or ""),
+                },
             )
             event = _publish_event(
                 project_id=trusted_project_id,
@@ -1715,8 +1952,14 @@ def make_handler(
                     "readOnly": True,
                 },
                 "declarativeVerifyHooks": {
-                    "wiredToProduction": False,
+                    "wiredToProduction": True,
                     "isolatedFromCoordinator": True,
+                    "executionTier": "medium_il_headless_runner",
+                    "coordinatorBaseShaVerified": True,
+                },
+                "usageTelemetry": {
+                    "wired": True,
+                    "storage": "workbench_sqlite",
                 },
                 "quotaTelemetry": {
                     "wired": bool(quotas),
@@ -1887,6 +2130,15 @@ def make_handler(
                 stored_reviews.append(record)
                 if len(stored_reviews) > 20:
                     del stored_reviews[:-20]
+            _record_backend_telemetry(
+                category="review",
+                action="run",
+                project_id=trusted_project_id,
+                task_id=str(result.get("taskRef") or ""),
+                mode=mode,
+                outcome="ok",
+                meta={"verdict": str(result.get("verdict") or "")},
+            )
             self._draft_json(200, {
                 "ok": True,
                 "review": record,
@@ -1894,6 +2146,91 @@ def make_handler(
                 "advisoryOnly": advisory_only,
                 "independentReview": independent_review,
             })
+
+        def _telemetry_event_post(self) -> None:
+            data = self._read_json_post(max_bytes=MAX_TELEMETRY_EVENT_BYTES)
+            if data is None:
+                return
+            allowed = {
+                "session_id", "sessionId",
+                "project_id", "projectId",
+                "task_id", "taskId",
+                "category", "action",
+                "role", "mode",
+                "outcome", "reason_code", "reasonCode",
+                "duration_ms", "durationMs",
+                "meta",
+            }
+            if not set(data) <= allowed:
+                self._draft_error(400, "bad_telemetry_event")
+                return
+            if "category" not in data or "action" not in data:
+                self._draft_error(400, "bad_telemetry_event")
+                return
+            try:
+                with db_lock, closing(self._open_db()) as conn:
+                    row_id = usage_telemetry.record_event(
+                        conn,
+                        category=str(data.get("category") or ""),
+                        action=str(data.get("action") or ""),
+                        session_id=data.get("session_id", data.get("sessionId", "")),
+                        project_id=data.get("project_id", data.get("projectId", project_store.DEFAULT_PROJECT_ID)),
+                        task_id=data.get("task_id", data.get("taskId", "")),
+                        role=data.get("role", ""),
+                        mode=data.get("mode", ""),
+                        outcome=data.get("outcome", "ok"),
+                        reason_code=data.get("reason_code", data.get("reasonCode", "")),
+                        duration_ms=data.get("duration_ms", data.get("durationMs", 0)),
+                        meta=data.get("meta"),
+                        strict=True,
+                    )
+                    conn.commit()
+            except ValueError as exc:
+                self._draft_error(400, str(exc) or "bad_telemetry_event")
+                return
+            except sqlite3.Error:
+                self._draft_error(503, "telemetry_storage_unavailable")
+                return
+            self._draft_json(202, {"ok": True, "id": row_id})
+
+        def _parse_telemetry_window(self, query: str) -> int | None:
+            try:
+                params = self._parse_query(query, max_fields=2)
+                if not set(params) <= {"window_hours"}:
+                    raise ValueError("unexpected_query_param")
+                raw_hours = params.get("window_hours", "168").strip()
+                if not re.fullmatch(r"[0-9]{1,4}", raw_hours):
+                    raise ValueError("invalid_window_hours")
+                hours = int(raw_hours)
+                if not 1 <= hours <= 2160:
+                    raise ValueError("invalid_window_hours")
+                return hours
+            except ValueError as exc:
+                self._draft_error(400, str(exc) or "bad_telemetry_query")
+                return None
+
+        def _telemetry_summary_get(self, query: str) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            hours = self._parse_telemetry_window(query)
+            if hours is None:
+                return
+            with db_lock, closing(self._open_db()) as conn:
+                summary = usage_telemetry.analyze_breakpoints(conn, window_hours=hours)
+            self._draft_json(200, {"ok": True, "summary": summary})
+
+        def _telemetry_report_get(self, query: str) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            hours = self._parse_telemetry_window(query)
+            if hours is None:
+                return
+            with db_lock, closing(self._open_db()) as conn:
+                summary = usage_telemetry.analyze_breakpoints(conn, window_hours=hours)
+            markdown = usage_telemetry.render_breakpoint_report_md(summary)
+            self._draft_json(200, {"ok": True, "markdown": markdown, "summary": summary})
 
         def _ops_status_get(self) -> None:
             if not self._draft_origin(browser_read=True):
@@ -2016,6 +2353,9 @@ def make_handler(
                 return
             if path == REVIEWS_RUN_PATH:
                 self._reviews_run_post()
+                return
+            if path == TELEMETRY_EVENT_PATH:
+                self._telemetry_event_post()
                 return
             if self.path not in (DRAFT_PROPOSE_PATH, DRAFT_CHAT_PATH):
                 self._reject_post(404, "not_found")
@@ -2215,6 +2555,12 @@ def make_handler(
                 return
             if path == OPS_STATUS_PATH and shared and draft_call is not None:
                 self._ops_status_get()
+                return
+            if path == TELEMETRY_SUMMARY_PATH and shared and draft_call is not None:
+                self._telemetry_summary_get(query)
+                return
+            if path == TELEMETRY_REPORT_PATH and shared and draft_call is not None:
+                self._telemetry_report_get(query)
                 return
             if path in ("/", "/index.html"):
                 page = (VENDOR / "index.html").read_bytes()

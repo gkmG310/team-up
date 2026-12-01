@@ -1074,3 +1074,30 @@ main { padding: 16px 0 32px; }
   background: var(--accent-soft); border: 1px solid var(--line-strong);
   font-size: 12px; color: var(--ink);
 }
+
+/* Usage Telemetry & Breakpoint Analytics Drawer */
+.analytics-content { display: grid; gap: 12px; padding-bottom: 12px; }
+.analytics-kpi-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.analytics-kpi-card {
+  padding: 10px; border-radius: 10px; background: var(--surface-subtle);
+  border: 1px solid var(--line); display: grid; gap: 4px;
+}
+.analytics-kpi-label { font-size: 11px; color: var(--ink-secondary); }
+.analytics-kpi-val { font-size: 18px; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; }
+.analytics-section { display: grid; gap: 6px; }
+.analytics-section-title { font-size: 12px; font-weight: 600; color: var(--ink); }
+.analytics-funnel-row { display: grid; grid-template-columns: 92px 1fr 48px; align-items: center; gap: 8px; font-size: 12px; }
+.analytics-bar-track { height: 7px; border-radius: 999px; background: var(--surface-subtle); border: 1px solid var(--line); overflow: hidden; }
+.analytics-bar-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+.analytics-bp-card {
+  padding: 8px 10px; border-radius: 10px; background: var(--surface-subtle);
+  border: 1px solid var(--line); display: grid; gap: 4px; font-size: 12px;
+}
+.analytics-bp-card.is-high { border-color: var(--danger, #dc2626); }
+.analytics-bp-card.is-medium { border-color: var(--warn, #d97706); }
+.analytics-bp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.analytics-host-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 8px; border-radius: 8px; background: var(--surface-subtle); border: 1px solid var(--line);
+  font-size: 12px;
+}

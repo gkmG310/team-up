@@ -6912,7 +6912,7 @@ class Service:
 
     def _pin_attempt_worktree(self, attempt: dict[str, Any], items: Iterable[dict[str, Any]]) -> dict[str, Any]:
         from .attempt_worktree import pin_worktree, pinned_file_sha256
-        from .verify_hooks import VerifyHookError, verify_handback
+        from .verify_hooks import VerifyHookError, declarative_config_info, verify_handback
 
         meta = self._worktree_validate(attempt)
         root = Path(attempt["target_workspace"])
@@ -6961,6 +6961,24 @@ class Service:
                 if self._production_mode and self._shared_ledger_test:
                     hook_summary = verify_handback(repo, meta["base"], commit,
                                                    [path for path in changed if path != broker_receipt])
+                    decl_info = declarative_config_info(repo, meta["base"])
+                    if decl_info is not None and meta.get("execution_origin") == "headless_cli":
+                        decl_sha, min_required = decl_info
+                        try:
+                            lease = json.loads(attempt.get("native_delivery_json") or "{}")
+                        except (ValueError, TypeError):
+                            lease = {}
+                        res = lease.get("result") if isinstance(lease, dict) and isinstance(lease.get("result"), dict) else {}
+                        passed_cnt = res.get("verifyPassedCount")
+                        if (res.get("verifyConfigSha256") != decl_sha
+                                or type(passed_cnt) is not int or passed_cnt < min_required):
+                            raise VerifyHookError("verify_hook_failed")
+                        hook_summary = {
+                            **(hook_summary or {}),
+                            "declarativeState": "passed",
+                            "declarativeChecked": passed_cnt,
+                            "declarativeConfigSha256": decl_sha,
+                        }
 
             commit = pin_worktree(repo, root, meta["branch"], meta["base"], verify=verify, broker_receipt=broker_receipt)
             return {**meta, "commit": commit, **({"verificationHooks": hook_summary} if hook_summary else {})}
