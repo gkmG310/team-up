@@ -2323,41 +2323,6 @@ def synthesize_bakeoff(
         r"\bpending\b|\bunreturned\b|not\s+(?:yet\s+)?returned",
         re.IGNORECASE,
     )
-    _RECOMMEND_VERB_RE = re.compile(r"建议|推荐|优先|采用|选择|优于|胜出|改为|最佳")
-
-    def _mentions_role(text: str, role: str) -> bool:
-        if not text:
-            return False
-        low = text.casefold()
-        aliases = list(_ROLE_ALIAS_MAP.get(role, (role,)))
-        if role in ("kimicode", "kimiwork"):
-            aliases.append("kimi")
-        return any(
-            bool(re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", low))
-            for alias in aliases
-        )
-
-    def _conflicts_with_winner(text: str, rec_role: str) -> bool:
-        if not text or not rec_role:
-            return False
-        for clause in re.split(r"[。！!;；，,\n]+", text):
-            c = clause.strip()
-            if not c or not _RECOMMEND_VERB_RE.search(c):
-                continue
-            for other in eligible_roles:
-                if other != rec_role and _mentions_role(c, other) and not _mentions_role(c, rec_role):
-                    return True
-            if _RECOMMEND_VERB_RE.search(c):
-                for other in eligible_roles:
-                    if other != rec_role:
-                        other_pat = "|".join(re.escape(a) for a in _ROLE_ALIAS_MAP.get(other, (other,)))
-                        if re.search(
-                            rf"(?:建议|推荐|优先(?:采用|选择|参考)?|采用|选择|改为)\s*[^。；，,\n]{{0,16}}(?<![a-z0-9])(?:{other_pat})(?![a-z0-9])",
-                            c,
-                            re.IGNORECASE,
-                        ):
-                            return True
-        return False
 
     def _mentions_ineligible(text: str) -> bool:
         if not text or not ineligible_roles:
@@ -2433,40 +2398,9 @@ def synthesize_bakeoff(
         if comparable:
             raw_rec_role = raw_syn.get("recommendedRole")
             rec_cand = raw_rec_role.strip().lower() if isinstance(raw_rec_role, str) else ""
-            role_overridden = rec_cand not in eligible_roles
             recommended_role = rec_cand if rec_cand in eligible_roles else top_role
-            fallback_rec = _verified_recommendation(recommended_role)
-            fallback_sum = _verified_comparable_summary(recommended_role)
-            if ineligible_roles or role_overridden:
-                # SECURITY / BLOCKER 3: When any member is unreturned/contentless or recommendedRole was
-                # missing/ineligible, ground summary & recommendation strictly in verified eligible proposals.
-                recommendation_text = fallback_rec
-                summary_text = fallback_sum
-            else:
-                raw_rec = raw_syn.get("recommendation")
-                rec_clean = _clean_text_out(raw_rec, 1200)
-                recommendation_text = (
-                    rec_clean
-                    if (
-                        rec_clean
-                        and not _mentions_ineligible(rec_clean)
-                        and not _mentions_unreturned_reference(rec_clean)
-                        and not _conflicts_with_winner(rec_clean, recommended_role)
-                        and (not recommended_role or _mentions_role(rec_clean, recommended_role))
-                    )
-                    else fallback_rec
-                )
-                cand_summary = _clean_text_out(raw_syn["summary"], 2400)
-                summary_text = (
-                    fallback_sum
-                    if (
-                        not cand_summary
-                        or _mentions_ineligible(cand_summary)
-                        or _mentions_unreturned_reference(cand_summary)
-                        or _conflicts_with_winner(cand_summary, recommended_role)
-                    )
-                    else cand_summary
-                )
+            summary_text = _verified_comparable_summary(recommended_role)
+            recommendation_text = _verified_recommendation(recommended_role)
         else:
             recommended_role = ""
             summary_text = _status_only_summary()

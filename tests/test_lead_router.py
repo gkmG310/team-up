@@ -548,6 +548,32 @@ class LeadRouterTests(unittest.TestCase):
         custom_dsh = next(r for r in custom["comparison"] if r["role"] == "dsh")
         self.assertEqual(custom_dsh["files"], ["docs/proposals/bakeoff-11223344-dsh.md"])
 
+    def test_bakeoff_verdict_uses_selected_role_for_both_visible_fields(self) -> None:
+        proposals = {
+            role: {
+                "returned": True,
+                "files": [{
+                    "path": f"docs/proposals/bakeoff-11223344-{role}.md",
+                    "contentText": f"# {role} proposal\nConcrete implementation steps.",
+                }],
+            }
+            for role in ("dsh", "opencode")
+        }
+        for winner, other in (("dsh", "opencode"), ("opencode", "dsh")):
+            with self.subTest(winner=winner):
+                summary = f"{other} is the better choice for release."
+                recommendation = f"Prefer {other} over {winner} for release."
+                result = synthesize_bakeoff(
+                    {"task": {"id": "TASK-55667788"}}, proposals,
+                    local_synthesizer=lambda *_: {
+                        "summary": summary, "recommendation": recommendation, "recommendedRole": winner,
+                    },
+                )
+                self.assertEqual(result["recommendedRole"], winner)
+                for field, conflicting_text in (("summary", summary), ("recommendation", recommendation)):
+                    self.assertNotIn(conflicting_text, result[field])
+                    self.assertIn(f"建议优先参考 {winner}", result[field])
+
     def test_adversarial_security_and_boundary_invariants(self) -> None:
         # 1. Deeply nested JSON never raises RecursionError
         self.assertIsNone(_extract_json_object('{"a":' * 5000))
