@@ -843,8 +843,8 @@ checks:
                 },
                 {
                     "name": "opt-mut-timeout",
-                    "command": [sys.executable, "-c", "import time; open('checked.txt', 'w').write('mutated\\n'); time.sleep(5)"],
-                    "timeoutSec": 0.25,
+                    "command": [sys.executable, "-c", "import sys, time; open('checked.txt', 'w').write('mutated\\n'); sys.stdout.flush(); time.sleep(10)"],
+                    "timeoutSec": 1.5,
                     "required": False,
                 },
             ],
@@ -876,19 +876,30 @@ checks:
             self.assertTrue(lim_res["blockedHandback"])
             self.assertTrue(lim_res["checks"][0]["outputLimitExceeded"])
 
-        # 3. compute_worktree_content_sha256 enforces deadline, cancelled, max_files, max_total_bytes
+        # 3. compute_worktree_content_sha256 enforces deadline, deadline_epoch, max_files, max_dirs, max_total_bytes
         with self.assertRaises(VerifyHookError) as e_exp:
             compute_worktree_content_sha256(self.worktree, deadline_mono=time.monotonic() - 1.0)
         self.assertEqual(e_exp.exception.code, "verify_hook_timeout")
+        with self.assertRaises(VerifyHookError) as e_epoch:
+            compute_worktree_content_sha256(self.worktree, deadline_epoch=time.time() - 1.0)
+        self.assertEqual(e_epoch.exception.code, "verify_hook_timeout")
         with self.assertRaises(VerifyHookError) as e_can:
             compute_worktree_content_sha256(self.worktree, cancelled=lambda: True)
         self.assertEqual(e_can.exception.code, "cancelled")
         with self.assertRaises(VerifyHookError) as e_files:
             compute_worktree_content_sha256(self.worktree, max_files=0)
         self.assertEqual(e_files.exception.code, "verify_hook_failed")
+        (self.worktree / "extra_dir_only").mkdir(exist_ok=True)
+        with self.assertRaises(VerifyHookError) as e_dirs:
+            compute_worktree_content_sha256(self.worktree, max_dirs=0)
+        self.assertEqual(e_dirs.exception.code, "verify_hook_failed")
         with self.assertRaises(VerifyHookError) as e_bytes:
             compute_worktree_content_sha256(self.worktree, max_total_bytes=1)
         self.assertEqual(e_bytes.exception.code, "verify_hook_failed")
+        from trisession.verify_hooks import declarative_config_info
+        with self.assertRaises(VerifyHookError) as e_decl:
+            declarative_config_info(self.worktree, "a" * 40, deadline_mono=time.monotonic() - 1.0)
+        self.assertEqual(e_decl.exception.code, "verify_hook_timeout")
 
         # 4. snapshot._add_production_status projects declarativeState="passed" as hooks="passed" (never skipped)
         pub = {

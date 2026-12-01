@@ -2170,7 +2170,9 @@ function findAll(el, pred, acc = []) {
 (async () => {
   // Initial poll up to seq 4
   esInstance.onerror();
-  await new Promise((r) => setTimeout(r, 80));
+  for (let i = 0; i < 60 && !dumpText(getEl('draft-history')).includes('initial-ev-4'); i += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
   assert(dumpText(getEl('draft-history')).includes('initial-ev-4'));
   assert.strictEqual(getEl('chat-bakeoff-btn').hidden, false, 'Bakeoff summary button should be visible on multi-worker live task');
 
@@ -3230,6 +3232,192 @@ function dumpText(n) {
         )
         self.assertEqual(proc.returncode, 0, msg=f"Phase 12 Anchor/Dedup VM test failed:\n{proc.stderr}\n{proc.stdout}")
         self.assertIn("PHASE12_ANCHOR_DEDUP_VM_OK", proc.stdout)
+
+        # 5. Real HTTP kimi_board + Node VM 25-turn durable lock & constraint test
+        propose_received = []
+
+        def _draft_bridge(op, **kwargs):
+            if op in ("propose_task", "propose_task_draft"):
+                propose_received.append(dict(kwargs))
+                return {"ok": True, "requestId": kwargs["request_id"], "state": "pending"}
+            if op == "task_draft_status":
+                return {"ok": True, "requestId": kwargs["request_id"], "state": "pending"}
+            return {"ok": True}
+
+        snap_http = {
+            "contractVersion": "2.2.0",
+            "projectId": "proj-default",
+            "task": {"id": "no-task", "title": ""},
+            "agents": [],
+        }
+        srv_http, orig_http, _c_http, _db_http = self._start_server(
+            draft_call=_draft_bridge, snapshot=snap_http,
+        )
+
+        http_vm_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const wbCode = fs.readFileSync(process.argv[1], 'utf8');
+const BASE_ORIGIN = process.argv[2];
+
+class FakeNode {
+  constructor(tag, id = '') {
+    this.tagName = String(tag).toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.listeners = {};
+    this.dataset = {};
+    this.style = { setProperty() {} };
+    this.classList = {
+      _set: new Set(),
+      add: (...a) => a.forEach((x) => this.classList._set.add(x)),
+      remove: (...a) => a.forEach((x) => this.classList._set.delete(x)),
+      toggle: (x, f) => (f === undefined ? (this.classList._set.has(x) ? this.classList._set.delete(x) : this.classList._set.add(x)) : (f ? this.classList._set.add(x) : this.classList._set.delete(x))),
+      contains: (x) => this.classList._set.has(x),
+    };
+    this.attributes = {};
+    this.options = [];
+    this.hidden = false;
+    this.disabled = false;
+    this.value = '';
+    this.textContent = '';
+    this.className = '';
+  }
+  append(...items) {
+    for (const item of items) {
+      if (item && typeof item === 'object') this.children.push(item);
+      else if (item !== undefined && item !== null) this.children.push({ nodeType: 3, textContent: String(item), children: [] });
+    }
+  }
+  replaceChildren(...items) { this.children = []; this.append(...items); }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  focus() {}
+  blur() {}
+  remove() {}
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 20 }; }
+  click() { if (!this.disabled) (this.listeners.click || []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} })); }
+}
+
+const byId = new Map();
+const getEl = (id) => {
+  if (!byId.has(id)) {
+    const tag = id.includes('select') || id === 'composer-mode' || id === 'approval-tier' ? 'select' : (id === 'teamup-draft' ? 'form' : 'div');
+    const el = new FakeNode(tag, id);
+    if (id === 'composer-mode') el.value = 'discuss';
+    if (id === 'approval-tier') el.value = 'auto';
+    byId.set(id, el);
+  }
+  return byId.get(id);
+};
+
+const origFetch = globalThis.fetch;
+let discussResponses = 0;
+let proposeDone = false;
+const sandbox = {
+  console, Math, Date, JSON, Set, Map, WeakMap, Array, Object, String, Number, Boolean,
+  TextEncoder, AbortSignal: { timeout: () => undefined },
+  Event: class Event { constructor(t) { this.type = t; } },
+  crypto: { randomUUID: (() => { let i = 0; return () => '00000000-0000-4000-9000-' + String(++i).padStart(12, '0'); })() },
+  fetch: async (url, opts) => {
+    const reqHeaders = { Origin: BASE_ORIGIN, ...(opts?.headers || {}) };
+    const res = await origFetch(String(url).startsWith('/') ? (BASE_ORIGIN + url) : url, { ...(opts || {}), headers: reqHeaders });
+    if (String(url).includes('/api/lead/discuss')) discussResponses += 1;
+    if (String(url).includes('/api/drafts/propose')) proposeDone = true;
+    return res;
+  },
+  EventSource: undefined,
+  document: {
+    body: new FakeNode('body'),
+    head: new FakeNode('head'),
+    getElementById: getEl,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (t) => new FakeNode(t),
+    createElementNS: (_ns, t) => new FakeNode(t),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt), children: [] }),
+    addEventListener() {},
+  },
+  window: {
+    innerWidth: 1440,
+    SANYUAN_WINDOW_META: { online: true, stale: false },
+    SANYUAN_SAMPLE: { contractVersion: '2.2.0', projectId: 'proj-default', task: { id: 'no-task', title: '' }, agents: [] },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    matchMedia: () => ({ matches: true }),
+    setTimeout,
+    clearTimeout,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    requestAnimationFrame: (fn) => fn(),
+  },
+};
+sandbox.document.defaultView = sandbox.window;
+sandbox.window.document = sandbox.document;
+sandbox.window.fetch = sandbox.fetch;
+vm.runInNewContext(wbCode, sandbox);
+
+function findAll(el, pred, acc = []) {
+  if (!el || typeof el !== 'object') return acc;
+  if (pred(el)) acc.push(el);
+  for (const ch of (el.children || [])) findAll(ch, pred, acc);
+  return acc;
+}
+
+(async () => {
+  async function sendDiscussTurn(text) {
+    const target = discussResponses + 1;
+    getEl('draft-message').value = text;
+    getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
+    for (let w = 0; w < 200 && discussResponses < target; w += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert(discussResponses >= target, 'Discuss turn did not complete in time: ' + text);
+  }
+
+  getEl('new-task-btn').click();
+  getEl('composer-mode').value = 'discuss';
+  for (let i = 1; i <= 25; i += 1) {
+    await sendDiscussTurn(
+      i === 1
+        ? '架构目标：评估本地日志方案'
+        : (i === 6 ? '暂不派工，必须保留只读离线归档' : ('第 ' + i + ' 轮普通分析说明'))
+    );
+  }
+  const btnsAfter25 = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工' || n.textContent === '发起比稿');
+  assert(btnsAfter25.length > 0 && btnsAfter25.every((b) => b.disabled === true), 'Turn 25 must keep lock & disable dispatch buttons!');
+
+  // Turn 26: negation must NOT unlock
+  await sendDiscussTurn('还不能开始派工');
+  const btnsAfter26 = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工' || n.textContent === '发起比稿');
+  assert(btnsAfter26.length > 0 && btnsAfter26.every((b) => b.disabled === true), '还不能开始派工 MUST NOT unlock!');
+
+  // Turn 27: explicit authorization unlocks AND retains Turn-6 constraint even outside 12-turn context window!
+  await sendDiscussTurn('现在确认按方案 B 推进，可以开始派工');
+  const dispBtn = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工').pop();
+  assert(dispBtn && dispBtn.disabled === false, 'Explicit authorization must enable 按此派工');
+  dispBtn.click();
+  for (let w = 0; w < 80 && !proposeDone; w += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert(proposeDone, 'Clicking 按此派工 did not submit /api/drafts/propose');
+  console.log('DURABLE_DISC_25_OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc_http = subprocess.run(
+            [node, "-e", http_vm_script, str(wb_js), orig_http],
+            capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+        )
+        self.assertEqual(proc_http.returncode, 0, msg=f"HTTP 25-turn VM test failed:\n{proc_http.stderr}\n{proc_http.stdout}")
+        self.assertIn("DURABLE_DISC_25_OK", proc_http.stdout)
+        self.assertEqual(len(propose_received), 1)
+        self.assertIn("保留只读离线归档", propose_received[0]["scope"])
 
 
 

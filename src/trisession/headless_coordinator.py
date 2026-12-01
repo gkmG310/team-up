@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import hashlib
 import hmac
 import json
+import math
 from pathlib import Path
 import re
 import secrets
@@ -120,6 +121,27 @@ def public_runner_states(service):
 def _lease(attempt):
     value = json.loads(attempt.get("native_delivery_json") or "{}")
     return value if isinstance(value, dict) and value.get("source") == "headless_cli_job" else {}
+
+
+def _lease_remaining_sec(lease: dict) -> float:
+    deadline = lease.get("deadline")
+    if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
+        return -1.0
+    val = float(deadline)
+    if not math.isfinite(val):
+        return -1.0
+    return val - time.time()
+
+
+def _require_lease_active(lease: dict) -> tuple[float, float]:
+    rem = _lease_remaining_sec(lease)
+    if rem <= 0.0:
+        raise DomainError(
+            "headless_result_overdue",
+            "无头执行租约已过期，拒绝交回并保持封存",
+            exit_code=EXIT_BLOCKED,
+        )
+    return time.monotonic() + rem, float(lease["deadline"])
 
 
 def _is_headless(attempt):
@@ -280,6 +302,8 @@ def _run_tool(service, runtime, server, attempt, lease, tool, args):
         if (not frozen or not _is_headless(frozen) or saved != lease
                 or current.call_id != call_id or current.card["attempt"] != 1):
             raise ValueError("headless lease changed")
+        if ("deadline" in saved or "desktopSession" in saved) and _lease_remaining_sec(saved) <= 0.0:
+            raise DomainError("headless_result_overdue", "无头执行租约已过期，拒绝落账", exit_code=EXIT_BLOCKED)
         yield
 
     intent.durable_link_guard = guard
@@ -527,11 +551,14 @@ def _finish(service, runtime, caller, attempt, lease, result):
                     text=f"{role} headless job failed: {diagnostic['reasonCode']}", meta=diagnostic)
         return {"ok": True, "state": "blocked", "code": diagnostic["reasonCode"]}
     stage = "headless_seal_unverified"
+    has_deadline = isinstance(lease, dict) and ("deadline" in lease or "desktopSession" in lease)
+    artifact_path: Path | None = None
     try:
         meta = service._worktree_validate(attempt, at_base=True)
         root, acl, frozen = service._manual_worktree_acl(attempt)
         acl.seal(root, require_no_write_handles=True, expected_root=frozen)
         acl.verify(root, writable=False, expected_root=frozen)
+        dl_mono, dl_epoch = _require_lease_active(lease) if has_deadline else (None, None)
         stage = "headless_diff_unverified"
         _verify_tree_paths(root)
         repo = Path(meta["staging_repo"])
@@ -539,13 +566,29 @@ def _finish(service, runtime, caller, attempt, lease, result):
         base_oid = str(meta.get("base") or "")
         if re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", base_oid) and set(base_oid) != {"0"}:
             try:
-                decl_info = declarative_config_info(repo, meta["base"])
+                decl_info = declarative_config_info(repo, meta["base"], deadline_mono=dl_mono)
             except VerifyHookError as exc:
+                if has_deadline and exc.code == "verify_hook_timeout" and _lease_remaining_sec(lease) <= 0.0:
+                    stage = "headless_result_overdue"
+                    raise DomainError("headless_result_overdue", "项目冻结基线核验期间租约已过期", exit_code=EXIT_BLOCKED) from None
                 stage = exc.code
                 raise DomainError(exc.code, "项目冻结基线验证声明无效", exit_code=EXIT_BLOCKED) from None
         if decl_info is not None:
             decl_sha, min_required = decl_info
-            sealed_wt_sha = compute_worktree_content_sha256(root)
+            if has_deadline:
+                dl_mono, dl_epoch = _require_lease_active(lease)
+            try:
+                sealed_wt_sha = compute_worktree_content_sha256(
+                    root, deadline_mono=dl_mono, deadline_epoch=dl_epoch
+                )
+            except VerifyHookError as exc:
+                if has_deadline and exc.code == "verify_hook_timeout" and _lease_remaining_sec(lease) <= 0.0:
+                    stage = "headless_result_overdue"
+                    raise DomainError("headless_result_overdue", "封存验算期间租约已过期", exit_code=EXIT_BLOCKED) from None
+                stage = exc.code if exc.code in ("verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout") else "verify_hook_failed"
+                raise DomainError(stage, "项目验证声明工作树散列校验失败", exit_code=EXIT_BLOCKED) from None
+            if has_deadline:
+                _require_lease_active(lease)
             req_ok = (
                 result.get("verifyRunId") == lease.get("run")
                 and result.get("verifyConfigSha256") == decl_sha
@@ -570,6 +613,8 @@ def _finish(service, runtime, caller, attempt, lease, result):
             )
         service._check_exclusive_paths(task_id, role, [{"path": str(root / item)} for item in changed], str(root))
         stage = "headless_handback_unverified"
+        if has_deadline:
+            _require_lease_active(lease)
         completion_kind = "code_changes"
         sealed = {**lease, "state": "finished", "result": result, "pathsSha256": digest(changed),
                   "completionKind": completion_kind}
@@ -581,6 +626,7 @@ def _finish(service, runtime, caller, attempt, lease, result):
             "noProjectChangesWarning": False, "readback": result,
         }).encode("utf-8")
         with artifact.open("xb") as stream:
+            artifact_path = artifact
             stream.write(evidence)
         item = {"path": str(artifact), "sha256": hashlib.sha256(evidence).hexdigest()}
         claim = service._attempt_receipt(task_id, role, 1, "claim", "accepted")
@@ -606,9 +652,9 @@ def _finish(service, runtime, caller, attempt, lease, result):
         _emit_event(service, task_id=task_id, role=role, kind="worker_handback",
                     text=summary, meta=handback_meta)
         return {"ok": True, "state": stored["state"], "receiptId": stored["receiptId"]}
-    except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error) as exc:
+    except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error, RecursionError) as exc:
         if isinstance(exc, DomainError) and exc.code in {
-                "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout"}:
+                "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout", "headless_result_overdue"}:
             stage = exc.code
         diagnostic = {"reasonCode": stage}
         if stage == "headless_no_project_changes":
@@ -616,6 +662,11 @@ def _finish(service, runtime, caller, attempt, lease, result):
                                "warning": "code_not_written_to_worktree"})
         latest = service.attempt(task_id, role, 1)
         if latest and latest["state"] != "handed_back":
+            if artifact_path is not None:
+                try:
+                    artifact_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             latest = _record(service, latest, {**_lease(latest), "state": "failed", "result": result,
                                                "diagnostic": diagnostic}, "headless.handback_failed")
             service._hold_manual_worktree(latest, reason_code=stage)
@@ -672,7 +723,7 @@ def handle(service, req, caller):
                         return {"ok": False, "code": "headless_result_changed"}
                     return {"ok": True, "state": "blocked", "code": code}
                 if (attempt["state"] != "claimed" or lease["state"] != "issued"
-                        or lease["deadline"] <= time.time()):
+                        or _lease_remaining_sec(lease) <= 0.0):
                     break
                 try:
                     active = _active(service, deployment, attempt)
@@ -694,5 +745,5 @@ def handle(service, req, caller):
             return {"ok": False, "code": "headless_run_stale"}
     except (DomainError, EndpointError, IntentError) as error:
         return {"ok": False, "code": error.code}
-    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
         return {"ok": False, "code": "headless_storage_unavailable"}

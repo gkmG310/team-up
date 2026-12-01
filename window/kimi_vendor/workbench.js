@@ -591,6 +591,7 @@
           selectedRoles: [...suggested],
           bakeoffSuggested: Boolean(meta.bakeoffSuggested),
           readyToDispatch: Boolean(meta.readyToDispatch),
+          discussionState: meta.discussionState || null,
           warnings: Array.isArray(meta.warnings) ? meta.warnings : [],
           bakeoffDraft: meta.bakeoffDraft || null,
           dispatchDraft: meta.dispatchDraft || null,
@@ -715,6 +716,7 @@
           status: "draft",
           events: [],
           draftTurns: [],
+          discussionState: null,
           draft: null,
           leadPlan: null,
           pinnedRoles: new Set(),
@@ -759,6 +761,7 @@
           statusNote: "",
           events: [],
           draftTurns: [],
+          discussionState: null,
           draft: null,
           leadPlan: null,
           pinnedRoles: new Set(),
@@ -961,6 +964,7 @@
       status: "draft",
       events: [],
       draftTurns: [],
+      discussionState: null,
       draft: null,
       leadPlan: null,
       pinnedRoles: new Set(),
@@ -1882,7 +1886,7 @@
         body.append(pillsWrap);
 
         const acts = node("div", "", "chat-msg-actions");
-        const isReady = ev.readyToDispatch !== false;
+        const isReady = ev.readyToDispatch !== false && !ev.discussionState?.dispatchLocked && !task.discussionState?.dispatchLocked;
         if (!isReady) {
           acts.append(node("span", "讨论尚未收敛，请补充约束或选择方向后再派工。", "chat-msg-meta"));
         }
@@ -3057,7 +3061,11 @@
       row.append(
         node("span", String(stage?.label || stage?.key || "")),
         track,
-        node("span", `${Number(stage?.count || 0)} (${pct}%)`, "analytics-kpi-label"),
+        node(
+          "span",
+          `${Number(stage?.count || 0)} (${pct}%)${stage?.rawCount !== undefined && stage?.rawUnit ? ` · ${Number(stage.rawCount)} ${stage.rawUnit}` : ""}`,
+          "analytics-kpi-label",
+        ),
       );
       funnelSec.append(row);
     }
@@ -3409,6 +3417,7 @@
 
   async function launchDraftFromDiscussion(sourceTask, draftObj, forceNew = false) {
     if (submitting || suggesting || !draftObj) return;
+    if (sourceTask?.discussionState?.dispatchLocked) return;
     const frozenDraft = cloneDraftSnapshot(draftObj);
     if (!frozenDraft) return;
     trackUiEvent("draft", "launch", {
@@ -3490,6 +3499,70 @@
     await submitDraft(frozenDraft, Boolean(forceNew), targetTask, routingEvent);
   }
 
+  function foldDiscussionState(prevState, userText) {
+    const base = (prevState && typeof prevState === "object")
+      ? {
+        dispatchLocked: Boolean(prevState.dispatchLocked),
+        constraints: Array.isArray(prevState.constraints) ? [...prevState.constraints] : [],
+        pinnedGoal: String(prevState.pinnedGoal || ""),
+      }
+      : { dispatchLocked: false, constraints: [], pinnedGoal: "" };
+    const msg = String(userText || "").trim();
+    if (!msg) return base;
+    if (!base.pinnedGoal) {
+      const firstLine = sanitizeTurnText(msg.split(/\r?\n/)[0], 120);
+      if (firstLine && !/^(?:好的|好|行|可以|确认|同意|就这么定|按?(?:方案\s*[A-Za-z0-9]+|第一个|第二个|前者|后者|上面)|continue|ok|yes)[。！!,.，\s]*$/i.test(firstLine)) {
+        base.pinnedGoal = firstLine.slice(0, 120);
+      }
+    }
+    const unlockPhraseRe = /(?:取消|解除|去掉|关闭)\s*(?:暂不派工|不派工|仅讨论|只比较|只讨论)(?:限制|锁定|锁)?/g;
+    const noDispatchHints = ["不要派工", "别派工", "不派工", "先不要派", "先别派", "暂不派工", "暂不提交", "只比较", "只对比", "先比较", "先对比", "仅讨论", "只讨论", "只分析"];
+    const unresolvedHints = ["还没定", "未定", "待确认", "不确定", "暂不派工", "先不派工", "先聊聊", "再讨论", "再看看", "先讨论"];
+    const negatedDispatchRe = /(?:还|暂|暂时|目前|现在|先|仍|仍然|切|请)?(?:不|没|别|勿|未|并非|尚不|尚未|还不|切勿|禁止|严禁|暂停|暂缓|拒绝|无需|反对|不同意|不允许|不需要)(?:要|能|可以|得|准|宜|适合|建议|考虑|急着|准备|打算|应该|到|继续)?\s*(?:现在|立刻|马上|直接|正式|开始|进入|发起|安排|继续)?\s*(?:进行|开始|发起|进入)?\s*(?:派工|比稿|执行|提交)/g;
+    const msgCondOrHesitateRe = /(?:如果|假如|假设|要是|虽然|即便|即使|哪怕|就算|还没定|未定|待确认|不确定|还没决定|再看看|再讨论|先聊聊|风险太大)/;
+    const clauseNonAuthRe = /(?:是否|能否|能不能|可不可以|什么时候|何时|怎么|为什么|如果|假如|假设|要是|若|虽然|即便|即使|哪怕|就算|讨论一下|聊聊|评估一下|[?？]|(?:的话|吗|呢)\s*$)/;
+    const clauseNegRe = /(?:不|没|别|勿|未|非|否|难|还不能|不能|不要|暂不|先不|并非|尚不能|尚未|还没|禁止|严禁|暂停|暂缓|拒绝|无需|反对|不同意|不允许|不需要)/;
+    const affirmUnlockRe = /(?:(?:现在|可以|正式|立即|直接|确认|批准|同意|按此|定稿|开始|发起|进入)\s*(?:开始|发起|进入|正式)?(?:派工|比稿)(?!(?:的)?(?:分析|风险|评估|方案|成本|影响|可行性|问题|细节|情况|话))|(?:确认|批准|同意|立即|正式)\s*执行(?!(?:的)?(?:分析|风险|评估|方案|成本|影响|可行性|问题|细节|情况|话))|(?:确认|按|就按|采用|选定)\s*方案\s*[A-Za-z0-9]+[^\n。；;，,]{0,24}?(?:推进|执行|派工|比稿)(?!(?:的)?(?:分析|风险|评估|方案|成本|影响|可行性|问题|细节|情况|话)))/;
+    const constraintMarkerRe = /要求|约束|禁止|必须|保留|严禁|不要|不得|不能|仅限|只允许/;
+
+    const cleanedLock = msg.replace(unlockPhraseRe, " ");
+    negatedDispatchRe.lastIndex = 0;
+    if (noDispatchHints.some((tok) => cleanedLock.includes(tok)) || negatedDispatchRe.test(cleanedLock)) {
+      base.dispatchLocked = true;
+    } else if (base.dispatchLocked && !msgCondOrHesitateRe.test(cleanedLock) && !unresolvedHints.some((tok) => cleanedLock.includes(tok))) {
+      for (const rawClause of msg.split(/[。！!;；，,\n]+/)) {
+        const clause = rawClause.trim();
+        if (!clause || clauseNonAuthRe.test(clause)) continue;
+        unlockPhraseRe.lastIndex = 0;
+        if (unlockPhraseRe.test(clause)) {
+          unlockPhraseRe.lastIndex = 0;
+          const rem = clause.replace(unlockPhraseRe, " ").trim();
+          if (!rem || !clauseNegRe.test(rem)) {
+            base.dispatchLocked = false;
+            break;
+          }
+        }
+        if (affirmUnlockRe.test(clause) && !clauseNegRe.test(clause)) {
+          base.dispatchLocked = false;
+          break;
+        }
+      }
+    }
+
+    for (const seg of msg.split(/[\n。；;，,]+/)) {
+      let cl = seg.replace(/\s+/g, " ").trim().slice(0, 200);
+      if (!cl) continue;
+      for (const nd of noDispatchHints) cl = cl.split(nd).join(" ");
+      negatedDispatchRe.lastIndex = 0;
+      unlockPhraseRe.lastIndex = 0;
+      cl = cl.replace(negatedDispatchRe, " ").replace(unlockPhraseRe, " ").replace(/\s+/g, " ").replace(/^[ ，,；;且并]+|[ ，,；;且并]+$/g, "");
+      if (cl && constraintMarkerRe.test(cl) && !base.constraints.includes(cl) && base.constraints.length < 24) {
+        base.constraints.push(cl);
+      }
+    }
+    return base;
+  }
+
   async function handleChatSend() {
     if (submitting || suggesting) return;
     const rawText = message.value.trim();
@@ -3510,6 +3583,24 @@
       const sentTaskRef = (sentTask.kind === "live" || sentTask.liveTaskId) ? resolveTaskRef(sentTask) : "";
       const sentUserText = sanitizeTurnText(rawText, 2400);
       if (!sentUserText) { message.focus(); return; }
+      let priorDiscussionState = sentTask.discussionState && typeof sentTask.discussionState === "object"
+        ? {
+          dispatchLocked: Boolean(sentTask.discussionState.dispatchLocked),
+          constraints: Array.isArray(sentTask.discussionState.constraints) ? [...sentTask.discussionState.constraints] : [],
+          pinnedGoal: String(sentTask.discussionState.pinnedGoal || ""),
+        }
+        : null;
+      if (!priorDiscussionState) {
+        const priorUserTurns = sentTask.draftTurns
+          .filter((t) => t && t.role === "user" && typeof t.content === "string")
+          .map((t) => sanitizeTurnText(t.content, 2400))
+          .filter(Boolean);
+        if (priorUserTurns.length) {
+          let folded = null;
+          for (const pt of priorUserTurns) folded = foldDiscussionState(folded, pt);
+          priorDiscussionState = folded;
+        }
+      }
       sentTask.events.push({ kind: "user", text: sentUserText });
       sentTask.draftTurns.push({ role: "user", content: sentUserText });
       if (message.value.trim() === rawText) message.value = "";
@@ -3563,6 +3654,7 @@
           project_id: sentProjectId,
           task_ref: sentTaskRef || undefined,
           discussion_id: sentTask.discussionId,
+          discussion_state: priorDiscussionState || undefined,
         },
         timeoutMs: 50000,
       });
@@ -3580,6 +3672,9 @@
           seenChatEventIds.add(`${sentTask.id}::${evScope}::${evtId}`);
         }
         sentTask.draftTurns.push({ role: "assistant", content: sanitizeTurnText(disc.reply, 2400) });
+        sentTask.discussionState = (disc.discussionState && typeof disc.discussionState === "object")
+          ? disc.discussionState
+          : foldDiscussionState(priorDiscussionState, sentUserText);
         if (sentTask.title === "新任务" && disc.title) sentTask.title = disc.title;
         if (!alreadyRendered) {
           const suggested = Array.isArray(disc.suggestedRoles)
@@ -3596,6 +3691,7 @@
             selectedRoles: [...suggested],
             bakeoffSuggested: Boolean(disc.bakeoffSuggested),
             readyToDispatch: Boolean(disc.readyToDispatch),
+            discussionState: sentTask.discussionState,
             warnings: Array.isArray(disc.warnings) ? disc.warnings : [],
             bakeoffDraft: disc.bakeoffDraft || null,
             dispatchDraft: disc.dispatchDraft || null,

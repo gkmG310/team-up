@@ -232,7 +232,16 @@ def _verify_tree_paths(root: Path) -> None:
             _plain(parent / name, directory=name in dirs)
 
 
-def pin_worktree(repo: Path, root: Path, branch: str, base: str, *, verify=None, broker_receipt: str = "") -> str:
+def pin_worktree(
+    repo: Path,
+    root: Path,
+    branch: str,
+    base: str,
+    *,
+    verify=None,
+    broker_receipt: str = "",
+    before_ref_update=None,
+) -> str:
     metadata = _worktree_metadata(repo, root, branch, base)
     _verify_tree_paths(root)
     ref = _ref(branch)
@@ -249,6 +258,8 @@ def pin_worktree(repo: Path, root: Path, branch: str, base: str, *, verify=None,
     if verify is not None:
         names = _git(repo, "diff-tree", "--no-renames", "--no-commit-id", "-r", "--name-only", "-z", base, pinned)
         verify(pinned, [name.decode("utf-8") for name in names.split(b"\0") if name])
+    if callable(before_ref_update):
+        before_ref_update()
     current = _git(repo, "rev-parse", "--verify", ref).decode("ascii").strip()
     if current != pinned:
         if current != base:

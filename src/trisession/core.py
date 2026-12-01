@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import hmac
@@ -6910,6 +6911,52 @@ class Service:
                                          exclude_attempt=(attempt["task_id"], attempt["role"], attempt["attempt_no"])):
             raise DomainError("stop_unconfirmed", "独立尝试目录与其他未停写工作区重叠", exit_code=EXIT_BLOCKED)
 
+    def _headless_commit_guard(self, attempt: dict[str, Any], inner_guard: Any) -> Any:
+        try:
+            wt = json.loads(attempt.get("worktree_json") or "{}")
+        except (ValueError, TypeError):
+            wt = {}
+        is_headless = isinstance(wt, dict) and wt.get("execution_origin") == "headless_cli"
+        if not is_headless:
+            return inner_guard
+
+        def _guard(conn: sqlite3.Connection) -> None:
+            if callable(inner_guard):
+                inner_guard(conn)
+            row = conn.execute(
+                "SELECT state, native_delivery_json FROM attempts WHERE task_id=? AND role=? AND attempt_no=?",
+                (attempt["task_id"], attempt["role"], str(attempt["attempt_no"])),
+            ).fetchone()
+            if not row or row[0] not in ("delivered", "claimed"):
+                raise DomainError(
+                    "stale_attempt",
+                    f"a{attempt['attempt_no']} 状态已变更（{row[0] if row else 'missing'}），拒绝交回",
+                    exit_code=EXIT_BLOCKED,
+                )
+            try:
+                lease = json.loads(row[1] or "{}")
+            except (ValueError, TypeError):
+                lease = {}
+            if isinstance(lease, dict) and (
+                getattr(self, "source", "") == "real"
+                or "deadline" in lease
+                or "desktopSession" in lease
+            ):
+                raw_dl = lease.get("deadline")
+                if (
+                    not isinstance(raw_dl, (int, float))
+                    or isinstance(raw_dl, bool)
+                    or not math.isfinite(float(raw_dl))
+                    or time.time() >= float(raw_dl)
+                ):
+                    raise DomainError(
+                        "headless_result_overdue",
+                        "无头执行租约在提交入账前已过期",
+                        exit_code=EXIT_BLOCKED,
+                    )
+
+        return _guard
+
     def _pin_attempt_worktree(self, attempt: dict[str, Any], items: Iterable[dict[str, Any]]) -> dict[str, Any]:
         from .attempt_worktree import pin_worktree, pinned_file_sha256
         from .verify_hooks import (
@@ -6939,17 +6986,46 @@ class Service:
             if acl:
                 acl.seal(root, require_no_write_handles=True)
             broker_receipt, paths_sha = "", ""
+            headless_lease_deadline: float | None = None
             if meta.get("execution_origin") == "headless_cli":
                 from .headless_coordinator import pin_material
 
                 broker_receipt, paths_sha = pin_material(attempt)
                 if broker_receipt not in {path for path, _ in files}:
                     raise ValueError("headless handback must reference the broker receipt")
+                try:
+                    _hl_lease = json.loads(attempt.get("native_delivery_json") or "{}")
+                except (ValueError, TypeError):
+                    _hl_lease = {}
+                if isinstance(_hl_lease, dict) and (
+                    getattr(self, "source", "") == "real"
+                    or "deadline" in _hl_lease
+                    or "desktopSession" in _hl_lease
+                ):
+                    _raw_dl = _hl_lease.get("deadline")
+                    if (
+                        not isinstance(_raw_dl, (int, float))
+                        or isinstance(_raw_dl, bool)
+                        or not math.isfinite(float(_raw_dl))
+                        or time.time() >= float(_raw_dl)
+                    ):
+                        raise DomainError(
+                            "headless_result_overdue",
+                            "无头执行租约已过期，拒绝固定工作树提交",
+                            exit_code=EXIT_BLOCKED,
+                        )
+                    headless_lease_deadline = float(_raw_dl)
 
             hook_summary = None
 
             def verify(commit: str, changed: list[str]) -> None:
                 nonlocal hook_summary
+                if headless_lease_deadline is not None and time.time() >= headless_lease_deadline:
+                    raise DomainError(
+                        "headless_result_overdue",
+                        "无头执行租约在提交核验阶段已过期",
+                        exit_code=EXIT_BLOCKED,
+                    )
                 if broker_receipt and (broker_receipt not in changed or
                                        digest(sorted(set(changed) - {broker_receipt})) != paths_sha):
                     raise ValueError("fixed commit does not match the headless job diff")
@@ -6966,7 +7042,18 @@ class Service:
                 if self._production_mode and self._shared_ledger_test:
                     hook_summary = verify_handback(repo, meta["base"], commit,
                                                    [path for path in changed if path != broker_receipt])
-                    decl_info = declarative_config_info(repo, meta["base"])
+                    _decl_mono = (
+                        time.monotonic() + max(0.0, headless_lease_deadline - time.time())
+                        if headless_lease_deadline is not None
+                        else None
+                    )
+                    if headless_lease_deadline is not None and time.time() >= headless_lease_deadline:
+                        raise DomainError(
+                            "headless_result_overdue",
+                            "无头执行租约在声明式验算前已过期",
+                            exit_code=EXIT_BLOCKED,
+                        )
+                    decl_info = declarative_config_info(repo, meta["base"], deadline_mono=_decl_mono)
                     if decl_info is not None and meta.get("execution_origin") == "headless_cli":
                         decl_sha, min_required = decl_info
                         try:
@@ -6978,12 +7065,33 @@ class Service:
                         req_passed = res.get("verifyRequiredPassed")
                         run_id = res.get("verifyRunId")
                         wt_sha = res.get("verifyWorktreeSha256")
+                        if headless_lease_deadline is not None:
+                            _rem_hash = headless_lease_deadline - time.time()
+                            if _rem_hash <= 0.0:
+                                raise DomainError(
+                                    "headless_result_overdue",
+                                    "封存验算期间无头租约已过期",
+                                    exit_code=EXIT_BLOCKED,
+                                )
+                            _hash_mono = time.monotonic() + _rem_hash
+                        else:
+                            _hash_mono = None
+                        actual_wt_sha = compute_worktree_content_sha256(
+                            root,
+                            exclude_rel={broker_receipt} if broker_receipt else None,
+                            deadline_mono=_hash_mono,
+                            deadline_epoch=headless_lease_deadline,
+                        )
+                        if headless_lease_deadline is not None and time.time() >= headless_lease_deadline:
+                            raise DomainError(
+                                "headless_result_overdue",
+                                "封存验算完成后无头租约已跨过截止点",
+                                exit_code=EXIT_BLOCKED,
+                            )
                         if (res.get("verifyConfigSha256") != decl_sha
                                 or run_id != lease.get("run")
                                 or not isinstance(wt_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", wt_sha)
-                                or wt_sha != compute_worktree_content_sha256(
-                                    root, exclude_rel={broker_receipt} if broker_receipt else None
-                                )
+                                or wt_sha != actual_wt_sha
                                 or type(req_passed) is not int or req_passed != min_required
                                 or type(passed_cnt) is not int or passed_cnt < min_required):
                             raise VerifyHookError("verify_hook_failed")
@@ -6998,10 +7106,37 @@ class Service:
                             "declarativeAttestation": "authorized_medium_il_runner_bound",
                         }
 
-            commit = pin_worktree(repo, root, meta["branch"], meta["base"], verify=verify, broker_receipt=broker_receipt)
+            def _before_ref() -> None:
+                if headless_lease_deadline is not None and time.time() >= headless_lease_deadline:
+                    raise DomainError(
+                        "headless_result_overdue",
+                        "无头执行租约在更新分支引用前已过期",
+                        exit_code=EXIT_BLOCKED,
+                    )
+
+            commit = pin_worktree(
+                repo,
+                root,
+                meta["branch"],
+                meta["base"],
+                verify=verify,
+                broker_receipt=broker_receipt,
+                before_ref_update=_before_ref if headless_lease_deadline is not None else None,
+            )
+            if headless_lease_deadline is not None and time.time() >= headless_lease_deadline:
+                raise DomainError(
+                    "headless_result_overdue",
+                    "工作树固定提交完成后无头租约已过期",
+                    exit_code=EXIT_BLOCKED,
+                )
             return {**meta, "commit": commit, **({"verificationHooks": hook_summary} if hook_summary else {})}
         except VerifyHookError as exc:
             task_id, role = attempt["task_id"], attempt["role"]
+            if headless_lease_deadline is not None and exc.code == "verify_hook_timeout" and time.time() >= headless_lease_deadline:
+                self._record("handback.verify_hook_blocked",
+                             rows={"branches": self._branch_put(task_id, role, status="blocked", blocker="headless_result_overdue")},
+                             task_id=task_id, role=role, actor=self.control_role, consume_proof=False)
+                raise DomainError("headless_result_overdue", "无头执行租约在封存验算期间超时，工作树保留待核", exit_code=EXIT_BLOCKED) from None
             self._record("handback.verify_hook_blocked",
                          rows={"branches": self._branch_put(task_id, role, status="blocked", blocker=exc.code)},
                          task_id=task_id, role=role, actor=self.control_role, consume_proof=False)
@@ -8745,7 +8880,7 @@ class Service:
         self._record("handback.received",
                      rows={"receipts": receipt, "attempts": attempt, "branches": branch_row, "tasks": task_row},
                      task_id=task_id, role=role, actor=actor or self.control_role,
-                     extra_tx=hb_guard)
+                     extra_tx=self._headless_commit_guard(isolated_attempt, hb_guard))
         return {"ok": True, "applied": True, "receipt": receipt}
 
 

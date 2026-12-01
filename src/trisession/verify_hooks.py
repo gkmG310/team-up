@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 from threading import Thread
+import time
 from time import monotonic
 from typing import Any
 
@@ -1121,9 +1122,19 @@ def _read_frozen_declarative_blobs(repo: Path, base: str, deadline: float) -> li
     return blobs
 
 
-def declarative_config_info(repo: Path, base: str) -> tuple[str, int] | None:
+def declarative_config_info(
+    repo: Path,
+    base: str,
+    *,
+    deadline_mono: float | None = None,
+) -> tuple[str, int] | None:
     """Pure git-tree check safe for SYSTEM coordinator: returns (SHA-256, min_required_checks) or None."""
-    deadline = monotonic() + _BUDGET_SECONDS
+    if deadline_mono is not None:
+        if monotonic() >= float(deadline_mono):
+            raise VerifyHookError("verify_hook_timeout")
+        deadline = min(monotonic() + _BUDGET_SECONDS, float(deadline_mono))
+    else:
+        deadline = monotonic() + _BUDGET_SECONDS
     blobs = _read_frozen_declarative_blobs(repo, base, deadline)
     if not blobs:
         return None
@@ -1245,14 +1256,18 @@ def compute_worktree_content_sha256(
     *,
     exclude_rel: set[str] | None = None,
     deadline_mono: float | None = None,
+    deadline_epoch: float | None = None,
     cancelled: Any = None,
     max_files: int = 10000,
+    max_dirs: int = 4096,
     max_total_bytes: int = 128 * 1024 * 1024,
 ) -> str:
     """Compute canonical SHA-256 over non-.git regular files in a clean/sealed worktree within bounded limits."""
     def _check_budget() -> None:
         if callable(cancelled) and cancelled():
             raise VerifyHookError("cancelled")
+        if deadline_epoch is not None and time.time() >= float(deadline_epoch):
+            raise VerifyHookError("verify_hook_timeout")
         if deadline_mono is not None and monotonic() >= float(deadline_mono):
             raise VerifyHookError("verify_hook_timeout")
 
@@ -1261,6 +1276,7 @@ def compute_worktree_content_sha256(
     excludes = set(exclude_rel or ())
     entries: list[list[str]] = []
     file_count = 0
+    dir_count = 0
     total_bytes = 0
 
     def _walk_err(err: OSError) -> None:
@@ -1272,6 +1288,8 @@ def compute_worktree_content_sha256(
         dirs.sort()
         files.sort()
         if parent == root and ".git" in dirs:
+            if _is_reparse_or_symlink(parent / ".git"):
+                raise VerifyHookError("verify_hook_config_invalid")
             dirs.remove(".git")
         if parent == root and ".git" in files:
             git_entry = parent / ".git"
@@ -1279,6 +1297,10 @@ def compute_worktree_content_sha256(
                 raise VerifyHookError("verify_hook_config_invalid")
             files.remove(".git")
         for d in dirs:
+            _check_budget()
+            dir_count += 1
+            if dir_count > max_dirs:
+                raise VerifyHookError("verify_hook_failed")
             dp = parent / d
             if d.casefold().rstrip(" .") == ".git" or _is_reparse_or_symlink(dp):
                 raise VerifyHookError("verify_hook_config_invalid")
@@ -1300,13 +1322,16 @@ def compute_worktree_content_sha256(
             if file_count > max_files:
                 raise VerifyHookError("verify_hook_failed")
             h = hashlib.sha256()
-            with fp.open("rb") as fh:
-                while chunk := fh.read(1048576):
-                    _check_budget()
-                    total_bytes += len(chunk)
-                    if total_bytes > max_total_bytes:
-                        raise VerifyHookError("verify_hook_failed")
-                    h.update(chunk)
+            try:
+                with fp.open("rb") as fh:
+                    while chunk := fh.read(1048576):
+                        _check_budget()
+                        total_bytes += len(chunk)
+                        if total_bytes > max_total_bytes:
+                            raise VerifyHookError("verify_hook_failed")
+                        h.update(chunk)
+            except OSError as exc:
+                raise VerifyHookError("verify_hook_config_invalid") from exc
             entries.append([rel, h.hexdigest()])
     entries.sort(key=lambda pair: pair[0])
     encoded = json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

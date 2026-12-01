@@ -541,6 +541,7 @@ def make_handler(
     policy_lock = threading.Lock()
     lead_session_lock = threading.Lock()
     lead_session_cache: dict[tuple[str, str, str, str], dict[str, str]] = {}
+    lead_discussion_states: dict[str, dict[str, Any]] = {}
     stored_reviews: list[dict[str, Any]] = []
     pending_policies: list[dict[str, Any]] = []
     sse_stop = stop_event or threading.Event()
@@ -556,6 +557,7 @@ def make_handler(
         "recorded_coord_order": deque(),
         "committed_ids": set(),
         "committed_order": deque(),
+        "draft_discussions": {},
         "verify_hook_states": {},
         "verify_hook_epochs": {},
     }
@@ -585,8 +587,109 @@ def make_handler(
         if not db_state["ready"]:
             project_store.ensure_schema(conn)
             usage_telemetry.ensure_schema(conn)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS lead_discussion_state ("
+                "scope_key TEXT PRIMARY KEY, "
+                "state_json TEXT NOT NULL, "
+                "updated_at INTEGER NOT NULL)"
+            )
             db_state["ready"] = True
         return conn
+
+    def _parse_client_discussion_state(raw: Any) -> dict[str, Any] | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise ValueError("invalid_discussion_state")
+        out: dict[str, Any] = {}
+        if "dispatchLocked" in raw:
+            if not isinstance(raw["dispatchLocked"], bool):
+                raise ValueError("invalid_discussion_state")
+            out["dispatchLocked"] = raw["dispatchLocked"]
+        if "constraints" in raw:
+            rc = raw["constraints"]
+            if not isinstance(rc, list) or len(rc) > 32 or any(not isinstance(x, str) for x in rc):
+                raise ValueError("invalid_discussion_state")
+            cleaned_c: list[str] = []
+            for x in rc:
+                sx = lead_router.sanitize_draft_text(x, max_chars=200)
+                if sx and sx not in cleaned_c:
+                    cleaned_c.append(sx)
+            out["constraints"] = cleaned_c[:24]
+        if "pinnedGoal" in raw:
+            pg = raw["pinnedGoal"]
+            if pg is not None and not isinstance(pg, str):
+                raise ValueError("invalid_discussion_state")
+            if isinstance(pg, str):
+                out["pinnedGoal"] = lead_router.sanitize_draft_text(pg, max_chars=120)
+        return out
+
+    def _load_disc_state(scope_key: str) -> dict[str, Any] | None:
+        with lead_session_lock:
+            cached = lead_discussion_states.get(scope_key)
+            if isinstance(cached, dict):
+                return {
+                    "dispatchLocked": bool(cached.get("dispatchLocked")),
+                    "constraints": list(cached.get("constraints") or []),
+                    "pinnedGoal": str(cached.get("pinnedGoal") or ""),
+                }
+        if not (shared or db_state["path"] is not None):
+            return None
+        try:
+            with db_lock, closing(_open_wb_db()) as conn:
+                row = conn.execute(
+                    "SELECT state_json FROM lead_discussion_state WHERE scope_key = ?",
+                    (scope_key,),
+                ).fetchone()
+            if not row or not row[0]:
+                return None
+            parsed = json.loads(row[0])
+            if isinstance(parsed, dict):
+                with lead_session_lock:
+                    if len(lead_discussion_states) >= 128 and scope_key not in lead_discussion_states:
+                        lead_discussion_states.pop(next(iter(lead_discussion_states)))
+                    lead_discussion_states[scope_key] = parsed
+                return parsed
+        except Exception:
+            return None
+        return None
+
+    def _save_disc_state(scope_key: str, state_obj: Any) -> None:
+        if not isinstance(state_obj, dict):
+            return
+        clean_state = {
+            "dispatchLocked": bool(state_obj.get("dispatchLocked")),
+            "constraints": [
+                str(x)[:200] for x in (state_obj.get("constraints") or []) if isinstance(x, str) and x.strip()
+            ][:24],
+            "pinnedGoal": str(state_obj.get("pinnedGoal") or "")[:120],
+        }
+        with lead_session_lock:
+            if len(lead_discussion_states) >= 128 and scope_key not in lead_discussion_states:
+                lead_discussion_states.pop(next(iter(lead_discussion_states)))
+            lead_discussion_states[scope_key] = clean_state
+        if shared or db_state["path"] is not None:
+            try:
+                with db_lock, closing(_open_wb_db()) as conn:
+                    conn.execute(
+                        "INSERT INTO lead_discussion_state(scope_key, state_json, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(scope_key) DO UPDATE SET state_json=excluded.state_json, updated_at=excluded.updated_at",
+                        (scope_key, json.dumps(clean_state, ensure_ascii=False), int(time.time() * 1000)),
+                    )
+                    conn.commit()
+            except Exception:
+                pass
+
+    def _clear_disc_state(scope_key: str) -> None:
+        with lead_session_lock:
+            lead_discussion_states.pop(scope_key, None)
+        if shared or db_state["path"] is not None:
+            try:
+                with db_lock, closing(_open_wb_db()) as conn:
+                    conn.execute("DELETE FROM lead_discussion_state WHERE scope_key = ?", (scope_key,))
+                    conn.commit()
+            except Exception:
+                pass
 
     def _canonical_task_ref(raw_tid: str) -> str:
         tok = str(raw_tid or "").strip()
@@ -827,7 +930,8 @@ def make_handler(
                         with db_lock, closing(_open_wb_db()) as conn:
                             prior_rows = conn.execute(
                                 "SELECT outcome FROM telemetry_events "
-                                "WHERE category='verify' AND action='worker_handback' AND task_id=? AND role=? "
+                                "WHERE category='verify' AND action='worker_handback' "
+                                "AND source='protected_backend' AND task_id=? AND role=? "
                                 "ORDER BY id DESC",
                                 (task_id_snap, str(r_id)),
                             ).fetchall()
@@ -984,6 +1088,12 @@ def make_handler(
                     return
                 body["taskId"] = task_id
             canon_tid = _canonical_task_ref(str(body.get("taskId") or ""))
+            if submit and discussion_id:
+                with telemetry_lock:
+                    dd = telemetry_state["draft_discussions"]
+                    if len(dd) >= 1024 and request_id not in dd:
+                        dd.pop(next(iter(dd)))
+                    dd[request_id] = discussion_id
             if submit:
                 propose_meta: dict[str, Any] = {}
                 if "position" in body:
@@ -1003,15 +1113,46 @@ def make_handler(
                 )
             if state == "committed":
                 commit_key = canon_tid or request_id
+                with telemetry_lock:
+                    committed_disc = discussion_id or telemetry_state["draft_discussions"].get(request_id, "")
+                if not committed_disc and (shared or db_state["path"] is not None):
+                    try:
+                        with db_lock, closing(_open_wb_db()) as conn:
+                            prow = conn.execute(
+                                "SELECT meta_json FROM telemetry_events "
+                                "WHERE category='draft' AND action='propose' AND source='protected_backend' "
+                                "AND entity_id=? ORDER BY id DESC LIMIT 1",
+                                (request_id,),
+                            ).fetchone()
+                        if prow and prow[0]:
+                            pmeta = json.loads(prow[0])
+                            if isinstance(pmeta, dict):
+                                committed_disc = str(pmeta.get("discussionId") or "").strip()
+                    except Exception:
+                        pass
+                commit_meta = {"discussionId": committed_disc} if committed_disc else {}
                 _record_backend_telemetry(
                     category="draft",
                     action="committed",
                     task_id=canon_tid,
                     outcome="ok",
+                    meta=commit_meta,
                     source="protected_backend",
                     entity_id=commit_key,
                     dedup_key=f"task_committed:{commit_key}",
                 )
+                if (shared or db_state["path"] is not None) and canon_tid:
+                    try:
+                        with db_lock, closing(_open_wb_db()) as conn:
+                            usage_telemetry.backfill_task_discussion_link(
+                                conn,
+                                request_id=request_id,
+                                task_id=canon_tid,
+                                discussion_id=committed_disc,
+                            )
+                            conn.commit()
+                    except Exception:
+                        pass
             self._draft_json(202 if submit and state in ("pending", "queued") else 200, body)
 
         def _draft_status(self, query):
@@ -1394,6 +1535,7 @@ def make_handler(
                 "project_id", "projectId",
                 "task_id", "taskId", "task_ref", "taskRef",
                 "discussion_id", "discussionId",
+                "discussion_state", "discussionState",
                 "preferred_roles", "preferredRoles",
             }
             if not set(data) <= allowed:
@@ -1488,6 +1630,14 @@ def make_handler(
                     return
                 discussion_id = explicit_disc.strip()
 
+            try:
+                client_disc_state = _parse_client_discussion_state(
+                    data.get("discussion_state", data.get("discussionState"))
+                )
+            except (ValueError, TypeError):
+                self._draft_error(400, "invalid_discussion_state")
+                return
+
             quotas = self._live_quotas(snapshot)
             budget = float(lead_request_budget_sec) if isinstance(lead_request_budget_sec, (int, float)) and lead_request_budget_sec > 0 else 25.0
             started_mono = time.monotonic()
@@ -1496,6 +1646,28 @@ def make_handler(
             first_turn_sig = hashlib.sha256(messages_list[0]["content"].encode("utf-8")).hexdigest()[:16]
             disc_scope = discussion_id or first_turn_sig
             cache_key = (project_id, task_id or "", disc_scope, mode)
+            disc_state_key = f"{project_id}|{task_id or ''}|{disc_scope}"
+            if len(messages_list) == 1:
+                _clear_disc_state(disc_state_key)
+                effective_prior_state = None
+            else:
+                server_disc_state = _load_disc_state(disc_state_key)
+                if server_disc_state is not None:
+                    # Server state is authoritative for dispatchLocked & constraints once recorded.
+                    effective_prior_state = server_disc_state
+                elif client_disc_state is not None:
+                    prior_user_turns = [t["content"] for t in messages_list[:-1] if t["role"] == "user"]
+                    window_locked = lead_router._is_dispatch_locked(prior_user_turns)
+                    window_constraints = lead_router._extract_constraints_from_turns(
+                        prior_user_turns, prior_constraints=client_disc_state.get("constraints") or ()
+                    )
+                    effective_prior_state = {
+                        "dispatchLocked": bool(client_disc_state.get("dispatchLocked")) or window_locked,
+                        "constraints": window_constraints,
+                        "pinnedGoal": str(client_disc_state.get("pinnedGoal") or "")[:120],
+                    }
+                else:
+                    effective_prior_state = None
             expected_prefix_sha = lead_router.compute_prefix_sha256(
                 lead_router.LEAD_DISCUSS_STATIC_PREFIX,
                 lead_router._extract_pinned_spec(messages_list, mode=mode),
@@ -1530,6 +1702,7 @@ def make_handler(
                     require_pin=bool(enable_local_lead_cli and lead_discusser is None),
                     resume_session_id=cached_resume_sid,
                     resume_controller=cached_controller,
+                    discussion_state=effective_prior_state,
                     deadline=req_deadline,
                     timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, budget),
                 )
@@ -1583,6 +1756,8 @@ def make_handler(
                 )
                 self._draft_error(504, "lead_timeout")
                 return
+
+            _save_disc_state(disc_state_key, result.get("discussionState"))
 
             cache_hints = result.get("cacheHints") if isinstance(result.get("cacheHints"), dict) else {}
             with lead_session_lock:
@@ -1656,6 +1831,7 @@ def make_handler(
                     "suggestedRoles": list(result["suggestedRoles"]),
                     "bakeoffSuggested": bool(result["bakeoffSuggested"]),
                     "readyToDispatch": bool(result["readyToDispatch"]),
+                    "discussionState": result.get("discussionState"),
                     "warnings": list(result["warnings"]),
                     "bakeoffDraft": result.get("bakeoffDraft"),
                     "dispatchDraft": result.get("dispatchDraft"),

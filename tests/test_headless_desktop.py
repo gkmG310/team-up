@@ -3,9 +3,11 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -628,3 +630,213 @@ class HeadlessDesktopTests(unittest.TestCase):
             self.assertEqual(service._hold_manual_worktree.call_args.kwargs.get("reason_code"), "verify_hook_config_invalid")
             emit_spy.assert_called_once()
             self.assertEqual(emit_spy.call_args.kwargs.get("kind"), "worker_blocked")
+
+    def test_group2_lease_expiry_during_hash_and_pin_rejects_and_seals(self):
+        from trisession.attempt_worktree import _git_binary, create_worktree
+        from trisession.core import Service
+        from trisession.verify_hooks import compute_worktree_content_sha256, declarative_config_info
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            repo = root / "staging.git"
+            seed = root / "seed"
+            seed.mkdir()
+            git_exe = _git_binary()
+            subprocess.run([git_exe, "init", "--bare", "-q", str(repo)], check=True, capture_output=True)
+            subprocess.run([git_exe, "init", "-q", str(seed)], check=True, capture_output=True)
+            (seed / "teamup-verify.json").write_text(
+                json.dumps({"checks": [{"name": "ok", "command": [sys.executable, "-V"], "timeout_sec": 5}]}),
+                encoding="utf-8",
+            )
+            (seed / "app.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run([git_exe, "add", "."], cwd=seed, check=True, capture_output=True)
+            subprocess.run([git_exe, "-c", "user.name=Tester", "-c", "user.email=tester@localhost", "commit", "-qm", "init"], cwd=seed, check=True, capture_output=True)
+            base_oid = subprocess.run([git_exe, "rev-parse", "HEAD"], cwd=seed, check=True, capture_output=True).stdout.decode().strip()
+            subprocess.run([git_exe, "push", "-q", str(repo), "HEAD:refs/heads/main"], cwd=seed, check=True, capture_output=True)
+
+            wt = root / "attempts" / ("b" * 32)
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            branch = "teamup/test/antigravity/a1"
+            create_worktree(repo, wt, branch, base_oid)
+            (wt / "app.txt").write_text("v2\n", encoding="utf-8")
+
+            decl_sha, min_req = declarative_config_info(repo, base_oid)
+            wt_sha = compute_worktree_content_sha256(wt)
+            run_id = "2" * 64
+            base_time = 2000000.0
+            deadline = base_time + 10.0
+
+            proof_plain = "3" * 64
+            proof_sha = hashlib.sha256(proof_plain.encode()).hexdigest()
+
+            class _MemStore:
+                def __init__(self, row):
+                    self.row_data = row
+                def lock(self):
+                    return threading.RLock()
+                def rows(self, tbl, **flt):
+                    return [dict(self.row_data)] if tbl == "attempts" and flt.get("role") == "antigravity" else []
+                def connect(self):
+                    from contextlib import nullcontext
+                    return nullcontext(None)
+
+            lease = {
+                "source": "headless_cli_job",
+                "state": "issued",
+                "run": run_id,
+                "desktopSession": 7,
+                "deadline": deadline,
+            }
+            attempt = {
+                "task_id": "T-20261201-000002-abcdef",
+                "role": "antigravity",
+                "attempt_no": "1",
+                "state": "claimed",
+                "target_workspace": str(wt),
+                "target_workspace_dev": "1",
+                "target_workspace_ino": "2",
+                "worktree_json": json.dumps({
+                    "execution_origin": "headless_cli",
+                    "staging_repo": str(repo),
+                    "branch": branch,
+                    "base": base_oid,
+                }),
+                "native_delivery_json": json.dumps(lease),
+            }
+            acl_mock = Mock()
+            acl_mock.seal.return_value = None
+            acl_mock.verify.return_value = None
+            svc = Mock()
+            svc.store = _MemStore(attempt)
+            svc.op_lock = threading.RLock()
+            svc._headless_runner_roles = ("antigravity",)
+            svc._headless_runner_credential_sha = proof_sha
+            svc._medium_dsh_sid = "S-1-5-21-1"
+            svc._headless_runner_live = {}
+            svc.attempt.side_effect = lambda *_a: dict(svc.store.row_data)
+            svc.branch.return_value = {"current_attempt": "1", "task_role": "worker"}
+            svc.branch_pause_reason.return_value = ""
+            svc._manual_worktree_acl.return_value = (wt, acl_mock, (1, 2))
+            svc._worktree_validate.return_value = {
+                "staging_repo": str(repo), "branch": branch, "base": base_oid, "execution_origin": "headless_cli",
+            }
+            svc._load_deployment.return_value = ({"id": "d1"}, {})
+            svc._current_desktop_session.return_value = 7
+            svc._attempt_receipt.side_effect = lambda _t, _r, _a, kind, _s: {"receipt_id": "CLM-1"} if kind == "claim" else None
+
+            def rec_side(_ev, *, rows, **_kw):
+                att_upd = rows.get("attempts")
+                if att_upd:
+                    svc.store.row_data = dict(att_upd)
+                return dict(svc.store.row_data)
+
+            def hold_side(att, *, reason_code=""):
+                svc.store.row_data = dict(att, state="needs_verification", write_state="unknown")
+                return True
+
+            svc._record.side_effect = rec_side
+            svc._hold_manual_worktree.side_effect = hold_side
+
+            result = {
+                "outcome": "completed",
+                "reasonCode": "completed",
+                "exitCode": 0,
+                "outputSha256": "a" * 64,
+                "sessionSha256": "b" * 64,
+                "verifyRunId": run_id,
+                "verifyConfigSha256": decl_sha,
+                "verifyPassedCount": min_req,
+                "verifyRequiredPassed": min_req,
+                "verifyWorktreeSha256": wt_sha,
+            }
+            req = {"op": "headless_finish", "role": "antigravity", "runnerProof": proof_plain, "runId": run_id, "result": result}
+            caller = Mock(session_id=7)
+
+            # (a) Enter before deadline, cross deadline DURING compute_worktree_content_sha256 in _finish -> rejected as overdue & held
+            clock = {"t": deadline - 1.0}
+            real_hash = compute_worktree_content_sha256
+
+            def hash_crossing_deadline(*a, **kw):
+                clock["t"] = deadline + 5.0
+                return real_hash(*a, **kw)
+
+            with patch.object(coordinator, "enabled", return_value=True), \
+                 patch.object(coordinator, "require_medium_dsh"), \
+                 patch.object(coordinator, "_require_approved_plan", return_value=(("antigravity",), "auto")), \
+                 patch.object(coordinator, "_headless_runtime_for", return_value=Mock(server=Mock(return_value=Mock()))), \
+                 patch.object(coordinator, "_run_tool") as tool_spy, \
+                 patch("trisession.headless_coordinator.time.time", side_effect=lambda: clock["t"]), \
+                 patch("trisession.verify_hooks.time.time", side_effect=lambda: clock["t"]), \
+                 patch("trisession.verify_hooks.compute_worktree_content_sha256", side_effect=hash_crossing_deadline):
+                resp = coordinator.handle(svc, req, caller)
+
+            self.assertEqual(resp, {"ok": False, "code": "headless_result_overdue"})
+            tool_spy.assert_not_called()
+            acl_mock.seal.assert_called()
+            self.assertEqual(svc.store.row_data["state"], "needs_verification")
+            self.assertEqual(svc._hold_manual_worktree.call_args.kwargs.get("reason_code"), "headless_result_overdue")
+
+            # (b) Seal failure inside _finish -> blocked as headless_seal_unverified & held
+            svc.store.row_data = dict(attempt)
+            acl_mock.seal.side_effect = [OSError("handle busy"), None]
+            with patch.object(coordinator, "enabled", return_value=True), \
+                 patch.object(coordinator, "require_medium_dsh"), \
+                 patch.object(coordinator, "_require_approved_plan", return_value=(("antigravity",), "auto")), \
+                 patch.object(coordinator, "_headless_runtime_for", return_value=Mock(server=Mock(return_value=Mock()))), \
+                 patch.object(coordinator, "_run_tool") as tool_spy2, \
+                 patch("trisession.headless_coordinator.time.time", return_value=deadline - 5.0):
+                resp_seal = coordinator.handle(svc, req, caller)
+            self.assertFalse(resp_seal["ok"])
+            self.assertNotEqual(resp_seal.get("code"), "accepted")
+            tool_spy2.assert_not_called()
+            self.assertEqual(svc.store.row_data["state"], "needs_verification")
+            self.assertEqual(svc._hold_manual_worktree.call_args.kwargs.get("reason_code"), "headless_seal_unverified")
+
+            # (c) Coordinator core._pin_attempt_worktree crosses deadline during sha256 -> rejects with headless_result_overdue
+            broker_rel = coordinator.pin_material({**attempt, "native_delivery_json": json.dumps({**lease, "state": "finished", "pathsSha256": "c" * 64, "result": result})})[0]
+            (wt / broker_rel).write_text("{}", encoding="utf-8")
+            clock2 = {"t": deadline - 1.0}
+
+            def pin_hash_crossing(*a, **kw):
+                clock2["t"] = deadline + 5.0
+                return real_hash(*a, **kw)
+
+            class _RealPinStub:
+                source = "real"
+                control_role = "codex"
+                _production_mode = True
+                _shared_ledger_test = True
+                def _worktree_validate(self_s, _att):
+                    return {"staging_repo": str(repo), "branch": branch, "base": base_oid, "execution_origin": "headless_cli"}
+                def _worktree_policy(self_s, _meta, saved=True):
+                    return {}, None
+                def _attempt_receipt(self_s, *_a):
+                    return {"receipt_id": "CLM-1"}
+                def _assert_isolated_lock(self_s, _att):
+                    return None
+                def _check_exclusive_paths(self_s, *_a, **_kw):
+                    return None
+                def _protected_headless_artifact_paths(self_s, _att, _root):
+                    return set()
+                def _branch_put(self_s, task_id, role, **kw):
+                    return {"task_id": task_id, "role": role, **kw}
+                def _record(self_s, *_a, **_kw):
+                    return None
+
+            from trisession.core import digest
+            changed_sha = digest(["app.txt"])
+            pin_att = {
+                **attempt,
+                "native_delivery_json": json.dumps({**lease, "state": "finished", "pathsSha256": changed_sha, "result": result}),
+            }
+            pin_items = [
+                {"path": str(wt / broker_rel), "sha256": hashlib.sha256((wt / broker_rel).read_bytes()).hexdigest()},
+            ]
+            with patch("trisession.core.time.time", side_effect=lambda: clock2["t"]), \
+                 patch("trisession.verify_hooks.time.time", side_effect=lambda: clock2["t"]), \
+                 patch("trisession.verify_hooks.compute_worktree_content_sha256", side_effect=pin_hash_crossing):
+                with self.assertRaises(DomainError) as pin_err:
+                    Service._pin_attempt_worktree(_RealPinStub(), pin_att, pin_items)
+            self.assertEqual(pin_err.exception.code, "headless_result_overdue")
+            self.assertLessEqual(coordinator._lease_remaining_sec({"deadline": float("nan")}), 0.0)
+            self.assertLessEqual(coordinator._lease_remaining_sec({"deadline": float("inf")}), 0.0)

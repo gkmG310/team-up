@@ -104,27 +104,95 @@ _EXPLICIT_UNLOCK_DISPATCH_HINTS: tuple[str, ...] = (
     "正式比稿", "确认执行", "立即执行", "可以开始", "定稿派工",
     "解除暂不派工", "取消暂不派工",
 )
+_UNLOCK_LOCK_PHRASE_RE = re.compile(
+    r"(?:取消|解除|去掉|关闭)\s*(?:暂不派工|不派工|仅讨论|只比较|只讨论)(?:限制|锁定|锁)?"
+)
+_NEGATED_DISPATCH_RE = re.compile(
+    r"(?:还|暂|暂时|目前|现在|先|仍|仍然|切|请)?(?:不|没|别|勿|未|并非|尚不|尚未|还不|切勿|禁止|严禁|暂停|暂缓|拒绝|无需|反对|不同意|不允许|不需要)"
+    r"(?:要|能|可以|得|准|宜|适合|建议|考虑|急着|准备|打算|应该|到|继续)?\s*(?:现在|立刻|马上|直接|正式|开始|进入|发起|安排|继续)?\s*(?:进行|开始|发起|进入)?\s*(?:派工|比稿|执行|提交)"
+)
+_CLAUSE_NON_AUTH_RE = re.compile(
+    r"(?:是否|能否|能不能|可不可以|什么时候|何时|怎么|为什么|如果|假如|假设|要是|若|虽然|即便|即使|哪怕|就算|讨论一下|聊聊|评估一下|[?？]|(?:的话|吗|呢)\s*$)"
+)
+_MESSAGE_CONDITION_OR_HESITATION_RE = re.compile(
+    r"(?:如果|假如|假设|要是|虽然|即便|即使|哪怕|就算|还没定|未定|待确认|不确定|还没决定|再看看|再讨论|先聊聊|风险太大)"
+)
+_CLAUSE_NEGATION_RE = re.compile(
+    r"(?:不|没|别|勿|未|非|否|难|还不能|不能|不要|暂不|先不|并非|尚不能|尚未|还没|禁止|严禁|暂停|暂缓|拒绝|无需|反对|不同意|不允许|不需要)"
+)
+_AFFIRMATIVE_UNLOCK_RE = re.compile(
+    r"(?:(?:现在|可以|正式|立即|直接|确认|批准|同意|按此|定稿|开始|发起|进入)\s*(?:开始|发起|进入|正式)?(?:派工|比稿)(?!(?:的)?(?:分析|风险|评估|方案|成本|影响|可行性|问题|细节|情况|话))"
+    r"|(?:确认|批准|同意|立即|正式)\s*执行(?!(?:的)?(?:分析|风险|评估|方案|成本|影响|可行性|问题|细节|情况|话))"
+    r"|(?:确认|按|就按|采用|选定)\s*方案\s*[A-Za-z0-9]+[^\n。；;，,]{0,24}?(?:推进|执行|派工|比稿)(?!(?:的)?(?:分析|风险|评估|方案|成本|影响|可行性|问题|细节|情况|话)))"
+)
 _CONSTRAINT_LINE_MARKERS: tuple[str, ...] = (
     "要求", "约束", "禁止", "必须", "保留", "严禁", "不要", "不得", "不能", "仅限", "只允许",
 )
 
 
-def _is_dispatch_locked(user_turns: Sequence[str]) -> bool:
-    """Persist explicit no-dispatch / compare-only lock across follow-up turns until explicitly unlocked."""
-    locked = False
+def _transition_dispatch_lock(msg: str, locked: bool) -> bool:
+    """Apply a single user turn to the persistent compare-only/no-dispatch lock."""
+    text = msg or ""
+    cleaned_for_lock = _UNLOCK_LOCK_PHRASE_RE.sub(" ", text)
+    if any(tok in cleaned_for_lock for tok in _EXPLICIT_NO_DISPATCH_HINTS) or _NEGATED_DISPATCH_RE.search(cleaned_for_lock):
+        return True
+    if not locked:
+        return False
+    if _MESSAGE_CONDITION_OR_HESITATION_RE.search(cleaned_for_lock) or any(
+        tok in cleaned_for_lock for tok in _UNRESOLVED_DISCUSS_HINTS
+    ):
+        return True
+    for raw_clause in re.split(r"[。！!;；，,\n]+", text):
+        clause = raw_clause.strip()
+        if not clause or _CLAUSE_NON_AUTH_RE.search(clause):
+            continue
+        if _UNLOCK_LOCK_PHRASE_RE.search(clause):
+            rem = _UNLOCK_LOCK_PHRASE_RE.sub(" ", clause).strip()
+            if not rem or not _CLAUSE_NEGATION_RE.search(rem):
+                return False
+        if _AFFIRMATIVE_UNLOCK_RE.search(clause) and not _CLAUSE_NEGATION_RE.search(clause):
+            return False
+    return True
+
+
+def _is_dispatch_locked(
+    user_turns: Sequence[str],
+    *,
+    prior_locked: bool = False,
+    stateful: bool = False,
+) -> bool:
+    """Persist explicit/negated no-dispatch lock across follow-up turns until explicitly unlocked."""
+    if stateful:
+        return _transition_dispatch_lock(user_turns[-1], bool(prior_locked)) if user_turns else bool(prior_locked)
+    locked = bool(prior_locked)
     for msg in user_turns:
-        cleaned_for_lock = msg
-        for u_tok in _EXPLICIT_UNLOCK_DISPATCH_HINTS:
-            cleaned_for_lock = cleaned_for_lock.replace(u_tok, " ")
-        cleaned_for_lock = cleaned_for_lock.replace("去掉暂不派工限制", " ")
-        if any(tok in cleaned_for_lock for tok in _EXPLICIT_NO_DISPATCH_HINTS):
-            locked = True
-        elif locked and (
-            any(tok in msg for tok in _EXPLICIT_UNLOCK_DISPATCH_HINTS)
-            or bool(re.search(r"(?:确认|按|就按)\s*方案\s*[A-Za-z0-9]+.*?(?:推进|执行|派工|比稿)", msg))
-        ):
-            locked = False
+        locked = _transition_dispatch_lock(msg, locked)
     return locked
+
+
+def _extract_constraints_from_turns(
+    user_turns: Sequence[str],
+    prior_constraints: Sequence[str] = (),
+) -> list[str]:
+    """Accumulate mandatory constraints across full discussion history beyond the rolling window."""
+    out: list[str] = []
+    for raw in prior_constraints:
+        cl = sanitize_draft_text(re.sub(r"\s+", " ", str(raw or "")), max_chars=200)
+        if cl and cl not in out:
+            out.append(cl)
+    for msg in user_turns:
+        for seg in re.split(r"[\n。；;，,]+", msg):
+            cl = sanitize_draft_text(re.sub(r"\s+", " ", seg), max_chars=200)
+            if not cl:
+                continue
+            for nd in _EXPLICIT_NO_DISPATCH_HINTS:
+                cl = cl.replace(nd, " ")
+            cl = _NEGATED_DISPATCH_RE.sub(" ", cl)
+            cl = _UNLOCK_LOCK_PHRASE_RE.sub(" ", cl)
+            cl = re.sub(r"\s+", " ", cl).strip(" ，,；;且并")
+            if cl and any(k in cl for k in _CONSTRAINT_LINE_MARKERS) and cl not in out:
+                out.append(cl)
+    return out[:24]
 DEFAULT_BAKEOFF_POOL: tuple[str, ...] = (
     "dsh",
     "kimicode",
@@ -1140,7 +1208,13 @@ def _extract_pinned_spec(
     }
 
 
-def _extract_dynamic_carryforward(cleaned_messages: list[dict[str, str]], *, mode: str) -> dict[str, Any]:
+def _extract_dynamic_carryforward(
+    cleaned_messages: list[dict[str, str]],
+    *,
+    mode: str,
+    prior_constraints: Sequence[str] = (),
+    dispatch_locked: bool | None = None,
+) -> dict[str, Any]:
     """Extract mutable mid-session option selection and later constraints for tail injection."""
     user_turns = [t["content"] for t in cleaned_messages if t["role"] == "user"]
     assistant_turns = [t["content"] for t in cleaned_messages if t["role"] == "assistant"]
@@ -1160,22 +1234,15 @@ def _extract_dynamic_carryforward(cleaned_messages: list[dict[str, str]], *, mod
                     break
             if len(chosen_option) > 12:
                 break
-    constraints: list[str] = []
-    for msg in user_turns:
-        for seg in re.split(r"[\n。；;，,]+", msg):
-            cl = sanitize_draft_text(re.sub(r"\s+", " ", seg), max_chars=180)
-            if not cl:
-                continue
-            for nd in _EXPLICIT_NO_DISPATCH_HINTS:
-                cl = cl.replace(nd, " ")
-            cl = re.sub(r"\s+", " ", cl).strip(" ，,；;且并")
-            if cl and any(k in cl for k in _CONSTRAINT_LINE_MARKERS) and cl not in constraints:
-                constraints.append(cl)
-    return {
+    constraints = _extract_constraints_from_turns(user_turns, prior_constraints=prior_constraints)
+    out: dict[str, Any] = {
         "mode": mode,
         "chosenOption": chosen_option,
-        "constraints": constraints[:16],
+        "constraints": constraints,
     }
+    if dispatch_locked is not None:
+        out["dispatchLocked"] = bool(dispatch_locked)
+    return out
 
 
 def _build_discuss_cli_prompt(
@@ -1522,33 +1589,26 @@ def _synthesize_discussion_brief(
     *,
     model_conclusion: str = "",
     model_constraints: Iterable[str] | None = None,
+    prior_constraints: Sequence[str] = (),
+    prior_goal: str = "",
 ) -> tuple[str, str]:
     """Build bounded goal + chosen option definition + prior constraints across ALL turns."""
     user_turns = [t["content"] for t in cleaned_messages if t["role"] == "user"]
     assistant_turns = [t["content"] for t in cleaned_messages if t["role"] == "assistant"]
     latest_user = user_turns[-1]
 
-    substantive_goal = ""
-    for msg in user_turns:
-        first_line = sanitize_draft_text(msg.splitlines()[0], max_chars=120)
-        if first_line and not _BARELY_CONFIRMED_RE.match(first_line):
-            substantive_goal = first_line
-            break
+    substantive_goal = sanitize_draft_text(prior_goal, max_chars=120) if prior_goal else ""
+    if not substantive_goal:
+        for msg in user_turns:
+            first_line = sanitize_draft_text(msg.splitlines()[0], max_chars=120)
+            if first_line and not _BARELY_CONFIRMED_RE.match(first_line):
+                substantive_goal = first_line
+                break
     if not substantive_goal:
         substantive_goal = sanitize_draft_text(latest_user, max_chars=80)
 
-    # Carry forward ALL early mandatory constraints across every turn (from Turn 1 onward)
-    early_mandatory: list[str] = []
-    for msg in user_turns:
-        for seg in re.split(r"[\n。；;，,]+", msg):
-            cl = sanitize_draft_text(re.sub(r"\s+", " ", seg), max_chars=200)
-            if not cl:
-                continue
-            for nd in _EXPLICIT_NO_DISPATCH_HINTS:
-                cl = cl.replace(nd, " ")
-            cl = re.sub(r"\s+", " ", cl).strip(" ，,；;且并")
-            if cl and any(k in cl for k in _CONSTRAINT_LINE_MARKERS) and cl not in early_mandatory:
-                early_mandatory.append(cl)
+    # Carry forward ALL early & durable mandatory constraints across every turn
+    early_mandatory = _extract_constraints_from_turns(user_turns, prior_constraints=prior_constraints)
 
     prior_notes: list[str] = []
     for msg in user_turns[:-1]:
@@ -1581,7 +1641,7 @@ def _synthesize_discussion_brief(
 
     parts = [f"目标：{substantive_goal}"]
     if merged_constraints:
-        parts.append("硬约束：" + "；".join(merged_constraints[:16]))
+        parts.append("硬约束：" + "；".join(merged_constraints[:24]))
     if selected_def:
         parts.append(f"已选方案：{selected_def}")
     if not merged_constraints and prior_notes:
@@ -1606,6 +1666,7 @@ def discuss_with_lead(
     require_pin: bool = False,
     resume_session_id: str = "",
     resume_controller: str = "",
+    discussion_state: Mapping[str, Any] | None = None,
     deadline: float | None = None,
     timeout_sec: float = DEFAULT_DISCUSS_TIMEOUT_SEC,
     today: date | None = None,
@@ -1650,8 +1711,31 @@ def discuss_with_lead(
                 if len(baseline_roles) >= 2:
                     break
 
+    has_prior_state = isinstance(discussion_state, Mapping) and ("dispatchLocked" in discussion_state)
+    prior_locked = bool(discussion_state.get("dispatchLocked")) if isinstance(discussion_state, Mapping) else False
+    prior_constraints: list[str] = []
+    if isinstance(discussion_state, Mapping) and isinstance(discussion_state.get("constraints"), list):
+        prior_constraints = [
+            sanitize_draft_text(c, max_chars=200)
+            for c in discussion_state["constraints"]
+            if isinstance(c, str) and c.strip()
+        ][:24]
+    prior_goal = (
+        sanitize_draft_text(discussion_state.get("pinnedGoal") or "", max_chars=120)
+        if isinstance(discussion_state, Mapping)
+        else ""
+    )
+    user_turns_all = [t["content"] for t in cleaned_messages if t["role"] == "user"]
+    dispatch_locked = _is_dispatch_locked(user_turns_all, prior_locked=prior_locked, stateful=has_prior_state)
+    durable_constraints = _extract_constraints_from_turns(user_turns_all, prior_constraints=prior_constraints)
+
     pinned_spec = _extract_pinned_spec(cleaned_messages, mode=mode)
-    carryforward = _extract_dynamic_carryforward(cleaned_messages, mode=mode)
+    carryforward = _extract_dynamic_carryforward(
+        cleaned_messages,
+        mode=mode,
+        prior_constraints=durable_constraints,
+        dispatch_locked=dispatch_locked,
+    )
     prefix_sha256 = compute_prefix_sha256(LEAD_DISCUSS_STATIC_PREFIX, pinned_spec)
     context_ratio = estimate_context_ratio(cleaned_messages)
     reuse_eligible = context_ratio < SESSION_REUSE_CONTEXT_CAP
@@ -1782,9 +1866,9 @@ def discuss_with_lead(
         cleaned_messages,
         model_conclusion=raw_conclusion,
         model_constraints=raw_constraints,
+        prior_constraints=durable_constraints,
+        prior_goal=prior_goal,
     )
-
-    dispatch_locked = _is_dispatch_locked([t["content"] for t in cleaned_messages if t["role"] == "user"])
 
     if raw_resp is not None:
         reply_text = sanitize_transcript_text(raw_resp["reply"], max_chars=MAX_DISCUSS_TURN_CHARS)
@@ -1813,7 +1897,7 @@ def discuss_with_lead(
             else (mode == "bakeoff" or len(suggested_roles) >= 2)
         )
         no_dispatch_intent = dispatch_locked
-        if no_dispatch_intent and mode == "bakeoff":
+        if no_dispatch_intent:
             bakeoff_suggested = False
         ready_to_dispatch = (
             False if no_dispatch_intent else (
@@ -1837,7 +1921,7 @@ def discuss_with_lead(
         no_dispatch_intent = dispatch_locked
         unresolved = any(tok in latest_user for tok in _UNRESOLVED_DISCUSS_HINTS)
         ready_to_dispatch = False if (no_dispatch_intent or (mode == "discuss" and unresolved)) else True
-        if no_dispatch_intent and mode == "bakeoff":
+        if no_dispatch_intent:
             bakeoff_suggested = False
         if not ready_to_dispatch:
             raw_reply = (
@@ -1908,6 +1992,11 @@ def discuss_with_lead(
         "suggestedRoles": suggested_roles,
         "bakeoffSuggested": bakeoff_suggested,
         "readyToDispatch": ready_to_dispatch,
+        "discussionState": {
+            "dispatchLocked": dispatch_locked,
+            "constraints": durable_constraints,
+            "pinnedGoal": (prior_goal or inferred_title)[:120],
+        },
         "warnings": warnings,
         "bakeoffDraft": bakeoff_draft,
         "dispatchDraft": dispatch_draft,
@@ -1985,7 +2074,7 @@ def _extract_diff_evidence(proposal: Mapping[str, Any]) -> dict[str, Any]:
                     removed_lines += 1
 
     excerpt = "\n".join(excerpt_parts)[:4000]
-    has_content = bool(headings or key_points or excerpt.strip())
+    has_content = bool(headings or key_points)
     return {
         "files": paths,
         "headings": headings,
@@ -2219,27 +2308,73 @@ def synthesize_bakeoff(
     top_role = scored[0][2] if comparable and scored and scored[0][2] in eligible_roles else ""
     ready_count = sum(1 for info in proposals_clean.values() if info["returned"])
 
+    _ROLE_ALIAS_MAP = {
+        "dsh": ("dsh", "deepseek harness", "deepseek"),
+        "kimicode": ("kimicode", "kimi code", "kimi-code", "kimi_code"),
+        "opencode": ("opencode", "open code", "open-code", "open_code"),
+        "kimiwork": ("kimiwork", "kimi work", "kimi-work", "kimi_work"),
+        "antigravity": ("antigravity", "agy"),
+        "codex": ("codex",),
+    }
+    _UNRETURNED_REF_RE = re.compile(
+        r"尚未交回|未交回|待交回|未完成交回|尚未返回|还没交回|还未交回|还未返回|尚未提交|未提交|待提交|还未提交|还没提交|"
+        r"仍在推进|未返回|暂无正文|无正文|空正文|未完成|剩余成员|余下成员|"
+        r"第[3-9三四五六七八九][位个端名]|其他成员|另一[位个端名]成员|其余成员|"
+        r"\bpending\b|\bunreturned\b|not\s+(?:yet\s+)?returned",
+        re.IGNORECASE,
+    )
+    _RECOMMEND_VERB_RE = re.compile(r"建议|推荐|优先|采用|选择|优于|胜出|改为|最佳")
+
+    def _mentions_role(text: str, role: str) -> bool:
+        if not text:
+            return False
+        low = text.casefold()
+        aliases = list(_ROLE_ALIAS_MAP.get(role, (role,)))
+        if role in ("kimicode", "kimiwork"):
+            aliases.append("kimi")
+        return any(
+            bool(re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", low))
+            for alias in aliases
+        )
+
+    def _conflicts_with_winner(text: str, rec_role: str) -> bool:
+        if not text or not rec_role:
+            return False
+        for clause in re.split(r"[。！!;；，,\n]+", text):
+            c = clause.strip()
+            if not c or not _RECOMMEND_VERB_RE.search(c):
+                continue
+            for other in eligible_roles:
+                if other != rec_role and _mentions_role(c, other) and not _mentions_role(c, rec_role):
+                    return True
+            if _RECOMMEND_VERB_RE.search(c):
+                for other in eligible_roles:
+                    if other != rec_role:
+                        other_pat = "|".join(re.escape(a) for a in _ROLE_ALIAS_MAP.get(other, (other,)))
+                        if re.search(
+                            rf"(?:建议|推荐|优先(?:采用|选择|参考)?|采用|选择|改为)\s*[^。；，,\n]{{0,16}}(?<![a-z0-9])(?:{other_pat})(?![a-z0-9])",
+                            c,
+                            re.IGNORECASE,
+                        ):
+                            return True
+        return False
+
     def _mentions_ineligible(text: str) -> bool:
         if not text or not ineligible_roles:
             return False
         low = text.casefold()
-        alias_map = {
-            "dsh": ("dsh", "deepseek harness", "deepseek"),
-            "kimicode": ("kimicode", "kimi code", "kimi-code", "kimi_code"),
-            "opencode": ("opencode", "open code", "open-code", "open_code"),
-            "kimiwork": ("kimiwork", "kimi work", "kimi-work", "kimi_work"),
-            "antigravity": ("antigravity", "agy"),
-            "codex": ("codex",),
-        }
         any_kimi_eligible = bool(eligible_roles & {"kimicode", "kimiwork"})
         for r in ineligible_roles:
-            aliases = list(alias_map.get(r, (r,)))
+            aliases = list(_ROLE_ALIAS_MAP.get(r, (r,)))
             if r in ("kimicode", "kimiwork") and not any_kimi_eligible:
                 aliases.append("kimi")
             for alias in aliases:
                 if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", low):
                     return True
         return False
+
+    def _mentions_unreturned_reference(text: str) -> bool:
+        return bool(text and _UNRETURNED_REF_RE.search(text))
 
     def _clean_text_out(val: object, limit: int = 1200) -> str:
         if not isinstance(val, str):
@@ -2265,25 +2400,73 @@ def synthesize_bakeoff(
             f"已交回：{ready_count}/{len(proposals_clean)}，可读提案：{ready_with_content}/{len(proposals_clean)}）。"
         )
         if pending_list:
-            base_msg += f" 待交回/无正文成员：{pending_list}（暂不参与方案评价）。"
+            base_msg += f" 待交回/无正文成员：{pending_list}（仅状态记录，不参与方案评价）。"
         return base_msg
+
+    def _verified_comparable_summary(rec_role: str) -> str:
+        ready_items: list[str] = []
+        for r in sorted(eligible_roles):
+            inf = proposals_clean[r]
+            hd = " / ".join(inf["headings"][:2]) if inf["headings"] else ", ".join(inf["files"])
+            ready_items.append(f"{r}（+{inf['addedLines']}/-{inf['removedLines']} 行：{hd}）")
+        base_msg = (
+            f"已完成任务 {task_ref} 的只读比稿进展汇总（已核验合格方案：{'；'.join(ready_items)}"
+            + (f"；建议优先参考 {rec_role}" if rec_role in eligible_roles else "")
+            + "）。"
+        )
+        if ineligible_roles:
+            pending_list = ", ".join(f"{r}({proposals_clean[r]['state'] or 'pending'})" for r in ineligible_roles)
+            base_msg += f" 待交回/无正文成员：{pending_list}（仅状态记录，不参与方案评价与推荐）。"
+        return base_msg
+
+    def _verified_recommendation(rec_role: str) -> str:
+        if not rec_role or rec_role not in eligible_roles:
+            return "请结合已核验的合格方案对比结果人工拍板。"
+        rec_info = proposals_clean[rec_role]
+        rec_files = ", ".join(rec_info["files"]) if rec_info["files"] else rec_role
+        return (
+            f"基于已核验的合格提案（{', '.join(sorted(eligible_roles))}），"
+            f"建议优先参考 {rec_role} 的方案（{rec_files}）并人工拍板。"
+        )
 
     if raw_syn is not None:
         if comparable:
             raw_rec_role = raw_syn.get("recommendedRole")
             rec_cand = raw_rec_role.strip().lower() if isinstance(raw_rec_role, str) else ""
-            role_overridden = bool(rec_cand and rec_cand not in eligible_roles)
+            role_overridden = rec_cand not in eligible_roles
             recommended_role = rec_cand if rec_cand in eligible_roles else top_role
-            raw_rec = raw_syn.get("recommendation")
-            rec_clean = _clean_text_out(raw_rec, 1200)
-            fallback_rec = f"建议优先参考 {recommended_role} 的方案并人工拍板。" if recommended_role else "请结合各端对比结果人工拍板。"
-            recommendation_text = (
-                rec_clean
-                if (rec_clean and not role_overridden and not _mentions_ineligible(rec_clean))
-                else fallback_rec
-            )
-            cand_summary = _clean_text_out(raw_syn["summary"], 2400)
-            summary_text = _status_only_summary() if (not cand_summary or _mentions_ineligible(cand_summary)) else cand_summary
+            fallback_rec = _verified_recommendation(recommended_role)
+            fallback_sum = _verified_comparable_summary(recommended_role)
+            if ineligible_roles or role_overridden:
+                # SECURITY / BLOCKER 3: When any member is unreturned/contentless or recommendedRole was
+                # missing/ineligible, ground summary & recommendation strictly in verified eligible proposals.
+                recommendation_text = fallback_rec
+                summary_text = fallback_sum
+            else:
+                raw_rec = raw_syn.get("recommendation")
+                rec_clean = _clean_text_out(raw_rec, 1200)
+                recommendation_text = (
+                    rec_clean
+                    if (
+                        rec_clean
+                        and not _mentions_ineligible(rec_clean)
+                        and not _mentions_unreturned_reference(rec_clean)
+                        and not _conflicts_with_winner(rec_clean, recommended_role)
+                        and (not recommended_role or _mentions_role(rec_clean, recommended_role))
+                    )
+                    else fallback_rec
+                )
+                cand_summary = _clean_text_out(raw_syn["summary"], 2400)
+                summary_text = (
+                    fallback_sum
+                    if (
+                        not cand_summary
+                        or _mentions_ineligible(cand_summary)
+                        or _mentions_unreturned_reference(cand_summary)
+                        or _conflicts_with_winner(cand_summary, recommended_role)
+                    )
+                    else cand_summary
+                )
         else:
             recommended_role = ""
             summary_text = _status_only_summary()
@@ -2325,8 +2508,16 @@ def synthesize_bakeoff(
                     "files": list(proposals_clean[r]["files"]),
                     "headings": list(proposals_clean[r]["headings"]),
                     "keyPoints": list(proposals_clean[r]["keyPoints"]),
-                    "strengths": [s for s in _clean_list_out(row.get("strengths"), [], limit=240, max_items=6) if not _mentions_ineligible(s)],
-                    "risks": [rk for rk in _clean_list_out(row.get("risks"), [], limit=240, max_items=6) if not _mentions_ineligible(rk)],
+                    "strengths": [
+                        s
+                        for s in _clean_list_out(row.get("strengths"), [], limit=240, max_items=6)
+                        if not _mentions_ineligible(s) and not _mentions_unreturned_reference(s)
+                    ],
+                    "risks": [
+                        rk
+                        for rk in _clean_list_out(row.get("risks"), [], limit=240, max_items=6)
+                        if not _mentions_ineligible(rk) and not _mentions_unreturned_reference(rk)
+                    ],
                 }
             comparison_rows = [
                 comp_by_role.get(r) or next(item for item in fallback_rows if item["role"] == r)

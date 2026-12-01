@@ -941,6 +941,87 @@ class LeadRouterTests(unittest.TestCase):
             if m == "bakeoff":
                 self.assertFalse(locked_res["bakeoffSuggested"])
 
+        # Negated dispatch phrases & non-authoritative questions NEVER unlock
+        for blocked_followup in (
+            "还不能开始派工",
+            "禁止现在开始派工",
+            "如果方案 A 性能达标，现在开始派工",
+            "虽然可以开始派工，但还是再看看",
+            "确认方案 A 的执行风险",
+            "暂不建议现在派工",
+            "什么时候可以开始派工？",
+            "先聊聊派工方案",
+            "如果以后可以派工的话再说",
+        ):
+            for m in ("discuss", "bakeoff"):
+                still_locked = discuss_with_lead(
+                    [
+                        *followup_turns,
+                        {"role": "assistant", "content": "方案 A 维护成本更低。"},
+                        {"role": "user", "content": blocked_followup},
+                    ],
+                    mode=m,
+                    local_discusser=lambda _p, _c: {
+                        "reply": "好的。",
+                        "title": "锁定校验",
+                        "suggestedRoles": ["dsh", "opencode"],
+                        "bakeoffSuggested": True,
+                        "readyToDispatch": True,
+                    },
+                )
+                self.assertFalse(still_locked["readyToDispatch"], msg=f"{blocked_followup!r} unlocked {m}!")
+                self.assertIsNone(still_locked["dispatchDraft"])
+                self.assertIsNone(still_locked["bakeoffDraft"])
+                self.assertTrue(still_locked["discussionState"]["dispatchLocked"])
+
+        # Stateful discussion_state preserves Turn-6 lock & constraint even outside window, unlocks only on authorization,
+        # and stays unlocked on later ordinary turns despite Turn-1 still being anchored in the context window.
+        state_locked = discuss_with_lead(
+            [
+                {"role": "user", "content": "比较方案 A 和 B，暂不派工"},
+                {"role": "assistant", "content": "已分析。"},
+                {"role": "user", "content": "继续补充性能对比"},
+            ],
+            mode="discuss",
+            discussion_state={
+                "dispatchLocked": True,
+                "constraints": ["保留只读离线归档"],
+                "pinnedGoal": "架构方案评估",
+            },
+            enable_local_cli=False,
+        )
+        self.assertFalse(state_locked["readyToDispatch"])
+        self.assertIn("保留只读离线归档", state_locked["reply"])
+        self.assertTrue(state_locked["discussionState"]["dispatchLocked"])
+
+        state_unlocked = discuss_with_lead(
+            [
+                {"role": "user", "content": "比较方案 A 和 B，暂不派工"},
+                {"role": "assistant", "content": "已分析。"},
+                {"role": "user", "content": "现在确认按方案 B 推进，可以开始派工"},
+            ],
+            mode="discuss",
+            discussion_state=state_locked["discussionState"],
+            enable_local_cli=False,
+        )
+        self.assertTrue(state_unlocked["readyToDispatch"])
+        self.assertFalse(state_unlocked["discussionState"]["dispatchLocked"])
+        self.assertIn("保留只读离线归档", state_unlocked["dispatchDraft"]["scope"])
+
+        state_after_unlock = discuss_with_lead(
+            [
+                {"role": "user", "content": "比较方案 A 和 B，暂不派工"},
+                {"role": "assistant", "content": "已准备派工。"},
+                {"role": "user", "content": "补充一句普通说明"},
+            ],
+            mode="discuss",
+            discussion_state=state_unlocked["discussionState"],
+            enable_local_cli=False,
+        )
+        self.assertTrue(state_after_unlock["readyToDispatch"])
+        self.assertFalse(state_after_unlock["discussionState"]["dispatchLocked"])
+        self.assertIn("保留只读离线归档", state_after_unlock["dispatchDraft"]["scope"])
+
         unlocked_res = discuss_with_lead(
             [
                 *followup_turns,
@@ -993,6 +1074,71 @@ class LeadRouterTests(unittest.TestCase):
         self.assertEqual(dsh_row["strengths"], ["已交回"])
         self.assertNotIn("推荐待交回", syn_comp["summary"])
         self.assertNotIn("kimi", syn_comp["recommendation"].lower())
+
+        # Indirect unreturned member prose, missing recommendedRole, or whitespace contentText -> strictly grounded
+        syn_indirect = synthesize_bakeoff(
+            {"task": {"id": "TASK-55667788", "title": "间接指代过滤"}},
+            proposals_partial,
+            local_synthesizer=lambda _p, _c: {
+                "summary": "dsh 与 opencode 已交回，但建议优先采用尚未交回成员的方案。",
+                "recommendation": "建议优先采用尚未交回成员的方案，暂缓定稿。",
+                "recommendedRole": "dsh",
+            },
+        )
+        self.assertEqual(syn_indirect["recommendedRole"], "dsh")
+        self.assertNotIn("尚未交回成员的方案", syn_indirect["summary"])
+        self.assertNotIn("尚未交回成员的方案", syn_indirect["recommendation"])
+        self.assertIn("dsh", syn_indirect["recommendation"])
+
+        syn_missing_role = synthesize_bakeoff(
+            {"task": {"id": "TASK-55667788", "title": "缺失结构化推荐"}},
+            proposals_partial,
+            local_synthesizer=lambda _p, _c: {
+                "summary": "建议优先采用第三位成员的新架构。",
+                "recommendation": "建议优先采用尚未交回者的实现。",
+                "recommendedRole": "",
+            },
+        )
+        self.assertIn(syn_missing_role["recommendedRole"], ("dsh", "opencode"))
+        self.assertNotIn("第三位成员", syn_missing_role["summary"])
+        self.assertNotIn("尚未交回", syn_missing_role["recommendation"])
+
+        syn_whitespace = synthesize_bakeoff(
+            {"task": {"id": "TASK-55667788", "title": "空正文隔离"}},
+            {
+                **{k: proposals_partial[k] for k in ("dsh", "opencode")},
+                "kimicode": {
+                    "state": "handed-back",
+                    "returned": True,
+                    "receipts": [{"kind": "returned"}],
+                    "files": [{"path": "docs/proposals/bakeoff-11223344-kimicode.md", "contentText": "   \n\t  "}],
+                },
+            },
+            local_synthesizer=lambda _p, _c: {
+                "summary": "建议采用刚刚交回的 kimicode 空方案",
+                "recommendation": "推荐 kimicode",
+                "recommendedRole": "kimicode",
+            },
+        )
+        self.assertIn(syn_whitespace["recommendedRole"], ("dsh", "opencode"))
+        self.assertNotIn("kimicode", syn_whitespace["recommendation"])
+        ws_kc = next(r for r in syn_whitespace["comparison"] if r["role"] == "kimicode")
+        self.assertEqual(ws_kc["strengths"], [])
+
+        # Contradictory prose recommending another eligible role MUST be replaced to match recommendedRole
+        syn_conflict = synthesize_bakeoff(
+            {"task": {"id": "TASK-55667788", "title": "冲突文案过滤"}},
+            {k: proposals_partial[k] for k in ("dsh", "opencode")},
+            local_synthesizer=lambda _p, _c: {
+                "summary": "推荐选择 opencode 方案",
+                "recommendation": "dsh 风险较大，建议优先采用 opencode 方案。",
+                "recommendedRole": "dsh",
+            },
+        )
+        self.assertEqual(syn_conflict["recommendedRole"], "dsh")
+        self.assertNotIn("优先采用 opencode", syn_conflict["recommendation"])
+        self.assertIn("dsh", syn_conflict["recommendation"])
+        self.assertNotIn("推荐选择 opencode", syn_conflict["summary"])
 
         # Raw codex CLI JSON MUST NOT capture spoofed session_id/conversation_id
         from trisession.lead_router import _run_local_lead_cli

@@ -556,15 +556,42 @@ class TelemetryHttpApiTests(unittest.TestCase):
         usage_telemetry.record_event(
             conn, category="draft", action="propose", task_id="TASK-SHARED", entity_id="req-unlinked", role="codex", outcome="ok",
         )
+        # Approve & complete ONLY disc-1 with 2 worker branches returned
+        usage_telemetry.record_event(
+            conn, category="draft", action="committed", task_id="TASK-SHARED", entity_id="TASK-SHARED", role="codex", outcome="ok",
+            meta={"discussionId": "disc-1"},
+        )
+        for wr in ("dsh", "kimicode"):
+            usage_telemetry.record_event(
+                conn, category="ops", action="worker_handback", task_id="TASK-SHARED", entity_id=f"TASK-SHARED:{wr}", role=wr, outcome="ok",
+                meta={"discussionId": "disc-1"},
+            )
         full_sum = usage_telemetry.analyze_breakpoints(conn, window_hours=24)
         s = full_sum["kpis"]
         self.assertEqual(s["discussCount"], 2)
         self.assertEqual(s["draftProposeCount"], 3)
         self.assertEqual(s["convertedDiscussCount"], 1)
         self.assertAlmostEqual(s["dispatchConversionRate"], 0.5, places=4)
-        self.assertIn("（1/2 独立会话）", usage_telemetry.render_breakpoint_report_md(full_sum))
+        self.assertEqual(s["handbackBranchCount"], 2)
+        funnel_by_key = {row["key"]: row for row in full_sum["funnel"]}
+        # Same scenario: main KPI is 50%, funnel MUST report 50% (NOT 100%) alongside raw counts!
+        self.assertEqual(funnel_by_key["draft_proposed"]["count"], 1)
+        self.assertEqual(funnel_by_key["draft_proposed"]["rawCount"], 3)
+        self.assertEqual(funnel_by_key["draft_proposed"]["pct"], 50)
+        self.assertEqual(funnel_by_key["approval_committed"]["count"], 1)
+        self.assertEqual(funnel_by_key["approval_committed"]["rawCount"], 1)
+        self.assertEqual(funnel_by_key["approval_committed"]["pct"], 50)
+        self.assertEqual(funnel_by_key["handback_returned"]["count"], 1)
+        self.assertEqual(funnel_by_key["handback_returned"]["rawCount"], 2)
+        self.assertEqual(funnel_by_key["handback_returned"]["pct"], 50)
+        md_report = usage_telemetry.render_breakpoint_report_md(full_sum)
+        self.assertIn("（1/2 独立会话）", md_report)
+        self.assertIn("| 50% | 3 请求 |", md_report)
+        self.assertIn("| 50% | 2 分支 |", md_report)
 
-        # 2. Upgrading a legacy telemetry_events table without `source` labels old rows `legacy_unknown`
+        # 2. Upgrading a legacy telemetry_events table without `source` labels old rows `legacy_unknown`,
+        # AND kimi_board verify state recovery ignores legacy_unknown so the FIRST real protected snapshot
+        # with hooks="passed" IS recorded!
         legacy_conn = sqlite3.connect(":memory:")
         self.addCleanup(legacy_conn.close)
         legacy_conn.execute(
@@ -598,6 +625,69 @@ class TelemetryHttpApiTests(unittest.TestCase):
         self.assertEqual(leg_sum["legacyUnknownEventCount"], 1)
         self.assertEqual(leg_sum["totalEvents"], 0)
         self.assertIsNone(leg_sum["verifyPassRate"])
+
+        # Real file-backed legacy DB with verify/worker_handback ok row -> migrated to legacy_unknown ->
+        # first protected snapshot with hooks="passed" MUST yield verifyTotalCount==1, verifyPassedCount==1
+        window = load_window()
+        with tempfile.TemporaryDirectory() as leg_dir:
+            leg_db = Path(leg_dir) / "legacy-wb.sqlite3"
+            lc = sqlite3.connect(str(leg_db))
+            lc.execute(
+                """
+                CREATE TABLE telemetry_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_ms INTEGER NOT NULL,
+                    session_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    reason_code TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    meta_json TEXT NOT NULL
+                )
+                """
+            )
+            lc.execute(
+                "INSERT INTO telemetry_events VALUES (NULL,?,'s1','proj-default','TASK-LEG1','verify','worker_handback','dsh','auto','ok','',0,'{}')",
+                (now_ms - 5000,),
+            )
+            lc.commit()
+            lc.close()
+
+            leg_snap = {
+                "contractVersion": "2.2.0",
+                "projectId": "proj-default",
+                "task": {"id": "TASK-LEG1", "title": "Legacy Verify Test"},
+                "agents": [{"id": "dsh", "assignment": {"currentAttemptId": "a1"}, "activity": {"state": "handed-back"}}],
+                "stardust": {"sessions": {"dsh": {"hooks": "passed"}}},
+            }
+            leg_state = window.WindowState("", "tok", "", 0, snapshot_reader=lambda: leg_snap)
+            leg_stop = threading.Event()
+            self.addCleanup(leg_stop.set)
+            leg_handler = window.make_handler(
+                leg_state, False, shared=True,
+                draft_call=Mock(return_value={"ok": True, "requestId": "start-" + ("c" * 32), "state": "pending"}),
+                workbench_db_path=leg_db, stop_event=leg_stop,
+            )
+            leg_srv = window.ThreadingHTTPServer(("127.0.0.1", 0), leg_handler)
+            leg_th = threading.Thread(target=leg_srv.serve_forever, daemon=True)
+            leg_th.start()
+            self.addCleanup(leg_th.join, 3)
+            self.addCleanup(leg_srv.server_close)
+            self.addCleanup(leg_srv.shutdown)
+            leg_orig = f"http://127.0.0.1:{leg_srv.server_port}"
+            self.assertEqual(self._req(leg_srv.server_port, "GET", "/api/events", origin=leg_orig)[0], 200)
+            st_l, body_l = self._req(leg_srv.server_port, "GET", "/api/telemetry/summary?window_hours=24", origin=leg_orig)
+            self.assertEqual(st_l, 200)
+            k_l = body_l["summary"]["kpis"]
+            self.assertEqual(k_l["legacyUnknownEventCount"], 1)
+            self.assertEqual(k_l["verifyTotalCount"], 1)
+            self.assertEqual(k_l["verifyPassedCount"], 1)
+            self.assertAlmostEqual(k_l["verifyPassRate"], 1.0, places=4)
 
         # 3. HTTP: committed internal T-... task ID + snapshot TASK-... public ref align cleanly to approvalCommittedCount == 1
         internal_tid = "T-20261201-123456-abcdef"
@@ -637,6 +727,77 @@ class TelemetryHttpApiTests(unittest.TestCase):
             st_s, s_body = self._req(srv.server_port, "GET", "/api/telemetry/summary?window_hours=24", origin=orig)
             self.assertEqual(st_s, 200)
             self.assertEqual(s_body["summary"]["kpis"]["approvalCommittedCount"], 1)
+
+        # 4. Pending propose -> snapshot projects committed first -> status commits internal T-... -> backfill links discussionId cleanly
+        with tempfile.TemporaryDirectory() as bf_dir:
+            bf_db = Path(bf_dir) / "backfill.sqlite3"
+            bf_tid = "T-20261201-235959-112233"
+            bf_pub = _public_ref("TASK", bf_tid)
+            bf_req = "start-" + ("d" * 32)
+            snap_box = {"snap": {
+                "contractVersion": "2.2.0",
+                "projectId": "proj-default",
+                "task": {"id": "no-task", "title": ""},
+                "agents": [],
+            }}
+            bf_state = window.WindowState("", "tok", "", 0, snapshot_reader=lambda: snap_box["snap"])
+            bf_stop = threading.Event()
+            self.addCleanup(bf_stop.set)
+            call_box = {"state": "pending"}
+
+            def _bf_draft_call(op, **_kw):
+                if op in ("propose_task", "propose_task_draft"):
+                    return {"ok": True, "requestId": bf_req, "state": "pending"}
+                return {"ok": True, "requestId": bf_req, "state": "committed", "taskId": bf_tid} if call_box["state"] == "committed" else {"ok": True, "requestId": bf_req, "state": "pending"}
+
+            bf_handler = window.make_handler(
+                bf_state, False, shared=True,
+                draft_call=_bf_draft_call, workbench_db_path=bf_db, stop_event=bf_stop,
+            )
+            bf_srv = window.ThreadingHTTPServer(("127.0.0.1", 0), bf_handler)
+            bf_th = threading.Thread(target=bf_srv.serve_forever, daemon=True)
+            bf_th.start()
+            self.addCleanup(bf_th.join, 3)
+            self.addCleanup(bf_srv.server_close)
+            self.addCleanup(bf_srv.shutdown)
+            bf_orig = f"http://127.0.0.1:{bf_srv.server_port}"
+
+            # Step A: Discuss creates disc-bf1
+            self.assertEqual(
+                self._req(bf_srv.server_port, "POST", "/api/lead/discuss", origin=bf_orig,
+                          body={"messages": [{"role": "user", "content": "方案讨论"}], "discussion_id": "disc-bf1"})[0],
+                200,
+            )
+            # Step B: Draft propose returns pending with no taskId yet
+            conn_p = HTTPConnection("127.0.0.1", bf_srv.server_port, timeout=5)
+            conn_p.request(
+                "POST", "/api/drafts/propose",
+                body=json.dumps({"request_id": bf_req, "title": "Backfill", "scope": "scope", "plan": {"dsh": "a"}}),
+                headers={"Origin": bf_orig, "Content-Type": "application/json", "X-TeamUp-Discussion-Id": "disc-bf1"},
+            )
+            resp_p = conn_p.getresponse()
+            resp_p.read()
+            conn_p.close()
+            self.assertEqual(resp_p.status, 202)
+            # Step C: High IL approves; snapshot polls committed task BEFORE /api/drafts/status
+            snap_box["snap"] = {
+                "contractVersion": "2.2.0",
+                "projectId": "proj-default",
+                "task": {"id": bf_pub, "title": "Backfill"},
+                "agents": [{"id": "dsh", "activity": {"state": "executing"}}],
+            }
+            self.assertEqual(self._req(bf_srv.server_port, "GET", "/api/events", origin=bf_orig)[0], 200)
+            # Step D: /api/drafts/status sees committed internal taskId and backfills discussionId link
+            call_box["state"] = "committed"
+            self.assertEqual(self._req(bf_srv.server_port, "GET", f"/api/drafts/status?request_id={bf_req}", origin=bf_orig)[0], 200)
+            st_bf, body_bf = self._req(bf_srv.server_port, "GET", "/api/telemetry/summary?window_hours=24", origin=bf_orig)
+            self.assertEqual(st_bf, 200)
+            k_bf = body_bf["summary"]["kpis"]
+            f_bf = {row["key"]: row for row in body_bf["summary"]["funnel"]}
+            self.assertEqual(k_bf["approvalCommittedCount"], 1)
+            self.assertEqual(f_bf["draft_proposed"]["count"], 1)
+            self.assertEqual(f_bf["approval_committed"]["count"], 1)
+            self.assertEqual(f_bf["approval_committed"]["pct"], 100)
 
 
 if __name__ == "__main__":

@@ -340,6 +340,47 @@ def record_event(
     return int(cur.lastrowid or 0)
 
 
+def backfill_task_discussion_link(
+    conn: sqlite3.Connection,
+    *,
+    request_id: str = "",
+    task_id: str = "",
+    discussion_id: str = "",
+) -> None:
+    """Attach canonical task_id / discussionId across pending propose and snapshot-first committed rows."""
+    req = str(request_id or "").strip()
+    tid = str(task_id or "").strip()
+    disc = str(discussion_id or "").strip()
+    if not (tid or disc):
+        return
+    if req and tid:
+        conn.execute(
+            "UPDATE telemetry_events SET task_id=? "
+            "WHERE category='draft' AND action='propose' AND source='protected_backend' "
+            "AND entity_id=? AND task_id=''",
+            (tid, req),
+        )
+    if tid and disc:
+        rows = conn.execute(
+            "SELECT id, meta_json FROM telemetry_events "
+            "WHERE category='draft' AND action='committed' AND source='protected_backend' AND task_id=?",
+            (tid,),
+        ).fetchall()
+        for rid, raw_meta in rows:
+            try:
+                m = json.loads(raw_meta) if raw_meta else {}
+                if not isinstance(m, dict):
+                    m = {}
+            except ValueError:
+                m = {}
+            if not m.get("discussionId"):
+                m["discussionId"] = disc
+                conn.execute(
+                    "UPDATE telemetry_events SET meta_json=? WHERE id=?",
+                    (json.dumps(m, ensure_ascii=False, separators=(",", ":")), rid),
+                )
+
+
 def record_snapshot(
     conn: sqlite3.Connection,
     snapshot: dict[str, Any],
@@ -470,9 +511,13 @@ def analyze_breakpoints(
     draft_propose_entities: set[str] = set()
     draft_propose_links: list[tuple[str, str, str]] = []
     approval_committed_entities: set[str] = set()
+    approval_committed_links: list[tuple[str, str, str]] = []
     handback_branch_entities: set[str] = set()
+    handback_branch_links: list[tuple[str, str, str]] = []
     completed_task_entities: set[str] = set()
+    completed_task_links: list[tuple[str, str, str]] = []
     bakeoff_or_review_count = 0
+    bakeoff_review_links: list[tuple[str, str, str]] = []
 
     lead_latencies: list[int] = []
     lead_timeouts = 0
@@ -555,17 +600,27 @@ def analyze_breakpoints(
                 draft_propose_links.append((p_ent, task_id, raw_disc_ref))
         elif category == "draft" and action == "committed":
             if outcome == "ok":
-                approval_committed_entities.add(ent_tok or f"task:{row_idx}")
+                c_ent = ent_tok or f"task:{row_idx}"
+                approval_committed_entities.add(c_ent)
+                raw_disc_ref = str(meta.get("discussionId") or "").strip()
+                approval_committed_links.append((c_ent, task_id, raw_disc_ref))
         elif category in ("ops", "session") and action == "worker_handback":
             if outcome == "ok":
                 b_key = ent_tok or (f"{task_id}:{role}" if (task_id or role) else f"hb:{row_idx}")
                 handback_branch_entities.add(b_key)
+                raw_disc_ref = str(meta.get("discussionId") or "").strip()
+                handback_branch_links.append((b_key, task_id, raw_disc_ref))
         elif category == "ops" and action == "task_completed":
             if outcome == "ok":
-                completed_task_entities.add(ent_tok or task_id or f"done:{row_idx}")
+                ct_key = ent_tok or task_id or f"done:{row_idx}"
+                completed_task_entities.add(ct_key)
+                raw_disc_ref = str(meta.get("discussionId") or "").strip()
+                completed_task_links.append((ct_key, task_id, raw_disc_ref))
         elif category in ("bakeoff", "review") and action in ("summary", "run"):
             if outcome == "ok":
                 bakeoff_or_review_count += 1
+                raw_disc_ref = str(meta.get("discussionId") or "").strip()
+                bakeoff_review_links.append((ent_tok or f"rev:{row_idx}", task_id, raw_disc_ref))
 
         if category == "verify" or reason_code in ("verify_hook_failed", "verify_hook_timeout", "verify_hook_config_invalid"):
             if outcome == "ok":
@@ -635,6 +690,22 @@ def analyze_breakpoints(
             converted_discuss_entities.add(only_disc)
     converted_discuss_count = len(converted_discuss_entities)
 
+    task_to_disc: dict[str, set[str]] = {}
+    for _ent, _tid, _edisc in (*draft_propose_links, *approval_committed_links):
+        if _edisc and _edisc in discuss_entities and _tid:
+            task_to_disc.setdefault(_tid, set()).add(_edisc)
+
+    def _resolve_disc(ent: str, tid: str, explicit_disc: str) -> str | None:
+        if explicit_disc and explicit_disc in discuss_entities:
+            return explicit_disc
+        if ent and ent in discuss_entities:
+            return ent
+        if tid and len(task_to_disc.get(tid, ())) == 1:
+            return next(iter(task_to_disc[tid]))
+        if tid and len(discuss_by_task.get(tid, ())) == 1:
+            return next(iter(discuss_by_task[tid]))
+        return None
+
     dispatch_conversion = round(min(1.0, converted_discuss_count / discuss_count), 4) if discuss_count > 0 else None
     task_denom = approval_committed_count or draft_propose_count
     handback_completion = round(min(1.0, completed_task_count / task_denom), 4) if task_denom > 0 else None
@@ -669,45 +740,113 @@ def analyze_breakpoints(
         "leadTimeoutCount": lead_timeouts,
     }
 
-    base_funnel = max(1, discuss_count or draft_propose_count or approval_committed_count or 1)
-    funnel = [
-        {
-            "key": "discuss_started",
-            "label": "方案讨论（会话）",
-            "count": discuss_count,
-            "pct": 100 if discuss_count > 0 else 0,
-        },
-        {
-            "key": "draft_proposed",
-            "label": "提交草案（请求）",
-            "count": draft_propose_count,
-            "pct": round(min(100, (draft_propose_count / base_funnel) * 100)),
-        },
-        {
-            "key": "approval_committed",
-            "label": "High IL 批准（任务）",
-            "count": approval_committed_count,
-            "pct": round(min(100, (approval_committed_count / base_funnel) * 100)),
-        },
-        {
-            "key": "handback_returned",
-            "label": "成员分支交回",
-            "count": handback_branch_count,
-            "pct": round(min(100, (handback_branch_count / base_funnel) * 100)),
-        },
-        {
-            "key": "task_completed",
-            "label": "整单完成",
-            "count": completed_task_count,
-            "pct": round(min(100, (completed_task_count / base_funnel) * 100)),
-        },
-        {
-            "key": "bakeoff_or_review_done",
-            "label": "比稿/审查汇总",
-            "count": bakeoff_or_review_count,
-            "pct": round(min(100, (bakeoff_or_review_count / base_funnel) * 100)),
-        },
-    ]
+    if discuss_count > 0:
+        approved_disc = {d for e, t, ed in approval_committed_links if (d := _resolve_disc(e, t, ed))}
+        handback_disc = {d for e, t, ed in handback_branch_links if (d := _resolve_disc(e, t, ed))}
+        completed_disc = {d for e, t, ed in completed_task_links if (d := _resolve_disc(e, t, ed))}
+        bakeoff_disc = {d for e, t, ed in bakeoff_review_links if (d := _resolve_disc(e, t, ed))}
+        funnel = [
+            {
+                "key": "discuss_started",
+                "label": "方案讨论（会话）",
+                "count": discuss_count,
+                "rawCount": discuss_turns,
+                "rawUnit": "轮",
+                "pct": 100,
+            },
+            {
+                "key": "draft_proposed",
+                "label": "提交草案（会话）",
+                "count": converted_discuss_count,
+                "rawCount": draft_propose_count,
+                "rawUnit": "请求",
+                "pct": round(min(100, (converted_discuss_count / discuss_count) * 100)),
+            },
+            {
+                "key": "approval_committed",
+                "label": "High IL 批准（会话）",
+                "count": len(approved_disc),
+                "rawCount": approval_committed_count,
+                "rawUnit": "任务",
+                "pct": round(min(100, (len(approved_disc) / discuss_count) * 100)),
+            },
+            {
+                "key": "handback_returned",
+                "label": "成员分支交回（会话）",
+                "count": len(handback_disc),
+                "rawCount": handback_branch_count,
+                "rawUnit": "分支",
+                "pct": round(min(100, (len(handback_disc) / discuss_count) * 100)),
+            },
+            {
+                "key": "task_completed",
+                "label": "整单完成（会话）",
+                "count": len(completed_disc),
+                "rawCount": completed_task_count,
+                "rawUnit": "单",
+                "pct": round(min(100, (len(completed_disc) / discuss_count) * 100)),
+            },
+            {
+                "key": "bakeoff_or_review_done",
+                "label": "比稿/审查汇总（会话）",
+                "count": len(bakeoff_disc),
+                "rawCount": bakeoff_or_review_count,
+                "rawUnit": "次",
+                "pct": round(min(100, (len(bakeoff_disc) / discuss_count) * 100)),
+            },
+        ]
+    else:
+        base_direct = max(1, draft_propose_count or approval_committed_count or 1)
+        funnel = [
+            {
+                "key": "discuss_started",
+                "label": "方案讨论（会话）",
+                "count": 0,
+                "rawCount": discuss_turns,
+                "rawUnit": "轮",
+                "pct": 0,
+            },
+            {
+                "key": "draft_proposed",
+                "label": "提交草案（请求）",
+                "count": draft_propose_count,
+                "rawCount": draft_propose_count,
+                "rawUnit": "请求",
+                "pct": round(min(100, (draft_propose_count / base_direct) * 100)),
+            },
+            {
+                "key": "approval_committed",
+                "label": "High IL 批准（任务）",
+                "count": approval_committed_count,
+                "rawCount": approval_committed_count,
+                "rawUnit": "任务",
+                "pct": round(min(100, (approval_committed_count / base_direct) * 100)),
+            },
+            {
+                "key": "handback_returned",
+                "label": "成员分支交回",
+                "count": handback_branch_count,
+                "rawCount": handback_branch_count,
+                "rawUnit": "分支",
+                "pct": round(min(100, (handback_branch_count / base_direct) * 100)),
+            },
+            {
+                "key": "task_completed",
+                "label": "整单完成",
+                "count": completed_task_count,
+                "rawCount": completed_task_count,
+                "rawUnit": "单",
+                "pct": round(min(100, (completed_task_count / base_direct) * 100)),
+            },
+            {
+                "key": "bakeoff_or_review_done",
+                "label": "比稿/审查汇总",
+                "count": bakeoff_or_review_count,
+                "rawCount": bakeoff_or_review_count,
+                "rawUnit": "次",
+                "pct": round(min(100, (bakeoff_or_review_count / base_direct) * 100)),
+            },
+        ]
 
     breakpoints: list[dict[str, str]] = []
     if discuss_count >= 3 and dispatch_conversion is not None and dispatch_conversion < 0.45:
@@ -814,11 +953,14 @@ def render_breakpoint_report_md(summary: dict[str, Any]) -> str:
         "",
         "## 协作漏斗",
         "",
-        "| 阶段 | 次数 | 占比 |",
-        "| --- | ---: | ---: |",
+        "| 阶段 | 关联会话 | 占比 | 原始请求/分支 |",
+        "| --- | ---: | ---: | ---: |",
     ]
     for stage in summary.get("funnel") or []:
-        lines.append(f"| {stage.get('label', stage.get('key'))} | {stage.get('count', 0)} | {stage.get('pct', 0)}% |")
+        raw_str = f"{stage.get('rawCount', stage.get('count', 0))} {stage.get('rawUnit', '')}".strip()
+        lines.append(
+            f"| {stage.get('label', stage.get('key'))} | {stage.get('count', 0)} | {stage.get('pct', 0)}% | {raw_str} |"
+        )
 
     lines.extend(["", "## 识别出的产品断点", ""])
     bps = summary.get("breakpoints") or []
