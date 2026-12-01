@@ -193,6 +193,50 @@ def _extract_constraints_from_turns(
             if cl and any(k in cl for k in _CONSTRAINT_LINE_MARKERS) and cl not in out:
                 out.append(cl)
     return out[:24]
+
+
+def advance_discussion_state(
+    prior_state: Mapping[str, Any] | None,
+    messages: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Deterministically advance durable discussion state (dispatchLocked, constraints, pinnedGoal)."""
+    has_prior_state = isinstance(prior_state, Mapping) and ("dispatchLocked" in prior_state)
+    prior_locked = bool(prior_state.get("dispatchLocked")) if isinstance(prior_state, Mapping) else False
+    prior_constraints: list[str] = []
+    if isinstance(prior_state, Mapping) and isinstance(prior_state.get("constraints"), list):
+        prior_constraints = [
+            sanitize_draft_text(c, max_chars=200)
+            for c in prior_state["constraints"]
+            if isinstance(c, str) and c.strip()
+        ][:24]
+    prior_goal = (
+        sanitize_draft_text(prior_state.get("pinnedGoal") or "", max_chars=120)
+        if isinstance(prior_state, Mapping)
+        else ""
+    )
+    user_turns: list[str] = []
+    for turn in messages:
+        if isinstance(turn, Mapping) and turn.get("role") == "user" and isinstance(turn.get("content"), str):
+            text = sanitize_transcript_text(turn["content"], max_chars=MAX_DISCUSS_TURN_CHARS)
+            if text:
+                user_turns.append(text)
+    next_locked = _is_dispatch_locked(user_turns, prior_locked=prior_locked, stateful=has_prior_state)
+    next_constraints = _extract_constraints_from_turns(user_turns, prior_constraints=prior_constraints)
+    if not prior_goal and user_turns:
+        for msg in user_turns:
+            first_line = sanitize_draft_text(msg.splitlines()[0], max_chars=120)
+            if first_line and not _BARELY_CONFIRMED_RE.match(first_line):
+                prior_goal = first_line
+                break
+        if not prior_goal:
+            prior_goal = sanitize_draft_text(user_turns[-1], max_chars=80)
+    return {
+        "dispatchLocked": next_locked,
+        "constraints": next_constraints,
+        "pinnedGoal": prior_goal[:120],
+    }
+
+
 DEFAULT_BAKEOFF_POOL: tuple[str, ...] = (
     "dsh",
     "kimicode",
@@ -1711,23 +1755,10 @@ def discuss_with_lead(
                 if len(baseline_roles) >= 2:
                     break
 
-    has_prior_state = isinstance(discussion_state, Mapping) and ("dispatchLocked" in discussion_state)
-    prior_locked = bool(discussion_state.get("dispatchLocked")) if isinstance(discussion_state, Mapping) else False
-    prior_constraints: list[str] = []
-    if isinstance(discussion_state, Mapping) and isinstance(discussion_state.get("constraints"), list):
-        prior_constraints = [
-            sanitize_draft_text(c, max_chars=200)
-            for c in discussion_state["constraints"]
-            if isinstance(c, str) and c.strip()
-        ][:24]
-    prior_goal = (
-        sanitize_draft_text(discussion_state.get("pinnedGoal") or "", max_chars=120)
-        if isinstance(discussion_state, Mapping)
-        else ""
-    )
-    user_turns_all = [t["content"] for t in cleaned_messages if t["role"] == "user"]
-    dispatch_locked = _is_dispatch_locked(user_turns_all, prior_locked=prior_locked, stateful=has_prior_state)
-    durable_constraints = _extract_constraints_from_turns(user_turns_all, prior_constraints=prior_constraints)
+    advanced_state = advance_discussion_state(discussion_state, cleaned_messages)
+    prior_goal = advanced_state["pinnedGoal"]
+    dispatch_locked = bool(advanced_state["dispatchLocked"])
+    durable_constraints = list(advanced_state["constraints"])
 
     pinned_spec = _extract_pinned_spec(cleaned_messages, mode=mode)
     carryforward = _extract_dynamic_carryforward(

@@ -920,6 +920,221 @@ checks:
         _add_production_status(pub, {"antigravity": ({"blocker": ""}, att_row)}, {"antigravity": "sleeping"}, 0, {})
         self.assertEqual(pub["stardust"]["sessions"]["antigravity"]["hooks"], "passed")
 
+    def test_fault_injection_overdue_after_git_update_ref_and_after_proof_consume(self):
+        import hashlib, shutil
+        from unittest.mock import Mock
+        from trisession import attempt_worktree, headless_coordinator as coordinator
+        from trisession.admin_auth import directory_physical_identity
+        from trisession.core import DomainError, Service, canonical, digest, utcnow
+
+        if shutil.which("git") is None and not Path("C:/Program Files/Git/cmd/git.exe").is_file():
+            self.skipTest("git binary required")
+
+        def _git(cwd: Path, *args: str) -> str:
+            res = subprocess.run(
+                ["git", "-c", "core.autocrlf=false", *args],
+                cwd=cwd, capture_output=True, text=True, check=True,
+            )
+            return res.stdout.strip()
+
+        def _make_fixture(root_dir: Path, *, tid: str, branch: str, deadline: float):
+            root_dir = root_dir.resolve()
+            repo = root_dir / "staging.git"
+            seed = root_dir / "seed"
+            wt_parent = root_dir / "worktrees"
+            main_repo = root_dir / "main"
+            for d in (seed, wt_parent, main_repo):
+                d.mkdir(parents=True, exist_ok=True)
+            _git(root_dir, "init", "--bare", str(repo))
+            _git(root_dir, "init", str(seed))
+            _git(seed, "config", "user.email", "t@example.com")
+            _git(seed, "config", "user.name", "Tester")
+            (seed / "README.md").write_text("base\n", encoding="utf-8")
+            _git(seed, "add", "README.md")
+            _git(seed, "commit", "-m", "init")
+            base_oid = _git(seed, "rev-parse", "HEAD")
+            _git(seed, "push", str(repo), f"HEAD:refs/heads/{branch}")
+            wt = wt_parent / "antigravity"
+            _git(repo, "--git-dir", str(repo), "worktree", "add", str(wt), branch)
+            (wt / "app.txt").write_text("worker-edit\n", encoding="utf-8")
+            wt_id = directory_physical_identity(str(wt))
+            state_dir = root_dir / "state"
+            svc = Service(state_dir)
+            svc.source = "synthetic"
+            svc._production_mode = True
+            svc._shared_ledger_test = True
+            svc._headless_runner_roles = ("antigravity",)
+            lease = {
+                "source": "headless_cli_job",
+                "run": "a" * 64,
+                "desktopSession": 7,
+                "deadline": deadline,
+                "pathsSha256": digest(["app.txt"]),
+                "state": "finished",
+                "result": {
+                    "outcome": "completed",
+                    "reasonCode": "completed",
+                    "exitCode": 0,
+                    "outputSha256": "a" * 64,
+                    "sessionSha256": "b" * 64,
+                },
+            }
+            wt_meta = {
+                "staging_repo": str(repo),
+                "worktree_parent": str(wt_parent),
+                "main_repo": str(main_repo),
+                "branch": branch,
+                "base": base_oid,
+                "host_workspace": str(main_repo),
+                "dispatch_mode": "manual_wake",
+                "execution_origin": "headless_cli",
+            }
+            plan = canonical([{"participant": "codex", "task_role": "lead", "write_scope": "scope:merge"},
+                              {"participant": "antigravity", "task_role": "worker", "write_scope": "scope:branch"}])
+            with svc.store.connect() as conn:
+                svc._ensure_control_tables(conn)
+                conn.execute("INSERT INTO bindings(role,generation,transport,revoked_at,harness,host,session_id,verified) "
+                             "VALUES ('codex','1','self','','codex','codex-desktop','c1','1')")
+                conn.execute("INSERT INTO bindings(role,generation,transport,revoked_at,harness,host,session_id,verified,workspace) "
+                             f"VALUES ('antigravity','1','mcp-claim','','antigravity','antigravity','a1','1',?)", (str(main_repo),))
+                conn.execute(
+                    "INSERT INTO tasks(task_id,title,scope,plan_json,status,created_at,updated_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (tid, "Fault Inj", "scope", plan, "running", utcnow(), utcnow()),
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS plan_confirmations (task_id TEXT PRIMARY KEY, confirmed INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO plan_confirmations(task_id, confirmed) VALUES (?, 1)",
+                    (tid,),
+                )
+                conn.execute(
+                    "INSERT INTO branches(task_id,role,current_attempt,status,session_key,harness,task_role,write_scope,updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (tid, "antigravity", "1", "running", "antigravity", "antigravity", "worker", "scope:branch", utcnow()),
+                )
+                conn.execute(
+                    "INSERT INTO attempts(task_id,role,attempt_no,binding_generation,target_workspace,"
+                    "target_workspace_real,target_workspace_dev,target_workspace_ino,state,write_state,"
+                    "worktree_json,native_delivery_json,updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (tid, "antigravity", "1", "1", str(wt), str(wt_id["realPath"]), str(wt_id["device"]),
+                     str(wt_id["inode"]), "claimed", "writing", json.dumps(wt_meta), json.dumps(lease), utcnow()),
+                )
+                conn.execute(
+                    "INSERT INTO receipts(receipt_id,task_id,role,attempt_no,kind,payload_sha256,state,created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    ("CLM-1", tid, "antigravity", "1", "claim", "0" * 64, "accepted", utcnow()),
+                )
+            att = svc.attempt(tid, "antigravity", 1)
+            receipt_rel = coordinator.pin_material(att)[0]
+            receipt_file = wt / receipt_rel
+            receipt_bytes = b'{"origin":"headless_cli_job","ok":true}'
+            receipt_file.write_bytes(receipt_bytes)
+            receipt_sha = hashlib.sha256(receipt_bytes).hexdigest()
+            return svc, repo, wt, branch, base_oid, receipt_file, receipt_sha
+
+        # Fault Injection 1: real Git update-ref succeeds, then clock jumps past deadline
+        with tempfile.TemporaryDirectory() as d1:
+            tid1 = "T-20261201-230001-112233"
+            br1 = f"teamup/{tid1}/antigravity/a1"
+            dl1 = 2_000_000_000.0
+            svc1, repo1, wt1, _, base1, rec1, sha1 = _make_fixture(Path(d1), tid=tid1, branch=br1, deadline=dl1)
+            clock1 = {"t": dl1 - 2.0}
+            real_pin = attempt_worktree.pin_worktree
+            seen_updated = {"commit": ""}
+
+            def _pin_and_expire(*a, **kw):
+                commit = real_pin(*a, **kw)
+                seen_updated["commit"] = _git(repo1, "--git-dir", str(repo1), "rev-parse", f"refs/heads/{br1}")
+                self.assertEqual(seen_updated["commit"], commit)
+                clock1["t"] = dl1 + 5.0
+                return commit
+
+            with patch("trisession.attempt_worktree.pin_worktree", side_effect=_pin_and_expire), \
+                 patch("trisession.core.time.time", side_effect=lambda: clock1["t"]), \
+                 patch("trisession.core.utcnow", return_value="2026-12-01T15:00:00Z"):
+                with self.assertRaises(DomainError) as err1:
+                    svc1.handback(
+                        task_id=tid1, role="antigravity", attempt_no=1, handback_state="final",
+                        summary="late after update-ref", run_no=1,
+                        artifacts=[{"path": str(rec1), "sha256": sha1}],
+                        evidence=[{"path": str(rec1), "sha256": sha1}],
+                        assertions=[{"name": "ok", "passed": True}],
+                    )
+            self.assertEqual(err1.exception.code, "headless_result_overdue")
+            self.assertNotEqual(seen_updated["commit"], base1)
+            self.assertEqual(_git(repo1, "--git-dir", str(repo1), "rev-parse", f"refs/heads/{br1}"), base1)
+            self.assertFalse(rec1.exists())
+            att1 = svc1.attempt(tid1, "antigravity", 1)
+            self.assertEqual(att1["state"], "needs_verification")
+            self.assertEqual(att1["write_state"], "unknown")
+            hb_rows1 = [r for r in svc1.store.rows("receipts", task_id=tid1) if r["kind"] == "handback" and r["state"] == "accepted"]
+            self.assertEqual(hb_rows1, [])
+            rec_res1 = svc1.recover_manual_worktrees()
+            self.assertEqual(rec_res1["held"], 0)
+            self.assertEqual(_git(repo1, "--git-dir", str(repo1), "rev-parse", f"refs/heads/{br1}"), base1)
+
+        # Fault Injection 2: real SQLite Store + real Git worktree; clock jumps AFTER proof consumer writes inside TX
+        with tempfile.TemporaryDirectory() as d2:
+            tid2 = "T-20261201-230002-445566"
+            br2 = f"teamup/{tid2}/antigravity/a1"
+            dl2 = 2_000_000_000.0
+            svc2, repo2, wt2, _, base2, rec2, sha2 = _make_fixture(Path(d2), tid=tid2, branch=br2, deadline=dl2)
+            clock2 = {"t": dl2 - 2.0}
+            with svc2.store.connect() as conn:
+                conn.execute("CREATE TABLE proof_log (id TEXT PRIMARY KEY)")
+
+            def _proof_consumer_and_expire(conn):
+                conn.execute("INSERT INTO proof_log(id) VALUES ('consumed-proof-1')")
+                clock2["t"] = dl2 + 10.0
+
+            svc2._pending_proof_consumer = _proof_consumer_and_expire
+            with patch("trisession.core.time.time", side_effect=lambda: clock2["t"]):
+                with self.assertRaises(DomainError) as err2:
+                    svc2.handback(
+                        task_id=tid2, role="antigravity", attempt_no=1, handback_state="final",
+                        summary="late after proof consume", run_no=1,
+                        artifacts=[{"path": str(rec2), "sha256": sha2}],
+                        evidence=[{"path": str(rec2), "sha256": sha2}],
+                        assertions=[{"name": "ok", "passed": True}],
+                    )
+            self.assertEqual(err2.exception.code, "headless_result_overdue")
+            # SQLite TX rolled back BOTH accepted receipt/attempt AND proof consumption row!
+            with svc2.store.connect() as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM proof_log").fetchone()[0], 0)
+            hb_rows2 = [r for r in svc2.store.rows("receipts", task_id=tid2) if r["kind"] == "handback" and r["state"] == "accepted"]
+            self.assertEqual(hb_rows2, [])
+            self.assertEqual(_git(repo2, "--git-dir", str(repo2), "rev-parse", f"refs/heads/{br2}"), base2)
+            self.assertFalse(rec2.exists())
+            att2 = svc2.attempt(tid2, "antigravity", 1)
+            self.assertEqual(att2["state"], "needs_verification")
+            self.assertEqual(att2["write_state"], "unknown")
+            svc2.recover_manual_worktrees()
+            self.assertEqual(_git(repo2, "--git-dir", str(repo2), "rev-parse", f"refs/heads/{br2}"), base2)
+
+        # Verify untouched manual_awaiting_claim headless_cli with NULL native_delivery_json is NOT held by recovery
+        with tempfile.TemporaryDirectory() as d3:
+            tid3 = "T-20261201-230003-778899"
+            br3 = f"teamup/{tid3}/antigravity/a1"
+            svc3, repo3, wt3, _, base3, _, _ = _make_fixture(Path(d3), tid=tid3, branch=br3, deadline=2_000_000_000.0)
+            with svc3.store.connect() as conn:
+                conn.execute(
+                    "UPDATE attempts SET state='manual_awaiting_claim', write_state='sealed', native_delivery_json=NULL, "
+                    "target_host='antigravity', target_session_id='a1' "
+                    "WHERE task_id=? AND role='antigravity' AND attempt_no='1'",
+                    (tid3,),
+                )
+            att3 = svc3.attempt(tid3, "antigravity", 1)
+            frozen3 = (int(att3["target_workspace_dev"]), int(att3["target_workspace_ino"]))
+            with patch.object(svc3, "_manual_worktree_acl", return_value=(wt3, Mock(verify=Mock()), frozen3)), \
+                 patch.object(svc3, "_hold_manual_worktree") as hold_spy:
+                rec3 = svc3.recover_manual_worktrees()
+            self.assertEqual(rec3["held"], 0)
+            hold_spy.assert_not_called()
+            self.assertEqual(svc3.attempt(tid3, "antigravity", 1)["state"], "manual_awaiting_claim")
+
 
 if __name__ == "__main__":
     unittest.main()

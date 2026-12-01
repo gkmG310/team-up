@@ -506,6 +506,53 @@
     return null;
   }
 
+  function applyDiscussionStateToTask(task, incomingState, opts = {}) {
+    if (!task || !incomingState || typeof incomingState !== "object") return null;
+    if (!task.discussionStates || typeof task.discussionStates !== "object") {
+      task.discussionStates = {};
+    }
+    const rawDiscId = String(opts.discussionId || incomingState.discussionId || task.discussionId || "").trim();
+    const discKey = rawDiscId || "_default";
+    const inStateSeq = Number.isInteger(opts.stateSeq) && opts.stateSeq > 0
+      ? opts.stateSeq
+      : (Number.isInteger(incomingState.stateSeq) && incomingState.stateSeq > 0 ? incomingState.stateSeq : 0);
+    const inEventSeq = Number.isInteger(opts.eventSeq) && opts.eventSeq > 0 ? opts.eventSeq : 0;
+    const prev = task.discussionStates[discKey] || null;
+    if (prev) {
+      if (prev.stateSeq > 0 && inStateSeq > 0 && inStateSeq < prev.stateSeq) return prev;
+      if (prev.stateSeq > 0 && inStateSeq === 0 && !opts.optimistic) return prev;
+      if (prev.stateSeq === 0 && inStateSeq === 0 && prev.eventSeq > 0 && inEventSeq > 0 && inEventSeq < prev.eventSeq) {
+        return prev;
+      }
+    }
+    const sameSeqTie = Boolean(prev && ((inStateSeq > 0 && prev.stateSeq === inStateSeq) || (inStateSeq === 0 && prev.stateSeq === 0)));
+    const sameSeqLock = Boolean(sameSeqTie || opts.optimistic);
+    const mergedConstraints = [...(Array.isArray(prev?.constraints) ? prev.constraints : [])];
+    for (const rawC of (Array.isArray(incomingState.constraints) ? incomingState.constraints : [])) {
+      if (typeof rawC === "string" && rawC.trim() && !mergedConstraints.includes(rawC.trim()) && mergedConstraints.length < 24) {
+        mergedConstraints.push(rawC.trim());
+      }
+    }
+    const nextState = {
+      dispatchLocked: sameSeqLock
+        ? Boolean(prev?.dispatchLocked || incomingState.dispatchLocked)
+        : Boolean(incomingState.dispatchLocked),
+      constraints: mergedConstraints.length
+        ? mergedConstraints
+        : (Array.isArray(incomingState.constraints) ? [...incomingState.constraints] : []),
+      pinnedGoal: String(incomingState.pinnedGoal || prev?.pinnedGoal || "").slice(0, 120),
+      discussionId: rawDiscId,
+      stateSeq: Math.max(inStateSeq, prev?.stateSeq || 0),
+      eventSeq: Math.max(inEventSeq, prev?.eventSeq || 0),
+    };
+    task.discussionStates[discKey] = nextState;
+    if (rawDiscId && !task.discussionId) task.discussionId = rawDiscId;
+    if (!task.discussionId || discKey === "_default" || discKey === task.discussionId) {
+      task.discussionState = nextState;
+    }
+    return nextState;
+  }
+
   function ingestChatRecord(task, rec) {
     if (!task || !rec || typeof rec !== "object") return false;
     const recId = rec.id || (rec.seq !== undefined ? `seq-${rec.seq}` : "");
@@ -578,8 +625,37 @@
     }
 
     if (kind === "lead_summary") {
+      if (meta.subkind === "lead_discuss_state") {
+        const evDiscId = String(meta.discussionId || meta.discussionState?.discussionId || task.discussionId || "").trim();
+        const evStateSeq = Number.isInteger(meta.stateSeq) && meta.stateSeq > 0
+          ? meta.stateSeq
+          : (Number.isInteger(meta.discussionState?.stateSeq) && meta.discussionState.stateSeq > 0 ? meta.discussionState.stateSeq : 0);
+        const evSeq = Number.isInteger(rec.seq) && rec.seq > 0 ? rec.seq : 0;
+        if (meta.discussionState && typeof meta.discussionState === "object") {
+          applyDiscussionStateToTask(task, meta.discussionState, {
+            discussionId: evDiscId,
+            stateSeq: evStateSeq,
+            eventSeq: evSeq,
+          });
+          return true;
+        }
+        return false;
+      }
       if (meta.subkind === "lead_discuss") {
         const suggested = Array.isArray(meta.suggestedRoles) ? [...meta.suggestedRoles] : [];
+        const evDiscId = String(meta.discussionId || meta.discussionState?.discussionId || task.discussionId || "").trim();
+        const evStateSeq = Number.isInteger(meta.stateSeq) && meta.stateSeq > 0
+          ? meta.stateSeq
+          : (Number.isInteger(meta.discussionState?.stateSeq) && meta.discussionState.stateSeq > 0 ? meta.discussionState.stateSeq : 0);
+        const evSeq = Number.isInteger(rec.seq) && rec.seq > 0 ? rec.seq : 0;
+        let syncedState = null;
+        if (meta.discussionState && typeof meta.discussionState === "object") {
+          syncedState = applyDiscussionStateToTask(task, meta.discussionState, {
+            discussionId: evDiscId,
+            stateSeq: evStateSeq,
+            eventSeq: evSeq,
+          });
+        }
         task.events.push({
           kind: "lead-discuss",
           reply: text,
@@ -587,11 +663,13 @@
           controllerUsed: meta.controllerUsed || "rules",
           mode: meta.mode || "discuss",
           title: meta.title || "",
+          discussionId: evDiscId,
+          stateSeq: evStateSeq,
           suggestedRoles: suggested,
           selectedRoles: [...suggested],
           bakeoffSuggested: Boolean(meta.bakeoffSuggested),
           readyToDispatch: Boolean(meta.readyToDispatch),
-          discussionState: meta.discussionState || null,
+          discussionState: meta.discussionState || syncedState || null,
           warnings: Array.isArray(meta.warnings) ? meta.warnings : [],
           bakeoffDraft: meta.bakeoffDraft || null,
           dispatchDraft: meta.dispatchDraft || null,
@@ -1886,7 +1964,10 @@
         body.append(pillsWrap);
 
         const acts = node("div", "", "chat-msg-actions");
-        const isReady = ev.readyToDispatch !== false && !ev.discussionState?.dispatchLocked && !task.discussionState?.dispatchLocked;
+        const cardDiscId = ev.discussionId || ev.discussionState?.discussionId || task.discussionId || "_default";
+        const discStateById = task.discussionStates?.[cardDiscId] || null;
+        const isLockedByLatest = Boolean(discStateById ? discStateById.dispatchLocked : task.discussionState?.dispatchLocked);
+        const isReady = ev.readyToDispatch !== false && !ev.discussionState?.dispatchLocked && !isLockedByLatest;
         if (!isReady) {
           acts.append(node("span", "讨论尚未收敛，请补充约束或选择方向后再派工。", "chat-msg-meta"));
         }
@@ -1896,7 +1977,7 @@
         bakeoffBtn.addEventListener("click", () => {
           if (!isReady) return;
           const boDraft = buildBakeoffDraftForRoles(ev, selected);
-          void launchDraftFromDiscussion(task, boDraft);
+          void launchDraftFromDiscussion(task, boDraft, false, ev);
         });
         const dispatchBtn = node("button", "按此派工", "chat-link-btn");
         dispatchBtn.type = "button";
@@ -1904,7 +1985,7 @@
         dispatchBtn.addEventListener("click", () => {
           if (!isReady || !ev.dispatchDraft) return;
           const dispDraft = buildDispatchDraftForRoles(ev, selected);
-          void launchDraftFromDiscussion(task, dispDraft);
+          void launchDraftFromDiscussion(task, dispDraft, false, ev);
         });
         acts.append(bakeoffBtn, dispatchBtn);
         body.append(acts);
@@ -3415,9 +3496,15 @@
     };
   }
 
-  async function launchDraftFromDiscussion(sourceTask, draftObj, forceNew = false) {
+  async function launchDraftFromDiscussion(sourceTask, draftObj, forceNew = false, sourceEv = null) {
     if (submitting || suggesting || !draftObj) return;
-    if (sourceTask?.discussionState?.dispatchLocked) return;
+    const cardDiscId = sourceEv?.discussionId || sourceEv?.discussionState?.discussionId || sourceTask?.discussionId || "_default";
+    const discStateById = sourceTask?.discussionStates?.[cardDiscId] || null;
+    const locked = Boolean(
+      sourceEv?.discussionState?.dispatchLocked
+      || (discStateById ? discStateById.dispatchLocked : sourceTask?.discussionState?.dispatchLocked)
+    );
+    if (locked) return;
     const frozenDraft = cloneDraftSnapshot(draftObj);
     if (!frozenDraft) return;
     trackUiEvent("draft", "launch", {
@@ -3464,7 +3551,7 @@
       ? sourceTask
       : createTaskInProject(ownerProjectId);
     targetTask.sourceDiscussionTaskId = sourceTask?.id || targetTask.id;
-    targetTask.sourceDiscussionId = sourceTask?.discussionId || "";
+    targetTask.sourceDiscussionId = sourceEv?.discussionId || sourceEv?.discussionState?.discussionId || sourceTask?.discussionId || "";
     targetTask._draftFingerprint = draftFp;
     targetTask._hasSubmittedDraft = true;
     const sentProjectId = taskOwnerProjectId(targetTask) || activeProjectId;
@@ -3603,6 +3690,14 @@
       }
       sentTask.events.push({ kind: "user", text: sentUserText });
       sentTask.draftTurns.push({ role: "user", content: sentUserText });
+      const optimisticFold = foldDiscussionState(priorDiscussionState, sentUserText);
+      if (optimisticFold.dispatchLocked || (optimisticFold.constraints?.length || 0) > (priorDiscussionState?.constraints?.length || 0)) {
+        applyDiscussionStateToTask(sentTask, {
+          dispatchLocked: Boolean(priorDiscussionState?.dispatchLocked || optimisticFold.dispatchLocked),
+          constraints: optimisticFold.constraints,
+          pinnedGoal: optimisticFold.pinnedGoal,
+        }, { discussionId: sentTask.discussionId, optimistic: true });
+      }
       if (message.value.trim() === rawText) message.value = "";
       renderActiveWorkspace();
 
@@ -3672,9 +3767,14 @@
           seenChatEventIds.add(`${sentTask.id}::${evScope}::${evtId}`);
         }
         sentTask.draftTurns.push({ role: "assistant", content: sanitizeTurnText(disc.reply, 2400) });
-        sentTask.discussionState = (disc.discussionState && typeof disc.discussionState === "object")
+        const incomingDiscState = (disc.discussionState && typeof disc.discussionState === "object")
           ? disc.discussionState
           : foldDiscussionState(priorDiscussionState, sentUserText);
+        const appliedDiscState = applyDiscussionStateToTask(sentTask, incomingDiscState, {
+          discussionId: incomingDiscState.discussionId || sentTask.discussionId,
+          stateSeq: Number.isInteger(incomingDiscState.stateSeq) ? incomingDiscState.stateSeq : 0,
+          eventSeq: Number.isInteger(discRes.data?.event?.seq) ? discRes.data.event.seq : 0,
+        }) || incomingDiscState;
         if (sentTask.title === "新任务" && disc.title) sentTask.title = disc.title;
         if (!alreadyRendered) {
           const suggested = Array.isArray(disc.suggestedRoles)
@@ -3687,14 +3787,16 @@
             controllerUsed: disc.controllerUsed || "rules",
             mode: disc.mode || mode,
             title: disc.title || "",
+            discussionId: appliedDiscState.discussionId || sentTask.discussionId || "",
+            stateSeq: appliedDiscState.stateSeq || 0,
             suggestedRoles: suggested,
             selectedRoles: [...suggested],
             bakeoffSuggested: Boolean(disc.bakeoffSuggested),
-            readyToDispatch: Boolean(disc.readyToDispatch),
-            discussionState: sentTask.discussionState,
+            readyToDispatch: Boolean(disc.readyToDispatch) && !appliedDiscState.dispatchLocked,
+            discussionState: appliedDiscState,
             warnings: Array.isArray(disc.warnings) ? disc.warnings : [],
-            bakeoffDraft: disc.bakeoffDraft || null,
-            dispatchDraft: disc.dispatchDraft || null,
+            bakeoffDraft: appliedDiscState.dispatchLocked ? null : (disc.bakeoffDraft || null),
+            dispatchDraft: appliedDiscState.dispatchLocked ? null : (disc.dispatchDraft || null),
           });
         }
         sentTask.statusNote = disc.readyToDispatch === false
@@ -4120,6 +4222,21 @@
       for (const ev of list) {
         if (Number.isInteger(ev?.seq) && ev.seq > pageMaxSeq) pageMaxSeq = ev.seq;
         handleLiveChatEvent(ev, { advanceCursor: true });
+      }
+      if (Array.isArray(res.data.discussionStates)) {
+        for (const ds of res.data.discussionStates) {
+          if (!ds || typeof ds !== "object" || !ds.discussionState) continue;
+          const dsProj = typeof ds.projectId === "string" ? ds.projectId : "";
+          const dsTid = typeof ds.taskId === "string" ? ds.taskId : "";
+          const dsTarget = dsTid ? findTaskByRef(dsTid, dsProj) : (findTaskByRef("TASK-00000000", dsProj) || findActiveTask());
+          if (dsTarget) {
+            applyDiscussionStateToTask(dsTarget, ds.discussionState, {
+              discussionId: ds.discussionId || "",
+              stateSeq: Number.isInteger(ds.stateSeq) ? ds.stateSeq : 0,
+            });
+          }
+        }
+        if (activeView === "task") renderActiveWorkspace();
       }
       const pageCursor = res.data.cursor;
       const latestSeq = res.data.latestSeq ?? res.data.latest_seq;

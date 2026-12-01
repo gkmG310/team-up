@@ -662,6 +662,12 @@ def _finish(service, runtime, caller, attempt, lease, result):
                                "warning": "code_not_written_to_worktree"})
         latest = service.attempt(task_id, role, 1)
         if latest and latest["state"] != "handed_back":
+            reconcile = getattr(service, "_reconcile_uncommitted_headless_worktree", None)
+            if callable(reconcile):
+                reconcile(
+                    latest,
+                    broker_receipt=artifact_path.name if artifact_path is not None else "",
+                )
             if artifact_path is not None:
                 try:
                     artifact_path.unlink(missing_ok=True)

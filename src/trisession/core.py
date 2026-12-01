@@ -437,7 +437,8 @@ class Store:
 
     def record(self, etype: str, *, rows: dict[str, Any], task_id: str | None = None,
                role: str | None = None, actor: str | None = None,
-               before_commit: Any = None, after_apply: Any = None, after_event: Any = None) -> int:
+               before_commit: Any = None, after_apply: Any = None, after_event: Any = None,
+               before_final_commit: Any = None) -> int:
         payload = canonical(rows)
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -454,6 +455,8 @@ class Store:
                     after_apply(conn)
                 if after_event is not None:
                     after_event(conn, event_seq)
+                if before_final_commit is not None:
+                    before_final_commit(conn)
                 conn.execute("COMMIT")
                 return event_seq
             except Exception:
@@ -4360,8 +4363,9 @@ class Service:
                 role: str | None = None, actor: str | None = None,
                 check_controller: bool = False, extra_tx: Any = None,
                 allow_unready_bind: bool = False,
-                consume_proof: bool = True, after_event: Any = None) -> int:
-        state_guard = getattr(self, "_pending_op_state_guard", None)
+                consume_proof: bool = True, after_event: Any = None,
+                before_final_commit: Any = None, check_op_guard: bool = True) -> int:
+        state_guard = getattr(self, "_pending_op_state_guard", None) if check_op_guard else None
         proof_cb = self._pending_proof_consumer if consume_proof else None
 
         def _before_commit(conn: sqlite3.Connection) -> None:
@@ -4378,7 +4382,9 @@ class Service:
         cb_before = _before_commit if (check_controller or state_guard is not None or extra_tx is not None) else None
         return self.store.record(etype, rows=rows, task_id=task_id, role=role,
                                  actor=actor or self.control_role,
-                                 before_commit=cb_before, after_apply=proof_cb, after_event=after_event)
+                                 before_commit=cb_before, after_apply=proof_cb,
+                                 after_event=after_event,
+                                 before_final_commit=before_final_commit)
 
     def _branch_put(self, task_id: str, role: str, **changes: Any) -> dict[str, Any]:
         row = dict(self.branch(task_id, role))
@@ -6661,12 +6667,26 @@ class Service:
         held = sealed = 0
         for attempt in self.store.rows("attempts"):
             phase = attempt["state"]
+            if phase == "needs_verification":
+                try:
+                    wt_nv = json.loads(attempt.get("worktree_json") or "{}")
+                except (ValueError, TypeError):
+                    wt_nv = {}
+                if isinstance(wt_nv, dict) and wt_nv.get("execution_origin") == "headless_cli" and not wt_nv.get("commit"):
+                    self._reconcile_uncommitted_headless_worktree(attempt)
+                    try:
+                        root_nv, acl_nv, frozen_nv = self._manual_worktree_acl(attempt)
+                        acl_nv.seal(root_nv, require_no_write_handles=True, expected_root=frozen_nv)
+                    except (DomainError, OSError, ValueError):
+                        pass
+                continue
             if phase not in ("manual_awaiting_claim", "claim_activating", "claimed"):
                 continue
             if json.loads(attempt.get("worktree_json") or "{}").get("dispatch_mode") != "manual_wake":
                 continue
             if (json.loads(attempt["worktree_json"]).get("execution_origin") == "headless_cli"
-                    and (phase != "manual_awaiting_claim" or attempt.get("native_delivery_json") not in ("", "{}"))):
+                    and (phase != "manual_awaiting_claim" or (attempt.get("native_delivery_json") or "") not in ("", "{}"))):
+                self._reconcile_uncommitted_headless_worktree(attempt)
                 sealed += int(self._hold_manual_worktree(attempt, reason_code="headless_coordinator_interrupted"))
                 held += 1
                 continue
@@ -6957,8 +6977,111 @@ class Service:
 
         return _guard
 
+    def _headless_final_commit_guard(self, attempt: dict[str, Any]) -> Any:
+        try:
+            wt = json.loads(attempt.get("worktree_json") or "{}")
+        except (ValueError, TypeError):
+            wt = {}
+        is_headless = isinstance(wt, dict) and wt.get("execution_origin") == "headless_cli"
+        if not is_headless:
+            return None
+
+        def _final_guard(conn: sqlite3.Connection) -> None:
+            row = conn.execute(
+                "SELECT state, native_delivery_json FROM attempts WHERE task_id=? AND role=? AND attempt_no=?",
+                (attempt["task_id"], attempt["role"], str(attempt["attempt_no"])),
+            ).fetchone()
+            if not row or row[0] != "handed_back":
+                raise DomainError(
+                    "stale_attempt",
+                    f"a{attempt['attempt_no']} 在提交前状态异常（{row[0] if row else 'missing'}）",
+                    exit_code=EXIT_BLOCKED,
+                )
+            try:
+                lease = json.loads(row[1] or "{}")
+            except (ValueError, TypeError):
+                lease = {}
+            if isinstance(lease, dict) and (
+                getattr(self, "source", "") == "real"
+                or "deadline" in lease
+                or "desktopSession" in lease
+            ):
+                raw_dl = lease.get("deadline")
+                if (
+                    not isinstance(raw_dl, (int, float))
+                    or isinstance(raw_dl, bool)
+                    or not math.isfinite(float(raw_dl))
+                    or time.time() >= float(raw_dl)
+                ):
+                    raise DomainError(
+                        "headless_result_overdue",
+                        "无头执行租约在最终事务提交边界已过期",
+                        exit_code=EXIT_BLOCKED,
+                    )
+
+        return _final_guard
+
+    def _reconcile_uncommitted_headless_worktree(
+        self,
+        attempt: dict[str, Any],
+        *,
+        expected_commit: str | None = None,
+        broker_receipt: str = "",
+    ) -> None:
+        from .attempt_worktree import unpin_worktree_ref
+
+        try:
+            latest = self.store.row(
+                "attempts",
+                task_id=attempt["task_id"],
+                role=attempt["role"],
+                attempt_no=str(attempt["attempt_no"]),
+            )
+        except (DomainError, sqlite3.Error, ValueError):
+            latest = None
+        src_att = latest or attempt
+        try:
+            wt = json.loads(src_att.get("worktree_json") or "{}")
+        except (ValueError, TypeError):
+            wt = {}
+        if not isinstance(wt, dict):
+            return
+        if src_att.get("state") == "handed_back":
+            return
+        staging = wt.get("staging_repo")
+        branch = wt.get("branch")
+        base = wt.get("base")
+        raw_root = src_att.get("target_workspace") or attempt.get("target_workspace")
+        if staging and branch and base and raw_root:
+            try:
+                unpin_worktree_ref(
+                    Path(staging),
+                    Path(raw_root),
+                    str(branch),
+                    str(base),
+                    expected_commit=expected_commit,
+                )
+            except (OSError, ValueError):
+                pass
+        if wt.get("execution_origin") == "headless_cli" and raw_root:
+            root_path = Path(raw_root)
+            candidates: set[Path] = set()
+            if broker_receipt and re.fullmatch(r"teamup-headless-[a-f0-9]{20}\.json", broker_receipt):
+                candidates.add(root_path / broker_receipt)
+            try:
+                for entry in root_path.iterdir():
+                    if re.fullmatch(r"teamup-headless-[a-f0-9]{20}\.json", entry.name):
+                        candidates.add(entry)
+            except OSError:
+                pass
+            for rec_path in candidates:
+                try:
+                    rec_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def _pin_attempt_worktree(self, attempt: dict[str, Any], items: Iterable[dict[str, Any]]) -> dict[str, Any]:
-        from .attempt_worktree import pin_worktree, pinned_file_sha256
+        from .attempt_worktree import pin_worktree, pinned_file_sha256, unpin_worktree_ref
         from .verify_hooks import (
             VerifyHookError,
             compute_worktree_content_sha256,
@@ -7124,6 +7247,15 @@ class Service:
                 before_ref_update=_before_ref if headless_lease_deadline is not None else None,
             )
             if headless_lease_deadline is not None and time.time() >= headless_lease_deadline:
+                try:
+                    unpin_worktree_ref(repo, root, meta["branch"], meta["base"], expected_commit=commit)
+                except (OSError, ValueError):
+                    pass
+                if broker_receipt:
+                    try:
+                        (root / broker_receipt).unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 raise DomainError(
                     "headless_result_overdue",
                     "工作树固定提交完成后无头租约已过期",
@@ -7133,13 +7265,19 @@ class Service:
         except VerifyHookError as exc:
             task_id, role = attempt["task_id"], attempt["role"]
             if headless_lease_deadline is not None and exc.code == "verify_hook_timeout" and time.time() >= headless_lease_deadline:
-                self._record("handback.verify_hook_blocked",
-                             rows={"branches": self._branch_put(task_id, role, status="blocked", blocker="headless_result_overdue")},
-                             task_id=task_id, role=role, actor=self.control_role, consume_proof=False)
+                try:
+                    self._record("handback.verify_hook_blocked",
+                                 rows={"branches": self._branch_put(task_id, role, status="blocked", blocker="headless_result_overdue")},
+                                 task_id=task_id, role=role, actor=self.control_role, consume_proof=False, check_op_guard=False)
+                except (DomainError, sqlite3.Error):
+                    pass
                 raise DomainError("headless_result_overdue", "无头执行租约在封存验算期间超时，工作树保留待核", exit_code=EXIT_BLOCKED) from None
-            self._record("handback.verify_hook_blocked",
-                         rows={"branches": self._branch_put(task_id, role, status="blocked", blocker=exc.code)},
-                         task_id=task_id, role=role, actor=self.control_role, consume_proof=False)
+            try:
+                self._record("handback.verify_hook_blocked",
+                             rows={"branches": self._branch_put(task_id, role, status="blocked", blocker=exc.code)},
+                             task_id=task_id, role=role, actor=self.control_role, consume_proof=False, check_op_guard=False)
+            except (DomainError, sqlite3.Error):
+                pass
             raise DomainError(exc.code, "项目验证钩子未通过，工作树保留待核", exit_code=EXIT_BLOCKED) from None
         except (OSError, ValueError) as exc:
             raise DomainError("worktree_pin_blocked", str(exc), exit_code=EXIT_BLOCKED) from exc
@@ -8834,12 +8972,31 @@ class Service:
             bound_messages.append(str(msg))
         refs_payload = {"refs": refs_list, "messageIds": bound_messages,
                         "authorizationRoots": authorization_records}
+        pinned_meta: dict[str, Any] | None = None
         if not quality and isolated_attempt.get("worktree_json"):
             if handback_state != "final":
                 raise DomainError("worktree_final_required", "独立工作树只接受最终交回", exit_code=EXIT_BLOCKED)
-            refs_payload["worktree"] = self._pin_attempt_worktree(
-                attempt, [*normalized_artifacts, *normalized_evidence,
-                          *(ev for row in assertions_list for ev in row.get("evidence", []))])
+            try:
+                pinned_meta = self._pin_attempt_worktree(
+                    attempt, [*normalized_artifacts, *normalized_evidence,
+                              *(ev for row in assertions_list for ev in row.get("evidence", []))])
+                refs_payload["worktree"] = pinned_meta
+            except BaseException as exc:
+                try:
+                    self._reconcile_uncommitted_headless_worktree(isolated_attempt)
+                except Exception:
+                    pass
+                try:
+                    wt_meta = json.loads(isolated_attempt.get("worktree_json") or "{}")
+                except (ValueError, TypeError):
+                    wt_meta = {}
+                if isinstance(wt_meta, dict) and wt_meta.get("execution_origin") == "headless_cli":
+                    rc = exc.code if isinstance(exc, DomainError) else "worktree_pin_blocked"
+                    try:
+                        self._hold_manual_worktree(isolated_attempt, reason_code=rc)
+                    except Exception:
+                        pass
+                raise
         content_sha = digest({"evidence": normalized_evidence,
                               "artifacts": normalized_artifacts,
                               "assertions": assertions_list, "refs": refs_payload})
@@ -8877,10 +9034,39 @@ class Service:
                                       handback_state=handback_state, blocker="")
         task_row = self._task_status_after(task_id, "collecting")
 
-        self._record("handback.received",
-                     rows={"receipts": receipt, "attempts": attempt, "branches": branch_row, "tasks": task_row},
-                     task_id=task_id, role=role, actor=actor or self.control_role,
-                     extra_tx=self._headless_commit_guard(isolated_attempt, hb_guard))
+        try:
+            self._record("handback.received",
+                         rows={"receipts": receipt, "attempts": attempt, "branches": branch_row, "tasks": task_row},
+                         task_id=task_id, role=role, actor=actor or self.control_role,
+                         extra_tx=self._headless_commit_guard(isolated_attempt, hb_guard),
+                         before_final_commit=self._headless_final_commit_guard(isolated_attempt))
+        except BaseException as exc:
+            try:
+                latest_att = self.store.row("attempts", task_id=task_id, role=role, attempt_no=str(attempt_no))
+            except Exception:
+                latest_att = None
+            if not latest_att or latest_att.get("state") != "handed_back":
+                if pinned_meta:
+                    try:
+                        self._reconcile_uncommitted_headless_worktree(
+                            isolated_attempt,
+                            expected_commit=pinned_meta.get("commit"),
+                        )
+                    except Exception:
+                        pass
+                try:
+                    wt_meta = json.loads(isolated_attempt.get("worktree_json") or "{}")
+                except (ValueError, TypeError):
+                    wt_meta = {}
+                if isinstance(wt_meta, dict) and wt_meta.get("execution_origin") == "headless_cli" and (
+                    pinned_meta or (isinstance(exc, DomainError) and exc.code == "headless_result_overdue")
+                ):
+                    rc = exc.code if isinstance(exc, DomainError) else "headless_handback_unverified"
+                    try:
+                        self._hold_manual_worktree(latest_att or isolated_attempt, reason_code=rc)
+                    except Exception:
+                        pass
+            raise
         return {"ok": True, "applied": True, "receipt": receipt}
 
 

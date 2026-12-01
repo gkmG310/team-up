@@ -269,6 +269,30 @@ def pin_worktree(
     return pinned
 
 
+def unpin_worktree_ref(
+    repo: Path,
+    root: Path,
+    branch: str,
+    base: str,
+    *,
+    expected_commit: str | None = None,
+) -> bool:
+    """Restore a worktree branch ref and index to base if an uncommitted pin drifted."""
+    repo = _repo(repo)
+    metadata = _worktree_metadata(repo, root, branch, base)
+    ref = _ref(branch)
+    current = _git(repo, "rev-parse", "--verify", ref).decode("ascii").strip()
+    rolled_back = False
+    if current != base:
+        if expected_commit is not None and current != expected_commit:
+            return False
+        _git(repo, "update-ref", ref, base, current)
+        rolled_back = True
+    _git(repo, "read-tree", base, worktree=root, metadata=metadata)
+    validate_worktree(repo, root, branch, base, commit=base)
+    return rolled_back
+
+
 def pinned_file_sha256(repo: Path, commit: str, relative: str) -> str:
     repo = _repo(repo)
     _commit(repo, commit)

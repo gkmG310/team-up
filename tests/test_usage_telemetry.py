@@ -303,6 +303,7 @@ class UsageTelemetryUnitTests(unittest.TestCase):
             entity_id="req-shared-1",
             role="codex",
             outcome="ok",
+            meta={"discussionId": "disc-shared-1"},
         )
         # 1 branch worker_handback MUST NOT count as task_completed
         usage_telemetry.record_event(
@@ -798,6 +799,155 @@ class TelemetryHttpApiTests(unittest.TestCase):
             self.assertEqual(f_bf["draft_proposed"]["count"], 1)
             self.assertEqual(f_bf["approval_committed"]["count"], 1)
             self.assertEqual(f_bf["approval_committed"]["pct"], 100)
+
+    def test_post_completion_discussion_excluded_and_closed_page_attribution_across_restart(self) -> None:
+        from http.client import HTTPConnection
+        from trisession.snapshot import _public_ref
+
+        window = load_window()
+
+        # 1. Direct dispatch completes task -> later opening a discussion on that completed task MUST report 0% conversion/approval/completion
+        with tempfile.TemporaryDirectory() as tmp1:
+            db1 = Path(tmp1) / "post_done.sqlite3"
+            tid1 = "T-20261201-220001-aa11bb"
+            pub1 = _public_ref("TASK", tid1)
+            req1 = "start-" + ("e" * 32)
+            snap1 = {"snap": {
+                "contractVersion": "2.2.0",
+                "projectId": "proj-default",
+                "task": {"id": pub1, "title": "Direct Done Task"},
+                "stardust": {"notification": "completed"},
+                "agents": [{"id": "dsh", "activity": {"state": "accepted"}}],
+            }}
+            state1 = window.WindowState("", "tok", "", 0, snapshot_reader=lambda: snap1["snap"])
+            stop1 = threading.Event()
+            self.addCleanup(stop1.set)
+
+            def _dc1(op, **kw):
+                if op in ("propose_task", "propose_task_draft"):
+                    return {"ok": True, "requestId": kw["request_id"], "state": "committed", "taskId": tid1}
+                return {"ok": True, "requestId": kw.get("request_id", req1), "state": "committed", "taskId": tid1}
+
+            h1 = window.make_handler(
+                state1, False, shared=True, draft_call=_dc1, workbench_db_path=db1, stop_event=stop1,
+            )
+            srv1 = window.ThreadingHTTPServer(("127.0.0.1", 0), h1)
+            th1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+            th1.start()
+            self.addCleanup(th1.join, 3)
+            self.addCleanup(srv1.server_close)
+            self.addCleanup(srv1.shutdown)
+            orig1 = f"http://127.0.0.1:{srv1.server_port}"
+
+            # Direct dispatch without X-TeamUp-Discussion-Id + completed snapshot
+            self.assertEqual(
+                self._req(srv1.server_port, "POST", "/api/drafts/propose", origin=orig1,
+                          body={"request_id": req1, "title": "Direct Done Task", "scope": "s", "plan": {"dsh": "a"}})[0],
+                200,
+            )
+            self.assertEqual(self._req(srv1.server_port, "GET", "/api/events", origin=orig1)[0], 200)
+            # Now open a discussion AFTER completion on that task
+            self.assertEqual(
+                self._req(srv1.server_port, "POST", "/api/lead/discuss", origin=orig1,
+                          body={"messages": [{"role": "user", "content": "复盘这个已完成任务"}], "task_ref": pub1, "discussion_id": "disc-post-done"})[0],
+                200,
+            )
+            st1, body1 = self._req(srv1.server_port, "GET", "/api/telemetry/summary?window_hours=24", origin=orig1)
+            self.assertEqual(st1, 200)
+            k1 = body1["summary"]["kpis"]
+            f1 = {row["key"]: row for row in body1["summary"]["funnel"]}
+            self.assertEqual(k1["discussCount"], 1)
+            self.assertEqual(k1["convertedDiscussCount"], 0)
+            self.assertAlmostEqual(k1["dispatchConversionRate"], 0.0, places=4)
+            self.assertEqual(f1["discuss_started"]["count"], 1)
+            self.assertEqual(f1["draft_proposed"]["count"], 0)
+            self.assertEqual(f1["draft_proposed"]["pct"], 0)
+            self.assertEqual(f1["draft_proposed"]["rawCount"], 1)
+            self.assertEqual(f1["approval_committed"]["count"], 0)
+            self.assertEqual(f1["approval_committed"]["pct"], 0)
+            self.assertEqual(f1["approval_committed"]["rawCount"], 1)
+            self.assertEqual(f1["task_completed"]["count"], 0)
+            self.assertEqual(f1["task_completed"]["pct"], 0)
+            self.assertEqual(f1["task_completed"]["rawCount"], 1)
+
+        # 2. Closed page right after pending propose (NEVER calls /api/drafts/status), High IL commits + completes,
+        # and even after simulated server restart on same SQLite DB, /api/telemetry/summary attributes 100%!
+        with tempfile.TemporaryDirectory() as tmp2:
+            db2 = Path(tmp2) / "closed_page.sqlite3"
+            tid2 = "T-20261201-220002-cc33dd"
+            pub2 = _public_ref("TASK", tid2)
+            req2 = "start-" + ("f" * 32)
+            call_state = {"committed": False}
+
+            def _dc2(op, **kw):
+                if op in ("propose_task", "propose_task_draft"):
+                    return {"ok": True, "requestId": kw["request_id"], "state": "pending"}
+                if call_state["committed"]:
+                    return {"ok": True, "requestId": kw.get("request_id", req2), "state": "committed", "taskId": tid2}
+                return {"ok": True, "requestId": kw.get("request_id", req2), "state": "pending"}
+
+            snap2 = {"snap": {"contractVersion": "2.2.0", "projectId": "proj-default", "task": {"id": "no-task", "title": ""}, "agents": []}}
+            st_a = window.WindowState("", "tok", "", 0, snapshot_reader=lambda: snap2["snap"])
+            stop_a = threading.Event()
+            h_a = window.make_handler(st_a, False, shared=True, draft_call=_dc2, workbench_db_path=db2, stop_event=stop_a)
+            srv_a = window.ThreadingHTTPServer(("127.0.0.1", 0), h_a)
+            th_a = threading.Thread(target=srv_a.serve_forever, daemon=True)
+            th_a.start()
+            orig_a = f"http://127.0.0.1:{srv_a.server_port}"
+            try:
+                self.assertEqual(
+                    self._req(srv_a.server_port, "POST", "/api/lead/discuss", origin=orig_a,
+                              body={"messages": [{"role": "user", "content": "关页后归因验证"}], "discussion_id": "disc-closed"})[0],
+                    200,
+                )
+                conn_p = HTTPConnection("127.0.0.1", srv_a.server_port, timeout=5)
+                conn_p.request(
+                    "POST", "/api/drafts/propose",
+                    body=json.dumps({"request_id": req2, "title": "Closed Page", "scope": "s", "plan": {"dsh": "a"}}),
+                    headers={"Origin": orig_a, "Content-Type": "application/json", "X-TeamUp-Discussion-Id": "disc-closed"},
+                )
+                resp_p = conn_p.getresponse()
+                resp_p.read()
+                conn_p.close()
+                self.assertEqual(resp_p.status, 202)
+            finally:
+                stop_a.set()
+                srv_a.shutdown()
+                srv_a.server_close()
+                th_a.join(3)
+
+            # Page is closed; High IL commits & task finishes; new server instance boots cleanly against same DB
+            call_state["committed"] = True
+            snap2["snap"] = {
+                "contractVersion": "2.2.0",
+                "projectId": "proj-default",
+                "task": {"id": pub2, "title": "Closed Page"},
+                "stardust": {"notification": "completed"},
+                "agents": [{"id": "dsh", "activity": {"state": "accepted"}}],
+            }
+            st_b = window.WindowState("", "tok", "", 0, snapshot_reader=lambda: snap2["snap"])
+            stop_b = threading.Event()
+            self.addCleanup(stop_b.set)
+            h_b = window.make_handler(st_b, False, shared=True, draft_call=_dc2, workbench_db_path=db2, stop_event=stop_b)
+            srv_b = window.ThreadingHTTPServer(("127.0.0.1", 0), h_b)
+            th_b = threading.Thread(target=srv_b.serve_forever, daemon=True)
+            th_b.start()
+            self.addCleanup(th_b.join, 3)
+            self.addCleanup(srv_b.server_close)
+            self.addCleanup(srv_b.shutdown)
+            orig_b = f"http://127.0.0.1:{srv_b.server_port}"
+
+            # /api/drafts/status was NEVER called; summary must reconcile & attribute all stages!
+            st2, body2 = self._req(srv_b.server_port, "GET", "/api/telemetry/summary?window_hours=24", origin=orig_b)
+            self.assertEqual(st2, 200)
+            f2 = {row["key"]: row for row in body2["summary"]["funnel"]}
+            self.assertEqual(f2["discuss_started"]["count"], 1)
+            self.assertEqual(f2["draft_proposed"]["count"], 1)
+            self.assertEqual(f2["draft_proposed"]["pct"], 100)
+            self.assertEqual(f2["approval_committed"]["count"], 1)
+            self.assertEqual(f2["approval_committed"]["pct"], 100)
+            self.assertEqual(f2["task_completed"]["count"], 1)
+            self.assertEqual(f2["task_completed"]["pct"], 100)
 
 
 if __name__ == "__main__":

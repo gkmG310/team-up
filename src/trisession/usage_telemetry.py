@@ -129,6 +129,24 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_telemetry_snapshots_ts ON telemetry_snapshots(ts_ms)"
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS telemetry_draft_links (
+            request_id TEXT PRIMARY KEY,
+            discussion_id TEXT NOT NULL DEFAULT '',
+            task_id TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'pending',
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_telemetry_draft_links_state ON telemetry_draft_links(state, updated_at_ms)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_telemetry_draft_links_task ON telemetry_draft_links(task_id)"
+    )
 
 
 def _clean_token(value: object, *, default: str = "", max_len: int = 64) -> str:
@@ -340,6 +358,54 @@ def record_event(
     return int(cur.lastrowid or 0)
 
 
+def upsert_draft_link(
+    conn: sqlite3.Connection,
+    *,
+    request_id: str,
+    discussion_id: str = "",
+    task_id: str = "",
+    state: str = "pending",
+    ts_ms: int | None = None,
+) -> None:
+    """Persist durable request -> discussion / task attribution across restarts and closed pages."""
+    req = str(request_id or "").strip()
+    if not req:
+        return
+    ensure_schema(conn)
+    disc = str(discussion_id or "").strip()[:64]
+    tid = str(task_id or "").strip()[:64]
+    st = str(state or "pending").strip()[:32] or "pending"
+    now = int(ts_ms) if isinstance(ts_ms, int) and ts_ms > 0 else int(time.time() * 1000)
+    conn.execute(
+        """
+        INSERT INTO telemetry_draft_links (request_id, discussion_id, task_id, state, created_at_ms, updated_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(request_id) DO UPDATE SET
+            discussion_id = CASE WHEN excluded.discussion_id != '' THEN excluded.discussion_id ELSE telemetry_draft_links.discussion_id END,
+            task_id = CASE WHEN excluded.task_id != '' THEN excluded.task_id ELSE telemetry_draft_links.task_id END,
+            state = excluded.state,
+            updated_at_ms = excluded.updated_at_ms
+        """,
+        (req, disc, tid, st, now, now),
+    )
+
+
+def list_pending_draft_links(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 32,
+) -> list[tuple[str, str]]:
+    """Return pending/queued draft request IDs with their originating discussion IDs."""
+    ensure_schema(conn)
+    rows = conn.execute(
+        "SELECT request_id, discussion_id FROM telemetry_draft_links "
+        "WHERE state IN ('pending', 'queued') AND task_id = '' "
+        "ORDER BY updated_at_ms DESC LIMIT ?",
+        (max(1, min(int(limit), 128)),),
+    ).fetchall()
+    return [(str(r[0] or ""), str(r[1] or "")) for r in rows if r and r[0]]
+
+
 def backfill_task_discussion_link(
     conn: sqlite3.Connection,
     *,
@@ -348,11 +414,27 @@ def backfill_task_discussion_link(
     discussion_id: str = "",
 ) -> None:
     """Attach canonical task_id / discussionId across pending propose and snapshot-first committed rows."""
+    ensure_schema(conn)
     req = str(request_id or "").strip()
     tid = str(task_id or "").strip()
     disc = str(discussion_id or "").strip()
-    if not (tid or disc):
+    if req and not disc:
+        row_d = conn.execute(
+            "SELECT discussion_id FROM telemetry_draft_links WHERE request_id=?",
+            (req,),
+        ).fetchone()
+        if row_d and row_d[0]:
+            disc = str(row_d[0]).strip()
+    if not (req or tid or disc):
         return
+    if req:
+        upsert_draft_link(
+            conn,
+            request_id=req,
+            discussion_id=disc,
+            task_id=tid,
+            state="committed" if tid else "pending",
+        )
     if req and tid:
         conn.execute(
             "UPDATE telemetry_events SET task_id=? "
@@ -676,34 +758,47 @@ def analyze_breakpoints(
     handback_branch_count = len(handback_branch_entities)
     completed_task_count = len(completed_task_entities)
 
+    draft_link_rows = conn.execute(
+        "SELECT request_id, discussion_id, task_id FROM telemetry_draft_links WHERE discussion_id != ''"
+    ).fetchall()
+    req_to_disc: dict[str, str] = {}
+    task_to_disc: dict[str, set[str]] = {}
+    for _l_req, _l_disc, _l_tid in draft_link_rows:
+        ld = str(_l_disc or "").strip()
+        if ld and ld in discuss_entities:
+            lr = str(_l_req or "").strip()
+            lt = str(_l_tid or "").strip()
+            if lr:
+                req_to_disc[lr] = ld
+            if lt:
+                task_to_disc.setdefault(lt, set()).add(ld)
+
+    for _ent, _tid, _edisc in (*draft_propose_links, *approval_committed_links):
+        if _edisc and _edisc in discuss_entities:
+            if _ent and _ent not in discuss_entities:
+                req_to_disc.setdefault(_ent, _edisc)
+            if _tid:
+                task_to_disc.setdefault(_tid, set()).add(_edisc)
+
     converted_discuss_entities: set[str] = set()
     for p_ent, _p_tid, p_disc in draft_propose_links:
         if p_disc and p_disc in discuss_entities:
             converted_discuss_entities.add(p_disc)
-    for p_ent, p_tid, p_disc in draft_propose_links:
-        if p_disc:
-            continue
-        if p_ent in discuss_entities:
+        elif p_ent in req_to_disc:
+            converted_discuss_entities.add(req_to_disc[p_ent])
+        elif p_ent in discuss_entities:
             converted_discuss_entities.add(p_ent)
-        elif p_tid and p_tid in discuss_by_task and len(discuss_by_task[p_tid]) == 1:
-            only_disc = next(iter(discuss_by_task[p_tid]))
-            converted_discuss_entities.add(only_disc)
     converted_discuss_count = len(converted_discuss_entities)
-
-    task_to_disc: dict[str, set[str]] = {}
-    for _ent, _tid, _edisc in (*draft_propose_links, *approval_committed_links):
-        if _edisc and _edisc in discuss_entities and _tid:
-            task_to_disc.setdefault(_tid, set()).add(_edisc)
 
     def _resolve_disc(ent: str, tid: str, explicit_disc: str) -> str | None:
         if explicit_disc and explicit_disc in discuss_entities:
             return explicit_disc
         if ent and ent in discuss_entities:
             return ent
+        if ent and ent in req_to_disc:
+            return req_to_disc[ent]
         if tid and len(task_to_disc.get(tid, ())) == 1:
             return next(iter(task_to_disc[tid]))
-        if tid and len(discuss_by_task.get(tid, ())) == 1:
-            return next(iter(discuss_by_task[tid]))
         return None
 
     dispatch_conversion = round(min(1.0, converted_discuss_count / discuss_count), 4) if discuss_count > 0 else None

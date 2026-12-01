@@ -3419,6 +3419,386 @@ function findAll(el, pred, acc = []) {
         self.assertEqual(len(propose_received), 1)
         self.assertIn("保留只读离线归档", propose_received[0]["scope"])
 
+    def test_blocker2_pause_timeout_out_of_order_concurrency_and_reload_sse_replay(self) -> None:
+        import shutil
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node binary required")
+        wb_js = Path(__file__).resolve().parents[1] / "window" / "kimi_vendor" / "workbench.js"
+
+        # 1. Model timeout 504 on pause + out-of-order concurrent response MUST preserve dispatch lock & constraints
+        if True:
+            enter_a = threading.Event()
+            release_a = threading.Event()
+            mode_ctrl = {"behavior": "ok"}
+
+            def _ctrl_discusser(latest_user, _ctx):
+                if mode_ctrl["behavior"] == "timeout":
+                    time.sleep(0.55)
+                    return {"reply": "late after deadline", "readyToDispatch": True}
+                if mode_ctrl["behavior"] == "block_a" and "并发普通追问" in latest_user:
+                    enter_a.set()
+                    release_a.wait(timeout=5.0)
+                    return {
+                        "reply": "普通追问完成，可以派工",
+                        "title": "并发测试",
+                        "suggestedRoles": ["dsh", "opencode"],
+                        "bakeoffSuggested": True,
+                        "readyToDispatch": True,
+                    }
+                return {
+                    "reply": f"回复：{latest_user[:30]}",
+                    "title": "讨论生命周期",
+                    "suggestedRoles": ["dsh", "opencode"],
+                    "bakeoffSuggested": True,
+                    "readyToDispatch": True,
+                }
+
+            snap = {"contractVersion": "2.2.0", "projectId": "proj-default", "task": {"id": "no-task", "title": ""}, "agents": []}
+            srv_to, orig_to, _c_to, _db_to = self._start_server(
+                lead_discusser=_ctrl_discusser, snapshot=snap, lead_request_budget_sec=0.35,
+            )
+            hdrs_to = {"Origin": orig_to, "Content-Type": "application/json"}
+
+            def _post_discuss_to(payload):
+                st, raw, _ = self._req(srv_to.server_port, "POST", "/api/lead/discuss", body=payload, headers=hdrs_to)
+                return st, json.loads(raw.decode("utf-8"))
+
+            # A. Turn 1 unlocked -> Turn 2 pause hits 504 timeout -> Turn 3 ordinary follow-up MUST stay locked!
+            t1_st, t1_body = _post_discuss_to({
+                "discussion_id": "disc-timeout-1",
+                "mode": "discuss",
+                "messages": [{"role": "user", "content": "比较两个方案，必须保留只读归档"}],
+            })
+            self.assertEqual(t1_st, 200)
+            self.assertTrue(t1_body["discussion"]["readyToDispatch"])
+
+            mode_ctrl["behavior"] = "timeout"
+            t2_st, t2_body = _post_discuss_to({
+                "discussion_id": "disc-timeout-1",
+                "mode": "discuss",
+                "messages": [
+                    {"role": "user", "content": "比较两个方案，必须保留只读归档"},
+                    {"role": "assistant", "content": t1_body["discussion"]["reply"]},
+                    {"role": "user", "content": "暂停派工，先继续分析"},
+                ],
+            })
+            self.assertEqual(t2_st, 504)
+            self.assertEqual(t2_body["code"], "lead_timeout")
+
+            # After 504 on pause: /api/events has lead_discuss_state + discussionStates AND /api/drafts/propose is blocked (409)!
+            ev_st, ev_raw, _ = self._req(srv_to.server_port, "GET", "/api/events?since=0", headers={"Origin": orig_to})
+            self.assertEqual(ev_st, 200)
+            ev_body = json.loads(ev_raw.decode("utf-8"))
+            self.assertTrue(any(
+                e.get("meta", {}).get("subkind") == "lead_discuss_state"
+                and e.get("meta", {}).get("discussionState", {}).get("dispatchLocked") is True
+                for e in ev_body.get("events", [])
+            ))
+            prop_st, prop_raw, _ = self._req(
+                srv_to.server_port, "POST", "/api/drafts/propose",
+                body={"request_id": "start-" + "b" * 32, "title": "Blocked", "scope": "s", "plan": {"dsh": "a", "codex": "c"}},
+                headers={**hdrs_to, "X-TeamUp-Discussion-Id": "disc-timeout-1"},
+            )
+            self.assertEqual(prop_st, 409)
+            self.assertEqual(json.loads(prop_raw.decode("utf-8"))["code"], "discussion_dispatch_locked")
+
+            # TASK-shaped discussion_id must be rejected cleanly
+            bad_did_st, bad_did_body = _post_discuss_to({
+                "discussion_id": "TASK-AABB1234",
+                "mode": "discuss",
+                "messages": [{"role": "user", "content": "碰撞检查"}],
+            })
+            self.assertEqual(bad_did_st, 400)
+            self.assertEqual(bad_did_body["code"], "invalid_discussion_id")
+
+            mode_ctrl["behavior"] = "ok"
+            for m in ("discuss", "bakeoff"):
+                t3_st, t3_body = _post_discuss_to({
+                    "discussion_id": "disc-timeout-1",
+                    "mode": m,
+                    "messages": [
+                        {"role": "user", "content": "比较两个方案，必须保留只读归档"},
+                        {"role": "assistant", "content": t1_body["discussion"]["reply"]},
+                        {"role": "user", "content": "继续分析方案 A 的风险"},
+                    ],
+                })
+                self.assertEqual(t3_st, 200)
+                self.assertFalse(t3_body["discussion"]["readyToDispatch"], msg=f"504 pause lost on {m}")
+                self.assertTrue(t3_body["discussion"]["discussionState"]["dispatchLocked"])
+                self.assertIsNone(t3_body["discussion"]["dispatchDraft"])
+                self.assertIsNone(t3_body["discussion"]["bakeoffDraft"])
+
+            # B. Concurrency out-of-order: Request A (normal) starts first; Request B (pause) completes first;
+            # releasing Request A later MUST NOT overwrite pause, and its response MUST be clamped!
+            srv, orig, _c, _db = self._start_server(
+                lead_discusser=_ctrl_discusser, snapshot=snap,
+            )
+            hdrs = {"Origin": orig, "Content-Type": "application/json"}
+
+            def _post_discuss(payload):
+                st, raw, _ = self._req(srv.server_port, "POST", "/api/lead/discuss", body=payload, headers=hdrs)
+                return st, json.loads(raw.decode("utf-8"))
+
+            b1_st, _ = _post_discuss({
+                "discussion_id": "disc-ooo-1",
+                "mode": "discuss",
+                "messages": [{"role": "user", "content": "评估并发讨论方案"}],
+            })
+            self.assertEqual(b1_st, 200)
+
+            res_a_holder: dict[str, tuple[int, dict]] = {}
+
+            def _run_a():
+                res_a_holder["res"] = _post_discuss({
+                    "discussion_id": "disc-ooo-1",
+                    "mode": "discuss",
+                    "messages": [
+                        {"role": "user", "content": "评估并发讨论方案"},
+                        {"role": "assistant", "content": "方案已列出"},
+                        {"role": "user", "content": "并发普通追问细节"},
+                    ],
+                })
+
+            mode_ctrl["behavior"] = "block_a"
+            th_a = threading.Thread(target=_run_a, daemon=True)
+            th_a.start()
+            self.assertTrue(enter_a.wait(timeout=3.0))
+
+            pause_st, pause_body = _post_discuss({
+                "discussion_id": "disc-ooo-1",
+                "mode": "discuss",
+                "messages": [
+                    {"role": "user", "content": "评估并发讨论方案"},
+                    {"role": "assistant", "content": "方案已列出"},
+                    {"role": "user", "content": "暂停派工，暂不提交"},
+                ],
+            })
+            self.assertEqual(pause_st, 200)
+            self.assertTrue(pause_body["discussion"]["discussionState"]["dispatchLocked"])
+            seq_pause = pause_body["discussion"]["discussionState"]["stateSeq"]
+
+            release_a.set()
+            th_a.join(timeout=5.0)
+            st_a, body_a = res_a_holder["res"]
+            self.assertEqual(st_a, 200)
+            self.assertFalse(body_a["discussion"]["readyToDispatch"])
+            self.assertIsNone(body_a["discussion"]["dispatchDraft"])
+            self.assertIsNone(body_a["discussion"]["bakeoffDraft"])
+            self.assertTrue(body_a["discussion"]["discussionState"]["dispatchLocked"])
+            self.assertGreaterEqual(body_a["discussion"]["discussionState"]["stateSeq"], seq_pause)
+
+            # Follow-up after out-of-order return still stays locked
+            mode_ctrl["behavior"] = "ok"
+            after_st, after_body = _post_discuss({
+                "discussion_id": "disc-ooo-1",
+                "mode": "discuss",
+                "messages": [
+                    {"role": "user", "content": "评估并发讨论方案"},
+                    {"role": "assistant", "content": "方案已列出"},
+                    {"role": "user", "content": "再看一眼性能"},
+                ],
+            })
+            self.assertEqual(after_st, 200)
+            self.assertFalse(after_body["discussion"]["readyToDispatch"])
+            self.assertTrue(after_body["discussion"]["discussionState"]["dispatchLocked"])
+
+        # 2. Reload / SSE replay in Node VM: historical unlocked cards become disabled, stale events cannot unlock, explicit unlock re-enables
+        reload_vm = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const wbCode = fs.readFileSync(process.argv[1], 'utf8');
+
+class FakeNode {
+  constructor(tag, id = '') {
+    this.tagName = String(tag).toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.listeners = {};
+    this.dataset = {};
+    this.style = { setProperty() {} };
+    this.classList = {
+      _set: new Set(),
+      add: (...a) => a.forEach((x) => this.classList._set.add(x)),
+      remove: (...a) => a.forEach((x) => this.classList._set.delete(x)),
+      toggle: (x, f) => (f === undefined ? (this.classList._set.has(x) ? this.classList._set.delete(x) : this.classList._set.add(x)) : (f ? this.classList._set.add(x) : this.classList._set.delete(x))),
+      contains: (x) => this.classList._set.has(x),
+    };
+    this.attributes = {};
+    this.options = [];
+    this.hidden = false;
+    this.disabled = false;
+    this.value = '';
+    this.textContent = '';
+    this.className = '';
+  }
+  append(...items) {
+    for (const item of items) {
+      if (item && typeof item === 'object') this.children.push(item);
+      else if (item !== undefined && item !== null) this.children.push({ nodeType: 3, textContent: String(item), children: [] });
+    }
+  }
+  replaceChildren(...items) { this.children = []; this.append(...items); }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  focus() {}
+  blur() {}
+  remove() {}
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 20 }; }
+  click() { if (!this.disabled) (this.listeners.click || []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} })); }
+}
+
+const byId = new Map();
+const getEl = (id) => {
+  if (!byId.has(id)) {
+    const tag = id.includes('select') || id === 'composer-mode' || id === 'approval-tier' ? 'select' : (id === 'teamup-draft' ? 'form' : 'div');
+    const el = new FakeNode(tag, id);
+    if (id === 'composer-mode') el.value = 'discuss';
+    if (id === 'approval-tier') el.value = 'auto';
+    byId.set(id, el);
+  }
+  return byId.get(id);
+};
+
+let proposeCount = 0;
+let sseHandler = null;
+const eventsReplay = [
+  {
+    id: 'ev-r1', seq: 1, projectId: 'proj-default', taskId: 'TASK-RELOAD1', senderRole: 'codex', kind: 'lead_summary',
+    text: 'Turn 1 ready', ts: '2026-12-01T10:00:00Z',
+    meta: {
+      subkind: 'lead_discuss', discussionId: 'disc-r1', stateSeq: 1, mode: 'discuss', title: 'Reload Check',
+      suggestedRoles: ['dsh', 'opencode'], bakeoffSuggested: true, readyToDispatch: true,
+      discussionState: { dispatchLocked: false, constraints: [], pinnedGoal: 'Reload Check', discussionId: 'disc-r1', stateSeq: 1 },
+      dispatchDraft: { title: 'Reload Check', scope: 's', plan: { dsh: 'a', opencode: 'b', codex: 'c' } },
+    },
+  },
+  {
+    id: 'ev-r2', seq: 2, projectId: 'proj-default', taskId: 'TASK-RELOAD1', senderRole: 'codex', kind: 'lead_summary',
+    text: 'Turn 2 paused', ts: '2026-12-01T10:01:00Z',
+    meta: {
+      subkind: 'lead_discuss', discussionId: 'disc-r1', stateSeq: 2, mode: 'discuss', title: 'Reload Check',
+      suggestedRoles: ['dsh', 'opencode'], bakeoffSuggested: false, readyToDispatch: false,
+      discussionState: { dispatchLocked: true, constraints: ['只比较不派工'], pinnedGoal: 'Reload Check', discussionId: 'disc-r1', stateSeq: 2 },
+      dispatchDraft: null,
+    },
+  },
+];
+
+const sandbox = {
+  console, Math, Date, JSON, Set, Map, WeakMap, Array, Object, String, Number, Boolean,
+  TextEncoder, AbortSignal: { timeout: () => undefined },
+  Event: class Event { constructor(t) { this.type = t; } },
+  crypto: { randomUUID: (() => { let i = 0; return () => '10000000-0000-4000-9000-' + String(++i).padStart(12, '0'); })() },
+  fetch: async (url) => {
+    const p = String(url);
+    if (p.startsWith('/api/events')) return { ok: true, status: 200, async json() { return { ok: true, events: eventsReplay, latestSeq: 2, hasMore: false }; } };
+    if (p.startsWith('/api/drafts/propose')) { proposeCount += 1; return { ok: true, status: 202, async json() { return { ok: true, requestId: 'start-' + 'a'.repeat(32), state: 'pending' }; } }; }
+    return { ok: true, status: 200, async json() { return { ok: true }; } };
+  },
+  EventSource: class FakeES {
+    constructor() {
+      sseHandler = this;
+      this.listeners = {};
+      setTimeout(() => {
+        if (typeof this.onopen === 'function') this.onopen();
+        for (const ev of eventsReplay) {
+          this.emit(ev);
+        }
+      }, 10);
+    }
+    addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); }
+    emit(evObj) {
+      const msg = { data: JSON.stringify(evObj) };
+      const list = this.listeners[evObj.kind] || [];
+      if (list.length) list.forEach((fn) => fn(msg));
+      else if (typeof this.onmessage === 'function') this.onmessage(msg);
+    }
+    close() {}
+  },
+  document: {
+    body: new FakeNode('body'), head: new FakeNode('head'),
+    getElementById: getEl, querySelector: () => null, querySelectorAll: () => [],
+    createElement: (t) => new FakeNode(t), createElementNS: (_ns, t) => new FakeNode(t),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt), children: [] }),
+    addEventListener() {},
+  },
+  window: {
+    innerWidth: 1440,
+    SANYUAN_WINDOW_META: { online: true, stale: false },
+    SANYUAN_SAMPLE: { contractVersion: '2.2.0', projectId: 'proj-default', task: { id: 'TASK-RELOAD1', title: 'Reload Check' }, agents: [{ id: 'codex', activity: { state: 'executing' } }] },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    matchMedia: () => ({ matches: true }),
+    setTimeout, clearTimeout, addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+    requestAnimationFrame: (fn) => fn(),
+  },
+};
+sandbox.document.defaultView = sandbox.window;
+sandbox.window.document = sandbox.document;
+sandbox.window.fetch = sandbox.fetch;
+sandbox.window.EventSource = sandbox.EventSource;
+vm.runInNewContext(wbCode, sandbox);
+
+function findAll(el, pred, acc = []) {
+  if (!el || typeof el !== 'object') return acc;
+  if (pred(el)) acc.push(el);
+  for (const ch of (el.children || [])) findAll(ch, pred, acc);
+  return acc;
+}
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 80));
+  const navBtn = findAll(getEl('project-tree'), (n) => String(n.className || '').includes('task-nav-item'))[0];
+  assert(navBtn, 'Live task nav item expected in project-tree');
+  navBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  const btnsAfterReload = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工' || n.textContent === '发起比稿');
+  assert.strictEqual(btnsAfterReload.length, 4, 'Expected 2 cards x 2 buttons after reload replay');
+  assert(btnsAfterReload.every((b) => b.disabled === true), 'Pause state from event #2 MUST disable historical card #1 AND card #2 buttons after reload');
+
+  // Out-of-order stale SSE replay (stateSeq: 1) MUST NOT unlock
+  assert(sseHandler && typeof sseHandler.emit === 'function', 'SSE handler expected');
+  sseHandler.emit({
+    id: 'ev-stale', seq: 3, projectId: 'proj-default', taskId: 'TASK-RELOAD1', senderRole: 'codex', kind: 'lead_summary',
+    text: 'Stale late unlock', ts: '2026-12-01T10:02:00Z',
+    meta: {
+      subkind: 'lead_discuss', discussionId: 'disc-r1', stateSeq: 1, mode: 'discuss', title: 'Reload Check',
+      suggestedRoles: ['dsh', 'opencode'], bakeoffSuggested: true, readyToDispatch: true,
+      discussionState: { dispatchLocked: false, constraints: [], pinnedGoal: 'Reload Check', discussionId: 'disc-r1', stateSeq: 1 },
+      dispatchDraft: { title: 'Reload Check', scope: 's', plan: { dsh: 'a', opencode: 'b', codex: 'c' } },
+    },
+  });
+  const btnsAfterStale = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工' || n.textContent === '发起比稿');
+  assert(btnsAfterStale.every((b) => b.disabled === true), 'Stale SSE event with lower stateSeq MUST NOT unlock');
+  assert.strictEqual(proposeCount, 0);
+
+  // Explicit unlock SSE event with higher stateSeq: 3 re-enables dispatch
+  sseHandler.emit({
+    id: 'ev-unlock', seq: 4, projectId: 'proj-default', taskId: 'TASK-RELOAD1', senderRole: 'codex', kind: 'lead_summary',
+    text: 'Explicit unlock', ts: '2026-12-01T10:03:00Z',
+    meta: {
+      subkind: 'lead_discuss', discussionId: 'disc-r1', stateSeq: 3, mode: 'discuss', title: 'Reload Check',
+      suggestedRoles: ['dsh', 'opencode'], bakeoffSuggested: true, readyToDispatch: true,
+      discussionState: { dispatchLocked: false, constraints: ['只比较不派工'], pinnedGoal: 'Reload Check', discussionId: 'disc-r1', stateSeq: 3 },
+      dispatchDraft: { title: 'Reload Check', scope: 's', plan: { dsh: 'a', opencode: 'b', codex: 'c' } },
+    },
+  });
+  const dispAfterUnlock = findAll(getEl('draft-history'), (n) => n.textContent === '按此派工');
+  assert(dispAfterUnlock.some((b) => b.disabled === false), 'Explicit unlock with higher stateSeq MUST re-enable dispatch');
+  console.log('RELOAD_SSE_PAUSE_VM_OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc_reload = subprocess.run(
+            [node, "-e", reload_vm, str(wb_js)],
+            capture_output=True, text=True, encoding="utf-8", timeout=20, check=False,
+        )
+        self.assertEqual(proc_reload.returncode, 0, msg=f"Reload/SSE pause VM test failed:\n{proc_reload.stderr}\n{proc_reload.stdout}")
+        self.assertIn("RELOAD_SSE_PAUSE_VM_OK", proc_reload.stdout)
 
 
 if __name__ == "__main__":
