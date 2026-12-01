@@ -1,9 +1,5 @@
 # Preserve the bytes pinned by the window FROZEN manifests in fresh checkouts.
 window/vendor/self-check-evidence.json text eol=crlf
-window/kimi_vendor/dsh-adapter.js -text whitespace=cr-at-eol
-window/kimi_vendor/index.html text eol=crlf
-window/kimi_vendor/public-projection.js text eol=crlf
-window/kimi_vendor/styles.css text eol=crlf
-window/kimi_vendor/window-status.js text eol=crlf
+window/kimi_vendor/* text eol=lf
 # cmd.exe parses the UTF-8 Windows launcher reliably with CRLF.
 window/run_window.cmd text eol=crlf
