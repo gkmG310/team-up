@@ -855,9 +855,23 @@ class NativeIdentityTest(KimiTestBase):
         harness.upstream.prompts_data = {
             "active": [], "queued": [{"prompt_id": "p-native-1",
                                       "user_message_id": "m-1"}]}
-        status, result = harness.deliver()
+        replace = os.replace
+        denied = [False]
+
+        def replace_after_transient_lock(source, destination):
+            if Path(destination) == harness.state_path and harness.upstream.prompt_calls and not denied[0]:
+                denied[0] = True
+                error = PermissionError("transient sharing violation")
+                error.winerror = 32
+                raise error
+            return replace(source, destination)
+
+        with mock.patch.object(bridge.os, "replace", side_effect=replace_after_transient_lock):
+            status, result = harness.deliver()
         self.assertEqual(status, 200, result)
         self.assertEqual(result["state"], "delivered", result)
+        self.assertTrue(denied[0])
+        self.assertEqual(harness.upstream.prompt_calls, 1)
 
 
 # ---------------------------------------------------------------------------

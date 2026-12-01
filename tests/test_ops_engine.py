@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -339,6 +340,8 @@ class OpsEngineTests(unittest.TestCase):
         self.assertIn("explorer.exe", content)
         self.assertIn("$PSCommandPath", content)
 
+        # Let each PowerShell discover the modules for its own runtime.
+        ps_env = {name: value for name, value in os.environ.items() if name.upper() != "PSMODULEPATH"}
         shells = []
         ps51_default = Path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
         if ps51_default.is_file():
@@ -360,7 +363,7 @@ class OpsEngineTests(unittest.TestCase):
                 )
                 proc = subprocess.run(
                     [shell, "-NoProfile", "-NonInteractive", "-Command", script],
-                    capture_output=True,
+                    capture_output=True, env=ps_env,
                     text=True,
                     check=False,
                 )
@@ -693,7 +696,7 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
 """
             proc = subprocess.run(
                 [shell, "-NoProfile", "-NonInteractive", "-Command", ps_check],
-                capture_output=True,
+                capture_output=True, env=ps_env,
                 text=True,
                 check=False,
             )
@@ -705,7 +708,7 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
                     status_proc = subprocess.run(
                         [sh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                          "-File", str(TEAMUP_OPS_PS1), "-Action", "Status", "-ActiveTag", "00000000", "-Json"],
-                        capture_output=True,
+                        capture_output=True, env=ps_env,
                         text=True,
                         encoding="utf-8",
                         check=False,
@@ -734,7 +737,7 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
                         upg = subprocess.run(
                             [sh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                              "-File", str(TEAMUP_OPS_PS1), *upg_args],
-                            capture_output=True,
+                            capture_output=True, env=ps_env,
                             text=True,
                             encoding="utf-8",
                             check=False,
@@ -745,7 +748,7 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
                     heal = subprocess.run(
                         [sh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                          "-File", str(TEAMUP_OPS_PS1), "-Action", "Heal"],
-                        capture_output=True,
+                        capture_output=True, env=ps_env,
                         text=True,
                         encoding="utf-8",
                         check=False,

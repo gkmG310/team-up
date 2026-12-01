@@ -685,7 +685,15 @@ class BridgeState:
             os.fsync(descriptor)
             os.close(descriptor)
             descriptor = None
-            os.replace(temporary, self.path)
+            for delay in (0.02, 0.05, 0.10, None):
+                try:
+                    os.replace(temporary, self.path)
+                    break
+                except OSError as error:
+                    # Windows readers may briefly hold a handle that denies replacement.
+                    if delay is None or getattr(error, "winerror", None) not in (5, 32, 33):
+                        raise
+                    time.sleep(delay)
             try:
                 fd = os.open(str(self.initialized_path), os.O_WRONLY | os.O_CREAT, 0o600)
                 try:
