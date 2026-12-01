@@ -926,6 +926,7 @@ checks:
         from trisession import attempt_worktree, headless_coordinator as coordinator
         from trisession.admin_auth import directory_physical_identity
         from trisession.core import DomainError, Service, canonical, digest, utcnow
+        import sqlite3
 
         if shutil.which("git") is None and not Path("C:/Program Files/Git/cmd/git.exe").is_file():
             self.skipTest("git binary required")
@@ -970,6 +971,7 @@ checks:
                 "desktopSession": 7,
                 "deadline": deadline,
                 "pathsSha256": digest(["app.txt"]),
+                "receiptSha256": hashlib.sha256(b'{"origin":"headless_cli_job","ok":true}').hexdigest(),
                 "state": "finished",
                 "result": {
                     "outcome": "completed",
@@ -1113,6 +1115,20 @@ checks:
             self.assertEqual(att2["write_state"], "unknown")
             svc2.recover_manual_worktrees()
             self.assertEqual(_git(repo2, "--git-dir", str(repo2), "rev-parse", f"refs/heads/{br2}"), base2)
+            # A reader present after the final guard must not defer the commit.
+            with svc2.store.connect() as reader:
+                reader.execute("BEGIN")
+                reader.execute("SELECT count(*) FROM events").fetchone()
+                checked = []
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    svc2.store.record(
+                        "probe.lease_commit", rows={}, task_id=tid2,
+                        before_final_commit=lambda _: checked.append(True),
+                    )
+                self.assertEqual(checked, [True])
+                reader.execute("ROLLBACK")
+            with svc2.store.connect() as conn:
+                self.assertFalse(conn.execute("SELECT 1 FROM events WHERE type='probe.lease_commit'").fetchone())
 
         # Verify untouched manual_awaiting_claim headless_cli with NULL native_delivery_json is NOT held by recovery
         with tempfile.TemporaryDirectory() as d3:
@@ -1134,6 +1150,21 @@ checks:
             self.assertEqual(rec3["held"], 0)
             hold_spy.assert_not_called()
             self.assertEqual(svc3.attempt(tid3, "antigravity", 1)["state"], "manual_awaiting_claim")
+
+            _git(wt3, "add", "app.txt")
+            _git(wt3, "-c", "user.name=Tester", "-c", "user.email=t@example.com",
+                 "commit", "-m", "Existing handback")
+            existing = _git(wt3, "rev-parse", "HEAD")
+            manual_worktree = json.loads(att3["worktree_json"])
+            manual_worktree.pop("execution_origin")
+            with svc3.store.connect() as conn:
+                conn.execute(
+                    "UPDATE attempts SET state='claimed', worktree_json=? WHERE task_id=?",
+                    (json.dumps(manual_worktree), tid3),
+                )
+            svc3._reconcile_uncommitted_headless_worktree(svc3.attempt(tid3, "antigravity", 1))
+            self.assertNotEqual(existing, base3)
+            self.assertEqual(_git(wt3, "rev-parse", "HEAD"), existing)
 
 
 if __name__ == "__main__":

@@ -552,7 +552,6 @@ def _finish(service, runtime, caller, attempt, lease, result):
         return {"ok": True, "state": "blocked", "code": diagnostic["reasonCode"]}
     stage = "headless_seal_unverified"
     has_deadline = isinstance(lease, dict) and ("deadline" in lease or "desktopSession" in lease)
-    artifact_path: Path | None = None
     try:
         meta = service._worktree_validate(attempt, at_base=True)
         root, acl, frozen = service._manual_worktree_acl(attempt)
@@ -618,17 +617,18 @@ def _finish(service, runtime, caller, attempt, lease, result):
         completion_kind = "code_changes"
         sealed = {**lease, "state": "finished", "result": result, "pathsSha256": digest(changed),
                   "completionKind": completion_kind}
-        attempt = _record(service, attempt, sealed, "headless.job_completed")
-        artifact = root / pin_material(attempt)[0]
         evidence = canonical({
             "origin": "headless_cli_job", "taskId": task_id, "role": role,
             "base": meta["base"], "changedPaths": changed, "completionKind": completion_kind,
             "noProjectChangesWarning": False, "readback": result,
         }).encode("utf-8")
+        receipt_sha = hashlib.sha256(evidence).hexdigest()
+        sealed["receiptSha256"] = receipt_sha
+        attempt = _record(service, attempt, sealed, "headless.job_completed")
+        artifact = root / pin_material(attempt)[0]
         with artifact.open("xb") as stream:
-            artifact_path = artifact
             stream.write(evidence)
-        item = {"path": str(artifact), "sha256": hashlib.sha256(evidence).hexdigest()}
+        item = {"path": str(artifact), "sha256": receipt_sha}
         claim = service._attempt_receipt(task_id, role, 1, "claim", "accepted")
         if not claim:
             raise ValueError("headless claim receipt is missing")
@@ -662,18 +662,12 @@ def _finish(service, runtime, caller, attempt, lease, result):
                                "warning": "code_not_written_to_worktree"})
         latest = service.attempt(task_id, role, 1)
         if latest and latest["state"] != "handed_back":
-            reconcile = getattr(service, "_reconcile_uncommitted_headless_worktree", None)
-            if callable(reconcile):
-                reconcile(
-                    latest,
-                    broker_receipt=artifact_path.name if artifact_path is not None else "",
-                )
-            if artifact_path is not None:
-                try:
-                    artifact_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            latest = _record(service, latest, {**_lease(latest), "state": "failed", "result": result,
+            # Retain a completed lease's pin identity for startup recovery.
+            saved_lease = _lease(latest)
+            if saved_lease.get("state") == "finished":
+                service._reconcile_uncommitted_headless_worktree(latest)
+            recovery_state = "finished" if saved_lease.get("state") == "finished" else "failed"
+            latest = _record(service, latest, {**saved_lease, "state": recovery_state, "result": result,
                                                "diagnostic": diagnostic}, "headless.handback_failed")
             service._hold_manual_worktree(latest, reason_code=stage)
         _emit_event(service, task_id=task_id, role=role, kind="worker_blocked",
@@ -719,7 +713,7 @@ def handle(service, req, caller):
                     if receipt:
                         return {"ok": True, "state": "accepted", "receiptId": receipt["receipt_id"]}
                     break
-                if attempt["state"] == "needs_verification" and lease["state"] == "failed":
+                if attempt["state"] == "needs_verification" and lease["state"] in ("failed", "finished"):
                     outcome = lease.get("result")
                     diagnostic = lease.get("diagnostic")
                     code = diagnostic.get("reasonCode") if isinstance(diagnostic, dict) else None

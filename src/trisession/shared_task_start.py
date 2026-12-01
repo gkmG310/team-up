@@ -271,7 +271,21 @@ def draft_status(service, request, session):
                             "WHERE request_id=? AND desktop_session=?", (ref, session)).fetchone() if exists else None)
         if row is None:
             raise _denied("task_draft_not_found")
-        return _reply(conn, ref, row)
+        result = _reply(conn, ref, row)
+        if result["state"] == "committed" and row[2]:
+            task = conn.execute("SELECT status FROM tasks WHERE task_id=?", (row[2],)).fetchone()
+            if task and task[0] == "accepted":
+                result["taskAccepted"] = True
+            elif task and task[0] == "cancelled":
+                result["taskCancelled"] = True
+            returned = [
+                role for (role,) in conn.execute(
+                    "SELECT role FROM branches WHERE task_id=? AND handback_state='final' ORDER BY role", (row[2],)
+                ) if role in ROLES
+            ]
+            if returned:
+                result["returnedRoles"] = returned
+        return result
 
 
 def pending(conn, session):

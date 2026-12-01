@@ -412,10 +412,10 @@ class TelemetryHttpApiTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server, f"http://127.0.0.1:{server.server_port}"
 
-    def _req(self, port: int, method: str, path: str, *, body=None, origin: str | None = None):
+    def _req(self, port: int, method: str, path: str, *, body=None, origin: str | None = None, extra_headers=None):
         conn = HTTPConnection("127.0.0.1", port, timeout=5)
         try:
-            headers = {}
+            headers = dict(extra_headers or {})
             payload = None
             if body is not None:
                 payload = body if isinstance(body, (str, bytes)) else json.dumps(body)
@@ -839,10 +839,11 @@ class TelemetryHttpApiTests(unittest.TestCase):
             self.addCleanup(srv1.shutdown)
             orig1 = f"http://127.0.0.1:{srv1.server_port}"
 
-            # Direct dispatch without X-TeamUp-Discussion-Id + completed snapshot
+            # A preallocated discussion ID must not retroactively gain credit.
             self.assertEqual(
                 self._req(srv1.server_port, "POST", "/api/drafts/propose", origin=orig1,
-                          body={"request_id": req1, "title": "Direct Done Task", "scope": "s", "plan": {"dsh": "a"}})[0],
+                          body={"request_id": req1, "title": "Direct Done Task", "scope": "s", "plan": {"dsh": "a"}},
+                          extra_headers={"X-TeamUp-Discussion-Id": "disc-post-done"})[0],
                 200,
             )
             self.assertEqual(self._req(srv1.server_port, "GET", "/api/events", origin=orig1)[0], 200)
@@ -875,15 +876,15 @@ class TelemetryHttpApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp2:
             db2 = Path(tmp2) / "closed_page.sqlite3"
             tid2 = "T-20261201-220002-cc33dd"
-            pub2 = _public_ref("TASK", tid2)
             req2 = "start-" + ("f" * 32)
             call_state = {"committed": False}
 
             def _dc2(op, **kw):
                 if op in ("propose_task", "propose_task_draft"):
-                    return {"ok": True, "requestId": kw["request_id"], "state": "pending"}
+                    raise OSError("coordinator accepted the proposal before the response was lost")
                 if call_state["committed"]:
-                    return {"ok": True, "requestId": kw.get("request_id", req2), "state": "committed", "taskId": tid2}
+                    return {"ok": True, "requestId": kw.get("request_id", req2), "state": "committed", "taskId": tid2,
+                            "taskAccepted": True, "returnedRoles": ["dsh"]}
                 return {"ok": True, "requestId": kw.get("request_id", req2), "state": "pending"}
 
             snap2 = {"snap": {"contractVersion": "2.2.0", "projectId": "proj-default", "task": {"id": "no-task", "title": ""}, "agents": []}}
@@ -909,7 +910,7 @@ class TelemetryHttpApiTests(unittest.TestCase):
                 resp_p = conn_p.getresponse()
                 resp_p.read()
                 conn_p.close()
-                self.assertEqual(resp_p.status, 202)
+                self.assertEqual(resp_p.status, 503)
             finally:
                 stop_a.set()
                 srv_a.shutdown()
@@ -921,9 +922,8 @@ class TelemetryHttpApiTests(unittest.TestCase):
             snap2["snap"] = {
                 "contractVersion": "2.2.0",
                 "projectId": "proj-default",
-                "task": {"id": pub2, "title": "Closed Page"},
-                "stardust": {"notification": "completed"},
-                "agents": [{"id": "dsh", "activity": {"state": "accepted"}}],
+                "task": {"id": "TASK-11AABBCC", "title": "Next task"},
+                "agents": [],
             }
             st_b = window.WindowState("", "tok", "", 0, snapshot_reader=lambda: snap2["snap"])
             stop_b = threading.Event()

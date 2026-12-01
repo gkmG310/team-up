@@ -3521,6 +3521,7 @@
       ? ownerProj.tasks.find((t) => (
         t.id !== sourceTask.id
         && t.sourceDiscussionTaskId === sourceTask.id
+        && (t.sourceDiscussionId || "_default") === cardDiscId
         && t._draftFingerprint === draftFp
       ))
       : null;
@@ -3551,7 +3552,7 @@
       ? sourceTask
       : createTaskInProject(ownerProjectId);
     targetTask.sourceDiscussionTaskId = sourceTask?.id || targetTask.id;
-    targetTask.sourceDiscussionId = sourceEv?.discussionId || sourceEv?.discussionState?.discussionId || sourceTask?.discussionId || "";
+    targetTask.sourceDiscussionId = cardDiscId === "_default" ? "" : cardDiscId;
     targetTask._draftFingerprint = draftFp;
     targetTask._hasSubmittedDraft = true;
     const sentProjectId = taskOwnerProjectId(targetTask) || activeProjectId;
@@ -3675,6 +3676,7 @@
           dispatchLocked: Boolean(sentTask.discussionState.dispatchLocked),
           constraints: Array.isArray(sentTask.discussionState.constraints) ? [...sentTask.discussionState.constraints] : [],
           pinnedGoal: String(sentTask.discussionState.pinnedGoal || ""),
+          stateSeq: sentTask.discussionState.stateSeq,
         }
         : null;
       if (!priorDiscussionState) {
@@ -4104,9 +4106,13 @@
     if (viewingAtReturn()) status.textContent = task?.statusNote || "";
     try {
       const postHeaders = { "Content-Type": "application/json" };
-      const discRef = String(task?.sourceDiscussionId || task?.discussionId || "").trim();
+      const discRef = String(task?.sourceDiscussionId || "").trim();
+      const lockScope = String(task?.discussionId || "").trim();
       if (/^[A-Za-z0-9_.:-]{1,64}$/.test(discRef)) {
         postHeaders["X-TeamUp-Discussion-Id"] = discRef;
+      }
+      if (/^[A-Za-z0-9_.:-]{1,64}$/.test(lockScope) && lockScope !== discRef) {
+        postHeaders["X-TeamUp-Discussion-Scope"] = lockScope;
       }
       const response = await fetch("/api/drafts/propose", {
         method: "POST", headers: postHeaders,
@@ -4140,7 +4146,7 @@
       const ownerProj = projects.find((p) => p.id === (taskOwnerProjectId(task) || activeProjectId)) || projects[0];
       const sourceTask = ownerProj?.tasks?.find((t) => t.id === task.sourceDiscussionTaskId) || null;
       if (sourceTask && task.draft) {
-        void launchDraftFromDiscussion(sourceTask, task.draft, true);
+        void launchDraftFromDiscussion(sourceTask, task.draft, true, { discussionId: task.sourceDiscussionId });
         return;
       }
     }
@@ -4183,6 +4189,10 @@
     }
     const evTaskId = typeof ev.taskId === "string" ? ev.taskId : "";
     const evProjectId = typeof ev.projectId === "string" ? ev.projectId : "";
+    if (ev.meta?.subkind === "lead_discuss_state" && evTaskId === "TASK-00000000") {
+      applyDiscussionSnapshots([{ ...ev.meta, projectId: evProjectId, taskId: "" }]);
+      return;
+    }
     let targetTask = evTaskId ? findTaskByRef(evTaskId, evProjectId) : null;
     if (!targetTask && !evTaskId) {
       const proj = evProjectId ? projects.find((p) => p.id === evProjectId) : findActiveProject();
@@ -4201,6 +4211,25 @@
   function stopEventTimers() {
     if (eventPollTimer) { window.clearTimeout(eventPollTimer); eventPollTimer = null; }
     if (eventReconnectTimer) { window.clearTimeout(eventReconnectTimer); eventReconnectTimer = null; }
+  }
+
+  function applyDiscussionSnapshots(states) {
+    if (!Array.isArray(states)) return;
+    let activeChanged = false;
+    for (const ds of states) {
+      if (!ds?.discussionState || !ds.projectId || !ds.discussionId) continue;
+      const target = ds.taskId
+        ? findTaskByRef(ds.taskId, ds.projectId)
+        : projects.find((p) => p.id === ds.projectId)?.tasks.find((task) => task.discussionId === ds.discussionId);
+      if (target) {
+        applyDiscussionStateToTask(target, ds.discussionState, {
+          discussionId: ds.discussionId,
+          stateSeq: ds.stateSeq,
+        });
+        activeChanged ||= target === findActiveTask();
+      }
+    }
+    if (activeChanged && activeView === "task") renderActiveWorkspace();
   }
 
   async function pollEventsOnce() {
@@ -4223,21 +4252,7 @@
         if (Number.isInteger(ev?.seq) && ev.seq > pageMaxSeq) pageMaxSeq = ev.seq;
         handleLiveChatEvent(ev, { advanceCursor: true });
       }
-      if (Array.isArray(res.data.discussionStates)) {
-        for (const ds of res.data.discussionStates) {
-          if (!ds || typeof ds !== "object" || !ds.discussionState) continue;
-          const dsProj = typeof ds.projectId === "string" ? ds.projectId : "";
-          const dsTid = typeof ds.taskId === "string" ? ds.taskId : "";
-          const dsTarget = dsTid ? findTaskByRef(dsTid, dsProj) : (findTaskByRef("TASK-00000000", dsProj) || findActiveTask());
-          if (dsTarget) {
-            applyDiscussionStateToTask(dsTarget, ds.discussionState, {
-              discussionId: ds.discussionId || "",
-              stateSeq: Number.isInteger(ds.stateSeq) ? ds.stateSeq : 0,
-            });
-          }
-        }
-        if (activeView === "task") renderActiveWorkspace();
-      }
+      applyDiscussionSnapshots(res.data.discussionStates);
       const pageCursor = res.data.cursor;
       const latestSeq = res.data.latestSeq ?? res.data.latest_seq;
       if (Number.isInteger(pageCursor) && pageCursor > lastEventSeq && (list.length > 0 || !Number.isInteger(latestSeq))) {
@@ -4295,6 +4310,9 @@
         } catch (_) {}
       };
       es.onmessage = onPayload;
+      es.addEventListener("discussion_states", (msgEvent) => {
+        try { applyDiscussionSnapshots(JSON.parse(msgEvent.data)); } catch (_) {}
+      });
       for (const kind of sseEventKinds) {
         es.addEventListener(kind, onPayload);
       }

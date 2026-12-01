@@ -276,6 +276,7 @@ def unpin_worktree_ref(
     base: str,
     *,
     expected_commit: str | None = None,
+    broker_receipt: str,
 ) -> bool:
     """Restore a worktree branch ref and index to base if an uncommitted pin drifted."""
     repo = _repo(repo)
@@ -285,7 +286,11 @@ def unpin_worktree_ref(
     rolled_back = False
     if current != base:
         if expected_commit is not None and current != expected_commit:
-            return False
+            raise ValueError("worktree branch no longer matches the uncommitted pin")
+        identity = _git(repo, "show", "-s", "--format=%P%n%s", current).decode("utf-8").splitlines()
+        if identity != [base, f"Team up handback {branch}"]:
+            raise ValueError("worktree branch does not contain an uncommitted handback pin")
+        _git(repo, "cat-file", "-e", f"{current}:{broker_receipt}")
         _git(repo, "update-ref", ref, base, current)
         rolled_back = True
     _git(repo, "read-tree", base, worktree=root, metadata=metadata)

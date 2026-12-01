@@ -3603,6 +3603,24 @@ function findAll(el, pred, acc = []) {
             self.assertFalse(after_body["discussion"]["readyToDispatch"])
             self.assertTrue(after_body["discussion"]["discussionState"]["dispatchLocked"])
 
+            first = {"role": "user", "content": "评估并发讨论方案"}
+            pause = {"role": "user", "content": "暂停派工"}
+            unlock = {"role": "user", "content": "确认派工"}
+            base_request = {"discussion_id": "disc-ooo-1", "mode": "discuss"}
+            _, latest = _post_discuss({**base_request, "messages": [
+                first, {"role": "user", "content": "继续比较"}, pause,
+            ]})
+            self.assertTrue(latest["discussion"]["discussionState"]["dispatchLocked"])
+            _, stale = _post_discuss({**base_request, "messages": [first, unlock]})
+            stale_state = stale["discussion"]["discussionState"]
+            self.assertTrue(stale_state["dispatchLocked"])
+            self.assertIsNone(stale["discussion"]["dispatchDraft"])
+            _, unlocked = _post_discuss({
+                **base_request, "messages": [first, unlock], "discussion_state": stale_state,
+            })
+            self.assertFalse(unlocked["discussion"]["discussionState"]["dispatchLocked"])
+            self.assertGreater(unlocked["discussion"]["discussionState"]["stateSeq"], stale_state["stateSeq"] + 1)
+
         # 2. Reload / SSE replay in Node VM: historical unlocked cards become disabled, stale events cannot unlock, explicit unlock re-enables
         reload_vm = r"""
 const fs = require('fs');

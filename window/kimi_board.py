@@ -539,7 +539,7 @@ def make_handler(
     db_lock = threading.Lock()
     reviews_lock = threading.Lock()
     policy_lock = threading.Lock()
-    lead_session_lock = threading.Lock()
+    lead_session_lock = threading.RLock()
     lead_session_cache: dict[tuple[str, str, str, str], dict[str, str]] = {}
     lead_discussion_states: dict[str, dict[str, Any]] = {}
     stored_reviews: list[dict[str, Any]] = []
@@ -558,10 +558,8 @@ def make_handler(
         "recorded_coord_order": deque(),
         "committed_ids": set(),
         "committed_order": deque(),
-        "draft_discussions": {},
         "verify_hook_states": {},
         "verify_hook_epochs": {},
-        "reconcile_cooldowns": {},
     }
 
     def _mark_seen_bounded(set_key: str, order_key: str, item_key: str, *, maxlen: int = 2048) -> bool:
@@ -602,6 +600,7 @@ def make_handler(
                 conn.execute("ALTER TABLE lead_discussion_state ADD COLUMN state_seq INTEGER NOT NULL DEFAULT 0")
             if "turn_count" not in disc_cols:
                 conn.execute("ALTER TABLE lead_discussion_state ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 0")
+            conn.commit()
             db_state["ready"] = True
         return conn
 
@@ -628,28 +627,43 @@ def make_handler(
             )
         if not (shared or db_state["path"] is not None):
             return 0, 0, None
-        try:
-            with db_lock, closing(_open_wb_db()) as conn:
-                row = conn.execute(
-                    "SELECT state_json, state_seq, turn_count FROM lead_discussion_state WHERE scope_key = ?",
-                    (scope_key,),
-                ).fetchone()
-            if not row or not row[0]:
-                return 0, 0, None
-            parsed = json.loads(row[0])
-            if isinstance(parsed, dict):
-                clean = _sanitize_disc_state_dict(parsed)
-                seq_val = int(row[1] or 0)
-                tc_val = int(row[2] or 0)
-                if len(lead_discussion_states) >= 128 and scope_key not in lead_discussion_states:
-                    lead_discussion_states.pop(next(iter(lead_discussion_states)))
-                lead_discussion_states[scope_key] = {"stateSeq": seq_val, "turnCount": tc_val, "state": clean}
-                return seq_val, tc_val, clean
-        except Exception:
+        with db_lock, closing(_open_wb_db()) as conn:
+            row = conn.execute(
+                "SELECT state_json, state_seq, turn_count FROM lead_discussion_state WHERE scope_key = ?",
+                (scope_key,),
+            ).fetchone()
+        if not row or not row[0]:
             return 0, 0, None
+        parsed = json.loads(row[0])
+        if isinstance(parsed, dict):
+            clean = _sanitize_disc_state_dict(parsed)
+            seq_val = int(row[1] or 0)
+            tc_val = int(row[2] or 0)
+            if len(lead_discussion_states) >= 128 and scope_key not in lead_discussion_states:
+                lead_discussion_states.pop(next(iter(lead_discussion_states)))
+            lead_discussion_states[scope_key] = {"stateSeq": seq_val, "turnCount": tc_val, "state": clean}
+            return seq_val, tc_val, clean
         return 0, 0, None
 
     def _write_disc_state_locked(scope_key: str, clean_state: dict[str, Any], *, state_seq: int, turn_count: int) -> None:
+        if shared or db_state["path"] is not None:
+            with db_lock, closing(_open_wb_db()) as conn:
+                conn.execute(
+                    "INSERT INTO lead_discussion_state(scope_key, state_json, state_seq, turn_count, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(scope_key) DO UPDATE SET "
+                    "state_json=excluded.state_json, state_seq=excluded.state_seq, "
+                    "turn_count=excluded.turn_count, updated_at=excluded.updated_at "
+                    "WHERE lead_discussion_state.state_seq <= excluded.state_seq",
+                    (
+                        scope_key,
+                        json.dumps(clean_state, ensure_ascii=False),
+                        int(state_seq),
+                        int(turn_count),
+                        int(time.time() * 1000),
+                    ),
+                )
+                conn.commit()
         if len(lead_discussion_states) >= 128 and scope_key not in lead_discussion_states:
             lead_discussion_states.pop(next(iter(lead_discussion_states)))
         lead_discussion_states[scope_key] = {
@@ -657,27 +671,6 @@ def make_handler(
             "turnCount": int(turn_count),
             "state": dict(clean_state),
         }
-        if shared or db_state["path"] is not None:
-            try:
-                with db_lock, closing(_open_wb_db()) as conn:
-                    conn.execute(
-                        "INSERT INTO lead_discussion_state(scope_key, state_json, state_seq, turn_count, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?) "
-                        "ON CONFLICT(scope_key) DO UPDATE SET "
-                        "state_json=excluded.state_json, state_seq=excluded.state_seq, "
-                        "turn_count=excluded.turn_count, updated_at=excluded.updated_at "
-                        "WHERE lead_discussion_state.state_seq <= excluded.state_seq",
-                        (
-                            scope_key,
-                            json.dumps(clean_state, ensure_ascii=False),
-                            int(state_seq),
-                            int(turn_count),
-                            int(time.time() * 1000),
-                        ),
-                    )
-                    conn.commit()
-            except Exception:
-                pass
 
     def _begin_disc_state_ingress(
         scope_key: str,
@@ -720,8 +713,11 @@ def make_handler(
 
             folded = lead_router.advance_discussion_state(effective_prior, messages_list)
             prior_was_locked = bool(effective_prior.get("dispatchLocked")) if isinstance(effective_prior, dict) else False
-            is_stale_lower_turn = bool(cur_state is not None and not is_fresh_turn1 and user_turn_count < cur_turn_count)
-            if is_stale_lower_turn and prior_was_locked:
+            client_seq = (client_disc_state or {}).get("stateSeq")
+            stale_unlock = client_seq != cur_seq and (
+                client_seq is not None or user_turn_count <= cur_turn_count
+            )
+            if prior_was_locked and stale_unlock:
                 folded["dispatchLocked"] = True
             ingress_seq = cur_seq + 1
             # Fail closed on ingress: immediately persist any pause/lock and extracted constraints,
@@ -747,22 +743,19 @@ def make_handler(
                         return True
             if not (shared or db_state["path"] is not None):
                 return False
-            try:
-                with db_lock, closing(_open_wb_db()) as conn:
-                    rows = conn.execute(
-                        "SELECT scope_key, state_json FROM lead_discussion_state WHERE scope_key LIKE ?",
-                        (f"%{suffix}",),
-                    ).fetchall()
-                for sk, raw_json in rows:
-                    if str(sk or "").endswith(suffix) and raw_json:
-                        parsed = json.loads(raw_json)
-                        if isinstance(parsed, dict) and parsed.get("dispatchLocked"):
-                            return True
-            except Exception:
-                return False
+            with db_lock, closing(_open_wb_db()) as conn:
+                rows = conn.execute(
+                    "SELECT scope_key, state_json FROM lead_discussion_state WHERE scope_key LIKE ?",
+                    (f"%{suffix}",),
+                ).fetchall()
+            for sk, raw_json in rows:
+                if str(sk or "").endswith(suffix) and raw_json:
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, dict) and parsed.get("dispatchLocked"):
+                        return True
         return False
 
-    def _snapshot_locked_disc_states(
+    def _snapshot_disc_states(
         *,
         project_id: str | None = None,
         task_id: str | None = None,
@@ -790,8 +783,6 @@ def make_handler(
                     pass
         out: list[dict[str, Any]] = []
         for sk, (sq, st) in collected.items():
-            if not st.get("dispatchLocked"):
-                continue
             parts = sk.split("|", 2)
             if len(parts) != 3:
                 continue
@@ -819,8 +810,11 @@ def make_handler(
             if latest_seq > ingress_seq and latest_state is not None:
                 return latest_seq, latest_state, True
             clean_state = _sanitize_disc_state_dict(result_state)
-            _write_disc_state_locked(scope_key, clean_state, state_seq=ingress_seq, turn_count=latest_tc)
-            return ingress_seq, clean_state, False
+            final_seq = ingress_seq + int(
+                bool((latest_state or {}).get("dispatchLocked")) != clean_state["dispatchLocked"]
+            )
+            _write_disc_state_locked(scope_key, clean_state, state_seq=final_seq, turn_count=latest_tc)
+            return final_seq, clean_state, False
 
     def _parse_client_discussion_state(raw: Any) -> dict[str, Any] | None:
         if raw is None:
@@ -828,6 +822,9 @@ def make_handler(
         if not isinstance(raw, dict):
             raise ValueError("invalid_discussion_state")
         out: dict[str, Any] = {}
+        state_seq = raw.get("stateSeq")
+        if type(state_seq) is int and state_seq > 0:
+            out["stateSeq"] = state_seq
         if "dispatchLocked" in raw:
             if not isinstance(raw["dispatchLocked"], bool):
                 raise ValueError("invalid_discussion_state")
@@ -997,88 +994,89 @@ def make_handler(
         except Exception:
             baseline_coord_ids = set()
 
-    def _reconcile_pending_draft_links(*, force: bool = False) -> None:
-        if db_state["path"] is None or not callable(draft_call):
+    def _observe_draft(result: dict[str, Any], *, submit: bool = False) -> None:
+        request_id, state = result.get("requestId"), result.get("state")
+        if not isinstance(request_id, str) or not DRAFT_ID.fullmatch(request_id) or state not in DRAFT_STATES:
             return
-        if not reconcile_lock.acquire(blocking=force):
+        request_id = request_id.lower()
+        raw_tid = result.get("taskId")
+        if state == "committed" and (
+            not isinstance(raw_tid, str) or not re.fullmatch(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", raw_tid)
+        ):
+            return
+        task_id = _canonical_task_ref(raw_tid) if state == "committed" else ""
+        with db_lock, closing(_open_wb_db()) as conn:
+            linked = conn.execute(
+                "SELECT discussion_id, state FROM telemetry_draft_links WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if not (submit or linked):
+                return
+            discussion_id = linked[0] if linked else ""
+            meta = {"discussionId": discussion_id} if discussion_id else {}
+            accepted = state == "committed" and result.get("taskAccepted") is True
+            cancelled = state == "committed" and result.get("taskCancelled") is True
+            if linked and linked[1] in ("completed", "cancelled"):
+                return
+            if state in ("pending", "queued", "committed") or submit:
+                ok = state in ("pending", "queued", "committed")
+                usage_telemetry.record_event(conn, strict=False, category="draft", action="propose",
+                                             task_id=task_id, outcome="ok" if ok else "blocked",
+                                             reason_code="" if ok else state, meta=meta,
+                                             source="protected_backend", entity_id=request_id,
+                                             dedup_key=f"draft_propose:{request_id}")
+            if task_id:
+                usage_telemetry.record_event(conn, strict=False, category="draft", action="committed",
+                                             task_id=task_id, outcome="ok", meta=meta,
+                                             source="protected_backend", entity_id=task_id,
+                                             dedup_key=f"task_committed:{task_id}")
+                usage_telemetry.backfill_task_discussion_link(
+                    conn, request_id=request_id, task_id=task_id, discussion_id=discussion_id,
+                )
+            for role in result.get("returnedRoles") or ():
+                if role in ("dsh", "opencode", "antigravity", "kimicode", "kimiwork"):
+                    usage_telemetry.record_event(
+                        conn, strict=False, category="ops", action="worker_handback",
+                        task_id=task_id, role=role, outcome="ok", source="protected_backend",
+                        entity_id=f"{task_id}:{role}", dedup_key=f"draft_worker_handback:{task_id}:{role}",
+                    )
+            if accepted:
+                usage_telemetry.record_event(conn, strict=False, category="ops", action="task_completed",
+                                             task_id=task_id, outcome="ok", source="protected_backend",
+                                             entity_id=task_id, dedup_key=f"snap_task_completed:{task_id}")
+            stored_state = "completed" if accepted else "cancelled" if cancelled else state
+            usage_telemetry.upsert_draft_link(conn, request_id=request_id, task_id=task_id, state=stored_state)
+            conn.commit()
+
+    def _reconcile_pending_draft_links(*, force: bool = False) -> None:
+        if db_state["path"] is None or not callable(draft_call) or not reconcile_lock.acquire(blocking=force):
             return
         try:
-            try:
-                with db_lock, closing(_open_wb_db()) as conn:
-                    pending_rows = usage_telemetry.list_pending_draft_links(conn, limit=10)
-            except Exception:
-                return
+            with db_lock, closing(_open_wb_db()) as conn:
+                pending_rows = usage_telemetry.list_pending_draft_links(conn, limit=10)
             loop_deadline = time.monotonic() + 2.0
-            for req_id, disc_id in pending_rows:
-                now_mono = time.monotonic()
-                if now_mono >= loop_deadline:
+            for req_id, _ in pending_rows:
+                if time.monotonic() >= loop_deadline:
                     break
-                if not force:
-                    with telemetry_lock:
-                        if telemetry_state["reconcile_cooldowns"].get(req_id, 0.0) > now_mono:
-                            continue
+                with db_lock, closing(_open_wb_db()) as conn:
+                    conn.execute("UPDATE telemetry_draft_links SET updated_at_ms=? WHERE request_id=?",
+                                 (int(time.time() * 1000), req_id))
+                    conn.commit()
                 try:
-                    res = draft_call("task_draft_status", request_id=req_id)
-                except Exception:
-                    with telemetry_lock:
-                        cds = telemetry_state["reconcile_cooldowns"]
-                        if len(cds) >= 1024:
-                            cds.pop(next(iter(cds)))
-                        cds[req_id] = time.monotonic() + 5.0
-                    continue
-                if not isinstance(res, dict):
-                    continue
-                if res.get("ok") is True:
-                    st = str(res.get("state") or "").strip()
-                    raw_tid = res.get("taskId")
-                    if st == "committed" and isinstance(raw_tid, str) and re.fullmatch(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", raw_tid):
-                        canon_tid = _canonical_task_ref(raw_tid)
-                        commit_meta = {"discussionId": disc_id} if disc_id else {}
-                        _record_backend_telemetry(
-                            category="draft",
-                            action="committed",
-                            task_id=canon_tid,
-                            outcome="ok",
-                            meta=commit_meta,
-                            source="protected_backend",
-                            entity_id=canon_tid,
-                            dedup_key=f"task_committed:{canon_tid}",
-                        )
-                        try:
-                            with db_lock, closing(_open_wb_db()) as conn:
-                                usage_telemetry.backfill_task_discussion_link(
-                                    conn,
-                                    request_id=req_id,
-                                    task_id=canon_tid,
-                                    discussion_id=disc_id,
-                                )
-                                conn.commit()
-                        except Exception:
-                            pass
-                    elif st in ("rejected", "expired", "stale"):
-                        try:
-                            with db_lock, closing(_open_wb_db()) as conn:
-                                usage_telemetry.upsert_draft_link(
-                                    conn,
-                                    request_id=req_id,
-                                    discussion_id=disc_id,
-                                    state=st,
-                                )
-                                conn.commit()
-                        except Exception:
-                            pass
-                elif res.get("code") == "task_draft_not_found":
-                    try:
+                    result = draft_call("task_draft_status", request_id=req_id)
+                    if isinstance(result, dict) and result.get("ok") is True and result.get("requestId") == req_id:
+                        _observe_draft(result)
+                    elif isinstance(result, dict) and result.get("code") == "task_draft_not_found":
                         with db_lock, closing(_open_wb_db()) as conn:
-                            usage_telemetry.upsert_draft_link(
-                                conn,
-                                request_id=req_id,
-                                discussion_id=disc_id,
-                                state="not_found",
+                            conn.execute(
+                                "UPDATE telemetry_draft_links SET state='not_found' "
+                                "WHERE request_id=? AND state='submitting' AND created_at_ms<?",
+                                (req_id, int(time.time() * 1000) - 60_000),
                             )
                             conn.commit()
-                    except Exception:
-                        pass
+                except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                    continue
+        except (OSError, sqlite3.Error):
+            return
         finally:
             reconcile_lock.release()
 
@@ -1361,7 +1359,7 @@ def make_handler(
                 return origins == [expected]
             return browser_read and site == ["same-origin"]
 
-        def _draft_result(self, result, *, submit=False, discussion_id: str = ""):
+        def _draft_result(self, result, *, submit=False):
             if not isinstance(result, dict):
                 self._draft_error(503, "draft_unavailable")
                 return
@@ -1390,93 +1388,11 @@ def make_handler(
                     self._draft_error(503, "draft_unavailable")
                     return
                 body["taskId"] = task_id
-            canon_tid = _canonical_task_ref(str(body.get("taskId") or ""))
-            with telemetry_lock:
-                resolved_disc = discussion_id or telemetry_state["draft_discussions"].get(request_id, "")
-            if submit and resolved_disc:
-                with telemetry_lock:
-                    dd = telemetry_state["draft_discussions"]
-                    if len(dd) >= 1024 and request_id not in dd:
-                        dd.pop(next(iter(dd)))
-                    dd[request_id] = resolved_disc
-            if not resolved_disc and (shared or db_state["path"] is not None):
-                try:
-                    with db_lock, closing(_open_wb_db()) as conn:
-                        lrow = conn.execute(
-                            "SELECT discussion_id FROM telemetry_draft_links WHERE request_id = ?",
-                            (request_id,),
-                        ).fetchone()
-                        if lrow and lrow[0]:
-                            resolved_disc = str(lrow[0]).strip()
-                        else:
-                            prow = conn.execute(
-                                "SELECT meta_json FROM telemetry_events "
-                                "WHERE category='draft' AND action='propose' AND source='protected_backend' "
-                                "AND entity_id=? ORDER BY id DESC LIMIT 1",
-                                (request_id,),
-                            ).fetchone()
-                            if prow and prow[0]:
-                                pmeta = json.loads(prow[0])
-                                if isinstance(pmeta, dict):
-                                    resolved_disc = str(pmeta.get("discussionId") or "").strip()
-                except Exception:
-                    pass
             if shared or db_state["path"] is not None:
                 try:
-                    with db_lock, closing(_open_wb_db()) as conn:
-                        usage_telemetry.upsert_draft_link(
-                            conn,
-                            request_id=request_id,
-                            discussion_id=resolved_disc,
-                            task_id=canon_tid,
-                            state=state,
-                        )
-                        conn.commit()
-                except Exception:
-                    pass
-            if submit:
-                propose_meta: dict[str, Any] = {}
-                if "position" in body:
-                    propose_meta["position"] = int(body["position"])
-                if resolved_disc:
-                    propose_meta["discussionId"] = resolved_disc
-                _record_backend_telemetry(
-                    category="draft",
-                    action="propose",
-                    task_id=canon_tid,
-                    outcome="ok" if state in ("pending", "queued", "committed") else "blocked",
-                    reason_code="" if state in ("pending", "queued", "committed") else state,
-                    meta=propose_meta,
-                    source="protected_backend",
-                    entity_id=request_id,
-                    dedup_key=f"draft_propose:{request_id}",
-                )
-            if state == "committed":
-                commit_key = canon_tid or request_id
-                committed_disc = resolved_disc
-                commit_meta = {"discussionId": committed_disc} if committed_disc else {}
-                _record_backend_telemetry(
-                    category="draft",
-                    action="committed",
-                    task_id=canon_tid,
-                    outcome="ok",
-                    meta=commit_meta,
-                    source="protected_backend",
-                    entity_id=commit_key,
-                    dedup_key=f"task_committed:{commit_key}",
-                )
-                if (shared or db_state["path"] is not None) and canon_tid:
-                    try:
-                        with db_lock, closing(_open_wb_db()) as conn:
-                            usage_telemetry.backfill_task_discussion_link(
-                                conn,
-                                request_id=request_id,
-                                task_id=canon_tid,
-                                discussion_id=committed_disc,
-                            )
-                            conn.commit()
-                    except Exception:
-                        pass
+                    _observe_draft(result, submit=submit)
+                except (OSError, sqlite3.Error):
+                    pass  # The durable submission intent remains eligible for reconciliation.
             self._draft_json(202 if submit and state in ("pending", "queued") else 200, body)
 
         def _draft_status(self, query):
@@ -1975,12 +1891,23 @@ def make_handler(
             disc_scope = discussion_id or first_turn_sig
             cache_key = (project_id, task_id or "", disc_scope, mode)
             disc_state_key = f"{project_id}|{task_id or ''}|{disc_scope}"
-            ingress_seq, effective_prior_state, _, ingress_state = _begin_disc_state_ingress(
-                disc_state_key,
-                messages_list,
-                client_disc_state,
-                has_explicit_disc_id=bool(discussion_id),
-            )
+            try:
+                ingress_seq, effective_prior_state, folded_state, ingress_state = _begin_disc_state_ingress(
+                    disc_state_key,
+                    messages_list,
+                    client_disc_state,
+                    has_explicit_disc_id=bool(discussion_id),
+                )
+            except (OSError, ValueError, sqlite3.Error):
+                self._draft_error(503, "discussion_state_unavailable")
+                return
+            if ingress_state.get("dispatchLocked"):
+                _publish_event(
+                    project_id=project_id, task_id=task_id or "TASK-00000000", sender_role="codex",
+                    kind="lead_summary", text="讨论已暂停派工。",
+                    meta={"subkind": "lead_discuss_state", "discussionId": disc_scope,
+                          "stateSeq": ingress_seq, "discussionState": ingress_state},
+                )
             expected_prefix_sha = lead_router.compute_prefix_sha256(
                 lead_router.LEAD_DISCUSS_STATIC_PREFIX,
                 lead_router._extract_pinned_spec(messages_list, mode=mode),
@@ -2100,11 +2027,15 @@ def make_handler(
                 self._draft_error(504, "lead_timeout")
                 return
 
-            final_seq, final_state, superseded = _finalize_disc_state(
-                disc_state_key,
-                ingress_seq,
-                result.get("discussionState"),
-            )
+            try:
+                final_seq, final_state, superseded = _finalize_disc_state(
+                    disc_state_key,
+                    ingress_seq,
+                    folded_state,
+                )
+            except (OSError, ValueError, sqlite3.Error):
+                self._draft_error(503, "discussion_state_unavailable")
+                return
             result["discussionState"] = {
                 **final_state,
                 "discussionId": disc_scope,
@@ -2538,7 +2469,7 @@ def make_handler(
                     "cursor": cursor,
                     "fellBehind": info["fell_behind"],
                     "latestSeq": info["latest_seq"],
-                    "discussionStates": _snapshot_locked_disc_states(project_id=project_id, task_id=task_id),
+                    "discussionStates": _snapshot_disc_states(project_id=project_id, task_id=task_id),
                 })
                 return
 
@@ -2553,6 +2484,10 @@ def make_handler(
             self.end_headers()
             cursor = since_seq
             try:
+                disc_states = _snapshot_disc_states(project_id=project_id, task_id=task_id)
+                if disc_states:
+                    payload = json.dumps(disc_states, ensure_ascii=True, separators=(",", ":"))
+                    self.wfile.write(f"event: discussion_states\ndata: {payload}\n\n".encode("ascii"))
                 for ev in info["events"]:
                     self.wfile.write(chat_events.format_sse(ev).encode("utf-8"))
                     cursor = max(cursor, int(ev["seq"]))
@@ -3096,21 +3031,43 @@ def make_handler(
                 return
             raw_disc = str(self.headers.get("X-TeamUp-Discussion-Id") or "").strip()
             disc_hdr = raw_disc if re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", raw_disc) else ""
-            if not chat and disc_hdr and _is_discussion_locked_any_scope(disc_hdr):
-                self._draft_error(409, "discussion_dispatch_locked")
+            scope_hdr = str(self.headers.get("X-TeamUp-Discussion-Scope") or "").strip()
+            if not chat and ((raw_disc and not disc_hdr)
+                             or (scope_hdr and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", scope_hdr))):
+                self._draft_error(400, "invalid_discussion_id")
                 return
+            def _submit_with_origin(op, **draft):
+                req_id = draft.get("request_id")
+                with lead_session_lock:
+                    if any(_is_discussion_locked_any_scope(ref) for ref in {disc_hdr, scope_hdr} if ref):
+                        return {"ok": False, "code": "discussion_dispatch_locked"}
+                    if isinstance(req_id, str) and DRAFT_ID.fullmatch(req_id) and (shared or db_state["path"] is not None):
+                        with db_lock, closing(_open_wb_db()) as conn:
+                            known = disc_hdr and conn.execute(
+                                "SELECT 1 FROM telemetry_events WHERE category='lead' AND action='discuss' "
+                                "AND source='protected_backend' AND entity_id=? LIMIT 1", (disc_hdr,),
+                            ).fetchone()
+                            usage_telemetry.upsert_draft_link(
+                                conn, request_id=req_id.lower(), discussion_id=disc_hdr if known else "",
+                                state="submitting",
+                            )
+                            conn.commit()
+                    return draft_call(op, **draft)
+
             try:
-                result = _draft_suggestion(raw) if chat else submit_task_draft(draft_call, raw)
+                result = _draft_suggestion(raw) if chat else submit_task_draft(_submit_with_origin, raw)
             except (ValueError, RecursionError):
                 self._draft_error(400, "bad_task_draft")
                 return
-            except (OSError, RuntimeError):
+            except (OSError, RuntimeError, sqlite3.Error):
                 self._draft_error(503, "draft_unavailable")
                 return
             if chat:
                 self._draft_json(200, result)
+            elif isinstance(result, dict) and result.get("code") == "discussion_dispatch_locked":
+                self._draft_error(409, "discussion_dispatch_locked")
             else:
-                self._draft_result(result, submit=True, discussion_id=disc_hdr)
+                self._draft_result(result, submit=True)
 
         def _resolve_readable_diff_files(self, task_ref: str, role: str) -> tuple[list[dict[str, Any]], bool] | None:
             if diff_repo_resolver is not None:

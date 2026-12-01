@@ -381,9 +381,9 @@ def upsert_draft_link(
         INSERT INTO telemetry_draft_links (request_id, discussion_id, task_id, state, created_at_ms, updated_at_ms)
         VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(request_id) DO UPDATE SET
-            discussion_id = CASE WHEN excluded.discussion_id != '' THEN excluded.discussion_id ELSE telemetry_draft_links.discussion_id END,
             task_id = CASE WHEN excluded.task_id != '' THEN excluded.task_id ELSE telemetry_draft_links.task_id END,
-            state = excluded.state,
+            state = CASE WHEN excluded.state = 'submitting' THEN telemetry_draft_links.state
+                         ELSE excluded.state END,
             updated_at_ms = excluded.updated_at_ms
         """,
         (req, disc, tid, st, now, now),
@@ -395,12 +395,12 @@ def list_pending_draft_links(
     *,
     limit: int = 32,
 ) -> list[tuple[str, str]]:
-    """Return pending/queued draft request IDs with their originating discussion IDs."""
+    """Return drafts due for a protected status read, oldest check first."""
     ensure_schema(conn)
     rows = conn.execute(
         "SELECT request_id, discussion_id FROM telemetry_draft_links "
-        "WHERE state IN ('pending', 'queued') AND task_id = '' "
-        "ORDER BY updated_at_ms DESC LIMIT ?",
+        "WHERE state IN ('submitting', 'pending', 'queued', 'committed') "
+        "ORDER BY updated_at_ms, request_id LIMIT ?",
         (max(1, min(int(limit), 128)),),
     ).fetchall()
     return [(str(r[0] or ""), str(r[1] or "")) for r in rows if r and r[0]]
@@ -588,6 +588,7 @@ def analyze_breakpoints(
 
     discuss_turns = 0
     discuss_entities: set[str] = set()
+    first_discuss_at: dict[str, int] = {}
     discuss_ready_entities: set[str] = set()
     discuss_by_task: dict[str, set[str]] = {}
     draft_propose_entities: set[str] = set()
@@ -670,6 +671,7 @@ def analyze_breakpoints(
                 discuss_turns += 1
                 d_key = ent_tok or f"anon:{row_idx}"
                 discuss_entities.add(d_key)
+                first_discuss_at[d_key] = min(_ts, first_discuss_at.get(d_key, _ts))
                 if task_id:
                     discuss_by_task.setdefault(task_id, set()).add(d_key)
                 if meta.get("readyToDispatch") is True:
@@ -759,22 +761,28 @@ def analyze_breakpoints(
     completed_task_count = len(completed_task_entities)
 
     draft_link_rows = conn.execute(
-        "SELECT request_id, discussion_id, task_id FROM telemetry_draft_links WHERE discussion_id != ''"
+        "SELECT request_id, discussion_id, task_id, created_at_ms FROM telemetry_draft_links WHERE discussion_id != ''"
     ).fetchall()
     req_to_disc: dict[str, str] = {}
     task_to_disc: dict[str, set[str]] = {}
-    for _l_req, _l_disc, _l_tid in draft_link_rows:
+    unmatched_links: set[tuple[str, str]] = set()
+    for _l_req, _l_disc, _l_tid, created_at_ms in draft_link_rows:
         ld = str(_l_disc or "").strip()
         if ld and ld in discuss_entities:
             lr = str(_l_req or "").strip()
             lt = str(_l_tid or "").strip()
+            if first_discuss_at[ld] > created_at_ms:
+                unmatched_links.add((lr, ld))
+                unmatched_links.add((lt, ld))
+                continue
             if lr:
                 req_to_disc[lr] = ld
             if lt:
                 task_to_disc.setdefault(lt, set()).add(ld)
 
     for _ent, _tid, _edisc in (*draft_propose_links, *approval_committed_links):
-        if _edisc and _edisc in discuss_entities:
+        if (_edisc and _edisc in discuss_entities
+                and (_ent, _edisc) not in unmatched_links and (_tid, _edisc) not in unmatched_links):
             if _ent and _ent not in discuss_entities:
                 req_to_disc.setdefault(_ent, _edisc)
             if _tid:
@@ -782,7 +790,8 @@ def analyze_breakpoints(
 
     converted_discuss_entities: set[str] = set()
     for p_ent, _p_tid, p_disc in draft_propose_links:
-        if p_disc and p_disc in discuss_entities:
+        if (p_disc and p_disc in discuss_entities
+                and (p_ent, p_disc) not in unmatched_links and (_p_tid, p_disc) not in unmatched_links):
             converted_discuss_entities.add(p_disc)
         elif p_ent in req_to_disc:
             converted_discuss_entities.add(req_to_disc[p_ent])
@@ -791,7 +800,8 @@ def analyze_breakpoints(
     converted_discuss_count = len(converted_discuss_entities)
 
     def _resolve_disc(ent: str, tid: str, explicit_disc: str) -> str | None:
-        if explicit_disc and explicit_disc in discuss_entities:
+        if (explicit_disc and explicit_disc in discuss_entities
+                and (ent, explicit_disc) not in unmatched_links and (tid, explicit_disc) not in unmatched_links):
             return explicit_disc
         if ent and ent in discuss_entities:
             return ent
