@@ -1042,3 +1042,35 @@ main { padding: 16px 0 32px; }
 @media (forced-colors: active) {
   .quota-metric progress { border: 1px solid CanvasText; }
 }
+
+/* Lead Multi-turn Discussion & Bake-off Cards */
+.composer-mode-control { padding: 2px 6px; }
+.lead-discuss-reply { white-space: pre-wrap; line-height: 1.55; }
+.lead-discuss-source {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
+  background: var(--surface-subtle); border: 1px solid var(--line);
+  font-size: 11px; color: var(--ink-secondary);
+}
+.lead-role-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.lead-role-pill {
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink-secondary);
+  padding: 2px 9px; border-radius: 999px; font-size: 11px; cursor: pointer;
+}
+.lead-role-pill:hover { border-color: var(--accent); color: var(--ink); }
+.lead-role-pill.is-selected {
+  background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600;
+}
+.bakeoff-compare-list { display: grid; gap: 8px; margin-top: 6px; }
+.bakeoff-compare-item {
+  padding: 8px 10px; border-radius: 10px; background: var(--surface-subtle); border: 1px solid var(--line);
+  display: grid; gap: 4px; font-size: 12px;
+}
+.bakeoff-compare-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.bakeoff-compare-files { font-size: 11px; color: var(--ink-secondary); overflow-wrap: anywhere; }
+.bakeoff-compare-points { margin: 2px 0 0 14px; list-style: disc; font-size: 12px; color: var(--ink-secondary); }
+.bakeoff-compare-points li { list-style: disc; }
+.bakeoff-rec-box {
+  margin-top: 6px; padding: 8px 10px; border-radius: 10px;
+  background: var(--accent-soft); border: 1px solid var(--line-strong);
+  font-size: 12px; color: var(--ink);
+}

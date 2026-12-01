@@ -145,6 +145,8 @@ class WorkbenchP2ApiTests(unittest.TestCase):
             ("/api/projects", {"name": "x", "workspace_path": r"D:\Teamup"}),
             ("/api/tasks/TASK-AABB1234/messages", {"body": "hi"}),
             ("/api/lead/plan", {"prompt": "test"}),
+            ("/api/lead/discuss", {"prompt": "test"}),
+            ("/api/lead/bakeoff-summary", {"task_ref": "TASK-AABB1234"}),
             ("/api/policy/request", {"policy": "strict"}),
             ("/api/approval/focus", {}),
             ("/api/reviews/run", {}),
@@ -1698,6 +1700,477 @@ function dumpText(el) {
         )
         self.assertEqual(proc_b.returncode, 0, msg=f"cursor resume test failed:\n{proc_b.stderr}\n{proc_b.stdout}")
         self.assertIn("CURSOR_RESUME_OK", proc_b.stdout)
+
+    def test_lead_discuss_and_bakeoff_summary_endpoints(self):
+        secret_tok = "sk-live-secret-9876543210abcdef"
+        readable_calls: list[tuple[str, str]] = []
+
+        def fake_readable_diff(*, task_ref: str, role: str):
+            readable_calls.append((task_ref, role))
+            if role == "dsh":
+                return (
+                    [
+                        {
+                            "path": "docs/proposals/bakeoff-11223344-dsh.md",
+                            "status": "added",
+                            "unified": f"@@ -0,0 +1,2 @@\n+# DSH 方案：独立状态机\n+token={secret_tok}",
+                            "rows": [],
+                        }
+                    ],
+                    False,
+                )
+            return (
+                [
+                    {
+                        "path": "docs/proposals/bakeoff-11223344-opencode.md",
+                        "status": "added",
+                        "unified": "@@ -0,0 +1,2 @@\n+# OpenCode 方案：轻量适配器\n+简单直接",
+                        "rows": [],
+                    }
+                ],
+                False,
+            )
+
+        server, origin, _, _ = self._start_server(
+            readable_diff_fn=fake_readable_diff,
+            lead_discusser=lambda prompt, ctx: {
+                "reply": f"已就「{prompt[:20]}」分析边界，建议先比稿。",
+                "title": "认证对比",
+                "suggestedRoles": ["dsh", "kimicode"],
+                "bakeoffSuggested": True,
+                "readyToDispatch": True,
+                "controllerUsed": "codex",
+            },
+        )
+        port = server.server_port
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+
+        # Validation failures on /api/lead/discuss
+        st, _, _ = self._req(port, "POST", "/api/lead/discuss", body={"unknown": 1}, headers=headers)
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(port, "POST", "/api/lead/discuss", body={"mode": "bad", "prompt": "hi"}, headers=headers)
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(port, "POST", "/api/lead/discuss", body={"prompt": "   "}, headers=headers)
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(port, "POST", "/api/lead/discuss", body={"prompt": "a\tb"}, headers=headers)
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(port, "POST", "/api/lead/discuss", body={"prompt": "test", "preferred_roles": ["codex"]}, headers=headers)
+        self.assertEqual(st, 400)
+        # Live task_ref supplied on /api/lead/discuss must match live snapshot task & project
+        st, err_t, _ = self._req(port, "POST", "/api/lead/discuss", body={"prompt": "hi", "task_ref": "TASK-00000000"}, headers=headers)
+        self.assertEqual(st, 409)
+        self.assertEqual(json.loads(err_t)["code"], "task_id_mismatch")
+        # Draft discuss without bakeoffDraft must NOT route event onto live TASK-AABB1234
+        st, draft_disc_raw, _ = self._req(
+            port,
+            "POST",
+            "/api/lead/discuss",
+            body={"mode": "discuss", "prompt": "简单单端问题", "preferred_roles": ["dsh"]},
+            headers=headers,
+        )
+        self.assertEqual(st, 200)
+        draft_disc_payload = json.loads(draft_disc_raw.decode("utf-8"))
+        self.assertEqual(draft_disc_payload["event"]["taskId"], "TASK-00000000")
+
+        # Valid discuss call
+        st, raw, _ = self._req(
+            port,
+            "POST",
+            "/api/lead/discuss",
+            body={
+                "mode": "bakeoff",
+                "project_id": "proj-default",
+                "messages": [
+                    {"role": "user", "content": "讨论一下如何设计双端配置同步"},
+                ],
+            },
+            headers=headers,
+        )
+        self.assertEqual(st, 200)
+        payload = json.loads(raw.decode("utf-8"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["discussion"]["source"], "custom_discusser")
+        self.assertIsNotNone(payload["discussion"]["bakeoffDraft"])
+        self.assertEqual(payload["event"]["kind"], "lead_summary")
+        self.assertEqual(payload["event"]["meta"]["subkind"], "lead_discuss")
+
+        # Capabilities reflect leadDiscuss & bakeoffSynthesis
+        st, ops_raw, _ = self._req(port, "GET", "/api/ops/status", headers={"Origin": origin})
+        self.assertEqual(st, 200)
+        caps = json.loads(ops_raw.decode("utf-8"))["capabilities"]
+        self.assertTrue(caps["leadDiscuss"]["wired"])
+        self.assertTrue(caps["bakeoffSynthesis"]["readOnly"])
+
+        # Anti-spoofing checks on /api/lead/bakeoff-summary
+        st, err_raw, _ = self._req(
+            port, "POST", "/api/lead/bakeoff-summary", body={"task_ref": "TASK-00000000"}, headers=headers
+        )
+        self.assertEqual(st, 409)
+        self.assertEqual(json.loads(err_raw)["code"], "task_id_mismatch")
+        st, _, _ = self._req(
+            port, "POST", "/api/lead/bakeoff-summary", body={"task_ref": "TASK-AABB1234", "prompt": "bad\x00prompt"}, headers=headers
+        )
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(
+            port, "POST", "/api/lead/bakeoff-summary", body={"task_ref": "TASK-AABB1234", "roles": ["codex"]}, headers=headers
+        )
+        self.assertEqual(st, 400)
+
+        st, err_raw, _ = self._req(
+            port,
+            "POST",
+            "/api/lead/bakeoff-summary",
+            body={"task_ref": "TASK-AABB1234", "project_id": "proj-other"},
+            headers=headers,
+        )
+        self.assertEqual(st, 409)
+        self.assertEqual(json.loads(err_raw)["code"], "project_id_mismatch")
+
+        # Valid read-only bakeoff-summary -> reads diffs, redacts secret, publishes event
+        st, bo_raw, _ = self._req(
+            port,
+            "POST",
+            "/api/lead/bakeoff-summary",
+            body={"task_ref": "TASK-AABB1234", "project_id": "proj-default"},
+            headers=headers,
+        )
+        self.assertEqual(st, 200)
+        self.assertNotIn(secret_tok.encode("utf-8"), bo_raw)
+        bo = json.loads(bo_raw.decode("utf-8"))
+        self.assertEqual(bo["bakeoff"]["source"], "rules_fallback")
+        self.assertEqual(set(bo["bakeoff"]["participants"]), {"dsh", "opencode"})
+        self.assertEqual(bo["event"]["meta"]["subkind"], "bakeoff_summary")
+        self.assertTrue(readable_calls)
+
+        # Stale snapshot returns 503 snapshot_stale
+        window = load_window()
+        stale_state = window.WindowState("", "tok", "", 0, snapshot_reader=lambda: None)
+        # Note: use WindowState where snapshot returns (dict, offline=True, "")
+        stale_reader_state = type(
+            "StaleState",
+            (),
+            {"snapshot": staticmethod(lambda: ({"contractVersion": "2.2.0", "task": {"id": "TASK-AABB1234"}}, True, ""))},
+        )()
+        with tempfile.TemporaryDirectory() as td2:
+            stop2 = threading.Event()
+            self.addCleanup(stop2.set)
+            h2 = window.make_handler(
+                stale_reader_state, False, shared=True, draft_call=Mock(),
+                workbench_db_path=Path(td2) / "wb.sqlite3", stop_event=stop2,
+            )
+            srv2 = window.ThreadingHTTPServer(("127.0.0.1", 0), h2)
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            self.addCleanup(t2.join, 2)
+            self.addCleanup(srv2.server_close)
+            self.addCleanup(srv2.shutdown)
+            o2 = f"http://127.0.0.1:{srv2.server_port}"
+            st2, err2, _ = self._req(
+                srv2.server_port,
+                "POST",
+                "/api/lead/bakeoff-summary",
+                body={"task_ref": "TASK-AABB1234"},
+                headers={"Origin": o2, "Content-Type": "application/json"},
+            )
+            self.assertEqual(st2, 503)
+            self.assertEqual(json.loads(err2)["code"], "snapshot_stale")
+
+    def test_workbench_js_lead_discuss_bakeoff_async_isolation_and_cursor(self):
+        import shutil
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable")
+
+        event_bus = chat_events.ChatEventBus()
+        for idx in range(1, 5):
+            event_bus.publish(
+                project_id="proj-default",
+                task_id="TASK-AABB1234",
+                sender_role="dsh",
+                kind="worker_progress",
+                text=f"initial-ev-{idx}",
+            )
+
+        server, origin, _, _ = self._start_server(
+            event_bus=event_bus,
+            readable_diff_fn=lambda *, task_ref, role: (
+                [{"path": f"docs/proposals/bakeoff-00112233-{role}.md", "status": "added", "unified": f"+# {role} plan", "rows": []}],
+                False,
+            ),
+            lead_discusser=lambda prompt, ctx: {
+                "reply": f"主控分析：{prompt}",
+                "title": "方案探讨",
+                "suggestedRoles": ["dsh", "kimicode"],
+                "bakeoffSuggested": True,
+                "readyToDispatch": True,
+            },
+        )
+        wb_js = Path(__file__).resolve().parents[1] / "window" / "kimi_vendor" / "workbench.js"
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const wbCode = fs.readFileSync(process.argv[1], 'utf8');
+const BASE_ORIGIN = process.argv[2];
+
+class FakeNode {
+  constructor(tag, id = '') {
+    this.tagName = String(tag).toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.listeners = {};
+    this.dataset = {};
+    this.style = { setProperty() {} };
+    this.classList = {
+      _set: new Set(),
+      add: (...a) => a.forEach((x) => this.classList._set.add(x)),
+      remove: (...a) => a.forEach((x) => this.classList._set.delete(x)),
+      toggle: (x, f) => (f === undefined ? (this.classList._set.has(x) ? this.classList._set.delete(x) : this.classList._set.add(x)) : (f ? this.classList._set.add(x) : this.classList._set.delete(x))),
+      contains: (x) => this.classList._set.has(x),
+    };
+    this.attributes = {};
+    this.options = [];
+    this.hidden = false;
+    this.disabled = false;
+    this.value = '';
+    this.textContent = '';
+    this.className = '';
+  }
+  append(...items) {
+    for (const item of items) {
+      if (item && typeof item === 'object') this.children.push(item);
+      else if (item !== undefined && item !== null) {
+        const n = new FakeNode('#text');
+        n.textContent = String(item);
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...items) { this.children = []; this.append(...items); }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  focus() {}
+  blur() {}
+  remove() {}
+  querySelector() { return new FakeNode('div'); }
+  querySelectorAll() { return []; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 20 }; }
+  click() {
+    if (this.disabled) return;
+    (this.listeners.click || []).forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
+  }
+}
+
+const byId = new Map();
+const getEl = (id) => {
+  if (!byId.has(id)) {
+    const tag = id.includes('role') || id.includes('select') || id === 'approval-tier' || id === 'composer-mode' ? 'select' : 'div';
+    const el = new FakeNode(tag, id);
+    if (id === 'composer-mode') el.value = 'dispatch';
+    if (id === 'approval-tier') el.value = 'auto';
+    if (id === 'diff-role') { el.value = 'dsh'; el.options = [{ value: 'dsh' }, { value: 'opencode' }]; }
+    byId.set(id, el);
+  }
+  return byId.get(id);
+};
+
+let esInstance = null;
+let pollTimerFn = null;
+let gateResolve = null;
+let injectSseBeforeBakeoffReturn = false;
+const eventSinceCalls = [];
+const fetchLog = [];
+
+const document = {
+  body: new FakeNode('body'),
+  head: new FakeNode('head'),
+  getElementById: getEl,
+  createElement: (tag) => new FakeNode(tag),
+  createElementNS: (_ns, tag) => new FakeNode(tag),
+  createTextNode: (t) => { const n = new FakeNode('#text'); n.textContent = String(t ?? ''); return n; },
+  querySelector: () => new FakeNode('div'),
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+
+const windowObj = {
+  SANYUAN_SAMPLE: {
+    contractVersion: '2.2.0',
+    projectId: 'proj-default',
+    task: { id: 'TASK-AABB1234', title: 'Live Task' },
+    agents: [
+      { id: 'codex', activity: { state: 'executing' } },
+      { id: 'dsh', activity: { state: 'handed-back' }, receipts: [{ kind: 'returned', publicRef: 'RCP-1' }] },
+      { id: 'opencode', activity: { state: 'handed-back' }, receipts: [{ kind: 'returned', publicRef: 'RCP-2' }] },
+    ],
+    bindingSessions: [
+      { id: 'codex', state: 'verified' },
+      { id: 'dsh', state: 'verified' },
+      { id: 'opencode', state: 'verified' },
+    ],
+  },
+  SANYUAN_WINDOW_META: { stale: false },
+  innerWidth: 1280,
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  localStorage: { getItem: () => null, setItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  EventSource: class { constructor(u) { this.url = u; esInstance = this; } addEventListener() {} close() {} },
+  Event: class Event { constructor(t) { this.type = t; } },
+  addEventListener() {},
+  dispatchEvent() {},
+  requestAnimationFrame: () => {},
+  setTimeout: (fn, ms) => { if (ms === 3000 && typeof fn === 'function') pollTimerFn = fn; return 1; },
+  clearTimeout: () => {},
+  navigator: {},
+};
+
+async function fakeFetch(url, opts = {}) {
+  const full = String(url);
+  const body = opts.body ? JSON.parse(opts.body) : null;
+  fetchLog.push({ url: full, body });
+  if (full.startsWith('/api/events?')) {
+    eventSinceCalls.push(full);
+    return fetch(BASE_ORIGIN + full, { headers: { Origin: BASE_ORIGIN } });
+  }
+  if (full === '/api/lead/discuss' && body && body.messages && body.messages[0].content.includes('DELAY_SWITCH')) {
+    await new Promise((r) => { gateResolve = r; });
+  }
+  if (full === '/api/lead/discuss' || full === '/api/lead/bakeoff-summary') {
+    const resp = await fetch(BASE_ORIGIN + full, {
+      method: 'POST',
+      headers: { Origin: BASE_ORIGIN, 'Content-Type': 'application/json' },
+      body: opts.body,
+    });
+    if (injectSseBeforeBakeoffReturn && full === '/api/lead/bakeoff-summary') {
+      const cloned = await resp.clone().json();
+      if (cloned?.event && typeof esInstance.onmessage === 'function') {
+        esInstance.onmessage({ data: JSON.stringify(cloned.event) });
+      }
+    }
+    return resp;
+  }
+  if (full === '/api/drafts/propose') {
+    return new Response(JSON.stringify({ ok: true, requestId: 'start-' + 'b'.repeat(32), state: 'pending' }), {
+      status: 202,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  if (full.startsWith('/api/tasks/') || full === '/api/projects') {
+    return new Response(JSON.stringify({ ok: true, projects: [], messages: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
+  return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+}
+
+const sandbox = {
+  window: windowObj, document, fetch: fakeFetch, crypto: globalThis.crypto,
+  AbortSignal: globalThis.AbortSignal, URLSearchParams: globalThis.URLSearchParams,
+  TextEncoder: globalThis.TextEncoder, Event: windowObj.Event, console, Map, Set, WeakMap,
+};
+sandbox.window.document = document;
+sandbox.window.fetch = fakeFetch;
+vm.runInNewContext(wbCode, sandbox);
+
+function dumpText(el) {
+  let out = el.textContent || '';
+  for (const ch of (el.children || [])) out += '\n' + dumpText(ch);
+  return out;
+}
+function findAll(el, pred, acc = []) {
+  if (pred(el)) acc.push(el);
+  for (const ch of (el.children || [])) findAll(ch, pred, acc);
+  return acc;
+}
+
+(async () => {
+  // Initial poll up to seq 4
+  esInstance.onerror();
+  await new Promise((r) => setTimeout(r, 80));
+  assert(dumpText(getEl('draft-history')).includes('initial-ev-4'));
+  assert.strictEqual(getEl('chat-bakeoff-btn').hidden, false, 'Bakeoff summary button should be visible on multi-worker live task');
+
+  // 1) Publish unread seq 5 while disconnected
+  const msgRes = await fetch(BASE_ORIGIN + '/api/tasks/TASK-AABB1234/messages', {
+    method: 'POST',
+    headers: { Origin: BASE_ORIGIN, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project_id: 'proj-default', body: 'offline-msg-5' }),
+  });
+  assert.strictEqual(msgRes.status, 201);
+
+  // 2) Switch to discuss mode on new draft task; MUST NOT hit /api/drafts/propose or advance lastEventSeq
+  getEl('new-task-btn').click();
+  await new Promise((r) => setTimeout(r, 20));
+  getEl('composer-mode').value = 'discuss';
+  getEl('draft-message').value = '对比缓存方案';
+  const proposeBefore = fetchLog.filter((c) => c.url === '/api/drafts/propose').length;
+  await getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.strictEqual(fetchLog.filter((c) => c.url === '/api/drafts/propose').length, proposeBefore, 'Discuss mode must NOT auto-submit draft!');
+  const histTxt = dumpText(getEl('draft-history'));
+  assert(histTxt.includes('主控分析：对比缓存方案'), 'Missing discuss reply in chat history');
+
+  // 3) Toggle extra role opencode and click "发起比稿" -> submits disjoint bakeoff paths!
+  const opencodePill = findAll(getEl('draft-history'), (n) => n.textContent === 'OpenCode')[0];
+  assert(opencodePill, 'Missing opencode role pill');
+  opencodePill.click();
+  const launchBakeoffBtn = findAll(getEl('draft-history'), (n) => n.textContent === '发起比稿')[0];
+  assert(launchBakeoffBtn && !launchBakeoffBtn.disabled, 'Launch bakeoff button missing or disabled');
+  launchBakeoffBtn.click();
+  await new Promise((r) => setTimeout(r, 60));
+  const lastPropose = fetchLog.filter((c) => c.url === '/api/drafts/propose').pop();
+  assert(lastPropose && lastPropose.body.plan.dsh && lastPropose.body.plan.opencode && lastPropose.body.plan.codex);
+  assert(lastPropose.body.plan.dsh.includes('docs/proposals/bakeoff-'));
+  assert(lastPropose.body.plan.opencode.includes('docs/proposals/bakeoff-'));
+
+  // 4) Poll resume MUST still query since=4 and recover offline-msg-5
+  const idxBefore = eventSinceCalls.length;
+  await pollTimerFn();
+  await new Promise((r) => setTimeout(r, 80));
+  assert(eventSinceCalls.slice(idxBefore).some((u) => u.includes('since=4')), 'Discuss skipped event cursor!');
+
+  // 5) Async task switch isolation during in-flight /api/lead/discuss
+  getEl('new-task-btn').click();
+  await new Promise((r) => setTimeout(r, 20));
+  getEl('composer-mode').value = 'discuss';
+  getEl('draft-message').value = 'DELAY_SWITCH 方案';
+  const inflight = getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  getEl('new-task-btn').click();
+  getEl('draft-message').value = 'task B draft input';
+  gateResolve();
+  await inflight;
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(getEl('draft-message').value, 'task B draft input');
+  assert(!dumpText(getEl('draft-history')).includes('DELAY_SWITCH 方案'), 'Delayed discuss reply leaked into Task B!');
+
+  // 6) Switch back to live task and trigger #chat-bakeoff-btn, verifying SSE-first race yields ZERO duplicate cards
+  const liveNav = findAll(getEl('project-tree'), (n) => String(n.className || '').includes('task-nav-item') && dumpText(n).includes('Live Task'))[0];
+  assert(liveNav, 'Missing live task nav item');
+  liveNav.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert(dumpText(getEl('draft-history')).includes('offline-msg-5'), 'Live task missed unread msg 5');
+  getEl('chat-bakeoff-btn').click();
+  await new Promise((r) => setTimeout(r, 80));
+  const liveDump = dumpText(getEl('draft-history'));
+  assert(liveDump.includes('docs/proposals/bakeoff-00112233-dsh.md'), 'Missing bakeoff-summary comparison paths');
+  assert(liveDump.includes('主控建议：'), 'Missing bakeoff recommendation box');
+
+  // Re-trigger via real SSE frame arriving BEFORE HTTP POST resolves
+  injectSseBeforeBakeoffReturn = true;
+  const beforeRecCount = findAll(getEl('draft-history'), (n) => String(n.className || '').includes('bakeoff-rec-box')).length;
+  getEl('chat-bakeoff-btn').click();
+  await new Promise((r) => setTimeout(r, 80));
+  const afterRecCount = findAll(getEl('draft-history'), (n) => String(n.className || '').includes('bakeoff-rec-box')).length;
+  assert.strictEqual(afterRecCount, beforeRecCount + 1, 'SSE-first race caused duplicate bakeoff-summary card!');
+  console.log('PHASE11_VM_OK');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run(
+            [node, "-e", script, str(wb_js), origin],
+            capture_output=True, text=True, encoding="utf-8", timeout=20, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Phase 11 VM test failed:\n{proc.stderr}\n{proc.stdout}")
+        self.assertIn("PHASE11_VM_OK", proc.stdout)
 
 
 if __name__ == "__main__":

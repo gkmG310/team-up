@@ -1,10 +1,24 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
-from trisession.lead_router import plan_task_dispatch
+from trisession.lead_router import (
+    _extract_json_object,
+    _is_safe_regular_file,
+    _run_local_lead_cli,
+    build_bakeoff_draft,
+    discuss_with_lead,
+    plan_task_dispatch,
+    synthesize_bakeoff,
+)
 
 
 def _v2_quotas(entries: dict[str, dict], today: date = date(2026, 11, 30)) -> dict:
@@ -340,6 +354,238 @@ class LeadRouterTests(unittest.TestCase):
         self.assertEqual(bad_calls, 1)
         self.assertEqual(res_bug["plannerUsed"], "rules")
         self.assertTrue(any("TypeError: internal bug inside planner" in w for w in res_bug["warnings"]))
+
+    def test_extract_json_object_variants(self) -> None:
+        self.assertEqual(
+            _extract_json_object('{"reply":"hi","suggestedRoles":["dsh","kimicode"]}'),
+            {"reply": "hi", "suggestedRoles": ["dsh", "kimicode"]},
+        )
+        agy_wrapped = (
+            '{"status":"SUCCESS","response":"```json\\n'
+            '{\\"reply\\":\\"ok\\",\\"readyToDispatch\\":true}\\n```"}'
+        )
+        self.assertEqual(
+            _extract_json_object(agy_wrapped),
+            {"reply": "ok", "readyToDispatch": True},
+        )
+        self.assertIsNone(_extract_json_object('{"status":"ERROR","response":"failed"}'))
+        self.assertIsNone(_extract_json_object("not json at all"))
+
+    def test_build_bakeoff_draft_disjoint_paths_and_quota_switch(self) -> None:
+        with self.assertRaises(ValueError):
+            build_bakeoff_draft("   ")
+        with self.assertRaises(ValueError):
+            build_bakeoff_draft("比稿架构", ["dsh"])
+
+        quotas = _v2_quotas(
+            {
+                "dsh": {"ratio": 0.05, "context_ratio": 0.20},
+                "opencode": {"ratio": 0.90, "context_ratio": 0.20},
+                "kimicode": {"ratio": 0.85, "context_ratio": 0.20},
+            }
+        )
+        bo = build_bakeoff_draft(
+            "对比缓存层改造方案",
+            ["dsh", "kimicode"],
+            quotas=quotas,
+            today=date(2026, 11, 30),
+        )
+        self.assertEqual(bo["participants"], ["opencode", "kimicode"])
+        paths = list(bo["proposalPaths"].values())
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(len(set(paths)), 2)
+        for p in paths:
+            self.assertRegex(p, r"^docs/proposals/bakeoff-[0-9a-f]{8}-[a-z]+\.md$")
+            self.assertLessEqual(len(p), 64)
+        for sub in bo["subtasks"]:
+            self._assert_handoff_shape(sub["handoff"], sub["role"])
+            files_sec = next(s for s in sub["handoff"]["sections"] if s["key"] == "files")
+            self.assertEqual(files_sec["items"], [sub["proposalPath"]])
+            self.assertIn(sub["proposalPath"], sub["deliverable"])
+
+    def test_discuss_with_lead_fallback_chain_and_modes(self) -> None:
+        with self.assertRaises(ValueError):
+            discuss_with_lead([])
+        with self.assertRaises(ValueError):
+            discuss_with_lead([{"role": "user", "content": "x"}], mode="unknown")
+
+        # Codex unhealthy + Antigravity healthy -> Antigravity discusser tried first
+        call_order: list[str] = []
+        quotas = _v2_quotas(
+            {
+                "codex": {"ratio": 0.08, "context_ratio": 0.30},
+                "antigravity": {"ratio": 0.85, "context_ratio": 0.20},
+            }
+        )
+
+        def codex_disc(prompt, ctx):
+            call_order.append("codex")
+            return {"reply": "codex reply"}
+
+        def agy_disc(prompt, ctx):
+            call_order.append("antigravity")
+            return {
+                "reply": "建议先隔离方案文件，让 dsh 与 kimicode 各自独立比稿。",
+                "title": "只读比稿方案",
+                "suggestedRoles": ["dsh", "kimicode"],
+                "bakeoffSuggested": True,
+                "readyToDispatch": True,
+            }
+
+        res = discuss_with_lead(
+            [{"role": "user", "content": "先讨论下认证方案怎么设计比较稳妥？"}],
+            mode="bakeoff",
+            quotas=quotas,
+            local_discusser={"codex": codex_disc, "antigravity": agy_disc},
+            today=date(2026, 11, 30),
+        )
+        self.assertEqual(call_order, ["antigravity"])
+        self.assertEqual(res["source"], "custom_discusser")
+        self.assertEqual(res["controllerUsed"], "antigravity")
+        self.assertIsNotNone(res["bakeoffDraft"])
+        self.assertEqual(
+            set(res["bakeoffDraft"]["proposalPaths"].keys()),
+            {"dsh", "kimicode"},
+        )
+        self.assertRegex(
+            res["bakeoffDraft"]["proposalPaths"]["dsh"],
+            r"^docs/proposals/bakeoff-[0-9a-f]{8}-dsh\.md$",
+        )
+
+        # Fallback to deterministic rules_fallback on timeout/error
+        res_fb = discuss_with_lead(
+            [{"role": "user", "content": "优化后端认证流程"}],
+            mode="discuss",
+            local_discusser={
+                "codex": lambda p, c: (_ for _ in ()).throw(RuntimeError("offline")),
+                "antigravity": lambda p, c: (time.sleep(0.4), {"reply": "late"})[1],
+            },
+            timeout_sec=0.05,
+        )
+        self.assertEqual(res_fb["source"], "rules_fallback")
+        self.assertEqual(res_fb["controllerUsed"], "rules")
+        self.assertTrue(res_fb["reply"])
+        self.assertTrue(res_fb["warnings"])
+        self.assertIn("dispatchDraft", res_fb)
+
+    def test_synthesize_bakeoff_comparison_and_fallback(self) -> None:
+        with self.assertRaises(ValueError):
+            synthesize_bakeoff({}, {"dsh": {}})
+        snap = {"task": {"id": "TASK-CAFEBABE", "title": "比稿方案"}}
+        with self.assertRaises(ValueError):
+            synthesize_bakeoff(snap, {})
+
+        proposals = {
+            "dsh": {
+                "state": "handed-back",
+                "receipts": [{"kind": "returned", "publicRef": "RCP-1"}],
+                "diffMode": "readable",
+                "files": [
+                    {
+                        "path": "docs/proposals/bakeoff-11223344-dsh.md",
+                        "unified": "@@ -0,0 +1,3 @@\n+# 方案 A：状态机分层\n+## 风险缓解\n+保留 High IL 边界",
+                    }
+                ],
+            },
+            "kimicode": {
+                "state": "executing",
+                "receipts": [],
+                "diffMode": "none",
+                "files": [],
+            },
+        }
+        fb = synthesize_bakeoff(snap, proposals, enable_local_cli=False)
+        self.assertEqual(fb["taskRef"], "TASK-CAFEBABE")
+        self.assertEqual(fb["source"], "rules_fallback")
+        self.assertEqual(fb["recommendedRole"], "dsh")
+        self.assertEqual(len(fb["comparison"]), 2)
+        dsh_row = next(r for r in fb["comparison"] if r["role"] == "dsh")
+        self.assertIn("# 方案 A：状态机分层", dsh_row["headings"])
+
+        custom = synthesize_bakeoff(
+            snap,
+            proposals,
+            local_synthesizer=lambda p, c: {
+                "summary": "dsh 方案结构清晰且已交回。",
+                "recommendation": "建议采用 dsh 的状态机分层方案。",
+                "recommendedRole": "dsh",
+                "comparison": [
+                    {"role": "dsh", "strengths": ["结构完整"], "risks": ["需补单测"]},
+                    {"role": "kimicode", "strengths": [], "risks": ["尚未交回"]},
+                ],
+            },
+        )
+        self.assertEqual(custom["source"], "custom_synthesizer")
+        self.assertEqual(custom["recommendedRole"], "dsh")
+        self.assertIn("dsh", custom["recommendation"])
+
+    def test_adversarial_security_and_boundary_invariants(self) -> None:
+        # 1. Deeply nested JSON never raises RecursionError
+        self.assertIsNone(_extract_json_object('{"a":' * 5000))
+        self.assertIsNone(_extract_json_object('{"response":"{\\"a\\":' * 200))
+
+        # 2. _is_safe_regular_file rejects relative paths & .cmd scripts on Windows
+        with tempfile.TemporaryDirectory() as td:
+            cmd_file = Path(td) / "codex.cmd"
+            cmd_file.write_text("@echo off\r\necho injected\r\n", encoding="utf-8")
+            exe_file = Path(td) / "codex.exe"
+            exe_file.write_bytes(b"MZ")
+            if os.name == "nt":
+                self.assertFalse(_is_safe_regular_file(cmd_file))
+            self.assertTrue(_is_safe_regular_file(exe_file))
+            self.assertFalse(_is_safe_regular_file(Path("relative/codex.exe")))
+
+        # 3. Non-zero CLI exit with JSON stdout is NOT accepted as valid local_cli answer
+        with tempfile.TemporaryDirectory() as td:
+            fake_exe = Path(td) / "codex.exe"
+            fake_exe.write_bytes(b"MZ")
+            with patch.dict(os.environ, {"TEAMUP_LEAD_CODEX_EXE": str(fake_exe)}), patch(
+                "trisession.lead_router.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    args=["codex.exe"],
+                    returncode=2,
+                    stdout='{"reply":"auth failed"}',
+                    stderr="",
+                ),
+            ):
+                parsed, err = _run_local_lead_cli("codex", "-h")
+                self.assertIsNone(parsed)
+                self.assertEqual(err, "codex_cli_exit_2")
+
+        # 4. Bake-off rejects/excludes codex even when backend peer pool exhausted
+        with self.assertRaises(ValueError):
+            build_bakeoff_draft("架构比稿", ["codex", "antigravity"])
+        quotas = _v2_quotas(
+            {
+                "dsh": {"ratio": 0.05, "context_ratio": 0.20},
+                "opencode": {"ratio": 0.90, "context_ratio": 0.20},
+                "codex": {"ratio": 0.95, "context_ratio": 0.10},
+                "kimicode": {"ratio": 0.85, "context_ratio": 0.20},
+            }
+        )
+        bo = build_bakeoff_draft("后端重构", ["dsh", "opencode"], quotas=quotas, today=date(2026, 11, 30))
+        self.assertNotIn("codex", bo["participants"])
+        self.assertEqual(set(bo["participants"]), {"dsh", "opencode"})
+
+        # 5. synthesize_bakeoff handles string files/strengths without char splitting & redacts secrets
+        snap = {"task": {"id": "TASK-11223344", "title": "安全比稿"}}
+        syn = synthesize_bakeoff(
+            snap,
+            {"dsh": {"state": "handed-back", "receipts": [], "files": [{"path": "docs/proposals/bakeoff-11223344-dsh.md"}]}},
+            local_synthesizer=lambda p, c: {
+                "summary": "token=sk-secret-1234567890abcdef",
+                "recommendation": "建议选 dsh",
+                "recommendedRole": "dsh",
+                "comparison": [
+                    {"role": "dsh", "files": "should-not-split", "strengths": "bad-str", "risks": ["ok"]},
+                ],
+            },
+        )
+        self.assertNotIn("sk-secret-1234567890abcdef", syn["summary"])
+        dsh_row = syn["comparison"][0]
+        self.assertEqual(dsh_row["files"], ["docs/proposals/bakeoff-11223344-dsh.md"])
+        self.assertEqual(dsh_row["strengths"], [])
+        self.assertEqual(dsh_row["risks"], ["ok"])
 
 
 if __name__ == "__main__":

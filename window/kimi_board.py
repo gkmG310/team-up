@@ -65,6 +65,8 @@ DIFF_PATH = "/api/diff"
 PROJECTS_PATH = "/api/projects"
 TASK_MESSAGES_RE = re.compile(r"^/api/tasks/([^/]+)/messages$")
 LEAD_PLAN_PATH = "/api/lead/plan"
+LEAD_DISCUSS_PATH = "/api/lead/discuss"
+LEAD_BAKEOFF_SUMMARY_PATH = "/api/lead/bakeoff-summary"
 EVENTS_PATH = "/api/events"
 POLICY_REQUEST_PATH = "/api/policy/request"
 APPROVAL_FOCUS_PATH = "/api/approval/focus"
@@ -511,6 +513,9 @@ def make_handler(
     readable_diff_fn=None,
     diff_repo_resolver=None,
     lead_planner=None,
+    lead_discusser=None,
+    lead_synthesizer=None,
+    enable_local_lead_cli: bool = False,
     quotas_provider=None,
     registration_provider=None,
     review_runner_fn=None,
@@ -1070,6 +1075,324 @@ def make_handler(
                 "events": [thinking_event, plan_event],
             })
 
+        def _require_live_snapshot_task(
+            self,
+            *,
+            project_id: str | None,
+            task_ref: str | None,
+        ) -> tuple[dict[str, Any], str, str] | None:
+            snapshot, online, _ = self._snapshot()
+            if not isinstance(snapshot, dict):
+                self._draft_error(503, "snapshot_unavailable")
+                return None
+            if not online:
+                self._draft_error(503, "snapshot_stale")
+                return None
+            live_task = snapshot.get("task") if isinstance(snapshot.get("task"), dict) else {}
+            live_task_id = str(live_task.get("id") or "").strip()
+            if not live_task_id:
+                self._draft_error(409, "no_active_task")
+                return None
+            if task_ref is not None and task_ref != live_task_id:
+                self._draft_error(409, "task_id_mismatch")
+                return None
+            trusted_project_id = (
+                str(snapshot.get("projectId") or live_task.get("projectId") or "").strip()
+                or project_store.DEFAULT_PROJECT_ID
+            )
+            if project_id is not None and project_id != trusted_project_id:
+                self._draft_error(409, "project_id_mismatch")
+                return None
+            return snapshot, live_task_id, trusted_project_id
+
+        def _lead_discuss_post(self) -> None:
+            data = self._read_json_post(max_bytes=MAX_DRAFT_CHAT_BYTES)
+            if data is None:
+                return
+            allowed = {
+                "messages", "message", "prompt", "mode",
+                "project_id", "projectId",
+                "task_id", "taskId", "task_ref", "taskRef",
+                "preferred_roles", "preferredRoles",
+            }
+            if not set(data) <= allowed:
+                self._draft_error(400, "bad_lead_discuss_request")
+                return
+            mode = data.get("mode", "discuss")
+            if mode not in ("discuss", "bakeoff"):
+                self._draft_error(400, "invalid_discuss_mode")
+                return
+            raw_messages = data.get("messages")
+            raw_prompt = data.get("prompt", data.get("message"))
+            messages_list: list[dict[str, str]] = []
+            if "messages" in data and raw_messages is not None:
+                if not isinstance(raw_messages, list) or not (1 <= len(raw_messages) <= MAX_DRAFT_CHAT_MESSAGES):
+                    self._draft_error(400, "invalid_discuss_messages")
+                    return
+                for turn in raw_messages:
+                    if not isinstance(turn, dict):
+                        self._draft_error(400, "invalid_discuss_messages")
+                        return
+                    t_role = turn.get("role")
+                    t_content = turn.get("content")
+                    if (t_role not in ("user", "assistant")
+                            or not isinstance(t_content, str)
+                            or len(t_content) > MAX_DRAFT_CHAT_CHARS
+                            or any(unicodedata.category(ch).startswith("C") and ch != "\n" for ch in t_content)):
+                        self._draft_error(400, "invalid_discuss_messages")
+                        return
+                    if t_content.strip():
+                        messages_list.append({"role": t_role, "content": t_content.strip()})
+            elif raw_prompt is not None:
+                if (not isinstance(raw_prompt, str)
+                        or not raw_prompt.strip()
+                        or len(raw_prompt) > MAX_DRAFT_CHAT_CHARS
+                        or any(unicodedata.category(ch).startswith("C") and ch != "\n" for ch in raw_prompt)):
+                    self._draft_error(400, "invalid_discuss_messages")
+                    return
+                messages_list = [{"role": "user", "content": raw_prompt.strip()}]
+            if not any(t["role"] == "user" for t in messages_list):
+                self._draft_error(400, "invalid_discuss_messages")
+                return
+
+            project_id = data.get("project_id", data.get("projectId", project_store.DEFAULT_PROJECT_ID))
+            if not isinstance(project_id, str) or not project_store._PROJECT_ID_RE.match(project_id):
+                self._draft_error(400, "invalid_project_id")
+                return
+            explicit_task = data.get("task_id", data.get("taskId", data.get("task_ref", data.get("taskRef"))))
+            task_id = ""
+            if explicit_task is not None and explicit_task != "":
+                try:
+                    task_id = project_store._validate_task_id(explicit_task)
+                except ValueError:
+                    self._draft_error(400, "invalid_task_id")
+                    return
+
+            worker_roles = SHARED_ROLE_NAMES.keys() - {"codex"}
+            raw_pref = data.get("preferred_roles", data.get("preferredRoles"))
+            preferred_roles: list[str] | None = None
+            if raw_pref is not None:
+                if (not isinstance(raw_pref, list)
+                        or len(raw_pref) > len(SHARED_ROLE_NAMES) * 2
+                        or any(not isinstance(r, str) or r.strip().lower() not in worker_roles for r in raw_pref)):
+                    self._draft_error(400, "invalid_preferred_roles")
+                    return
+                preferred_roles = list(dict.fromkeys(r.strip().lower() for r in raw_pref))
+
+            if task_id:
+                verified = self._require_live_snapshot_task(project_id=project_id, task_ref=task_id)
+                if verified is None:
+                    return
+                snapshot, task_id, project_id = verified
+            else:
+                if project_id != project_store.DEFAULT_PROJECT_ID:
+                    with db_lock, closing(self._open_db()) as conn:
+                        known = {p["project_id"] for p in project_store.list_projects(conn, include_archived=False)}
+                    if project_id not in known:
+                        self._draft_error(404, "unknown_project")
+                        return
+                snapshot, _, _ = self._snapshot()
+
+            quotas = self._live_quotas(snapshot)
+            try:
+                result = lead_router.discuss_with_lead(
+                    messages_list,
+                    mode=mode,
+                    quotas=quotas,
+                    preferred_roles=preferred_roles,
+                    local_discusser=lead_discusser,
+                    enable_local_cli=bool(enable_local_lead_cli),
+                )
+            except (ValueError, TypeError) as exc:
+                self._draft_error(400, str(exc) or "bad_lead_discuss_request")
+                return
+
+            if not task_id:
+                live_snap_tid = (
+                    str(snapshot["task"].get("id") or "").strip()
+                    if isinstance(snapshot, dict) and isinstance(snapshot.get("task"), dict)
+                    else ""
+                )
+                bo_draft = result.get("bakeoffDraft")
+                bo_tid = bo_draft.get("taskRef") if isinstance(bo_draft, dict) else None
+                if isinstance(bo_tid, str) and bo_tid and bo_tid != live_snap_tid:
+                    task_id = bo_tid
+                else:
+                    task_id = "TASK-00000000"
+
+            sender_role = (
+                result["controllerUsed"]
+                if result.get("controllerUsed") in SHARED_ROLE_NAMES
+                else "codex"
+            )
+            event = _publish_event(
+                project_id=project_id,
+                task_id=task_id,
+                sender_role=sender_role,
+                kind="lead_summary",
+                text=result["reply"],
+                meta={
+                    "subkind": "lead_discuss",
+                    "mode": result["mode"],
+                    "source": result["source"],
+                    "controllerUsed": result["controllerUsed"],
+                    "title": result["title"],
+                    "suggestedRoles": list(result["suggestedRoles"]),
+                    "bakeoffSuggested": bool(result["bakeoffSuggested"]),
+                    "readyToDispatch": bool(result["readyToDispatch"]),
+                    "warnings": list(result["warnings"]),
+                    "bakeoffDraft": result.get("bakeoffDraft"),
+                    "dispatchDraft": result.get("dispatchDraft"),
+                },
+            )
+            self._draft_json(200, {
+                "ok": True,
+                "discussion": result,
+                "event": event,
+            })
+
+        def _load_role_proposal_readonly(self, task_ref: str, role: str) -> dict[str, Any]:
+            if role == "codex":
+                return {"files": [], "truncated": False, "diffMode": "none"}
+            if readable_diff_fn is not None or diff_repo_resolver is not None:
+                try:
+                    resolved = self._resolve_readable_diff_files(task_ref, role)
+                    if resolved is not None:
+                        safe_files, bounded_truncated = resolved
+                        return {
+                            "files": safe_files,
+                            "truncated": bool(bounded_truncated),
+                            "diffMode": "readable",
+                        }
+                except (ValueError, TypeError, GitOutputLimitError, OSError):
+                    pass
+            if role != "codex" and callable(draft_call):
+                try:
+                    sealed = self._validated_sealed_diff(task_ref, role)
+                    if sealed is not None:
+                        return {
+                            "files": sealed["files"],
+                            "truncated": bool(sealed["truncated"]),
+                            "diffMode": "redacted",
+                        }
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            return {"files": [], "truncated": False, "diffMode": "none"}
+
+        def _lead_bakeoff_summary_post(self) -> None:
+            data = self._read_json_post(max_bytes=MAX_DRAFT_CHAT_BYTES)
+            if data is None:
+                return
+            allowed = {
+                "task_ref", "taskRef", "task_id", "taskId",
+                "project_id", "projectId",
+                "roles", "participants", "prompt",
+            }
+            if not set(data) <= allowed:
+                self._draft_error(400, "bad_bakeoff_summary_request")
+                return
+            project_id = data.get("project_id", data.get("projectId"))
+            if project_id is not None and (not isinstance(project_id, str) or not project_store._PROJECT_ID_RE.match(project_id)):
+                self._draft_error(400, "invalid_project_id")
+                return
+            raw_task_ref = data.get("task_ref", data.get("taskRef", data.get("task_id", data.get("taskId"))))
+            task_ref: str | None = None
+            if raw_task_ref is not None:
+                try:
+                    task_ref = project_store._validate_task_id(raw_task_ref)
+                except ValueError:
+                    self._draft_error(400, "invalid_task_id")
+                    return
+            prompt = data.get("prompt", "")
+            if (not isinstance(prompt, str)
+                    or len(prompt) > MAX_DRAFT_CHAT_CHARS
+                    or any(unicodedata.category(ch).startswith("C") and ch != "\n" for ch in prompt)):
+                self._draft_error(400, "invalid_bakeoff_prompt")
+                return
+            worker_roles = SHARED_ROLE_NAMES.keys() - {"codex"}
+            raw_roles = data.get("roles", data.get("participants"))
+            requested_roles: list[str] | None = None
+            if raw_roles is not None:
+                if (not isinstance(raw_roles, list)
+                        or not raw_roles
+                        or len(raw_roles) > len(SHARED_ROLE_NAMES)
+                        or any(not isinstance(r, str) or r.strip().lower() not in worker_roles for r in raw_roles)):
+                    self._draft_error(400, "invalid_bakeoff_roles")
+                    return
+                requested_roles = list(dict.fromkeys(r.strip().lower() for r in raw_roles))
+
+            verified = self._require_live_snapshot_task(project_id=project_id, task_ref=task_ref)
+            if verified is None:
+                return
+            snapshot, live_task_id, trusted_project_id = verified
+
+            agent_map: dict[str, dict[str, Any]] = {}
+            for agent in snapshot.get("agents") or ():
+                if isinstance(agent, dict):
+                    aid = str(agent.get("id") or "").strip().lower()
+                    if aid in worker_roles:
+                        agent_map[aid] = agent
+
+            if requested_roles is not None:
+                target_roles = [r for r in requested_roles if r in agent_map]
+            else:
+                target_roles = list(agent_map.keys())
+
+            proposals: dict[str, dict[str, Any]] = {}
+            for role in target_roles:
+                agent = agent_map.get(role) or {}
+                act = agent.get("activity") if isinstance(agent.get("activity"), dict) else {}
+                diff_info = self._load_role_proposal_readonly(live_task_id, role)
+                proposals[role] = {
+                    "state": str(act.get("state") or ""),
+                    "receipts": list(agent.get("receipts") or []),
+                    "assignment": dict(agent.get("assignment") or {}) if isinstance(agent.get("assignment"), dict) else {},
+                    **diff_info,
+                }
+
+            quotas = self._live_quotas(snapshot)
+            try:
+                result = lead_router.synthesize_bakeoff(
+                    snapshot,
+                    proposals,
+                    prompt=prompt,
+                    quotas=quotas,
+                    local_synthesizer=lead_synthesizer,
+                    enable_local_cli=bool(enable_local_lead_cli),
+                )
+            except (ValueError, TypeError) as exc:
+                self._draft_error(409, str(exc) or "bakeoff_summary_unavailable")
+                return
+
+            sender_role = (
+                result["controllerUsed"]
+                if result.get("controllerUsed") in SHARED_ROLE_NAMES
+                else "codex"
+            )
+            event = _publish_event(
+                project_id=trusted_project_id,
+                task_id=live_task_id,
+                sender_role=sender_role,
+                kind="lead_summary",
+                text=result["summary"],
+                meta={
+                    "subkind": "bakeoff_summary",
+                    "taskRef": live_task_id,
+                    "source": result["source"],
+                    "controllerUsed": result["controllerUsed"],
+                    "participants": list(result["participants"]),
+                    "recommendation": result["recommendation"],
+                    "recommendedRole": result["recommendedRole"],
+                    "comparison": list(result["comparison"]),
+                    "warnings": list(result["warnings"]),
+                },
+            )
+            self._draft_json(200, {
+                "ok": True,
+                "bakeoff": result,
+                "event": event,
+            })
+
         def _client_disconnected(self) -> bool:
             if sse_stop.is_set():
                 return True
@@ -1235,6 +1558,24 @@ def make_handler(
                 "notifySinks": {
                     "wiredToProduction": False,
                 },
+                "leadDiscuss": {
+                    "wired": True,
+                    "localCliEnabled": bool(enable_local_lead_cli),
+                    "source": (
+                        "custom_discusser"
+                        if (callable(lead_discusser) or isinstance(lead_discusser, dict))
+                        else (
+                            "local_cli_with_rules_fallback"
+                            if enable_local_lead_cli
+                            else "rules_fallback"
+                        )
+                    ),
+                },
+                "bakeoffSynthesis": {
+                    "wired": True,
+                    "readOnly": True,
+                    "localCliEnabled": bool(enable_local_lead_cli),
+                },
             }
 
         def _resolve_registered_window(self) -> dict[str, Any] | None:
@@ -1332,28 +1673,10 @@ def make_handler(
                 else:
                     self._draft_error(400, "invalid_reviewers")
                     return
-            snapshot, online, _ = self._snapshot()
-            if not isinstance(snapshot, dict):
-                self._draft_error(503, "snapshot_unavailable")
+            verified = self._require_live_snapshot_task(project_id=project_id, task_ref=task_ref)
+            if verified is None:
                 return
-            if not online:
-                self._draft_error(503, "snapshot_stale")
-                return
-            live_task = snapshot.get("task") if isinstance(snapshot.get("task"), dict) else {}
-            live_task_id = str(live_task.get("id") or "").strip()
-            if not live_task_id:
-                self._draft_error(409, "no_active_task")
-                return
-            if task_ref is not None and task_ref != live_task_id:
-                self._draft_error(409, "task_id_mismatch")
-                return
-            trusted_project_id = (
-                str(snapshot.get("projectId") or live_task.get("projectId") or "").strip()
-                or project_store.DEFAULT_PROJECT_ID
-            )
-            if project_id is not None and project_id != trusted_project_id:
-                self._draft_error(409, "project_id_mismatch")
-                return
+            snapshot, _, trusted_project_id = verified
             snap_for_review = dict(snapshot)
             snap_for_review["projectId"] = trusted_project_id
 
@@ -1509,6 +1832,12 @@ def make_handler(
             if path == LEAD_PLAN_PATH:
                 self._lead_plan_post()
                 return
+            if path == LEAD_DISCUSS_PATH:
+                self._lead_discuss_post()
+                return
+            if path == LEAD_BAKEOFF_SUMMARY_PATH:
+                self._lead_bakeoff_summary_post()
+                return
             if path == POLICY_REQUEST_PATH:
                 self._policy_request_post()
                 return
@@ -1560,46 +1889,51 @@ def make_handler(
             else:
                 self._draft_result(result, submit=True)
 
+        def _resolve_readable_diff_files(self, task_ref: str, role: str) -> tuple[list[dict[str, Any]], bool] | None:
+            if diff_repo_resolver is not None:
+                resolved = diff_repo_resolver(task_ref=task_ref, role=role)
+                if (not isinstance(resolved, dict)
+                        or not resolved.get("repo")
+                        or not resolved.get("base")
+                        or not resolved.get("commit")):
+                    return None
+                files, truncated = readable_diff.project_readable_diff(
+                    Path(resolved["repo"]),
+                    str(resolved["base"]),
+                    str(resolved["commit"]),
+                )
+            else:
+                result = readable_diff_fn(task_ref=task_ref, role=role)
+                if isinstance(result, tuple) and len(result) == 2:
+                    files, truncated = result
+                elif isinstance(result, dict) and {"repo", "base", "commit"} <= result.keys():
+                    files, truncated = readable_diff.project_readable_diff(
+                        Path(result["repo"]),
+                        str(result["base"]),
+                        str(result["commit"]),
+                    )
+                elif isinstance(result, dict) and isinstance(result.get("files"), list):
+                    files = result["files"]
+                    truncated = bool(result.get("truncated", False))
+                else:
+                    return None
+            return _redact_readable_files_bounded(
+                files,
+                initial_truncated=bool(truncated),
+                task_ref=task_ref,
+                role=role,
+            )
+
         def _readable_diff(self, task_ref: str, role: str) -> None:
             if readable_diff_fn is None and diff_repo_resolver is None:
                 self._draft_error(404, "readable_diff_unavailable")
                 return
             try:
-                if diff_repo_resolver is not None:
-                    resolved = diff_repo_resolver(task_ref=task_ref, role=role)
-                    if (not isinstance(resolved, dict)
-                            or not resolved.get("repo")
-                            or not resolved.get("base")
-                            or not resolved.get("commit")):
-                        self._draft_error(404, "readable_diff_unavailable")
-                        return
-                    files, truncated = readable_diff.project_readable_diff(
-                        Path(resolved["repo"]),
-                        str(resolved["base"]),
-                        str(resolved["commit"]),
-                    )
-                else:
-                    result = readable_diff_fn(task_ref=task_ref, role=role)
-                    if isinstance(result, tuple) and len(result) == 2:
-                        files, truncated = result
-                    elif isinstance(result, dict) and {"repo", "base", "commit"} <= result.keys():
-                        files, truncated = readable_diff.project_readable_diff(
-                            Path(result["repo"]),
-                            str(result["base"]),
-                            str(result["commit"]),
-                        )
-                    elif isinstance(result, dict) and isinstance(result.get("files"), list):
-                        files = result["files"]
-                        truncated = bool(result.get("truncated", False))
-                    else:
-                        self._draft_error(404, "readable_diff_unavailable")
-                        return
-                safe_files, bounded_truncated = _redact_readable_files_bounded(
-                    files,
-                    initial_truncated=bool(truncated),
-                    task_ref=task_ref,
-                    role=role,
-                )
+                resolved = self._resolve_readable_diff_files(task_ref, role)
+                if resolved is None:
+                    self._draft_error(404, "readable_diff_unavailable")
+                    return
+                safe_files, bounded_truncated = resolved
             except (ValueError, TypeError, GitOutputLimitError, OSError):
                 self._draft_error(404, "readable_diff_unavailable")
                 return
@@ -1612,6 +1946,38 @@ def make_handler(
                 "files": safe_files,
             }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self._send(200, wire, "application/json; charset=utf-8")
+
+        def _validated_sealed_diff(self, task_ref: str, role: str) -> dict[str, Any] | None:
+            result = draft_call(
+                "board_diff",
+                deployment_id=deployment_id,
+                task_ref=task_ref,
+                role=role,
+            )
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                code = result.get("code") if isinstance(result, dict) else None
+                raise RuntimeError("board_diff_not_ready" if code == "board_diff_not_ready" else "diff_unavailable")
+            files = result.get("files")
+            if (result.get("taskRef") != task_ref or result.get("role") != role
+                    or not isinstance(result.get("truncated"), bool) or not isinstance(files, list)
+                    or len(files) > 16 or any(
+                        not isinstance(item, dict)
+                        or not isinstance(item.get("path"), str)
+                        or not re.fullmatch(r"[A-Za-z0-9_./-]{1,64}", item["path"])
+                        or any(part in {"", ".", ".."} for part in item["path"].split("/"))
+                        or not isinstance(item.get("diff"), str) or len(item["diff"]) > 49152
+                        or not re.fullmatch(r"[\x20-\x7e\n]*", item["diff"])
+                        or not validate_unified_diff(item["diff"], path=item["path"])
+                        or ("rows" in item and not validate_diff_rows(item["rows"], path=item["path"]))
+                        or item.get("status") not in ("added", "modified", "deleted")
+                        or item.get("content") not in ("redacted", "omitted")
+                        for item in files)):
+                raise ValueError("diff_unavailable")
+            projected = [
+                {key: item[key] for key in ("path", "status", "content", "diff", "rows") if key in item}
+                for item in files
+            ]
+            return {"files": projected, "truncated": bool(result["truncated"])}
 
         def _diff(self, query):
             if not self._draft_origin(browser_read=True):
@@ -1634,36 +2000,20 @@ def make_handler(
                 self._readable_diff(values["task_ref"], values["role"])
                 return
             try:
-                result = draft_call("board_diff", deployment_id=deployment_id,
-                                    task_ref=values["task_ref"], role=values["role"])
-            except (OSError, ValueError, RuntimeError):
+                validated = self._validated_sealed_diff(values["task_ref"], values["role"])
+            except RuntimeError as exc:
+                self._draft_error(404 if str(exc) == "board_diff_not_ready" else 503, "diff_unavailable")
+                return
+            except (OSError, ValueError):
                 self._draft_error(503, "diff_unavailable")
                 return
-            if not isinstance(result, dict) or result.get("ok") is not True:
-                code = result.get("code") if isinstance(result, dict) else None
-                self._draft_error(404 if code == "board_diff_not_ready" else 503, "diff_unavailable")
-                return
-            files = result.get("files")
-            if (result.get("taskRef") != values["task_ref"] or result.get("role") != values["role"]
-                    or not isinstance(result.get("truncated"), bool) or not isinstance(files, list)
-                    or len(files) > 16 or any(
-                        not isinstance(item, dict)
-                        or not isinstance(item.get("path"), str)
-                        or not re.fullmatch(r"[A-Za-z0-9_./-]{1,64}", item["path"])
-                        or any(part in {"", ".", ".."} for part in item["path"].split("/"))
-                        or not isinstance(item.get("diff"), str) or len(item["diff"]) > 49152
-                        or not re.fullmatch(r"[\x20-\x7e\n]*", item["diff"])
-                        or not validate_unified_diff(item["diff"], path=item["path"])
-                        or ("rows" in item and not validate_diff_rows(item["rows"], path=item["path"]))
-                        or item.get("status") not in ("added", "modified", "deleted")
-                        or item.get("content") not in ("redacted", "omitted")
-                        for item in files)):
-                self._draft_error(503, "diff_unavailable")
-                return
-            projected = [{key: item[key] for key in ("path", "status", "content", "diff", "rows") if key in item}
-                         for item in files]
-            body = {"ok": True, "taskRef": values["task_ref"], "role": values["role"],
-                    "truncated": result["truncated"], "files": projected}
+            body = {
+                "ok": True,
+                "taskRef": values["task_ref"],
+                "role": values["role"],
+                "truncated": validated["truncated"],
+                "files": validated["files"],
+            }
             wire = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("ascii")
             if len(wire) > MAX_DIFF_BYTES:
                 self._draft_error(503, "diff_unavailable")
@@ -1868,6 +2218,7 @@ def main(argv: list[str] | None = None) -> int:
         deployment_id=dep_id,
         shared_config_dir=args.shared_config_dir,
         workbench_db_path=wb_db,
+        enable_local_lead_cli=True,
         stop_event=stop,
     )
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)

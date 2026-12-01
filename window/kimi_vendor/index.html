@@ -146,6 +146,9 @@
               </div>
               <div class="pane-header-actions">
                 <span class="sse-status-pill" id="sse-status-pill" role="status" hidden></span>
+                <button class="button button-ghost" id="chat-bakeoff-btn" type="button" hidden>
+                  <span>比稿汇总</span>
+                </button>
                 <button class="button button-ghost" id="chat-diff-btn" type="button" hidden>
                   <svg class="icon" aria-hidden="true"><use href="#icon-git-compare"></use></svg>
                   <span>查看改动</span>
@@ -179,6 +182,14 @@
                 </div>
                 <div class="composer-toolbar">
                   <div class="composer-meta">
+                    <div class="composer-mode-control approval-tier-control">
+                      <label class="sr-only" for="composer-mode">协作模式</label>
+                      <select id="composer-mode" class="approval-tier-select" title="协作模式">
+                        <option value="dispatch">直接派工</option>
+                        <option value="discuss">方案讨论</option>
+                        <option value="bakeoff">多端比稿</option>
+                      </select>
+                    </div>
                     <div class="approval-tier-control">
                       <svg class="icon" aria-hidden="true"><use href="#icon-shield-alert"></use></svg>
                       <label class="sr-only" for="approval-tier">确认方式</label>

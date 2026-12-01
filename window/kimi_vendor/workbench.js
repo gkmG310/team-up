@@ -130,7 +130,9 @@
   const taskView = document.getElementById("teamup-task-view");
   const chatTaskTitle = document.getElementById("chat-task-title");
   const chatProjectTag = document.getElementById("chat-project-tag");
+  const chatBakeoffBtn = document.getElementById("chat-bakeoff-btn");
   const chatDiffBtn = document.getElementById("chat-diff-btn");
+  const composerModeSelect = document.getElementById("composer-mode");
   const sseStatusPill = document.getElementById("sse-status-pill");
   const pauseBanner = document.getElementById("v4-pause-banner");
   const connBanner = document.getElementById("v4-conn-banner");
@@ -377,7 +379,8 @@
     if (/进展原文不在看板展示|原会话分支|锁定计划摘要|本机协调器|人工确认窗|High\s*IL|FIFO/i.test(text)) {
       return fallback;
     }
-    return text.replace(/^[A-Za-z]+\s*·\s*/, "");
+    const stripped = text.replace(/^[A-Za-z]+\s*·\s*/, "").trim();
+    return stripped || fallback;
   }
 
   function humanRoleName(roleId, rawName) {
@@ -481,6 +484,9 @@
     const text = String(rec.text ?? rec.body ?? "").trim();
     const title = String(rec.title || "").trim();
     const meta = rec.meta && typeof rec.meta === "object" ? rec.meta : {};
+    if (meta.msgId !== undefined && meta.msgId !== null) {
+      seenPostEventIds.add("msg:" + String(meta.msgId));
+    }
     const timeText = formatShortTime(rec.ts || rec.created_at || rec.createdAt);
 
     if (kind === "user_followup" || kind === "user") {
@@ -528,6 +534,40 @@
     }
 
     if (kind === "lead_summary") {
+      if (meta.subkind === "lead_discuss") {
+        const suggested = Array.isArray(meta.suggestedRoles) ? [...meta.suggestedRoles] : [];
+        task.events.push({
+          kind: "lead-discuss",
+          reply: text,
+          source: meta.source || "rules_fallback",
+          controllerUsed: meta.controllerUsed || "rules",
+          mode: meta.mode || "discuss",
+          title: meta.title || "",
+          suggestedRoles: suggested,
+          selectedRoles: [...suggested],
+          bakeoffSuggested: Boolean(meta.bakeoffSuggested),
+          readyToDispatch: Boolean(meta.readyToDispatch),
+          warnings: Array.isArray(meta.warnings) ? meta.warnings : [],
+          bakeoffDraft: meta.bakeoffDraft || null,
+          dispatchDraft: meta.dispatchDraft || null,
+        });
+        return true;
+      }
+      if (meta.subkind === "bakeoff_summary") {
+        task.events.push({
+          kind: "bakeoff-summary",
+          taskRef: meta.taskRef || "",
+          summary: text,
+          source: meta.source || "rules_fallback",
+          controllerUsed: meta.controllerUsed || "rules",
+          participants: Array.isArray(meta.participants) ? meta.participants : [],
+          recommendation: meta.recommendation || "",
+          recommendedRole: meta.recommendedRole || "",
+          comparison: Array.isArray(meta.comparison) ? meta.comparison : [],
+          warnings: Array.isArray(meta.warnings) ? meta.warnings : [],
+        });
+        return true;
+      }
       const blocksRelease = meta.blocksRelease === true || meta.verdict === "blocker";
       const targetTaskRef = resolveTaskRef(task);
       const verdictTaskRef = typeof meta.taskRef === "string" && meta.taskRef ? meta.taskRef : targetTaskRef;
@@ -881,6 +921,7 @@
     proj.tasks.unshift(nextTask);
     selectTask(proj.id, nextTask.id);
     message.focus();
+    return nextTask;
   }
 
   function openProjectModal() {
@@ -1159,6 +1200,92 @@
   chatDiffBtn?.addEventListener("click", () => {
     const first = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean) || "dsh";
     openDiffForRole(first);
+  });
+
+  const composerModePlaceholders = {
+    dispatch: "说下目标，自动安排分工并同步进展…",
+    discuss: "和主控讨论方案细节、技术选型或拆单边界（只读不改文件）…",
+    bakeoff: "描述比稿主题，主控将安排多端写入各自独立方案文件以便对比…",
+  };
+  if (composerModeSelect && message) {
+    const syncModePlaceholder = () => {
+      const m = composerModeSelect.value || "dispatch";
+      if (composerModePlaceholders[m]) message.placeholder = composerModePlaceholders[m];
+    };
+    composerModeSelect.addEventListener("change", syncModePlaceholder);
+    syncModePlaceholder();
+  }
+
+  async function runBakeoffSummary() {
+    if (suggesting || submitting) return;
+    const task = findActiveTask();
+    const taskRef = resolveTaskRef(task);
+    if (!task || !isActiveLiveSnapshotTask(task) || !taskRef) {
+      status.textContent = "仅支持对当前运行中的实时任务做比稿汇总。";
+      return;
+    }
+    const sentProjectId = taskOwnerProjectId(task) || activeProjectId;
+    const sentTaskId = task.id;
+    const sentTaskRef = taskRef;
+    const snapshot = window.SANYUAN_SAMPLE || {};
+    const workerRoles = Array.isArray(snapshot.agents)
+      ? snapshot.agents.map((a) => a?.id).filter((id) => typeof id === "string" && id !== "codex")
+      : [];
+
+    suggesting = true;
+    draftControls();
+    status.textContent = "主控正在读取各端改动并生成比稿汇总…";
+    const res = await apiJson("/api/lead/bakeoff-summary", {
+      method: "POST",
+      body: {
+        task_ref: sentTaskRef,
+        project_id: sentProjectId,
+        roles: workerRoles.length ? workerRoles : undefined,
+      },
+      timeoutMs: 50000,
+    });
+    suggesting = false;
+    draftControls();
+
+    const stillViewing = isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef);
+    if (res.ok && res.data?.bakeoff) {
+      const bo = res.data.bakeoff;
+      const evtId = res.data?.event?.id;
+      const alreadyRendered = Boolean(evtId && seenChatEventIds.has(`${task.id}::${sentTaskRef}::${evtId}`));
+      markPostEventSeen(res.data?.event);
+      if (evtId) {
+        seenChatEventIds.add(`${task.id}::${sentTaskRef}::${evtId}`);
+      }
+      if (!alreadyRendered) {
+        task.events.push({
+          kind: "bakeoff-summary",
+          taskRef: bo.taskRef || sentTaskRef,
+          summary: bo.summary || "",
+          source: bo.source || "rules_fallback",
+          controllerUsed: bo.controllerUsed || "rules",
+          participants: Array.isArray(bo.participants) ? bo.participants : [],
+          recommendation: bo.recommendation || "",
+          recommendedRole: bo.recommendedRole || "",
+          comparison: Array.isArray(bo.comparison) ? bo.comparison : [],
+          warnings: Array.isArray(bo.warnings) ? bo.warnings : [],
+        });
+      }
+      task.statusNote = "比稿汇总已生成（只读对比），请人工决策定稿";
+      if (stillViewing) {
+        status.textContent = task.statusNote;
+        renderActiveWorkspace();
+      }
+      return;
+    }
+
+    task.statusNote = (res.status === 409 || res.status === 503)
+      ? "实时快照已过期或任务不一致，未能生成比稿汇总。"
+      : "比稿汇总请求失败，请稍后重试。";
+    if (stillViewing) status.textContent = task.statusNote;
+  }
+
+  chatBakeoffBtn?.addEventListener("click", () => {
+    void runBakeoffSummary();
   });
 
   document.addEventListener("keydown", (event) => {
@@ -1634,6 +1761,115 @@
         }
         li.append(body);
         history.append(li);
+      } else if (ev.kind === "lead-discuss") {
+        const li = node("li", "", "chat-msg is-lead");
+        li.append(agentAvatar("lead", "is-md"));
+        const body = node("div", "", "chat-msg-body");
+        const head = node("div", "", "chat-msg-head");
+        const srcText = ev.source === "local_cli"
+          ? `本机主控 · ${humanRoleName(ev.controllerUsed)}`
+          : ev.source === "custom_discusser"
+            ? "主控讨论"
+            : "规则辅助";
+        head.append(
+          node("strong", "主控"),
+          node("span", srcText, "lead-discuss-source"),
+          node("span", ev.mode === "bakeoff" ? "比稿规划" : "方案讨论", "chat-msg-meta"),
+        );
+        body.append(head, node("p", ev.reply || "", "chat-text lead-discuss-reply"));
+
+        const selectableRoles = ["dsh", "kimicode", "opencode", "kimiwork", "antigravity"];
+        const selected = (Array.isArray(ev.selectedRoles) ? ev.selectedRoles : [])
+          .filter((r) => selectableRoles.includes(r));
+        ev.selectedRoles = selected;
+        const pillsWrap = node("div", "", "lead-role-pills");
+        pillsWrap.setAttribute("role", "group");
+        pillsWrap.setAttribute("aria-label", "选择参与成员");
+        for (const rId of selectableRoles) {
+          const active = selected.includes(rId);
+          const pill = node("button", humanRoleName(rId), "lead-role-pill" + (active ? " is-selected" : ""));
+          pill.type = "button";
+          pill.setAttribute("aria-pressed", String(active));
+          pill.addEventListener("click", () => {
+            const idxSel = selected.indexOf(rId);
+            if (idxSel >= 0) selected.splice(idxSel, 1);
+            else selected.push(rId);
+            ev.selectedRoles = selected;
+            renderTaskChatHistory(task);
+          });
+          pillsWrap.append(pill);
+        }
+        body.append(pillsWrap);
+
+        const acts = node("div", "", "chat-msg-actions");
+        const bakeoffBtn = node("button", "发起比稿", "chat-link-btn is-pill");
+        bakeoffBtn.type = "button";
+        bakeoffBtn.disabled = selected.length < 2;
+        bakeoffBtn.addEventListener("click", () => {
+          const boDraft = buildBakeoffDraftForRoles(ev, selected);
+          void launchDraftFromDiscussion(task, boDraft);
+        });
+        const dispatchBtn = node("button", "按此派工", "chat-link-btn");
+        dispatchBtn.type = "button";
+        dispatchBtn.disabled = selected.length < 1;
+        dispatchBtn.addEventListener("click", () => {
+          const dispDraft = buildDispatchDraftForRoles(ev, selected);
+          void launchDraftFromDiscussion(task, dispDraft);
+        });
+        acts.append(bakeoffBtn, dispatchBtn);
+        body.append(acts);
+        li.append(body);
+        history.append(li);
+      } else if (ev.kind === "bakeoff-summary") {
+        const li = node("li", "", "chat-msg is-lead");
+        li.append(agentAvatar("lead", "is-md"));
+        const body = node("div", "", "chat-msg-body");
+        const head = node("div", "", "chat-msg-head");
+        const srcText = ev.source === "local_cli"
+          ? `本机主控 · ${humanRoleName(ev.controllerUsed)}`
+          : ev.source === "custom_synthesizer"
+            ? "主控比稿汇总"
+            : "规则汇总";
+        head.append(
+          node("strong", "主控"),
+          node("span", srcText, "lead-discuss-source"),
+          node("span", ev.taskRef ? `比稿对比 · ${ev.taskRef}` : "比稿对比", "chat-msg-meta"),
+        );
+        body.append(head, node("p", ev.summary || "", "chat-text lead-discuss-reply"));
+
+        if (Array.isArray(ev.comparison) && ev.comparison.length) {
+          const list = node("div", "", "bakeoff-compare-list");
+          for (const row of ev.comparison) {
+            if (!row || !row.role) continue;
+            const item = node("div", "", "bakeoff-compare-item");
+            const rHead = node("div", "", "bakeoff-compare-head");
+            const badgeText = row.role === ev.recommendedRole ? "建议基准" : (row.returned ? "已交回" : "未交回");
+            rHead.append(
+              node("strong", humanRoleName(row.role)),
+              node("span", badgeText, "lead-discuss-source"),
+            );
+            item.append(rHead);
+            const filesText = Array.isArray(row.files) && row.files.length
+              ? `文件：${row.files.join("、")}`
+              : "文件：暂无可读改动";
+            item.append(node("div", filesText, "bakeoff-compare-files"));
+            const pts = [...(Array.isArray(row.strengths) ? row.strengths : []), ...(Array.isArray(row.risks) ? row.risks : [])];
+            if (pts.length) {
+              const ul = node("ul", "", "bakeoff-compare-points");
+              for (const pt of pts.slice(0, 4)) ul.append(node("li", String(pt)));
+              item.append(ul);
+            }
+            list.append(item);
+          }
+          body.append(list);
+        }
+        if (ev.recommendation) {
+          const recBox = node("div", "", "bakeoff-rec-box");
+          recBox.append(node("strong", "主控建议："), document.createTextNode(ev.recommendation));
+          body.append(recBox);
+        }
+        li.append(body);
+        history.append(li);
       } else if (ev.kind === "lead-summary") {
         const li = node("li", "", "chat-msg is-lead");
         li.append(agentAvatar("lead", "is-md"));
@@ -1906,6 +2142,12 @@
     if (chatProjectTag) chatProjectTag.textContent = proj?.name || "";
     chatTaskTitle.textContent = task?.title || "新任务";
     status.textContent = task?.statusNote || "";
+    const snapshotAgents = Array.isArray(window.SANYUAN_SAMPLE?.agents)
+      ? window.SANYUAN_SAMPLE.agents.filter((a) => a?.id && a.id !== "codex")
+      : [];
+    if (chatBakeoffBtn) {
+      chatBakeoffBtn.hidden = !(isActiveLiveSnapshotTask(task) && (snapshotAgents.length >= 2 || (diffRole?.options.length || 0) >= 2));
+    }
     if (chatDiffBtn) chatDiffBtn.hidden = !(isActiveLiveSnapshotTask(task) && diffRole?.options.length);
     renderTaskChatHistory(task);
     renderKanban();
@@ -2627,6 +2869,8 @@
         ["declarativeVerifyHooks", "声明式验证钩子", (c) => `${c.wiredToProduction ? "已接线" : "未接入生产"} · ${c.isolatedFromCoordinator ? "与协调器隔离" : ""}`],
         ["quotaTelemetry", "配额来源", (c) => `${c.wired ? "已采集" : "未接入"} · ${c.source || "unavailable"}`],
         ["notifySinks", "外部通知", (c) => `${c.wiredToProduction ? "已接入" : "未接入生产"}`],
+        ["leadDiscuss", "主控方案讨论", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.source || "rules_fallback"}`],
+        ["bakeoffSynthesis", "只读比稿汇总", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.localCliEnabled ? "本机主控+规则回退" : "规则汇总"}`],
       ];
       const capList = node("div", "", "ops-lock-list");
       capList.append(node("strong", "运行态接线与真实来源"));
@@ -2810,10 +3054,187 @@
     return response;
   }
 
+  function topicSlugHash(text) {
+    let h = 2166136261;
+    const raw = String(text || "bakeoff");
+    for (let i = 0; i < raw.length; i += 1) {
+      h ^= raw.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16).padStart(8, "0");
+  }
+
+  function buildBakeoffDraftForRoles(ev, selectedRoles) {
+    const rolesList = [...new Set((selectedRoles || []).filter((r) => typeof r === "string" && r && r !== "codex"))];
+    const baseTitle = cleanText(ev?.title, "多端独立比稿").replace(/^比稿[:：]\s*/, "");
+    const title = ("比稿：" + baseTitle).slice(0, 60);
+    const basePlan = ev?.bakeoffDraft?.plan && typeof ev.bakeoffDraft.plan === "object" ? ev.bakeoffDraft.plan : {};
+    const hashSlug = ev?.bakeoffDraft?.topicHash || topicSlugHash(baseTitle || ev?.reply);
+    const plan = {};
+    for (const rId of rolesList) {
+      if (typeof basePlan[rId] === "string" && basePlan[rId].trim()) {
+        plan[rId] = basePlan[rId].trim();
+      } else {
+        const proposalPath = `docs/proposals/bakeoff-${hashSlug}-${rId}.md`;
+        plan[rId] = `独立完成「${title}」方案并写入 ${proposalPath}（涵盖目标、设计、权衡、风险与验证步骤），严禁修改其他成员的比稿文件。`;
+      }
+    }
+    plan.codex = "主控汇总各端独立比稿产出、对比权衡并提交人审";
+    const scope = ev?.bakeoffDraft?.scope && rolesList.length === (ev.bakeoffDraft.participants || []).length
+      && rolesList.every((r) => (ev.bakeoffDraft.participants || []).includes(r))
+      ? ev.bakeoffDraft.scope
+      : `多端独立比稿（参与端：${rolesList.join(", ")}；方案隔离互不覆盖）`;
+    return { title, scope, plan };
+  }
+
+  function buildDispatchDraftForRoles(ev, selectedRoles) {
+    const rolesList = [...new Set((selectedRoles || []).filter((r) => typeof r === "string" && r))];
+    const baseTitle = cleanText(ev?.dispatchDraft?.title || ev?.title, "协作任务");
+    const basePlan = ev?.dispatchDraft?.plan && typeof ev.dispatchDraft.plan === "object" ? ev.dispatchDraft.plan : {};
+    const partial = {};
+    for (const rId of rolesList) {
+      partial[rId] = typeof basePlan[rId] === "string" && basePlan[rId].trim()
+        ? basePlan[rId].trim()
+        : `完成「${baseTitle}」中属于 ${humanRoleName(rId)} 的分工项`;
+    }
+    return {
+      title: baseTitle.slice(0, 60),
+      scope: cleanText(ev?.dispatchDraft?.scope, ev?.reply || baseTitle).slice(0, 400),
+      plan: autoRoutePlan(ev?.reply || baseTitle, partial),
+    };
+  }
+
+  async function launchDraftFromDiscussion(sourceTask, draftObj) {
+    if (submitting || suggesting || !draftObj) return;
+    const isMutableDraft = sourceTask && sourceTask.kind !== "live" && !sourceTask.liveTaskId;
+    const targetTask = isMutableDraft
+      ? sourceTask
+      : createTaskInProject(taskOwnerProjectId(sourceTask) || activeProjectId);
+    const sentProjectId = taskOwnerProjectId(targetTask) || activeProjectId;
+    const sentTaskId = targetTask.id;
+    targetTask.title = draftObj.title || targetTask.title;
+    targetTask.draft = {
+      title: String(draftObj.title || "新建协作任务"),
+      scope: String(draftObj.scope || ""),
+      plan: { ...(draftObj.plan || {}) },
+    };
+    const activeTier = approvalTier || "auto";
+    const routingEvent = {
+      kind: "routing",
+      draft: targetTask.draft,
+      state: activeTier === "strict" ? "strict-wait" : "submitting",
+      subtaskStates: Object.fromEntries(Object.keys(targetTask.draft.plan).map((id) => [id, "backlog"])),
+    };
+    targetTask.events.push(routingEvent);
+    targetTask._routingEvent = routingEvent;
+    renderSidebarTree();
+    if (isCurrentlyViewing(sentProjectId, sentTaskId)) {
+      renderActiveWorkspace();
+    }
+    if (activeTier === "strict") {
+      targetTask.status = "approval";
+      targetTask.pendingStrict = true;
+      targetTask.statusNote = "等待确认后开始";
+      renderSidebarTree();
+      if (isCurrentlyViewing(sentProjectId, sentTaskId)) {
+        renderActiveWorkspace();
+        openApprovalModal("strict-dispatch", targetTask.draft, targetTask);
+      }
+      return;
+    }
+    targetTask.pendingStrict = false;
+    await submitDraft(targetTask.draft, false, targetTask);
+  }
+
   async function handleChatSend() {
     if (submitting || suggesting) return;
     const rawText = message.value.trim();
     if (!rawText) { message.focus(); return; }
+
+    const mode = composerModeSelect?.value || "dispatch";
+    if (mode === "discuss" || mode === "bakeoff") {
+      let discTask = findActiveTask();
+      if (!discTask) {
+        discTask = createTaskInProject(activeProjectId);
+      }
+      const sentTask = discTask;
+      const sentTaskId = sentTask.id;
+      const sentProjectId = taskOwnerProjectId(sentTask) || activeProjectId;
+      const sentTaskRef = (sentTask.kind === "live" || sentTask.liveTaskId) ? resolveTaskRef(sentTask) : "";
+      sentTask.events.push({ kind: "user", text: rawText });
+      sentTask.draftTurns.push({ role: "user", content: rawText });
+      if (message.value.trim() === rawText) message.value = "";
+      renderActiveWorkspace();
+
+      const context = sentTask.draftTurns.slice(-11);
+      while (context.length > 1 && new TextEncoder().encode(JSON.stringify({ messages: context })).length > 32768) {
+        context.splice(0, 2);
+      }
+
+      suggesting = true;
+      draftControls();
+      status.textContent = mode === "bakeoff" ? "主控正在规划多端比稿…" : "主控正在思考讨论…";
+
+      const discRes = await apiJson("/api/lead/discuss", {
+        method: "POST",
+        body: {
+          messages: context,
+          mode,
+          project_id: sentProjectId,
+          task_ref: sentTaskRef || undefined,
+        },
+        timeoutMs: 50000,
+      });
+
+      suggesting = false;
+      draftControls();
+      const stillViewing = isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef);
+      const disc = discRes.data?.discussion;
+      if (discRes.ok && disc && typeof disc.reply === "string") {
+        const evtId = discRes.data?.event?.id;
+        const evScope = sentTaskRef || sentTask.id;
+        const alreadyRendered = Boolean(evtId && seenChatEventIds.has(`${sentTask.id}::${evScope}::${evtId}`));
+        markPostEventSeen(discRes.data?.event);
+        if (evtId) {
+          seenChatEventIds.add(`${sentTask.id}::${evScope}::${evtId}`);
+        }
+        sentTask.draftTurns.push({ role: "assistant", content: disc.reply });
+        if (sentTask.title === "新任务" && disc.title) sentTask.title = disc.title;
+        if (!alreadyRendered) {
+          const suggested = Array.isArray(disc.suggestedRoles)
+            ? disc.suggestedRoles.filter((r) => typeof r === "string" && r && r !== "codex")
+            : [];
+          sentTask.events.push({
+            kind: "lead-discuss",
+            reply: disc.reply,
+            source: disc.source || "rules_fallback",
+            controllerUsed: disc.controllerUsed || "rules",
+            mode: disc.mode || mode,
+            title: disc.title || "",
+            suggestedRoles: suggested,
+            selectedRoles: [...suggested],
+            bakeoffSuggested: Boolean(disc.bakeoffSuggested),
+            readyToDispatch: Boolean(disc.readyToDispatch),
+            warnings: Array.isArray(disc.warnings) ? disc.warnings : [],
+            bakeoffDraft: disc.bakeoffDraft || null,
+            dispatchDraft: disc.dispatchDraft || null,
+          });
+        }
+        sentTask.statusNote = mode === "bakeoff"
+          ? "已生成多端比稿方案，可调整成员后点击「发起比稿」"
+          : "主控已回复，可继续讨论或点击「发起比稿」/「按此派工」";
+        renderSidebarTree();
+        if (stillViewing) {
+          status.textContent = sentTask.statusNote;
+          renderActiveWorkspace();
+        }
+        return;
+      }
+
+      sentTask.statusNote = "主控讨论请求失败，请稍后重试。";
+      if (stillViewing) status.textContent = sentTask.statusNote;
+      return;
+    }
 
     let targetTask = findActiveTask();
     const liveTaskRef = (targetTask?.kind === "live" || targetTask?.liveTaskId)
@@ -2840,13 +3261,17 @@
           message.value = "";
         }
         const saved = followupRes.data?.message || followupRes.data;
+        const evtId = followupRes.data?.event?.id;
+        const alreadyRendered = Boolean(evtId && seenChatEventIds.has(`${sentTask.id}::${sentTaskRef}::${evtId}`));
+        if (!alreadyRendered) {
+          if (!saved || !ingestChatRecord(sentTask, saved)) {
+            sentTask.events.push({ kind: "user", text: sentText, localNote: true });
+          }
+        }
         if (saved && saved.id !== undefined && saved.id !== null) {
           seenPostEventIds.add("msg:" + String(saved.id));
         }
         markPostEventSeen(followupRes.data?.event);
-        if (!saved || !ingestChatRecord(sentTask, saved)) {
-          sentTask.events.push({ kind: "user", text: sentText, localNote: true });
-        }
         sentTask.statusNote = "已保存为本地备注（未派发至宿主）";
         if (stillViewing) {
           status.textContent = sentTask.statusNote;
@@ -3018,6 +3443,8 @@
   function draftControls() {
     action.disabled = submitting || suggesting;
     newCopy.disabled = submitting || suggesting;
+    if (composerModeSelect) composerModeSelect.disabled = submitting || suggesting;
+    if (chatBakeoffBtn) chatBakeoffBtn.disabled = submitting || suggesting;
   }
 
   function syncNewCopyButton() {
@@ -3051,8 +3478,11 @@
     if (submitting || suggesting) return;
     const task = targetTask || findActiveTask();
     const draft = draftObj || task?.draft;
+    const sentProjectId = task ? (taskOwnerProjectId(task) || activeProjectId) : activeProjectId;
+    const sentTaskId = task?.id || "";
+    const viewingAtReturn = () => !task || isCurrentlyViewing(sentProjectId, sentTaskId, resolveTaskRef(task));
     if (!draft?.title || !draft?.scope || !draft?.plan?.codex || Object.keys(draft.plan).length < 2) {
-      status.textContent = "请简单说明想要做什么。";
+      if (viewingAtReturn()) status.textContent = "请简单说明想要做什么。";
       return;
     }
     const body = JSON.stringify(draft);
@@ -3068,7 +3498,7 @@
     draftControls();
     if (task) task.pendingStrict = false;
     if (task) task.statusNote = forceNew ? "正在再次安排该任务…" : "正在安排执行…";
-    status.textContent = task?.statusNote || "";
+    if (viewingAtReturn()) status.textContent = task?.statusNote || "";
     try {
       const response = await fetch("/api/drafts/propose", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -3078,13 +3508,14 @@
       const value = await response.json();
       if (!response.ok || value.ok !== true) {
         if (task) task.statusNote = "暂时没能加入队列，请稍后重试。";
-        status.textContent = task?.statusNote || "";
+        if (viewingAtReturn()) status.textContent = task?.statusNote || "";
       } else {
         if (task) task.draftTurns.length = 0;
         report(requestId, value);
       }
     } catch (_) {
-      status.textContent = "网络波动，正在重新确认状态。";
+      if (task) task.statusNote = "网络波动，正在重新确认状态。";
+      if (viewingAtReturn()) status.textContent = "网络波动，正在重新确认状态。";
     } finally {
       submitting = false;
       draftControls();
