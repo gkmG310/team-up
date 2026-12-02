@@ -1024,7 +1024,7 @@
         title: task.title || "",
       },
     });
-    if (!res.unavailable && !res.ok) {
+    if (!res.ok) {
       const code = res.data?.code || "";
       if (code === "active_live_task_cannot_delete") {
         showToast("运行中的当前主任务不能删除", "warn");
@@ -1034,10 +1034,14 @@
         showToast("运行中的当前主任务不能归档", "warn");
         return;
       }
-      showToast("操作未生效，请稍后重试", "warn");
+      if (code === "live_task_status_unverified") {
+        showToast("无法核验任务实时状态，操作已拒绝", "warn");
+        return;
+      }
+      showToast(res.unavailable ? "服务端不可达，操作未生效" : "操作未生效，请稍后重试", "warn");
       return;
     }
-    if (manageSeq !== taskManageSeq && !res.ok && !res.unavailable) return;
+    if (manageSeq !== taskManageSeq) return;
 
     if (action === "move" && targetProjectId) {
       const destProj = projects.find((p) => p.id === targetProjectId);
@@ -1052,6 +1056,7 @@
       if (manageRef !== task.id) serverTaskStates.delete(task.id);
       persistLocalTaskStates();
       selectTask(destProj.id, task.id);
+      await loadProjects();
       showToast(`已移动至「${destProj.name}」`, "ok");
       return;
     }
@@ -1073,6 +1078,7 @@
       persistLocalTaskStates();
       renderSidebarTree();
       if (activeView === "task") renderActiveWorkspace();
+      await loadProjects();
       showToast(nextArchived ? "已归档会话" : "已恢复会话", "ok");
       return;
     }
@@ -1093,6 +1099,7 @@
       } else {
         renderSidebarTree();
       }
+      await loadProjects();
       showToast("已删除会话", "ok");
     }
   }
@@ -1300,9 +1307,12 @@
     const proj = projects.find((p) => p.id === projectId) || projects[0];
     proj.collapsed = false;
     taskCounter += 1;
+    const randPart = (typeof crypto !== "undefined" && crypto?.randomUUID)
+      ? crypto.randomUUID().replace(/-/g, "")
+      : (Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
     const nextTask = {
-      id: "task-" + taskCounter,
-      discussionId: "disc-" + (crypto?.randomUUID ? crypto.randomUUID().slice(0, 12) : String(Date.now()) + "-" + taskCounter),
+      id: `task-${taskCounter}-${randPart.slice(-12)}`,
+      discussionId: `disc-${randPart.slice(0, 12)}-${taskCounter}`,
       projectId: proj.id,
       kind: "draft",
       title: "新任务",

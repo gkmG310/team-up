@@ -473,7 +473,10 @@ def _headless_runtime_for(service, role: str):
 
 def _take(service, deployment, role, runtime, caller, run_id):
     binding = service.binding(role) or {}
-    if not _binding_fresh(binding):
+    if role == "codex":
+        if service._controller_binding_problem("codex")[0]:
+            return {"ok": False, "code": "controller_binding_required"}
+    elif not _binding_fresh(binding):
         server, _, _, _ = service._load_coordinator_mcp_tool(
             "list_mcp_tasks", {"endpoint_id": role, "tool_args": {}}, caller,
             approval_setup=True, kimiwork_internal=(service._manual_runtime_for(role) is not None),

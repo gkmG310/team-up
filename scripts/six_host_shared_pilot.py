@@ -838,6 +838,36 @@ def make_endpoint_records(shared: dict, targets: dict, *, dsh_session_sha256: st
     return records
 
 
+def make_codex_worker_endpoint(shared: dict, target: dict) -> dict:
+    """Create the optional isolated worktree MCP endpoint record for pinned headless Codex."""
+    if not isinstance(shared, dict) or shared.get("shared_ledger_test") is not True:
+        raise ValueError("shared endpoint inputs are incomplete")
+    state = Path(shared["state_root"])
+    parent = Path(shared["attempt_worktree"]["worktree_parent"])
+    desktop = shared["dsh_medium_client_sid"]
+    if not state.is_absolute() or not parent.is_absolute() or not _SID.fullmatch(desktop):
+        raise ValueError("shared endpoint paths or desktop identity are invalid")
+    if (not isinstance(target, dict)
+            or not {"sessionId", "host", "workspace", "account"} <= set(target)
+            or any(not isinstance(target[k], str) or not target[k] for k in ("sessionId", "host", "workspace", "account"))
+            or target["host"] != "codex-desktop"
+            or codex_acceptor_digest(target["sessionId"]) != shared["trusted_issuers"]["codex-independent"]["acceptor_session_sha256"]
+            or not Path(target["workspace"]).is_absolute() or ".." in Path(target["workspace"]).parts):
+        raise ValueError("shared codex worker endpoint target is invalid")
+    return {
+        "endpointId": "codex",
+        "hostType": "codex",
+        "sessionKey": "codex",
+        "sessionId": target["sessionId"],
+        "host": target["host"],
+        "workspace": target["workspace"],
+        "account": target["account"],
+        "roots": [str(parent)],
+        "allowedClientSids": [desktop],
+        "proofDb": str(state / "proof-codex.sqlite3"),
+    }
+
+
 def make_native_connections(shared: dict) -> tuple[dict, dict]:
     """Create per-host secrets and registration hashes; deliver secrets only to their host."""
     if not isinstance(shared, dict) or shared.get("shared_ledger_test") is not True:
@@ -1426,7 +1456,7 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
         cli = request['headless_cli']
         def _valid_cli_spec(role_name: str, spec: object) -> bool:
             required = {'path', 'sha256', 'asarSha256', 'version'} if role_name == 'dsh' else {'path', 'sha256', 'version'}
-            return (
+            if not (
                 isinstance(spec, dict)
                 and set(spec) == required
                 and all(isinstance(value, str) and value for value in spec.values())
@@ -1434,7 +1464,17 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
                 and HEX.fullmatch(spec['sha256']) is not None
                 and ('asarSha256' not in spec or HEX.fullmatch(spec['asarSha256']) is not None)
                 and len(spec['version']) <= 64
-            )
+            ):
+                return False
+            if role_name == 'codex':
+                winapps_root = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'WindowsApps'
+                if not re.fullmatch(
+                    re.escape(winapps_root.as_posix()) + r'/OpenAI\.Codex_[A-Za-z0-9._+-]+/app/resources/codex\.exe',
+                    Path(spec['path']).as_posix(),
+                    re.IGNORECASE,
+                ):
+                    return False
+            return True
         if (profile[1] != 'Prod' or not isinstance(cli, dict) or not set(ROLES) <= set(cli) <= set(ALL_ROLES)
                 or any(not _valid_cli_spec(role_name, spec) for role_name, spec in cli.items())):
             raise ValueError('invalid pinned desktop CLI definitions')
@@ -1444,6 +1484,8 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
         }
         if set(cli) != set(ROLES):
             private_record['roles'] = [role for role in ALL_ROLES if role in cli]
+        if 'codex' in cli:
+            publication['private']['mcp/codex.json'] = make_codex_worker_endpoint(assembled['shared'], targets['codex'])
         publication['private']['headless-runner.json'] = private_record
         publication['public']['headless-runner.json'] = {
             'credential': credential, 'cli': cli, 'desktopSid': request['desktop_sid'],

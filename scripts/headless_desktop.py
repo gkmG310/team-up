@@ -124,6 +124,72 @@ def prefix_fingerprint(role: str, run: dict) -> str:
     return hashlib.sha256((prefix + spec_json).encode("utf-8")).hexdigest()
 
 
+def _norm_ws_path(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    return os.path.normcase(os.path.normpath(text))
+
+
+_STALE_SESSION_STDERR_RE = re.compile(
+    r"(?:"
+    r"session[ _-]?(?:not[ _-]?found|expired)"
+    r"|thread.{0,24}(?:not[ _-]?found|expired)"
+    r"|conversation.{0,24}(?:not[ _-]?found|expired)"
+    r"|invalid[ _-]?session"
+    r"|unknown[ _-]?session"
+    r"|no such (?:conversation|session|thread)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _snapshot_worktree_state(workspace: Path) -> bytes:
+    """Capture a tamper-evident fingerprint of tracked and untracked files in workspace."""
+    if (workspace / ".git").exists():
+        try:
+            head_proc = subprocess.run(
+                ["git", "-C", str(workspace), "rev-parse", "--verify", "HEAD"],
+                capture_output=True, timeout=10.0, check=False,
+            )
+            st_proc = subprocess.run(
+                ["git", "-C", str(workspace), "status", "--porcelain=v1", "-uall"],
+                capture_output=True, timeout=10.0, check=False,
+            )
+            diff_proc = subprocess.run(
+                ["git", "-C", str(workspace), "diff", "--binary"],
+                capture_output=True, timeout=10.0, check=False,
+            )
+            if head_proc.returncode == 0 and st_proc.returncode == 0 and diff_proc.returncode == 0:
+                h = hashlib.sha256()
+                h.update(head_proc.stdout.strip())
+                h.update(b"\x00")
+                h.update(st_proc.stdout)
+                h.update(b"\x00")
+                h.update(diff_proc.stdout)
+                for line in st_proc.stdout.decode("utf-8", errors="replace").splitlines():
+                    if len(line) >= 4 and line[:2] == "??":
+                        rel = line[3:]
+                        p = workspace / rel
+                        if p.is_file() and not p.is_symlink():
+                            h.update(rel.encode("utf-8", errors="replace") + b"\x00" + p.read_bytes() + b"\x00")
+                return h.digest()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    h = hashlib.sha256()
+    for p in sorted(workspace.rglob("*"), key=lambda item: item.relative_to(workspace).as_posix()):
+        rel = p.relative_to(workspace).as_posix()
+        if rel == ".git" or rel.startswith(".git/"):
+            continue
+        if p.is_symlink():
+            h.update(b"L:" + rel.encode("utf-8") + b"\x00")
+        elif p.is_dir():
+            h.update(b"D:" + rel.encode("utf-8") + b"\x00")
+        elif p.is_file():
+            h.update(b"F:" + rel.encode("utf-8") + b"\x00" + hashlib.sha256(p.read_bytes()).digest())
+    return h.digest()
+
+
 def _valid_resume_session_id(role: str, run: dict) -> str:
     if role not in _SESSION_REUSE_ROLES or not isinstance(run, dict):
         return ""
@@ -135,8 +201,20 @@ def _valid_resume_session_id(role: str, run: dict) -> str:
         return ""
     if str(run.get("resumeTaskId") or "") != str(run.get("taskId") or ""):
         return ""
-    ctx_ratio = run.get("contextRatio", 0.0)
-    if isinstance(ctx_ratio, bool) or not isinstance(ctx_ratio, (int, float)) or float(ctx_ratio) >= SESSION_REUSE_CONTEXT_CAP:
+    ws_norm = _norm_ws_path(run.get("workspace"))
+    resume_ws_norm = _norm_ws_path(run.get("resumeWorkspace"))
+    if not ws_norm or not resume_ws_norm or resume_ws_norm != ws_norm:
+        return ""
+    with _SESSION_WORKSPACES_LOCK:
+        recorded_ws = _SESSION_WORKSPACES.get((role, sid))
+    if recorded_ws is not None and _norm_ws_path(recorded_ws) != ws_norm:
+        return ""
+    raw_ctx = run.get("contextRatio", 0.0)
+    raw_init_ctx = run.get("initialContextRatio", 0.0)
+    for val in (raw_ctx, raw_init_ctx):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            return ""
+    if max(float(raw_ctx), float(raw_init_ctx)) >= SESSION_REUSE_CONTEXT_CAP:
         return ""
     turns = run.get("resumeTurns", 0)
     if type(turns) is not int or turns >= SESSION_REUSE_MAX_TURNS:
@@ -373,12 +451,17 @@ def _verify_pinned_cli_binary(role: str, pin: dict, *, allow_opt_in: bool = Fals
         return cli
 
     if role == "codex":
-        if not allow_opt_in or not cli.is_absolute() or cli.name.casefold() not in ("codex.exe", "codex"):
+        if not allow_opt_in or not cli.is_absolute():
+            raise ValueError("desktop CLI pin does not match")
+        winapps_root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
+        winapps_re = re.compile(
+            r"^" + re.escape(winapps_root.as_posix()) + r"/OpenAI\.Codex_[A-Za-z0-9._+-]+/app/resources/codex\.exe$",
+            re.IGNORECASE,
+        )
+        if not winapps_re.fullmatch(cli.as_posix()):
             raise ValueError("desktop CLI pin does not match")
         real_cli = cli.resolve(strict=True)
-        winapps_prefix = (Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps").as_posix().casefold() + "/"
-        is_msix = cli.as_posix().casefold().startswith(winapps_prefix)
-        if not is_msix and real_cli != cli:
+        if not winapps_re.fullmatch(real_cli.as_posix()):
             raise ValueError("desktop CLI pin does not match")
         real_parent_id = directory_physical_identity(str(real_cli.parent))
         if (not real_parent_id.get("ok") or real_parent_id.get("hasReparseAncestor")
@@ -414,13 +497,39 @@ def _cli_health_file_path(deployment_id: str) -> Path:
     return Path(tempfile.gettempdir()) / "teamup-workbench" / f"cli-health-{safe_dep}.json"
 
 
+_ALLOWED_CLI_ERROR_CODES = frozenset({
+    "binary_missing",
+    "pin_mismatch",
+    "asar_pin_mismatch",
+    "cli_untrusted_path",
+    "cli_permission_denied",
+    "cli_probe_error",
+})
+
+
+def _classify_cli_probe_error(exc: BaseException) -> str:
+    """Map binary verification failures to fixed error codes without leaking paths or secrets."""
+    msg = (str(exc) or "").lower()
+    if isinstance(exc, FileNotFoundError) or any(tok in msg for tok in ("missing", "not found", "does not exist")):
+        return "binary_missing"
+    if "asar" in msg:
+        return "asar_pin_mismatch"
+    if any(tok in msg for tok in ("sha256", "checksum", "hash", "digest", "pin")):
+        return "pin_mismatch"
+    if isinstance(exc, PermissionError):
+        return "cli_permission_denied"
+    if any(tok in msg for tok in ("windowsapps", "reparse", "outside", "untrusted", "symlink", "junction", "path", "executable", "suffix")):
+        return "cli_untrusted_path"
+    return "cli_probe_error"
+
+
 def probe_configured_clis(
     config: dict,
     *,
     deployment_id: str = "",
     health_path: Path | None = None,
 ) -> dict:
-    """Zero-token read-only probe of all configured CLI pins, writing an atomic health summary."""
+    """Zero-token read-only probe of all configured CLI pins, writing an atomic redacted health summary."""
     cli_map = config.get("cli") if isinstance(config, dict) and isinstance(config.get("cli"), dict) else {}
     roles_out: dict[str, dict] = {}
     for role in ALL_ROLES:
@@ -434,22 +543,22 @@ def probe_configured_clis(
             _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt)
             ok = True
         except (OSError, ValueError, TypeError) as exc:
-            err_code = str(exc) or type(exc).__name__
+            err_code = _classify_cli_probe_error(exc)
         roles_out[role] = {
             "configured": True,
             "pinVerified": ok,
-            "online": ok,
+            "availability": "pin_verified_on_demand" if ok else "unavailable",
             "mode": "headless_cli_on_demand",
             "cacheStrategy": "task_scoped_session_reuse" if role in _SESSION_REUSE_ROLES else "static_prefix",
-            "version": str(pin.get("version") or ""),
-            **({"error": err_code} if err_code else {}),
+            "version": str(pin.get("version") or "")[:32],
+            **({"errorCode": err_code} if err_code in _ALLOWED_CLI_ERROR_CODES else {}),
         }
     report = {
         "schema": "teamup.cli_health.v1",
         "deploymentId": str(deployment_id or ""),
         "checkedAt": time.time(),
         "cliCount": len(roles_out),
-        "onlineCount": sum(1 for item in roles_out.values() if item.get("online")),
+        "verifiedCount": sum(1 for item in roles_out.values() if item.get("pinVerified")),
         "roles": roles_out,
     }
     target = health_path if health_path is not None else _cli_health_file_path(deployment_id)
@@ -479,20 +588,31 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
     if isinstance(session_cache, dict) and isinstance(effective_run, dict):
         cached = session_cache.get(role)
         ws_str = str(effective_run.get("workspace") or "")
+        ws_norm = _norm_ws_path(ws_str)
         cached_turns = int(cached.get("turns") or 0) if isinstance(cached, dict) else 0
         cached_sid = str(cached.get("sessionId") or "") if isinstance(cached, dict) else ""
         with _SESSION_WORKSPACES_LOCK:
             recorded_ws = _SESSION_WORKSPACES.get((role, cached_sid)) if cached_sid else None
-        ws_ok = recorded_ws is None or recorded_ws == ws_str
+        ws_ok = bool(ws_norm and isinstance(recorded_ws, str) and _norm_ws_path(recorded_ws) == ws_norm)
         if (isinstance(cached, dict) and cached.get("taskId") == task_id
                 and ws_ok and cached_turns < SESSION_REUSE_MAX_TURNS):
             if not effective_run.get("resumeSessionId"):
                 effective_run.setdefault("resumeSessionId", cached.get("sessionId"))
                 effective_run.setdefault("resumeTaskId", cached.get("taskId"))
                 effective_run.setdefault("resumeTurns", cached_turns)
+                effective_run.setdefault("resumeWorkspace", recorded_ws)
                 used_cached_session = bool(_valid_resume_session_id(role, effective_run))
         elif cached is not None:
             session_cache.pop(role, None)
+    if isinstance(effective_run, dict) and effective_run.get("resumeSessionId") and not used_cached_session:
+        ext_sid = str(effective_run.get("resumeSessionId") or "").strip()
+        ws_norm = _norm_ws_path(effective_run.get("workspace"))
+        with _SESSION_WORKSPACES_LOCK:
+            recorded_ws = _SESSION_WORKSPACES.get((role, ext_sid)) if ext_sid else None
+        if not ws_norm or not isinstance(recorded_ws, str) or _norm_ws_path(recorded_ws) != ws_norm:
+            effective_run.pop("resumeSessionId", None)
+            effective_run.pop("resumeWorkspace", None)
+            effective_run["resumeTurns"] = 0
     try:
         if role not in active_roles or (role not in ("dsh", "codex") and role not in active_paths):
             raise ValueError("unsupported headless role")
@@ -568,10 +688,12 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 ):
                     turn_run["resumeSessionId"] = last_turn_sid
                     turn_run["resumeTaskId"] = task_id
+                    turn_run["resumeWorkspace"] = str(workspace)
                     turn_run["resumeTurns"] = total_turns_so_far
                     session_reused_count += 1
                 else:
                     turn_run.pop("resumeSessionId", None)
+                    turn_run.pop("resumeWorkspace", None)
                     turn_run["resumeTurns"] = 0
                     prior_turns = 0
                     session_reset_count += 1
@@ -581,6 +703,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             argv = command(role, cli, workspace, turn_run)
             reused = bool(_valid_resume_session_id(role, turn_run))
             rework_turns = turn_idx
+            pre_turn_tree_sig = _snapshot_worktree_state(workspace) if (turn_idx == 1 and reused) else None
             _emit_desktop_event(on_event, task_id=task_id, role=role, kind="worker_progress",
                                 text=f"{role} headless CLI job started (turn {turn_idx})",
                                 meta={"runId": effective_run.get("id"),
@@ -611,17 +734,32 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 if isinstance(native_id, str) and 0 < len(native_id) <= 256:
                     outcome, reason = "completed", "completed"
             if outcome != "completed":
-                if (turn_idx == 1 and used_cached_session and not cached_fallback_tried
-                        and outcome == "cli_failed" and (job_deadline - time.monotonic()) > 10.0):
+                stderr_text = stderr.decode("utf-8", errors="replace")
+                tree_clean_after = (
+                    pre_turn_tree_sig is not None
+                    and _snapshot_worktree_state(workspace) == pre_turn_tree_sig
+                )
+                if (
+                    turn_idx == 1
+                    and used_cached_session
+                    and reused
+                    and not cached_fallback_tried
+                    and outcome == "cli_failed"
+                    and code != 0
+                    and _STALE_SESSION_STDERR_RE.search(stderr_text)
+                    and tree_clean_after
+                    and (job_deadline - time.monotonic()) > 10.0
+                ):
                     cached_fallback_tried = True
                     used_cached_session = False
                     effective_run.pop("resumeSessionId", None)
+                    effective_run.pop("resumeWorkspace", None)
                     effective_run["resumeTurns"] = 0
                     prior_turns = 0
                     session_reset_count += 1
                     if isinstance(session_cache, dict):
                         session_cache.pop(role, None)
-                    # Retry fresh Turn 1 without expired/stale cached session
+                    # Retry fresh Turn 1 once ONLY on explicit stale-session nonzero exit with untouched worktree
                     turn_run_fresh = dict(effective_run)
                     cli = _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt_in)
                     argv = command(role, cli, workspace, turn_run_fresh)
@@ -645,6 +783,11 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     break
 
             last_turn_sid = native_id.strip()
+            if role in _SESSION_REUSE_ROLES and _SAFE_SESSION_ID_RE.fullmatch(last_turn_sid):
+                with _SESSION_WORKSPACES_LOCK:
+                    if len(_SESSION_WORKSPACES) >= 256:
+                        _SESSION_WORKSPACES.clear()
+                    _SESSION_WORKSPACES[(role, last_turn_sid)] = str(workspace)
             if verify_material is not None:
                 try:
                     v_res = verify_hooks.run_lease_verify_hooks(

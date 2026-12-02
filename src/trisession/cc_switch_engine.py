@@ -20,6 +20,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import math
+import msvcrt
 import os
 from pathlib import Path
 import re
@@ -111,6 +112,267 @@ def _assert_no_reparse_ancestors(path: Path) -> None:
             if _stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400):
                 kind = "reparse_point_forbidden" if idx == 0 else "reparse_point_ancestor_forbidden"
                 raise PermissionError(f"{kind}:{probe}")
+
+
+_CACHED_USER_SID: str | None = None
+
+
+def _current_user_sid() -> str:
+    global _CACHED_USER_SID
+    if _CACHED_USER_SID is not None:
+        return _CACHED_USER_SID
+    if os.name != "nt":
+        return ""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    class _SID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+    class _TOKEN_USER(ctypes.Structure):
+        _fields_ = [("User", _SID_AND_ATTRIBUTES)]
+
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        buf = (ctypes.c_ubyte * max(1, needed.value))()
+        if not advapi32.GetTokenInformation(token, 1, ctypes.byref(buf), needed.value, ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        user = ctypes.cast(ctypes.byref(buf), ctypes.POINTER(_TOKEN_USER)).contents.User.Sid
+        sid_str = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(user, ctypes.byref(sid_str)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            _CACHED_USER_SID = str(sid_str.value)
+            return _CACHED_USER_SID
+        finally:
+            kernel32.LocalFree(sid_str)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+class _FILE_ATTRIBUTE_TAG_INFO(ctypes.Structure):
+    _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", wintypes.FILETIME),
+        ("ftLastAccessTime", wintypes.FILETIME),
+        ("ftLastWriteTime", wintypes.FILETIME),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    ]
+
+
+def _win32_final_path(handle: int) -> str:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    needed = kernel32.GetFinalPathNameByHandleW(handle, None, 0, 0)
+    if not needed:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buf = ctypes.create_unicode_buffer(needed + 2)
+    written = kernel32.GetFinalPathNameByHandleW(handle, buf, len(buf), 0)
+    if not written or written >= len(buf):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return str(buf.value)
+
+
+def _strip_win32_ns(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
+def _win32_verify_open_handle(handle: int, expected_root: Path | None = None, *, is_dir: bool = False) -> str:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    kernel32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+
+    tag = _FILE_ATTRIBUTE_TAG_INFO()
+    if kernel32.GetFileInformationByHandleEx(handle, 9, ctypes.byref(tag), ctypes.sizeof(tag)):
+        if (tag.FileAttributes & 0x400) or tag.ReparseTag != 0:
+            raise PermissionError("reparse_point_forbidden")
+    info = _BY_HANDLE_FILE_INFORMATION()
+    if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if info.dwFileAttributes & 0x400:
+        raise PermissionError("reparse_point_forbidden")
+    actual_is_dir = bool(info.dwFileAttributes & 0x10)
+    if is_dir != actual_is_dir:
+        raise PermissionError("unexpected_file_kind")
+    if not actual_is_dir and info.nNumberOfLinks > 1:
+        raise PermissionError("hardlink_forbidden")
+
+    final_norm = os.path.normcase(os.path.normpath(_strip_win32_ns(_win32_final_path(handle))))
+    if expected_root is not None:
+        root_norm = ""
+        if expected_root.exists():
+            root_h = _win32_open_handle(expected_root, access=0x80000000, share=0x7, flags=0x02200000)
+            try:
+                root_norm = os.path.normcase(os.path.normpath(_strip_win32_ns(_win32_final_path(root_h))))
+            finally:
+                kernel32.CloseHandle(root_h)
+        if not root_norm:
+            root_norm = os.path.normcase(os.path.normpath(os.path.abspath(str(expected_root))))
+        try:
+            common = os.path.commonpath([root_norm, final_norm])
+        except ValueError as exc:
+            raise PermissionError("path_escapes_expected_root") from exc
+        if common != root_norm:
+            raise PermissionError("path_escapes_expected_root")
+    return final_norm
+
+
+def _win32_open_handle(path: Path, *, access: int, share: int, flags: int = 0x02200000) -> int:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    handle = kernel32.CreateFileW(str(path), access, share, None, 3, flags, None)
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        err = ctypes.get_last_error()
+        if err == 2:
+            raise FileNotFoundError(str(path))
+        if err == 5:
+            raise PermissionError(str(path))
+        raise ctypes.WinError(err)
+    return int(handle)
+
+
+def _set_owner_only_dacl_handle(handle: int, *, is_dir: bool) -> None:
+    if os.name != "nt":
+        return
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi32.SetSecurityInfo.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    advapi32.SetSecurityInfo.restype = wintypes.DWORD
+
+    sid = _current_user_sid()
+    ace_flags = "OICI" if is_dir else ""
+    sddl = f"D:P(A;{ace_flags};FA;;;SY)(A;{ace_flags};FA;;;{sid})"
+    sd = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        present, dacl, defaulted = wintypes.BOOL(), ctypes.c_void_p(), wintypes.BOOL()
+        if not advapi32.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)) or not present.value:
+            raise PermissionError("security_descriptor_incomplete")
+        rc = advapi32.SetSecurityInfo(handle, 1, 0x00000004 | 0x80000000, None, None, dacl, None)
+        if rc:
+            raise ctypes.WinError(rc)
+    finally:
+        if sd.value:
+            kernel32.LocalFree(sd)
+
+
+def _set_owner_only_dacl(target: Path, *, is_dir: bool = False) -> None:
+    if os.name != "nt":
+        return
+    _assert_no_reparse_ancestors(target)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = _win32_open_handle(target, access=0x00040000 | 0x00020000, share=0x7, flags=0x02200000)
+    try:
+        _win32_verify_open_handle(handle, is_dir=is_dir)
+        _set_owner_only_dacl_handle(handle, is_dir=is_dir)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+@contextmanager
+def _pinned_open_dir(dir_path: Path, expected_root: Path | None = None):
+    _assert_no_reparse_ancestors(dir_path)
+    if os.name != "nt":
+        yield None
+        return
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = _win32_open_handle(dir_path, access=0x80000000, share=0x7, flags=0x02200000)
+    try:
+        _win32_verify_open_handle(handle, expected_root, is_dir=True)
+        yield handle
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _ensure_dir_pinned(dir_path: Path, *, expected_root: Path | None = None, owner_only_dacl: bool = False) -> None:
+    _assert_no_reparse_ancestors(dir_path)
+    resolved = Path(os.path.abspath(str(dir_path)))
+    cur = Path(resolved.anchor)
+    for part in resolved.parts[len(cur.parts):]:
+        cur = cur / part
+        _assert_no_reparse_ancestors(cur)
+        created = False
+        if not os.path.lexists(str(cur)):
+            cur.mkdir(exist_ok=True)
+            created = True
+        with _pinned_open_dir(cur):
+            pass
+        if owner_only_dacl and (created or cur == resolved):
+            _set_owner_only_dacl(cur, is_dir=True)
+    if expected_root is not None:
+        with _pinned_open_dir(resolved, expected_root=expected_root):
+            pass
+
+
+def _pinned_read_bytes(file_path: Path, *, expected_root: Path | None = None) -> bytes:
+    _assert_no_reparse_ancestors(file_path)
+    if os.name != "nt":
+        return file_path.read_bytes()
+    handle = _win32_open_handle(file_path, access=0x80000000, share=0x1, flags=0x02200000)
+    fd = -1
+    try:
+        _win32_verify_open_handle(handle, expected_root, is_dir=False)
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as stream:
+            return stream.read()
+    except Exception:
+        if fd == -1:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle(handle)
+        raise
 
 
 def is_process_high_il(_high_il_override: bool | None = None) -> bool:
@@ -302,6 +564,8 @@ def read_cc_switch_snapshot(
     app_stats: dict[str, dict[str, Any]] = {}
     prov_today_cost: dict[tuple[str, str], float] = {}
     prov_mon_cost: dict[tuple[str, str], float] = {}
+    unattr_today_cost: dict[str, float] = {}
+    unattr_mon_cost: dict[str, float] = {}
     has_provider_id_in_logs: set[str] = set()
     db_available = False
 
@@ -327,10 +591,11 @@ def read_cc_switch_snapshot(
                         if role in providers_by_role:
                             providers_by_role[role].append(item)
 
-                seen_proxy_days: set[tuple[str, str]] = set()
+                seen_proxy_keys: set[tuple[str, str, str, str]] = set()
                 if "proxy_request_logs" in tables:
                     pr_cols = {r[1] for r in conn.execute("PRAGMA table_info(proxy_request_logs)").fetchall()}
                     pid_expr = "COALESCE(provider_id, '')" if "provider_id" in pr_cols else "''"
+                    model_expr = "COALESCE(model, '')" if "model" in pr_cols else "''"
                     ts_expr = (
                         "CASE WHEN typeof(created_at) IN ('integer', 'real') THEN "
                         "CASE WHEN ABS(created_at) > 10000000000 THEN created_at / 1000.0 ELSE created_at END "
@@ -339,6 +604,7 @@ def read_cc_switch_snapshot(
                     sql = f"""
                         SELECT LOWER(COALESCE(app_type, '')),
                                {pid_expr},
+                               {model_expr},
                                DATE({ts_expr}, 'unixepoch', 'localtime') AS local_day,
                                COUNT(*),
                                COALESCE(SUM(MAX(0, CAST(input_tokens AS INTEGER))), 0),
@@ -348,28 +614,29 @@ def read_cc_switch_snapshot(
                                COALESCE(SUM(CASE WHEN ABS(CAST(total_cost_usd AS REAL)) < 1e12 THEN MAX(0.0, CAST(total_cost_usd AS REAL)) ELSE 0.0 END), 0.0),
                                MAX(CAST({ts_expr} AS INTEGER))
                         FROM proxy_request_logs
-                        GROUP BY 1, 2, 3
+                        GROUP BY 1, 2, 3, 4
                     """
                     for row in conn.execute(sql).fetchall():
                         app = str(row[0] or "").lower()
                         pid = str(row[1] or "")
-                        local_day = str(row[2] or "")
+                        model = str(row[2] or "")
+                        local_day = str(row[3] or "")
                         if today is not None and local_day and local_day > today_iso:
                             continue
                         if local_day:
-                            seen_proxy_days.add((app, local_day))
+                            seen_proxy_keys.add((app, local_day, pid, model))
                         st = app_stats.setdefault(app, {
                             "requestCount": 0, "inputTokens": 0, "outputTokens": 0,
                             "cacheReadTokens": 0, "cacheCreationTokens": 0,
                             "totalCostUsd": 0.0, "todayCostUsd": 0.0, "monthlyCostUsd": 0.0,
                             "lastTs": 0,
                         })
-                        st["requestCount"] += max(0, int(row[3] or 0))
-                        st["inputTokens"] += max(0, int(row[4] or 0))
-                        st["outputTokens"] += max(0, int(row[5] or 0))
-                        st["cacheReadTokens"] += max(0, int(row[6] or 0))
-                        st["cacheCreationTokens"] += max(0, int(row[7] or 0))
-                        cost = _finite_nonneg(row[8])
+                        st["requestCount"] += max(0, int(row[4] or 0))
+                        st["inputTokens"] += max(0, int(row[5] or 0))
+                        st["outputTokens"] += max(0, int(row[6] or 0))
+                        st["cacheReadTokens"] += max(0, int(row[7] or 0))
+                        st["cacheCreationTokens"] += max(0, int(row[8] or 0))
+                        cost = _finite_nonneg(row[9])
                         st["totalCostUsd"] += cost
                         if pid:
                             has_provider_id_in_logs.add(app)
@@ -377,20 +644,25 @@ def read_cc_switch_snapshot(
                             st["todayCostUsd"] += cost
                             if pid:
                                 prov_today_cost[(app, pid)] = prov_today_cost.get((app, pid), 0.0) + cost
+                            elif cost > 0.0:
+                                unattr_today_cost[app] = unattr_today_cost.get(app, 0.0) + cost
                         if local_day.startswith(month_prefix) and (today is None or local_day <= today_iso):
                             st["monthlyCostUsd"] += cost
                             if pid:
                                 prov_mon_cost[(app, pid)] = prov_mon_cost.get((app, pid), 0.0) + cost
-                        ts_val = _parse_proxy_ts(row[9])
+                            elif cost > 0.0:
+                                unattr_mon_cost[app] = unattr_mon_cost.get(app, 0.0) + cost
+                        ts_val = _parse_proxy_ts(row[10])
                         if ts_val is not None:
                             st["lastTs"] = max(st["lastTs"], ts_val)
 
                 if "usage_daily_rollups" in tables:
                     ru_cols = {r[1] for r in conn.execute("PRAGMA table_info(usage_daily_rollups)").fetchall()}
                     ru_pid_expr = "COALESCE(provider_id, '')" if "provider_id" in ru_cols else "''"
+                    ru_model_expr = "COALESCE(model, '')" if "model" in ru_cols else "''"
                     for row in conn.execute(
                         f"""
-                        SELECT LOWER(COALESCE(app_type, '')), date, {ru_pid_expr},
+                        SELECT LOWER(COALESCE(app_type, '')), date, {ru_pid_expr}, {ru_model_expr},
                                COALESCE(request_count, 0),
                                COALESCE(input_tokens, 0),
                                COALESCE(output_tokens, 0),
@@ -403,11 +675,12 @@ def read_cc_switch_snapshot(
                         app = str(row[0] or "").lower()
                         day = str(row[1] or "")[:10]
                         pid = str(row[2] or "")
+                        model = str(row[3] or "")
                         if not day:
                             continue
                         if today is not None and day > today_iso:
                             continue
-                        if (app, day) in seen_proxy_days:
+                        if (app, day, pid, model) in seen_proxy_keys:
                             continue
                         st = app_stats.setdefault(app, {
                             "requestCount": 0, "inputTokens": 0, "outputTokens": 0,
@@ -415,12 +688,12 @@ def read_cc_switch_snapshot(
                             "totalCostUsd": 0.0, "todayCostUsd": 0.0, "monthlyCostUsd": 0.0,
                             "lastTs": 0,
                         })
-                        st["requestCount"] += max(0, int(row[3] or 0))
-                        st["inputTokens"] += max(0, int(row[4] or 0))
-                        st["outputTokens"] += max(0, int(row[5] or 0))
-                        st["cacheReadTokens"] += max(0, int(row[6] or 0))
-                        st["cacheCreationTokens"] += max(0, int(row[7] or 0))
-                        cost = _finite_nonneg(row[8])
+                        st["requestCount"] += max(0, int(row[4] or 0))
+                        st["inputTokens"] += max(0, int(row[5] or 0))
+                        st["outputTokens"] += max(0, int(row[6] or 0))
+                        st["cacheReadTokens"] += max(0, int(row[7] or 0))
+                        st["cacheCreationTokens"] += max(0, int(row[8] or 0))
+                        cost = _finite_nonneg(row[9])
                         st["totalCostUsd"] += cost
                         if pid:
                             has_provider_id_in_logs.add(app)
@@ -428,10 +701,14 @@ def read_cc_switch_snapshot(
                             st["todayCostUsd"] += cost
                             if pid:
                                 prov_today_cost[(app, pid)] = prov_today_cost.get((app, pid), 0.0) + cost
+                            elif cost > 0.0:
+                                unattr_today_cost[app] = unattr_today_cost.get(app, 0.0) + cost
                         if day.startswith(month_prefix) and (today is None or day <= today_iso):
                             st["monthlyCostUsd"] += cost
                             if pid:
                                 prov_mon_cost[(app, pid)] = prov_mon_cost.get((app, pid), 0.0) + cost
+                            elif cost > 0.0:
+                                unattr_mon_cost[app] = unattr_mon_cost.get(app, 0.0) + cost
                         try:
                             d_ts = int(datetime.fromisoformat(day).timestamp())
                             st["lastTs"] = max(st["lastTs"], d_ts)
@@ -470,21 +747,32 @@ def read_cc_switch_snapshot(
         if rem_ratio is None and active:
             a_app = str(active.get("appType") or "").lower()
             a_pid = str(active.get("id") or "")
-            if a_app in has_provider_id_in_logs:
-                p_today = prov_today_cost.get((a_app, a_pid), 0.0)
-                p_mon = prov_mon_cost.get((a_app, a_pid), 0.0)
-            else:
-                p_today = today_cost
-                p_mon = mon_cost
-            ratios: list[float] = []
+            multi_provider = len(provs) > 1
             lim_d = active.get("limitDailyUsd")
             lim_m = active.get("limitMonthlyUsd")
-            if isinstance(lim_d, (int, float)) and lim_d > 0:
-                ratios.append(max(0.0, min(1.0, 1.0 - p_today / float(lim_d))))
-            if isinstance(lim_m, (int, float)) and lim_m > 0:
-                ratios.append(max(0.0, min(1.0, 1.0 - p_mon / float(lim_m))))
-            if ratios:
-                rem_ratio = round(min(ratios), 4)
+            has_lim_d = isinstance(lim_d, (int, float)) and lim_d > 0
+            has_lim_m = isinstance(lim_m, (int, float)) and lim_m > 0
+            ambiguous_daily = multi_provider and has_lim_d and unattr_today_cost.get(a_app, 0.0) > 0.0
+            ambiguous_monthly = multi_provider and has_lim_m and unattr_mon_cost.get(a_app, 0.0) > 0.0
+            if not (ambiguous_daily or ambiguous_monthly):
+                if a_app in has_provider_id_in_logs:
+                    extra_d = unattr_today_cost.get(a_app, 0.0) if not multi_provider else 0.0
+                    extra_m = unattr_mon_cost.get(a_app, 0.0) if not multi_provider else 0.0
+                    p_today = prov_today_cost.get((a_app, a_pid), 0.0) + extra_d
+                    p_mon = prov_mon_cost.get((a_app, a_pid), 0.0) + extra_m
+                elif not multi_provider:
+                    p_today = today_cost
+                    p_mon = mon_cost
+                else:
+                    p_today = 0.0
+                    p_mon = 0.0
+                ratios: list[float] = []
+                if has_lim_d:
+                    ratios.append(max(0.0, min(1.0, 1.0 - p_today / float(lim_d))))
+                if has_lim_m:
+                    ratios.append(max(0.0, min(1.0, 1.0 - p_mon / float(lim_m))))
+                if ratios:
+                    rem_ratio = round(min(ratios), 4)
 
         has_any = bool(
             rem_ratio is not None
@@ -744,30 +1032,69 @@ class SwitchQueueStore:
             return updated
 
 
-def _atomic_write_bytes(dest: Path, data: bytes) -> None:
-    _assert_no_reparse_ancestors(dest.parent)
-    _assert_no_reparse_ancestors(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    _assert_no_reparse_ancestors(dest.parent)
-    _assert_no_reparse_ancestors(dest)
-    fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+_PINNED_EXPECTED_ROOT_LOCAL = threading.local()
+
+
+@contextmanager
+def _pinned_expected_root_scope(root: Path | None):
+    prev = getattr(_PINNED_EXPECTED_ROOT_LOCAL, "root", None)
+    _PINNED_EXPECTED_ROOT_LOCAL.root = root
     try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+        yield
+    finally:
+        _PINNED_EXPECTED_ROOT_LOCAL.root = prev
+
+
+def _atomic_write_bytes(
+    dest: Path,
+    data: bytes,
+    *,
+    expected_root: Path | None = None,
+    owner_only_dacl: bool = False,
+) -> None:
+    eff_root = expected_root if expected_root is not None else getattr(_PINNED_EXPECTED_ROOT_LOCAL, "root", None)
+    _ensure_dir_pinned(dest.parent, expected_root=eff_root, owner_only_dacl=owner_only_dacl)
+    with _pinned_open_dir(dest.parent, expected_root=eff_root):
         _assert_no_reparse_ancestors(dest)
-        os.replace(tmp, dest)
-    except Exception:
+        if os.path.lexists(str(dest)):
+            if os.name == "nt":
+                h = _win32_open_handle(dest, access=0x80000000, share=0x7, flags=0x02200000)
+                try:
+                    _win32_verify_open_handle(h, eff_root, is_dir=False)
+                finally:
+                    ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(h)
+        fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if owner_only_dacl:
+                _set_owner_only_dacl(Path(tmp), is_dir=False)
+            _assert_no_reparse_ancestors(dest)
+            os.replace(tmp, dest)
+            if owner_only_dacl:
+                _set_owner_only_dacl(dest, is_dir=False)
+            if os.name == "nt":
+                h_after = _win32_open_handle(dest, access=0x80000000, share=0x7, flags=0x02200000)
+                try:
+                    _win32_verify_open_handle(h_after, eff_root, is_dir=False)
+                finally:
+                    ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(h_after)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def _atomic_write_text(dest: Path, content: str) -> None:
     _atomic_write_bytes(dest, content.encode("utf-8"))
+
+
+def _fmt_toml_key(p: str) -> str:
+    return p if re.fullmatch(r"[A-Za-z0-9_-]+", p) else json.dumps(p, ensure_ascii=False)
 
 
 def _toml_value(val: object) -> str:
@@ -781,6 +1108,8 @@ def _toml_value(val: object) -> str:
         return val.isoformat()
     if isinstance(val, str):
         return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, dict):
+        return "{" + ", ".join(f"{_fmt_toml_key(str(k))} = {_toml_value(v)}" for k, v in val.items()) + "}"
     if isinstance(val, list):
         return "[" + ", ".join(_toml_value(v) for v in val) + "]"
     return json.dumps(str(val), ensure_ascii=False)
@@ -789,38 +1118,62 @@ def _toml_value(val: object) -> str:
 def _dump_toml(data: dict[str, Any]) -> str:
     lines: list[str] = []
 
-    def _fmt_key(p: str) -> str:
-        return p if re.fullmatch(r"[A-Za-z0-9_-]+", p) else json.dumps(p, ensure_ascii=False)
+    def _is_aot(v: object) -> bool:
+        return isinstance(v, list) and bool(v) and all(isinstance(it, dict) for it in v)
 
-    def _emit_mapping(prefix: list[str], obj: dict[str, Any]) -> None:
+    def _emit_table_body(prefix: list[str], obj: dict[str, Any]) -> None:
         scalars: list[tuple[str, Any]] = []
         tables: list[tuple[str, dict[str, Any]]] = []
         aot_lists: list[tuple[str, list[dict[str, Any]]]] = []
         for k, v in obj.items():
             if isinstance(v, dict):
                 tables.append((k, v))
-            elif isinstance(v, list) and v and all(isinstance(it, dict) for it in v):
+            elif _is_aot(v):
                 aot_lists.append((k, v))
             else:
                 scalars.append((k, v))
-        if prefix and (scalars or (not tables and not aot_lists)):
-            lines.append("")
-            lines.append("[" + ".".join(_fmt_key(p) for p in prefix) + "]")
         for k, v in scalars:
-            lines.append(f"{_fmt_key(k)} = {_toml_value(v)}")
+            lines.append(f"{_fmt_toml_key(k)} = {_toml_value(v)}")
+        for k, sub in tables:
+            _emit_mapping(prefix + [k], sub)
         for k, items in aot_lists:
-            hdr = ".".join(_fmt_key(p) for p in (prefix + [k]))
+            hdr = ".".join(_fmt_toml_key(p) for p in (prefix + [k]))
             for entry in items:
                 lines.append("")
                 lines.append(f"[[{hdr}]]")
-                for ek, ev in entry.items():
-                    if not isinstance(ev, dict):
-                        lines.append(f"{_fmt_key(ek)} = {_toml_value(ev)}")
-        for k, sub in tables:
-            _emit_mapping(prefix + [k], sub)
+                _emit_table_body(prefix + [k], entry)
+
+    def _emit_mapping(prefix: list[str], obj: dict[str, Any]) -> None:
+        if prefix:
+            has_direct = any(not isinstance(v, dict) and not _is_aot(v) for v in obj.values())
+            if has_direct or not obj:
+                lines.append("")
+                lines.append("[" + ".".join(_fmt_toml_key(p) for p in prefix) + "]")
+        _emit_table_body(prefix, obj)
 
     _emit_mapping([], data)
     return "\n".join(lines).lstrip("\n") + "\n"
+
+
+def _extract_opencode_model(provider_id: str, settings_config: dict[str, Any]) -> str:
+    raw = settings_config.get("model") or settings_config.get("default_model")
+    if isinstance(raw, str) and raw.strip():
+        cand = raw.strip()
+    else:
+        models = settings_config.get("models")
+        cand = ""
+        if isinstance(models, dict):
+            first = next(iter(models.keys()), None)
+            if isinstance(first, str) and first.strip():
+                cand = first.strip()
+        elif isinstance(models, list):
+            for it in models:
+                if isinstance(it, str) and it.strip():
+                    cand = it.strip()
+                    break
+    if not cand:
+        raise ValueError("opencode_provider_missing_model")
+    return cand if cand.startswith(f"{provider_id}/") else f"{provider_id}/{cand}"
 
 
 def _build_target_writes(
@@ -851,8 +1204,15 @@ def _build_target_writes(
         target = home_dir / ".kimi-code" / "config.toml"
         _assert_no_reparse_ancestors(target)
         existing: dict[str, Any] = {}
-        if target.is_file():
-            existing = tomllib.loads(target.read_text(encoding="utf-8"))
+        if os.path.lexists(str(target)):
+            try:
+                raw_txt = _pinned_read_bytes(target, expected_root=home_dir).decode("utf-8")
+                parsed_existing = tomllib.loads(raw_txt)
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                raise ValueError("corrupt_client_config:kimi") from exc
+            if not isinstance(parsed_existing, dict):
+                raise ValueError("corrupt_client_config:kimi")
+            existing = parsed_existing
         provs = existing.get("providers") if isinstance(existing.get("providers"), dict) else {}
         if isinstance(settings_config.get("provider"), dict):
             provs[provider_id] = settings_config["provider"]
@@ -864,22 +1224,35 @@ def _build_target_writes(
             if isinstance(first_model, str) and first_model:
                 existing["default_model"] = first_model
         existing["models"] = models
-        return [(target, _dump_toml(existing))]
+        rendered = _dump_toml(existing)
+        try:
+            roundtrip = tomllib.loads(rendered)
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError("kimi_toml_roundtrip_invalid") from exc
+        if roundtrip != existing:
+            raise ValueError("kimi_toml_roundtrip_mismatch")
+        return [(target, rendered)]
 
     if app == "opencode":
         target = target_files_for_app_type("opencode", home_dir)[0]
         _assert_no_reparse_ancestors(target)
         existing = {}
-        if target.is_file():
+        if os.path.lexists(str(target)):
             try:
-                loaded = json.loads(target.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except ValueError:
-                existing = {}
-        prov_map = existing.get("provider") if isinstance(existing.get("provider"), dict) else {}
+                loaded = json.loads(_pinned_read_bytes(target, expected_root=home_dir).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError("corrupt_client_config:opencode") from exc
+            if not isinstance(loaded, dict):
+                raise ValueError("corrupt_client_config:opencode")
+            existing = loaded
+        prov_map = existing.get("provider")
+        if prov_map is None:
+            prov_map = {}
+        elif not isinstance(prov_map, dict):
+            raise ValueError("corrupt_client_config:opencode")
         prov_map[provider_id] = settings_config
         existing["provider"] = prov_map
+        existing["model"] = _extract_opencode_model(provider_id, settings_config)
         return [(target, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")]
 
     if app == "dsh":
@@ -899,13 +1272,14 @@ def _build_target_writes(
         target = target_files_for_app_type(app, home_dir)[0]
         _assert_no_reparse_ancestors(target)
         existing = {}
-        if target.is_file():
+        if os.path.lexists(str(target)):
             try:
-                loaded = json.loads(target.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except ValueError:
-                existing = {}
+                loaded = json.loads(_pinned_read_bytes(target, expected_root=home_dir).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError("corrupt_client_config:settings_json") from exc
+            if not isinstance(loaded, dict):
+                raise ValueError("corrupt_client_config:settings_json")
+            existing = loaded
         existing.update({k: v for k, v in settings_config.items() if k in ("env", "config", "model")})
         return [(target, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")]
 
@@ -950,6 +1324,12 @@ def verify_switch_request_against_db(
         return None
     prov_name = str(row[1] or row[0])
     settings_raw = str(row[2] or "{}")
+    try:
+        parsed_settings = json.loads(settings_raw)
+    except ValueError:
+        return None
+    if not isinstance(parsed_settings, dict):
+        return None
     return _sanitize_mapping({
         **request,
         "requestId": req_id,
@@ -960,6 +1340,144 @@ def verify_switch_request_against_db(
         "settingsDigest": _settings_digest(prov_name, settings_raw),
         "targetFiles": [str(t) for t in targets],
     })
+
+
+def _restore_target_backups(
+    backups: list[tuple[Path, Path | None]],
+    *,
+    cc_dir: Path,
+    base_home: Path,
+) -> None:
+    for dest, bkp in backups:
+        _assert_no_reparse_ancestors(dest)
+        if bkp is not None and bkp.is_file():
+            raw = _pinned_read_bytes(bkp, expected_root=cc_dir)
+            _atomic_write_bytes(dest, raw, expected_root=base_home)
+        elif bkp is None and os.path.lexists(str(dest)):
+            if os.name == "nt":
+                h = _win32_open_handle(dest, access=0x80000000, share=0x7, flags=0x02200000)
+                try:
+                    _win32_verify_open_handle(h, base_home, is_dir=False)
+                finally:
+                    ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(h)
+            dest.unlink(missing_ok=True)
+
+
+def _restore_prev_db_current(conn: sqlite3.Connection, app_type: str, prev_ids: list[str]) -> None:
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("UPDATE providers SET is_current = 0 WHERE app_type = ?", (app_type,))
+    for pid in prev_ids:
+        conn.execute("UPDATE providers SET is_current = 1 WHERE app_type = ? AND id = ?", (app_type, pid))
+    conn.commit()
+
+
+def _verify_applied_targets(
+    conn: sqlite3.Connection,
+    *,
+    app_type: str,
+    provider_id: str,
+    writes: list[tuple[Path, str]],
+    base_home: Path,
+) -> None:
+    curr_rows = conn.execute(
+        "SELECT id FROM providers WHERE app_type = ? AND is_current = 1", (app_type,),
+    ).fetchall()
+    if [str(r[0]) for r in curr_rows] != [provider_id]:
+        raise ValueError("provider_post_write_db_mismatch")
+    for dest, expected_content in writes:
+        actual_bytes = _pinned_read_bytes(dest, expected_root=base_home)
+        exp_bytes = expected_content.encode("utf-8")
+        if hashlib.sha256(actual_bytes).hexdigest() != hashlib.sha256(exp_bytes).hexdigest():
+            raise ValueError(f"target_post_write_digest_mismatch:{dest.name}")
+        text = actual_bytes.decode("utf-8")
+        if app_type == "codex":
+            if dest.name == "config.toml":
+                tomllib.loads(text)
+            elif dest.name == "auth.json" and not isinstance(json.loads(text), dict):
+                raise ValueError("codex_post_write_auth_invalid")
+        elif app_type == "kimi":
+            parsed = tomllib.loads(text)
+            provs = parsed.get("providers") if isinstance(parsed.get("providers"), dict) else {}
+            if provider_id not in provs:
+                raise ValueError("kimi_post_write_provider_missing")
+        elif app_type == "opencode":
+            parsed = json.loads(text)
+            provs = parsed.get("provider") if isinstance(parsed.get("provider"), dict) else {}
+            model_val = str(parsed.get("model") or "")
+            if provider_id not in provs or not model_val.startswith(f"{provider_id}/"):
+                raise ValueError("opencode_post_write_mismatch")
+        elif app_type == "dsh":
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict) or parsed.get("provider") != provider_id:
+                raise ValueError("dsh_post_write_mismatch")
+        elif app_type in ("agy", "gemini"):
+            if not isinstance(json.loads(text), dict):
+                raise ValueError("settings_post_write_invalid")
+
+
+def reconcile_incomplete_switches(
+    *,
+    cc_switch_dir: Path | None = None,
+    home_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Roll back any interrupted switch intent left in 'applying' state on disk."""
+    base_home = Path(home_dir) if home_dir is not None else Path.home()
+    cc_dir = Path(cc_switch_dir) if cc_switch_dir is not None else default_cc_switch_dir(base_home)
+    backups_root = cc_dir / "backups"
+    if not backups_root.is_dir():
+        return []
+    _assert_no_reparse_ancestors(cc_dir)
+    _assert_no_reparse_ancestors(backups_root)
+    db_path = cc_dir / "cc-switch.db"
+    reconciled: list[dict[str, Any]] = []
+    for bdir in sorted(backups_root.glob("teamup-switch-*")):
+        if not bdir.is_dir():
+            continue
+        intent_path = bdir / "intent.json"
+        if not os.path.lexists(str(intent_path)):
+            continue
+        try:
+            raw = _pinned_read_bytes(intent_path, expected_root=cc_dir)
+            intent = json.loads(raw.decode("utf-8"))
+        except (OSError, PermissionError, UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(intent, dict) or intent.get("schema") != "teamup.switch_intent.v1":
+            continue
+        if intent.get("state") != "applying":
+            continue
+        app_type = str(intent.get("appType") or "").strip().lower()
+        prev_ids = [str(p) for p in (intent.get("prevCurrentIds") or []) if isinstance(p, str)]
+        allowed_targets = {p.resolve() for p in target_files_for_app_type(app_type, base_home)} if app_type else set()
+        backups: list[tuple[Path, Path | None]] = []
+        for entry in intent.get("targets") or []:
+            if not isinstance(entry, dict):
+                continue
+            dest = Path(str(entry.get("target") or ""))
+            if not dest.is_absolute() or (allowed_targets and dest.resolve() not in allowed_targets):
+                raise PermissionError("reconcile_target_not_allowlisted")
+            bkp_rel = str(entry.get("backupFile") or "")
+            bkp = (bdir / bkp_rel) if (entry.get("existed") and bkp_rel) else None
+            backups.append((dest, bkp))
+        _restore_target_backups(backups, cc_dir=cc_dir, base_home=base_home)
+        if db_path.is_file() and app_type:
+            _assert_no_reparse_ancestors(db_path)
+            with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+                _restore_prev_db_current(conn, app_type, prev_ids)
+        intent["state"] = "rolled_back"
+        intent["reconciledAt"] = _utc_now_iso()
+        _atomic_write_bytes(
+            intent_path,
+            json.dumps(intent, ensure_ascii=False, indent=2).encode("utf-8"),
+            expected_root=cc_dir,
+            owner_only_dacl=True,
+        )
+        reconciled.append(_sanitize_mapping({
+            "requestId": str(intent.get("requestId") or ""),
+            "appType": app_type,
+            "state": "rolled_back",
+            "backupTag": bdir.name,
+        }))
+    return reconciled
 
 
 def apply_provider_switch(
@@ -980,6 +1498,7 @@ def apply_provider_switch(
     db_path = cc_dir / "cc-switch.db"
     if not db_path.is_file():
         raise FileNotFoundError("cc_switch_db_not_found")
+    _assert_no_reparse_ancestors(cc_dir)
     _assert_no_reparse_ancestors(db_path)
 
     app_type = str(request.get("appType") or "").strip().lower()
@@ -988,6 +1507,8 @@ def apply_provider_switch(
     want_digest = str(expected_settings_digest or request.get("settingsDigest") or "").strip()
     if not app_type or not _SAFE_ID_RE.fullmatch(provider_id):
         raise ValueError("invalid_switch_request")
+
+    reconcile_incomplete_switches(cc_switch_dir=cc_dir, home_dir=base_home)
 
     allowed_targets = {p.resolve() for p in target_files_for_app_type(app_type, base_home)}
 
@@ -1009,6 +1530,13 @@ def apply_provider_switch(
         if not isinstance(settings_cfg, dict):
             raise ValueError("provider_config_invalid")
 
+        prev_current_ids = [
+            str(r[0]) for r in conn.execute(
+                "SELECT id FROM providers WHERE app_type = ? AND is_current = 1", (app_type,),
+            ).fetchall()
+        ]
+
+        _ensure_dir_pinned(base_home)
         writes = _build_target_writes(app_type, provider_id, prov_name, settings_cfg, base_home)
         for dest, _ in writes:
             _assert_no_reparse_ancestors(dest)
@@ -1017,46 +1545,101 @@ def apply_provider_switch(
 
         backups_root = cc_dir / "backups"
         backup_dir = backups_root / f"teamup-switch-{_utc_stamp()}-{uuid.uuid4().hex[:8]}"
-        _assert_no_reparse_ancestors(cc_dir)
-        _assert_no_reparse_ancestors(backups_root)
-        _assert_no_reparse_ancestors(backup_dir)
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        _assert_no_reparse_ancestors(backup_dir)
+        _ensure_dir_pinned(backups_root, expected_root=cc_dir, owner_only_dacl=True)
+        _ensure_dir_pinned(backup_dir, expected_root=cc_dir, owner_only_dacl=True)
 
         backups: list[tuple[Path, Path | None]] = []
+        intent_targets: list[dict[str, Any]] = []
         for idx, (dest, _) in enumerate(writes):
             _assert_no_reparse_ancestors(dest)
-            if dest.is_file():
-                bkp_file = backup_dir / f"{idx:02d}-{dest.name}"
-                _assert_no_reparse_ancestors(bkp_file)
-                bkp_file.write_bytes(dest.read_bytes())
-                (backup_dir / f"{idx:02d}-{dest.name}.source").write_text(str(dest), encoding="utf-8")
+            if os.path.lexists(str(dest)):
+                bkp_name = f"{idx:02d}-{dest.name}"
+                bkp_file = backup_dir / bkp_name
+                raw_bytes = _pinned_read_bytes(dest, expected_root=base_home)
+                _atomic_write_bytes(bkp_file, raw_bytes, expected_root=cc_dir, owner_only_dacl=True)
+                _atomic_write_bytes(
+                    backup_dir / f"{bkp_name}.source",
+                    str(dest).encode("utf-8"),
+                    expected_root=cc_dir,
+                    owner_only_dacl=True,
+                )
                 backups.append((dest, bkp_file))
+                intent_targets.append({"target": str(dest), "existed": True, "backupFile": bkp_name})
             else:
                 backups.append((dest, None))
+                intent_targets.append({"target": str(dest), "existed": False, "backupFile": ""})
 
+        intent_path = backup_dir / "intent.json"
+        intent_doc: dict[str, Any] = {
+            "schema": "teamup.switch_intent.v1",
+            "requestId": req_id,
+            "appType": app_type,
+            "providerId": provider_id,
+            "prevCurrentIds": prev_current_ids,
+            "state": "applying",
+            "startedAt": _utc_now_iso(),
+            "targets": intent_targets,
+        }
+        _atomic_write_bytes(
+            intent_path,
+            json.dumps(intent_doc, ensure_ascii=False, indent=2).encode("utf-8"),
+            expected_root=cc_dir,
+            owner_only_dacl=True,
+        )
+
+        db_committed = False
         try:
-            for dest, content in writes:
-                _atomic_write_text(dest, content)
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute("UPDATE providers SET is_current = 0 WHERE app_type = ?", (app_type,))
-            conn.execute("UPDATE providers SET is_current = 1 WHERE app_type = ? AND id = ?", (app_type, provider_id))
-            conn.commit()
+            with _pinned_open_dir(backup_dir, expected_root=cc_dir), _pinned_expected_root_scope(base_home):
+                for dest, content in writes:
+                    _atomic_write_text(dest, content)
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE providers SET is_current = 0 WHERE app_type = ?", (app_type,))
+                cur = conn.execute(
+                    "UPDATE providers SET is_current = 1 WHERE app_type = ? AND id = ?",
+                    (app_type, provider_id),
+                )
+                if cur.rowcount != 1:
+                    raise ValueError(f"provider_update_rowcount_mismatch:{cur.rowcount}")
+                conn.commit()
+                db_committed = True
+                _verify_applied_targets(
+                    conn,
+                    app_type=app_type,
+                    provider_id=provider_id,
+                    writes=writes,
+                    base_home=base_home,
+                )
+            intent_doc["state"] = "committed"
+            intent_doc["committedAt"] = _utc_now_iso()
+            _atomic_write_bytes(
+                intent_path,
+                json.dumps(intent_doc, ensure_ascii=False, indent=2).encode("utf-8"),
+                expected_root=cc_dir,
+                owner_only_dacl=True,
+            )
         except Exception:
             if conn.in_transaction:
                 try:
                     conn.rollback()
                 except sqlite3.Error:
                     pass
-            for dest, bkp in backups:
+            elif db_committed:
                 try:
-                    _assert_no_reparse_ancestors(dest)
-                    if bkp is not None and bkp.is_file():
-                        _atomic_write_bytes(dest, bkp.read_bytes())
-                    elif bkp is None and os.path.lexists(str(dest)):
-                        dest.unlink(missing_ok=True)
-                except Exception:
+                    _restore_prev_db_current(conn, app_type, prev_current_ids)
+                except sqlite3.Error:
                     pass
+            try:
+                _restore_target_backups(backups, cc_dir=cc_dir, base_home=base_home)
+                intent_doc["state"] = "rolled_back"
+                intent_doc["rolledBackAt"] = _utc_now_iso()
+                _atomic_write_bytes(
+                    intent_path,
+                    json.dumps(intent_doc, ensure_ascii=False, indent=2).encode("utf-8"),
+                    expected_root=cc_dir,
+                    owner_only_dacl=True,
+                )
+            except Exception:
+                pass
             raise
 
     return _sanitize_mapping({

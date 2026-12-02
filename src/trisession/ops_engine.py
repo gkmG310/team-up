@@ -13,6 +13,7 @@ from collections.abc import Iterable, Mapping
 import ctypes
 from ctypes import wintypes
 import json
+import math
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -594,6 +595,60 @@ def _win32_query_scm_service(name: str) -> str | None:
         advapi32.CloseServiceHandle(mgr)
 
 
+_ALLOWED_CLI_ERROR_CODES = frozenset({
+    "binary_missing",
+    "pin_mismatch",
+    "asar_pin_mismatch",
+    "cli_untrusted_path",
+    "cli_permission_denied",
+    "cli_probe_error",
+})
+
+
+def sanitize_cli_health(raw: Any) -> dict[str, Any]:
+    """Return an allowlist-filtered, redacted CLI health snapshot with no raw error paths."""
+    if not isinstance(raw, Mapping) or raw.get("schema") != "teamup.cli_health.v1":
+        return {}
+    raw_roles = raw.get("roles")
+    if not isinstance(raw_roles, Mapping) or not raw_roles:
+        return {}
+    roles_out: dict[str, dict[str, Any]] = {}
+    for role in ALL_HOSTS:
+        item = raw_roles.get(role)
+        if not isinstance(item, Mapping):
+            continue
+        pin_verified = bool(item.get("pinVerified"))
+        cache_strategy = str(item.get("cacheStrategy") or "")
+        if cache_strategy not in {"task_scoped_session_reuse", "static_prefix"}:
+            cache_strategy = ""
+        err_code = str(item.get("errorCode") or "").strip()
+        if err_code not in _ALLOWED_CLI_ERROR_CODES:
+            err_code = "cli_probe_error" if item.get("error") else ""
+        ver = re.sub(r"[^A-Za-z0-9._+-]", "", str(item.get("version") or ""))[:32]
+        roles_out[role] = {
+            "configured": bool(item.get("configured", True)),
+            "pinVerified": pin_verified,
+            "availability": "pin_verified_on_demand" if pin_verified else "unavailable",
+            "mode": "headless_cli_on_demand",
+            "cacheStrategy": cache_strategy,
+            "version": ver,
+            **({"errorCode": err_code} if err_code else {}),
+        }
+    if not roles_out:
+        return {}
+    checked_at = raw.get("checkedAt")
+    safe_checked = float(checked_at) if type(checked_at) in (int, float) and math.isfinite(float(checked_at)) else 0.0
+    dep_id = re.sub(r"[^A-Za-z0-9._:-]", "", str(raw.get("deploymentId") or ""))[:64]
+    return {
+        "schema": "teamup.cli_health.v1",
+        "deploymentId": dep_id,
+        "checkedAt": safe_checked,
+        "cliCount": len(roles_out),
+        "verifiedCount": sum(1 for v in roles_out.values() if v.get("pinVerified")),
+        "roles": roles_out,
+    }
+
+
 def _read_cli_health_snapshot(deployment_id: str = "", cli_health_path: Path | None = None) -> dict[str, Any] | None:
     safe_dep = re.sub(r"[^A-Za-z0-9._-]", "_", str(deployment_id or "local").strip() or "local")
     path = cli_health_path if cli_health_path is not None else Path(tempfile.gettempdir()) / "teamup-workbench" / f"cli-health-{safe_dep}.json"
@@ -604,11 +659,21 @@ def _read_cli_health_snapshot(deployment_id: str = "", cli_health_path: Path | N
         if not isinstance(raw, dict) or raw.get("schema") != "teamup.cli_health.v1":
             return None
         checked_at = raw.get("checkedAt")
-        if type(checked_at) not in (int, float) or (time.time() - float(checked_at)) > 180.0:
+        now = time.time()
+        if (
+            type(checked_at) not in (int, float)
+            or not math.isfinite(float(checked_at))
+            or float(checked_at) <= 0.0
+            or float(checked_at) > (now + 30.0)
+            or (now - float(checked_at)) > 180.0
+        ):
             return None
         if deployment_id and raw.get("deploymentId") != deployment_id:
             return None
-        return raw
+        sanitized = sanitize_cli_health(raw)
+        if not sanitized or not sanitized.get("roles"):
+            return None
+        return sanitized
     except (OSError, ValueError):
         return None
 
@@ -675,13 +740,13 @@ def probe_local_ops_state(
                 host_configs[host] = {"present": False, "reason": f"未检测到 {host} 部署配置"}
             elif cli_info is not None:
                 if cli_info.get("pinVerified"):
-                    host_configs[host] = {"present": True, "reason": "无头 CLI 在线待命（任务内复用缓存）"}
+                    host_configs[host] = {"present": True, "reason": "本机 CLI 校验通过（按需无头待命）"}
                 else:
                     host_configs[host] = {"present": True, "needs_attention": True, "reason": "无头 CLI SHA-256 校验未通过"}
             else:
                 host_configs[host] = {"present": True, "unverified": True, "reason": f"{host} 配置在位 · 无头 CLI 探活未就绪"}
 
-    hosts_verified = bool(pub is not None and pub.is_dir() and cli_health is not None)
+    hosts_verified = bool(pub is not None and pub.is_dir() and cli_health is not None and bool(cli_roles))
     return {
         "deployment_id": deployment_id,
         "services_ok": services_ok if services_verified else False,
@@ -694,8 +759,39 @@ def probe_local_ops_state(
         },
         "host_configs": host_configs,
         "lock_holders": [],
-        "cli_health": cli_health or {},
+        "cli_health": sanitize_cli_health(cli_health) if cli_health else {},
     }
+
+
+def _normalize_host_summary_inputs(host_summary: Any) -> dict[str, dict[str, Any]]:
+    """Convert either raw host_configs or precomputed host_self_check output into raw host_configs."""
+    raw = (
+        host_summary.get("hosts")
+        if isinstance(host_summary, Mapping) and isinstance(host_summary.get("hosts"), Mapping)
+        else host_summary
+    )
+    if not isinstance(raw, Mapping):
+        return {}
+    normalized: dict[str, dict[str, Any]] = {}
+    for host, item in raw.items():
+        if not isinstance(item, Mapping):
+            continue
+        if "present" in item or "status" not in item:
+            normalized[str(host)] = dict(item)
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        reason = str(item.get("reason") or "")
+        if status == "missing":
+            normalized[str(host)] = {"present": False, "reason": reason}
+        elif status == "needs_attention":
+            normalized[str(host)] = {"present": True, "needs_attention": True, "reason": reason}
+        elif status == "unverified":
+            normalized[str(host)] = {"present": True, "unverified": True, "reason": reason}
+        elif status == "ready":
+            normalized[str(host)] = {"present": True, "reason": reason}
+        else:
+            normalized[str(host)] = {"present": False, "needs_attention": True, "reason": reason or "状态未知"}
+    return normalized
 
 
 def build_ops_status_card(
@@ -711,8 +807,7 @@ def build_ops_status_card(
     probes: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a redacted operational status card safe for Medium IL display and High IL prompts."""
-    raw_hosts = host_summary.get("hosts") if isinstance(host_summary, Mapping) and isinstance(host_summary.get("hosts"), Mapping) else host_summary
-    checked = host_self_check(raw_hosts if isinstance(raw_hosts, Mapping) else {})
+    checked = host_self_check(_normalize_host_summary_inputs(host_summary))
 
     safe_locks: list[dict[str, Any]] = []
     for item in lock_holders or []:

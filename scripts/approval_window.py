@@ -367,6 +367,25 @@ def format_provider_switch_preview(
     return f"待确认切换 {role} 配置至「{prov}」（备份后原子写入）"
 
 
+def _switch_gesture_key(req: dict | None) -> tuple[str, str, str, str, str, str, tuple[str, ...]] | None:
+    """Bind physical mouse approval to the exact displayed switch request payload."""
+    if not isinstance(req, dict):
+        return None
+    req_id = str(req.get("requestId") or "").strip()
+    if not req_id:
+        return None
+    targets = tuple(str(p) for p in (req.get("targetFiles") or []) if isinstance(p, str))
+    return (
+        req_id,
+        str(req.get("role") or ""),
+        str(req.get("appType") or ""),
+        str(req.get("providerId") or ""),
+        str(req.get("providerName") or ""),
+        str(req.get("settingsDigest") or ""),
+        targets,
+    )
+
+
 def decide_provider_switch(
     store: cc_switch_engine.SwitchQueueStore,
     req: dict,
@@ -393,6 +412,11 @@ def decide_provider_switch(
     if verified is None:
         store.update_decision(req_id, status="failed", applied=False, error="provider_verification_failed")
         raise ValueError("provider_verification_failed")
+    for field in ("role", "appType", "providerId", "settingsDigest"):
+        raw_val = req.get(field)
+        if raw_val and str(raw_val) != str(verified.get(field) or ""):
+            store.update_decision(req_id, status="failed", applied=False, error="provider_config_changed_since_preview")
+            raise ValueError("provider_config_changed_since_preview")
     try:
         receipt = cc_switch_engine.apply_provider_switch(
             verified,
@@ -677,6 +701,7 @@ def run_window(
         value=format_policy_request_preview(active_policy_request) if active_policy_request else ""
     )
     active_switch_request: dict | None = None
+    displayed_switch_key: tuple[str, str, str, str, str, str, tuple[str, ...]] | None = None
     pending_switch_var = tk.StringVar(value="")
 
     presenter = IdlePresentationController(auto_hide_when_idle=auto_hide_when_idle)
@@ -894,7 +919,7 @@ def run_window(
         )
 
     def refresh(*, hide_delay_ms: int = 400):
-        nonlocal start_will_queue, active_policy_request, active_switch_request
+        nonlocal start_will_queue, active_policy_request, active_switch_request, displayed_switch_key
         if provider_switch_store is not None:
             try:
                 pending_sw = provider_switch_store.list_items(status="pending_approval")
@@ -910,6 +935,10 @@ def run_window(
                     feedback.set("配置切换请求未通过 cc-switch 数据库校验。")
             except Exception:
                 active_switch_request = None
+            new_switch_key = _switch_gesture_key(active_switch_request)
+            if new_switch_key != displayed_switch_key:
+                switch_mouse.cancel()
+                displayed_switch_key = new_switch_key
             pending_switch_var.set(
                 format_provider_switch_preview(active_switch_request) if active_switch_request else ""
             )
@@ -1062,23 +1091,26 @@ def run_window(
         apply_switch_btn.pack(side=tk.RIGHT)
 
         def _reject_pending_switch():
-            nonlocal active_switch_request
+            nonlocal active_switch_request, displayed_switch_key
             req = active_switch_request
             if not req:
                 return
+            switch_mouse.cancel()
             decide_provider_switch(provider_switch_store, req, "reject")
             active_switch_request = None
+            displayed_switch_key = None
             pending_switch_var.set("")
             sync_pending_switch_banner()
             feedback.set("已拒绝配置切换申请。")
             apply_presentation(delay_ms=1800)
 
         def confirm_pending_switch(event):
-            nonlocal active_switch_request
+            nonlocal active_switch_request, displayed_switch_key
             inside = 0 <= event.x < apply_switch_btn.winfo_width() and 0 <= event.y < apply_switch_btn.winfo_height()
             req = active_switch_request
-            req_id = req.get("requestId") if req else None
-            if not switch_mouse.release(req_id if inside and req_id else None):
+            release_key = _switch_gesture_key(req)
+            if not (inside and release_key is not None and release_key == displayed_switch_key and switch_mouse.release(release_key)):
+                switch_mouse.cancel()
                 return
             try:
                 res = decide_provider_switch(
@@ -1092,16 +1124,20 @@ def run_window(
                 safe_err = re.sub(r"[\r\n\t]+", " ", ops_engine._redact_text(str(exc))).strip()[:160]
                 feedback.set(f"切换失败：{safe_err or type(exc).__name__}")
             active_switch_request = None
+            displayed_switch_key = None
             pending_switch_var.set("")
             sync_pending_switch_banner()
             apply_presentation(delay_ms=1800)
 
-        apply_switch_btn.bind(
-            "<ButtonPress-1>",
-            lambda _event: switch_mouse.press(active_switch_request.get("requestId") if active_switch_request else None),
-        )
+        def _press_pending_switch(_event):
+            key = _switch_gesture_key(active_switch_request)
+            switch_mouse.press(key if (key is not None and key == displayed_switch_key) else None)
+
+        apply_switch_btn.bind("<ButtonPress-1>", _press_pending_switch)
         apply_switch_btn.bind("<ButtonRelease-1>", confirm_pending_switch)
         apply_switch_btn.bind("<Leave>", lambda _event: switch_mouse.cancel())
+        app.bind("<FocusOut>", lambda _event: switch_mouse.cancel(), add="+")
+        app.bind("<Unmap>", lambda _event: switch_mouse.cancel(), add="+")
 
     if manual_binding:
         pending_policy_bar = ttk.Frame(frame, padding=(10, 6), style="Banner.TFrame")

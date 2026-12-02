@@ -103,9 +103,10 @@ def enabled(service, deployment):
             and service._approval_deployment_matches(deployment))
 
 
-def execution_roles(plan):
+def execution_roles(plan, *, include_codex: bool = False):
     participants = {row["participant"] for row in plan}
-    return tuple(role for role in ROLES if role in participants)
+    allowed = (*ROLES, "codex") if include_codex else ROLES
+    return tuple(role for role in allowed if role in participants)
 
 
 def _has_table(conn, name):
@@ -167,10 +168,12 @@ def _reply(conn, request_id, row):
 def propose(service, deployment, request, session):
     required = {"op", "request_id", "title", "scope", "plan"}
     optional = {"baseCommit", "taskKind", "exclusivePaths"}
+    codex_headless = "codex" in getattr(service, "_headless_runner_roles", ())
+    min_plan = 1 if codex_headless else 2
     if (not required <= set(request) or not set(request) <= required | optional
             or not isinstance(request["request_id"], str) or not DRAFT_ID.fullmatch(request["request_id"])
             or not isinstance(request["plan"], dict) or "codex" not in request["plan"]
-            or len(request["plan"]) < 2 or not request["plan"].keys() <= {"codex", *ROLES}):
+            or len(request["plan"]) < min_plan or not request["plan"].keys() <= {"codex", *ROLES}):
         raise _denied("bad_task_draft")
     task_kind = request.get("taskKind", "standard")
     if task_kind not in ("standard", "bakeoff"):
@@ -178,7 +181,8 @@ def propose(service, deployment, request, session):
     raw_ep = request.get("exclusivePaths")
     clean_ep: dict[str, list[str]] = {}
     if raw_ep is not None:
-        if not isinstance(raw_ep, dict) or not set(raw_ep) <= (set(request["plan"]) - {"codex"}):
+        ep_allowed = set(request["plan"]) if codex_headless else (set(request["plan"]) - {"codex"})
+        if not isinstance(raw_ep, dict) or not set(raw_ep) <= ep_allowed:
             raise _denied("bad_task_draft")
         for ep_role, ep_list in raw_ep.items():
             if (not isinstance(ep_list, list) or not (1 <= len(ep_list) <= 8)
@@ -221,7 +225,7 @@ def propose(service, deployment, request, session):
             item["exclusive_paths"] = clean_ep[role]
         plan_inputs.append(item)
     plan = service.normalize_plan(plan_inputs)
-    service._require_six_host_plan(plan, allow_subset=True)
+    service._require_six_host_plan(plan, allow_subset=True, allow_codex_solo=codex_headless)
     role, generation = service._read_live_control_state()
     binding = service.binding("codex") or {}
     if role != "codex" or service._controller_binding_problem("codex")[0]:
@@ -431,7 +435,8 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
                      "WHERE task_id=?", (utcnow(), task_id))
         conn.execute("INSERT INTO task_preauthorizations VALUES (?,?,?,?,?,?,?,?,?,?,1,0)",
                      (task_id, request_id, card["deploymentId"], card["ledgerId"], plan[0], plan[1],
-                      card["controlGeneration"], sid, canonical(execution_roles(card["draft"]["plan"])),
+                      card["controlGeneration"], sid,
+                      canonical(execution_roles(card["draft"]["plan"], include_codex="codex" in getattr(service, "_headless_runner_roles", ()))),
                       canonical(TOOLS)))
 
     service._shared_setup_active = True
@@ -514,9 +519,10 @@ def _require_approved_plan(conn, service, deployment, task_id):
             or not root or tuple(root[:3]) != (1, "codex-independent", "")
             or (root[3] and (not root_expiry or root_expiry <= datetime.now(timezone.utc)))):
         raise _denied("task_preauthorization_required")
+    codex_headless = "codex" in getattr(service, "_headless_runner_roles", ())
     plan = service.normalize_plan(json.loads(task["plan_json"]))
-    service._require_six_host_plan(plan, allow_subset=True)
-    roles = execution_roles(plan)
+    service._require_six_host_plan(plan, allow_subset=True, allow_codex_solo=codex_headless)
+    roles = execution_roles(plan, include_codex=codex_headless)
     card = json.loads(approved[5])
     policy = card.get("approvalPolicy", "default")
     if (approved[4] != canonical(roles) or policy not in APPROVAL_POLICIES
@@ -528,7 +534,8 @@ def _require_approved_plan(conn, service, deployment, task_id):
 def require_policy(conn, service, task_id, role, tool, attempt):
     """Verify authorization against the live approved plan in the caller's transaction."""
     deployment, _ = service._load_deployment()
-    if (not deployment or not enabled(service, deployment) or role not in ROLES
+    allowed_roles = (*ROLES, "codex") if "codex" in getattr(service, "_headless_runner_roles", ()) else ROLES
+    if (not deployment or not enabled(service, deployment) or role not in allowed_roles
             or tool not in TOOLS or type(attempt) is not int or attempt != 1):
         raise _denied("task_preauthorization_required")
     roles, policy = _require_approved_plan(conn, service, deployment, task_id)
@@ -664,10 +671,16 @@ def advance(service, deployment):
                                 rows={"branches": service._branch_put(task_id, role, blocker=code)},
                                 task_id=task_id, role=role, actor="codex", consume_proof=False)
 
-        for role in ("codex", *roles):
+        worker_roles = [r for r in roles if r != "codex"]
+        for role in dict.fromkeys(("codex", *worker_roles)):
             branch = branches[role]
             payload = {"roles": [role]}
-            if role != "codex":
+            codex_headless_mode = (
+                role == "codex"
+                and "codex" in getattr(service, "_headless_runner_roles", ())
+                and policy != "strict"
+            )
+            if role != "codex" or codex_headless_mode:
                 binding = service.binding(role) or {}
                 if int(branch["current_attempt"] or 0) == 0 and role in getattr(service, "_headless_runner_roles", ()):
                     if policy != "strict" and (
@@ -713,20 +726,22 @@ def advance(service, deployment):
                 with service.store.connect() as conn:
                     if blocked_step(conn, task_id):
                         return
-        for role in (*roles, "codex"):
+        for role in (*worker_roles, "codex"):
             branch = branches[role]
             if branch["review_state"] == "accepted":
                 continue
             if branch["current_attempt"] != "1":
                 return
             receipt = service._latest_receipt(task_id, role, "handback", "accepted")
-            if role == "codex" and not receipt:
+            attempt = service.attempt(task_id, role, 1)
+            attempt_meta = json.loads((attempt.get("worktree_json") or "{}") if attempt else "{}") if attempt else {}
+            is_codex_headless = role == "codex" and attempt_meta.get("execution_origin") == "headless_cli"
+            if role == "codex" and not is_codex_headless and not receipt:
                 step("codex_handback", role, {"attempt_no": 1})
                 return
             if not receipt or branch["handback_state"] != "final":
                 return
-            if role != "codex":
-                attempt = service.attempt(task_id, role, 1)
+            if role != "codex" or is_codex_headless:
                 binding = service.binding(role)
                 if not attempt or not binding:
                     return

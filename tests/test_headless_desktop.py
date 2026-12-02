@@ -476,12 +476,12 @@ class HeadlessDesktopTests(unittest.TestCase):
             kc_pin = {"path": str(kc_cli), "sha256": hashlib.sha256(kc_cli.read_bytes()).hexdigest()}
 
             # command() places --conversation / --session BEFORE --add-dir, preserving trailing [--add-dir, workspace]
-            ag_cmd = desktop.command("antigravity", ag_cli, worktree, {**base_run, "resumeSessionId": "ag-s1", "resumeTaskId": "TASK-P12"})
+            ag_cmd = desktop.command("antigravity", ag_cli, worktree, {**base_run, "resumeSessionId": "ag-s1", "resumeTaskId": "TASK-P12", "resumeWorkspace": str(worktree)})
             self.assertIn("--conversation", ag_cmd)
             self.assertEqual(ag_cmd[ag_cmd.index("--conversation") + 1], "ag-s1")
             self.assertEqual(ag_cmd[-2:], ["--add-dir", str(worktree)])
 
-            kc_cmd = desktop.command("kimicode", kc_cli, worktree, {**base_run, "resumeSessionId": "kc-s1", "resumeTaskId": "TASK-P12"})
+            kc_cmd = desktop.command("kimicode", kc_cli, worktree, {**base_run, "resumeSessionId": "kc-s1", "resumeTaskId": "TASK-P12", "resumeWorkspace": str(worktree)})
             self.assertIn("--session", kc_cmd)
             self.assertEqual(kc_cmd[kc_cmd.index("--session") + 1], "kc-s1")
             self.assertEqual(kc_cmd[-2:], ["--add-dir", str(worktree)])
@@ -858,7 +858,9 @@ class HeadlessDesktopTests(unittest.TestCase):
             worktree.mkdir(parents=True)
             identity = directory_physical_identity(str(worktree))
 
-            codex_exe = root / "codex.exe"
+            prog_files = root / "Program Files"
+            codex_exe = prog_files / "WindowsApps" / "OpenAI.Codex_26.1120.0.0_x64__2p2nqsd0c76g0" / "app" / "resources" / "codex.exe"
+            codex_exe.parent.mkdir(parents=True)
             codex_exe.write_bytes(b"pinned codex cli bytes")
             oc_exe = root / desktop.OPT_IN_ALT_PATHS["opencode"][1]
             oc_exe.parent.mkdir(parents=True)
@@ -886,12 +888,19 @@ class HeadlessDesktopTests(unittest.TestCase):
                 }
             }
             health_path = root / "cli-health.json"
-            with patch.object(Path, "home", return_value=root):
+            with patch.object(Path, "home", return_value=root), \
+                 patch.dict(os.environ, {"ProgramFiles": str(prog_files)}):
                 health = desktop.probe_configured_clis(cfg, deployment_id="DEP-SIX-PROD-62b3fb19", health_path=health_path)
             self.assertEqual(health["cliCount"], 5)
-            self.assertEqual(health["onlineCount"], 5)
-            self.assertTrue(all(v["pinVerified"] and v["online"] for v in health["roles"].values()))
-            self.assertEqual(json.loads(health_path.read_text(encoding="utf-8"))["onlineCount"], 5)
+            self.assertEqual(health["verifiedCount"], 5)
+            self.assertNotIn("onlineCount", health)
+            self.assertTrue(
+                all(
+                    v["pinVerified"] and v["availability"] == "pin_verified_on_demand" and "online" not in v
+                    for v in health["roles"].values()
+                )
+            )
+            self.assertEqual(json.loads(health_path.read_text(encoding="utf-8"))["verifiedCount"], 5)
 
             run = {"id": "a" * 64, "taskId": "TASK-5CLI", "title": "5cli", "scope": "s",
                    "taskRole": "edit", "workspace": str(worktree),
@@ -900,7 +909,7 @@ class HeadlessDesktopTests(unittest.TestCase):
             argv_codex_1 = desktop.command("codex", codex_exe, worktree, run)
             self.assertEqual(argv_codex_1[:4], [str(codex_exe), "exec", "--json", "-s"])
             argv_codex_2 = desktop.command("codex", codex_exe, worktree, {
-                **run, "resumeSessionId": "thread-1234", "resumeTaskId": "TASK-5CLI", "resumeTurns": 1, "contextRatio": 0.2,
+                **run, "resumeSessionId": "thread-1234", "resumeTaskId": "TASK-5CLI", "resumeWorkspace": str(worktree), "resumeTurns": 1, "contextRatio": 0.2,
             })
             self.assertEqual(
                 argv_codex_2[:8],
@@ -908,11 +917,11 @@ class HeadlessDesktopTests(unittest.TestCase):
                  "-c", 'sandbox_mode="workspace-write"', "thread-1234"],
             )
             argv_oc_2 = desktop.command("opencode", oc_exe, worktree, {
-                **run, "resumeSessionId": "ses_oc_99", "resumeTaskId": "TASK-5CLI", "resumeTurns": 1,
+                **run, "resumeSessionId": "ses_oc_99", "resumeTaskId": "TASK-5CLI", "resumeWorkspace": str(worktree), "resumeTurns": 1,
             })
             self.assertEqual(argv_oc_2[6:8], ["--session", "ses_oc_99"])
             argv_dsh_2 = desktop.command("dsh", dsh_exe, worktree, {
-                **run, "resumeSessionId": "session-dsh-9", "resumeTaskId": "TASK-5CLI", "resumeTurns": 1,
+                **run, "resumeSessionId": "session-dsh-9", "resumeTaskId": "TASK-5CLI", "resumeWorkspace": str(worktree), "resumeTurns": 1,
             })
             self.assertEqual(argv_dsh_2[-3:-1], ["--session-id", "session-dsh-9"])
             # Unsafe leading '-' session id ignored
@@ -923,6 +932,7 @@ class HeadlessDesktopTests(unittest.TestCase):
                 json.dumps({"type": "turn.completed"}),
             ]).encode("utf-8")
             with patch.object(Path, "home", return_value=root), \
+                 patch.dict(os.environ, {"ProgramFiles": str(prog_files)}), \
                  patch.object(desktop, "run_headless_process", return_value=HeadlessProcessResult("exited", 0, codex_out, b"")):
                 session_cache = {}
                 rec = desktop.run_job("codex", cfg["cli"]["codex"], root, run, threading.Event(), allow_opt_in=True, session_cache=session_cache)
@@ -942,6 +952,7 @@ class HeadlessDesktopTests(unittest.TestCase):
                 return HeadlessProcessResult("exited", 0, codex_out, b"")
 
             with patch.object(Path, "home", return_value=root), \
+                 patch.dict(os.environ, {"ProgramFiles": str(prog_files)}), \
                  patch.object(desktop, "run_headless_process", side_effect=fail_resume_then_ok):
                 rec2 = desktop.run_job("codex", cfg["cli"]["codex"], root, run, threading.Event(), allow_opt_in=True, session_cache=session_cache)
             self.assertEqual(rec2["outcome"], "completed")

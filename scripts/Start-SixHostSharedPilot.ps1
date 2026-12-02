@@ -460,9 +460,10 @@ if ($InstallProduction) {
                 }
                 Assert-NoReparseAncestor -TargetPath $optPath
             } else {
-                $exeLeaf = [IO.Path]::GetFileName($optPath)
-                if ($exeLeaf -ine 'codex.exe' -and $exeLeaf -ine 'codex') {
-                    throw 'Pinned desktop CLI executable name is invalid for codex'
+                $winAppsRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsApps'
+                $codexPattern = '^' + [regex]::Escape($winAppsRoot) + '\\OpenAI\.Codex_[A-Za-z0-9._+-]+\\app\\resources\\codex\.exe$'
+                if ($optPath -inotmatch $codexPattern) {
+                    throw 'Pinned desktop CLI path for codex must be an official WindowsApps OpenAI.Codex package binary'
                 }
                 Assert-NoReparseAncestor -TargetPath $optPath -AllowWindowsAppsTarget
             }

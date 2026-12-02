@@ -2004,8 +2004,13 @@ class Service:
             )
         endpoint_id = str(req.get("endpoint_id") or "").strip()
         runtime = self._manual_runtime_for(endpoint_id) if kimiwork_internal else None
-        expected_host = (endpoint_id if runtime else "" if kimiwork_internal else
-                         "opencode" if endpoint_id == "opencode" and self._opencode_enabled() else "dsh")
+        expected_host = (
+            endpoint_id if runtime
+            else "" if kimiwork_internal
+            else "opencode" if endpoint_id == "opencode" and self._opencode_enabled()
+            else "codex" if endpoint_id == "codex" and "codex" in getattr(self, "_headless_runner_roles", ())
+            else "dsh"
+        )
         if kimiwork_internal and runtime is None:
             raise DomainError("approval_endpoint_disabled", "原会话钩子受保护端点未启用", exit_code=EXIT_BLOCKED)
         if self._approval_queue is not None and endpoint_id != expected_host:
@@ -2488,7 +2493,7 @@ class Service:
         elif action == 'dispatch':
             roles = payload.get('roles')
             valid = isinstance(roles, list) and len(roles) == 1 and isinstance(roles[0], str)
-            if valid and roles[0] == 'codex':
+            if valid and roles[0] == 'codex' and not ('codex' in getattr(self, '_headless_runner_roles', ()) and 'isolated_retry' in payload):
                 valid = set(payload) == {'roles'}
             elif valid:
                 spec = payload.get('isolated_retry')
@@ -2497,7 +2502,7 @@ class Service:
                 manual = roles[0] in ('kimiwork', 'kimicode', 'antigravity')
                 headless_native = not manual and roles[0] in getattr(self, '_headless_runner_roles', ())
                 required = {'expected_attempt', 'base'} | ({'manual_wake'} if manual else set())
-                valid = (roles[0] in ('dsh', 'opencode', 'kimiwork', 'kimicode', 'antigravity')
+                valid = (roles[0] in ('codex', 'dsh', 'opencode', 'kimiwork', 'kimicode', 'antigravity')
                          and set(payload) == {'roles', 'isolated_retry'} and isinstance(spec, dict)
                          and (set(spec) == required or (headless_native and set(spec) == {'expected_attempt', 'base', 'manual_wake'}))
                          and type(spec.get('expected_attempt')) is int
@@ -2524,12 +2529,20 @@ class Service:
             if action == 'discover_task':
                 if len(tasks) != 1 or tasks[0].get('source') != 'real':
                     return {'ok': False, 'code': 'shared_task_mismatch'}
-                self._require_six_host_plan(self.plan(tasks[0]['task_id']), allow_subset=self._production_mode)
+                self._require_six_host_plan(
+                    self.plan(tasks[0]['task_id']),
+                    allow_subset=self._production_mode,
+                    allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+                )
                 return {'ok': True, 'taskId': tasks[0]['task_id']}
             if not (production_challenge and task_id == ''):
                 if len(tasks) != 1 or tasks[0].get('task_id') != task_id or tasks[0].get('source') != 'real':
                     return {'ok': False, 'code': 'shared_task_mismatch'}
-                self._require_six_host_plan(self.plan(task_id), allow_subset=self._production_mode)
+                self._require_six_host_plan(
+                    self.plan(task_id),
+                    allow_subset=self._production_mode,
+                    allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+                )
             if action == 'task_status':
                 branches = []
                 for branch in self.store.rows('branches', task_id=task_id):
@@ -2571,13 +2584,15 @@ class Service:
                     probe = getattr(adapter, 'probe_live_health', None)
                     if not callable(probe) or probe(self.binding('dsh') or {}):
                         return {'ok': False, 'code': 'mcp_binding_unverified'}
-            if action == 'dispatch' and payload['roles'][0] != 'codex':
+            if action == 'dispatch' and (payload['roles'][0] != 'codex' or 'isolated_retry' in payload):
                 from .attempt_worktree import _git
                 target = self.binding(payload['roles'][0]) or {}
                 verified_at = parse_timestamp(str(target.get('verified_at') or ''))
                 if (str(target.get('verified') or '') != '1' or target.get('revoked_at') or verified_at is None
                         or datetime.now(timezone.utc) - verified_at > timedelta(hours=24)):
                     return {'ok': False, 'code': 'mcp_binding_unverified'}
+                if payload['roles'][0] == 'codex' and self._controller_binding_problem('codex')[0]:
+                    return {'ok': False, 'code': 'controller_binding_required'}
                 frozen_base = (deployment.get('attempt_worktree') or {}).get('pilot_base')
                 if not isinstance(frozen_base, str) or not re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', frozen_base):
                     return {'ok': False, 'code': 'worktree_base_unpinned'}
@@ -2803,7 +2818,7 @@ class Service:
                 steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'], state=outcome, result=detail)
 
             try:
-                if action == 'dispatch' and payload['roles'] == ['codex']:
+                if action == 'dispatch' and payload['roles'] == ['codex'] and 'isolated_retry' not in payload:
                     self._shared_pilot_step_context['codex_summary_root'] = str(self._shared_codex_summary_root(deployment))
                 if action in ('confirm_plan', 'review', 'codex_handback'):
                     if self._pending_proof_consumer is not None:
@@ -3978,7 +3993,11 @@ class Service:
             if self._shared_ledger_test:
                 try:
                     plan_entries = self.normalize_plan(json.loads(task[3]))
-                    self._require_six_host_plan(plan_entries, allow_subset=self._production_mode)
+                    self._require_six_host_plan(
+                        plan_entries,
+                        allow_subset=self._production_mode,
+                        allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+                    )
                     roles = conn.execute("SELECT role FROM branches WHERE task_id=?", (task_id,)).fetchall()
                     if len(roles) != len(plan_entries) or {row[0] for row in roles} != {row["participant"] for row in plan_entries}:
                         raise ValueError("incomplete shared branches")
@@ -5133,12 +5152,18 @@ class Service:
         deployment, _ = self._load_deployment()
         if not self._shared_ledger_test or not self._approval_deployment_matches(deployment):
             raise DomainError("approval_unavailable", "同账本试点部署已变化", exit_code=EXIT_BLOCKED)
-        if (role not in ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
-                or binding.get("harness") != role or binding.get("transport") != "mcp-claim"
-                or attempt["state"] != "handed_back" or not self._same_attempt_target(attempt, binding)):
-            raise DomainError("branches_not_accepted", "交回与原宿主绑定不一致", exit_code=EXIT_BLOCKED)
         manual = self._manual_runtime_for(role)
         metadata = json.loads(attempt.get("worktree_json") or "{}")
+        codex_headless = (
+            role == "codex"
+            and metadata.get("execution_origin") == "headless_cli"
+            and binding.get("harness") == "codex"
+            and binding.get("transport") == "self"
+        )
+        worker_valid = role in ("dsh", "opencode", "kimiwork", "kimicode", "antigravity") and binding.get("harness") == role and binding.get("transport") == "mcp-claim"
+        if (not (worker_valid or codex_headless)
+                or attempt["state"] != "handed_back" or not self._same_attempt_target(attempt, binding)):
+            raise DomainError("branches_not_accepted", "交回与原宿主绑定不一致", exit_code=EXIT_BLOCKED)
         mode = metadata.get("dispatch_mode")
         if metadata.get("execution_origin") == "headless_cli":
             from .headless_coordinator import require_completed
@@ -5757,12 +5782,18 @@ class Service:
 
     # ---- 任务 ----
     @staticmethod
-    def _require_six_host_plan(entries: list[dict[str, Any]], *, allow_subset: bool = False) -> None:
+    def _require_six_host_plan(
+        entries: list[dict[str, Any]],
+        *,
+        allow_subset: bool = False,
+        allow_codex_solo: bool = False,
+    ) -> None:
         from .shared_task_start import ROLES
 
         expected = {"codex", *ROLES}
         participants = {row.get("participant") for row in entries}
-        if (len(entries) != len(participants) or "codex" not in participants or len(participants) < 2
+        min_len = 1 if (allow_subset and allow_codex_solo) else 2
+        if (len(entries) != len(participants) or "codex" not in participants or len(participants) < min_len
                 or not participants <= expected or (not allow_subset and participants != expected)
                 or any(row.get("participant") != row.get("harness")
                        or row.get("participant") != row.get("session") for row in entries)):
@@ -5967,7 +5998,11 @@ class Service:
                                   f"首版只支持一条主任务，当前活动任务：{active[0]['task_id']}")
         plan_entries = self.normalize_plan(plan)
         if self._shared_ledger_test:
-            self._require_six_host_plan(plan_entries, allow_subset=self._production_mode)
+            self._require_six_host_plan(
+                plan_entries,
+                allow_subset=self._production_mode,
+                allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+            )
             if require_plan_confirm is not True:
                 raise DomainError("plan_confirmation_required", "共享试点必须显式要求确认计划", exit_code=EXIT_BLOCKED)
         plan_workspaces: list[str] = []
@@ -7276,7 +7311,11 @@ class Service:
         actor = self._resolve_controller_actor(actor, "派发", task_id=task_id)
         task = self.task(task_id)
         if self._shared_ledger_test:
-            self._require_six_host_plan(self.plan(task_id), allow_subset=self._production_mode)
+            self._require_six_host_plan(
+                self.plan(task_id),
+                allow_subset=self._production_mode,
+                allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+            )
         participants = self.participants(task_id)
         role_list = list(roles) if roles is not None else participants
         if not role_list:
@@ -9426,7 +9465,11 @@ class Service:
             entries = self.plan(task_id)
             if self._shared_ledger_test:
                 try:
-                    self._require_six_host_plan(entries, allow_subset=self._production_mode)
+                    self._require_six_host_plan(
+                        entries,
+                        allow_subset=self._production_mode,
+                        allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+                    )
                 except DomainError:
                     gaps.append("同账本计划角色无效")
             for entry in entries:
@@ -9481,7 +9524,11 @@ class Service:
             if self._shared_ledger_test:
                 plan_row = conn.execute("SELECT plan_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 tx_plan = self.normalize_plan(json.loads(plan_row[0])) if plan_row and plan_row[0] else []
-                self._require_six_host_plan(tx_plan, allow_subset=self._production_mode)
+                self._require_six_host_plan(
+                    tx_plan,
+                    allow_subset=self._production_mode,
+                    allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+                )
                 if (len(tx_branches) != len(tx_plan)
                         or {row[0] for row in tx_branches} != {row["participant"] for row in tx_plan}):
                     raise DomainError("branches_not_accepted", "事务中计划或分支不完整", exit_code=EXIT_BLOCKED)
@@ -9520,15 +9567,20 @@ class Service:
                     if receipt is None:
                         raise DomainError("branches_not_accepted", "事务提交前找不到当前评审对应的交回", exit_code=EXIT_BLOCKED)
                     pinned = dict(receipt)
-                    if self._shared_ledger_test and tb[0] != "codex":
+                    if self._shared_ledger_test:
                         attempt_row = conn.execute(
                             "SELECT * FROM attempts WHERE task_id=? AND role=? AND attempt_no=?",
                             (task_id, tb[0], att_no_tx),
                         ).fetchone()
-                        bound_row = conn.execute("SELECT * FROM bindings WHERE role=?", (skey_tx,)).fetchone()
-                        if not attempt_row or not bound_row:
-                            raise DomainError("branches_not_accepted", "终验端点或尝试缺失", exit_code=EXIT_BLOCKED)
-                        self._verify_shared_handback(conn, task_id, tb[0], dict(bound_row), dict(attempt_row), pinned)
+                        attempt_meta_tx = json.loads((attempt_row["worktree_json"] or "{}") if attempt_row else "{}") if attempt_row else {}
+                        codex_headless_tx = tb[0] == "codex" and attempt_meta_tx.get("execution_origin") == "headless_cli"
+                        if tb[0] != "codex" or codex_headless_tx:
+                            bound_row = conn.execute("SELECT * FROM bindings WHERE role=?", (skey_tx,)).fetchone()
+                            if not attempt_row or not bound_row:
+                                raise DomainError("branches_not_accepted", "终验端点或尝试缺失", exit_code=EXIT_BLOCKED)
+                            self._verify_shared_handback(conn, task_id, tb[0], dict(bound_row), dict(attempt_row), pinned)
+                        elif ta[4]:
+                            self._assert_pinned_worktree(dict(attempt_row) if attempt_row else None, pinned)
                     elif ta[4]:
                         attempt_row = self.attempt(task_id, tb[0], int(att_no_tx))
                         self._assert_pinned_worktree(attempt_row, pinned)
