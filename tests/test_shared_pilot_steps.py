@@ -210,7 +210,8 @@ class SharedPilotStepTests(unittest.TestCase):
                 return require_identity(workspace)
 
             svc._require_workspace_physical_identity = Mock(side_effect=identity)
-            svc._shared_pilot_step_context = {'action': 'dispatch', 'task_id': task, 'codex_summary_root': str(summary)}
+            svc._shared_pilot_step_context = {'action': 'dispatch', 'task_id': task,
+                                              'role': 'codex', 'summary_root': str(summary)}
             result = svc.dispatch(task_id=task, roles=['codex'], actor='codex')
             self.assertTrue(result['ok'], result)
             attempt = svc.attempt(task, 'codex', 1)
@@ -256,7 +257,7 @@ class SharedPilotStepTests(unittest.TestCase):
                        handback_id=receipt['receipt_id'])
             svc._production_mode = svc._shared_ledger_test = True
             svc._shared_pilot_step_context = {'action': 'dispatch', 'task_id': task,
-                                              'codex_summary_root': str(summary)}
+                                              'role': 'codex', 'summary_root': str(summary)}
             self.assertTrue(svc.dispatch(task_id=task, roles=['codex'])['ok'])
             with svc.store.connect() as db:
                 db.execute("UPDATE attempts SET worktree_json=? WHERE task_id=? AND role='dsh'",
