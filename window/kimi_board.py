@@ -4182,6 +4182,12 @@ def make_handler(
                     "coordinatorBaseShaVerified": True,
                     "attestation": "authorized_medium_il_runner_bound",
                 },
+                "nativeVerifyHooks": {
+                    "wired": True,
+                    "isolatedIdentity": "TeamUpVerifier",
+                    "executionTier": "low_priv_service_sid",
+                    "attestation": "independent_low_priv_verifier_bound",
+                },
                 "usageTelemetry": {
                     "wired": True,
                     "storage": "workbench_sqlite",
@@ -4535,13 +4541,16 @@ def make_handler(
             if from_ops_provider:
                 coord_st = service_states.get("TeamUpCoordinator")
                 signer_st = service_states.get("TeamUpSigner")
+                verifier_st = service_states.get("TeamUpVerifier")
                 svc_default = "verified" if services_ok else "degraded"
                 coord_probe = "verified" if coord_st == "Running" else ("degraded" if coord_st else (svc_default if services_verified else "unverified"))
                 signer_probe = "verified" if signer_st == "Running" else ("degraded" if signer_st else (svc_default if services_verified else "unverified"))
+                verifier_probe = "verified" if verifier_st == "Running" else ("degraded" if (verifier_st and verifier_st != "Missing") else "unverified")
                 probes = {
                     "snapshotPipe": {"status": "verified" if (online and snapshot is not None) else "offline", "measured": True, "label": "只读快照通道"},
                     "coordinatorService": {"status": coord_probe, "measured": services_verified, "label": "TeamUpCoordinator 服务", **({"note": coord_st} if coord_st else {})},
                     "signerService": {"status": signer_probe, "measured": services_verified, "label": "TeamUpSigner 服务", **({"note": signer_st} if signer_st else {})},
+                    **({"verifierService": {"status": verifier_probe, "measured": bool(verifier_st and verifier_st != "Missing"), "label": "TeamUpVerifier 验证服务", **({"note": verifier_st} if verifier_st else {})}} if verifier_st else {}),
                     "hosts": {"status": "verified" if self_check["summary"]["all_ready"] else "needs_attention", "measured": hosts_verified, "label": "六端宿主自检"},
                     "residualWriteLocks": {
                         "status": ("locked" if lock_holders else "clear") if locks_verified else "unverified",

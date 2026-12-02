@@ -277,7 +277,9 @@ class WindowsWorktreeAcl:
                     _K32.LocalFree(descriptor)
 
     def _walk_apply(self, path: Path, *, writable: bool, root: bool,
-                    expected_root: tuple[int, int] | None = None) -> None:
+                    expected_root: tuple[int, int] | None = None,
+                    extra_read_only_sids: tuple[str, ...] = (),
+                    skip_git: bool = False) -> None:
         with _open(path, access=_READ_CONTROL | _WRITE_DAC) as (handle, directory):
             if expected_root is not None:
                 _assert_handle_identity(handle, expected_root, path)
@@ -289,17 +291,45 @@ class WindowsWorktreeAcl:
                     _fail("worktree_acl_missing_git_pointer", pointer)
                 # Protect .git before granting writes on the already-open parent.
                 self._apply(pointer, writable=False, root=False)
-            self._apply_open(handle, directory, writable=writable, root=root)
+            self._apply_open(handle, directory, writable=writable, root=root,
+                             extra_read_only_sids=extra_read_only_sids)
             if directory:
                 for child in path.iterdir():
+                    if skip_git and root and child.name.casefold() == ".git":
+                        continue
                     child_writable = writable and not (root and child.name.casefold() == ".git")
-                    self._walk_apply(child, writable=child_writable, root=False)
+                    self._walk_apply(child, writable=child_writable, root=False,
+                                     extra_read_only_sids=extra_read_only_sids, skip_git=False)
+
+    def grant_read_only(self, path: Path, sid: str, *, expected_root: tuple[int, int]) -> None:
+        """Grant strictly read-only ACL on non-.git nodes of a sealed worktree to an isolated verifier SID."""
+        if not isinstance(sid, str) or not sid.startswith("S-1-"):
+            raise PermissionError("worktree_acl_invalid_verifier_sid")
+        if sid in self.trusted or sid == self.desktop_sid:
+            raise PermissionError("worktree_acl_verifier_sid_conflict")
+        self._prepare(path)
+        self._walk_apply(
+            path,
+            writable=False,
+            root=True,
+            expected_root=expected_root,
+            extra_read_only_sids=(sid,),
+            skip_git=True,
+        )
+
+    def revoke_sid(self, path: Path, sid: str, *, expected_root: tuple[int, int]) -> None:
+        """Revoke extra read-only verifier SID and restore exact baseline sealed ACLs."""
+        if not isinstance(sid, str) or not sid.startswith("S-1-"):
+            raise PermissionError("worktree_acl_invalid_verifier_sid")
+        self._prepare(path)
+        self._walk_apply(path, writable=False, root=True, expected_root=expected_root)
 
     def _apply(self, path: Path, *, writable: bool, root: bool) -> None:
         with _open(path, access=_READ_CONTROL | _WRITE_DAC) as (handle, directory):
             self._apply_open(handle, directory, writable=writable, root=root)
 
-    def _expected_entries(self, directory: bool, *, writable: bool, root: bool) -> list:
+    def _expected_entries(self, directory: bool, *, writable: bool, root: bool,
+                          extra_read_only_sids: tuple[str, ...] = ()) -> list:
         inheritance = 3 if directory else 0
         entries = [(sid, _FILE_ALL_ACCESS, inheritance) for sid in sorted(self.trusted)]
         # Owner Rights suppresses the owner's implicit WRITE_DAC on Desktop-created files.
@@ -312,6 +342,9 @@ class WindowsWorktreeAcl:
         entries.append((self.desktop_sid, desktop, 0 if root and writable else inheritance))
         if root and writable:
             entries.append((self.desktop_sid, desktop | _DELETE, 11))
+        for ro_sid in sorted(set(extra_read_only_sids)):
+            if ro_sid and ro_sid not in self.trusted and ro_sid != self.desktop_sid:
+                entries.append((ro_sid, _READ_EXECUTE, inheritance))
         return sorted(entries)
 
     def verify(self, path: Path, *, writable: bool, expected_root: tuple[int, int]) -> None:
@@ -344,8 +377,10 @@ class WindowsWorktreeAcl:
                     self._verify_tree(child, writable=writable and not pointer, root=False,
                                       expected_root=None, git_pointer=pointer)
 
-    def _apply_open(self, handle: int, directory: bool, *, writable: bool, root: bool) -> None:
-        entries = self._expected_entries(directory, writable=writable, root=root)
+    def _apply_open(self, handle: int, directory: bool, *, writable: bool, root: bool,
+                    extra_read_only_sids: tuple[str, ...] = ()) -> None:
+        entries = self._expected_entries(directory, writable=writable, root=root,
+                                         extra_read_only_sids=extra_read_only_sids)
         _set_acl(handle, entries)
         owner, protected, actual = _read_acl(handle)
         if (owner not in self.trusted | {self.desktop_sid}

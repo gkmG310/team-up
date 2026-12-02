@@ -83,14 +83,44 @@ def signer(root: Path, stop, ready) -> int:
     return 0
 
 
+def verifier(root: Path, stop, ready) -> int:
+    ready()
+    from scripts.verifier_service import serve_verifier
+
+    desc_dir = root / "verifier-config"
+    poll = 0.5
+    while not stop.is_set():
+        try:
+            from scripts.verifier_service import _load_verifier_descriptor
+            from trisession import verifier_runner
+            from trisession.admin_auth import call_named_pipe
+
+            desc = _load_verifier_descriptor(desc_dir)
+            pipe_name = str(desc["pipeName"])
+            worker_id = f"TeamUpVerifier-{desc.get('deploymentId', '')}"
+            res = verifier_runner.run_once(
+                lambda payload: call_named_pipe(pipe_name, payload, timeout_sec=10.0),
+                worker_id=worker_id,
+            )
+            if res is None:
+                stop.wait(poll)
+        except Exception:
+            stop.wait(1.0)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("worker", choices=("coordinator", "signer"))
+    parser.add_argument("worker", choices=("coordinator", "signer", "verifier"))
     parser.add_argument("--root", type=Path, required=True)
     args = parser.parse_args()
     root = args.root
-    is_coordinator = args.worker == "coordinator"
-    package_name = "package" if is_coordinator else "signer-package"
+    package_map = {
+        "coordinator": ("package", "TeamUpCoordinator", coordinator),
+        "signer": ("signer-package", "TeamUpSigner", signer),
+        "verifier": ("verifier-package", "TeamUpVerifier", verifier),
+    }
+    package_name, svc_name, driver = package_map[args.worker]
 
     def worker(stop, ready):
         token = get_current_windows_token_identity()
@@ -105,10 +135,9 @@ def main() -> int:
                 return ServiceExit.WORKER_PATH_REJECTED
         except (OSError, RuntimeError):
             return ServiceExit.WORKER_PATH_REJECTED
-        driver = coordinator if is_coordinator else signer
         return driver(root, stop, ready)
 
-    return run_service("TeamUpCoordinator" if is_coordinator else "TeamUpSigner", worker)
+    return run_service(svc_name, worker)
 
 
 if __name__ == "__main__":

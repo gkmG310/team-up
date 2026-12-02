@@ -24,6 +24,7 @@ $prep = Join-Path $data ('TeamUpR9Six' + $deploymentProfile + 'Prep-' + $Tag)
 $stateName = 'six-' + $deploymentProfile.ToLowerInvariant() + '-' + $Tag
 $serviceName = if ($InstallProduction) {'teamup_coord'} else {'tu9sc' + $Tag}
 $signerName = if ($InstallProduction) {'teamup_signer'} else {'tu9ss' + $Tag}
+$verifierName = if ($InstallProduction) {'teamup_verifier'} else {'tu9sv' + $Tag}
 $pipe = '\\.\pipe\teamup-r9-six-' + $Tag
 
 function New-ProtectedDirectory([string]$Path, [hashtable]$Extra = @{}) {
@@ -482,17 +483,19 @@ if ($desktopSession -lt 1 -or -not ([Security.Principal.WindowsPrincipal]::new($
 if ($InstallProduction) {
     $scheduler = New-Object -ComObject 'Schedule.Service'
     $scheduler.Connect()
-    if ((Get-Service | Where-Object { $_.Name -in @('TeamUpCoordinator', 'TeamUpSigner') }) -or
+    if ((Get-Service | Where-Object { $_.Name -in @('TeamUpCoordinator', 'TeamUpSigner', 'TeamUpVerifier') }) -or
         ($scheduler.GetFolder('\').GetTasks(1) | Where-Object { $_.Name -eq 'TeamUpApproval' })) {
-        throw 'Production installation already exists (TeamUpCoordinator, TeamUpSigner or TeamUpApproval).'
+        throw 'Production installation already exists (TeamUpCoordinator, TeamUpSigner, TeamUpVerifier or TeamUpApproval).'
     }
 }
 if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $prep) -or
     (Get-LocalUser -Name $serviceName -ErrorAction SilentlyContinue) -or
     (Get-LocalUser -Name $signerName -ErrorAction SilentlyContinue) -or
+    (Get-LocalUser -Name $verifierName -ErrorAction SilentlyContinue) -or
     ([IO.Directory]::GetFiles('\\.\pipe\') -contains $pipe)) { throw 'Pilot tag is already in use.' }
 $serviceAccount = $null
 $signerAccount = $null
+$verifierAccount = $null
 $service = $null
 $window = $null
 $signer = $null
@@ -545,6 +548,12 @@ try {
     $signerSid = $signerAccount.Account.Sid.Value
     Add-Traversal $root $serviceSid
     Add-Traversal $root $signerSid
+    $verifierSid = ''
+    if ($InstallProduction) {
+        $verifierAccount = New-PilotAccount $verifierName
+        $verifierSid = $verifierAccount.Account.Sid.Value
+        Add-Traversal $root $verifierSid
+    }
     # Public clients verify the owner/DACL of each ancestor in their descriptor path.
     $desktopTraversal = 'ReadAttributes,ReadPermissions,Traverse'
     Add-Traversal $root $desktopSid $desktopTraversal
@@ -552,7 +561,10 @@ try {
         $rights = if ($folder -in @('worktree-main','staging.git','attempts')) {'Modify'} else {'ReadAndExecute'}
         New-ProtectedDirectory (Join-Path $root $folder) @{$serviceSid=$rights}
     }
-    if ($InstallProduction) { Add-Traversal (Join-Path $root 'attempts') $desktopSid $desktopTraversal }
+    if ($InstallProduction) {
+        Add-Traversal (Join-Path $root 'attempts') $desktopSid $desktopTraversal
+        Add-Traversal (Join-Path $root 'attempts') $verifierSid $desktopTraversal
+    }
     New-ProtectedDirectory (Join-Path $root 'package') @{$serviceSid='ReadAndExecute'}
     New-ProtectedDirectory (Join-Path $root 'signer-package') @{$signerSid='ReadAndExecute'}
     New-ProtectedStateRoot (Join-Path $root $stateName) $serviceSid
@@ -561,6 +573,10 @@ try {
     New-ProtectedDirectory (Join-Path $root ($stateName + '\codex-summary')) @{$serviceSid='Modify'}
     New-ProtectedDirectory (Join-Path $root 'signer-config') @{$signerSid='ReadAndExecute'}
     New-ProtectedDirectory (Join-Path $root 'signer-output') @{$signerSid='Modify'}
+    if ($InstallProduction) {
+        New-ProtectedDirectory (Join-Path $root 'verifier-package') @{$verifierSid='ReadAndExecute'}
+        New-ProtectedDirectory (Join-Path $root 'verifier-config') @{$verifierSid='ReadAndExecute'}
+    }
     New-ProtectedDirectory (Join-Path $root 'diagnostics') @{$serviceSid='ReadAndExecute';$signerSid='ReadAndExecute'}
     foreach ($folder in @('public','public\mcp','public\plugins','public\plugins\kimiwork',
                           'public\plugins\kimicode','public\plugins\antigravity',
@@ -577,9 +593,10 @@ try {
     $client = Join-Path $root 'public\client'
     $packages = @($package,$signerPackage,$client)
     if ($InstallProduction) {
+        $verifierPackage = Join-Path $root 'verifier-package'
         $approvalPackage = Join-Path $root 'approval-package'
         New-ProtectedDirectory $approvalPackage
-        $packages += $approvalPackage
+        $packages += @($verifierPackage, $approvalPackage)
     }
     foreach ($destination in $packages) {
         Expand-SafeArchive (Join-Path $prep 'candidate.zip') $destination
@@ -596,7 +613,8 @@ try {
             throw 'Pilot stopped before live startup.'
         }
     }
-    foreach ($account in @($serviceAccount,$signerAccount)) {
+    foreach ($account in @($serviceAccount,$signerAccount,$verifierAccount)) {
+        if (-not $account) { continue }
         if (-not $InstallProduction) {
             Set-LocalUser -SID $account.Account.Sid -AccountExpires ((Get-Date).AddMinutes(180))
         }
@@ -650,7 +668,10 @@ try {
         dsh_cert_sha256=$tls.certificateSha256
         manual_public_keys=@{kimiwork=$publicKeys.kimiwork; kimicode=$publicKeys.kimicode; antigravity=$publicKeys.antigravity}
     }
-    if ($InstallProduction) { $publicationRequest.headless_cli = $headlessCli }
+    if ($InstallProduction) {
+        $publicationRequest.headless_cli = $headlessCli
+        if ($verifierSid) { $publicationRequest.verifier_sid = $verifierSid }
+    }
     Write-HighRequest $request $publicationRequest
     $published = Invoke-Helper @($helper,'publish-deployment','--config-dir',$private,'--step-file',$request)
     $deploymentPublished = $published.ok -eq $true
@@ -663,6 +684,7 @@ try {
         Confirm-TeamUpProductionPolicy $private
         New-TeamUpWindowsService 'TeamUpCoordinator' $package 'coordinator' $serviceAccount
         New-TeamUpWindowsService 'TeamUpSigner' $signerPackage 'signer' $signerAccount
+        New-TeamUpWindowsService 'TeamUpVerifier' $verifierPackage 'verifier' $verifierAccount
         $null = Invoke-TeamUpSc @('start','TeamUpCoordinator')
         Wait-TeamUpWindowsService 'TeamUpCoordinator' 'Running'
         Wait-Pipe $true
@@ -842,7 +864,7 @@ try {
             $productionServicesRemoved = -not (Get-Service | Where-Object { $_.Name -in $productionServices })
         } catch { $cleanupErrors.Add('Production service removal could not be confirmed.') }
     }
-    foreach ($entry in @($serviceAccount,$signerAccount)) {
+    foreach ($entry in @($serviceAccount,$signerAccount,$verifierAccount)) {
         if ($entry) {
             try {
                 Disable-LocalUser -SID $entry.Account.Sid

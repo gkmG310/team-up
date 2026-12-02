@@ -408,6 +408,9 @@ class Store:
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_opencode_pending ON opencode_wakes(host, session_id)"
                 " WHERE state = 'unknown'"
             )
+            from .verifier_runner import ensure_table as ensure_native_verify_table
+
+            ensure_native_verify_table(conn)
 
     @staticmethod
     def _columns_sql(table: str, columns: tuple[str, ...], *, primary: bool) -> str:
@@ -1855,6 +1858,10 @@ class Service:
                        "auth": "registered_medium_desktop_sealed_diff", "task_scoped": True},
         "board_bakeoff_proposals": {"category": "readonly", "enabled": True,
                                     "auth": "registered_medium_desktop_bakeoff_proposals", "task_scoped": True},
+        # 独立低权限原生验证（3 类）：仅限 TeamUpVerifier SID 读取 verifyMaterial 并在封存后归还结果
+        "verify_take": {"category": "verifier", "enabled": True, "auth": "windows_verifier_sid", "task_scoped": True},
+        "verify_status": {"category": "verifier", "enabled": True, "auth": "windows_verifier_sid", "task_scoped": False},
+        "verify_finish": {"category": "verifier", "enabled": True, "auth": "windows_verifier_sid", "task_scoped": True},
     }
 
     @classmethod
@@ -3769,6 +3776,20 @@ class Service:
             }
         if op == 'shared_pilot_step' and not self._shared_ledger_test:
             return {'ok': False, 'code': 'approval_endpoint_disabled'}
+        if matrix_entry["category"] == "verifier":
+            from .verifier_runner import handle_rpc as handle_verifier_rpc
+
+            return handle_verifier_rpc(self, req, caller_token)
+        if caller_token is not None:
+            dep_v = getattr(self, "__dict__", {}).get("_deployment")
+            if not isinstance(dep_v, dict):
+                try:
+                    dep_v, _ = self._load_deployment()
+                except (DomainError, OSError, ValueError):
+                    dep_v = None
+            v_sid = (dep_v or {}).get("verifier_client_sid") if isinstance(dep_v, dict) else None
+            if isinstance(v_sid, str) and v_sid and v_sid == getattr(caller_token, "user_sid", None):
+                return {"ok": False, "code": "verifier_scope_denied", "error": "独立核验账号仅限原生验证通道"}
         if op in ("board_snapshot", "board_diff", "board_bakeoff_proposals"):
             return self._shared_board_snapshot(req, caller_token)
         if matrix_entry["category"] == "headless":
@@ -7811,6 +7832,7 @@ class Service:
             VerifyHookError,
             compute_worktree_content_sha256,
             declarative_config_info,
+            export_frozen_declarative_material,
             verify_handback,
         )
 
@@ -7832,6 +7854,8 @@ class Service:
                     if not path.is_absolute() or any(part.casefold() == ".git" for part in Path(rel).parts):
                         raise ValueError("工件或证据指向 Git 管理目录")
                     files.append((rel, item.get("sha256")))
+            native_verify_lease = None
+            sealed_by_verifier_gate = False
             if self._production_mode and meta.get("execution_origin") != "headless_cli":
                 # Native submitters share the desktop identity. Their assertions (and the
                 # desktop broker credential) cannot attest to independent scoped execution.
@@ -7841,11 +7865,97 @@ class Service:
                     self._hold_manual_worktree(attempt, reason_code=exc.code)
                     raise
                 if native_checks is not None:
-                    self._hold_manual_worktree(attempt, reason_code="native_verifier_unavailable")
-                    raise DomainError("native_verifier_unavailable",
-                                      "冻结基线要求声明式检查，当前原生轨道缺少独立低权限验证凭证，已拒绝交回",
-                                      exit_code=EXIT_BLOCKED)
-            if acl:
+                    from .verifier_runner import (
+                        consume_lease_in_tx,
+                        enqueue_pending_lease,
+                        ensure_table as ensure_native_verify_table,
+                        get_finished_lease,
+                        verifier_sid_from_deployment,
+                    )
+
+                    dep_v = getattr(self, "__dict__", {}).get("_deployment")
+                    has_real_store = type(getattr(self, "store", None)).__name__ == "Store"
+                    if dep_v is None and has_real_store and self.source == "real":
+                        try:
+                            dep_v, _ = self._load_deployment()
+                        except (DomainError, OSError, ValueError):
+                            dep_v = None
+                    verifier_sid = verifier_sid_from_deployment(dep_v) if has_real_store else ""
+                    if not verifier_sid:
+                        self._hold_manual_worktree(attempt, reason_code="native_verifier_unavailable")
+                        raise DomainError(
+                            "native_verifier_unavailable",
+                            "冻结基线要求声明式检查，当前原生轨道缺少独立低权限验证凭证，已拒绝交回",
+                            exit_code=EXIT_BLOCKED,
+                        )
+                    decl_sha, _min_req = native_checks
+                    with self.store.connect() as conn:
+                        ensure_native_verify_table(conn)
+                        active_pending = conn.execute(
+                            "SELECT lease_id, worktree_sha256, config_sha256, state FROM native_verify_leases "
+                            "WHERE task_id=? AND role=? AND attempt_no=? AND config_sha256=? "
+                            "AND state IN ('pending', 'claimed') ORDER BY created_at DESC LIMIT 1",
+                            (attempt["task_id"], attempt["role"], str(attempt["attempt_no"]), decl_sha),
+                        ).fetchone()
+                    if active_pending is not None:
+                        raise DomainError(
+                            "native_verify_pending",
+                            "已封存工作树正在等待独立低权限验证器 TeamUpVerifier 完成核验",
+                            exit_code=EXIT_BLOCKED,
+                        )
+                    exp_root: tuple[int, int] | None = None
+                    if acl:
+                        if (
+                            self.source == "real"
+                            and attempt.get("target_workspace_dev") is not None
+                            and attempt.get("target_workspace_ino") is not None
+                        ):
+                            _, _, exp_root = self._manual_worktree_acl(attempt)
+                            acl.seal(root, require_no_write_handles=True, expected_root=exp_root)
+                            acl.verify(root, writable=False, expected_root=exp_root)
+                        else:
+                            acl.seal(root, require_no_write_handles=True)
+                            if self.source == "real" and hasattr(acl, "verify"):
+                                acl.verify(root, writable=False)
+                        sealed_by_verifier_gate = True
+                    if exp_root is None:
+                        from .admin_auth import directory_physical_identity
+
+                        ident_nv = directory_physical_identity(str(root))
+                        exp_root = (int(ident_nv["dev"]), int(ident_nv["ino"]))
+                    sealed_wt_sha = compute_worktree_content_sha256(root)
+                    with self.store.connect() as conn:
+                        finished_lease = get_finished_lease(
+                            conn,
+                            task_id=attempt["task_id"],
+                            role=attempt["role"],
+                            attempt_no=str(attempt["attempt_no"]),
+                            worktree_sha256=sealed_wt_sha,
+                            config_sha256=decl_sha,
+                        )
+                    if finished_lease is None:
+                        decl_material = export_frozen_declarative_material(repo, meta["base"])
+                        if decl_material is None:
+                            raise VerifyHookError("verify_hook_config_invalid")
+                        if acl and hasattr(acl, "grant_read_only"):
+                            acl.grant_read_only(root, verifier_sid, expected_root=exp_root)
+                        enqueue_pending_lease(
+                            self,
+                            task_id=attempt["task_id"],
+                            role=attempt["role"],
+                            attempt_no=str(attempt["attempt_no"]),
+                            worktree_root=str(root),
+                            worktree_sha256=sealed_wt_sha,
+                            material=decl_material,
+                            expected_root=exp_root,
+                        )
+                        raise DomainError(
+                            "native_verify_pending",
+                            "已封存工作树并入队等待 TeamUpVerifier 独立核验",
+                            exit_code=EXIT_BLOCKED,
+                        )
+                    native_verify_lease = finished_lease
+            if acl and not sealed_by_verifier_gate:
                 if (
                     self.source == "real"
                     and attempt.get("target_workspace_dev") is not None
@@ -7978,6 +8088,21 @@ class Service:
                             "declarativeWorktreeSha256": wt_sha,
                             "declarativeAttestation": "authorized_medium_il_runner_bound",
                         }
+                    elif native_verify_lease is not None:
+                        nv_res = json.loads(native_verify_lease["result_json"])
+                        actual_wt_sha = compute_worktree_content_sha256(root)
+                        if actual_wt_sha != native_verify_lease["worktree_sha256"]:
+                            raise VerifyHookError("verify_hook_failed")
+                        hook_summary = {
+                            **(hook_summary or {}),
+                            "declarativeState": "passed",
+                            "declarativeChecked": int(nv_res.get("verifyPassedCount") or 0),
+                            "declarativeRequiredChecked": int(nv_res.get("verifyRequiredPassed") or 0),
+                            "declarativeConfigSha256": native_verify_lease["config_sha256"],
+                            "declarativeRunId": native_verify_lease["run_id"],
+                            "declarativeWorktreeSha256": native_verify_lease["worktree_sha256"],
+                            "declarativeAttestation": "independent_low_priv_verifier_bound",
+                        }
 
             def _before_ref() -> None:
                 if headless_lease_deadline is not None and time.time() >= headless_lease_deadline:
@@ -8003,6 +8128,19 @@ class Service:
                     "工作树固定提交完成后无头租约已过期",
                     exit_code=EXIT_BLOCKED,
                 )
+            if native_verify_lease is not None:
+                from .verifier_runner import consume_lease_in_tx
+
+                with self.store.connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        if not consume_lease_in_tx(conn, lease_id=native_verify_lease["lease_id"], updated_at=utcnow()):
+                            conn.execute("ROLLBACK")
+                            raise DomainError("verify_lease_stale", "原生验证租约已被使用或失效", exit_code=EXIT_BLOCKED)
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
             return {**meta, "commit": commit, **({"verificationHooks": hook_summary} if hook_summary else {})}
         except VerifyHookError as exc:
             task_id, role = attempt["task_id"], attempt["role"]

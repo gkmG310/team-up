@@ -299,7 +299,7 @@ def shared_targets_digest(targets: dict) -> str:
 def make_policy(root: Path, tag: str, *, service_sid: str, signer_sid: str,
                 desktop_sid: str, desktop_session: int, codex_key: str,
                 codex_session_digest: str, manual_hosts: dict, opencode_session_digest: str,
-                targets_sha256: str, pilot_base: str = '') -> dict:
+                targets_sha256: str, pilot_base: str = '', verifier_sid: str = '') -> dict:
     """Create one fresh shared policy; never read or reuse a single-host secret."""
     root = Path(root)
     root_profile = _SHARED_ROOT_RE.fullmatch(root.name)
@@ -318,6 +318,10 @@ def make_policy(root: Path, tag: str, *, service_sid: str, signer_sid: str,
             or not isinstance(pilot_base, str)
             or (pilot_base and not re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', pilot_base))):
         raise ValueError("shared pilot identities or root are invalid")
+    if verifier_sid:
+        if (not isinstance(verifier_sid, str) or not _SID.fullmatch(verifier_sid)
+                or verifier_sid in {service_sid, signer_sid, desktop_sid}):
+            raise ValueError("shared verifier identity must be valid and distinct")
     hosts = {}
     for host, version in _VERSIONS.items():
         info = manual_hosts[host]
@@ -339,6 +343,7 @@ def make_policy(root: Path, tag: str, *, service_sid: str, signer_sid: str,
         "state_root": str(root / (f"six-{kind.lower()}-" + tag)), "protected_config_root": str(root / "private"),
         "protected_config_owner_sids": ["S-1-5-32-544"], "service_sid": service_sid,
         "service_sid_mode": "token_user", "acceptor_client_sid": signer_sid,
+        **({"verifier_client_sid": verifier_sid} if verifier_sid else {}),
         "allowed_admin_sids": ["S-1-5-18"], "allowed_mcp_client_sids": [desktop_sid],
         "approval_client_sid": desktop_sid, "approval_desktop_mode": "same_desktop_high",
         "dsh_medium_client_sid": desktop_sid,
@@ -900,7 +905,8 @@ def assemble_test_inputs(paths: dict, *, test_root: Path, codex_workspace: Path,
 
 def assemble_preflight_targets(targets: dict, *, test_root: Path, service_sid: str, signer_sid: str,
                                desktop_sid: str, desktop_session: int, codex_public_key: str,
-                               manual_public_keys: dict, pilot_base: str) -> dict:
+                               manual_public_keys: dict, pilot_base: str,
+                               verifier_sid: str = "") -> dict:
     """Assemble only targets already captured in the administrator-only preflight."""
     if not isinstance(manual_public_keys, dict) or set(manual_public_keys) != set(_VERSIONS):
         raise ValueError("three independent host public keys are required")
@@ -913,7 +919,8 @@ def assemble_preflight_targets(targets: dict, *, test_root: Path, service_sid: s
                          codex_session_digest=codex_acceptor_digest(targets["codex"]["sessionId"]),
                          manual_hosts=manual,
                          opencode_session_digest=hashlib.sha256(targets["opencode"]["sessionId"].encode()).hexdigest(),
-                         targets_sha256=shared_targets_digest(targets), pilot_base=pilot_base)
+                         targets_sha256=shared_targets_digest(targets), pilot_base=pilot_base,
+                         verifier_sid=verifier_sid)
     external = {role: {key: target[key] for key in ("sessionId", "host", "workspace", "account")}
                 for role, target in targets.items() if role != "codex"}
     endpoints = make_endpoint_records(shared, external, dsh_session_sha256=_DSH_SESSION_SHA)
@@ -922,6 +929,7 @@ def assemble_preflight_targets(targets: dict, *, test_root: Path, service_sid: s
     verify_policy_transition(bootstrap, shared, elevated_desktop_sid=desktop_sid)
     return {"shared": shared, "bootstrap": bootstrap, "descriptor": make_coordinator_descriptor(shared),
             "signer_descriptor": make_shared_signer_descriptor(shared),
+            **({"verifier_descriptor": make_shared_verifier_descriptor(shared)} if verifier_sid else {}),
             "endpoints": endpoints, "client_secrets": clients, "registrations": registrations,
             "targets": targets, "plan": make_test_plan()}
 
@@ -1183,6 +1191,24 @@ def make_shared_signer_descriptor(shared: dict) -> dict:
             'keyPublic': public, 'fingerprint': fingerprint, 'sessionDigest': session}
 
 
+def make_shared_verifier_descriptor(shared: dict) -> dict:
+    """Build the minimum verifier descriptor; publish only to verifier-config ACL."""
+    coordinator = make_coordinator_descriptor(shared)
+    verifier = shared.get('verifier_client_sid')
+    desktop = shared.get('approval_client_sid')
+    if (not isinstance(verifier, str) or not _SID.fullmatch(verifier)
+            or not isinstance(desktop, str) or not _SID.fullmatch(desktop)
+            or len({verifier, desktop, coordinator['service_sid'], str(shared.get('acceptor_client_sid') or '')}) != 4):
+        raise ValueError('shared verifier descriptor source is invalid')
+    return {
+        'pipeName': coordinator['coordinator_pipe'],
+        'coordinatorSid': coordinator['service_sid'],
+        'verifierSid': verifier,
+        'deploymentId': coordinator['deployment_id'],
+        'ledgerId': shared['ledger_instance_id'],
+    }
+
+
 def make_dsh_client_config(shared: dict, endpoint: dict, credential: dict, *, root: Path, port: int) -> dict:
     """Build a new guarded DSH config; caller must protect and install it explicitly."""
     root = Path(root)
@@ -1331,6 +1357,7 @@ def make_shared_publication(assembled: dict, *, root: Path, dsh_port: int, dsh_c
                                                                    targets['opencode'], root=root),
               'opencode-connection.json': credentials['opencode']}
     return {'private': private, 'public': public, 'signer': {'connection.json': assembled['signer_descriptor']},
+            **({'verifier': {'connection.json': assembled['verifier_descriptor']}} if 'verifier_descriptor' in assembled else {}),
             'plugins': make_kimi_plugin_manifests(shared, root=root)}
 
 
@@ -1420,7 +1447,8 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
     profile = _SHARED_ROOT_RE.fullmatch(root.name)
     fields = {'targets_file', 'targets_sha256', 'service_sid', 'signer_sid', 'desktop_sid', 'desktop_session',
               'codex_public_key', 'manual_public_keys', 'pilot_base', 'dsh_port', 'dsh_cert_sha256'}
-    if (not isinstance(request, dict) or set(request) not in (fields, fields | {'headless_cli'})
+    optional_fields = {'headless_cli', 'verifier_sid'}
+    if (not isinstance(request, dict) or not (fields <= set(request) <= fields | optional_fields)
             or not root.is_absolute()
             or root.parent.resolve() != _PROGRAM_DATA.resolve()
             or not profile
@@ -1438,10 +1466,12 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
     targets = _strict_phase_json(raw)
     if shared_targets_digest(targets) != request['targets_sha256']:
         raise ValueError('protected preflight target digest changed')
+    verifier_sid = str(request.get('verifier_sid') or '')
     assembled = assemble_preflight_targets(targets, test_root=root, service_sid=request['service_sid'],
         signer_sid=request['signer_sid'], desktop_sid=request['desktop_sid'],
         desktop_session=request['desktop_session'], codex_public_key=request['codex_public_key'],
-        manual_public_keys=request['manual_public_keys'], pilot_base=request['pilot_base'])
+        manual_public_keys=request['manual_public_keys'], pilot_base=request['pilot_base'],
+        verifier_sid=verifier_sid)
     _validate_shared_targets(assembled['shared'], targets)
     publication = make_shared_publication(assembled, root=root, dsh_port=request['dsh_port'],
                                           dsh_cert_sha256=request['dsh_cert_sha256'])
@@ -1450,6 +1480,9 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
     readers = {'private': (request['service_sid'], ()),
                'public': (request['service_sid'], (request['desktop_sid'],)),
                'signer': (request['signer_sid'], ())}
+    if verifier_sid:
+        roots['verifier'] = root / 'verifier-config'
+        readers['verifier'] = (verifier_sid, ())
     if 'headless_cli' in request:
         from trisession.headless_coordinator import ALL_ROLES, HEX, ROLES
 

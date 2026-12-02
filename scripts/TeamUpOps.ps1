@@ -718,6 +718,23 @@ function Get-TeamUpStatusCard {
             }
         }
     }
+    if ($null -ne $ServiceStatesOverride -and $ServiceStatesOverride.ContainsKey('TeamUpVerifier')) {
+        $vst = [string]$ServiceStatesOverride['TeamUpVerifier']
+        $svcStates['TeamUpVerifier'] = $vst
+        if ($vst -ne 'Missing') {
+            $anyPresent = $true
+            if ($vst -ne 'Running') { $allRunning = $false }
+        }
+    } else {
+        $vsvc = Get-Service -Name 'TeamUpVerifier' -ErrorAction SilentlyContinue
+        if ($null -ne $vsvc) {
+            $anyPresent = $true
+            $svcStates['TeamUpVerifier'] = [string]$vsvc.Status
+            if ($vsvc.Status -ne 'Running') { $allRunning = $false }
+        } else {
+            $svcStates['TeamUpVerifier'] = 'Missing'
+        }
+    }
     $observed = @(if ($null -ne $Processes) {
         $Processes
     } elseif ($DeploymentRoot) {

@@ -1095,6 +1095,18 @@ class App:
                 raise DomainError("approval_identity_denied", "确认用户必须与实际协调器账号隔离",
                                   exit_code=EXIT_BLOCKED)
             allowed_sids.add(dep["approval_client_sid"])
+        if dep.get("verifier_client_sid"):
+            from .verifier_runner import validate_distinct_verifier_sid
+
+            actual_service = get_current_windows_token_identity()
+            if not actual_service.user_sid:
+                raise DomainError("verifier_identity_denied", "独立核验账号缺少受控服务端 SID 上下文",
+                                  exit_code=EXIT_BLOCKED)
+            verifier_sid = validate_distinct_verifier_sid(dep, actual_service.user_sid)
+            if not verifier_sid:
+                raise DomainError("verifier_identity_denied", "verifier_client_sid 格式无效",
+                                  exit_code=EXIT_BLOCKED)
+            allowed_sids.add(verifier_sid)
         allowed_sids = sorted(allowed_sids)
         if self.args.source == "real":
             try:

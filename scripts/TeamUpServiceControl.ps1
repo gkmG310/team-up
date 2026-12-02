@@ -11,10 +11,18 @@ if ((Split-Path -Parent $full) -cne $common -or
     throw 'Installed Team up production root is required.'
 }
 $units = @(
-    @{ Name='TeamUpCoordinator'; Package='package'; Worker='coordinator'; Account='teamup_coord' },
-    @{ Name='TeamUpSigner'; Package='signer-package'; Worker='signer'; Account='teamup_signer' }
+    @{ Name='TeamUpCoordinator'; Package='package'; Worker='coordinator'; Account='teamup_coord'; Optional=$false },
+    @{ Name='TeamUpSigner'; Package='signer-package'; Worker='signer'; Account='teamup_signer'; Optional=$false },
+    @{ Name='TeamUpVerifier'; Package='verifier-package'; Worker='verifier'; Account='teamup_verifier'; Optional=$true }
 )
+$activeUnits = @()
 foreach ($unit in $units) {
+    $svcObj = Get-Service -Name $unit.Name -ErrorAction SilentlyContinue
+    if ($null -eq $svcObj) {
+        if ($unit.Optional) { continue }
+        throw ('Missing required SCM service: ' + $unit.Name)
+    }
+    $activeUnits += $unit
     $packagePath = Join-Path $full $unit.Package
     $image = '"' + (Join-Path $packagePath 'runtime\python.exe') + '" -I -S -B "' +
         (Join-Path $packagePath 'scripts\shared_service.py') + '" ' + $unit.Worker + ' --root "' + $full + '"'
@@ -24,6 +32,7 @@ foreach ($unit in $units) {
         throw ('Unexpected SCM configuration for ' + $unit.Name)
     }
 }
+$units = $activeUnits
 $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
 function Set-TeamUpState([string]$Verb, [string]$Name, [ServiceProcess.ServiceControllerStatus]$State) {
     $instance = Get-Service -Name $Name
@@ -193,7 +202,7 @@ if ($Action -eq 'Board') {
             }
         }
     } catch { $failures += $_.Exception.Message }
-    foreach ($name in @('TeamUpSigner','TeamUpCoordinator')) {
+    foreach ($name in @($units | Sort-Object { if ($_.Worker -eq 'coordinator') { 1 } else { 0 } } | ForEach-Object { $_.Name })) {
         try {
             Set-TeamUpState 'stop' $name 'Stopped'
             Confirm-TeamUpStopped $name
@@ -205,4 +214,4 @@ if ($Action -eq 'Board') {
         if ((Get-Service -Name $unit.Name).Status -eq 'Stopped') { Confirm-TeamUpStopped $unit.Name }
     }
 }
-Get-Service -Name 'TeamUpCoordinator','TeamUpSigner' | Select-Object Name,Status
+Get-Service -Name @($units | ForEach-Object { $_.Name }) | Select-Object Name,Status

@@ -1,0 +1,60 @@
+"""Isolated low-privilege TeamUpVerifier worker entrypoint for declarative native verify_hooks."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+from trisession import verifier_runner
+from trisession.admin_auth import call_named_pipe, verify_protected_path
+
+
+def _load_verifier_descriptor(config_dir: Path) -> dict[str, Any]:
+    path = config_dir / "connection.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing verifier descriptor: {path}")
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict) or not data.get("pipeName") or not data.get("verifierSid"):
+        raise ValueError("Invalid verifier descriptor")
+    if not verify_protected_path(path, service_sid=str(data["verifierSid"]), private=True, exact_trust=True):
+        raise PermissionError("Verifier descriptor ACL is untrusted")
+    return data
+
+
+def serve_verifier(config_dir: Path, *, poll_interval: float = 0.5, once: bool = False) -> int:
+    desc = _load_verifier_descriptor(config_dir)
+    pipe_name = str(desc["pipeName"])
+    worker_id = f"TeamUpVerifier-{desc.get('deploymentId', '')}"
+
+    def rpc(payload: dict[str, Any]) -> dict[str, Any]:
+        return call_named_pipe(pipe_name, payload, timeout_sec=10.0)
+
+    while True:
+        try:
+            res = verifier_runner.run_once(rpc, worker_id=worker_id)
+        except Exception as exc:  # noqa: BLE001
+            if once:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+                return 1
+            res = None
+        if once:
+            print(json.dumps({"ok": True, "processed": bool(res)}, ensure_ascii=False))
+            return 0
+        if res is None:
+            time.sleep(max(0.1, float(poll_interval)))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="TeamUpVerifier low-privilege verify_hooks worker")
+    parser.add_argument("--config-dir", required=True)
+    parser.add_argument("--poll-interval", type=float, default=0.5)
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args(argv)
+    return serve_verifier(Path(args.config_dir), poll_interval=args.poll_interval, once=args.once)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
