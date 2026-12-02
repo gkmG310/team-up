@@ -7443,7 +7443,18 @@ class Service:
                                       "冻结基线要求声明式检查，当前原生轨道缺少独立低权限验证凭证，已拒绝交回",
                                       exit_code=EXIT_BLOCKED)
             if acl:
-                acl.seal(root, require_no_write_handles=True)
+                if (
+                    self.source == "real"
+                    and attempt.get("target_workspace_dev") is not None
+                    and attempt.get("target_workspace_ino") is not None
+                ):
+                    _, _, frozen_root = self._manual_worktree_acl(attempt)
+                    acl.seal(root, require_no_write_handles=True, expected_root=frozen_root)
+                    acl.verify(root, writable=False, expected_root=frozen_root)
+                else:
+                    acl.seal(root, require_no_write_handles=True)
+                    if self.source == "real" and hasattr(acl, "verify"):
+                        acl.verify(root, writable=False)
             broker_receipt, paths_sha = "", ""
             if meta.get("execution_origin") == "headless_cli":
                 from .headless_coordinator import pin_material
@@ -7847,7 +7858,7 @@ class Service:
                                       f"事务提交前检测到未确认停写写锁（{', '.join(locks_tx[:3])}），禁止派工",
                                       exit_code=EXIT_BLOCKED)
 
-            if local_summary and role != 'codex':
+            if local_summary:
                 # Only the coordinator writes the summary. No desktop delivery or worker claim exists.
                 from . import shared_pilot_steps
                 attempt_row.update(state='delivered', write_state='not_delivered',
@@ -9384,7 +9395,16 @@ class Service:
                    "content_sha256": content_sha,
                    "run_no": str(run_no), "handback_id": rid, "source": self.source,
                    "created_at": utcnow()}
-        attempt.update(state="handed_back", detail=f"交回：{handback_state}", updated_at=utcnow())
+        attempt_updates: dict[str, Any] = {
+            "state": "handed_back",
+            "detail": f"交回：{handback_state}",
+            "updated_at": utcnow(),
+        }
+        if attempt.get("detail") == "coordinator_aggregate":
+            attempt_updates["write_state"] = "not_delivered"
+        elif pinned_meta is not None and self.source == "real":
+            attempt_updates["write_state"] = "stopped"
+        attempt.update(attempt_updates)
         if "worktree" in refs_payload:
             attempt["worktree_json"] = canonical(refs_payload["worktree"])
         branch_row = self._branch_put(task_id, role, status="handed_back",
@@ -9960,6 +9980,142 @@ class Service:
         self._record("task.accepted", rows={"tasks": event_row}, task_id=task_id, actor=actor or self.control_role,
                      extra_tx=_accept_tx_guard, after_event=event_link)
         return {"ok": True, "applied": True, "task": row}
+
+    def _closeout_accepted_legacy_write_locks(
+        self,
+        *,
+        deployment: dict[str, Any] | None = None,
+    ) -> int:
+        """Fail-closed closeout for already-accepted real attempts with verified sealed worktrees or summaries."""
+        if self.source != "real":
+            return 0
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                "SELECT a.task_id, a.role, a.attempt_no "
+                "FROM attempts a "
+                "JOIN tasks t ON t.task_id = a.task_id "
+                "WHERE t.source = 'real' AND t.status = 'accepted' AND t.acceptance_state = 'accepted' "
+                "AND a.state = 'handed_back' AND a.write_state = 'writing' "
+                "ORDER BY a.task_id ASC, a.role ASC, CAST(a.attempt_no AS INTEGER) ASC"
+            ).fetchall()
+        if not rows:
+            return 0
+        closed = 0
+        for row_item in rows:
+            task_id = str(row_item["task_id"])
+            role = str(row_item["role"])
+            attempt_no = int(row_item["attempt_no"])
+            attempt = self.attempt(task_id, role, attempt_no)
+            if not attempt or attempt.get("state") != "handed_back" or attempt.get("write_state") != "writing":
+                continue
+            receipt = self._latest_receipt(task_id, role, "handback", "accepted")
+            if not receipt or str(receipt.get("attempt_no")) != str(attempt_no):
+                continue
+            if attempt.get("worktree_json"):
+                try:
+                    self._assert_pinned_worktree(attempt, receipt)
+                    root, acl, frozen = self._manual_worktree_acl(attempt)
+                    acl.verify(root, writable=False, expected_root=frozen)
+                    acl._check_no_writers(root, expected_root=frozen)
+                except (DomainError, OSError, ValueError, TypeError):
+                    continue
+                updated_attempt = dict(attempt, write_state="stopped", updated_at=utcnow())
+
+                def _guard_wt(conn: sqlite3.Connection, _tid=task_id, _r=role, _no=str(attempt_no)) -> None:
+                    row_tx = conn.execute(
+                        "SELECT a.state, a.write_state, t.status, t.acceptance_state "
+                        "FROM attempts a JOIN tasks t ON t.task_id = a.task_id "
+                        "WHERE a.task_id=? AND a.role=? AND a.attempt_no=?",
+                        (_tid, _r, _no),
+                    ).fetchone()
+                    if (
+                        not row_tx
+                        or row_tx[0] != "handed_back"
+                        or row_tx[1] != "writing"
+                        or row_tx[2] != "accepted"
+                        or row_tx[3] != "accepted"
+                    ):
+                        raise DomainError("closeout_stale", "写锁收尾前任务或尝试状态已变化", exit_code=EXIT_BLOCKED)
+
+                self._record(
+                    "attempt.worktree_write_closed",
+                    rows={"attempts": updated_attempt},
+                    task_id=task_id,
+                    role=role,
+                    actor=self.control_role,
+                    check_controller=False,
+                    consume_proof=False,
+                    check_op_guard=False,
+                    extra_tx=_guard_wt,
+                )
+                closed += 1
+                continue
+
+            if not deployment:
+                continue
+            try:
+                summary_dir = self._shared_codex_summary_root(deployment)
+                self._assert_frozen_workspace_identity(attempt, str(summary_dir))
+                lead = self._committed_lead(task_id)
+                if role != lead:
+                    continue
+                artifacts = json.loads(receipt.get("artifacts_json") or "[]")
+                if not isinstance(artifacts, list) or len(artifacts) != 1 or not isinstance(artifacts[0], dict):
+                    continue
+                art_path = Path(str(artifacts[0].get("path") or ""))
+                art_sha = str(artifacts[0].get("sha256") or "")
+                if not art_path.is_file() or art_path.parent.resolve() != summary_dir.resolve():
+                    continue
+                actual_sha, err = safe_file_digest(art_path)
+                if err or not hmac.compare_digest(actual_sha or "", art_sha):
+                    continue
+                payload_obj = json.loads(art_path.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(payload_obj, dict)
+                    or payload_obj.get("origin") != f"coordinator_aggregate_not_{lead}_session"
+                ):
+                    continue
+                with self.store.connect() as conn:
+                    step_ok = conn.execute(
+                        "SELECT 1 FROM shared_pilot_steps WHERE task_id=? AND action='codex_handback' "
+                        "AND state='committed' LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                if not step_ok:
+                    continue
+            except (DomainError, OSError, ValueError, TypeError, sqlite3.Error):
+                continue
+            updated_attempt = dict(attempt, write_state="not_delivered", updated_at=utcnow())
+
+            def _guard_sum(conn: sqlite3.Connection, _tid=task_id, _r=role, _no=str(attempt_no)) -> None:
+                row_tx = conn.execute(
+                    "SELECT a.state, a.write_state, t.status, t.acceptance_state "
+                    "FROM attempts a JOIN tasks t ON t.task_id = a.task_id "
+                    "WHERE a.task_id=? AND a.role=? AND a.attempt_no=?",
+                    (_tid, _r, _no),
+                ).fetchone()
+                if (
+                    not row_tx
+                    or row_tx[0] != "handed_back"
+                    or row_tx[1] != "writing"
+                    or row_tx[2] != "accepted"
+                    or row_tx[3] != "accepted"
+                ):
+                    raise DomainError("closeout_stale", "汇总收尾前状态已变化", exit_code=EXIT_BLOCKED)
+
+            self._record(
+                "attempt.summary_write_closed",
+                rows={"attempts": updated_attempt},
+                task_id=task_id,
+                role=role,
+                actor=self.control_role,
+                check_controller=False,
+                consume_proof=False,
+                check_op_guard=False,
+                extra_tx=_guard_sum,
+            )
+            closed += 1
+        return closed
 
     # ---- 消息 ----
     def _message_receipt(self, *, message: dict[str, Any], result: dict[str, Any],

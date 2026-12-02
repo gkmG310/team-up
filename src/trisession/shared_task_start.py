@@ -862,6 +862,7 @@ def advance(service, deployment):
                     recover_role = role
                     retry_epoch = f"r{existing + 1}"
         if not current:
+            service._closeout_accepted_legacy_write_locks(deployment=deployment)
             _promote(service, deployment, session)
             return
         if recover_role:
