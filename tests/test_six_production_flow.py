@@ -33,6 +33,9 @@ class SixProductionFlowTests(unittest.TestCase):
     def test_codex_worker_from_draft_to_isolated_git_commit_and_independent_p256_acceptance(self):
         self.run_flow(("codex",), headless=True)
 
+    def test_dsh_and_opencode_workers_from_cold_bindings_to_independent_acceptance(self):
+        self.run_flow(("dsh", "opencode"), headless=True)
+
     def test_codex_only_draft_requires_enrolled_worker_and_eligible_policy(self):
         from trisession.core import DomainError
 
@@ -66,13 +69,14 @@ class SixProductionFlowTests(unittest.TestCase):
         summary = parent / "codex-summary"
         summary.mkdir()
         codex_worker = headless and "codex" in executors
+        broker_worktrees = headless and all(role in ("codex", "dsh", "opencode") for role in executors)
         roles = tuple(dict.fromkeys(("codex", *executors)))
         fixture.draft["plan"] = {role: fixture.draft["plan"][role] for role in roles}
         if live is not None:
             fixture.draft.update(live.draft)
         manual = {"kimiwork", "kimicode", "antigravity"}
         public = "ab" * 64
-        if codex_worker:
+        if broker_worktrees:
             from trisession.intent_signing import EphemeralReceiptSigner
             signing_key = self.enterContext(EphemeralReceiptSigner())
             public = signing_key.public_key_hex
@@ -85,7 +89,7 @@ class SixProductionFlowTests(unittest.TestCase):
         dep = fixture.deployment
         dep.update(production_mode=True, state_root=str(parent), service_sid="fixture-coordinator",
                    acceptor_client_sid=signer_sid, attempt_worktree={"pilot_base": live.base if live else "0" * 40})
-        if codex_worker:
+        if broker_worktrees:
             def git(*args):
                 return subprocess.run(["git", *map(str, args)], check=True, capture_output=True,
                                       text=True, cwd=parent).stdout.strip()
@@ -118,6 +122,9 @@ class SixProductionFlowTests(unittest.TestCase):
         svc._opencode_pilot = {
             "host_version": "fixture", "session_sha256": hashlib.sha256(b"fixture-opencode").hexdigest(),
         }
+        if broker_worktrees:
+            dep["opencode_pilot"] = svc._opencode_pilot
+            dep["dsh_session_sha256"] = hashlib.sha256(b"fixture-dsh").hexdigest()
         for role in manual:
             runtime = Mock()
             runtime.matches_attempt.side_effect = lambda _server, _binding, attempt, tool: (
@@ -152,8 +159,10 @@ class SixProductionFlowTests(unittest.TestCase):
                 workspace.mkdir()
                 db.execute("INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
                            "transport,verified,verified_at,revoked_at,generation) VALUES (?,?,?,?,'fixture',?,"
-                           "'fixture','mcp-claim','1',?,'','1')",
-                           (role, role, role + "-desktop", "fixture-" + role, str(workspace), utcnow()))
+                           "?,'mcp-claim',?,?,'','1')",
+                           (role, role, role + "-desktop", "fixture-" + role, str(workspace),
+                            "0.2.2-rc.5" if broker_worktrees and role == "dsh" else "fixture",
+                            "0" if broker_worktrees else "1", "" if broker_worktrees else utcnow()))
         self.assertEqual(fixture.propose().get("state"), "pending")
         self.assertEqual(svc.store.rows("tasks"), [])
         start_card = fixture.card()
@@ -169,7 +178,7 @@ class SixProductionFlowTests(unittest.TestCase):
 
         # Simulated host delivery sets only the frozen attempt and workspace.
         for role in roles:
-            if role == "codex" and codex_worker:
+            if broker_worktrees:
                 continue  # The real production scheduler must reserve the first isolated attempt.
             binding = svc.binding(role)
             workspace = summary if role == "codex" else workspaces[role]
@@ -212,7 +221,7 @@ class SixProductionFlowTests(unittest.TestCase):
                 (config / "mcp" / f"{role}.json").write_text(json.dumps({
                     "endpointId": role, "hostType": role, "sessionKey": role, "sessionId": binding["session_id"],
                     "host": binding["host"], "account": binding["account"], "workspace": binding["workspace"],
-                    "roots": [str(attempts_dir) if codex_worker else binding["workspace"]],
+                    "roots": [str(attempts_dir) if broker_worktrees else binding["workspace"]],
                     "allowedClientSids": [fixture.sid], "proofDb": str(proof),
                 }), encoding="utf-8")
                 server = servers[role] = ToolServer(
@@ -224,7 +233,7 @@ class SixProductionFlowTests(unittest.TestCase):
                 credential = credentials[role] = {
                     "connection_id": "fixture-" + role, "connection_proof": digest("credential-" + role),
                 }
-                if role != "codex":
+                if not broker_worktrees:
                     register_connection(server, connection_id=credential["connection_id"],
                                         credential_sha=hashlib.sha256(credential["connection_proof"].encode()).hexdigest())
 
@@ -264,15 +273,15 @@ class SixProductionFlowTests(unittest.TestCase):
                 return result["structuredContent"]
 
             with ExitStack() as mocks:
-                if codex_worker:
+                if broker_worktrees:
                     mocks.enter_context(patch("trisession.admin_auth.verify_medium_dsh_layout", return_value=True))
                 else:
                     mocks.enter_context(patch.object(svc, "_load_coordinator_mcp_tool",
                         side_effect=lambda _op, request, *_a, **_kw: (servers[request["endpoint_id"]], {}, {}, {})))
                 mocks.enter_context(patch("trisession.admin_auth.verify_protected_path", return_value=True))
-                if not codex_worker:
+                if not broker_worktrees:
                     mocks.enter_context(patch("trisession.admin_auth._verify_p256_signature", return_value=True))
-                if codex_worker:
+                if broker_worktrees:
                     mocks.enter_context(patch.object(svc, "_worktree_policy", return_value=(policy, acl)))
                 elif live is not None:
                     mocks.enter_context(patch.object(svc, "_worktree_policy", return_value=(live.policy, live.acl)))
@@ -300,13 +309,15 @@ class SixProductionFlowTests(unittest.TestCase):
                                 "step_id": "summary-instead-of-worker", "payload": {"attempt_no": 1},
                             }, dep)
                             self.assertEqual(bypass.get("code"), "task_preauthorization_required")
+                        if broker_worktrees:
                             heartbeat = broker("headless_take", runId=run_id)
                             self.assertTrue(heartbeat.get("ok"), heartbeat)
                             self.assertIsNone(heartbeat.get("run"))
-                            self.assertEqual(svc.binding("codex")["transport"], "self")
-                            self.assertEqual(svc.binding("codex")["generation"], "1")
-                            self.assertEqual(svc.binding("codex")["verified"], "1")
-                            start.advance(svc, dep)
+                            self.assertEqual(svc.binding(role)["transport"], "self" if codex_worker else "mcp-claim")
+                            self.assertEqual(svc.binding(role)["generation"], "1")
+                            self.assertEqual(svc.binding(role)["verified"], "1")
+                            for _ in range(3):
+                                start.advance(svc, dep)
                             attempt = svc.attempt(task, role, 1)
                             self.assertTrue(attempt, svc.store.rows("shared_pilot_steps", task_id=task))
                             self.assertEqual(attempt["state"], "manual_awaiting_claim",
@@ -316,6 +327,20 @@ class SixProductionFlowTests(unittest.TestCase):
                             self.assertRegex(workspace.name, "^[0-9a-f]{32}$")
                             self.assertEqual(git("-C", workspace, "rev-parse", "HEAD"), base)
                             artifact = workspace / "artifact.txt"
+                            if role != "codex":
+                                from trisession.core import DomainError
+
+                                cred = credentials[role]
+                                register_connection(servers[role], connection_id=cred["connection_id"],
+                                                    credential_sha=hashlib.sha256(cred["connection_proof"].encode()).hexdigest())
+                                for evidence, code in (("headless_job", "headless_proof_required"),
+                                                       ("host_completed", "approval_dispatch_required")):
+                                    with self.assertRaises(DomainError) as denied:
+                                        svc._approval_queue.request(
+                                            servers[role], tool="trisession_claim_task", args={"taskId": task},
+                                            call_id="untrusted-transport", hook_evidence=evidence, **credentials[role],
+                                        )
+                                    self.assertEqual(denied.exception.code, code)
                         take = broker("headless_take", runId=run_id)
                         self.assertTrue(take.get("run"), take)
                         run_id = take["run"]["id"]
@@ -331,7 +356,7 @@ class SixProductionFlowTests(unittest.TestCase):
                         self.assertEqual(broker("headless_finish", runId=run_id,
                                                result={**readback, "hostCompletion": "verified"})["code"],
                                          "headless_result_unverified")
-                        if codex_worker:
+                        if broker_worktrees:
                             artifact.write_text("isolated worker edit", encoding="utf-8")
                             finish = broker("headless_finish", runId=run_id, result=readback)
                         elif live is not None:
@@ -369,7 +394,7 @@ class SixProductionFlowTests(unittest.TestCase):
                     start.advance(svc, dep)
                 self.assertEqual({branch["review_state"] for branch in svc.store.rows("branches", task_id=task)},
                                  {"accepted"})
-                if live is None and not codex_worker:
+                if live is None and not broker_worktrees:
                     self.assertEqual(acl.seal.call_count, len(executors) * (2 if headless else 1))
 
                 intent_request = {"op": "accept_intent", "args": {"task_id": task}}
@@ -392,7 +417,7 @@ class SixProductionFlowTests(unittest.TestCase):
                 self.assertEqual(fixture.decide(final).get("state"), "approved")
                 intent = svc.handle_coordinator_pipe_request(intent_request, signer)
                 import base64
-                signature = signing_key.sign(base64.b64decode(intent["canonical_b64"])) if codex_worker else "a" * 128
+                signature = signing_key.sign(base64.b64decode(intent["canonical_b64"])) if broker_worktrees else "a" * 128
                 grant = {**intent["statement"], "signature": signature}
                 request = {"op": "accept_task", "args": {"task_id": task, "actor": "codex", "acceptor_grant": grant}}
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, fixture.high)["ok"])

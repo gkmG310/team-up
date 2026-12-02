@@ -407,6 +407,54 @@ class LeadRouterTests(unittest.TestCase):
             self.assertEqual(files_sec["items"], [sub["proposalPath"]])
             self.assertIn(sub["proposalPath"], sub["deliverable"])
 
+    def test_pinned_discussion_cli_timeout_falls_back_before_http_deadline(self) -> None:
+        deadline = 125.0
+        clock = [100.0]
+        timeouts: list[float] = []
+
+        def run_pinned_cli(*_args, timeout, **_kwargs):
+            timeouts.append(timeout)
+            clock[0] += timeout + 5.0  # Allow the full Job Object cleanup period.
+            return HeadlessProcessResult("timeout", 1, b"", b"")
+
+        def run_posix_cli(*_args, timeout, **_kwargs):
+            run_pinned_cli(timeout=timeout)
+            raise subprocess.TimeoutExpired("agy", timeout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "agy.exe"
+            cli.write_bytes(b"pinned discussion CLI fixture")
+            pin = {"path": str(cli), "sha256": hashlib.sha256(cli.read_bytes()).hexdigest()}
+            with (
+                patch("trisession.lead_router.time.monotonic", side_effect=lambda: clock[0]),
+                patch("trisession.headless_job.run_headless_process", side_effect=run_pinned_cli),
+                patch("trisession.lead_router.subprocess.run", side_effect=run_posix_cli),
+            ):
+                res = discuss_with_lead(
+                    [{"role": "user", "content": "只讨论方案，不要派工"}],
+                    enable_local_cli=True,
+                    cli_pins={"antigravity": pin},
+                    require_pin=True,
+                    deadline=deadline,
+                )
+                self.assertLess(clock[0], deadline)
+                clock[0] = deadline
+                with self.assertRaisesRegex(TimeoutError, "lead_timeout"):
+                    discuss_with_lead(
+                        [{"role": "user", "content": "只讨论方案，不要派工"}],
+                        enable_local_cli=True, cli_pins={"antigravity": pin}, require_pin=True,
+                        deadline=deadline,
+                    )
+
+        self.assertEqual(timeouts, [19.0])
+        self.assertEqual(res["source"], "rules_fallback")
+        self.assertIn("antigravity_cli_timeout", " ".join(res["warnings"]))
+        self.assertTrue(res["discussionState"]["dispatchLocked"])
+        self.assertFalse(res["readyToDispatch"])
+        self.assertFalse(res["bakeoffSuggested"])
+        self.assertIsNone(res["dispatchDraft"])
+        self.assertIsNone(res["bakeoffDraft"])
+
     def test_discuss_with_lead_fallback_chain_and_modes(self) -> None:
         with self.assertRaises(ValueError):
             discuss_with_lead([])

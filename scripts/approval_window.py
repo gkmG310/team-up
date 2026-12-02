@@ -19,8 +19,8 @@ INSTALL_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALL_ROOT / "src"))
 from trisession import cc_switch_engine, ops_engine, policy_bridge  # noqa: E402
 from trisession.admin_auth import (  # noqa: E402
-    call_admin_pipe, detach_console, get_current_windows_token_identity, load_coordinator_client,
-    verify_protected_path,
+    BUILTIN_ADMINS_SID, OWNER_SECURITY_INFORMATION, SE_FILE_OBJECT, call_admin_pipe, detach_console,
+    get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
 )
 
 
@@ -101,7 +101,7 @@ def main() -> int:
             return 2
     reg_path = args.registration_path
     if (reg_path is None and args.same_desktop_high
-            and os.name == "nt" and verify_protected_path(args.config_dir, exact_trust=True)):
+            and os.name == "nt" and verify_protected_path(args.config_dir)):
         reg_path = args.config_dir / "approval-window.json"
     dep_id = str(descriptor.get("deployment_id") or "")
     cc_dir = args.cc_switch_dir
@@ -239,7 +239,7 @@ def write_window_registration(
     target = Path(path if path is not None else registration.get("registration_path", ""))
     if not str(target).strip():
         raise ValueError("registration_path required")
-    if require_protected and not verify_protected_path(target.parent, exact_trust=True):
+    if require_protected and not verify_protected_path(target.parent):
         raise PermissionError("unprotected registration directory")
     normalized = build_window_registration(
         pid=registration.get("pid"),
@@ -251,12 +251,48 @@ def write_window_registration(
         protected=registration.get("protected") is True,
     )
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    tmp_path.write_text(json.dumps(normalized, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_path, target)
-    if require_protected and not verify_protected_path(target, exact_trust=True):
-        raise PermissionError("unprotected registration file")
+    tmp_path = None
+    try:
+        # Keep the public directory's inherited read-only ACL. The process
+        # token's default file owner need not be the Administrators group.
+        with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, prefix=f".{target.name}.",
+                                         suffix=".tmp", encoding="utf-8", delete=False) as stream:
+            tmp_path = Path(stream.name)
+            json.dump(normalized, stream, ensure_ascii=False, indent=2)
+        if require_protected:
+            _set_registration_owner(tmp_path)
+            if not verify_protected_path(tmp_path):
+                raise PermissionError("unprotected registration file")
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
     return target
+
+
+def _set_registration_owner(path: Path) -> None:
+    """Anchor the newly created publication to the built-in Administrators group."""
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    convert_sid = advapi.ConvertStringSidToSidW
+    convert_sid.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    convert_sid.restype = wintypes.BOOL
+    set_security = advapi.SetNamedSecurityInfoW
+    set_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                             *([ctypes.c_void_p] * 4)]
+    set_security.restype = wintypes.DWORD
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+
+    owner = ctypes.c_void_p()
+    if not convert_sid(BUILTIN_ADMINS_SID, ctypes.byref(owner)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        result = set_security(str(path), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, owner, None, None, None)
+        if result:
+            raise ctypes.WinError(result)
+    finally:
+        kernel.LocalFree(owner)
 
 
 def clear_window_registration(path: str | Path | None) -> None:
@@ -1375,6 +1411,7 @@ def run_window(
     app.bind("<<TeamUpFocus>>", _handle_focus_event, add="+")
     entries.focus_set()
     app.update_idletasks()
+    published_registration = None
     if registration_path is not None and os.name == "nt":
         try:
             reg = build_window_registration(
@@ -1382,7 +1419,7 @@ def run_window(
                 title=policy_bridge.WINDOW_TITLE,
                 registration_path=registration_path,
             )
-            write_window_registration(
+            published_registration = write_window_registration(
                 reg,
                 registration_path,
                 require_protected=require_protected_registration,
@@ -1395,7 +1432,7 @@ def run_window(
     try:
         app.mainloop()
     finally:
-        clear_window_registration(registration_path)
+        clear_window_registration(published_registration)
     return 0
 
 

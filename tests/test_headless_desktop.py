@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from scripts import headless_desktop as desktop
@@ -19,6 +20,96 @@ from trisession.core import DomainError
 
 
 class HeadlessDesktopTests(unittest.TestCase):
+    def test_registered_manual_cli_cold_start_verifies_before_business_access(self):
+        from tests.test_shared_task_start import SharedTaskStartTests
+        from trisession.core import digest
+        from trisession.kimiwork_coordinator import KimiWorkCoordinator
+
+        fixture = SharedTaskStartTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        service = fixture.service
+        config = service.root / "private"
+        (config / "mcp").mkdir(parents=True)
+        service.adapters.config_dir = config
+        service._coordinator_service = True
+        service._service_token = fixture.medium
+        deployment = fixture.deployment
+        deployment.update(production_mode=True, service_sid="fixture-coordinator",
+                          protected_config_root_raw=str(config), allowed_mcp_client_sids=[fixture.sid])
+        issuer = deployment["trusted_issuers"]["shared-setup"]
+        issuer["fingerprint_sha256"] = hashlib.sha256(issuer["key_material"].encode()).hexdigest()
+        runner_proof = digest("isolated runner fixture")
+        service._headless_runner_credential_sha = hashlib.sha256(runner_proof.encode()).hexdigest()
+        service._headless_runner_roles = coordinator.ROLES
+        service._headless_runner_live = {}
+
+        for role in coordinator.ROLES:
+            with self.subTest(role=role):
+                workspace = service.root / role
+                workspace.mkdir()
+                session = "fixture-" + role
+                host = "kimi-code-desktop" if role == "kimicode" else "antigravity-desktop"
+                settings = {"host_version": "fixture",
+                            "session_sha256": hashlib.sha256(session.encode()).hexdigest()}
+                deployment[role + "_manual"] = settings
+                runtime = object.__new__(KimiWorkCoordinator)
+                runtime.service = service
+                runtime.shared_ledger = True
+                runtime.endpoint_id = role
+                runtime.config = settings
+                service._manual_runtimes[role] = runtime
+                proof = service.root / f"proof-{role}.sqlite3"
+                proof.touch()
+                endpoint = {"endpointId": role, "hostType": role, "sessionKey": role, "sessionId": session,
+                            "host": host, "account": "fixture", "workspace": str(workspace),
+                            "roots": [str(workspace)], "allowedClientSids": [fixture.sid], "proofDb": str(proof)}
+                endpoint_path = config / "mcp" / f"{role}.json"
+                endpoint_path.write_text(json.dumps(endpoint), encoding="utf-8")
+                with service.store.connect() as db:
+                    db.execute("INSERT INTO bindings(role,harness,host,session_id,account,workspace,"
+                               "host_version,transport,verified,revoked_at,generation) "
+                               "VALUES (?,?,?,?,'fixture',?,'fixture','mcp-claim','0','','1')",
+                               (role, role, host, session, str(workspace)))
+                request = {"op": "headless_take", "role": role, "runnerProof": runner_proof,
+                           "runId": digest(role)}
+                with (patch("trisession.admin_auth.verify_medium_dsh_layout", return_value=True),
+                      patch("trisession.admin_auth.verify_protected_path", return_value=True)):
+                    for setup in (False, True):
+                        with self.assertRaises(DomainError) as raised:
+                            runtime.server(fixture.medium, setup=setup)
+                        self.assertEqual(raised.exception.code, "mcp_binding_unverified")
+                    self.assertFalse(service.handle_coordinator_pipe_request(request, fixture.high)["ok"])
+                    self.assertFalse(service.handle_coordinator_pipe_request(
+                        request, replace(fixture.medium, session_id=6))["ok"])
+                    self.assertEqual(service.handle_coordinator_pipe_request(
+                        dict(request, runnerProof="0" * 64), fixture.medium)["code"], "headless_runner_denied")
+                    endpoint_path.write_text(json.dumps(dict(endpoint, account="other")), encoding="utf-8")
+                    self.assertEqual(service.handle_coordinator_pipe_request(request, fixture.medium)["code"],
+                                     "mcp_binding_unverified")
+                    self.assertEqual(service.binding(role)["verified"], "0")
+                    self.assertFalse(coordinator.runner_online(service, role))
+
+                    endpoint_path.write_text(json.dumps(endpoint), encoding="utf-8")
+                    for phase in ("new", "expired", "refreshed"):
+                        if phase == "expired":
+                            with service.store.connect() as db:
+                                db.execute("UPDATE bindings SET verified_at='2000-01-01T00:00:00+00:00' "
+                                           "WHERE role=?", (role,))
+                        result = service.handle_coordinator_pipe_request(request, fixture.medium)
+                        self.assertEqual(result, {"ok": True, "run": None, "waitSeconds": 5})
+                        binding = service.binding(role)
+                        self.assertEqual((binding["verified"], binding["generation"]), ("1", "1"))
+                        self.assertTrue(coordinator._binding_fresh(binding))
+                    self.assertTrue(coordinator.runner_online(service, role))
+                    self.assertEqual(runtime.server(fixture.medium).endpoint["endpointId"], role)
+                    self.assertEqual(service.store.rows("attempts", role=role), [])
+                    with service.store.connect() as db:
+                        db.execute("UPDATE bindings SET revoked_at='2000-01-01T00:00:00+00:00' "
+                                   "WHERE role=?", (role,))
+                    self.assertEqual(service.handle_coordinator_pipe_request(request, fixture.medium)["code"],
+                                     "mcp_binding_unverified")
+
     def test_vendor_arguments_and_native_readback(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

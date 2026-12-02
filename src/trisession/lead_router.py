@@ -53,6 +53,7 @@ LOW_REMAINING_THRESHOLD = 0.15
 HIGH_CONTEXT_THRESHOLD = 0.85
 DEFAULT_TIMEOUT_SEC = 3.0
 DEFAULT_DISCUSS_TIMEOUT_SEC = 20.0
+DISCUSS_CLI_REPLY_RESERVE_SEC = 6.0
 MAX_DISCUSS_TURN_CHARS = 2400
 MAX_CLI_STDOUT_BYTES = 65536
 SESSION_REUSE_CONTEXT_CAP = 0.70
@@ -1857,19 +1858,23 @@ def discuss_with_lead(
                 hit_deadline = True
             warnings.append(f"主控 {name} 不可用（{err or 'invalid_output'}），尝试下一端。")
     elif enable_local_cli:
+        # Windows Job Object cleanup can take five seconds after a timeout.
+        # Keep that time and room to return the rules-based reply.
+        cli_deadline = effective_deadline
+        if deadline is not None:
+            cli_deadline -= DISCUSS_CLI_REPLY_RESERVE_SEC
         for idx, name in enumerate(controller_order):
-            remaining = effective_deadline - time.monotonic()
-            if remaining <= 0.0:
-                if deadline is not None:
-                    hit_deadline = True
+            remaining = cli_deadline - time.monotonic()
+            if remaining < 0.05:
+                warnings.append("主控 CLI 时间预算不足，已切换规则辅助。")
                 break
             rem_count = len(controller_order) - idx
-            step_timeout = remaining if rem_count <= 1 else max(0.05, min(remaining, timeout_val / rem_count))
+            step_timeout = min(timeout_val, remaining / rem_count)
             cli_out, cli_err = _run_local_lead_cli(
                 name,
                 cli_prompt,
                 timeout_sec=step_timeout,
-                deadline=effective_deadline,
+                deadline=cli_deadline,
                 cli_pins=cli_pins,
                 require_pin=require_pin,
                 resume_session_id=valid_resume_sid if (
@@ -1886,8 +1891,6 @@ def discuss_with_lead(
                 if cap_sid and _SAFE_SESSION_ID_RE.fullmatch(cap_sid):
                     returned_session_id = cap_sid
                 break
-            if deadline is not None and (cli_err.endswith("_cli_timeout") or cli_err.endswith("_cli_deadline_exceeded")):
-                hit_deadline = True
             warnings.append(f"主控 CLI {name} 不可用（{cli_err}），尝试回退。")
 
     if raw_resp is None and deadline is not None and (hit_deadline or time.monotonic() >= effective_deadline):

@@ -476,9 +476,13 @@ def _take(service, deployment, role, runtime, caller, run_id):
     binding = service.binding(role) or {}
     if role == "codex" and service._controller_binding_problem("codex")[0]:
         return {"ok": False, "code": "controller_binding_required"}
-    server = runtime.server(caller, setup=True)
     if not _binding_fresh(binding):
-        service._verify_shared_live_binding(role, server.endpoint, method="protected-desktop-cli-broker")
+        # The protected registration is available before the manual host binding
+        # is verified. Do not open its business server until verification commits.
+        endpoint = (runtime.headless_verification_endpoint(caller) if role in ROLES
+                    else runtime.server(caller, setup=True).endpoint)
+        service._verify_shared_live_binding(role, endpoint, method="protected-desktop-cli-broker")
+    server = runtime.server(caller, setup=True)
     service._headless_runner_live[role] = time.monotonic()
     server._protected_headless = True
     attempts = service.store.rows("attempts", role=role)

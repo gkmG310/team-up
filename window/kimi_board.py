@@ -3002,7 +3002,8 @@ def make_handler(
             if shared_config_dir is not None:
                 reg_path = Path(shared_config_dir) / "approval-window.json"
                 try:
-                    if reg_path.is_file() and verify_protected_path(reg_path, exact_trust=True):
+                    if (reg_path.is_file() and verify_protected_path(reg_path.parent)
+                            and verify_protected_path(reg_path)):
                         loaded = json.loads(reg_path.read_text(encoding="utf-8"))
                         if isinstance(loaded, dict):
                             loaded.setdefault("registration_path", str(reg_path))

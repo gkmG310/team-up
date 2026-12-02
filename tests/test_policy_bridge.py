@@ -4,8 +4,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from trisession import policy_bridge
+from trisession import admin_auth, policy_bridge
 
 
 def _protected_reg(**overrides) -> dict:
@@ -37,6 +38,59 @@ def _matching_probe(reg: dict, **overrides) -> dict:
 
 
 class PolicyBridgeTest(unittest.TestCase):
+    @unittest.skipUnless(admin_auth.os.name == "nt", "Windows ACL contract")
+    def test_public_registration_allows_read_only_aces_only_for_descriptor(self) -> None:
+        from scripts import approval_window
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Run path policy against the actual directory/file identities. Simulate
+            # their DACLs because this test does not elevate to change file owners.
+            public = Path(tmp).resolve() / "public"
+            public.mkdir()
+            reg_path = public / "approval-window.json"
+            exe = public.parent / "python.exe"
+            exe.touch()
+            reg = _protected_reg(registration_path=str(reg_path), executable_path=str(exe))
+            security = {public: 0x001200A9, reg_path: 0x001200A9}  # ReadAndExecute, Synchronize
+            public_files = {public, reg_path}
+
+            def access_is_protected(path, anchors, denied_rights, *, exact_trust=False, **_):
+                self.assertIn(admin_auth.BUILTIN_ADMINS_SID, anchors)
+                rights = security.get(path, 0)
+                if path.parent == public and path != reg_path:
+                    public_files.add(path)
+                    rights = 0x001200A9  # Temporary file inherits public readers.
+                return not (rights and exact_trust or rights & denied_rights)
+
+            def probe(pid, hwnd):
+                return _matching_probe(reg)
+
+            def check():
+                return policy_bridge._verify_high_il_process(reg["pid"], reg, _probe_process=probe)
+
+            with (
+                patch.object(admin_auth, "_path_access_is_protected", side_effect=access_is_protected),
+                patch.object(approval_window, "_set_registration_owner") as set_owner,
+            ):
+                self.assertFalse(admin_auth.verify_protected_path(public, exact_trust=True))
+                approval_window.write_window_registration(reg, reg_path, require_protected=True)
+                set_owner.assert_called_once()
+                self.assertIn(set_owner.call_args.args[0], public_files)
+                self.assertEqual(check(), (True, "ok"))
+
+                security[reg_path] |= 0x02  # FILE_WRITE_DATA
+                self.assertEqual(check(), (False, "untrusted_registration_file"))
+                security[reg_path] = 0x001200A9
+                security[public] |= 0x02  # FILE_ADD_FILE
+                self.assertEqual(check(), (False, "untrusted_registration_file"))
+                with self.assertRaisesRegex(PermissionError, "unprotected registration directory"):
+                    approval_window.write_window_registration(reg, reg_path, require_protected=True)
+                security[public] = 0x001200A9
+
+                # The protected executable cannot gain this registration exception.
+                security[exe] = 0x001200A9
+                self.assertEqual(check(), (False, "untrusted_process_image"))
+
     def test_policy_normalization_and_legacy_default(self) -> None:
         self.assertEqual(policy_bridge.normalize_policy("strict"), "strict")
         self.assertEqual(policy_bridge.normalize_policy("AUTO"), "auto")

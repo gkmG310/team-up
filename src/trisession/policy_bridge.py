@@ -289,9 +289,14 @@ def _verify_high_il_process(
         return False, "untrusted_window_identity"
     assert registered_window is not None
 
-    trust_fn = _path_trusted or (lambda p: verify_protected_path(p, exact_trust=True))
     reg_path = Path(registered_window["registration_path"])
-    if not trust_fn(reg_path):
+    # The production public directory and descriptor intentionally allow
+    # read-only consumer ACEs. No such exception applies to the process image.
+    if _path_trusted is not None:
+        registration_trusted = _path_trusted(reg_path)
+    else:
+        registration_trusted = verify_protected_path(reg_path.parent) and verify_protected_path(reg_path)
+    if not registration_trusted:
         return False, "untrusted_registration_file"
 
     read_fn = _read_registration or (lambda p: json.loads(Path(p).read_text(encoding="utf-8")))
@@ -320,6 +325,7 @@ def _verify_high_il_process(
         return False, "process_identity_mismatch"
 
     live_exe = str(info.get("executable_path") or "")
+    trust_fn = _path_trusted or (lambda p: verify_protected_path(p, exact_trust=True))
     if (
         not live_exe
         or _normalize_exe_path(live_exe) != _normalize_exe_path(registered_window["executable_path"])

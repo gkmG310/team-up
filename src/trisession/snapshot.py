@@ -754,6 +754,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
     snapshot = _build_snapshot_inner(service, verify_files=False)
     snapshot["snapshotAt"] = utcnow()
     if production:
+        from .headless_coordinator import ALL_ROLES, public_diagnostic
         from .shared_task_start import approval_policy
 
         with service.store.connect() as conn:
@@ -795,7 +796,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
         task["bakeoff"] = bound_bakeoff
     roles = {agent["id"] for agent in agents}
     if (len(agents) != len(roles) or not roles <= SHARED_ROLE_NAMES.keys() or "codex" not in roles
-            or len(roles) < 2 or (not production and roles != SHARED_ROLE_NAMES.keys())):
+            or (not production and roles != SHARED_ROLE_NAMES.keys())):
         raise ValueError("shared board roles differ from the registered plan")
 
     task.update(title="协作任务" if production else "六端协作任务", goal="")
@@ -811,12 +812,15 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
                      role="协调与终验" if role == "codex" else "执行与交回")
         agent["assignment"].update(sessionKey=role,
                                    writeScope="scope:merge" if role == "codex" else "scope:branch")
-        if production and role != "codex":
-            branch = service.branch(snapshot["scenarioId"], role)
-            number = int(branch.get("current_attempt") or 0)
-            attempts[role] = (branch, service.attempt(snapshot["scenarioId"], role, number) if number else None)
-        if production and role in ("dsh", "opencode"):
-            branch, attempt = attempts[role]
+        if not production:
+            continue
+        branch = service.branch(snapshot["scenarioId"], role)
+        number = int(branch.get("current_attempt") or 0)
+        attempt = service.attempt(snapshot["scenarioId"], role, number) if number else None
+        headless_attempt = _parse_obj((attempt or {}).get("worktree_json")).get("execution_origin") == "headless_cli"
+        if role != "codex" or headless_attempt:
+            attempts[role] = (branch, attempt)
+        if role in ("dsh", "opencode") and not headless_attempt:
             diagnostic = str(branch.get("blocker") or "")
             if attempt:
                 state = attempt.get("state")
@@ -829,10 +833,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
                     "health_unverified", "idle_unverified", "wake_preflight_failed",
                     "wake_unknown", "wake_blocked", "wake_failed", "wake_receipt_overdue")}:
                 agent["activity"] = {"state": "needs-verification", "wakeDiagnostic": diagnostic}
-        if production and role in ("antigravity", "kimicode"):
-            from .headless_coordinator import public_diagnostic
-
-            branch, attempt = attempts[role]
+        if role in ALL_ROLES and (not attempt or headless_attempt):
             try:
                 delivery = json.loads((attempt or {}).get("native_delivery_json") or "{}")
             except (TypeError, ValueError):
@@ -859,12 +860,13 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
 
 
 def _add_production_status(public, attempts, runner_states, awaiting_approval, quota):
+    from .headless_coordinator import ALL_ROLES
     from .im_notify import notification_cards
     from .mcp_server import TOOL_NAMES
     from .orchestration_primitives import advisor, committee, handoff
 
     states = {role: {"sleep": "sleeping"} for role, state in (runner_states or {}).items()
-              if role in ("kimicode", "antigravity") and state == "sleeping"}
+              if role in ALL_ROLES and state == "sleeping"}
     for role, (branch, attempt) in attempts.items():
         try:
             meta = json.loads((attempt or {}).get("worktree_json") or "{}")
@@ -873,8 +875,10 @@ def _add_production_status(public, attempts, runner_states, awaiting_approval, q
             continue
         if not isinstance(meta, dict) or not isinstance(delivery, dict):
             continue
-        if role in states and meta.get("execution_origin") == "headless_cli":
-            if attempt.get("state") == "claimed" and delivery.get("state") == "issued":
+        if role in states and attempt:
+            if meta.get("execution_origin") != "headless_cli":
+                del states[role]
+            elif attempt.get("state") == "claimed" and delivery.get("state") == "issued":
                 states[role]["sleep"] = "working"
             elif attempt.get("state") == "manual_awaiting_claim" and not delivery:
                 states[role]["sleep"] = "ready"

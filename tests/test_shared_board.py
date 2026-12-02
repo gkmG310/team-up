@@ -29,6 +29,56 @@ def load_window():
 
 
 class SharedBoardTests(unittest.TestCase):
+    def test_production_board_projects_optional_headless_roles_and_native_blockers(self):
+        from trisession.snapshot import build_shared_snapshot
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            service = Service(root)
+            participants = ("codex", "opencode", "dsh")
+            plan = [entry for entry in make_test_plan() if entry["participant"] in participants]
+            task = service.create_task(title="fixture-title", scope="fixture-scope", plan=plan)["task"]["task_id"]
+            branches = [
+                service._branch_put(task, "dsh", blocker="dsh_headless_dispatch_unverified"),
+                service._branch_put(task, "opencode", status="blocked", current_attempt="1"),
+                service._branch_put(task, "codex", status="running", current_attempt="1"),
+            ]
+            attempts = [
+                {"task_id": task, "role": "opencode", "attempt_no": "1", "state": "unknown",
+                 "worktree_json": json.dumps({"dispatch_mode": "opencode_native"})},
+                {"task_id": task, "role": "codex", "attempt_no": "1", "state": "claimed",
+                 "worktree_json": json.dumps({"execution_origin": "headless_cli", "privatePath": str(root)}),
+                 "native_delivery_json": json.dumps({"state": "issued", "run": "private-run"})},
+            ]
+            service.store.record("fixture.headless_projection", rows={"branches": branches, "attempts": attempts})
+            states = {role: "sleeping" for role in (*participants, "kimiwork", "unregistered-role")}
+            result = build_shared_snapshot(service, production=True, runner_states=states)
+            workers = {agent["id"]: agent["activity"] for agent in result["agents"]}
+            self.assertEqual(workers["dsh"]["wakeDiagnostic"], "dsh_headless_dispatch_unverified")
+            self.assertEqual(workers["dsh"]["reasonCode"], "dsh_headless_dispatch_unverified")
+            self.assertEqual(workers["opencode"], {
+                "state": "needs-verification", "wakeDiagnostic": "opencode_wake_unknown",
+            })
+            self.assertEqual(result["stardust"]["sessions"], {
+                "codex": {"sleep": "working"}, "dsh": {"sleep": "sleeping"},
+            })
+            wire = json.dumps(result)
+            for marker in (task, "private-run", "privatePath", "unregistered-role", "fixture-title"):
+                self.assertNotIn(marker, wire)
+
+    def test_production_board_accepts_a_codex_only_plan(self):
+        from trisession.snapshot import build_shared_snapshot
+
+        with tempfile.TemporaryDirectory() as name:
+            service = Service(Path(name))
+            plan = [entry for entry in make_test_plan() if entry["participant"] == "codex"]
+            service.create_task(title="Codex-only fixture", scope="fixture", plan=plan)
+            result = build_shared_snapshot(service, production=True, runner_states={"codex": "sleeping"})
+            self.assertEqual([agent["id"] for agent in result["agents"]], ["codex"])
+            self.assertEqual(result["stardust"]["sessions"], {"codex": {"sleep": "sleeping"}})
+            with self.assertRaisesRegex(ValueError, "registered plan"):
+                build_shared_snapshot(service, production=False)
+
     def test_production_board_uses_active_console_without_a_high_window(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)

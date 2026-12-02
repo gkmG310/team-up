@@ -96,15 +96,26 @@ class KimiWorkCoordinator:
                     deployment.get(host + "_manual") is None for host in ("kimiwork", "kimicode", "antigravity")
                     if host != self.endpoint_id)))
 
-    def server(self, caller, *, setup=False):
-        if setup and caller is None:
-            caller = get_current_windows_token_identity()
+    def _registered_server(self, caller, *, setup):
         server, _, _, _ = self.service._load_coordinator_mcp_tool(
             "list_mcp_tasks", {"op": "list_mcp_tasks", "endpoint_id": self.endpoint_id, "tool_args": {}},
             caller, approval_setup=setup, kimiwork_internal=True,
         )
         if server.endpoint.get("hostType") != self.endpoint_id:
             raise IntentError("binding_unverified")
+        return server
+
+    def headless_verification_endpoint(self, caller):
+        """Return only the protected registration for the broker's live binding check."""
+        if (caller is None or not self.shared_ledger or not self.service._production_mode
+                or self.endpoint_id not in ("antigravity", "kimicode")):
+            raise IntentError("binding_unverified")
+        return self._registered_server(caller, setup=True).endpoint
+
+    def server(self, caller, *, setup=False):
+        if setup and caller is None:
+            caller = get_current_windows_token_identity()
+        server = self._registered_server(caller, setup=setup)
         if self.shared_ledger or self.endpoint_id in ("kimicode", "antigravity"):
             binding = self.service._mcp_binding(server.endpoint)
             native_host = {"antigravity": "antigravity-desktop", "kimicode": "kimi-code-desktop",

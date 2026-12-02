@@ -6784,15 +6784,16 @@ class Service:
 
     def _claim_manual_worktree(self, task_id: str, branch: dict[str, Any], attempt: dict[str, Any],
                                endpoint: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
-        native = endpoint.get("hostType") == "opencode"
         manual_host = endpoint.get("hostType")
+        meta = json.loads(attempt.get("worktree_json") or "{}")
+        headless = meta.get("execution_origin") == "headless_cli"
+        native = manual_host == "opencode" and not headless
         manual = manual_host == "kimiwork" if self.source == "synthetic" else self._manual_runtime_for(manual_host) is not None
         headless_native = (
-            not native
-            and not manual
-            and manual_host == endpoint.get("endpointId")
+            headless and not manual and self.source == "real" and self._production_mode
+            and meta.get("dispatch_mode") == "manual_wake"
+            and manual_host == endpoint.get("endpointId") == branch["role"]
             and manual_host in getattr(self, "_headless_runner_roles", ())
-            and json.loads(attempt.get("worktree_json") or "{}").get("execution_origin") == "headless_cli"
         )
         eligible = self._native_mcp_dispatch(attempt, binding) if native else (manual or headless_native)
         expected = "delivered" if native else "manual_awaiting_claim"
