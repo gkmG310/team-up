@@ -525,6 +525,42 @@ def _approval_pins(service, deployment, card, sid):
     return plan_digest, digest([authority, identities])
 
 
+def _record_draft_history(conn, request_id, card, desktop_session, outcome, *, task_id=None):
+    from .approval_history import record_history_in_tx
+
+    draft = card.get("draft") if isinstance(card, dict) else {}
+    if not isinstance(draft, dict):
+        draft = {}
+    lead = str(draft.get("leadRole") or "codex")
+    roles = [{"name": lead, "is_lead": True}]
+    for step in (draft.get("plan") or []):
+        p = str(step.get("participant") or "") if isinstance(step, dict) else ""
+        if p and p != lead:
+            roles.append({"name": p, "is_lead": False})
+    meta = {
+        "request_id": request_id,
+        "blueprint_id": str(draft.get("blueprintId") or ""),
+        "digest": str(card.get("displayedDigest") or "")[:24],
+    }
+    if task_id:
+        meta["task_id"] = str(task_id)
+    now = time.time()
+    record_history_in_tx(
+        conn,
+        kind="task",
+        request_id=request_id,
+        title=str(draft.get("title") or f"任务 {request_id}"),
+        summary=str(draft.get("scope") or ""),
+        outcome=outcome,
+        project_id=str(draft.get("projectId") or "proj-default"),
+        desktop_session=int(desktop_session or 0),
+        roles=roles,
+        meta=meta,
+        created_at=now,
+        decided_at=now,
+    )
+
+
 def decide(service, deployment, request, caller):
     request_id = request["request_id"]
     decision = request["decision"]
@@ -547,6 +583,7 @@ def decide(service, deployment, request, caller):
             if conn.execute("UPDATE shared_task_drafts SET state='rejected' WHERE request_id=? "
                             "AND state='pending' AND expires_at>?", (request_id, time.time())).rowcount != 1:
                 raise _denied()
+            _record_draft_history(conn, request_id, card, caller.session_id, "rejected")
             conn.execute("COMMIT")
             return {"ok": True, "requestId": request_id, "state": "rejected"}
         _require_blueprint_revision(conn, card["draft"], caller.session_id, request_id)
@@ -560,6 +597,7 @@ def decide(service, deployment, request, caller):
             conn.execute("INSERT INTO shared_task_queue (request_id,approved_by_sid,displayed_digest,"
                          "plan_digest,environment_digest) VALUES (?,?,?,?,?)",
                          (request_id, caller.user_sid, card["displayedDigest"], plan_digest, environment_digest))
+            _record_draft_history(conn, request_id, card, caller.session_id, "queued")
             reply = _reply(conn, request_id, (row[2], "queued", None))
             conn.execute("COMMIT")
             return reply
@@ -616,6 +654,7 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
                       canonical(execution_roles(card["draft"]["plan"], include_codex=card.get("codexWorker") is True,
                                                 lead_role=lead)),
                       canonical(TOOLS), card["displayedDigest"]))
+        _record_draft_history(conn, request_id, card, session, "used", task_id=task_id)
 
     service._shared_setup_active = True
     service.set_operation_grant(grant)
@@ -670,6 +709,7 @@ def _promote(service, deployment, session):
                             "AND state='queued' AND card_json=?", (request_id, raw_card)).rowcount != 1:
                 raise _denied("task_queue_changed")
             conn.execute("DELETE FROM shared_task_queue WHERE request_id=?", (request_id,))
+            _record_draft_history(conn, request_id, card, session, "stale")
             conn.execute("COMMIT")
         return
     _commit_start(service, deployment, request_id, card, raw_card, sid, session, plan_digest,

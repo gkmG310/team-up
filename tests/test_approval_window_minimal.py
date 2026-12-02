@@ -1,0 +1,91 @@
+"""Minimalist High IL approval window layout, safety gesture, and history tests."""
+from pathlib import Path
+import sys
+import time
+import unittest
+from unittest.mock import Mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import approval_window
+
+
+class ApprovalWindowMinimalTests(unittest.TestCase):
+    def test_clutter_controls_removed_from_run_window_source(self):
+        src = Path(__file__).resolve().parents[1] / "scripts" / "approval_window.py"
+        text = src.read_text(encoding="utf-8")
+        run_section = text[text.index("def run_window("):]
+        for forbidden in ("admin_drawer", "更多管理", "复制参数", 'text="刷新"'):
+            self.assertNotIn(forbidden, run_section)
+
+    def test_folded_yview_one_never_counts_as_read_for_gate1_gate4_rebind(self):
+        for card in (
+            {"tool": "propose_task", "draft": {"title": "T", "scope": "S", "plan": []}},
+            {"tool": "accept_task", "branches": [{"role": "dsh"}]},
+            {"tool": "rebind_session", "rebind": {"role": "dsh", "oldSession": "a", "newSession": "b", "newGeneration": "2"}},
+        ):
+            self.assertTrue(approval_window.details_required_for_card(card))
+            self.assertFalse(approval_window.approval_details_viewed(card, 1.0, details_open=False))
+            self.assertFalse(approval_window.approval_details_viewed(card, 0.7, details_open=True))
+            self.assertTrue(approval_window.approval_details_viewed(card, 1.0, details_open=True))
+
+        admin_switch = {"tool": "switch_lead", "adminRequest": {"kind": "switch_lead"}}
+        self.assertFalse(approval_window.details_required_for_card(admin_switch))
+        self.assertTrue(approval_window.approval_details_viewed(admin_switch, 0.0, details_open=False))
+
+    def test_footer_hidden_when_empty_or_in_history_tab_or_challenge_card(self):
+        self.assertFalse(approval_window._should_show_footer(active_tab="pending", pending_count=0))
+        self.assertFalse(approval_window._should_show_footer(active_tab="history", pending_count=3))
+        self.assertFalse(approval_window._should_show_footer(active_tab="pending", pending_count=1, challenge_active=True))
+        self.assertTrue(approval_window._should_show_footer(active_tab="pending", pending_count=2, challenge_active=False))
+
+    def test_mouse_approval_locks_kind_id_digest_decision(self):
+        mouse = approval_window.MouseApproval()
+        item1 = {"_ui_kind": "accept_task", "requestId": "final-1", "displayedDigest": "d1"}
+        item2 = {"_ui_kind": "accept_task", "requestId": "final-2", "displayedDigest": "d2"}
+        tok1 = approval_window._gesture_lock_token(item1, "approve")
+        tok2 = approval_window._gesture_lock_token(item2, "approve")
+        tok1_reject = approval_window._gesture_lock_token(item1, "reject")
+
+        mouse.press(tok1)
+        self.assertFalse(mouse.release(tok2))  # card swapped mid-click -> rejected
+        mouse.press(tok1)
+        self.assertFalse(mouse.release(tok1_reject))  # decision mismatch -> rejected
+        mouse.press(tok1)
+        self.assertTrue(mouse.release(tok1))
+
+    def test_history_filter_includes_used_under_approved_and_preserves_provider_switch(self):
+        items = [
+            {"kind": "task", "id": "start-1", "outcome": "approved", "sort_ts": 10},
+            {"kind": "accept", "id": "final-1", "outcome": "used", "sort_ts": 20},
+            {"kind": "task", "id": "start-2", "outcome": "rejected", "sort_ts": 30},
+            {"kind": "task", "id": "start-3", "outcome": "stale", "sort_ts": 40},
+            {"kind": "task", "id": "start-4", "outcome": "expired", "sort_ts": 50},
+        ]
+        approved = approval_window._filter_history_items(items, "approved")
+        self.assertEqual([i["id"] for i in approved], ["start-1", "final-1"])
+        self.assertEqual([i["id"] for i in approval_window._filter_history_items(items, "rejected")], ["start-2"])
+        self.assertEqual([i["id"] for i in approval_window._filter_history_items(items, "stale")], ["start-3"])
+        self.assertEqual([i["id"] for i in approval_window._filter_history_items(items, "expired")], ["start-4"])
+
+        store = Mock()
+        store.list_items.side_effect = lambda status: (
+            [{"requestId": "sw-1", "role": "dsh", "providerName": "DeepSeek", "providerId": "ds", "settingsDigest": "abc", "decidedAt": 99}]
+            if status == "applied" else []
+        )
+        merged = approval_window._merge_local_provider_history(items, store)
+        self.assertEqual(merged[0]["kind"], "provider_switch")
+        self.assertIn("High-only", merged[0]["outcome_label"])
+
+    def test_idle_presentation_controller_keeps_drawer_open_keyword(self):
+        ctrl = approval_window.IdlePresentationController(auto_hide_when_idle=True)
+        self.assertEqual(
+            ctrl.evaluate(card_keys=set(), policy_target=None, challenge_active=False, drawer_open=False),
+            "hide",
+        )
+        self.assertEqual(
+            ctrl.evaluate(card_keys={("req-1", "dig-1")}, policy_target=None, challenge_active=False, drawer_open=False),
+            "show",
+        )

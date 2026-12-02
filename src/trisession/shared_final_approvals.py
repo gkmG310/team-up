@@ -197,6 +197,33 @@ def decide(conn, request_id: str, displayed_digest: str, decision: str, *, now: 
         raise PermissionError('final approval decision was not committed') from exc
     if cur.rowcount != 1:
         raise PermissionError('final approval decision was already applied')
+    from .approval_history import record_history_in_tx
+
+    task_id = str(summary.get('task_id') or '')
+    proj = ''
+    sess = 0
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_task_drafts'").fetchone():
+        dr = conn.execute(
+            "SELECT json_extract(card_json,'$.draft.projectId'), desktop_session FROM shared_task_drafts WHERE task_id=?",
+            (task_id,),
+        ).fetchone()
+        if dr:
+            proj = str(dr[0] or 'proj-default')
+            sess = int(dr[1] or 0)
+    record_history_in_tx(
+        conn,
+        kind='accept',
+        request_id=request_id,
+        title=f"终验放行 {task_id}",
+        summary='独立签名校验与交付终验确认',
+        outcome=state,
+        project_id=proj,
+        desktop_session=sess,
+        roles=[{'name': str(summary.get('lead_role') or 'codex'), 'is_lead': True}],
+        meta={'request_id': request_id, 'task_id': task_id, 'digest': str(displayed_digest or '')[:24]},
+        created_at=float(now),
+        decided_at=float(now),
+    )
     return state
 
 
@@ -258,6 +285,32 @@ def consume(conn, request_id: str, statement: dict, *, now: float | None = None,
         raise PermissionError('final approval consumption was not committed') from exc
     if cur.rowcount != 1:
         raise PermissionError('final approval was already consumed')
+    from .approval_history import record_history_in_tx
+
+    task_id = str(summary.get('task_id') or '')
+    proj = ''
+    sess = 0
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_task_drafts'").fetchone():
+        dr = conn.execute(
+            "SELECT json_extract(card_json,'$.draft.projectId'), desktop_session FROM shared_task_drafts WHERE task_id=?",
+            (task_id,),
+        ).fetchone()
+        if dr:
+            proj = str(dr[0] or 'proj-default')
+            sess = int(dr[1] or 0)
+    record_history_in_tx(
+        conn,
+        kind='accept',
+        request_id=request_id,
+        title=f"终验放行 {task_id}",
+        summary='独立签名校验与交付终验确认',
+        outcome='used',
+        project_id=proj,
+        desktop_session=sess,
+        roles=[{'name': str(summary.get('lead_role') or 'codex'), 'is_lead': True}],
+        meta={'request_id': request_id, 'task_id': task_id},
+        decided_at=float(now),
+    )
 
 
 def verify_candidate(conn, statement: dict, *, now: float | None = None, _clock=None) -> str:

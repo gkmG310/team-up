@@ -157,6 +157,7 @@
   const navOpsBtn = document.getElementById("nav-ops-btn");
   const sidebarOpsPill = document.getElementById("sidebar-ops-pill");
   const navAnalyticsBtn = document.getElementById("nav-analytics-btn");
+  const navApprovalsBtn = document.getElementById("nav-approvals-btn");
   const quotaView = document.getElementById("quota-view");
   const quotaSidebarExpand = document.getElementById("quota-sidebar-expand");
   const quotaSyncNote = document.getElementById("quota-sync-note");
@@ -218,6 +219,18 @@
   const analyticsWindowSelect = document.getElementById("analytics-window-select");
   const analyticsStatusMsg = document.getElementById("analytics-status-msg");
   const analyticsContent = document.getElementById("analytics-content");
+  const approvalsDrawer = document.getElementById("workbench-approvals-drawer");
+  const approvalsDrawerClose = document.getElementById("approvals-drawer-close");
+  const approvalsRefreshBtn = document.getElementById("approvals-refresh-btn");
+  const approvalsFilterSelect = document.getElementById("approvals-filter-select");
+  const approvalsStatusMsg = document.getElementById("approvals-status-msg");
+  const approvalsHistoryList = document.getElementById("approvals-history-list");
+  const opsLeadTargetSelect = document.getElementById("ops-lead-target-select");
+  const opsLeadSwitchBtn = document.getElementById("ops-lead-switch-btn");
+  const opsRebindRoleSelect = document.getElementById("ops-rebind-role-select");
+  const opsRebindTargetInput = document.getElementById("ops-rebind-target-input");
+  const opsRebindRequestBtn = document.getElementById("ops-rebind-request-btn");
+  const opsAdminFeedback = document.getElementById("ops-admin-feedback");
   const blueprintDrawer = document.getElementById("workbench-blueprint-drawer");
   const blueprintDrawerTitle = document.getElementById("blueprint-drawer-title");
   const blueprintDrawerClose = document.getElementById("blueprint-drawer-close");
@@ -2134,6 +2147,7 @@
     ["sessions", sessionsDrawer, railSessions, sessionsDrawerClose],
     ["ops", opsDrawer, navOpsBtn, opsDrawerClose],
     ["analytics", analyticsDrawer, navAnalyticsBtn, analyticsDrawerClose],
+    ["approvals", approvalsDrawer, navApprovalsBtn, approvalsDrawerClose],
     ["blueprint", blueprintDrawer, null, blueprintDrawerClose],
     ["drafts", draftsDrawer, navPendingDraftsBtn, draftsDrawerClose],
   ];
@@ -2181,6 +2195,7 @@
       activeEntry[3]?.focus({ preventScroll: true });
       if (activeDrawer === "ops") void loadOpsStatus();
       else if (activeDrawer === "analytics") void loadAnalyticsSummary();
+      else if (activeDrawer === "approvals") void loadApprovalHistory();
       else if (activeDrawer === "blueprint") {
         if (!modelsCatalog) void loadModelsCatalog();
         renderBlueprintDrawer();
@@ -2668,6 +2683,12 @@
   analyticsRefreshBtn?.addEventListener("click", () => void loadAnalyticsSummary());
   analyticsWindowSelect?.addEventListener("change", () => void loadAnalyticsSummary());
   analyticsCopyBtn?.addEventListener("click", () => void copyAnalyticsReport());
+  navApprovalsBtn?.addEventListener("click", () => setDrawer("approvals"));
+  approvalsDrawerClose?.addEventListener("click", () => setDrawer(""));
+  approvalsRefreshBtn?.addEventListener("click", () => void loadApprovalHistory());
+  approvalsFilterSelect?.addEventListener("change", () => void loadApprovalHistory());
+  opsLeadSwitchBtn?.addEventListener("click", () => void requestControllerSwitch());
+  opsRebindRequestBtn?.addEventListener("click", () => void requestSessionRebind());
   blueprintDrawerClose?.addEventListener("click", () => setDrawer(""));
   draftsDrawerClose?.addEventListener("click", () => setDrawer(""));
   navPendingDraftsBtn?.addEventListener("click", () => setDrawer("drafts"));
@@ -5043,6 +5064,76 @@
       return;
     }
     if (opsStatusMsg) opsStatusMsg.textContent = "暂无法获取运行状态。";
+  }
+
+  async function loadApprovalHistory() {
+    if (!approvalsHistoryList) return;
+    if (approvalsStatusMsg) approvalsStatusMsg.textContent = "正在加载当前项目审批历史…";
+    const outcome = approvalsFilterSelect?.value || "all";
+    const projectId = currentProjectId || "proj-default";
+    const url = `/api/approvals/history?limit=30&outcome=${encodeURIComponent(outcome)}&project_id=${encodeURIComponent(projectId)}`;
+    const res = await apiJson(url);
+    if (!res.ok || !res.data) {
+      if (approvalsStatusMsg) {
+        approvalsStatusMsg.textContent = res.unavailable ? "当前为离线只读视图，暂无本机历史接口。" : "暂无法读取审批历史。";
+      }
+      approvalsHistoryList.replaceChildren();
+      return;
+    }
+    const items = Array.isArray(res.data.items) ? res.data.items : [];
+    if (approvalsStatusMsg) approvalsStatusMsg.textContent = `当前项目共 ${res.data.total ?? items.length} 条记录（敏感字段已脱敏）`;
+    if (!items.length) {
+      const emptyEl = node("div", "暂无符合条件的审批记录", "approval-history-card");
+      approvalsHistoryList.replaceChildren(emptyEl);
+      return;
+    }
+    const cards = items.map((item) => {
+      const card = node("div", "", "approval-history-card");
+      const head = node("div", "", "approval-history-head");
+      const tone = (item.outcome === "approved" || item.outcome === "used")
+        ? "is-healthy"
+        : item.outcome === "rejected" ? "is-danger" : "is-muted";
+      head.append(
+        node("strong", String(item.title || "")),
+        node("span", String(item.outcome_label || item.outcome || ""), `kanban-chip ${tone}`),
+      );
+      const timeTxt = item.decided_at ? new Date(item.decided_at * 1000).toLocaleString("zh-CN") : "未知时间";
+      const sub = node("div", `${item.kind_label || ""} · ${timeTxt}`, "approval-history-meta");
+      const sum = node("div", String(item.summary || ""), "approval-history-meta");
+      card.append(head, sub, sum);
+      return card;
+    });
+    approvalsHistoryList.replaceChildren(...cards);
+  }
+
+  async function requestControllerSwitch() {
+    if (!opsLeadTargetSelect || !opsAdminFeedback) return;
+    const targetRole = String(opsLeadTargetSelect.value || "").trim().toLowerCase();
+    opsAdminFeedback.textContent = "正在提交主控切换申请…";
+    const res = await apiJson("/api/lead/controller/request", {
+      method: "POST",
+      body: { target_role: targetRole, project_id: currentProjectId || "proj-default" },
+    });
+    if (res.ok && res.data?.requestId) {
+      opsAdminFeedback.textContent = `已入队切换主控至 ${targetRole}（单号 ${res.data.requestId}），请前往桌面确认窗批准。`;
+      return;
+    }
+    opsAdminFeedback.textContent = `未受理：${res.data?.code || "请核对当前主控绑定与在途任务"}`;
+  }
+
+  async function requestSessionRebind() {
+    if (!opsRebindRoleSelect || !opsAdminFeedback) return;
+    const role = String(opsRebindRoleSelect.value || "").trim().toLowerCase();
+    const targetId = String(opsRebindTargetInput?.value || "").trim();
+    const body = { role, project_id: currentProjectId || "proj-default" };
+    if (targetId) body.target_id = targetId;
+    opsAdminFeedback.textContent = "正在提交会话换绑申请…";
+    const res = await apiJson("/api/sessions/rebind/request", { method: "POST", body });
+    if (res.ok && res.data?.requestId) {
+      opsAdminFeedback.textContent = `已入队更换 ${role} 会话（单号 ${res.data.requestId}），请前往桌面确认窗批准。`;
+      return;
+    }
+    opsAdminFeedback.textContent = `未受理：${res.data?.code || "请核对目标会话与停写状态"}`;
   }
 
   function renderAnalyticsSummary(summary) {

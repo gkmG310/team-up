@@ -110,6 +110,10 @@
               <svg class="icon" aria-hidden="true"><use href="#icon-bar-chart"></use></svg>
               <span>数据洞察</span>
             </button>
+            <button class="sidebar-nav-btn" id="nav-approvals-btn" type="button" aria-controls="workbench-approvals-drawer" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-shield-check"></use></svg>
+              <span>审批记录</span>
+            </button>
           </div>
 
           <div class="sidebar-body">
@@ -360,6 +364,32 @@
             </div>
             <p id="ops-status-msg" class="ops-status-msg" role="status"></p>
             <div id="ops-status-card" class="ops-status-card"></div>
+            <section class="ops-admin-box" id="ops-admin-enqueue-box" aria-label="受控管理发起">
+              <h3>发起受控管理变更（需桌面确认窗批准）</h3>
+              <div class="ops-admin-row">
+                <label class="review-mode-label">目标主控
+                  <select id="ops-lead-target-select">
+                    <option value="antigravity">Antigravity</option>
+                    <option value="codex">Codex</option>
+                  </select>
+                </label>
+                <button class="button button-secondary" id="ops-lead-switch-btn" type="button">申请切换主控</button>
+              </div>
+              <div class="ops-admin-row">
+                <label class="review-mode-label">换绑成员
+                  <select id="ops-rebind-role-select">
+                    <option value="dsh">DSH</option>
+                    <option value="opencode">OpenCode</option>
+                    <option value="kimicode">Kimi Code</option>
+                    <option value="kimiwork">Kimi Work</option>
+                    <option value="antigravity">Antigravity</option>
+                  </select>
+                </label>
+                <input id="ops-rebind-target-input" type="text" maxlength="256" placeholder="原生端填新会话 ID（手动端留空）">
+                <button class="button button-secondary" id="ops-rebind-request-btn" type="button">申请会话换绑</button>
+              </div>
+              <p id="ops-admin-feedback" class="ops-status-msg" role="status"></p>
+            </section>
           </aside>
 
           <aside class="workbench-panel workbench-drawer workbench-blueprint-drawer" id="workbench-blueprint-drawer" aria-labelledby="blueprint-drawer-title" hidden>
@@ -409,6 +439,28 @@
             </div>
             <p id="analytics-status-msg" class="ops-status-msg" role="status"></p>
             <div id="analytics-content" class="analytics-content"></div>
+          </aside>
+
+          <aside class="workbench-panel workbench-drawer workbench-approvals-drawer" id="workbench-approvals-drawer" aria-labelledby="approvals-drawer-title" hidden>
+            <div class="workbench-review-header">
+              <h2 id="approvals-drawer-title">审批历史记录</h2>
+              <div class="ops-header-actions">
+                <select id="approvals-filter-select" class="approval-tier-select" aria-label="审批状态筛选">
+                  <option value="all">全部记录</option>
+                  <option value="approved">已批准（含已使用）</option>
+                  <option value="rejected">已拒绝</option>
+                  <option value="expired">已过期</option>
+                  <option value="stale">已失效</option>
+                </select>
+                <button class="button button-secondary" id="approvals-refresh-btn" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#icon-refresh-cw"></use></svg>
+                  <span>刷新</span>
+                </button>
+                <button class="button button-secondary" id="approvals-drawer-close" type="button">关闭</button>
+              </div>
+            </div>
+            <p id="approvals-status-msg" class="ops-status-msg" role="status"></p>
+            <div id="approvals-history-list" class="approval-history-list"></div>
           </aside>
 
           <div class="approval-modal-backdrop project-modal-backdrop" id="project-modal" role="dialog" aria-modal="true" aria-labelledby="project-modal-title" hidden>

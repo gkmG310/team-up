@@ -96,6 +96,9 @@ LEAD_BLUEPRINT_PATH = "/api/lead/blueprint"
 LEAD_BLUEPRINT_REVISE_PATH = "/api/lead/blueprint/revise"
 EVENTS_PATH = "/api/events"
 POLICY_REQUEST_PATH = "/api/policy/request"
+APPROVALS_HISTORY_PATH = "/api/approvals/history"
+LEAD_CONTROLLER_REQUEST_PATH = "/api/lead/controller/request"
+SESSIONS_REBIND_REQUEST_PATH = "/api/sessions/rebind/request"
 APPROVAL_FOCUS_PATH = "/api/approval/focus"
 REVIEWS_PATH = "/api/reviews"
 REVIEWS_RUN_PATH = "/api/reviews/run"
@@ -4015,6 +4018,32 @@ def make_handler(
             except ValueError as exc:
                 self._draft_error(400, str(exc) or "invalid_policy")
                 return
+            idem = (self.headers.get("Idempotency-Key") or "").strip() or f"policy-{uuid.uuid4().hex}"
+            if shared and draft_call is not None:
+                try:
+                    coord_res = draft_call(
+                        "enqueue_policy_request",
+                        policy=pending["target_policy"],
+                        requested_by=requested_by,
+                        reason=reason,
+                        idempotency_key=idem,
+                    )
+                    if isinstance(coord_res, dict) and coord_res.get("ok") is True:
+                        self._draft_json(202, {
+                            "ok": True,
+                            **pending,
+                            "requestId": coord_res["requestId"],
+                            "state": coord_res.get("state", "pending"),
+                            "replayed": bool(coord_res.get("replayed")),
+                            "source": "coordinator_durable_queue",
+                            "hint": policy_bridge.MANUAL_SWITCH_HINT,
+                        })
+                        return
+                    if isinstance(coord_res, dict) and coord_res.get("code") == "idempotency_conflict":
+                        self._draft_error(409, "idempotency_conflict")
+                        return
+                except (OSError, ValueError, RuntimeError, TypeError):
+                    pass
             with policy_lock:
                 pending_policies.append(pending)
                 if len(pending_policies) > 20:
@@ -4025,6 +4054,99 @@ def make_handler(
                 "source": "local_preview_manual_high_il_only",
                 "hint": policy_bridge.MANUAL_SWITCH_HINT,
             })
+
+        def _approvals_history_get(self, query: str) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "draft_origin_denied")
+                return
+            from urllib.parse import parse_qs
+
+            params = parse_qs(query, keep_blank_values=False)
+            raw_limit = (params.get("limit") or ["30"])[0]
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                self._draft_error(400, "bad_history_query")
+                return
+            limit = max(1, min(50, limit))
+            outcome = ((params.get("outcome") or ["all"])[0] or "all").strip().lower()
+            project_id = ((params.get("project_id") or [project_store.DEFAULT_PROJECT_ID])[0] or project_store.DEFAULT_PROJECT_ID).strip()
+            if not project_store._PROJECT_ID_RE.fullmatch(project_id) or outcome not in ("all", "queued", "approved", "used", "rejected", "stale", "expired"):
+                self._draft_error(400, "bad_history_query")
+                return
+            try:
+                result = draft_call("approval_history_summary", limit=limit, outcome=outcome, project_id=project_id)
+            except (OSError, ValueError, RuntimeError):
+                self._draft_error(503, "approval_history_unavailable")
+                return
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                code = str((result or {}).get("code") or "approval_history_unavailable")
+                self._draft_error(403 if "denied" in code else 503, code)
+                return
+            self._draft_json(200, {
+                "ok": True,
+                "items": result.get("items", []),
+                "total": int(result.get("total", 0)),
+                "truncated": bool(result.get("truncated", False)),
+            })
+
+        def _enqueue_admin_post(self, op: str, *, payload: dict[str, Any]) -> None:
+            if not shared or draft_call is None:
+                self._draft_error(503, "draft_unavailable")
+                return
+            try:
+                result = draft_call(op, **payload)
+            except (OSError, ValueError, RuntimeError):
+                self._draft_error(503, "draft_unavailable")
+                return
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                code = str((result or {}).get("code") or "admin_enqueue_rejected")
+                status = 409 if code in ("idempotency_conflict", "rebind_in_progress", "rebind_write_locked", "rebind_active_attempt") else 400 if code in ("bad_role", "rebind_bad_request", "approval_bad_request", "bad_task_draft") else 403 if "denied" in code else 503
+                self._draft_error(status, code)
+                return
+            self._draft_json(202, {
+                "ok": True,
+                "requestId": result["requestId"],
+                "state": result.get("state", "pending"),
+                "replayed": bool(result.get("replayed")),
+                "requiresHighIl": True,
+            })
+
+        def _lead_controller_request_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            allowed = {"target_role", "project_id", "idempotency_key"}
+            if not set(data) <= allowed or not isinstance(data.get("target_role"), str):
+                self._draft_error(400, "bad_role")
+                return
+            idem = (self.headers.get("Idempotency-Key") or data.get("idempotency_key") or "").strip() or f"ctrl-{uuid.uuid4().hex}"
+            self._enqueue_admin_post(
+                "enqueue_controller_switch",
+                payload={
+                    "target_role": data["target_role"].strip().lower(),
+                    "project_id": data.get("project_id") or project_store.DEFAULT_PROJECT_ID,
+                    "idempotency_key": idem,
+                },
+            )
+
+        def _sessions_rebind_request_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            allowed = {"role", "target_id", "project_id", "idempotency_key"}
+            if not set(data) <= allowed or not isinstance(data.get("role"), str):
+                self._draft_error(400, "rebind_bad_request")
+                return
+            idem = (self.headers.get("Idempotency-Key") or data.get("idempotency_key") or "").strip() or f"rebindreq-{uuid.uuid4().hex}"
+            payload: dict[str, Any] = {
+                "role": data["role"].strip().lower(),
+                "project_id": data.get("project_id") or project_store.DEFAULT_PROJECT_ID,
+                "idempotency_key": idem,
+            }
+            if data.get("target_id") is not None:
+                payload["target_id"] = data["target_id"]
+            self._enqueue_admin_post("enqueue_rebind_request", payload=payload)
 
         def _runtime_capabilities(self, snapshot: dict[str, Any] | None) -> dict[str, Any]:
             reg_win = self._resolve_registered_window()
@@ -4524,6 +4646,12 @@ def make_handler(
             if path == POLICY_REQUEST_PATH:
                 self._policy_request_post()
                 return
+            if path == LEAD_CONTROLLER_REQUEST_PATH:
+                self._lead_controller_request_post()
+                return
+            if path == SESSIONS_REBIND_REQUEST_PATH:
+                self._sessions_rebind_request_post()
+                return
             if path == APPROVAL_FOCUS_PATH:
                 self._approval_focus_post()
                 return
@@ -4788,6 +4916,9 @@ def make_handler(
                 return
             if path == OPS_STATUS_PATH and shared and draft_call is not None:
                 self._ops_status_get()
+                return
+            if path == APPROVALS_HISTORY_PATH and shared and draft_call is not None:
+                self._approvals_history_get(query)
                 return
             if path == QUOTAS_PATH and shared and draft_call is not None:
                 self._quotas_get()

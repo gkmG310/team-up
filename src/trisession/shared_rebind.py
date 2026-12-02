@@ -243,12 +243,28 @@ def decide(service, deployment, request, caller):
     if state != "pending" or decision == "status":
         return {"ok": True, "state": state}
     if decision == "reject":
+        from .approval_history import mask_session_id, record_history_in_tx
+
         with service.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if conn.execute("UPDATE shared_session_rebinds SET state='rejected' WHERE request_id=? "
                             "AND state='pending' AND expires_at>? AND card_json=?",
                             (request_id, time.time(), row["card_json"])).rowcount != 1:
                 raise _denied()
+            now_ts = time.time()
+            record_history_in_tx(
+                conn,
+                kind="rebind_session",
+                request_id=request_id,
+                title=f"更换 {row['role']} 会话绑定",
+                summary=f"旧会话 {mask_session_id(row['prior_id'])} -> 新会话 {mask_session_id(row['target_id'])}",
+                outcome="rejected",
+                project_id="",
+                desktop_session=int(row["desktop_session"] or 0),
+                roles=[{"name": str(row["role"]), "is_lead": False}],
+                meta={"request_id": request_id},
+                decided_at=now_ts,
+            )
             conn.execute("COMMIT")
         return {"ok": True, "state": "rejected"}
 
@@ -301,6 +317,22 @@ def decide(service, deployment, request, caller):
             raise _denied()
         if rotate is not None:
             rotate(conn)
+        from .approval_history import mask_session_id, record_history_in_tx
+
+        now_ts = time.time()
+        record_history_in_tx(
+            conn,
+            kind="rebind_session",
+            request_id=request_id,
+            title=f"更换 {role} 会话绑定",
+            summary=f"旧会话 {mask_session_id(row['prior_id'])} -> 新会话 {mask_session_id(row['target_id'])}",
+            outcome="used",
+            project_id="",
+            desktop_session=int(caller.session_id or 0),
+            roles=[{"name": str(role), "is_lead": False}],
+            meta={"request_id": request_id},
+            decided_at=now_ts,
+        )
 
     service._shared_setup_active = True
     service.set_operation_grant(grant)

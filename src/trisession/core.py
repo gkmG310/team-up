@@ -1794,6 +1794,11 @@ class Service:
         "approval_request": {"category": "approval", "enabled": True, "auth": "pilot_endpoint", "task_scoped": True},
         "approval_status": {"category": "approval", "enabled": True, "auth": "pilot_endpoint", "task_scoped": True},
         "approval_pending": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
+        "approval_history": {"category": "readonly", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
+        "approval_history_summary": {"category": "readonly", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
+        "enqueue_controller_switch": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
+        "enqueue_rebind_request": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
+        "enqueue_policy_request": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "approval_switch_controller": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
         "approval_set_policy": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
         "propose_task": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
@@ -3088,6 +3093,388 @@ class Service:
             conclusions.append(item)
         return {"ok": True, "conclusions": conclusions}
 
+    def _handle_approval_history_readonly(self, op: str, req: dict[str, Any], caller_token: Any) -> dict[str, Any]:
+        from .admin_auth import active_console_session_id
+        from .approval import denied, require_approver, require_medium_dsh
+        from . import approval_history, project_store
+
+        try:
+            with self.op_lock:
+                deployment, _ = self._load_deployment()
+                if deployment is None or not self._approval_deployment_matches(deployment):
+                    raise denied("approval_unavailable", "本机尚未启用该审批试点")
+                production = getattr(self, "_production_mode", False)
+                limit_raw = req.get("limit", approval_history.DEFAULT_HISTORY_LIMIT)
+                if isinstance(limit_raw, bool) or not isinstance(limit_raw, int) or limit_raw <= 0:
+                    raise denied("approval_bad_request", "历史查询数量无效")
+                outcome = str(req.get("outcome") or "all").strip().lower()
+                if outcome not in ("all", *approval_history.VALID_OUTCOMES):
+                    raise denied("approval_bad_request", "历史筛选状态无效")
+                if op == "approval_history":
+                    if set(req) - {"op", "limit", "outcome"}:
+                        raise denied("approval_bad_request", "历史查询参数不符")
+                    desktop_session = active_console_session_id() if production else self._current_desktop_session()
+                    require_approver(
+                        caller_token,
+                        self._approval_sid,
+                        desktop_session,
+                        desktop_mode=self._approval_desktop_mode,
+                    )
+                    project_id = None
+                    high_detail = True
+                    sess_filter = None
+                else:
+                    if not getattr(self, "_production_task_preauth", False):
+                        raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
+                    if set(req) - {"op", "limit", "outcome", "project_id"}:
+                        raise denied("approval_bad_request", "历史摘要查询参数不符")
+                    desktop_session = self._current_desktop_session()
+                    require_medium_dsh(caller_token, self._medium_dsh_sid, desktop_session, no_ui_access=True)
+                    proj = req.get("project_id")
+                    project_id = project_store.DEFAULT_PROJECT_ID if proj is None else proj
+                    if not isinstance(project_id, str) or not project_store._PROJECT_ID_RE.fullmatch(project_id):
+                        raise denied("bad_task_draft", "无效项目标识")
+                    high_detail = False
+                    sess_filter = desktop_session
+                ro_store = Store(self.root, source=self.store.source, create=False, read_only=True)
+                ro_store._lifecycle_guard = self.store._lifecycle_guard
+                ro_store._lifecycle_connection = self.store._lifecycle_connection
+                ro_store._lifecycle_close_failed = self.store._lifecycle_close_failed
+                with ro_store.connect() as conn:
+                    conn.execute("PRAGMA query_only=ON")
+                    conn.execute("BEGIN")
+                    result = approval_history.query_history_with_conn(
+                        conn,
+                        high_detail=high_detail,
+                        limit=limit_raw,
+                        outcome=outcome,
+                        project_id=project_id,
+                        desktop_session=sess_filter,
+                    )
+                    conn.execute("COMMIT")
+                    return result
+        except DomainError as exc:
+            return exc.as_dict()
+        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+            return {"ok": False, "code": "approval_history_unavailable", "error": str(exc)}
+
+    def _pending_admin_requests(self, conn: sqlite3.Connection, desktop_session: int | None) -> list[dict[str, Any]]:
+        from . import approval_history
+
+        if desktop_session is None:
+            return []
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_admin_requests'"
+        ).fetchone():
+            return []
+        now = time.time()
+        rows = conn.execute(
+            "SELECT * FROM pending_admin_requests WHERE state='pending' AND desktop_session=? AND expires_at>? "
+            "ORDER BY created_at ASC, request_id ASC",
+            (int(desktop_session), now),
+        ).fetchall()
+        return [approval_history.make_admin_card(row) for row in rows]
+
+    def _enqueue_admin_request(
+        self,
+        op: str,
+        req: dict[str, Any],
+        deployment: dict[str, Any],
+        session: int | None,
+    ) -> dict[str, Any]:
+        import secrets
+        from . import approval_history, project_store, shared_rebind, shared_task_start
+        from .approval import denied
+
+        if session is None:
+            raise denied("approval_session_unavailable", "缺少受保护桌面会话")
+        kind_map = {
+            "enqueue_controller_switch": "switch_lead",
+            "enqueue_rebind_request": "rebind_session",
+            "enqueue_policy_request": "policy",
+        }
+        kind = kind_map[op]
+        idem = str(req.get("idempotency_key") or "").strip()
+        if not idem or not re.fullmatch(r"[A-Za-z0-9._:-]{4,128}", idem):
+            raise denied("approval_bad_request", "缺少合法幂等键")
+        proj = req.get("project_id")
+        project_id = project_store.DEFAULT_PROJECT_ID if proj is None else proj
+        if not isinstance(project_id, str) or not project_store._PROJECT_ID_RE.fullmatch(project_id):
+            raise denied("bad_task_draft", "无效项目标识")
+
+        live_role, live_gen = self._read_live_control_state()
+        binding_gen = str((self.binding(live_role) or {}).get("generation") or "0")
+        target: dict[str, Any] = {}
+        if kind == "switch_lead":
+            if set(req) - {"op", "target_role", "idempotency_key", "project_id"}:
+                raise denied("approval_bad_request", "主控切换请求字段无效")
+            new_role = str(req.get("target_role") or "").strip().lower()
+            if new_role not in self.ALLOWED_CONTROLLERS or new_role == live_role:
+                raise denied("bad_role", "目标主控端无效或未发生变化")
+            prob_code, prob_msg = self._controller_binding_problem(new_role)
+            if prob_code:
+                raise DomainError(prob_code, prob_msg, exit_code=EXIT_BLOCKED)
+            target = {"expected_role": live_role, "target_role": new_role}
+        elif kind == "policy":
+            if set(req) - {"op", "policy", "requested_by", "reason", "idempotency_key", "project_id"}:
+                raise denied("approval_bad_request", "审批策略请求字段无效")
+            policy = str(req.get("policy") or "").strip().lower()
+            if policy not in shared_task_start.APPROVAL_POLICIES:
+                raise denied("approval_policy_invalid", "无效审批策略档位")
+            target = {
+                "policy": policy,
+                "requested_by": str(req.get("requested_by") or "workbench")[:64],
+                "reason": approval_history.redact_short(str(req.get("reason") or ""), 160),
+            }
+        else:
+            if set(req) - {"op", "role", "target_id", "idempotency_key", "project_id"}:
+                raise denied("approval_bad_request", "会话换绑请求字段无效")
+            r_role = str(req.get("role") or "").strip().lower()
+            if r_role not in shared_rebind.ROLES:
+                raise denied("rebind_bad_request", "不支持的换绑角色")
+            target_id = req.get("target_id")
+            if r_role in shared_rebind.NATIVE_ROLES:
+                if not isinstance(target_id, str) or not shared_rebind.SESSION.fullmatch(target_id):
+                    raise denied("rebind_bad_request", "原生换绑必须提供合法目标会话标识")
+            elif target_id is not None:
+                raise denied("rebind_bad_request", "手动端换绑无需传入会话标识")
+            target = {"role": r_role, **({"target_id": target_id} if target_id else {})}
+
+        payload_sha = digest({"kind": kind, "project_id": project_id, "target": target})
+        req_id = "adminreq-" + secrets.token_hex(16)
+        now = time.time()
+        expires_at = now + 600.0
+        target_digest = digest({
+            "deployment": deployment["deployment_id"],
+            "ledger": deployment["ledger_instance_id"],
+            "desktop": session,
+            "kind": kind,
+            "generation": live_gen,
+            "binding": binding_gen,
+            "target": target,
+            "expiresAt": expires_at,
+        })
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            approval_history.ensure_tables(conn)
+            existing = conn.execute(
+                "SELECT request_id, payload_sha256, state FROM pending_admin_requests WHERE idempotency_key=?",
+                (idem,),
+            ).fetchone()
+            if existing:
+                if existing[1] != payload_sha:
+                    conn.execute("ROLLBACK")
+                    raise DomainError("idempotency_conflict", "相同幂等键提交了不同请求内容", exit_code=EXIT_BLOCKED)
+                conn.execute("COMMIT")
+                return {"ok": True, "requestId": existing[0], "state": existing[2], "replayed": True}
+            conn.execute(
+                "INSERT INTO pending_admin_requests("
+                "request_id, idempotency_key, payload_sha256, kind, project_id, desktop_session, "
+                "deployment_id, ledger_id, target_json, control_generation, binding_generation, "
+                "digest, displayed_digest, state, expires_at, created_at, decided_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,NULL)",
+                (
+                    req_id,
+                    idem,
+                    payload_sha,
+                    kind,
+                    project_id,
+                    int(session),
+                    deployment["deployment_id"],
+                    deployment["ledger_instance_id"],
+                    canonical(target),
+                    int(live_gen),
+                    binding_gen,
+                    target_digest,
+                    payload_sha,
+                    expires_at,
+                    now,
+                ),
+            )
+            conn.execute("COMMIT")
+        return {"ok": True, "requestId": req_id, "state": "pending", "replayed": False}
+
+    def _decide_admin_request(self, deployment: dict[str, Any], req: dict[str, Any], caller: Any) -> dict[str, Any]:
+        from . import approval_history, shared_rebind, shared_task_start
+        from .approval import denied
+
+        request_id = req["request_id"]
+        decision = req["decision"]
+        if not re.fullmatch(r"adminreq-[a-f0-9]{32}", request_id) or decision not in ("status", "reject", "approve"):
+            raise denied("approval_bad_request", "管理确认标识或动作无效")
+        with self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            approval_history.ensure_tables(conn)
+            row = conn.execute("SELECT * FROM pending_admin_requests WHERE request_id=?", (request_id,)).fetchone()
+            if not row or int(row["desktop_session"]) != int(caller.session_id):
+                raise denied()
+            card = approval_history.make_admin_card(row)
+            if not hmac.compare_digest(card["displayedDigest"], req["displayed_digest"]):
+                raise denied("admin_request_changed")
+            now = time.time()
+            state = "expired" if row["state"] == "pending" and float(row["expires_at"]) <= now else str(row["state"])
+            if state != "pending" or decision == "status":
+                conn.execute("COMMIT")
+                return {"ok": True, "requestId": request_id, "state": state}
+            kind = str(row["kind"])
+            target = json.loads(row["target_json"] or "{}")
+            title_map = {
+                "switch_lead": f"切换主控至 {target.get('target_role', '')}",
+                "policy": f"调整审批策略为 {target.get('policy', '')}",
+                "rebind_session": f"申请更换 {target.get('role', '')} 会话绑定",
+            }
+            if decision == "reject":
+                if conn.execute(
+                    "UPDATE pending_admin_requests SET state='rejected', decided_at=? WHERE request_id=? AND state='pending' AND expires_at>?",
+                    (now, request_id, now),
+                ).rowcount != 1:
+                    raise denied()
+                approval_history.record_history_in_tx(
+                    conn,
+                    kind=kind,
+                    request_id=request_id,
+                    title=title_map.get(kind, "管理请求"),
+                    summary="用户在确认窗手动拒绝",
+                    outcome="rejected",
+                    project_id=str(row["project_id"]),
+                    desktop_session=int(row["desktop_session"]),
+                    meta={"request_id": request_id},
+                    created_at=float(row["created_at"]),
+                    decided_at=now,
+                )
+                conn.execute("COMMIT")
+                return {"ok": True, "requestId": request_id, "state": "rejected"}
+
+            if (
+                row["deployment_id"] != deployment["deployment_id"]
+                or row["ledger_id"] != deployment["ledger_instance_id"]
+                or self._current_desktop_session() != caller.session_id
+            ):
+                raise denied()
+            if kind == "policy":
+                shared_task_start.set_approval_policy(conn, target["policy"])
+                if conn.execute(
+                    "UPDATE pending_admin_requests SET state='approved', decided_at=? WHERE request_id=? AND state='pending' AND expires_at>?",
+                    (now, request_id, now),
+                ).rowcount != 1:
+                    raise denied()
+                approval_history.record_history_in_tx(
+                    conn,
+                    kind="policy",
+                    request_id=request_id,
+                    title=title_map["policy"],
+                    summary=target.get("reason") or "工作台发起的审批档位变更已物理确认",
+                    outcome="used",
+                    project_id=str(row["project_id"]),
+                    desktop_session=int(row["desktop_session"]),
+                    meta={"request_id": request_id, "policy": target["policy"]},
+                    created_at=float(row["created_at"]),
+                    decided_at=now,
+                )
+                conn.execute("COMMIT")
+                return {"ok": True, "requestId": request_id, "state": "committed", "approvalPolicy": target["policy"]}
+
+            if kind == "switch_lead":
+                got = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
+                live_role = str(got[0]).strip().lower() if got else self.control_role
+                live_gen = int(got[1]) if got else int(self._bound_control_gen)
+                if live_role != target["expected_role"] or live_gen != int(row["control_generation"]):
+                    conn.execute(
+                        "UPDATE pending_admin_requests SET state='stale', decided_at=? WHERE request_id=? AND state='pending'",
+                        (now, request_id),
+                    )
+                    approval_history.record_history_in_tx(
+                        conn,
+                        kind="switch_lead",
+                        request_id=request_id,
+                        title=title_map["switch_lead"],
+                        summary="主控代次已发生变化，原切换请求失效",
+                        outcome="stale",
+                        project_id=str(row["project_id"]),
+                        desktop_session=int(row["desktop_session"]),
+                        meta={"request_id": request_id},
+                        created_at=float(row["created_at"]),
+                        decided_at=now,
+                    )
+                    conn.execute("COMMIT")
+                    raise DomainError("stale", "主控代次已变更", exit_code=EXIT_BLOCKED)
+                if conn.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled') LIMIT 1").fetchone():
+                    raise DomainError("active_task_exists", "存在未结束任务，禁止中途切换主控", exit_code=EXIT_BLOCKED)
+                if self._unconfirmed_write_locks(conn_override=conn):
+                    raise DomainError("unconfirmed_write_lock", "存在未确认停写写锁，禁止切换主控", exit_code=EXIT_BLOCKED)
+                new_role = target["target_role"]
+                prob_code, prob_msg = self._controller_binding_problem(new_role, conn)
+                if prob_code:
+                    raise DomainError(prob_code, prob_msg, exit_code=EXIT_BLOCKED)
+                next_gen = live_gen + 1
+                now_iso = utcnow()
+                conn.execute(
+                    "INSERT INTO control_state(id, control_role, generation, updated_at) VALUES (1, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET control_role=excluded.control_role, "
+                    "generation=excluded.generation, updated_at=excluded.updated_at",
+                    (new_role, next_gen, now_iso),
+                )
+                conn.execute(
+                    "INSERT INTO events(ts, type, task_id, role, actor, payload) VALUES (?, ?, '', ?, ?, ?)",
+                    (
+                        now_iso,
+                        "control.role_switched",
+                        new_role,
+                        live_role,
+                        canonical({"previous": live_role, "control_role": new_role, "generation": next_gen}),
+                    ),
+                )
+                if conn.execute(
+                    "UPDATE pending_admin_requests SET state='approved', decided_at=? WHERE request_id=? AND state='pending' AND expires_at>?",
+                    (now, request_id, now),
+                ).rowcount != 1:
+                    raise denied()
+                approval_history.record_history_in_tx(
+                    conn,
+                    kind="switch_lead",
+                    request_id=request_id,
+                    title=title_map["switch_lead"],
+                    summary=f"已将主控从 {live_role}（第 {live_gen} 代）切换为 {new_role}（第 {next_gen} 代）",
+                    outcome="used",
+                    project_id=str(row["project_id"]),
+                    desktop_session=int(row["desktop_session"]),
+                    roles=[{"name": live_role, "is_lead": False}, {"name": new_role, "is_lead": True}],
+                    meta={"request_id": request_id, "generation": str(next_gen)},
+                    created_at=float(row["created_at"]),
+                    decided_at=now,
+                )
+                conn.execute("COMMIT")
+                self.control_role = new_role
+                self._bound_control_role, self._bound_control_gen = new_role, next_gen
+                return {"ok": True, "requestId": request_id, "state": "committed", "control_role": new_role, "generation": next_gen}
+
+            # kind == "rebind_session" -> bridge cleanly into shared_rebind (releasing tx before nested call)
+            if conn.execute(
+                "UPDATE pending_admin_requests SET state='approved', decided_at=? WHERE request_id=? AND state='pending' AND expires_at>?",
+                (now, request_id, now),
+            ).rowcount != 1:
+                raise denied()
+            approval_history.record_history_in_tx(
+                conn,
+                kind="rebind_session",
+                request_id=request_id,
+                title=title_map["rebind_session"],
+                summary="已在确认窗授权发起会话换绑流程",
+                outcome="approved",
+                project_id=str(row["project_id"]),
+                desktop_session=int(row["desktop_session"]),
+                roles=[{"name": str(target.get("role") or ""), "is_lead": False}],
+                meta={"request_id": request_id},
+                created_at=float(row["created_at"]),
+                decided_at=now,
+            )
+            conn.execute("COMMIT")
+        rebind_req = {"op": "rebind_session", "role": target["role"]}
+        if "target_id" in target:
+            rebind_req["target_id"] = target["target_id"]
+        issued = shared_rebind.issue(self, deployment, rebind_req, int(caller.session_id))
+        return {**issued, "requestId": issued.get("requestId", request_id), "adminRequestId": request_id}
+
     def _handle_approval(self, op: str, req: dict[str, Any], caller: Any) -> dict[str, Any]:
         from .admin_auth import AdminTokenContext
         from .approval import denied, register_connection, require_approver, require_medium_dsh
@@ -3143,6 +3530,12 @@ class Service:
                     if op == "task_draft_status":
                         return shared_task_start.draft_status(self, req, session)
                     return shared_task_start.propose(self, deployment, req, session)
+                if op in ("enqueue_controller_switch", "enqueue_rebind_request", "enqueue_policy_request"):
+                    if not starts_enabled:
+                        raise denied("task_start_disabled", "当前部署未启用审批队列")
+                    session = self._current_desktop_session()
+                    require_medium_dsh(caller, self._medium_dsh_sid, session, no_ui_access=True)
+                    return self._enqueue_admin_request(op, req, deployment, session)
                 if op == "rebind_session":
                     if not starts_enabled:
                         raise denied("rebind_endpoint_unavailable", "当前部署未启用会话换绑")
@@ -3190,6 +3583,7 @@ class Service:
                                 if starts_enabled:
                                     result['requests'].extend(shared_task_start.pending(conn, desktop_session))
                                     result['requests'].extend(shared_rebind.pending(conn, desktop_session))
+                                    result['requests'].extend(self._pending_admin_requests(conn, desktop_session))
                                     controller = conn.execute("SELECT control_role,generation FROM control_state WHERE id=1").fetchone()
                                     if controller:
                                         result['controller'] = {'role': controller[0], 'generation': controller[1]}
@@ -3198,6 +3592,10 @@ class Service:
                         if production and result.get("ok") is True:
                             self._desktop_anchor = desktop_session
                         return result
+                    if req["request_id"].startswith("adminreq-"):
+                        if not starts_enabled:
+                            raise denied("task_start_disabled", "当前部署未启用审批队列")
+                        return self._decide_admin_request(deployment, req, caller)
                     if req["request_id"].startswith("rebind-"):
                         if not starts_enabled:
                             raise denied("rebind_endpoint_unavailable", "当前部署未启用会话换绑")
@@ -3416,14 +3814,19 @@ class Service:
                     allowed += ("send_mcp_message",)
                 if getattr(self, "_production_task_preauth", False):
                     allowed += ("propose_task", "task_draft_status", "pending_drafts_summary", "task_conclusions_summary",
-                                "blueprint_context", "register_blueprint_revision")
+                                "blueprint_context", "register_blueprint_revision",
+                                "approval_history_summary", "enqueue_controller_switch",
+                                "enqueue_rebind_request", "enqueue_policy_request")
                 high_decision_path = (
                     getattr(self, "_approval_desktop_mode", "separate_session") == "same_desktop_high"
-                    and (op in ("approval_pending", "approval_decide", "approval_set_policy", "approval_switch_controller", "rebind_session") or
+                    and (op in ("approval_pending", "approval_decide", "approval_history",
+                                "approval_set_policy", "approval_switch_controller", "rebind_session") or
                          (op == 'shared_pilot_step' and self._shared_ledger_test))
                 )
                 if op not in allowed and not high_decision_path:
                     return {"ok": False, "code": "approval_dsh_scope_denied", "error": "指定 DSH SID 只允许专用调用"}
+        if op in ("approval_history", "approval_history_summary"):
+            return self._handle_approval_history_readonly(op, req, caller_token)
         if matrix_entry["category"] == "approval":
             if self._production_mode or self._kimiwork_runtime is not None or getattr(self, "_manual_runtimes", None):
                 with self.store.lock():

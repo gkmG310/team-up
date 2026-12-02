@@ -439,7 +439,10 @@ class WorkbenchP2ApiTests(unittest.TestCase):
         self.assertTrue(res["requires_high_il"])
         self.assertEqual(res["target_policy"], "auto")
         self.assertEqual(res["status"], "pending_approval")
-        call.assert_not_called()
+        self.assertTrue(
+            all(c.args and c.args[0] == "enqueue_policy_request" for c in call.call_args_list),
+            f"unexpected coordinator calls: {call.call_args_list}",
+        )
 
         self.assertEqual(
             self._req(port, "POST", "/api/policy/request", body={"policy": "invalid"}, headers=post_headers)[0],
