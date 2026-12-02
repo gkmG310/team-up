@@ -574,6 +574,31 @@ def has_policy(conn, task_id):
             and conn.execute("SELECT 1 FROM task_preauthorizations WHERE task_id=?", (task_id,)).fetchone()) is not None
 
 
+def _can_read_back_native_dispatch(conn, task_id, role):
+    current = conn.execute(
+        "SELECT b.status,a.state,a.delivery_id,a.worktree_json FROM branches b JOIN attempts a "
+        "ON a.task_id=b.task_id AND a.role=b.role AND a.attempt_no=b.current_attempt "
+        "WHERE b.task_id=? AND b.role=? AND b.harness=? AND b.session_key=? "
+        "AND CAST(b.current_attempt AS INTEGER)>0",
+        (task_id, role, role, role),
+    ).fetchone()
+    if current is None:
+        return False
+    branch_state, attempt_state, delivery_id, raw_worktree = current
+    if not isinstance(delivery_id, str) or not delivery_id.strip():
+        return False
+    try:
+        worktree = json.loads(raw_worktree or "{}")
+    except (TypeError, ValueError):
+        return False
+    if (not isinstance(worktree, dict) or worktree.get("execution_origin") == "headless_cli"
+            or worktree.get("dispatch_mode") == "manual_wake"):
+        return False
+    return ((branch_state == "running" and attempt_state == "delivered")
+            or (branch_state in ("blocked", "delivering")
+                and attempt_state in ("unknown", "delivering", "needs_verification")))
+
+
 def advance(service, deployment):
     """Advance at most one step from the High-approved plan."""
     if not enabled(service, deployment):
@@ -581,7 +606,7 @@ def advance(service, deployment):
 
     def blocked_step(conn, task_id):
         return conn.execute(
-            "SELECT step_id,action,state,result_json FROM shared_pilot_steps "
+            "SELECT step_id,action,state FROM shared_pilot_steps "
             "WHERE task_id=? AND state<>'committed' AND action IN ('dispatch','review','codex_handback') "
             "ORDER BY rowid LIMIT 1",
             (task_id,),
@@ -629,39 +654,29 @@ def advance(service, deployment):
                     return
                 blocked = blocked_step(conn, task_id)
                 if blocked:
-                    b_step_id, b_action, b_state, b_result = blocked
-                    if b_action == "dispatch" and b_state == "unknown":
-                        role_hint = ""
-                        try:
-                            parsed = json.loads(b_result or "{}")
-                            if isinstance(parsed, dict) and isinstance(parsed.get("role"), str):
-                                role_hint = parsed["role"]
-                        except ValueError:
-                            pass
-                        if not role_hint:
-                            row = conn.execute(
-                                "SELECT role FROM shared_pilot_dispatch_roles WHERE task_id=? AND step_id=?",
-                                (task_id, b_step_id),
-                            ).fetchone()
-                            if row:
-                                role_hint = str(row[0])
-                        if not role_hint and b_step_id.startswith(f"run-{task_id}-dispatch-"):
-                            role_hint = b_step_id[len(f"run-{task_id}-dispatch-"):]
-                        if role_hint in ("dsh", "opencode"):
-                            existing = conn.execute(
-                                "SELECT count(*) FROM shared_pilot_steps "
-                                "WHERE task_id=? AND action='verify_delivery' AND step_id LIKE ?",
-                                (task_id, f"run-{task_id}-verify_delivery-{role_hint}-%"),
-                            ).fetchone()[0]
-                            if existing < 12:
-                                recover_role = role_hint
-                                retry_epoch = f"r{existing + 1}"
-                            else:
-                                return
-                        else:
-                            return
-                    else:
+                    step_id, action, state = blocked
+                    if (action, state) != ("dispatch", "unknown"):
                         return
+                    reserved = conn.execute(
+                        "SELECT role FROM shared_pilot_dispatch_roles WHERE task_id=? AND step_id=?",
+                        (task_id, step_id),
+                    ).fetchall()
+                    prefix = f"run-{task_id}-dispatch-"
+                    role = (reserved[0][0] if len(reserved) == 1 else
+                            step_id[len(prefix):] if not reserved and step_id.startswith(prefix) else "")
+                    if (role not in ("dsh", "opencode") or role not in roles
+                            or not _can_read_back_native_dispatch(conn, task_id, role)):
+                        # Keep the original reservation and write lock for independent review.
+                        return
+                    existing = conn.execute(
+                        "SELECT count(*) FROM shared_pilot_steps "
+                        "WHERE task_id=? AND action='verify_delivery' AND step_id LIKE ?",
+                        (task_id, f"run-{task_id}-verify_delivery-{role}-%"),
+                    ).fetchone()[0]
+                    if existing >= 12:
+                        return
+                    recover_role = role
+                    retry_epoch = f"r{existing + 1}"
         if not current:
             _promote(service, deployment, session)
             return

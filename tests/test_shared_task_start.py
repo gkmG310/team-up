@@ -68,6 +68,26 @@ class SharedTaskStartTests(unittest.TestCase):
             {"op": "approval_decide", "request_id": card["requestId"],
              "displayed_digest": card["displayedDigest"], "decision": decision, **change}, token or self.high)
 
+    def test_dispatch_exception_keeps_reservation_and_records_only_a_reason_code(self):
+        issuer = self.deployment["trusted_issuers"]["shared-setup"]
+        issuer["fingerprint_sha256"] = hashlib.sha256(issuer["key_material"].encode()).hexdigest()
+        self.assertEqual(self.propose()["state"], "pending")
+        task = self.decide(self.card())["taskId"]
+        request = {"op": "shared_pilot_step", "step_id": "fixture-dispatch",
+                   "task_id": task, "action": "dispatch", "payload": {"roles": ["codex"]}}
+        with patch.object(self.service, "_shared_codex_summary_root", return_value=self.service.root), \
+             patch.object(self.service, "dispatch",
+                          side_effect=DomainError("worktree_binding_stale", "private diagnostic data")) as call:
+            with self.assertRaises(DomainError):
+                self.service._execute_shared_pilot_step(request, self.deployment)
+            readback = self.service._execute_shared_pilot_step(request, self.deployment)
+        call.assert_called_once()
+        self.assertEqual(readback["state"], "unknown")
+        self.assertEqual(readback["result"], {
+            "ok": False, "role": "codex", "phase": "unknown", "code": "worktree_binding_stale",
+        })
+        self.assertEqual(self.service.store.rows("attempts", task_id=task), [])
+
     def test_propose_cli_accepts_powershell_bom_and_normalizes_hex_id(self):
         from scripts import approval_window
 

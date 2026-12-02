@@ -362,6 +362,70 @@ class DshBridgeProductionGateAndLagTests(unittest.TestCase):
 
 
 class VerifyDeliveryRecoveryTests(unittest.TestCase):
+    def test_advance_holds_unknown_dispatch_without_a_recoverable_native_attempt(self):
+        fixture = start_fixture.SharedTaskStartTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        svc, dep = fixture.service, fixture.deployment
+        issuer = dep["trusted_issuers"]["shared-setup"]
+        issuer["fingerprint_sha256"] = hashlib.sha256(issuer["key_material"].encode()).hexdigest()
+        dep["attempt_worktree"] = {"pilot_base": "a" * 40}
+        fixture.draft["plan"] = {"codex": "Review", "dsh": "First worker", "opencode": "Second worker"}
+        self.assertEqual(fixture.propose()["state"], "pending")
+        committed = fixture.decide(fixture.card())
+        self.assertEqual(committed["state"], "committed")
+        task_id = committed["taskId"]
+        dispatch_id = f"run-{task_id}-dispatch-dsh"
+        with svc.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            steps.ensure_tables(conn)
+            steps.begin(conn, step_id=dispatch_id, task_id=task_id, action="dispatch",
+                        args={"roles": ["dsh"], "isolated_retry": {"expected_attempt": 0, "base": "a" * 40}})
+            conn.execute("COMMIT")
+        svc.store.record("fixture.summary_started", rows={
+            "attempts": {"task_id": task_id, "role": "codex", "attempt_no": "1",
+                         "state": "running", "write_state": "writing"},
+            "branches": svc._branch_put(task_id, "codex", status="running", current_attempt="1"),
+        })
+
+        for label, current, attempt_fields in (
+            ("a0, no attempt", "0", None),
+            ("current attempt missing", "1", None),
+            ("only a stale attempt", "2", {}),
+            ("attempt without delivery identity", "1", {"delivery_id": ""}),
+            ("headless attempt", "1", {"worktree_json": json.dumps({
+                "dispatch_mode": "manual_wake", "execution_origin": "headless_cli",
+            })}),
+            ("attempt no longer awaits readback", "1", {"state": "claimed"}),
+        ):
+            with self.subTest(case=label):
+                with svc.store.connect() as conn:
+                    conn.execute("DELETE FROM attempts WHERE task_id=? AND role='dsh'", (task_id,))
+                rows = {"branches": svc._branch_put(task_id, "dsh", status="pending" if current == "0" else "blocked",
+                                                    current_attempt=current)}
+                if attempt_fields is not None:
+                    rows["attempts"] = {
+                        "task_id": task_id, "role": "dsh", "attempt_no": "1", "state": "unknown",
+                        "write_state": "unknown", "delivery_id": "DEL-fixture", **attempt_fields,
+                    }
+                svc.store.record("fixture.dispatch_unconfirmed", rows=rows)
+                before = svc.store.rows("attempts", task_id=task_id)
+                with (
+                    patch.object(svc, "_execute_shared_pilot_step", wraps=svc._execute_shared_pilot_step) as step,
+                    patch.object(svc.adapters, "verify") as verify,
+                ):
+                    for _ in range(3):
+                        start.advance(svc, dep)
+                step.assert_not_called()
+                verify.assert_not_called()
+                self.assertEqual(svc.store.rows("attempts", task_id=task_id), before)
+                self.assertEqual(svc.branch(task_id, "opencode")["current_attempt"], "0")
+                with svc.store.connect() as conn:
+                    saved = conn.execute(
+                        "SELECT step_id, state, result_json FROM shared_pilot_steps WHERE task_id=?", (task_id,),
+                    ).fetchall()
+                self.assertEqual([tuple(row) for row in saved], [(dispatch_id, "unknown", "{}")])
+
     def test_advance_recovers_unknown_dsh_dispatch_to_committed_and_resumes(self):
         fixture = start_fixture.SharedTaskStartTests()
         self.addCleanup(fixture.doCleanups)

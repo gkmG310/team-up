@@ -2863,6 +2863,24 @@ class Service:
                             result = getattr(self, action)(task_id=task_id, actor='codex', **payload)
                 else:
                     result = getattr(self, action)(task_id=task_id, actor='codex', **payload)
+            except (DomainError, OSError, ValueError, sqlite3.Error) as exc:
+                if action != 'dispatch':
+                    raise
+                code = exc.code if isinstance(exc, DomainError) else 'dispatch_storage_unavailable'
+                if not isinstance(code, str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', code):
+                    code = 'dispatch_unverified'
+                # The call may already have touched a host or reserved its worktree.
+                # Preserve the reservation and only add a bounded reason code.
+                with self.store.connect() as conn:
+                    conn.execute('BEGIN IMMEDIATE')
+                    current = conn.execute('SELECT state FROM shared_pilot_steps WHERE step_id=?',
+                                           (step_id,)).fetchone()
+                    if current and current[0] == 'unknown':
+                        steps.note_unknown(conn, step_id=step_id, fingerprint=record['argsSha256'],
+                                           result={'ok': False, 'role': payload['roles'][0],
+                                                   'phase': 'unknown', 'code': code})
+                    conn.execute('COMMIT')
+                raise
             finally:
                 self.set_operation_grant(None)
                 self._shared_pilot_step_context = None
