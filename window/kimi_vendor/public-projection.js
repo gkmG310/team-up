@@ -248,6 +248,7 @@
     };
     const acceptance = (value, path) => {
       const result = pick(value, ["id", "attemptId", "receiptId", "acceptedAt", "verificationState", "sourceRef", "sourceVerified", "contentRef", "contentVerified"], path);
+      if (isObject(value && value.verification)) result.verification = verification(value.verification, `${path}.verification`);
       result.branchBinding = pick(value.branchBinding, ["agentId", "hostRef", "sessionRef", "attemptId", "assignmentId"], `${path}.branchBinding`);
       result.artifactIds = idList(value.artifactIds, `${path}.artifactIds`);
       return result;
@@ -332,9 +333,38 @@
       summary: "异常详情在原应用核对。",
       nextAction: "回原应用核对；看板不执行写操作"
     }), (index) => ({ id: `INVALID-EXCEPTION-${index}`, agentId: null, type: "projection-invalid", stop: {}, nextAction: "回原应用核对" }));
+    const SAFE_STAGE_LABELS = new Set([
+      "未开始", "待接收", "进行中", "等待上下文", "待审批", "已交回",
+      "阻塞待处理", "已暂停派工", "待核", "已验收", "已验收 · 当前待核", "已取消"
+    ]);
+    const SAFE_HISTORY_CURRENT = new Set(["accepted", "not_checked", "needs_verification", "pending"]);
+    const SAFE_HISTORY_GAPS = new Set([
+      "工件缺失或摘要不一致", "历史交回或验收关联待核", "证据文件不可读或校验失败", "历史汇总读取失败"
+    ]);
     let task = null;
     if (raw && raw.task !== null) {
-      if (isObject(raw.task)) task = { ...pick(raw.task, ["id", "round", "originator", "updatedAt"], "task"), title: "原会话任务（标题不展示）", goal: "只读状态投影", stage: {} };
+      if (isObject(raw.task)) {
+        const rawStage = isObject(raw.task.stage) ? raw.task.stage : null;
+        const projectedStage = {};
+        if (rawStage) {
+          if (Number.isInteger(rawStage.total) && rawStage.total > 0 && rawStage.total <= 20) projectedStage.total = rawStage.total;
+          if (Number.isInteger(rawStage.current) && rawStage.current > 0 && rawStage.current <= 20) projectedStage.current = rawStage.current;
+          if (typeof rawStage.label === "string" && SAFE_STAGE_LABELS.has(rawStage.label)) projectedStage.label = rawStage.label;
+        }
+        task = { ...pick(raw.task, ["id", "round", "originator", "updatedAt"], "task"), title: "原会话任务（标题不展示）", goal: "只读状态投影", stage: projectedStage };
+        if (isObject(raw.task.historyVerification)) {
+          const hv = raw.task.historyVerification;
+          task.historyVerification = {
+            historicalAccepted: hv.historicalAccepted === true,
+            current: SAFE_HISTORY_CURRENT.has(hv.current) ? hv.current : "pending",
+            gaps: Array.isArray(hv.gaps)
+              ? hv.gaps.slice(0, 8).map((g) => (typeof g === "string" && SAFE_HISTORY_GAPS.has(g) ? g : "历史验收核验待核"))
+              : [],
+            receiptRequired: hv.receiptRequired === true,
+            collectReady: hv.collectReady === true
+          };
+        }
+      }
       else issue("task");
     }
     const source = pick(raw && raw.source, ["kind", "origin", "snapshotId", "testFixture", "connectedToNativeSessions"], "source");

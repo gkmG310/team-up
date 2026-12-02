@@ -475,6 +475,8 @@ main { padding: 16px 0 32px; }
 .chat-msg-status-dot {
   display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 500; color: var(--warn);
 }
+.chat-msg-status-dot.is-ok { color: var(--ok); }
+.chat-msg-status-dot.is-muted { color: var(--ink-tertiary); }
 .chat-text { font-size: 13px; line-height: 1.55; color: var(--ink); overflow-wrap: anywhere; }
 
 /* Frameless Lead Thinking Disclosure */
@@ -506,6 +508,7 @@ main { padding: 16px 0 32px; }
 .chat-plan-state.is-backlog { color: var(--ink-tertiary); }
 .chat-plan-state.is-executing { color: var(--executing); }
 .chat-plan-state.is-review, .chat-plan-state.is-done { color: var(--ok); }
+.chat-plan-state.is-warn { color: var(--warn); }
 
 .chat-msg-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 3px; }
 .chat-link-btn {
@@ -602,6 +605,7 @@ main { padding: 16px 0 32px; }
 .col-dot.is-backlog { background: var(--ink-tertiary); }
 .col-dot.is-executing { background: var(--executing); }
 .col-dot.is-review { background: var(--warn); }
+.col-dot.is-done { background: var(--ok); }
 .col-count { margin-left: auto; font-size: 11px; color: var(--ink-tertiary); font-variant-numeric: tabular-nums; }
 .kanban-col-body {
   flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 10px;

@@ -227,6 +227,8 @@
   const colBacklog = document.getElementById("kanban-col-backlog");
   const colExecuting = document.getElementById("kanban-col-executing");
   const colReview = document.getElementById("kanban-col-review");
+  const colReviewDot = document.getElementById("kanban-dot-review");
+  const colReviewTitle = document.getElementById("kanban-title-review");
   const countBacklog = document.getElementById("kanban-count-backlog");
   const countExecuting = document.getElementById("kanban-count-executing");
   const countReview = document.getElementById("kanban-count-review");
@@ -272,6 +274,7 @@
   const seenPostEventIds = new Set();
   const archivedLiveTasks = new Map();
   let seenLiveApprovalSig = "";
+  let seenLiveTerminalSig = "";
   let liveQuotasOverride = null;
   let liveProvidersByRole = null;
   let pendingProviderSwitches = [];
@@ -439,8 +442,226 @@
     return roles.find(([id]) => id === roleId)?.[1] || rawName || roleId;
   }
 
-  function humanDeliverable(roleId, agent, latestReceipt) {
+  const SAFE_PUBLIC_GAPS = new Set([
+    "工件缺失或摘要不一致",
+    "历史交回或验收关联待核",
+    "证据文件不可读或校验失败",
+    "历史汇总读取失败",
+  ]);
+
+  function sanitizePublicGaps(rawGaps) {
+    if (!Array.isArray(rawGaps)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawGaps) {
+      if (typeof item !== "string" || !item.trim()) continue;
+      const safe = SAFE_PUBLIC_GAPS.has(item.trim()) ? item.trim() : "工件或证据核验待核";
+      if (!seen.has(safe)) {
+        seen.add(safe);
+        out.push(safe);
+      }
+    }
+    return out;
+  }
+
+  function verificationHasDrift(ver) {
+    if (!ver || typeof ver !== "object") return false;
+    if (ver.comparisonStatus === "mismatch") return true;
+    if (ver.currentStatus === "missing" || ver.currentStatus === "unreadable") return true;
+    if (ver.registeredStatus === "missing" || ver.registeredStatus === "invalid") return true;
+    return false;
+  }
+
+  function agentHasEvidencedDrift(agent) {
+    if (!agent || typeof agent !== "object") return false;
+    const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
+    for (const receipt of receipts) {
+      if (!receipt || typeof receipt !== "object") continue;
+      if (verificationHasDrift(receipt.verification)) return true;
+      const artifacts = Array.isArray(receipt.artifacts) ? receipt.artifacts : [];
+      for (const artifact of artifacts) {
+        if (artifact && verificationHasDrift(artifact.verification)) return true;
+      }
+    }
+    const acceptances = Array.isArray(agent.acceptances) ? agent.acceptances : [];
+    for (const acc of acceptances) {
+      if (!acc || typeof acc !== "object") continue;
+      if (["mismatch", "missing", "invalid"].includes(acc.verificationState)) return true;
+      if (verificationHasDrift(acc.verification)) return true;
+    }
+    return false;
+  }
+
+  function agentHasMatchingAcceptance(agent) {
+    if (!agent || typeof agent !== "object") return false;
+    const currentAttempt = String(agent?.assignment?.currentAttemptId || "").trim();
+    if (!currentAttempt) return false;
+    const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
+    const returned = receipts.filter((r) => r && typeof r === "object"
+      && r.kind === "returned"
+      && String(r.id || "").trim()
+      && String(r.attemptId || "").trim() === currentAttempt
+      && (r.state === undefined || r.state === null || r.state === "completed"));
+    if (!returned.length) return false;
+    const latestReturned = returned[returned.length - 1];
+    const latestReceiptId = String(latestReturned.id || "").trim();
+    if (!latestReceiptId) return false;
+    const acceptances = Array.isArray(agent.acceptances) ? agent.acceptances : [];
+    return acceptances.some((acc) => {
+      if (!acc || typeof acc !== "object" || !String(acc.id || "").trim()) return false;
+      if (["mismatch", "missing", "invalid"].includes(acc.verificationState)) return false;
+      if (verificationHasDrift(acc.verification)) return false;
+      const accRcp = String(acc.receiptId || "").trim();
+      const accAtt = String(acc.attemptId || "").trim();
+      return Boolean(accRcp && accAtt && accRcp === latestReceiptId && accAtt === currentAttempt);
+    });
+  }
+
+  function classifyTaskAcceptance(snapshot) {
+    const hv = snapshot?.task?.historyVerification;
+    const stageLabel = snapshot?.task?.stage?.label || "";
+    const agents = Array.isArray(snapshot?.agents) ? snapshot.agents : [];
+    const historicalAccepted = Boolean(hv ? hv.historicalAccepted === true : stageLabel === "已验收");
+    if (!historicalAccepted) {
+      return {
+        kind: "none",
+        historicalAccepted: false,
+        isTerminal: stageLabel === "已取消",
+        current: hv?.current || "pending",
+        gaps: [],
+        hasDrift: false,
+        statusLabel: stageLabel === "已取消" ? "已取消" : "",
+        statusNote: stageLabel === "已取消" ? "任务已取消" : "",
+      };
+    }
+    const gaps = sanitizePublicGaps(hv?.gaps);
+    const anyAgentDrift = agents.some(agentHasEvidencedDrift);
+    const hasDrift = hv?.current === "needs_verification" || gaps.length > 0 || anyAgentDrift;
+    if (hasDrift) {
+      return {
+        kind: "accepted_drift",
+        historicalAccepted: true,
+        isTerminal: true,
+        current: "needs_verification",
+        gaps,
+        hasDrift: true,
+        statusLabel: "历史已验收 · 当前待核",
+        statusNote: gaps.length ? `历史已验收 · 当前待核（${gaps.join("；")}）` : "历史已验收 · 检测到漂移待核",
+      };
+    }
+    if (hv?.current === "accepted") {
+      return {
+        kind: "accepted_verified",
+        historicalAccepted: true,
+        isTerminal: true,
+        current: "accepted",
+        gaps: [],
+        hasDrift: false,
+        statusLabel: "已验收",
+        statusNote: "已验收 · 当前工件核验一致",
+      };
+    }
+    if (hv?.current === "not_checked") {
+      return {
+        kind: "accepted_historical",
+        historicalAccepted: true,
+        isTerminal: true,
+        current: "not_checked",
+        gaps: [],
+        hasDrift: false,
+        statusLabel: "历史已验收",
+        statusNote: "历史已验收 · 未重读原文件",
+      };
+    }
+    return {
+      kind: "accepted_unchecked",
+      historicalAccepted: true,
+      isTerminal: true,
+      current: typeof hv?.current === "string" && hv.current ? hv.current : "pending",
+      gaps: [],
+      hasDrift: false,
+      statusLabel: "历史已验收 · 当前未核",
+      statusNote: "历史已验收 · 当前未核",
+    };
+  }
+
+  function classifyLiveAgentState(agent, taskAcceptance) {
+    const receipts = Array.isArray(agent?.receipts) ? agent.receipts : [];
+    const hasReturned = receipts.some((r) => r?.kind === "returned");
+    const actState = agent?.activity?.state || "pending";
+    if (!taskAcceptance?.historicalAccepted) {
+      const st = hasReturned ? "returned" : actState;
+      const [stText, stTone] = activityLabels[st] || [st || "待开始", "pending"];
+      return {
+        statusKey: st,
+        statusText: stText,
+        chipTone: stTone,
+        col: mapAgentColumn(agent, receipts),
+        planState: ["returned", "accepted"].includes(st) ? "review" : ["executing", "working"].includes(st) ? "executing" : "backlog",
+      };
+    }
+    if (actState === "blocked") {
+      return {
+        statusKey: "blocked",
+        statusText: "需要协助",
+        chipTone: "blocked",
+        col: "review",
+        planState: "warn",
+      };
+    }
+    const ownDrift = agentHasEvidencedDrift(agent);
+    const hasAcc = agentHasMatchingAcceptance(agent);
+    if (ownDrift || actState === "needs-verification" || !hasAcc || taskAcceptance.kind === "accepted_drift") {
+      let statusText = "当前待核";
+      if (ownDrift || (taskAcceptance.kind === "accepted_drift" && hasAcc)) {
+        statusText = "历史已验收 · 当前待核";
+      } else if (hasReturned && !hasAcc) {
+        statusText = "已交回 · 待核验收";
+      }
+      return {
+        statusKey: "needs-verification",
+        statusText,
+        chipTone: "needs-verification",
+        col: "review",
+        planState: "warn",
+      };
+    }
+    if (taskAcceptance.kind === "accepted_unchecked") {
+      return {
+        statusKey: "needs-verification",
+        statusText: "历史已验收 · 当前未核",
+        chipTone: "needs-verification",
+        col: "review",
+        planState: "warn",
+      };
+    }
+    return {
+      statusKey: "accepted",
+      statusText: taskAcceptance.kind === "accepted_historical" ? "历史已验收" : "已验收",
+      chipTone: "accepted",
+      col: "review",
+      planState: "done",
+    };
+  }
+
+  function humanDeliverable(roleId, agent, latestReceipt, taskAcceptance = null) {
     const raw = latestReceipt?.summary || agent?.assignment?.title || agent?.assignment?.summary || "";
+    if (taskAcceptance?.historicalAccepted) {
+      if (taskAcceptance.kind === "accepted_drift" && (agentHasEvidencedDrift(agent) || latestReceipt?.kind === "returned")) {
+        return cleanText(raw, "历史已验收，检测到工件漂移待核");
+      }
+      if (agent?.activity?.state === "needs-verification") {
+        return cleanText(raw, "分支待核，请核对回执与验收匹配");
+      }
+      if (!agentHasMatchingAcceptance(agent)) {
+        return cleanText(raw, latestReceipt?.kind === "returned" ? "已交回，待核对应验收记录" : "分支尚无匹配交回与验收记录");
+      }
+      if (taskAcceptance.kind === "accepted_unchecked") {
+        return cleanText(raw, "已完成历史终验，当前核验状态未知或未核");
+      }
+      if (roleId === "codex") return cleanText(raw, "已完成统筹汇总与最终验收");
+      return cleanText(raw, "已完成改动并已终验");
+    }
     if (roleId === "codex") return cleanText(raw, "负责统筹各端结果与最终把关");
     if (agent?.activity?.state === "returned" || latestReceipt?.kind === "returned") {
       return cleanText(raw, "已完成改动，待你核对结果");
@@ -736,15 +957,18 @@
       status: ["状态更新", "executing", "executing"],
     };
     const [badgeText, tone, col] = toneMap[kind] || ["进展", "executing", "executing"];
-    task.cards = task.cards || {};
-    task.cards[roleId] = {
-      col,
-      statusKey: tone,
-      statusText: badgeText,
-      canDiff: roleId !== "codex" && Boolean(shownTask || task.liveTaskId),
-    };
-    if (task._routingEvent?.subtaskStates) {
-      task._routingEvent.subtaskStates[roleId] = col === "review" ? "review" : "executing";
+    const taskAccepted = ["accepted_verified", "accepted_historical", "accepted_drift", "accepted_unchecked"].includes(task.acceptanceState);
+    if (!taskAccepted) {
+      task.cards = task.cards || {};
+      task.cards[roleId] = {
+        col,
+        statusKey: tone,
+        statusText: badgeText,
+        canDiff: roleId !== "codex" && Boolean(shownTask || task.liveTaskId),
+      };
+      if (task._routingEvent?.subtaskStates) {
+        task._routingEvent.subtaskStates[roleId] = col === "review" ? "review" : "executing";
+      }
     }
     task.events.push({
       kind: "worker-report",
@@ -781,7 +1005,7 @@
     }
   }
 
-  function ensureLiveTaskSession(snapshot, waitingApproval) {
+  function ensureLiveTaskSession(snapshot, waitingApproval, taskAcceptance = classifyTaskAcceptance(snapshot)) {
     const liveProjId = typeof snapshot.projectId === "string" && snapshot.projectId.trim()
       ? snapshot.projectId.trim()
       : "proj-default";
@@ -791,6 +1015,7 @@
     if (!hasLiveTask) {
       seenLiveEventSigs.clear();
       seenLiveApprovalSig = "";
+      seenLiveTerminalSig = "";
       if (!mainProj.tasks.length) {
         const welcomeTask = {
           id: "task-welcome",
@@ -818,8 +1043,11 @@
     const liveId = snapshot.task.id;
     const liveKey = "live:" + liveId;
     const savedState = serverTaskStates.get(liveId) || serverTaskStates.get(liveKey) || null;
-    const isTerminalLabel = ["已验收", "已取消"].includes(snapshot.task?.stage?.label || "");
-    const nextLiveStatus = waitingApproval ? "approval" : (isTerminalLabel ? "done" : "executing");
+    const isTerminalLabel = Boolean(taskAcceptance?.isTerminal || ["已验收", "已取消"].includes(snapshot.task?.stage?.label || ""));
+    const effectiveWaitingApproval = taskAcceptance?.historicalAccepted ? false : waitingApproval;
+    const nextLiveStatus = taskAcceptance?.historicalAccepted
+      ? "done"
+      : (effectiveWaitingApproval ? "approval" : (isTerminalLabel ? "done" : "executing"));
     const desiredProjId = (savedState?.project_id && projects.some((p) => p.id === savedState.project_id))
       ? savedState.project_id
       : mainProj.id;
@@ -854,6 +1082,8 @@
         liveTask.projectId = destProj.id;
         liveTask.title = cleanedTitle;
         liveTask.status = nextLiveStatus;
+        liveTask.acceptanceState = taskAcceptance?.historicalAccepted ? taskAcceptance.kind : "";
+        liveTask.statusNote = taskAcceptance?.statusNote || "";
         liveTask.archived = Boolean(savedState?.archived ?? liveTask.archived);
       } else {
         liveTask = {
@@ -864,8 +1094,9 @@
           liveTaskId: liveId,
           title: cleanedTitle,
           status: nextLiveStatus,
+          acceptanceState: taskAcceptance?.historicalAccepted ? taskAcceptance.kind : "",
           archived: Boolean(savedState?.archived),
-          statusNote: "",
+          statusNote: taskAcceptance?.statusNote || "",
           events: [],
           draftTurns: [],
           discussionState: null,
@@ -879,6 +1110,7 @@
       destProj.tasks.unshift(liveTask);
       seenLiveEventSigs.clear();
       seenLiveApprovalSig = "";
+      seenLiveTerminalSig = "";
       reviewRequestSeq += 1;
       if (reviewRunBtn) reviewRunBtn.disabled = false;
       const activeExistsAnywhere = projects.some((p) => p.tasks.some((t) => t.id === activeTaskId));
@@ -892,6 +1124,8 @@
     } else {
       liveTask.title = cleanedTitle;
       liveTask.status = nextLiveStatus;
+      liveTask.acceptanceState = taskAcceptance?.historicalAccepted ? taskAcceptance.kind : "";
+      liveTask.statusNote = taskAcceptance?.statusNote || "";
       if (savedState?.project_id && liveOwnerProj && savedState.project_id !== liveOwnerProj.id && destProj !== liveOwnerProj) {
         liveOwnerProj.tasks = liveOwnerProj.tasks.filter((t) => t !== liveTask);
         liveTask.projectId = destProj.id;
@@ -903,16 +1137,12 @@
     const stardust = !isSnapshotStale() ? snapshot.stardust : null;
     const planMap = Object.fromEntries(active.map((a) => [
       a.id,
-      humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1]),
+      humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1], taskAcceptance),
     ]));
-    const subtaskStates = Object.fromEntries(active.map((a) => {
-      const receipts = Array.isArray(a.receipts) ? a.receipts : [];
-      const st = receipts.some((r) => r?.kind === "returned") ? "returned" : (a.activity?.state || "pending");
-      return [
-        a.id,
-        ["returned", "accepted"].includes(st) ? "review" : ["executing", "working"].includes(st) ? "executing" : "backlog",
-      ];
-    }));
+    const subtaskStates = Object.fromEntries(active.map((a) => [
+      a.id,
+      classifyLiveAgentState(a, taskAcceptance).planState,
+    ]));
     if (!liveTask._seeded) {
       liveTask._seeded = true;
       liveTask.events.push(
@@ -936,33 +1166,78 @@
       const roleId = agent.id;
       const roleName = humanRoleName(roleId, agent.name);
       const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
-      const st = receipts.some((r) => r?.kind === "returned") ? "returned" : (agent.activity?.state || "pending");
-      const [stText] = activityLabels[st] || [st || "待开始"];
+      const cls = classifyLiveAgentState(agent, taskAcceptance);
       const latestReceipt = receipts[receipts.length - 1];
       const runtime = stardust?.sessions?.[roleId];
-      const sig = [snapshot.task.id, st, runtime?.hooks || "", latestReceipt?.receiptId || latestReceipt?.summary || ""].join("|");
+      const sig = [
+        snapshot.task.id,
+        taskAcceptance?.kind || "none",
+        cls.statusKey,
+        cls.statusText,
+        runtime?.hooks || "",
+        latestReceipt?.receiptId || latestReceipt?.id || latestReceipt?.summary || "",
+      ].join("|");
       if (seenLiveEventSigs.get(roleId) === sig) continue;
       seenLiveEventSigs.set(roleId, sig);
 
       const hookText = runtime?.hooks === "passed" ? " · 检查通过" : runtime?.hooks === "failed" ? " · 检查未通过" : "";
-      const summary = humanDeliverable(roleId, agent, latestReceipt);
+      const summary = humanDeliverable(roleId, agent, latestReceipt, taskAcceptance);
       liveTask.events.push({
         kind: "worker-report",
         roleId,
         roleName,
-        tone: st,
-        badgeText: stText + hookText,
+        tone: cls.statusKey,
+        badgeText: cls.statusText + hookText,
         summaryText: summary,
         timeText: formatShortTime(latestReceipt?.time || snapshot.snapshotAt),
         canDiff: roleId !== "codex",
       });
     }
 
+    if (taskAcceptance?.historicalAccepted) {
+      const termSig = [snapshot.task.id, taskAcceptance.kind, taskAcceptance.gaps.join("|")].join("|");
+      if (seenLiveTerminalSig !== termSig) {
+        seenLiveTerminalSig = termSig;
+        if (taskAcceptance.kind === "accepted_verified") {
+          liveTask.events.push({
+            kind: "lead-summary",
+            actionKind: "accepted",
+            statusLabel: "已验收",
+            text: "本任务已完成最终验收，当前工件核验一致。",
+          });
+        } else if (taskAcceptance.kind === "accepted_historical") {
+          liveTask.events.push({
+            kind: "lead-summary",
+            actionKind: "accepted",
+            statusLabel: "历史已验收",
+            text: "本任务已完成历史终验；共享看板未重读原文件，如需复核原工件请到协调器核验。",
+          });
+        } else if (taskAcceptance.kind === "accepted_unchecked") {
+          liveTask.events.push({
+            kind: "lead-summary",
+            actionKind: "unchecked",
+            statusLabel: "历史已验收 · 当前未核",
+            text: "本任务已完成历史终验，当前核验状态未知或尚未完成核验。",
+          });
+        } else {
+          liveTask.events.push({
+            kind: "lead-summary",
+            actionKind: "drift",
+            statusLabel: "历史已验收 · 当前待核",
+            text: taskAcceptance.gaps.length
+              ? `本任务已完成历史终验，但当前核验发现漂移：${taskAcceptance.gaps.join("；")}。`
+              : "本任务已完成历史终验，但检测到工件或证据漂移，请核查。",
+          });
+        }
+      }
+      return;
+    }
+
     const nonCodex = active.filter((a) => a.id !== "codex");
     const allReturned = nonCodex.length > 0 && nonCodex.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
       || ["returned", "accepted"].includes(a.activity?.state));
-    const approvalSig = waitingApproval ? `${snapshot.task.id}:${queueCounts?.pending || 0}:${stardust?.notification || ""}:${allReturned ? "1" : "0"}` : "";
-    if (waitingApproval && approvalSig && seenLiveApprovalSig !== approvalSig) {
+    const approvalSig = effectiveWaitingApproval ? `${snapshot.task.id}:${queueCounts?.pending || 0}:${stardust?.notification || ""}:${allReturned ? "1" : "0"}` : "";
+    if (effectiveWaitingApproval && approvalSig && seenLiveApprovalSig !== approvalSig) {
       seenLiveApprovalSig = approvalSig;
       liveTask.events.push({
         kind: "lead-summary",
@@ -2233,13 +2508,20 @@
 
   function renderPlanList(task, routingEv) {
     const planList = node("div", "", "chat-plan-list");
+    const doneLabel = task?.acceptanceState === "accepted_historical"
+      ? "历史已验收"
+      : task?.acceptanceState === "accepted_verified"
+        ? "已验收"
+        : "已完成";
+    const warnLabel = task?.acceptanceState === "accepted_unchecked" ? "当前未核" : "已验收 · 待核";
     const subtaskStatusMap = {
       backlog: ["待开始", "is-backlog"],
       queued: ["排队中", "is-backlog"],
       pending: ["待批准", "is-backlog"],
       executing: ["进行中", "is-executing"],
       review: ["已完成", "is-review"],
-      done: ["已完成", "is-done"],
+      done: [doneLabel, "is-done"],
+      warn: [warnLabel, "is-warn"],
     };
     const planEntries = Object.entries(routingEv.draft?.plan || {});
     for (const [roleId, desc] of planEntries) {
@@ -2481,32 +2763,54 @@
         li.append(body);
         history.append(li);
       } else if (ev.kind === "lead-summary") {
+        const taskAccepted = Boolean(task && ["accepted_verified", "accepted_historical", "accepted_drift", "accepted_unchecked"].includes(task.acceptanceState));
         const li = node("li", "", "chat-msg is-lead");
         li.append(agentAvatar("lead", "is-md"));
         const body = node("div", "", "chat-msg-body");
         const head = node("div", "", "chat-msg-head");
-        const statusText = ev.actionKind === "blocker" ? "存在阻断项" : "待你确认";
-        head.append(node("strong", "主控"), node("span", statusText, "chat-msg-status-dot"));
-        body.append(head, node("p", ev.text, "chat-text"));
+        let statusText = "待你确认";
+        let statusCls = "chat-msg-status-dot";
+        let summaryBody = ev.text || "";
+        if (ev.actionKind === "blocker") {
+          statusText = "存在阻断项";
+        } else if (ev.actionKind === "accepted") {
+          statusText = ev.statusLabel || "已验收";
+          statusCls = "chat-msg-status-dot is-ok";
+        } else if (ev.actionKind === "drift") {
+          statusText = ev.statusLabel || "历史已验收 · 当前待核";
+        } else if (ev.actionKind === "unchecked") {
+          statusText = ev.statusLabel || "历史已验收 · 当前未核";
+        } else if (ev.actionKind === "confirm" && taskAccepted) {
+          statusText = "历史说明";
+          statusCls = "chat-msg-status-dot is-muted";
+          summaryBody = "（历史阶段记录）本任务已完成终验，原等待确认提示已转为历史说明，无需再确认放行。";
+        }
+        head.append(node("strong", "主控"), node("span", statusText, statusCls));
+        body.append(head, node("p", summaryBody, "chat-text"));
         const acts = node("div", "", "chat-msg-actions");
         if (isActiveLiveSnapshotTask(task)) {
-          const diffBtn = node("button", "查看改动", "chat-link-btn");
-          diffBtn.type = "button";
-          diffBtn.addEventListener("click", () => openDiffForRole("dsh"));
-          acts.append(diffBtn);
+          const diffTarget = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean)
+            || (Array.isArray(window.SANYUAN_SAMPLE?.agents) ? window.SANYUAN_SAMPLE.agents.find((a) => a?.id && a.id !== "codex")?.id : "")
+            || "";
+          if (diffTarget) {
+            const diffBtn = node("button", "查看改动", "chat-link-btn");
+            diffBtn.type = "button";
+            diffBtn.addEventListener("click", () => openDiffForRole(diffTarget));
+            acts.append(diffBtn);
+          }
         }
         if (ev.actionKind === "blocker") {
           const revBtn = node("button", "查看审查详情", "chat-link-btn is-warn-pill");
           revBtn.type = "button";
           revBtn.addEventListener("click", () => setDrawer("review"));
           acts.append(revBtn);
-        } else if (ev.actionKind === "confirm") {
+        } else if (ev.actionKind === "confirm" && !taskAccepted) {
           const confirmBtn = node("button", "去确认", "chat-link-btn is-warn-pill");
           confirmBtn.type = "button";
           confirmBtn.addEventListener("click", () => openApprovalModal("high-il-pending", null, task));
           acts.append(confirmBtn);
         }
-        body.append(acts);
+        if (acts.children?.length || acts.childNodes?.length) body.append(acts);
         li.append(body);
         history.append(li);
       }
@@ -2620,12 +2924,14 @@
     const snapshot = window.SANYUAN_SAMPLE || {};
     const stardust = !isSnapshotStale() ? snapshot.stardust : null;
     const activeTask = findActiveTask();
+    const isViewingLive = Boolean(activeTask?.kind === "live" && (!snapshot.task?.id || activeTask.liveTaskId === snapshot.task.id));
+    const taskAcceptance = isViewingLive ? classifyTaskAcceptance(snapshot) : { kind: "none", historicalAccepted: false };
 
     const backlogCards = [];
     const executingCards = [];
     const reviewCards = [];
 
-    if (activeTask?.kind === "live" && (!snapshot.task?.id || activeTask.liveTaskId === snapshot.task.id)) {
+    if (isViewingLive) {
       const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
       for (const agent of active) {
         const roleId = agent.id;
@@ -2635,10 +2941,13 @@
 
         const roleName = humanRoleName(roleId, agent.name);
         const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
-        const liveOverride = activeTask.cards?.[roleId];
-        const col = liveOverride?.col || mapAgentColumn(agent, receipts);
-        const st = liveOverride?.statusKey || (receipts.some((r) => r?.kind === "returned") ? "returned" : (agent.activity?.state || "pending"));
-        const [stText, stTone] = activityLabels[st] || [liveOverride?.statusText || st || "待开始", "pending"];
+        const liveOverride = taskAcceptance.historicalAccepted ? null : activeTask.cards?.[roleId];
+        const cls = classifyLiveAgentState(agent, taskAcceptance);
+        const col = liveOverride?.col || cls.col;
+        const st = liveOverride?.statusKey || cls.statusKey;
+        const [stText, stTone] = liveOverride?.statusKey
+          ? (activityLabels[st] || [liveOverride.statusText || st || "待开始", "pending"])
+          : [cls.statusText, cls.chipTone];
         const runtime = stardust?.sessions?.[roleId];
 
         const chips = [
@@ -2648,7 +2957,7 @@
         if (runtime?.hooks === "passed") chips.push(["检查通过", "ok"]);
         else if (runtime?.hooks === "failed") chips.push(["检查未通过", "danger"]);
 
-        const deliverable = humanDeliverable(roleId, agent, receipts[receipts.length - 1]);
+        const deliverable = humanDeliverable(roleId, agent, receipts[receipts.length - 1], taskAcceptance);
         const canDiff = roleId !== "codex" && Boolean(shownTask);
         const card = buildKanbanCard({
           cardId: "live-" + roleId,
@@ -2666,7 +2975,7 @@
       }
 
       const pendingTotal = queueCounts?.pending || 0;
-      if (pendingTotal > 0 || stardust?.notification === "pending_approval") {
+      if (!taskAcceptance.historicalAccepted && (pendingTotal > 0 || stardust?.notification === "pending_approval")) {
         reviewCards.unshift(buildKanbanCard({
           cardId: "live-approval-gate",
           title: "本次推进需要你确认后继续放行",
@@ -2732,13 +3041,32 @@
       }));
     }
 
+    const reviewTitleEl = colReviewTitle || colReview?.closest?.(".kanban-col")?.querySelector?.("h3");
+    const reviewDotEl = colReviewDot || colReview?.closest?.(".kanban-col")?.querySelector?.(".col-dot");
+    let reviewHeadingText = "待确认";
+    let reviewDotClass = "col-dot is-review";
+    let reviewEmptyHint = "暂无待确认事项";
+    const allAgentsAccepted = reviewCards.length > 0 && reviewCards.every((el) => el?.dataset?.state === "accepted");
+    if ((taskAcceptance.kind === "accepted_verified" || taskAcceptance.kind === "accepted_historical")
+      && !activeReview?.blocksRelease && (!reviewCards.length || allAgentsAccepted)) {
+      reviewHeadingText = "已验收";
+      reviewDotClass = "col-dot is-done";
+      reviewEmptyHint = "暂无已验收记录";
+    } else if (taskAcceptance.kind === "accepted_drift" || taskAcceptance.kind === "accepted_unchecked" || taskAcceptance.historicalAccepted) {
+      reviewHeadingText = taskAcceptance.kind === "accepted_unchecked" ? "已验收 · 未核" : "已验收 · 待核";
+      reviewDotClass = "col-dot is-review";
+      reviewEmptyHint = "暂无待核记录";
+    }
+    if (reviewTitleEl && reviewTitleEl.textContent !== reviewHeadingText) reviewTitleEl.textContent = reviewHeadingText;
+    if (reviewDotEl && reviewDotEl.className !== reviewDotClass) reviewDotEl.className = reviewDotClass;
+
     const prevRects = measureCardRects();
     colBacklog.replaceChildren(...backlogCards);
     if (!backlogCards.length) renderColEmpty(colBacklog, "icon-inbox", "暂无待开始分工");
     colExecuting.replaceChildren(...executingCards);
     if (!executingCards.length) renderColEmpty(colExecuting, "icon-play", "暂无进行中任务");
     colReview.replaceChildren(...reviewCards);
-    if (!reviewCards.length) renderColEmpty(colReview, "icon-badge-check", "暂无待确认事项");
+    if (!reviewCards.length) renderColEmpty(colReview, "icon-badge-check", reviewEmptyHint);
 
     countBacklog.textContent = String(backlogCards.length);
     countExecuting.textContent = String(executingCards.length);
@@ -2774,11 +3102,16 @@
     const snapshot = window.SANYUAN_SAMPLE || {};
     const live = !isSnapshotStale();
     const pending = (live ? queueCounts?.pending : 0) || 0;
-    const waitingLive = task?.kind === "live" && (pending > 0 || (live && snapshot.stardust?.notification === "pending_approval"));
+    const globalPendingSignal = pending > 0 || (live && snapshot.stardust?.notification === "pending_approval");
+    const liveAccepted = task?.kind === "live" && (!snapshot.task?.id || task.liveTaskId === snapshot.task.id)
+      && classifyTaskAcceptance(snapshot).historicalAccepted;
+    const waitingLive = task?.kind === "live" && globalPendingSignal;
     const waitingDemoApproval = task?.status === "approval" && Boolean(task.draft);
     approvalAlertBtn.hidden = !(waitingLive || waitingDemoApproval);
     if (approvalAlertLabel) {
-      approvalAlertLabel.textContent = task?.pendingStrict ? "待确认开始" : "待你确认";
+      approvalAlertLabel.textContent = task?.pendingStrict
+        ? "待确认开始"
+        : (liveAccepted && globalPendingSignal ? "待确认新事项" : "待你确认");
     }
   }
 
@@ -2833,24 +3166,37 @@
     } else {
       strictPendingDraft = null;
       strictPendingTask = null;
-      approvalModalTitle.textContent = "需要你确认";
-      const taskLabel = cleanText(targetTask?.title || snapshot.task?.title, "当前协作任务");
-      const isPendingDraft = targetTask?.kind !== "live" && targetTask?.status === "approval" && Boolean(targetTask?.draft);
-      const nonCodex = active.filter((a) => a.id !== "codex");
-      const allReturned = nonCodex.length > 0 && nonCodex.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
-        || ["returned", "accepted"].includes(a.activity?.state));
-      approvalModalSummary.textContent = isPendingDraft
-        ? "该草案已提交，请切换到桌面 Team up 确认窗批准后加入队列或开始执行："
-        : allReturned
-          ? `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后再确认放行：`
-          : `「${taskLabel}」当前有待确认事项，请切换到桌面 Team up 确认窗核对后决定是否批准：`;
-      const planSummary = targetTask?.draft?.plan
-        ? { ...targetTask.draft.plan }
-        : Object.fromEntries(active.map((a) => [a.id, humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1])]));
-      renderModalPlanRows(planSummary);
-      if (approvalModalBoundary) approvalModalBoundary.hidden = false;
-      approvalModalDiff.hidden = !diffRole?.options.length;
-      approvalModalConfirm.textContent = "去系统确认窗批准";
+      const effectiveTarget = targetTask || findActiveTask();
+      const targetIsLiveSnapshot = effectiveTarget?.kind === "live"
+        && (!snapshot.task?.id || effectiveTarget.liveTaskId === snapshot.task.id);
+      const taskAcceptance = targetIsLiveSnapshot ? classifyTaskAcceptance(snapshot) : null;
+      if (taskAcceptance?.historicalAccepted) {
+        approvalModalTitle.textContent = "人工窗有待确认的新事项";
+        approvalModalSummary.textContent = "当前查看的任务已完成历史终验；仅检测到全局待审信号，无逐任务归属证据。请切换到桌面 Team up 确认窗核对新事项。";
+        renderModalPlanRows({});
+        if (approvalModalBoundary) approvalModalBoundary.hidden = false;
+        approvalModalDiff.hidden = true;
+        approvalModalConfirm.textContent = "去系统确认窗处理";
+      } else {
+        approvalModalTitle.textContent = "需要你确认";
+        const taskLabel = cleanText(effectiveTarget?.title || snapshot.task?.title, "当前协作任务");
+        const isPendingDraft = effectiveTarget?.kind !== "live" && effectiveTarget?.status === "approval" && Boolean(effectiveTarget?.draft);
+        const nonCodex = active.filter((a) => a.id !== "codex");
+        const allReturned = nonCodex.length > 0 && nonCodex.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
+          || ["returned", "accepted"].includes(a.activity?.state));
+        approvalModalSummary.textContent = isPendingDraft
+          ? "该草案已提交，请切换到桌面 Team up 确认窗批准后加入队列或开始执行："
+          : allReturned
+            ? `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后再确认放行：`
+            : `「${taskLabel}」当前有待确认事项，请切换到桌面 Team up 确认窗核对后决定是否批准：`;
+        const planSummary = effectiveTarget?.draft?.plan
+          ? { ...effectiveTarget.draft.plan }
+          : Object.fromEntries(active.map((a) => [a.id, humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1])]));
+        renderModalPlanRows(planSummary);
+        if (approvalModalBoundary) approvalModalBoundary.hidden = false;
+        approvalModalDiff.hidden = !diffRole?.options.length;
+        approvalModalConfirm.textContent = "去系统确认窗批准";
+      }
     }
 
     approvalModal.hidden = false;
@@ -3014,8 +3360,11 @@
     } : null;
 
     const pending = queueCounts?.pending || 0;
-    const waitingApproval = pending > 0 || stardust?.notification === "pending_approval";
-    ensureLiveTaskSession(snapshot, waitingApproval);
+    const taskAcceptance = classifyTaskAcceptance(snapshot);
+    const waitingApproval = taskAcceptance.historicalAccepted
+      ? false
+      : (pending > 0 || stardust?.notification === "pending_approval");
+    ensureLiveTaskSession(snapshot, waitingApproval, taskAcceptance);
 
     const saved = Array.isArray(snapshot.bindingSessions) ? snapshot.bindingSessions : [];
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];

@@ -168,23 +168,40 @@
     return "unknown";
   }
 
+  function isHistoricalUnchecked(data) {
+    const hv = data && data.task && data.task.historyVerification;
+    return Boolean(hv && hv.historicalAccepted === true && hv.current === "not_checked"
+      && (!Array.isArray(hv.gaps) || hv.gaps.length === 0));
+  }
+
+  function isUncheckedVerification(value) {
+    return Boolean(value && value.registeredStatus === "verified"
+      && value.currentStatus === "unknown" && value.comparisonStatus === "unknown");
+  }
+
   function returnedStateInvalid(receipt) {
     return Boolean(receipt && receipt.state !== undefined && receipt.state !== null && receipt.state !== "completed");
   }
 
-  function artifactEvidenceValid(delivery, publicMode = false) {
+  function artifactEvidenceValid(delivery, publicMode = false, allowUnchecked = false) {
     const artifacts = delivery.artifacts;
     if (!Array.isArray(artifacts) || artifacts.length === 0) return false;
     const ids = artifacts.map((artifact) => normalizeId(artifact && artifact.id));
-    return ids.every(Boolean) && new Set(ids).size === ids.length && artifacts.every((artifact) => artifact && (publicMode ? projectedVerificationState(artifact.verification) === "verified" : validHash(artifact.sha256)));
+    return ids.every(Boolean) && new Set(ids).size === ids.length && artifacts.every((artifact) => artifact && (publicMode ? (projectedVerificationState(artifact.verification) === "verified" || (allowUnchecked && isUncheckedVerification(artifact.verification))) : validHash(artifact.sha256)));
   }
 
-  function acceptanceArtifactMatch(acceptance, delivery, publicMode = false) {
-    if (!artifactEvidenceValid(delivery, publicMode)) return false;
+  function acceptanceArtifactMatch(acceptance, delivery, publicMode = false, allowUnchecked = false) {
+    if (!artifactEvidenceValid(delivery, publicMode, allowUnchecked)) return false;
     const artifacts = delivery.artifacts;
     if (publicMode) {
       const ids = acceptance.artifactIds;
-      return acceptance.verificationState === "verified" && Array.isArray(ids) && ids.length === artifacts.length && ids.every(validId) && new Set(ids.map(normalizeId)).size === ids.length && artifacts.every((artifact) => ids.map(normalizeId).includes(normalizeId(artifact.id)));
+      const acceptanceVerOk = !acceptance.verification
+        || (allowUnchecked
+          ? (projectedVerificationState(acceptance.verification) === "verified" || isUncheckedVerification(acceptance.verification))
+          : projectedVerificationState(acceptance.verification) === "verified");
+      const stateValid = acceptance.verificationState === "verified"
+        || (allowUnchecked && acceptance.verificationState === "unknown" && (!acceptance.verification || isUncheckedVerification(acceptance.verification)));
+      return acceptanceVerOk && stateValid && Array.isArray(ids) && ids.length === artifacts.length && ids.every(validId) && new Set(ids.map(normalizeId)).size === ids.length && artifacts.every((artifact) => ids.map(normalizeId).includes(normalizeId(artifact.id)));
     }
     if (!acceptance.artifactHashes || typeof acceptance.artifactHashes !== "object" || Array.isArray(acceptance.artifactHashes)) return false;
     const recorded = acceptance.artifactHashes;
@@ -199,7 +216,7 @@
     return Boolean(binding && Object.keys(expected).every((key) => validId(expected[key]) && validId(binding[key]) && normalizeId(expected[key]) === normalizeId(binding[key])) && validId(record.attemptId) && normalizeId(record.attemptId) === normalizeId(expected.attemptId));
   }
 
-  function acceptanceValid(acceptance, delivery, attemptId, snapshotAt, publicMode = false, agent = null) {
+  function acceptanceValid(acceptance, delivery, attemptId, snapshotAt, publicMode = false, agent = null, allowUnchecked = false) {
     const acceptedAt = parseTime(acceptance && acceptance.acceptedAt);
     const deliveredAt = parseTime(delivery && delivery.time);
     const snapshot = parseTime(snapshotAt);
@@ -207,7 +224,7 @@
       validId(attemptId) && acceptance && validId(acceptance.id) && delivery && validId(delivery.id) &&
       validId(acceptance.receiptId) && normalizeId(acceptance.receiptId) === normalizeId(delivery.id) &&
       acceptance.attemptId === attemptId && delivery.attemptId === attemptId && matchesRecordBranch(agent, acceptance) && matchesRecordBranch(agent, delivery) && acceptedAt && deliveredAt && snapshot &&
-      deliveredAt <= snapshot && acceptedAt >= deliveredAt && acceptedAt <= snapshot && acceptanceArtifactMatch(acceptance, delivery, publicMode)
+      deliveredAt <= snapshot && acceptedAt >= deliveredAt && acceptedAt <= snapshot && acceptanceArtifactMatch(acceptance, delivery, publicMode, allowUnchecked)
     );
   }
 
@@ -238,29 +255,40 @@
     const ambiguousLatest = !hasSequence && validDeliveries.length > 1 && parseTime(validDeliveries[0].time).getTime() === parseTime(validDeliveries[1].time).getTime();
     const inspected = inspectAcceptances(agent.acceptances, publicMode);
     const acceptances = inspected.entries;
+    const allowUnchecked = Boolean(publicMode && isHistoricalUnchecked(data));
     const receiptHashState = latest ? (publicMode ? projectedVerificationState(latest.verification) : evaluateHash(latest.receiptHash)) : "missing";
+    const receiptUnchecked = Boolean(allowUnchecked && latest && isUncheckedVerification(latest.verification));
     const artifacts = latest && Array.isArray(latest.artifacts) ? latest.artifacts : [];
-    const artifactEvidenceIssue = Boolean(latest && !artifactEvidenceValid(latest, publicMode));
+    const artifactEvidenceIssue = Boolean(latest && !artifactEvidenceValid(latest, publicMode, allowUnchecked));
     const malformedAcceptance = inspected.issue || acceptances.some((acceptance) => !acceptance || !validId(acceptance.id) || !validId(acceptance.receiptId) || !validId(acceptance.attemptId) || !parseTime(acceptance.acceptedAt) || !snapshot || parseTime(acceptance.acceptedAt) > snapshot);
     const branchBindingIssue = Boolean(latest && !matchesRecordBranch(agent, latest));
-    const validAcceptance = latest ? acceptances.filter((acceptance) => acceptanceValid(acceptance, latest, attemptId, snapshotAt, publicMode, agent)).sort((a, b) => parseTime(b.acceptedAt) - parseTime(a.acceptedAt))[0] || null : null;
+    const validAcceptance = latest ? acceptances.filter((acceptance) => acceptanceValid(acceptance, latest, attemptId, snapshotAt, publicMode, agent, allowUnchecked)).sort((a, b) => parseTime(b.acceptedAt) - parseTime(a.acceptedAt))[0] || null : null;
     const currentCandidates = latest ? acceptances.filter((acceptance) => acceptance && normalizeId(acceptance.receiptId) === normalizeId(latest.id)) : [];
-    const currentAcceptanceIssue = currentCandidates.some((acceptance) => acceptance.attemptId !== attemptId || !matchesRecordBranch(agent, acceptance) || !parseTime(acceptance.acceptedAt) || parseTime(acceptance.acceptedAt) < parseTime(latest.time) || parseTime(acceptance.acceptedAt) > snapshot || !acceptanceArtifactMatch(acceptance, latest, publicMode));
+    const currentAcceptanceIssue = currentCandidates.some((acceptance) => acceptance.attemptId !== attemptId || !matchesRecordBranch(agent, acceptance) || !parseTime(acceptance.acceptedAt) || parseTime(acceptance.acceptedAt) < parseTime(latest.time) || parseTime(acceptance.acceptedAt) > snapshot || !acceptanceArtifactMatch(acceptance, latest, publicMode, allowUnchecked));
     const projectionIssue = publicMode && !branchProjectionComplete(data, agent);
     const evidenceIssue = projectionIssue || identityIssue || branchBindingIssue || invalidReturnedState || invalidDeliveryTime || sequenceIssue || ambiguousLatest || malformedAcceptance || currentAcceptanceIssue;
     let acceptanceState = "none";
     if (latest) {
-      if (validAcceptance && !evidenceIssue && receiptHashState === "verified" && !artifactEvidenceIssue) acceptanceState = "accepted";
+      const strictArtifactOk = artifactEvidenceValid(latest, publicMode, false);
+      const strictAcceptanceOk = Boolean(validAcceptance && strictArtifactOk && acceptanceArtifactMatch(validAcceptance, latest, publicMode, false));
+      const allCurrentVerified = strictAcceptanceOk && receiptHashState === "verified";
+      const allHistoricalOrVerified = Boolean(
+        allowUnchecked && validAcceptance && !artifactEvidenceIssue
+        && (receiptHashState === "verified" || receiptUnchecked)
+      );
+      if (allCurrentVerified && !evidenceIssue) acceptanceState = "accepted";
+      else if (allHistoricalOrVerified && !evidenceIssue) acceptanceState = "historical-accepted";
       else if (evidenceIssue || receiptHashState !== "verified" || artifactEvidenceIssue) acceptanceState = "verification";
       else if (acceptances.length) acceptanceState = "reaccept";
       else acceptanceState = "pending";
     } else if (projectionIssue || identityIssue || invalidReturnedState || invalidDeliveryTime || sequenceIssue || (currentReturned.length && !snapshot) || acceptances.length || inspected.issue) acceptanceState = "verification";
     const activityStates = ["pending-receipt", "executing", "waiting-context", "pending-approval", "blocked", "needs-verification"];
     const activity = agent.activity && activityStates.includes(agent.activity.state) ? agent.activity.state : "needs-verification";
-    const status = activity === "blocked" ? "blocked" : activity === "needs-verification" || acceptanceState === "verification" ? "needs-verification" : latest ? acceptanceState === "accepted" ? "codex-accepted" : "returned" : activity;
-    const acceptanceLabel = { accepted: "已验收", pending: "待验收", reaccept: "待重新验收", verification: "待核", none: "未验收" }[acceptanceState];
+    const status = activity === "blocked" ? "blocked" : activity === "needs-verification" || acceptanceState === "verification" ? "needs-verification" : latest ? (acceptanceState === "accepted" || acceptanceState === "historical-accepted") ? "codex-accepted" : "returned" : activity;
+    const acceptanceLabel = { accepted: "已验收", "historical-accepted": "历史已验收", pending: "待验收", reaccept: "待重新验收", verification: "待核", none: "未验收" }[acceptanceState];
     let reason = acceptanceState === "verification" && !latest ? "当前尝试、回执 ID 或尝试绑定缺失，无法确认交回" : "当前尝试尚无有效交回";
     if (latest && acceptanceState === "accepted") reason = `${validAcceptance.id} 对应当前尝试、最新交回与全部工件哈希`;
+    if (latest && acceptanceState === "historical-accepted") reason = `${validAcceptance.id} 已完成历史终验（共享看板未重读原文件）`;
     if (latest && acceptanceState === "pending") reason = "尚无对应当前最新交回的 Codex 验收";
     if (latest && acceptanceState === "reaccept") reason = "原验收属于旧尝试或旧交回；最新交回必须重新验收";
     if (latest && acceptanceState === "verification") {
@@ -278,14 +306,15 @@
       else if (ambiguousLatest) reason = "交回时间并列且缺少顺序号，无法确认最新记录";
       else reason = "验收或工件证据字段不完整";
     }
-    const artifactState = acceptanceState === "accepted" ? "已验收" : acceptanceState === "verification" ? "待核" : acceptanceState === "reaccept" ? "待重新验收" : latest ? "已交回" : "未交回";
+    const artifactState = acceptanceState === "accepted" ? "已验收" : acceptanceState === "historical-accepted" ? "历史已验收" : acceptanceState === "verification" ? "待核" : acceptanceState === "reaccept" ? "待重新验收" : latest ? "已交回" : "未交回";
     const deliveryState = projectionIssue || identityIssue || branchBindingIssue || invalidReturnedState || invalidDeliveryTime || sequenceIssue || ambiguousLatest ? "needs-verification" : latest ? "returned" : acceptanceState === "verification" ? "needs-verification" : "none";
     if (!participantValid) return { attemptId, latest, returned: false, deliveryState: "needs-verification", validAcceptance: null, acceptanceState: "verification", acceptanceLabel: "身份待核", status: "needs-verification", reason: "参与者 ID 缺失或规范化后重复，身份待核", receiptHashState, artifacts, artifactState: "身份待核" };
-    return { attemptId, latest, returned: Boolean(latest), deliveryState, validAcceptance: acceptanceState === "accepted" ? validAcceptance : null, acceptanceState, acceptanceLabel, status, reason, receiptHashState, artifacts, artifactState };
+    return { attemptId, latest, returned: Boolean(latest), deliveryState, validAcceptance: (acceptanceState === "accepted" || acceptanceState === "historical-accepted") ? validAcceptance : null, acceptanceState, acceptanceLabel, status, reason, receiptHashState, artifacts, artifactState };
   }
 
   function acceptanceBadge(branch) {
     if (branch.acceptanceState === "accepted") return statusBadge("codex-accepted");
+    if (branch.acceptanceState === "historical-accepted") return statusBadge("codex-accepted", "历史已验收");
     if (branch.acceptanceState === "verification") return statusBadge("needs-verification", branch.acceptanceLabel === "身份待核" ? "身份待核" : undefined);
     if (branch.acceptanceState === "reaccept") return statusBadge("waiting-context", "待重新验收");
     if (branch.acceptanceState === "pending") return statusBadge("waiting-context", "待验收");
@@ -395,6 +424,12 @@
     if (history && history.current === "needs_verification" && Array.isArray(history.gaps)) {
       const reasons = history.gaps.filter((item) => typeof item === "string" && item.length > 0);
       if (reasons.length) stage.append(element("p", "history-verification", reasons.join(" · ")));
+    } else if (history && history.historicalAccepted === true && history.current === "not_checked" && (!Array.isArray(history.gaps) || history.gaps.length === 0)) {
+      stage.append(element("p", "history-verification", "历史已验收 · 共享看板未重读原文件"));
+    } else if (history && history.historicalAccepted === true && history.current === "accepted" && (!Array.isArray(history.gaps) || history.gaps.length === 0)) {
+      stage.append(element("p", "history-verification", "历史已验收 · 当前工件已核验"));
+    } else if (history && history.historicalAccepted === true) {
+      stage.append(element("p", "history-verification", "历史已验收 · 当前未核"));
     }
     const updated = element("span");
     updated.append(icon("clock"), element("span", "", `更新 ${formatTime(data.task.updatedAt)}`));
@@ -523,7 +558,7 @@
     return disclosure(`详细回执 ${receipts.length}`, [list]);
   }
 
-  function artifactDetails(branch, publicMode = false) {
+  function artifactDetails(branch, publicMode = false, allowUnchecked = false) {
     const list = element("div", "artifact-list");
     branch.artifacts.forEach((artifact) => {
       if (!artifact) { list.append(element("p", "artifact-item", "工件内容缺失 · 待核")); return; }
@@ -535,9 +570,15 @@
       let current = registered;
       let comparison = "非公开合成样例";
       if (publicMode) {
-        registered = proof.registeredStatus === "verified" ? "已核" : proof.registeredStatus === "missing" ? "缺失 · 待核" : "待核";
-        current = proof.currentStatus === "verified" ? "已核" : proof.currentStatus === "unreadable" ? "不可读 · 待核" : proof.currentStatus === "missing" ? "缺失 · 待核" : "待核";
-        comparison = proof.comparisonStatus === "match" ? "一致" : proof.comparisonStatus === "mismatch" ? "不一致" : "待核";
+        if (allowUnchecked && isUncheckedVerification(proof)) {
+          registered = "已核";
+          current = "未重读";
+          comparison = "未重读";
+        } else {
+          registered = proof.registeredStatus === "verified" ? "已核" : proof.registeredStatus === "missing" ? "缺失 · 待核" : "待核";
+          current = proof.currentStatus === "verified" ? "已核" : proof.currentStatus === "unreadable" ? "不可读 · 待核" : proof.currentStatus === "missing" ? "缺失 · 待核" : "待核";
+          comparison = proof.comparisonStatus === "match" ? "一致" : proof.comparisonStatus === "mismatch" ? "不一致" : "待核";
+        }
       }
       item.append(row, element("span", "artifact-hash", `登记摘要：${registered} · 当前实算：${current} · 比较：${comparison}`));
       list.append(item);
@@ -546,7 +587,7 @@
   }
 
   function acceptanceBlock(agent, branch) {
-    const box = element("div", `acceptance-box${!isExtensionAgent(agent) && branch.acceptanceState === "accepted" ? " is-accepted" : branch.returned ? " is-returned" : ""}`);
+    const box = element("div", `acceptance-box${!isExtensionAgent(agent) && (branch.acceptanceState === "accepted" || branch.acceptanceState === "historical-accepted") ? " is-accepted" : branch.returned ? " is-returned" : ""}`);
     const returnedRow = element("div", "acceptance-row");
     returnedRow.append(element("span", "acceptance-caption", branch.latest ? `Agent 回执 · ${branch.latest.id}` : "Agent 回执"), branch.deliveryState === "returned" ? statusBadge("returned") : branch.deliveryState === "needs-verification" ? statusBadge("needs-verification") : element("strong", "", "尚未交回"));
     const acceptanceRow = element("div", "acceptance-row");
@@ -575,7 +616,9 @@
     nameBlock.append(name, element("div", "agent-harness", `Harness · ${agent.harness || "未记录"}`), element("div", "agent-role", `${agent.role || "职责未记录"} · 权限沿用设计`), element("div", "session-title", `目标会话 · ${agent.sessionTitle || "未记录"}`));
     if (isExtensionAgent(agent)) nameBlock.append(element("div", "extension-label", "合成扩展端 · 非试点"));
     identity.append(mark, nameBlock);
-    const headerBadge = isExtensionAgent(agent) && participantValid ? statusBadge(branch.status, branch.status === "blocked" ? "阻塞 · 验收不适用" : "验收不适用") : statusBadge(branch.status, !participantValid ? "身份待核" : undefined);
+    const headerBadge = isExtensionAgent(agent) && participantValid
+      ? statusBadge(branch.status, branch.status === "blocked" ? "阻塞 · 验收不适用" : "验收不适用")
+      : statusBadge(branch.status, !participantValid ? "身份待核" : branch.acceptanceState === "historical-accepted" && branch.status === "codex-accepted" ? "历史已验收" : undefined);
     header.append(identity, headerBadge);
     const assignmentData = agent.assignment || {};
     const assignment = element("div", "agent-assignment");
@@ -593,7 +636,7 @@
       details.append(receipts);
     }
     if (branch.artifacts.length) {
-      const artifacts = artifactDetails(branch, publicMode);
+      const artifacts = artifactDetails(branch, publicMode, Boolean(publicMode && isHistoricalUnchecked(data)));
       artifacts.dataset.detailKey = `${scope}:agent:${identityKey}:artifacts`;
       details.append(artifacts);
     }
@@ -990,12 +1033,14 @@
         const evaluated = evaluateMessage(message, data);
         if (evaluated.status === "needs-verification") exceptions.push({ id: `EX-AUTO-MESSAGE-${index}`, agentId: message && message.to, type: evaluated.delivered ? "receipt-error" : "message-undelivered", summary: "消息、回复回执或验收归属待核。", nextAction: "回原应用核对" });
       });
+      const allowUnchecked = isHistoricalUnchecked(data);
       (Array.isArray(data.agents) ? data.agents : []).forEach((agent, agentIndex) => {
         if (!agent || typeof agent !== "object") return;
         const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
         receipts.forEach((receipt, receiptIndex) => {
           if (historicalReceipt(agent, receipt)) return;
-          if (!receipt || (receipt.kind === "returned" && (projectedVerificationState(receipt.verification) !== "verified" || returnedStateInvalid(receipt))) || returnedStateInvalid(receipt)) exceptions.push({ id: `EX-AUTO-RECEIPT-${agentIndex}-${receiptIndex}`, agentId: agent.id, type: "receipt-error", nextAction: "回原应用核对" });
+          const uncheckedOk = allowUnchecked && receipt && receipt.kind === "returned" && isUncheckedVerification(receipt.verification) && !returnedStateInvalid(receipt);
+          if (!receipt || (receipt.kind === "returned" && (!uncheckedOk && projectedVerificationState(receipt.verification) !== "verified" || returnedStateInvalid(receipt))) || returnedStateInvalid(receipt)) exceptions.push({ id: `EX-AUTO-RECEIPT-${agentIndex}-${receiptIndex}`, agentId: agent.id, type: "receipt-error", nextAction: "回原应用核对" });
         });
       });
     }
