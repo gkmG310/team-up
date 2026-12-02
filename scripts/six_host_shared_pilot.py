@@ -1484,11 +1484,15 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
         roots['verifier'] = root / 'verifier-config'
         readers['verifier'] = (verifier_sid, ())
     if 'headless_cli' in request:
-        from trisession.headless_coordinator import ALL_ROLES, HEX, ROLES
+        from trisession.headless_coordinator import HEX, ROLES, SUPPORTED_CLI_ROLES
 
         cli = request['headless_cli']
         def _valid_cli_spec(role_name: str, spec: object) -> bool:
-            required = {'path', 'sha256', 'asarSha256', 'version'} if role_name == 'dsh' else {'path', 'sha256', 'version'}
+            required = (
+                {'path', 'sha256', 'asarSha256', 'version'} if role_name == 'dsh'
+                else {'path', 'sha256', 'entrySha256', 'version'} if role_name == 'zcode'
+                else {'path', 'sha256', 'version'}
+            )
             if not (
                 isinstance(spec, dict)
                 and set(spec) == required
@@ -1496,9 +1500,28 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
                 and Path(spec['path']).is_absolute()
                 and HEX.fullmatch(spec['sha256']) is not None
                 and ('asarSha256' not in spec or HEX.fullmatch(spec['asarSha256']) is not None)
+                and ('entrySha256' not in spec or HEX.fullmatch(spec['entrySha256']) is not None)
                 and len(spec['version']) <= 64
             ):
                 return False
+            if role_name == 'zcode':
+                from trisession.admin_auth import directory_physical_identity
+                cli_path = Path(spec['path'])
+                entry_path = cli_path.parent / 'resources' / 'glm' / 'zcode.cjs'
+                cli_dir = directory_physical_identity(str(cli_path.parent))
+                entry_dir = directory_physical_identity(str(entry_path.parent))
+                if (cli_path.name.casefold() != 'zcode.exe'
+                        or not cli_dir.get('ok') or cli_dir.get('hasReparseAncestor')
+                        or not entry_dir.get('ok') or entry_dir.get('hasReparseAncestor')
+                        or Path(cli_dir['realPath']) != cli_path.parent
+                        or Path(entry_dir['realPath']) != entry_path.parent
+                        or not cli_path.is_file() or cli_path.resolve(strict=True) != cli_path
+                        or not entry_path.is_file() or entry_path.resolve(strict=True) != entry_path):
+                    return False
+                with cli_path.open('rb') as exe_f, entry_path.open('rb') as js_f:
+                    if (hashlib.file_digest(exe_f, 'sha256').hexdigest() != spec['sha256']
+                            or hashlib.file_digest(js_f, 'sha256').hexdigest() != spec['entrySha256']):
+                        return False
             if role_name == 'codex':
                 from trisession.admin_auth import directory_physical_identity
                 winapps_root = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'WindowsApps'
@@ -1518,7 +1541,7 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
                     if hashlib.file_digest(executable, 'sha256').hexdigest() != spec['sha256']:
                         return False
             return True
-        if (profile[1] != 'Prod' or not isinstance(cli, dict) or not set(ROLES) <= set(cli) <= set(ALL_ROLES)
+        if (profile[1] != 'Prod' or not isinstance(cli, dict) or not set(ROLES) <= set(cli) <= set(SUPPORTED_CLI_ROLES)
                 or any(not _valid_cli_spec(role_name, spec) for role_name, spec in cli.items())):
             raise ValueError('invalid pinned desktop CLI definitions')
         credential = secrets.token_hex(32)
@@ -1526,7 +1549,7 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
             'credentialSha256': hashlib.sha256(credential.encode('ascii')).hexdigest(),
         }
         if set(cli) != set(ROLES):
-            private_record['roles'] = [role for role in ALL_ROLES if role in cli]
+            private_record['roles'] = [role for role in SUPPORTED_CLI_ROLES if role in cli]
         if 'codex' in cli:
             publication['private']['mcp/codex.json'] = make_codex_worker_endpoint(assembled['shared'], targets['codex'])
         publication['private']['headless-runner.json'] = private_record

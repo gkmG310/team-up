@@ -37,6 +37,7 @@ ROLE_CLI_FLAGS: dict[str, str | None] = {
     "kimicode": "--model",
     "dsh": "--model",
     "opencode": "-m",
+    "zcode": "--model",
     "antigravity": None,
     "kimiwork": None,
 }
@@ -400,6 +401,10 @@ def probe_host_models(
             "kimiwork", db_provs.get("kimiwork", []), db_err, supports_cli_override=False
         ),
     }
+    if db_provs.get("zcode") or (home / ".zcode").is_dir():
+        roles["zcode"] = _probe_db_backed_role(
+            "zcode", db_provs.get("zcode", []), db_err, supports_cli_override=True
+        )
     return {
         "schema": "teamup.model_probe.v1",
         "probedAt": _utc_now_iso(),

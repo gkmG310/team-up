@@ -9,6 +9,9 @@
     ["kimicode", "Kimi Code", "K"],
     ["antigravity", "Antigravity", "A"],
   ];
+  const optInRoles = {
+    zcode: ["Z-Code", "Z"],
+  };
   const hostOrigins = {
     codex: ["桌面", "icon-monitor", "desktop"],
     dsh: ["桌面", "icon-monitor", "desktop"],
@@ -16,6 +19,7 @@
     kimiwork: ["桌面", "icon-monitor", "desktop"],
     kimicode: ["CLI", "icon-terminal", "cli"],
     antigravity: ["CLI", "icon-terminal", "cli"],
+    zcode: ["CLI", "icon-terminal", "cli"],
   };
   const tierLabels = {
     auto: "常规自动 · 关键确认",
@@ -487,7 +491,7 @@
   function humanRoleName(roleId, rawName) {
     if (roleId === "user") return "你";
     if (roleId === "lead" || roleId === "coordinator") return "主控";
-    return roles.find(([id]) => id === roleId)?.[1] || rawName || roleId;
+    return roles.find(([id]) => id === roleId)?.[1] || optInRoles[roleId]?.[0] || rawName || roleId;
   }
 
   const SAFE_PUBLIC_GAPS = new Set([

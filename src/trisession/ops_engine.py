@@ -31,6 +31,8 @@ ALL_HOSTS: tuple[str, ...] = (
     "kimiwork",
     "dsh",
 )
+OPTIONAL_HOSTS: tuple[str, ...] = ("zcode",)
+EXTENDED_HOSTS: tuple[str, ...] = ALL_HOSTS + OPTIONAL_HOSTS
 
 RETIREMENT_PHASES: tuple[str, ...] = (
     "stop_plugin_components",
@@ -473,6 +475,7 @@ def _check_single_host(host: str, cfg: Any) -> dict[str, str]:
             "kimicode": "Register Kimi Code plugin manifest and check CLI pin.",
             "kimiwork": "Register raw Kimi Work manifest via official personal-market command.",
             "codex": "Verify TeamUpSigner service and Codex acceptor key registration.",
+            "zcode": "Verify Z-Code binary + zcode.cjs dual-file SHA-256 pin and headless runner enrollment.",
         }[host]
         return {
             "status": "needs_attention",
@@ -488,15 +491,17 @@ def _check_single_host(host: str, cfg: Any) -> dict[str, str]:
 
 
 def host_self_check(host_configs: dict) -> dict[str, Any]:
-    """Validate read-only readiness across all 6 hosts without leaking tokens or secrets."""
+    """Validate read-only readiness across the 6 baseline hosts and any configured opt-in hosts."""
     configs = host_configs if isinstance(host_configs, Mapping) else {}
+    hosts_to_check = list(ALL_HOSTS) + [h for h in OPTIONAL_HOSTS if h in configs and configs.get(h) is not None]
     hosts_result: dict[str, dict[str, str]] = {}
     counts = {"ready": 0, "needs_attention": 0, "missing": 0, "unverified": 0}
-    for host in ALL_HOSTS:
+    for host in hosts_to_check:
         entry = _check_single_host(host, configs.get(host))
         hosts_result[host] = entry
         status_key = entry["status"] if entry["status"] in counts else "unverified"
         counts[status_key] += 1
+    total = len(hosts_to_check)
     return {
         "hosts": hosts_result,
         "summary": {
@@ -504,8 +509,8 @@ def host_self_check(host_configs: dict) -> dict[str, Any]:
             "needs_attention": counts["needs_attention"],
             "missing": counts["missing"],
             "unverified": counts["unverified"],
-            "total": len(ALL_HOSTS),
-            "all_ready": counts["ready"] == len(ALL_HOSTS),
+            "total": total,
+            "all_ready": counts["ready"] == total,
         },
     }
 
@@ -621,7 +626,7 @@ def sanitize_cli_health(raw: Any) -> dict[str, Any]:
     if not isinstance(raw_roles, Mapping) or not raw_roles:
         return {}
     roles_out: dict[str, dict[str, Any]] = {}
-    for role in ALL_HOSTS:
+    for role in EXTENDED_HOSTS:
         item = raw_roles.get(role)
         if (role == "kimiwork" or not isinstance(item, Mapping)
                 or item.get("configured", True) is not True or type(item.get("pinVerified")) is not bool):

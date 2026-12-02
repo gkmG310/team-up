@@ -21,7 +21,9 @@ from trisession.admin_auth import (
     active_console_session_id, call_admin_pipe, directory_physical_identity,
     get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
 )
-from trisession.headless_coordinator import ALL_ROLES, HEX, IDLE_WAIT_SECONDS, OPTIONAL_ROLES, ROLES, RUN_TIMEOUT
+from trisession.headless_coordinator import (
+    ALL_ROLES, HEX, IDLE_WAIT_SECONDS, OPTIONAL_ROLES, ROLES, RUN_TIMEOUT, SUPPORTED_CLI_ROLES,
+)
 from trisession.headless_job import HeadlessProcessResult, run_headless_process
 from trisession import verify_hooks
 from trisession.model_probe import ROLE_CLI_FLAGS, probe_host_models, validate_model_override
@@ -59,7 +61,7 @@ OPT_IN_ALT_PATHS = {
         "AppData/Local/Programs/ai.opencode.desktop/resources/opencode-cli.exe",
     ),
 }
-_SESSION_REUSE_ROLES = ("antigravity", "kimicode", "codex", "opencode", "dsh")
+_SESSION_REUSE_ROLES = ("antigravity", "kimicode", "codex", "opencode", "dsh", "zcode")
 
 _UTF8_CHILD_ENV = {
     "PYTHONUTF8": "1",
@@ -91,7 +93,7 @@ def _child_env(role: str) -> dict[str, str]:
         "NODE_V8_COVERAGE", "PYTHONSTARTUP", "PYTHONPATH", "ELECTRON_NO_ASAR",
     ):
         env.pop(key, None)
-    if role == "dsh":
+    if role in ("dsh", "zcode"):
         env["ELECTRON_RUN_AS_NODE"] = "1"
     return env
 
@@ -106,6 +108,14 @@ def _file_sha256(path: Path) -> str:
 
 def _dsh_cli_js(executable: Path) -> Path:
     return executable.parent / "resources" / "app.asar" / "dsh" / "node_modules" / "@deepseek-ai" / "dsh-desktop-host" / "lib" / "cli.js"
+
+
+def _zcode_expected_exe() -> Path:
+    return Path(r"D:\Zcode\ZCode.exe")
+
+
+def _zcode_cli_js(executable: Path) -> Path:
+    return executable.parent / "resources" / "glm" / "zcode.cjs"
 
 
 def _stable_pinned_spec(run: dict) -> dict[str, str]:
@@ -281,6 +291,13 @@ def command(role, executable, workspace, run):
             argv.extend(["--session-id", resume_sid])
         argv.append(prompt)
         return argv
+    if role == "zcode":
+        argv = [str(executable), str(_zcode_cli_js(Path(executable))),
+                "-p", prompt, "--cwd", str(workspace), "--mode", "acceptEdits",
+                "--output-format", "stream-json", *model_args]
+        if resume_sid:
+            argv.extend(["--resume", resume_sid])
+        return argv
     argv = [str(executable), *model_args, "--prompt", prompt, "--output-format", "stream-json"]
     if resume_sid:
         argv.extend(["--session", resume_sid])
@@ -365,6 +382,22 @@ def session_id(role, output):
                 if isinstance(candidate, str) and candidate.strip():
                     return candidate.strip()
         return None
+    if role == "zcode":
+        events = _parse_jsonl_events(output)
+        if not events:
+            return None
+        completed = any(
+            event.get("type") in ("result", "final", "turn.completed", "session.resume_hint")
+            or event.get("status") in ("completed", "SUCCESS")
+            for event in events
+        )
+        if not completed:
+            return None
+        for event in reversed(events):
+            for candidate in (event.get("session_id"), event.get("sessionId"), event.get("sessionID")):
+                if isinstance(candidate, str) and candidate.strip():
+                    return candidate.strip()
+        return None
     events = _parse_jsonl_events(output)
     if (not events
             or events[-1].get("type") != "session.resume_hint"
@@ -420,6 +453,7 @@ def _actual_model(role, stdout, native_id):
                 continue
         elif ((role == "codex" and event.get("type") == "turn.completed")
               or (role == "dsh" and event.get("type") == "final")
+              or (role == "zcode" and event.get("type") in ("result", "final", "assistant"))
               or (role == "antigravity" and event.get("status") == "SUCCESS")
               or (role == "kimicode" and event.get("role") == "assistant")):
             model = event.get("actualModel") or event.get("model")
@@ -498,6 +532,27 @@ def _verify_pinned_cli_binary(role: str, pin: dict, *, allow_opt_in: bool = Fals
             raise ValueError("desktop CLI pin does not match")
         return real_cli
 
+    if role == "zcode":
+        if not allow_opt_in or not cli.is_absolute():
+            raise ValueError("desktop CLI pin does not match")
+        expected_exe = _zcode_expected_exe()
+        entry = _zcode_cli_js(cli)
+        cli_dir = directory_physical_identity(str(cli.parent))
+        entry_dir = directory_physical_identity(str(entry.parent))
+        expected_entry_sha = str(pin.get("entrySha256") or "")
+        if (cli.name.casefold() != "zcode.exe" or cli != expected_exe
+                or not cli_dir.get("ok") or cli_dir.get("hasReparseAncestor")
+                or not entry_dir.get("ok") or entry_dir.get("hasReparseAncestor")
+                or Path(cli_dir["realPath"]) != cli.parent
+                or Path(entry_dir["realPath"]) != entry.parent
+                or cli.resolve(strict=True) != cli or not cli.is_file()
+                or entry.resolve(strict=True) != entry or not entry.is_file()
+                or not HEX.fullmatch(expected_entry_sha)
+                or _file_sha256(cli) != pin["sha256"]
+                or _file_sha256(entry) != expected_entry_sha):
+            raise ValueError("desktop CLI pin does not match")
+        return cli
+
     if role == "opencode":
         if not allow_opt_in:
             raise ValueError("desktop CLI pin does not match")
@@ -561,11 +616,11 @@ def probe_configured_clis(
     """Zero-token read-only probe of all configured CLI pins, writing an atomic redacted health summary."""
     cli_map = config.get("cli") if isinstance(config, dict) and isinstance(config.get("cli"), dict) else {}
     roles_out: dict[str, dict] = {}
-    for role in ALL_ROLES:
+    for role in SUPPORTED_CLI_ROLES:
         pin = cli_map.get(role)
         if not isinstance(pin, dict):
             continue
-        allow_opt = role in ("opencode", "codex")
+        allow_opt = role in ("opencode", "codex", "zcode")
         ok = False
         err_code = ""
         try:
@@ -611,7 +666,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
     verify_extra: dict[str, object] = {}
     task_id = str((run or {}).get("taskId") or "") if isinstance(run, dict) else ""
     active_paths = {**CLI_PATHS, **OPT_IN_CLI_PATHS} if allow_opt_in else CLI_PATHS
-    active_roles = set(ALL_ROLES) if allow_opt_in else (set(ROLES) | set(OPTIONAL_ROLES) - {"opencode", "codex"})
+    active_roles = set(SUPPORTED_CLI_ROLES) if allow_opt_in else (set(ROLES) | set(OPTIONAL_ROLES) - {"opencode", "codex"})
     effective_run = dict(run) if isinstance(run, dict) else run
     used_cached_session = False
     cached_ratio = 0.0
@@ -632,7 +687,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 used_cached_session = True
                 cached_ratio = cached["contextRatio"]
     try:
-        if role not in active_roles or (role not in ("dsh", "codex") and role not in active_paths):
+        if role not in active_roles or (role not in ("dsh", "codex", "zcode") and role not in active_paths):
             raise ValueError("unsupported headless role")
         workspace = Path(effective_run["workspace"])
         if (workspace.parent != root / "attempts" or not re.fullmatch(r"[a-f0-9]{32}", workspace.name)
@@ -886,13 +941,13 @@ def main():
         raise PermissionError("protected runner enrollment unavailable")
     config = json.loads(config_path.read_bytes())
     caller = get_current_windows_token_identity()
-    configured_roles = tuple(role for role in ALL_ROLES if role in (config.get("cli") or {}))
+    configured_roles = tuple(role for role in SUPPORTED_CLI_ROLES if role in (config.get("cli") or {}))
     if (not caller.identity_complete or caller.source != "windows_process_token"
             or caller.integrity_level != "Medium" or caller.elevated is not False or caller.is_admin is not False
             or caller.ui_access is not False or caller.user_sid != config.get("desktopSid")
             or not caller.session_id or caller.session_id != active_console_session_id()
             or not isinstance(config.get("cli"), dict) or not configured_roles
-            or not set(ROLES) <= set(config["cli"]) <= set(ALL_ROLES)
+            or not set(ROLES) <= set(config["cli"]) <= set(SUPPORTED_CLI_ROLES)
             or not HEX.fullmatch(config["credential"])):
         raise PermissionError("registered Medium desktop required")
 

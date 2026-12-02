@@ -26,6 +26,7 @@ SHARED_ROLE_NAMES = {
     "codex": "Codex", "dsh": "DSH", "opencode": "OpenCode",
     "kimiwork": "Kimi Work", "kimicode": "Kimi Code", "antigravity": "Antigravity",
 }
+EXTENDED_SHARED_ROLE_NAMES = {**SHARED_ROLE_NAMES, "zcode": "Z-Code"}
 ROLE_HARNESS = {"codex": "codex", "dsh": "dsh", "kimi": "kimi-code"}
 ROLE_ROLE = {"codex": "派工与合并", "dsh": "原会话并行执行、提问、交回",
              "kimi": "原会话并行执行、回复问题、交回证据"}

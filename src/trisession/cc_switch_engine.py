@@ -43,6 +43,7 @@ ROLE_TO_APP_TYPES: dict[str, tuple[str, ...]] = {
     "dsh": ("dsh",),
     "opencode": ("opencode",),
     "kimiwork": (),
+    "zcode": ("zcode",),
 }
 
 APP_TYPE_TO_ROLE: dict[str, str] = {
@@ -52,6 +53,7 @@ APP_TYPE_TO_ROLE: dict[str, str] = {
     "kimi": "kimicode",
     "dsh": "dsh",
     "opencode": "opencode",
+    "zcode": "zcode",
 }
 
 _SWITCHABLE_APPS = frozenset({"codex", "kimi", "opencode"})

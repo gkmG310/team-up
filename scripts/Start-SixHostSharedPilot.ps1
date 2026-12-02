@@ -459,6 +459,33 @@ if ($InstallProduction) {
             $headlessCli[$optRole] = @{path=$optPath; sha256=$optEntry.sha256; version=$optEntry.version}
         }
     }
+    if ($null -ne $pins.headlessCli.PSObject.Properties['zcode']) {
+        $zEntry = $pins.headlessCli.zcode
+        $zPath = $zEntry.path
+        if ($zPath -isnot [string] -or $zEntry.sha256 -isnot [string] -or
+            $zEntry.entrySha256 -isnot [string] -or $zEntry.version -isnot [string] -or
+            $zPath -notmatch '^[A-Za-z]:\\' -or
+            ([IO.Path]::GetFileName($zPath) -ine 'ZCode.exe') -or
+            $zEntry.sha256 -cnotmatch '^[a-f0-9]{64}\z' -or
+            $zEntry.entrySha256 -cnotmatch '^[a-f0-9]{64}\z' -or
+            $zEntry.version -notmatch '^[A-Za-z0-9._+ -]{1,64}\z') {
+            throw 'Pinned desktop CLI definition is invalid for zcode'
+        }
+        $zParent = Split-Path -Parent $zPath
+        $zGlmDir = Join-Path $zParent 'resources\glm'
+        $zCjs = Join-Path $zGlmDir 'zcode.cjs'
+        if (-not (Test-Path -LiteralPath $zPath -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $zCjs -PathType Leaf)) {
+            throw 'Pinned desktop CLI is missing for zcode'
+        }
+        Assert-NoReparseAncestor -TargetPath $zPath
+        Assert-NoReparseAncestor -TargetPath $zCjs
+        if ((Get-FileHash -LiteralPath $zPath -Algorithm SHA256).Hash -ne $zEntry.sha256 -or
+            (Get-FileHash -LiteralPath $zCjs -Algorithm SHA256).Hash -ne $zEntry.entrySha256) {
+            throw 'Pinned desktop CLI hash mismatch for zcode'
+        }
+        $headlessCli['zcode'] = @{path=$zPath; sha256=$zEntry.sha256; entrySha256=$zEntry.entrySha256; version=$zEntry.version}
+    }
 }
 if ($ValidateOnly) {
     foreach ($name in $bundleFiles) {

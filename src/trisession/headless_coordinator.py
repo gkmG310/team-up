@@ -21,6 +21,8 @@ from .shared_task_start import _binding_fresh, _require_approved_plan, enabled
 ROLES = ("antigravity", "kimicode")
 OPTIONAL_ROLES = ("dsh", "opencode", "codex")
 ALL_ROLES = ROLES + OPTIONAL_ROLES
+EXTRA_OPTIONAL_CLI_ROLES = ("zcode",)
+SUPPORTED_CLI_ROLES = ALL_ROLES + EXTRA_OPTIONAL_CLI_ROLES
 RUN_TIMEOUT = 1800
 IDLE_WAIT_SECONDS = 5
 RUNNER_FRESH_SECONDS = 15
@@ -93,9 +95,9 @@ def initialize(service, deployment, config_dir):
         raw_roles = record["roles"]
         if (not isinstance(raw_roles, list) or any(not isinstance(item, str) for item in raw_roles)
                 or len(raw_roles) != len(set(raw_roles))
-                or not set(ROLES) <= set(raw_roles) <= set(ALL_ROLES)):
+                or not set(ROLES) <= set(raw_roles) <= set(SUPPORTED_CLI_ROLES)):
             raise ValueError("headless runner roles are invalid")
-        roles = tuple(item for item in ALL_ROLES if item in raw_roles)
+        roles = tuple(item for item in SUPPORTED_CLI_ROLES if item in raw_roles)
     issuer = ((deployment or {}).get("trusted_issuers") or {}).get("shared-setup") or {}
     issuer_key = issuer.get("key_material")
     if isinstance(issuer_key, str) and issuer_key:
@@ -265,7 +267,7 @@ _PUBLIC_DIAGNOSTIC_CODES = frozenset(
        "headless_handback_unverified", "headless_result_overdue", "headless_launch_failed",
        "headless_cli_failed", "headless_coordinator_interrupted", "headless_interrupted_hold",
        "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout"}
-    | {f"{role}_headless_{suffix}" for role in ALL_ROLES for suffix in ("bridge_unavailable", "dispatch_unverified")}
+    | {f"{role}_headless_{suffix}" for role in SUPPORTED_CLI_ROLES for suffix in ("bridge_unavailable", "dispatch_unverified")}
 )
 
 
@@ -276,7 +278,7 @@ def public_reason(code):
 
 
 def public_diagnostic(role, blocker, delivery):
-    if role not in ALL_ROLES or not public_reason(blocker):
+    if role not in SUPPORTED_CLI_ROLES or not public_reason(blocker):
         return None
     diagnostic = {"reasonCode": blocker}
     saved = delivery.get("diagnostic")
@@ -487,7 +489,7 @@ def _headless_runtime_for(service, role: str):
     manual = service._manual_runtime_for(role)
     if manual is not None:
         return manual
-    if role in OPTIONAL_ROLES and role in getattr(service, "_headless_runner_roles", ()):
+    if role in (OPTIONAL_ROLES + EXTRA_OPTIONAL_CLI_ROLES) and role in getattr(service, "_headless_runner_roles", ()):
         cache = getattr(service, "_headless_native_runtimes", None)
         if not isinstance(cache, dict):
             cache = {}
