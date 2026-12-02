@@ -103,6 +103,9 @@ APPROVAL_FOCUS_PATH = "/api/approval/focus"
 REVIEWS_PATH = "/api/reviews"
 REVIEWS_RUN_PATH = "/api/reviews/run"
 OPS_STATUS_PATH = "/api/ops/status"
+OPS_REWIRE_STATUS_PATH = "/api/ops/rewire-status"
+OPS_UPGRADE_STATUS_PATH = "/api/ops/upgrade-status"
+OPS_TRAY_FOCUS_PATH = "/api/ops/tray-focus"
 TELEMETRY_EVENT_PATH = "/api/telemetry/event"
 TELEMETRY_SUMMARY_PATH = "/api/telemetry/summary"
 TELEMETRY_REPORT_PATH = "/api/telemetry/report"
@@ -4259,8 +4262,8 @@ def make_handler(
                     return None
             return None
 
-        def _approval_focus_post(self) -> None:
-            data = self._read_json_post()
+        def _approval_focus_post(self, parsed_data: dict[str, Any] | None = None) -> None:
+            data = parsed_data if parsed_data is not None else self._read_json_post()
             if data is None:
                 return
             # Never trust client-supplied pid/hwnd/registration paths.
@@ -4614,6 +4617,46 @@ def make_handler(
                 "capabilities": capabilities,
             })
 
+        def _ops_rewire_status_get(self) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "draft_origin_denied")
+                return
+            from trisession import host_rewire
+
+            pub_dir = Path(shared_config_dir) if shared_config_dir else None
+            try:
+                status = host_rewire.inspect_hosts(Path.home(), public_dir=pub_dir)
+            except _LOCAL_PROBE_ERRORS as exc:
+                self._draft_json(503, {"ok": False, "code": "rewire_status_unavailable", "error": ops_engine._redact_text(str(exc))})
+                return
+            self._draft_json(200, {"ok": True, **status})
+
+        def _ops_upgrade_status_get(self) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "draft_origin_denied")
+                return
+            from trisession import upgrade_engine
+
+            try:
+                status = upgrade_engine.read_upgrade_status()
+            except _LOCAL_PROBE_ERRORS as exc:
+                self._draft_json(503, {"ok": False, "code": "upgrade_status_unavailable", "error": ops_engine._redact_text(str(exc))})
+                return
+            self._draft_json(200, {"ok": True, **status})
+
+        def _ops_tray_focus_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            action = str(data.get("action") or "focus_approval").strip()
+            if action not in ("focus_approval", "open_workbench", "status"):
+                self._draft_error(400, "bad_tray_focus_request")
+                return
+            if action == "focus_approval":
+                self._approval_focus_post(parsed_data=data)
+                return
+            self._draft_json(200, {"ok": True, "action": action})
+
         def do_POST(self) -> None:  # noqa: N802
             if not shared or draft_call is None:
                 self.send_error(501)
@@ -4663,6 +4706,9 @@ def make_handler(
                 return
             if path == APPROVAL_FOCUS_PATH:
                 self._approval_focus_post()
+                return
+            if path == OPS_TRAY_FOCUS_PATH:
+                self._ops_tray_focus_post()
                 return
             if path == REVIEWS_RUN_PATH:
                 self._reviews_run_post()
@@ -4925,6 +4971,12 @@ def make_handler(
                 return
             if path == OPS_STATUS_PATH and shared and draft_call is not None:
                 self._ops_status_get()
+                return
+            if path == OPS_REWIRE_STATUS_PATH and shared and draft_call is not None:
+                self._ops_rewire_status_get()
+                return
+            if path == OPS_UPGRADE_STATUS_PATH and shared and draft_call is not None:
+                self._ops_upgrade_status_get()
                 return
             if path == APPROVALS_HISTORY_PATH and shared and draft_call is not None:
                 self._approvals_history_get(query)

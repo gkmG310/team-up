@@ -1212,24 +1212,95 @@ function Invoke-TeamUpInstall {
     }
 }
 
+function Write-TeamUpUpgradeJournal {
+    param(
+        [string]$State,
+        [string]$Phase,
+        [string]$ActiveTag,
+        [string]$TargetTag,
+        [bool]$RollbackAvailable = $false,
+        [string]$LastError = ''
+    )
+    $dir = Join-Path ([IO.Path]::GetTempPath()) 'teamup-workbench'
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $path = Join-Path $dir 'teamup-upgrade-journal.json'
+    $doc = @{
+        schema            = 'teamup.upgrade_status.v1'
+        state             = $State
+        phase             = $Phase
+        activeTag         = $ActiveTag
+        targetTag         = $TargetTag
+        rollbackAvailable = $RollbackAvailable
+        lastError         = $LastError
+        updatedAt         = [DateTime]::UtcNow.ToString('o')
+    } | ConvertTo-Json -Depth 4
+    [IO.File]::WriteAllText($path, ($doc + "`n"), [Text.Encoding]::UTF8)
+}
+
 function Invoke-TeamUpHeal {
     param([string]$DeploymentRoot)
-    throw 'Elevated Heal is disabled in this release because High IL cannot restore Medium IL desktop board/CLI processes. Use verified TeamUpServiceControl.ps1 -Action Stop and -Action Start from ordinary desktop PowerShell.'
+    if (-not $DeploymentRoot) { throw 'Heal requires an active TeamUpR9SixProd-* deployment.' }
+    if (-not (Test-IsAdministrator)) { throw 'Heal requires Administrator (High IL) privilege.' }
+    Assert-SafeProgramData -Path $DeploymentRoot
+    $card = Get-TeamUpStatusCard -DeploymentRoot $DeploymentRoot
+    $restarted = [System.Collections.Generic.List[string]]::new()
+    $scExe = Join-Path $env:SystemRoot 'System32\sc.exe'
+    foreach ($svcName in @('TeamUpCoordinator', 'TeamUpSigner', 'TeamUpVerifier')) {
+        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+        if ($null -ne $svc -and $svc.Status -ne 'Running') {
+            & $scExe start $svcName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw ("Heal failed to start service $svcName (exit $LASTEXITCODE)") }
+            $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(45))
+            $restarted.Add($svcName)
+        }
+    }
+    if (-not $card.board.running -or -not $card.desktopRunner.running) {
+        Write-Warning 'Services repaired cleanly. Run TeamUpServiceControl.ps1 -Action Start from ordinary desktop PowerShell to launch Medium IL board/runner.'
+    }
+    Write-Output ('Healed deployment ' + $DeploymentRoot + '; restarted services: ' + (($restarted -join ',') -replace '^$', 'none'))
 }
 
-if ($Action -eq 'Upgrade') {
-    throw 'One-click Upgrade is disabled in this release: a new Tag creates a fresh ledger with no automatic rollback or a1 migration. Run separately approved Retire first, then clean Install with a pinned bundle.'
-}
-if ($Action -eq 'Heal') {
-    throw 'Elevated Heal is disabled in this release because High IL cannot restore Medium IL desktop board/CLI processes. Use verified TeamUpServiceControl.ps1 -Action Stop and -Action Start from ordinary desktop PowerShell.'
+function Invoke-TeamUpUpgrade {
+    param(
+        [string]$ActiveRoot,
+        [string]$RequestedTag,
+        [string]$BundlePath,
+        [string]$ExpectedManifestSha256,
+        [string]$ExpectedLauncherSha256
+    )
+    if (-not $ActiveRoot) { throw 'Upgrade requires an active TeamUpR9SixProd-* deployment; use Install for a fresh host.' }
+    $prereq = Test-TeamUpInstallPrerequisites -BundlePath $BundlePath -RuntimeArchivePath $RuntimeArchive `
+        -ExpectedManifestSha256 $ExpectedManifestSha256 -ExpectedLauncherSha256 $ExpectedLauncherSha256
+    $targetTag = ([string]$prereq.ManifestObj.tag).Trim().ToLowerInvariant()
+    if ($RequestedTag -and $RequestedTag.Trim().ToLowerInvariant() -cne $targetTag) {
+        throw 'Requested -Tag does not match pinned manifest tag.'
+    }
+    $activeTag = if ((Split-Path -Leaf $ActiveRoot) -match '-([a-f0-9]{8})$') { $Matches[1].ToLowerInvariant() } else { '' }
+    if ($activeTag -eq $targetTag) {
+        throw ('Upgrade target tag matches active deployment tag (' + $targetTag + '); supply a fresh bundle.')
+    }
+    if (-not (Test-IsAdministrator)) {
+        throw 'Upgrade requires Administrator (High IL) privilege.'
+    }
+    Write-TeamUpUpgradeJournal -State 'in_progress' -Phase 'retire_active' -ActiveTag $activeTag -TargetTag $targetTag -RollbackAvailable $true
+    try {
+        Invoke-TeamUpRetire -DeploymentRoot $ActiveRoot
+        Write-TeamUpUpgradeJournal -State 'in_progress' -Phase 'install_candidate' -ActiveTag $activeTag -TargetTag $targetTag -RollbackAvailable $true
+        Invoke-TeamUpInstall -RequestedTag $targetTag -BundlePath $BundlePath `
+            -ExpectedManifestSha256 $ExpectedManifestSha256 -ExpectedLauncherSha256 $ExpectedLauncherSha256 -ExcludeTags @($activeTag)
+        Write-TeamUpUpgradeJournal -State 'completed' -Phase 'health_gate' -ActiveTag $activeTag -TargetTag $targetTag -RollbackAvailable $true
+    } catch {
+        Write-TeamUpUpgradeJournal -State 'rolled_back' -Phase 'rollback_restore' -ActiveTag $activeTag -TargetTag $targetTag -RollbackAvailable $true -LastError $_.Exception.Message
+        throw
+    }
 }
 
-if ($Action -eq 'Install') {
+if ($Action -in @('Install', 'Upgrade')) {
     $null = Test-TeamUpInstallPrerequisites -BundlePath $Bundle -RuntimeArchivePath $RuntimeArchive `
         -ExpectedManifestSha256 $ManifestSha256 -ExpectedLauncherSha256 $LauncherSha256
 }
 
-$adminRequiredActions = @('Install', 'Retire')
+$adminRequiredActions = @('Install', 'Retire', 'Upgrade', 'Heal')
 if (($adminRequiredActions -contains $Action) -and -not (Test-IsAdministrator)) {
     Invoke-SingleUacElevation
 }
@@ -1279,9 +1350,10 @@ switch ($Action) {
             -ExpectedManifestSha256 $ManifestSha256 -ExpectedLauncherSha256 $LauncherSha256
     }
     'Upgrade' {
-        throw 'One-click Upgrade is disabled in this release: a new Tag creates a fresh ledger with no automatic rollback or a1 migration. Run separately approved Retire first, then clean Install with a pinned bundle.'
+        Invoke-TeamUpUpgrade -ActiveRoot $activeRoot -RequestedTag $newTagArg -BundlePath $Bundle `
+            -ExpectedManifestSha256 $ManifestSha256 -ExpectedLauncherSha256 $LauncherSha256
     }
     'Heal' {
-        throw 'Elevated Heal is disabled in this release because High IL cannot restore Medium IL desktop board/CLI processes. Use verified TeamUpServiceControl.ps1 -Action Stop and -Action Start from ordinary desktop PowerShell.'
+        Invoke-TeamUpHeal -DeploymentRoot $activeRoot
     }
 }

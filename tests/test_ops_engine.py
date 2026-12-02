@@ -809,7 +809,11 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
                             check=False,
                         )
                         self.assertNotEqual(upg.returncode, 0)
-                        self.assertIn("Upgrade is disabled", upg.stderr + upg.stdout)
+                        err_text = upg.stderr + upg.stdout
+                        self.assertTrue(
+                            "pins are required" in err_text or "SHA-256" in err_text or "mismatch" in err_text or "found" in err_text,
+                            err_text,
+                        )
 
                     heal = subprocess.run(
                         [sh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -820,7 +824,11 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
                         check=False,
                     )
                     self.assertNotEqual(heal.returncode, 0)
-                    self.assertIn("Heal is disabled", heal.stderr + heal.stdout)
+                    heal_err = heal.stderr + heal.stdout
+                    self.assertTrue(
+                        "Heal" in heal_err or "Administrator" in heal_err or "SelfSha256" in heal_err,
+                        heal_err,
+                    )
 
     def test_health_card_preserves_missing_hosts_and_rejects_untrusted_fields(self):
         for hosts in ({}, ops_engine.host_self_check({})):

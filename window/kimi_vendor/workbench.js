@@ -5014,6 +5014,7 @@
         ["leadDiscuss", "主控方案讨论", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.localCliEnabled ? (c.pinnedCliReady ? "固定 pin 本机 CLI + 规则回退" : "待固定 pin（规则回退）") : (c.source || "rules_fallback")}`],
         ["workerSessionReuse", "Worker 会话复用", (c) => c.withinLeaseRework ? `单租约内自动返工复用（<= ${c.maxReworkTurns || 3} 轮 · >=${Math.round((c.contextResetThreshold || 0.7) * 100)}% 重置）· 跨尝试仅 a1` : "未启用"],
         ["bakeoffSynthesis", "只读比稿汇总", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.localCliEnabled ? "本机主控+规则回退" : "规则汇总"}`],
+        ["nativeVerifyHooks", "原生验证隔离", (c) => c.wired ? `${c.isolatedIdentity || "TeamUpVerifier"} · 独立低权` : "未配置"],
       ];
       const capList = node("div", "", "ops-lock-list");
       capList.append(node("strong", "运行态接线与真实来源"));
@@ -5025,6 +5026,23 @@
         capList.append(item);
       }
       blocks.push(capList);
+    }
+    if (card.rewireSummary || card.upgradeStatus) {
+      const p3List = node("div", "", "ops-lock-list");
+      p3List.append(node("strong", "配置同步与升级状态"));
+      if (card.rewireSummary) {
+        const rs = card.rewireSummary;
+        const rItem = node("div", "", "ops-lock-item");
+        rItem.append(node("strong", "六端配置同步"), node("span", `已同步 ${rs.synced ?? 0}/${rs.total ?? 6} · 漂移 ${rs.drifted ?? 0} · 缺失 ${rs.missing ?? 0}`, "ops-host-reason"));
+        p3List.append(rItem);
+      }
+      if (card.upgradeStatus) {
+        const us = card.upgradeStatus;
+        const uItem = node("div", "", "ops-lock-item");
+        uItem.append(node("strong", "版本升级状态"), node("span", `${us.state || "idle"}${us.targetTag ? " · " + us.targetTag : ""}`, "ops-host-reason"));
+        p3List.append(uItem);
+      }
+      blocks.push(p3List);
     }
     if (Array.isArray(card.lockHolders) && card.lockHolders.length) {
       const lockList = node("div", "", "ops-lock-list");
@@ -5049,15 +5067,28 @@
     }
   }
 
+  let latestRewireStatus = null;
+  let latestUpgradeStatus = null;
+
   async function loadOpsStatus() {
     if (opsStatusMsg) opsStatusMsg.textContent = "正在读取六端只读自检状态…";
     if (opsRefreshBtn) opsRefreshBtn.disabled = true;
-    const res = await apiJson("/api/ops/status");
+    const [res, rewireRes, upgRes] = await Promise.all([
+      apiJson("/api/ops/status"),
+      apiJson("/api/ops/rewire-status").catch(() => ({ ok: false })),
+      apiJson("/api/ops/upgrade-status").catch(() => ({ ok: false })),
+    ]);
     if (opsRefreshBtn) opsRefreshBtn.disabled = false;
+    latestRewireStatus = rewireRes?.ok ? rewireRes.data : null;
+    latestUpgradeStatus = upgRes?.ok ? upgRes.data : null;
 
     const card = res.data?.statusCard || res.data?.card || res.data;
     if (res.ok && card && card.hosts) {
-      latestOpsCard = card;
+      latestOpsCard = {
+        ...card,
+        ...(latestRewireStatus ? { rewireSummary: latestRewireStatus.summary } : {}),
+        ...(latestUpgradeStatus ? { upgradeStatus: latestUpgradeStatus } : {}),
+      };
       if (opsStatusMsg) opsStatusMsg.textContent = "已更新只读运行状态（敏感字段已脱敏）";
       renderOpsCard(latestOpsCard);
       return;
