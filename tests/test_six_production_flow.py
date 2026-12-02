@@ -462,6 +462,12 @@ class SixProductionFlowTests(unittest.TestCase):
                 self.assertTrue(applied.get("applied"), applied)
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, signer)["ok"])
         self.assertEqual(svc.task(task)["acceptance_state"], "accepted")
+        if exclusive_paths is not None:
+            from trisession.snapshot import build_shared_snapshot
+
+            projected = build_shared_snapshot(svc, production=True)["task"]
+            self.assertEqual(projected["stage"]["label"], "已验收")
+            self.assertEqual(projected["historyVerification"]["current"], "not_checked")
         if codex_pin:
             verify_codex_heartbeat()
         with svc.store.connect() as db:

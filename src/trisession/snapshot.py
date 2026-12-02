@@ -929,15 +929,14 @@ def _build_snapshot_inner(service: Service, task_id: str | None = None, *, verif
     plan = service.plan(task_id)
     branches = {b["role"]: b for b in service.store.rows("branches", task_id=task_id)}
     history_gaps: list[str] = []
-    if task.get("status") == "accepted":
-        if not verify_files:
-            history_gaps = ["看板展示历史登记，当前工件请到协调器核验"]
-        else:
-            try:
-                collected = service.collect(task_id)
-                history_gaps = [str(g) for g in collected.get("gaps") or []]
-            except Exception:
-                history_gaps = ["历史汇总读取失败"]
+    accepted = task.get("status") == "accepted"
+    unchecked = accepted and not verify_files
+    if accepted and verify_files:
+        try:
+            collected = service.collect(task_id)
+            history_gaps = [str(g) for g in collected.get("gaps") or []]
+        except Exception:
+            history_gaps = ["历史汇总读取失败"]
     # The public board reports the evidence category without exposing local paths.
     history_reasons = []
     for gap in (part.lower() for reason in history_gaps for part in reason.split("；")):
@@ -951,12 +950,12 @@ def _build_snapshot_inner(service: Service, task_id: str | None = None, *, verif
             label = "历史交回或验收关联待核"
         if label not in history_reasons:
             history_reasons.append(label)
-    history = {"historicalAccepted": task.get("status") == "accepted",
-               "current": "needs_verification" if history_gaps else
-                          ("accepted" if task.get("status") == "accepted" else "pending"),
+    history = {"historicalAccepted": accepted,
+               "current": "not_checked" if unchecked else "needs_verification" if history_gaps else
+                          ("accepted" if accepted else "pending"),
                "gaps": history_reasons,
-               "receiptRequired": task.get("status") == "accepted",
-               "collectReady": not history_gaps}
+               "receiptRequired": accepted,
+               "collectReady": not unchecked and not history_gaps}
     messages = _messages(service, task_id)
     agents = _agents(service, task_id, plan, branches, messages, verify_files=verify_files)
     # The read-only board has static bindings but no current live-connection observation.

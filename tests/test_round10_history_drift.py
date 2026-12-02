@@ -8,7 +8,7 @@ from pathlib import Path
 
 from test_round7 import files, make_service
 from trisession.core import DomainError
-from trisession.snapshot import build_snapshot
+from trisession.snapshot import _build_snapshot_inner, build_snapshot
 
 
 class HistoricalEntrypointsTest(unittest.TestCase):
@@ -33,6 +33,23 @@ class HistoricalEntrypointsTest(unittest.TestCase):
                            attempt_no=1, handback_id=receipts[role]["receipt_id"])
         service.accept_task(task_id=task)
         return service, task, ev, artifact, nested, receipts
+
+    def test_shared_board_distinguishes_signed_acceptance_from_current_file_verification(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            service, task, _, artifact, _, _ = self._accepted(Path(tmp))
+            artifact.unlink()
+            with patch.object(service, "collect", side_effect=AssertionError("shared board read artifacts")) as collect:
+                view = _build_snapshot_inner(service, task, verify_files=False)["task"]
+            collect.assert_not_called()
+            self.assertEqual(view["stage"]["label"], "已验收")
+            self.assertEqual(view["historyVerification"], {
+                "historicalAccepted": True, "current": "not_checked", "gaps": [],
+                "receiptRequired": True, "collectReady": False,
+            })
+            self.assertEqual(build_snapshot(service, task)["task"]["historyVerification"]["current"],
+                             "needs_verification")
 
     def _assert_current_pending(self, service, task, artifact, ev, nested, receipts) -> None:
         handback = receipts["dsh"]

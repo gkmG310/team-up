@@ -870,6 +870,9 @@ def run_window(
             ]
             if card.get("runNo") is not None:
                 fields += [("交回批次", card["runNo"]), ("领取回执", card["claimReceiptId"])]
+            if card["tool"] == "accept_task" and card.get("deploymentId"):
+                from trisession.snapshot import _public_ref
+                fields.insert(4, ("看板任务号", _public_ref("TASK", card["taskId"])))
             if card.get("deploymentId") and card.get("ledgerId"):
                 fields += [("部署", card["deploymentId"]), ("账本", card["ledgerId"])]
             if card.get("controlGeneration") is not None and card.get("signerFingerprint"):
