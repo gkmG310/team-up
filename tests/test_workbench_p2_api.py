@@ -4217,11 +4217,13 @@ const sandbox = {
     }
     if (p === '/api/quotas') {
       return { ok: true, status: 200, async json() { return { ok: true, dbAvailable: true, source: 'cc_switch_sqlite', quotas: {
+        dsh: { source: 'cc_switch_sqlite', remainingRatio: null, providerCount: 1 },
         codex: { source: 'cc_switch_sqlite', remainingRatio: 0.75, cacheHitRatio: 0.8667, todayCostUsd: 2.5, totalCostUsd: 10.0, requestCount: 10, providerCount: 2, activeProvider: { id: 'codex-official', name: 'OpenAI Official' } },
       } }; } };
     }
     if (p === '/api/providers') {
       return { ok: true, status: 200, async json() { return { ok: true, dbAvailable: true, pendingSwitches: [], roles: {
+        dsh: [{id: 'dsh-readonly', name: 'DSH local', isCurrent: true, switchSupported: false}],
         codex: [{ id: 'codex-official', name: 'OpenAI Official', isCurrent: true }, { id: 'codex-alt', name: 'Codex Relay', isCurrent: false }],
       } }; } };
     }
@@ -4343,6 +4345,9 @@ function findAll(el, pred, acc = []) {
   getEl('nav-quota-btn').click();
   await new Promise((r) => setTimeout(r, 40));
   const sel = findAll(getEl('quota-cards-grid'), (n) => String(n.className || '').includes('quota-provider-select'))[0];
+  assert.strictEqual(findAll(getEl('quota-cards-grid'), n => n.textContent === '申请切换').length, 1);
+  assert.strictEqual(findAll(getEl('quota-cards-grid'), n => n.textContent === '未设上限').length, 0);
+  assert(findAll(getEl('quota-cards-grid'), n => (n.textContent || '').includes('DSH local · 仅查看')).length);
   assert(sel, 'Provider select expected in quota view');
   sel.value = 'codex-alt';
   const swBtn = findAll(getEl('quota-cards-grid'), (n) => n.textContent === '申请切换')[0];
