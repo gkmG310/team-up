@@ -525,7 +525,12 @@ class HeadlessDesktopTests(unittest.TestCase):
                 self.assertEqual(r1["verifyRequiredPassed"], 1)
                 self.assertEqual(r1["verifyRunId"], base_run["id"])
                 self.assertTrue(re.fullmatch(r"[a-f0-9]{64}", r1["verifyWorktreeSha256"]))
-                self.assertEqual(session_cache["antigravity"], {"taskId": "TASK-P12", "sessionId": "ag-s-new", "turns": 2})
+                saved = dict(session_cache["antigravity"])
+                self.assertEqual(round(saved.pop("contextRatio") * 1000), r1["contextRatioMilli"])
+                self.assertEqual(saved, {
+                    "taskId": "TASK-P12", "sessionId": "ag-s-new", "turns": 2,
+                    "workspace": str(worktree), "workspaceIdentity": base_run["workspaceIdentity"],
+                })
 
                 # Different task clears prior session_cache entry and does NOT inject --conversation
                 other_task_run = {**base_run, "taskId": "TASK-OTHER"}
@@ -849,6 +854,60 @@ class HeadlessDesktopTests(unittest.TestCase):
             self.assertEqual(pin_err.exception.code, "headless_result_overdue")
             self.assertLessEqual(coordinator._lease_remaining_sec({"deadline": float("nan")}), 0.0)
             self.assertLessEqual(coordinator._lease_remaining_sec({"deadline": float("inf")}), 0.0)
+
+    def test_resume_never_replays_work_or_an_ambiguous_exit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            workspace = root / "attempts" / ("a" * 32)
+            workspace.mkdir(parents=True)
+            identity = directory_physical_identity(str(workspace))
+            run = {"id": "b" * 64, "taskId": "T-A", "workspace": str(workspace),
+                   "workspaceIdentity": [str(identity["dev"]), str(identity["ino"])]}
+            record = {"workspace": str(workspace), "workspaceIdentity": run["workspaceIdentity"],
+                      "taskId": "T-A", "sessionId": "session-abc", "turns": 1, "contextRatio": 0.25}
+            for label, code, out, err, mutate in (
+                ("exit zero", 0, b"{}", b"session expired", False),
+                ("progress", 1, b"started", b"session expired", False),
+                ("unrelated error", 1, b"", b"write failed: session expired", False),
+                ("changed bytes", 1, b"", b"session expired", True),
+            ):
+                def launch(*args, **kwargs):
+                    if mutate:
+                        (workspace / "ignored.bin").write_bytes(b"output")
+                    return HeadlessProcessResult("exited", code, out, err)
+                with self.subTest(label=label), patch.object(desktop, "_verify_pinned_cli_binary", return_value="agy"), \
+                        patch.object(desktop, "run_headless_process", side_effect=launch) as process:
+                    result = desktop.run_job("antigravity", {}, root, run, threading.Event(),
+                                             session_cache={"antigravity": dict(record)})
+                    self.assertEqual(result["outcome"], "cli_failed")
+                    self.assertIn("--conversation", process.call_args.args[0])
+                    self.assertEqual(process.call_count, 1)
+            stopped = threading.Event()
+            def pin_for_retry(*args, **kwargs):
+                if process.call_count:
+                    stopped.set()
+                return "agy"
+            with patch.object(desktop, "_verify_pinned_cli_binary", side_effect=pin_for_retry), \
+                    patch.object(desktop, "run_headless_process",
+                                 return_value=HeadlessProcessResult("exited", 1, b"", b"session expired")) as process:
+                receipt = desktop.run_job("antigravity", {}, root, run, stopped,
+                                          session_cache={"antigravity": dict(record)})
+                self.assertEqual(process.call_count, 1)
+                self.assertEqual(receipt["outcome"], "cancelled")
+
+            for change, changed_record in (
+                ({"initialContextRatio": .95}, {}), ({"contextRatio": .70}, {}),
+                ({}, {"contextRatio": .80}), ({"taskId": "T-B"}, {}),
+                ({}, {"workspaceIdentity": ["other", "directory"]}),
+            ):
+                with self.subTest(change=change, cached=changed_record), \
+                        patch.object(desktop, "_verify_pinned_cli_binary", return_value="agy"), \
+                        patch.object(desktop, "run_headless_process",
+                                     return_value=HeadlessProcessResult("exited", 1, b"", b"session expired")) as process:
+                    desktop.run_job("antigravity", {}, root, {**run, **change, "resumeSessionId": "foreign"},
+                                    threading.Event(), session_cache={"antigravity": {**record, **changed_record}})
+                    self.assertEqual(process.call_count, 1)
+                    self.assertNotIn("--conversation", process.call_args.args[0])
 
     def test_five_cli_roles_resume_and_health_probe(self):
         self.assertEqual(coordinator.ALL_ROLES, ("antigravity", "kimicode", "dsh", "opencode", "codex"))

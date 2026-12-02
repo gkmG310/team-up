@@ -280,6 +280,158 @@ class CCSwitchEngineTests(unittest.TestCase):
             oc_parsed = json.loads((oc_dir / "opencode.json").read_text(encoding="utf-8"))
             self.assertIn("oc-go", oc_parsed["provider"])
 
+    def test_rollup_disjoint_provider_and_model_and_ambiguous_cost(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cc_dir = Path(tmp) / ".cc-switch"
+            day = date(2026, 12, 2)
+            db = _create_fixture_db(cc_dir, today=day)
+            sql = "INSERT INTO usage_daily_rollups(date,app_type,provider_id,model,total_cost_usd,request_count) VALUES(?, 'codex',?,?,?,1)"
+            with closing(sqlite3.connect(db)) as conn:
+                conn.executemany(sql, [(day.isoformat(), "codex-alt", "gpt-5", "3.0"),
+                                       (day.isoformat(), "codex-official", "second-model", "1.5")])
+                conn.commit()
+                quota = cc_switch_engine.read_cc_switch_snapshot(cc_dir, today=day)["quotas"]["codex"]
+                self.assertEqual((quota["todayCostUsd"], quota["remainingRatio"]), (7, 0.6))
+                conn.execute(sql, (day.isoformat(), "", "unknown-model", "0.5"))
+                conn.commit()
+                self.assertIsNone(cc_switch_engine.read_cc_switch_snapshot(cc_dir, today=day)["quotas"]["codex"]["remainingRatio"])
+
+    def test_interrupted_switch_recovers_and_rejects_mutated_or_missing_backups(self):
+        for broken in ("", "missing", "wrong_target", "external_edit"):
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                cc_dir = home / ".cc-switch"
+                db = _create_fixture_db(cc_dir)
+                target = home / ".codex" / "config.toml"
+                target.parent.mkdir()
+                target.write_bytes(b'model="original"')
+                real = cc_switch_engine._atomic_write_text
+                def crash(dest, content):
+                    real(dest, content)
+                    raise SystemExit("shutdown")
+                with patch.object(cc_switch_engine, "_atomic_write_text", side_effect=crash), self.assertRaises(SystemExit):
+                    cc_switch_engine.apply_provider_switch(
+                        {"requestId": "SW-CRASH", "appType": "codex", "providerId": "codex-alt"},
+                        cc_switch_dir=cc_dir, home_dir=home, _high_il_override=True)
+                journal = next((cc_dir / "backups").glob("*/intent.json"))
+                before = target.read_bytes()
+                self.assertNotEqual(before, b'model="original"')
+                if broken == "missing":
+                    (journal.parent / "00-config.toml").unlink()
+                elif broken == "wrong_target":
+                    data = json.loads(journal.read_bytes())
+                    data["targets"][0]["target"] = str(home / "other")
+                    journal.write_text(json.dumps(data), encoding="utf-8")
+                elif broken == "external_edit":
+                    before = b'user editing independently'
+                    target.write_bytes(before)
+                if broken:
+                    with self.assertRaises((ValueError, OSError)):
+                        cc_switch_engine.reconcile_incomplete_switches(cc_switch_dir=cc_dir, home_dir=home)
+                    self.assertEqual(target.read_bytes(), before)
+                    self.assertEqual(json.loads(journal.read_bytes())["state"], "applying")
+                else:
+                    out = cc_switch_engine.reconcile_incomplete_switches(cc_switch_dir=cc_dir, home_dir=home)
+                    self.assertEqual([row["state"] for row in out], ["rolled_back"])
+                    self.assertEqual(target.read_bytes(), b'model="original"')
+                    self.assertFalse((target.parent / "auth.json").exists())
+                    with closing(sqlite3.connect(db)) as conn:
+                        self.assertEqual(conn.execute("SELECT id FROM providers WHERE app_type='codex' AND is_current").fetchone()[0], "codex-official")
+                    self.assertEqual(cc_switch_engine.reconcile_incomplete_switches(cc_switch_dir=cc_dir, home_dir=home), [])
+
+    def test_committed_switch_replays_without_writing_target_twice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cc_dir = home / ".cc-switch"
+            _create_fixture_db(cc_dir)
+            request = {"requestId":"SW-ONE", "appType":"codex", "providerId":"codex-alt"}
+            opts = dict(cc_switch_dir=cc_dir, home_dir=home, _high_il_override=True)
+            cc_switch_engine.apply_provider_switch(request, **opts)
+            with patch.object(cc_switch_engine, "_atomic_write_text") as write:
+                replay = cc_switch_engine.apply_provider_switch(request, **opts)
+            write.assert_not_called()
+            self.assertTrue(replay["replayed"])
+
+    def test_unimplemented_client_formats_are_read_only_even_if_settings_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cc_dir = home / ".cc-switch"
+            _create_fixture_db(cc_dir)
+            patch_file = home / ".dsh" / "profiles" / "headless" / "cordis.patch.yml"
+            patch_file.parent.mkdir(parents=True)
+            original = b"plugins:\n  model: example\n"
+            patch_file.write_bytes(original)
+            self.assertFalse(cc_switch_engine.read_cc_switch_snapshot(cc_dir)["providersByRole"]["dsh"][0]["switchSupported"])
+            queue = cc_switch_engine.SwitchQueueStore(home / "queue.json")
+            for app in ("agy", "gemini", "dsh"):
+                role = cc_switch_engine.APP_TYPE_TO_ROLE[app]
+                with self.assertRaisesRegex(ValueError, "provider_switch_format_unsupported"):
+                    queue.enqueue(role=role, app_type=app, provider_id="a", provider_name="a", target_files=[])
+                with self.assertRaisesRegex(ValueError, "provider_switch_format_unsupported"):
+                    cc_switch_engine.apply_provider_switch({"appType":app,"providerId":"a"}, cc_switch_dir=cc_dir, home_dir=home, _high_il_override=True)
+            self.assertFalse(queue.path.exists())
+            self.assertEqual(patch_file.read_bytes(), original)
+
+    def test_hardlinked_sqlite_entry_rejected_before_client_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            source = _create_fixture_db(home / "outside")
+            cc_dir = home / ".cc-switch"
+            cc_dir.mkdir()
+            os.link(source, cc_dir / "cc-switch.db")
+            request = {"requestId":"SW-LINK", "appType":"codex", "providerId":"codex-alt"}
+            self.assertIsNone(cc_switch_engine.verify_switch_request_against_db(request, cc_switch_dir=cc_dir, home_dir=home))
+            with self.assertRaisesRegex(PermissionError, "hardlink_forbidden"):
+                cc_switch_engine.apply_provider_switch(request, cc_switch_dir=cc_dir, home_dir=home, _high_il_override=True)
+            self.assertFalse((home / ".codex").exists())
+
+    def test_real_limited_windows_token_rejects_foreign_thread_impersonation(self):
+        import ctypes
+        from trisession.admin_auth import get_current_windows_token_identity, _parse_token_handle
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        user = get_current_windows_token_identity()
+        with cc_switch_engine._limited_profile_token(adv, kernel, user):
+            token = cc_switch_engine._thread_token(adv, kernel)
+            try:
+                effective = _parse_token_handle(token, source="effective_thread")
+                self.assertTrue(cc_switch_engine._medium_desktop_identity(effective))
+                self.assertEqual((effective.user_sid, effective.session_id), (user.user_sid, user.session_id))
+            finally:
+                kernel.CloseHandle(token)
+            with self.assertRaisesRegex(PermissionError, "switch_unexpected_thread_token"):
+                with cc_switch_engine.desktop_profile_io():
+                    self.fail("foreign impersonation reached credential path")
+        self.assertIsNone(cc_switch_engine._thread_token(adv, kernel))
+
+    def test_invalid_desktop_identity_blocks_all_profile_io(self):
+        from dataclasses import replace
+        from trisession.admin_auth import get_current_windows_token_identity
+        invalid = replace(get_current_windows_token_identity(), identity_complete=False)
+        with patch("trisession.admin_auth.get_current_windows_token_identity", return_value=invalid):
+            with self.assertRaisesRegex(PermissionError, "switch_medium_identity_required"), cc_switch_engine.desktop_profile_io():
+                self.fail("unverified identity reached profile IO")
+
+    def test_corrupt_existing_config_and_nested_toml_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cc_dir = home / ".cc-switch"
+            _create_fixture_db(cc_dir)
+            opts = dict(cc_switch_dir=cc_dir, home_dir=home, _high_il_override=True)
+            for app, provider in (("opencode","oc-go"),("kimi","kimi-code")):
+                dest = cc_switch_engine.target_files_for_app_type(app, home)[0]
+                dest.parent.mkdir(parents=True)
+                dest.write_bytes(b"bad }")
+                with self.assertRaisesRegex(ValueError, "corrupt_client_config"):
+                    cc_switch_engine.apply_provider_switch({"appType":app,"providerId":provider}, **opts)
+                self.assertEqual(dest.read_bytes(), b"bad }")
+            target = cc_switch_engine.target_files_for_app_type("kimi", home)[0]
+            target.write_bytes(b'[[tools]]\nname="one"\n[tools.extra]\na=2\n[[tools.sub]]\nb=3\n')
+            cc_switch_engine.apply_provider_switch({"appType":"kimi","providerId":"kimi-code"}, **opts)
+            cfg = tomllib.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(cfg["tools"], [{"name":"one","extra":{"a":2},"sub":[{"b":3}]}])
+            self.assertEqual(cfg["models"][cfg["default_model"]]["provider"], "kimi-code")
+
     def test_reparse_point_target_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"

@@ -605,6 +605,14 @@ _ALLOWED_CLI_ERROR_CODES = frozenset({
 })
 
 
+def cli_version_label(value: Any) -> str:
+    if isinstance(value, str) and re.fullmatch(
+        r"v?[0-9]{1,5}(?:\.[0-9]{1,6}){1,3}(?:-(?:alpha|beta|rc)(?:\.[0-9]{1,4})?)?", value,
+    ):
+        return value
+    return ""
+
+
 def sanitize_cli_health(raw: Any) -> dict[str, Any]:
     """Return an allowlist-filtered, redacted CLI health snapshot with no raw error paths."""
     if not isinstance(raw, Mapping) or raw.get("schema") != "teamup.cli_health.v1":
@@ -615,16 +623,17 @@ def sanitize_cli_health(raw: Any) -> dict[str, Any]:
     roles_out: dict[str, dict[str, Any]] = {}
     for role in ALL_HOSTS:
         item = raw_roles.get(role)
-        if not isinstance(item, Mapping):
+        if (role == "kimiwork" or not isinstance(item, Mapping)
+                or item.get("configured", True) is not True or type(item.get("pinVerified")) is not bool):
             continue
-        pin_verified = bool(item.get("pinVerified"))
+        pin_verified = item["pinVerified"]
         cache_strategy = str(item.get("cacheStrategy") or "")
         if cache_strategy not in {"task_scoped_session_reuse", "static_prefix"}:
             cache_strategy = ""
         err_code = str(item.get("errorCode") or "").strip()
         if err_code not in _ALLOWED_CLI_ERROR_CODES:
             err_code = "cli_probe_error" if item.get("error") else ""
-        ver = re.sub(r"[^A-Za-z0-9._+-]", "", str(item.get("version") or ""))[:32]
+        ver = cli_version_label(item.get("version"))
         roles_out[role] = {
             "configured": bool(item.get("configured", True)),
             "pinVerified": pin_verified,
@@ -637,8 +646,10 @@ def sanitize_cli_health(raw: Any) -> dict[str, Any]:
     if not roles_out:
         return {}
     checked_at = raw.get("checkedAt")
-    safe_checked = float(checked_at) if type(checked_at) in (int, float) and math.isfinite(float(checked_at)) else 0.0
-    dep_id = re.sub(r"[^A-Za-z0-9._:-]", "", str(raw.get("deploymentId") or ""))[:64]
+    safe_checked = float(checked_at) if type(checked_at) in (int, float) and 0 < checked_at < 10**12 else 0.0
+    dep_id = raw.get("deploymentId")
+    if not isinstance(dep_id, str) or not re.fullmatch(r"DEP-SIX-(?:TEST|PROD)-[a-f0-9]{8}", dep_id):
+        dep_id = ""
     return {
         "schema": "teamup.cli_health.v1",
         "deploymentId": dep_id,
@@ -655,17 +666,18 @@ def _read_cli_health_snapshot(deployment_id: str = "", cli_health_path: Path | N
     try:
         if not path.is_file():
             return None
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("rb") as stream:
+            payload = stream.read(65537)
+        if len(payload) > 65536:
+            return None
+        raw = json.loads(payload)
         if not isinstance(raw, dict) or raw.get("schema") != "teamup.cli_health.v1":
             return None
         checked_at = raw.get("checkedAt")
         now = time.time()
         if (
             type(checked_at) not in (int, float)
-            or not math.isfinite(float(checked_at))
-            or float(checked_at) <= 0.0
-            or float(checked_at) > (now + 30.0)
-            or (now - float(checked_at)) > 180.0
+            or not now - 180.0 <= checked_at <= now
         ):
             return None
         if deployment_id and raw.get("deploymentId") != deployment_id:
@@ -674,7 +686,7 @@ def _read_cli_health_snapshot(deployment_id: str = "", cli_health_path: Path | N
         if not sanitized or not sanitized.get("roles"):
             return None
         return sanitized
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -715,7 +727,9 @@ def probe_local_ops_state(
         present = artifact_checks.get(host, False)
         cli_info = cli_roles.get(host) if isinstance(cli_roles.get(host), dict) else None
         if host == "codex":
-            if signer_state not in (None, "Running"):
+            if signer_state is None:
+                host_configs[host] = {"present": present, "unverified": True, "reason": "TeamUpSigner 状态待核验"}
+            elif signer_state != "Running":
                 host_configs[host] = {
                     "present": True,
                     "needs_attention": True,
@@ -843,6 +857,9 @@ def build_ops_status_card(
     elif not counts["all_ready"]:
         overall = "action_required"
         recommended = "Resolve needs_attention/missing hosts listed in hosts."
+    elif not hst_verified:
+        overall = "unverified"
+        recommended = "Refresh the desktop host checks."
     else:
         overall = "healthy"
         recommended = "none"

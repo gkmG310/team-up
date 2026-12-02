@@ -368,26 +368,11 @@ if ($InstallProduction) {
         antigravity='AppData\Local\agy\bin\agy.exe'
         kimicode='.kimi-code\bin\kimi.exe'
     }
-    function Assert-NoReparseAncestor([string]$TargetPath, [switch]$AllowWindowsAppsTarget) {
+    function Assert-NoReparseAncestor([string]$TargetPath) {
         $probe = $TargetPath
-        $winAppsRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsApps'
-        while ($probe -and ($probe.Length -gt 3)) {
-            $item = Get-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
-            if ($null -ne $item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                if ($AllowWindowsAppsTarget -and $probe.StartsWith($winAppsRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
-                    $resolvedTarget = [IO.Path]::GetFullPath((Get-Item -LiteralPath $TargetPath -Force).Target)
-                    if ($resolvedTarget) {
-                        $rProbe = $resolvedTarget
-                        while ($rProbe -and ($rProbe.Length -gt 3)) {
-                            $rItem = Get-Item -LiteralPath $rProbe -Force -ErrorAction SilentlyContinue
-                            if ($null -ne $rItem -and ($rItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                                throw ('Pinned desktop CLI real target uses an untrusted reparse point: ' + $rProbe)
-                            }
-                            $rProbe = Split-Path -Parent $rProbe
-                        }
-                    }
-                    break
-                }
+        while ($probe) {
+            $item = Get-Item -LiteralPath $probe -Force -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                 throw ('Pinned desktop CLI path uses an untrusted reparse point: ' + $probe)
             }
             $probe = Split-Path -Parent $probe
@@ -465,7 +450,7 @@ if ($InstallProduction) {
                 if ($optPath -inotmatch $codexPattern) {
                     throw 'Pinned desktop CLI path for codex must be an official WindowsApps OpenAI.Codex package binary'
                 }
-                Assert-NoReparseAncestor -TargetPath $optPath -AllowWindowsAppsTarget
+                Assert-NoReparseAncestor -TargetPath $optPath
             }
             if ((Get-FileHash -LiteralPath $optPath -Algorithm SHA256).Hash -ne $optEntry.sha256) {
                 throw ('Pinned desktop CLI hash mismatch for ' + $optRole)
@@ -643,7 +628,9 @@ try {
     Set-TrustedOwner (Join-Path $root 'worktree-main')
     Set-TrustedOwner (Join-Path $root 'staging.git')
     $state = Join-Path $root $stateName
-    foreach ($role in @('dsh','opencode','kimiwork','kimicode','antigravity')) {
+    $proofRoles = @('dsh','opencode','kimiwork','kimicode','antigravity')
+    if ($InstallProduction -and $headlessCli.ContainsKey('codex')) { $proofRoles += 'codex' }
+    foreach ($role in $proofRoles) {
         $file = [IO.File]::Open((Join-Path $state ('proof-' + $role + '.sqlite3')),
             [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try { $file.Flush($true) } finally { $file.Dispose() }

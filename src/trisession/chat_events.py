@@ -161,6 +161,16 @@ class ChatEventBus:
 
         return result_event
 
+    def reassign_task_project(self, task_ids: tuple[str, ...], project_id: str) -> None:
+        """Preserve sequence and receipt IDs when a task changes its workbench project."""
+        with self._lock:
+            for event in self._ring:
+                if event["taskId"] in task_ids:
+                    event["projectId"] = project_id
+            for event in self._seen_ids.values():
+                if event["taskId"] in task_ids:
+                    event["projectId"] = project_id
+
     def since(
         self,
         cursor_id: int = 0,

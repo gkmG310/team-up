@@ -698,6 +698,7 @@ def make_handler(
     ) -> tuple[int, dict[str, Any] | None, dict[str, Any], dict[str, Any]]:
         user_turn_count = sum(1 for m in messages_list if m["role"] == "user")
         with lead_session_lock:
+            _assert_discussion_owner_locked(scope_key)
             cur_seq, cur_turn_count, cur_state = _read_disc_state_locked(scope_key)
             is_fresh_turn1 = (
                 (has_explicit_disc_id and cur_state is None)
@@ -823,6 +824,7 @@ def make_handler(
         result_state: Any,
     ) -> tuple[int, dict[str, Any], bool]:
         with lead_session_lock:
+            _assert_discussion_owner_locked(scope_key)
             latest_seq, latest_tc, latest_state = _read_disc_state_locked(scope_key)
             if latest_seq > ingress_seq and latest_state is not None:
                 return latest_seq, latest_state, True
@@ -915,63 +917,43 @@ def make_handler(
                 return tp_by_tid[key]
         return fallback_project_id
 
-    def _migrate_task_discussion_project_locked(
-        conn: sqlite3.Connection | None,
-        raw_tid: str,
-        target_project_id: str,
-    ) -> None:
-        id_cands = set(_task_id_candidates(raw_tid))
-        if not id_cands or not target_project_id:
-            return
-        to_move: dict[str, tuple[int, int, str]] = {}
-        if conn is not None:
-            for sk, raw_json, seq_val, tc_val in conn.execute(
-                "SELECT scope_key, state_json, state_seq, turn_count FROM lead_discussion_state"
-            ).fetchall():
-                parts = str(sk or "").split("|", 2)
-                if len(parts) == 3 and parts[1] in id_cands and parts[0] != target_project_id:
-                    to_move[str(sk)] = (int(seq_val or 0), int(tc_val or 0), str(raw_json or "{}"))
-        for sk in list(lead_discussion_states.keys()):
-            parts = str(sk or "").split("|", 2)
-            if len(parts) == 3 and parts[1] in id_cands and parts[0] != target_project_id:
-                entry = lead_discussion_states.pop(sk)
-                if isinstance(entry, dict):
-                    seq_val = int(entry.get("stateSeq") or 0)
-                    tc_val = int(entry.get("turnCount") or 0)
-                    st_json = json.dumps(_sanitize_disc_state_dict(entry.get("state")), ensure_ascii=False)
-                    prev = to_move.get(sk)
-                    if prev is None or seq_val >= prev[0]:
-                        to_move[sk] = (seq_val, tc_val, st_json)
-        for old_sk, (seq_val, tc_val, raw_json) in to_move.items():
-            _, sp_tid, sp_disc = old_sk.split("|", 2)
-            new_sk = f"{target_project_id}|{sp_tid}|{sp_disc}"
-            try:
-                clean = _sanitize_disc_state_dict(json.loads(raw_json))
-            except Exception:
-                clean = _sanitize_disc_state_dict({})
-            cur_mem = lead_discussion_states.get(new_sk)
-            if cur_mem is None or seq_val >= int(cur_mem.get("stateSeq") or 0):
-                lead_discussion_states[new_sk] = {"stateSeq": seq_val, "turnCount": tc_val, "state": clean}
-            if conn is not None:
-                conn.execute(
-                    "INSERT INTO lead_discussion_state(scope_key, state_json, state_seq, turn_count, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?) "
-                    "ON CONFLICT(scope_key) DO UPDATE SET "
-                    "state_json=excluded.state_json, state_seq=excluded.state_seq, "
-                    "turn_count=excluded.turn_count, updated_at=excluded.updated_at "
-                    "WHERE lead_discussion_state.state_seq <= excluded.state_seq",
-                    (new_sk, json.dumps(clean, ensure_ascii=False), seq_val, tc_val, int(time.time() * 1000)),
-                )
-                conn.execute("DELETE FROM lead_discussion_state WHERE scope_key = ?", (old_sk,))
-        for ck in [k for k in lead_session_cache.keys() if k[1] in id_cands and k[0] != target_project_id]:
-            val = lead_session_cache.pop(ck)
-            lead_session_cache[(target_project_id, ck[1], ck[2], ck[3])] = val
+    def _assert_discussion_owner_locked(scope_key: str) -> None:
+        project_id, task_id, _ = scope_key.split("|", 2)
+        if task_id and (shared or db_state["path"] is not None):
+            with db_lock, closing(_open_wb_db()) as conn:
+                if _resolve_effective_task_project(conn, task_id, project_id) != project_id:
+                    raise ValueError("project_id_mismatch")
+
+    def _move_discussions_locked(conn: sqlite3.Connection, task_id: str, target: str) -> None:
+        # Changing the primary key preserves the exact persisted pause state and sequence.
+        # A conflicting scope aborts the entire move instead of discarding either lock.
+        for candidate in _task_id_candidates(task_id):
+            conn.execute(
+                "UPDATE lead_discussion_state SET scope_key=? || substr(scope_key,instr(scope_key,'|')) "
+                "WHERE instr(scope_key,'|')>0 AND substr(scope_key,instr(scope_key,'|')+1,length(?)+1)=? "
+                "AND substr(scope_key,1,instr(scope_key,'|')-1)<>?",
+                (target, candidate, candidate + "|", target),
+            )
+
+    def _move_discussion_caches_locked(task_id: str, target: str) -> None:
+        candidates = _task_id_candidates(task_id)
+        for scope in list(lead_discussion_states):
+            project, tid, disc = scope.split("|", 2)
+            if tid in candidates and project != target:
+                lead_discussion_states[f"{target}|{tid}|{disc}"] = lead_discussion_states.pop(scope)
+        for key in list(lead_session_cache):
+            if key[1] in candidates and key[0] != target:
+                lead_session_cache[(target, *key[1:])] = lead_session_cache.pop(key)
 
     def _record_backend_telemetry(**kwargs) -> None:
         if not (shared or db_state["path"] is not None):
             return
         try:
             with db_lock, closing(_open_wb_db()) as conn:
+                if kwargs.get("task_id") and kwargs.get("source") == "protected_backend":
+                    kwargs["project_id"] = _resolve_effective_task_project(
+                        conn, kwargs["task_id"], kwargs.get("project_id") or project_store.DEFAULT_PROJECT_ID
+                    )
                 usage_telemetry.record_event(conn, strict=False, **kwargs)
                 conn.commit()
         except Exception:
@@ -1026,7 +1008,13 @@ def make_handler(
         return stripped
 
     def _publish_event(**kwargs) -> dict[str, Any]:
-        ev = bus.publish(**kwargs)
+        if kwargs.get("task_id") and (shared or db_state["path"] is not None):
+            # Serialize the owner resolution and publish with a concurrent task move.
+            with db_lock, closing(_open_wb_db()) as conn:
+                kwargs["project_id"] = _resolve_effective_task_project(conn, kwargs["task_id"], kwargs["project_id"])
+                ev = bus.publish(**kwargs)
+        else:
+            ev = bus.publish(**kwargs)
         with bus_cond:
             bus_cond.notify_all()
         return ev
@@ -1039,7 +1027,7 @@ def make_handler(
         raw_task_id = str(task_obj.get("id") or "").strip() if isinstance(task_obj, dict) else ""
         if not raw_task_id:
             return []
-        raw_proj = snapshot.get("projectId")
+        raw_proj = snapshot.get("projectId") or task_obj.get("projectId")
         fallback_proj = (
             raw_proj
             if isinstance(raw_proj, str) and project_store._PROJECT_ID_RE.match(raw_proj)
@@ -1050,8 +1038,8 @@ def make_handler(
             try:
                 with db_lock, closing(_open_wb_db()) as conn:
                     project_id = _resolve_effective_task_project(conn, raw_task_id, fallback_proj)
-            except Exception:
-                project_id = fallback_proj
+            except (sqlite3.Error, OSError):
+                return []
         agents = snapshot.get("agents")
         if not isinstance(agents, list):
             return []
@@ -1640,7 +1628,7 @@ def make_handler(
                 self._draft_error(403, "origin_denied")
                 return
             try:
-                task_ref = _safe_task_ref_segment(raw_task_ref)
+                task_ref = _task_id_candidates(_safe_task_ref_segment(raw_task_ref))[0]
                 params = self._parse_query(query, max_fields=4)
                 if not set(params) <= {"project_id", "since_id", "limit"}:
                     raise ValueError("unexpected_query_param")
@@ -1669,7 +1657,7 @@ def make_handler(
 
         def _task_messages_post(self, raw_task_ref: str) -> None:
             try:
-                task_ref = _safe_task_ref_segment(raw_task_ref)
+                task_ref = _task_id_candidates(_safe_task_ref_segment(raw_task_ref))[0]
             except ValueError as exc:
                 if not self._draft_origin():
                     self._reject_post(403, "draft_origin_denied")
@@ -1925,19 +1913,31 @@ def make_handler(
             title = str(data.get("title") or "")
             proj_arg = data.get("projectId", data.get("project_id"))
             target_proj = data.get("targetProjectId", data.get("target_project_id"))
+            def check_source_project(conn):
+                if proj_arg is not None:
+                    if not isinstance(proj_arg, str) or not project_store._PROJECT_ID_RE.fullmatch(proj_arg):
+                        raise ValueError("invalid_project_id")
+                    if _resolve_effective_task_project(conn, manage_id, proj_arg) != proj_arg:
+                        raise ValueError("project_id_mismatch")
+
             try:
                 if action == "move":
                     if not isinstance(target_proj, str) or not target_proj.strip():
                         raise ValueError("invalid_project_id")
                     clean_target = target_proj.strip()
                     with lead_session_lock, db_lock, closing(self._open_db()) as conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        check_source_project(conn)
                         state_rec = project_store.move_task_to_project(
                             conn, manage_id, clean_target, title=title,
                         )
-                        _migrate_task_discussion_project_locked(conn, manage_id, clean_target)
+                        _move_discussions_locked(conn, manage_id, clean_target)
                         conn.commit()
+                        _move_discussion_caches_locked(manage_id, clean_target)
+                        bus.reassign_task_project(_task_id_candidates(manage_id), clean_target)
                 else:
                     with db_lock, closing(self._open_db()) as conn:
+                        check_source_project(conn)
                         if action in ("archive", "unarchive"):
                             state_rec = project_store.set_task_archived(
                                 conn, manage_id, action == "archive",
@@ -1951,7 +1951,10 @@ def make_handler(
                             )
             except ValueError as exc:
                 code = str(exc) or "bad_task_manage_request"
-                self._draft_error(404 if code == "unknown_project" else 400, code)
+                self._draft_error(409 if code == "project_id_mismatch" else 404 if code == "unknown_project" else 400, code)
+                return
+            except (OSError, sqlite3.Error):
+                self._draft_error(503, "task_management_unavailable")
                 return
 
             self._draft_json(200, {
@@ -2095,8 +2098,9 @@ def make_handler(
             try:
                 with db_lock, closing(self._open_db()) as conn:
                     trusted_project_id = _resolve_effective_task_project(conn, live_task_id, trusted_project_id)
-            except Exception:
-                pass
+            except (sqlite3.Error, OSError):
+                self._draft_error(503, "task_project_unavailable")
+                return None
             if project_id is not None and project_id != trusted_project_id:
                 self._draft_error(409, "project_id_mismatch")
                 return None
@@ -2234,7 +2238,10 @@ def make_handler(
                     client_disc_state,
                     has_explicit_disc_id=bool(discussion_id),
                 )
-            except (OSError, ValueError, sqlite3.Error):
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                if str(exc) == "project_id_mismatch":
+                    self._draft_error(409, "project_id_mismatch")
+                    return
                 self._draft_error(503, "discussion_state_unavailable")
                 return
             if ingress_state.get("dispatchLocked"):
@@ -2369,7 +2376,10 @@ def make_handler(
                     ingress_seq,
                     folded_state,
                 )
-            except (OSError, ValueError, sqlite3.Error):
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                if str(exc) == "project_id_mismatch":
+                    self._draft_error(409, "project_id_mismatch")
+                    return
                 self._draft_error(503, "discussion_state_unavailable")
                 return
             result["discussionState"] = {
@@ -2389,6 +2399,14 @@ def make_handler(
 
             cache_hints = result.get("cacheHints") if isinstance(result.get("cacheHints"), dict) else {}
             with lead_session_lock:
+                try:
+                    _assert_discussion_owner_locked(disc_state_key)
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    if str(exc) == "project_id_mismatch":
+                        self._draft_error(409, "project_id_mismatch")
+                    else:
+                        self._draft_error(503, "discussion_state_unavailable")
+                    return
                 if cache_hints.get("shouldResetSession") or result.get("source") == "rules_fallback":
                     lead_session_cache.pop(cache_key, None)
                 elif (

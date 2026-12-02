@@ -54,27 +54,21 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
         'FROM branches b LEFT JOIN attempts a ON a.task_id=b.task_id AND a.role=b.role '
         'AND a.attempt_no=b.current_attempt WHERE b.task_id=? ORDER BY b.role', (task_id,),
     ).fetchall()
-    codex_headless_wt = False
-    for r_role, _st, _rev, _hb, _att, _ast, r_wt in rows:
-        if r_role == 'codex' and r_wt:
-            try:
-                if json.loads(r_wt).get('execution_origin') == 'headless_cli':
-                    codex_headless_wt = True
-            except (TypeError, ValueError):
-                pass
+    from .shared_task_start import TOOLS, has_policy
+    policy = deployment_id.startswith('DEP-SIX-PROD-') and has_policy(conn, task_id)
+    authorized = conn.execute("SELECT roles_json FROM task_preauthorizations WHERE task_id=?", (task_id,)).fetchone() if policy else None
+    codex_worker = bool(authorized and "codex" in json.loads(authorized[0]))
     try:
         Service._require_six_host_plan(
             plan_entries,
             allow_subset=deployment_id.startswith('DEP-SIX-PROD-'),
-            allow_codex_solo=codex_headless_wt,
+            allow_codex_solo=codex_worker,
         )
     except (TypeError, ValueError, KeyError, DomainError) as exc:
         raise ValueError('shared final plan is invalid') from exc
     roles = {row['participant'] for row in plan_entries}
     if len(rows) != len(roles) or {row[0] for row in rows} != roles:
         raise ValueError('shared final branches are incomplete')
-    from .shared_task_start import TOOLS, has_policy
-    policy = deployment_id.startswith('DEP-SIX-PROD-') and has_policy(conn, task_id)
     branches = []
     for role, status, review_state, handback_state, attempt, attempt_state, worktree_json in rows:
         if (status, review_state, handback_state, attempt_state) != ('reviewed', 'accepted', 'final', 'handed_back'):
@@ -108,9 +102,11 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
                                'refs': refs}) != handback[5]):
                 raise ValueError('receipt content digest mismatch')
             worktree = json.loads(worktree_json or '{}')
-            codex_summary_only = role == 'codex' and not (
-                isinstance(worktree, dict) and worktree.get('execution_origin') == 'headless_cli'
-            )
+            if not isinstance(worktree, dict):
+                raise ValueError('invalid worktree')
+            if role == 'codex' and (worktree.get('execution_origin') == 'headless_cli') != codex_worker:
+                raise ValueError('codex handback differs from approved execution role')
+            codex_summary_only = role == 'codex' and not codex_worker
             if not codex_summary_only:
                 if not isinstance(worktree, dict) or not isinstance(artifacts, list) or len(artifacts) != 1:
                     raise ValueError('invalid artifact set')
@@ -121,7 +117,7 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
             raise ValueError('shared final artifact evidence is invalid') from exc
         branches.append({'role': role, 'attempt': attempt_no, 'handback_id': handback[0],
                          'review_id': review[0], 'commit_sha': commit, 'artifact_sha256': artifact})
-        if role in ("antigravity", "kimicode", "codex") and isinstance(worktree, dict) and worktree.get("execution_origin") == "headless_cli":
+        if worktree.get("execution_origin") == "headless_cli":
             branches[-1]["execution_origin"] = "headless_cli"
         if not codex_summary_only and policy:
             used = dict(conn.execute("SELECT tool,approval_mode FROM task_policy_uses WHERE task_id=? AND role=?",
@@ -176,8 +172,10 @@ def build_shared_final_card(summary, *, now=None):
         if (not isinstance(branch, dict)
                 or set(branch) - {'approval_mode', 'execution_origin'} != {'role', 'attempt', 'handback_id', 'review_id', 'commit_sha', 'artifact_sha256'}
                 or ('execution_origin' in branch and (
-                    match[1] != 'PROD' or branch['role'] not in ('antigravity', 'kimicode', 'codex')
+                    match[1] != 'PROD' or branch['role'] not in ('antigravity', 'kimicode', 'codex', 'opencode', 'dsh')
                     or branch['execution_origin'] != 'headless_cli'))
+                or (branch.get('role') == 'codex' and branch.get('execution_origin') == 'headless_cli'
+                    and branch.get('approval_mode') != 'policy_preauthorized')
                 or ('approval_mode' in branch and (match[1] != 'PROD'
                                                    or (branch['role'] == 'codex' and branch.get('execution_origin') != 'headless_cli')
                                                    or branch['approval_mode'] not in

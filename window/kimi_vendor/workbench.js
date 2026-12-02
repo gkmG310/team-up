@@ -1025,6 +1025,38 @@
       },
     });
     if (!res.ok) {
+      if (res.unavailable) {
+        const synced = await loadProjects();
+        if (manageSeq !== taskManageSeq) return;
+        const st = serverTaskStates.get(manageRef) || serverTaskStates.get(task.id) || null;
+        const confirmed = Boolean(synced && st && (
+          (action === "delete" && Boolean(st.deleted))
+          || (action === "archive" && !st.deleted && st.archived === true)
+          || (action === "unarchive" && !st.deleted && st.archived === false)
+          || (action === "move" && !st.deleted && targetProjectId && st.project_id === targetProjectId)
+        ));
+        if (confirmed) {
+          if (action === "delete" && activeTaskId === task.id) {
+            const nextTask = proj.tasks.find((t) => !t.archived);
+            if (nextTask) {
+              selectTask(proj.id, nextTask.id);
+            } else {
+              createTaskInProject(proj.id);
+            }
+          }
+          if (action === "move") {
+            const destProj = projects.find((p) => p.id === targetProjectId);
+            showToast(`已移动至「${destProj?.name || targetProjectId}」`, "ok");
+          } else if (action === "archive" || action === "unarchive") {
+            showToast(action === "archive" ? "已归档会话" : "已恢复会话", "ok");
+          } else {
+            showToast("已删除会话", "ok");
+          }
+          return;
+        }
+        showToast("操作结果待确认，请刷新核对", "warn");
+        return;
+      }
       const code = res.data?.code || "";
       if (code === "active_live_task_cannot_delete") {
         showToast("运行中的当前主任务不能删除", "warn");
@@ -1038,7 +1070,7 @@
         showToast("无法核验任务实时状态，操作已拒绝", "warn");
         return;
       }
-      showToast(res.unavailable ? "服务端不可达，操作未生效" : "操作未生效，请稍后重试", "warn");
+      showToast("操作未生效，请稍后重试", "warn");
       return;
     }
     if (manageSeq !== taskManageSeq) return;
@@ -1303,17 +1335,15 @@
     if (window.innerWidth <= 1024) setMobileSidebarOpen(false);
   }
 
-  function createTaskInProject(projectId) {
-    const proj = projects.find((p) => p.id === projectId) || projects[0];
-    proj.collapsed = false;
+  function buildDraftTask(projectId) {
     taskCounter += 1;
     const randPart = (typeof crypto !== "undefined" && crypto?.randomUUID)
       ? crypto.randomUUID().replace(/-/g, "")
       : (Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
-    const nextTask = {
+    return {
       id: `task-${taskCounter}-${randPart.slice(-12)}`,
       discussionId: `disc-${randPart.slice(0, 12)}-${taskCounter}`,
-      projectId: proj.id,
+      projectId: projectId || "",
       kind: "draft",
       title: "新任务",
       status: "draft",
@@ -1326,6 +1356,12 @@
       reviewResult: null,
       requestId: "",
     };
+  }
+
+  function createTaskInProject(projectId) {
+    const proj = projects.find((p) => p.id === projectId) || projects[0];
+    proj.collapsed = false;
+    const nextTask = buildDraftTask(proj.id);
     proj.tasks.unshift(nextTask);
     selectTask(proj.id, nextTask.id);
     message.focus();
@@ -1398,25 +1434,13 @@
       const pid = p.project_id || p.id || ("proj-" + (++projectCounter));
       let proj = projects.find((item) => item.id === pid);
       if (!proj) {
-        taskCounter += 1;
         proj = {
           id: pid,
           name: p.name || name,
           workspacePath: p.workspace_path ?? workspacePath,
           repoBranch: p.repo_branch ?? repoBranch,
           collapsed: false,
-          tasks: [{
-            id: "task-" + taskCounter,
-            kind: "draft",
-            title: "新任务",
-            status: "draft",
-            events: [],
-            draftTurns: [],
-            draft: null,
-            leadPlan: null,
-            pinnedRoles: new Set(),
-            requestId: "",
-          }],
+          tasks: [buildDraftTask(pid)],
         };
         projects.push(proj);
       }
@@ -1428,21 +1452,10 @@
 
     if (res.unavailable) {
       projectCounter += 1;
-      taskCounter += 1;
-      const firstTask = {
-        id: "task-" + taskCounter,
-        kind: "draft",
-        title: "新任务",
-        status: "draft",
-        events: [],
-        draftTurns: [],
-        draft: null,
-        leadPlan: null,
-        pinnedRoles: new Set(),
-        requestId: "",
-      };
+      const localPid = "proj-" + projectCounter;
+      const firstTask = buildDraftTask(localPid);
       const localProj = {
-        id: "proj-" + projectCounter,
+        id: localPid,
         name,
         workspacePath,
         repoBranch,
@@ -1466,11 +1479,11 @@
   async function loadProjects() {
     const seqBefore = taskManageSeq;
     const res = await apiJson("/api/projects");
-    if (!res.ok || !res.data) return;
+    if (!res.ok || !res.data) return false;
     const list = Array.isArray(res.data.projects) ? res.data.projects
       : Array.isArray(res.data.items) ? res.data.items
       : Array.isArray(res.data) ? res.data : null;
-    if (!list) return;
+    if (!list) return false;
     for (const raw of list) {
       if (!raw || typeof raw !== "object") continue;
       const pid = raw.project_id || raw.id;
@@ -1481,25 +1494,13 @@
         existing.workspacePath = raw.workspace_path ?? existing.workspacePath ?? "";
         existing.repoBranch = raw.repo_branch ?? existing.repoBranch ?? "";
       } else {
-        taskCounter += 1;
         projects.push({
           id: pid,
           name: raw.name || pid,
           workspacePath: raw.workspace_path || "",
           repoBranch: raw.repo_branch || "",
           collapsed: false,
-          tasks: [{
-            id: "task-" + taskCounter,
-            kind: "draft",
-            title: "新任务",
-            status: "draft",
-            events: [],
-            draftTurns: [],
-            draft: null,
-            leadPlan: null,
-            pinnedRoles: new Set(),
-            requestId: "",
-          }],
+          tasks: [buildDraftTask(pid)],
         });
       }
     }
@@ -1553,6 +1554,7 @@
     }
     renderSidebarTree();
     if (activeView === "task") renderActiveWorkspace();
+    return true;
   }
 
   newTaskBtn?.addEventListener("click", () => {

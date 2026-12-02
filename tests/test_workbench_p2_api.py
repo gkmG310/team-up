@@ -3818,6 +3818,138 @@ function findAll(el, pred, acc = []) {
         self.assertEqual(proc_reload.returncode, 0, msg=f"Reload/SSE pause VM test failed:\n{proc_reload.stderr}\n{proc_reload.stdout}")
         self.assertIn("RELOAD_SSE_PAUSE_VM_OK", proc_reload.stdout)
 
+    def test_phase13_move_preserves_pause_and_rejects_inflight_old_project(self):
+        import sqlite3
+        from contextlib import closing
+
+        tid = "TASK-AABB1234"
+        discussion = "disc-project-move"
+        paused = threading.Event()
+        resume = threading.Event()
+
+        def discuss(prompt, _context):
+            if "review later" in prompt:
+                paused.set()
+                if not resume.wait(4):
+                    raise AssertionError("blocked test discussion timed out")
+            return {"reply": "Reviewed", "readyToDispatch": True, "suggestedRoles": ["dsh"]}
+
+        call = Mock(side_effect=lambda op, **kw: {"ok": True, "state": "pending", "requestId": kw["request_id"]})
+        server, origin, _, db = self._start_server(lead_discusser=discuss, draft_call=call)
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+
+        def post(path, payload, **extra_headers):
+            status, body, _ = self._req(server.server_port, "POST", path, body=payload, headers={**headers, **extra_headers})
+            return status, json.loads(body)
+
+        def turn(project, msg, **extra):
+            return post("/api/lead/discuss", {
+                "task_id": tid, "discussion_id": discussion, "project_id": project,
+                "messages": [{"role": "user", "content": msg}], **extra,
+            })
+
+        default, target = "proj-default", "proj-next"
+        self.assertEqual(post("/api/projects", {"project_id": target, "name": "Next", "workspace_path": "D:/Next"})[0], 201)
+        code, result = turn(default, "暂停派工，先讨论")
+        self.assertEqual(code, 200, result)
+        self.assertTrue(result["discussion"]["discussionState"]["dispatchLocked"])
+
+        move_path = f"/api/tasks/live:{tid}/manage"
+        move = {"action": "move", "projectId": default, "targetProjectId": target}
+        # Failure between ownership and lock migrations must roll back both, including cache state.
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("CREATE TRIGGER deny_move BEFORE UPDATE OF scope_key ON lead_discussion_state "
+                         "BEGIN SELECT RAISE(ABORT,'forced move failure'); END")
+            conn.commit()
+        self.assertEqual(post(move_path, move)[0], 503)
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM task_projects WHERE task_id=? AND project_id=?", (tid, target)).fetchone())
+            self.assertEqual(conn.execute("SELECT scope_key FROM lead_discussion_state").fetchall(), [(f"{default}|{tid}|{discussion}",)])
+            conn.execute("DROP TRIGGER deny_move")
+            conn.commit()
+
+        responses = []
+        thread = threading.Thread(target=lambda: responses.append(turn(default, "review later")))
+        thread.start()
+        try:
+            self.assertTrue(paused.wait(3))
+            self.assertEqual(post(move_path, move)[0], 200)
+        finally:
+            resume.set()
+            thread.join(6)
+        self.assertEqual((responses[0][0], responses[0][1].get("code")), (409, "project_id_mismatch"))
+        self.assertEqual(post(move_path, move)[0], 409)  # stale tab
+        self.assertEqual(turn(default, "resume")[0], 409)
+
+        draft = {"request_id": "start-" + "b" * 32, "title": "Scoped", "scope": "s", "plan": {"dsh": "a", "codex": "c"}}
+        discussion_header = {"X-TeamUp-Discussion-Id": discussion}
+        self.assertEqual(post("/api/drafts/propose", draft, **discussion_header)[0], 409)
+        with closing(sqlite3.connect(db)) as conn:
+            rows = conn.execute("SELECT scope_key, state_seq, state_json FROM lead_discussion_state").fetchall()
+            self.assertEqual(len(rows), 1)
+            key, seq, raw = rows[0]
+            self.assertEqual(key, f"{target}|{tid}|{discussion}")
+            self.assertTrue(json.loads(raw)["dispatchLocked"])
+        code, result = turn(target, "解除暂停，现在可以派工", discussionState={"stateSeq": seq})
+        self.assertEqual(code, 200, result)
+        self.assertFalse(result["discussion"]["discussionState"]["dispatchLocked"])
+        self.assertEqual(post("/api/drafts/propose", draft, **discussion_header)[0], 202)
+
+    def test_phase13_moving_task_projects_past_and_new_receipts_and_telemetry(self):
+        import sqlite3
+        from contextlib import closing
+
+        tid = "TASK-AABB1234"
+        worker = {"id": "dsh", "activity": {"state": "working"}, "receipts": []}
+        snapshot = {"contractVersion": "2.2.0", "task": {"id": tid}, "agents": [worker]}
+        server, origin, _, db = self._start_server(snapshot=snapshot)
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+        port = server.server_port
+        target = "proj-dest"
+        def events(project):
+            code, raw, _ = self._req(port, "GET", f"/api/events?since=0&project_id={project}", headers=headers)
+            self.assertEqual(code, 200)
+            return json.loads(raw)["events"]
+        self.assertEqual(self._req(port, "POST", "/api/projects", headers=headers, body={
+            "project_id": target, "name": "Dest", "workspace_path": "D:/Test",
+        })[0], 201)
+        worker["receipts"].append({"kind": "claimed", "publicRef": "RCP-00000001"})
+        orig = events("proj-default")
+        self.assertEqual([e["kind"] for e in orig], ["worker_claimed"])
+        self.assertEqual(self._req(port, "POST", f"/api/tasks/{tid}/manage", headers=headers, body={
+            "action": "move", "targetProjectId": target, "projectId": "proj-default",
+        })[0], 200)
+        worker["receipts"].append({"kind": "returned", "publicRef": "RCP-00000002"})
+        worker["activity"]["state"] = "accepted"
+        self.assertEqual(events("proj-default"), [])
+        projected = events(target)
+        self.assertEqual([e["kind"] for e in projected], ["worker_claimed", "worker_handback"])
+        self.assertEqual([e["projectId"] for e in projected], [target, target])
+        self.assertEqual((orig[0]["id"], orig[0]["seq"]), (projected[0]["id"], projected[0]["seq"]))
+        self.assertEqual(self._req(port, "POST", f"/api/tasks/live:{tid}/messages", headers=headers,
+                                   body={"projectId": "proj-default", "body": "from a stale tab"})[0], 409)
+        with closing(sqlite3.connect(db)) as conn:
+            actions = conn.execute("SELECT action,project_id FROM telemetry_events WHERE task_id=? "
+                                   "AND action IN ('worker_handback','task_completed')", (tid,)).fetchall()
+        self.assertCountEqual(actions, [("worker_handback", target), ("task_completed", target)])
+
+    def test_phase13_offline_manage_protects_bare_and_preexisting_task_ids(self):
+        from contextlib import closing
+        import sqlite3
+        from trisession import project_store
+
+        server, origin, _, db = self._start_server(snapshot=None)
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+        self._req(server.server_port, "GET", "/api/projects", headers=headers)
+        with closing(sqlite3.connect(db)) as conn:
+            project_store.append_message(conn, "proj-default", "older-id", "user", "note", body="keep")
+        for tid in ("TASK-AABB1234", "T-20261130-060058-da1523", "live:TASK-AABB1234", "older-id"):
+            for action in ("archive", "delete"):
+                with self.subTest(tid=tid, action=action):
+                    code, body, _ = self._req(server.server_port, "POST", f"/api/tasks/{tid}/manage",
+                                             body={"action": action}, headers=headers)
+                    self.assertEqual((code, json.loads(body).get("code")), (409, "live_task_status_unverified"))
+
     def test_phase13_cc_switch_quotas_provider_switch_and_task_context_manage(self):
         from datetime import date as _date
         from tests.test_cc_switch_engine import _create_fixture_db
@@ -4045,11 +4177,14 @@ getEl('approval-modal').hidden = true;
 getEl('project-modal').hidden = true;
 
 const manageCalls = [];
+let managementFailure = "";
+let taskStates = {};
+let projectReads = 0;
 const switchCalls = [];
 const sandbox = {
   console, setTimeout, clearTimeout, URLSearchParams, Map, Set, Math, Object, Array, JSON, Date, Number, String, Boolean, Promise,
   AbortSignal: { timeout: () => undefined },
-  crypto: { randomUUID: () => '11223344-5566-7788-99aa-bbccddeeff00' },
+  crypto: require('node:crypto').webcrypto,
   SANYUAN_WINDOW_META: { online: true, stale: false, lastSuccessAt: '2026-12-02T12:00:00Z' },
   SANYUAN_SAMPLE: {
     projectId: 'proj-default',
@@ -4073,10 +4208,12 @@ const sandbox = {
   fetch: async (url, opts = {}) => {
     const p = String(url);
     if (p.startsWith('/api/projects')) {
+      projectReads++;
+      if (managementFailure === 'unreachable') throw new Error('offline');
       return { ok: true, status: 200, async json() { return { ok: true, projects: [
         { project_id: 'proj-default', name: '默认项目', workspace_path: 'D:/a' },
         { project_id: 'proj-dest', name: '二号项目', workspace_path: 'D:/b' },
-      ], taskStates: {} }; } };
+      ], taskStates }; } };
     }
     if (p === '/api/quotas') {
       return { ok: true, status: 200, async json() { return { ok: true, dbAvailable: true, source: 'cc_switch_sqlite', quotas: {
@@ -4096,6 +4233,13 @@ const sandbox = {
     if (p.includes('/manage')) {
       const b = JSON.parse(opts.body);
       manageCalls.push({ url: p, body: b });
+      if (managementFailure) {
+        if (managementFailure === 'committed') {
+          const tid = decodeURIComponent(p.split('/')[3]);
+          taskStates[tid] = { task_id: tid, project_id: b.projectId, deleted: true, archived: false };
+        }
+        throw new Error('response lost');
+      }
       return { ok: true, status: 200, async json() { return { ok: true, action: b.action, taskId: 'x', state: {} }; } };
     }
     if (p.startsWith('/api/ops/status')) {
@@ -4115,7 +4259,7 @@ sandbox.window.fetch = sandbox.fetch;
 sandbox.window.EventSource = sandbox.EventSource;
 sandbox.window.SANYUAN_SAMPLE = sandbox.SANYUAN_SAMPLE;
 sandbox.window.SANYUAN_WINDOW_META = sandbox.SANYUAN_WINDOW_META;
-vm.runInNewContext(wbCode, sandbox);
+vm.runInNewContext(wbCode.replace(/\}\)\(\);\s*$/, 'window.testProjects = projects; })();'), sandbox);
 
 function findAll(el, pred, acc = []) {
   if (!el || typeof el !== 'object') return acc;
@@ -4132,6 +4276,9 @@ function findAll(el, pred, acc = []) {
   const navItems = findAll(getEl('project-tree'), (n) => String(n.className || '').includes('task-nav-item'));
   assert(navItems.length >= 2, 'Expected live task + new draft task in tree');
 
+  const destTemplate = sandbox.window.testProjects.find(p => p.id === 'proj-dest').tasks[0].id;
+  const freshDraftId = sandbox.window.testProjects.find(p => p.id === 'proj-default').tasks[0].id;
+  console.log('TAB_DRAFTS ' + JSON.stringify([destTemplate, freshDraftId]));
   // 1) Active live task menu MUST disable archive & delete, allow move
   const liveBtn = navItems.find((b) => String(b.dataset.taskId || '').startsWith('live:'));
   assert(liveBtn, 'Live task button expected');
@@ -4169,6 +4316,29 @@ function findAll(el, pred, acc = []) {
   await new Promise((r) => setTimeout(r, 20));
   assert.strictEqual(manageCalls[2].body.action, 'delete');
 
+  // A lost response can mean either nothing changed or the delete committed.
+  getEl('new-task-btn').click();
+  const drafts = sandbox.window.testProjects.flatMap((proj) => proj.tasks).filter((task) => /^task-\d+-/.test(task.id));
+  const uncertainDraft = drafts.find((task) => findAll(getEl('project-tree'), n => n.dataset?.taskId === task.id).length);
+  assert(uncertainDraft);
+  async function deleteWithLostResponse() {
+    const btn = findAll(getEl('project-tree'), (n) => n.dataset?.taskId === uncertainDraft.id)[0];
+    btn.dispatchEvent('contextmenu', { clientX: 60, clientY: 80 });
+    const m = findAll(getEl('teamup-workbench'), (n) => n.id === 'task-context-menu' && !n.removed).slice(-1)[0];
+    findAll(m, (n) => n.textContent === '删除会话')[0].click();
+    await new Promise(r => setTimeout(r, 25));
+  }
+  const readsBefore = projectReads;
+  managementFailure = 'unreachable';
+  await deleteWithLostResponse();
+  assert(projectReads > readsBefore, 'unknown management result needs read-only reconciliation');
+  assert(sandbox.window.testProjects.some(proj => proj.tasks.some(task => task.id === uncertainDraft.id)));
+  managementFailure = 'committed';
+  await deleteWithLostResponse();
+  assert(!sandbox.window.testProjects.some(proj => proj.tasks.some(task => task.id === uncertainDraft.id)));
+  assert.strictEqual(manageCalls.length, 5, 'no automatic resend');
+  managementFailure = '';
+
   // 3) Quota & Provider switcher view
   getEl('nav-quota-btn').click();
   await new Promise((r) => setTimeout(r, 40));
@@ -4184,12 +4354,16 @@ function findAll(el, pred, acc = []) {
   process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
 """
-        proc_ui = subprocess.run(
-            [node, "-e", ui_vm, str(wb_js)],
-            capture_output=True, text=True, encoding="utf-8", timeout=20, check=False,
-        )
-        self.assertEqual(proc_ui.returncode, 0, msg=f"Phase 13 Node VM test failed:\n{proc_ui.stderr}\n{proc_ui.stdout}")
-        self.assertIn("PHASE13_WORKBENCH_VM_OK", proc_ui.stdout)
+        tab_drafts = []
+        for _ in range(2):
+            proc_ui = subprocess.run(
+                [node, "-e", ui_vm, str(wb_js)],
+                capture_output=True, text=True, encoding="utf-8", timeout=20, check=False,
+            )
+            self.assertEqual(proc_ui.returncode, 0, msg=f"Phase 13 Node VM test failed:\n{proc_ui.stderr}\n{proc_ui.stdout}")
+            self.assertIn("PHASE13_WORKBENCH_VM_OK", proc_ui.stdout)
+            tab_drafts.extend(json.loads(next(line[11:] for line in proc_ui.stdout.splitlines() if line.startswith("TAB_DRAFTS "))))
+        self.assertEqual(len(set(tab_drafts)), 4, "both project-initial and newly-created drafts must be unique across tabs")
 
 
 

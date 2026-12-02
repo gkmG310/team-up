@@ -148,6 +148,9 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024
             or (env is not None and not isinstance(env, Mapping))):
         raise ValueError("invalid Windows headless process inputs")
+    deadline = time.monotonic() + timeout
+    if cancelled is not None and cancelled():
+        return HeadlessProcessResult("cancelled", 1, b"", b"")
     api = _kernel()
     job = api.CreateJobObjectW(None, None)
     _checked(job)
@@ -158,10 +161,13 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
         _checked(api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
         with open(os.devnull, "rb") as stdin, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process, env=env)
+            if cancelled is not None and cancelled():
+                return HeadlessProcessResult("cancelled", 1, b"", b"")
+            if time.monotonic() >= deadline:
+                return HeadlessProcessResult("timeout", 1, b"", b"")
             if api.ResumeThread(process.thread) == 0xFFFFFFFF:
                 raise ctypes.WinError(ctypes.get_last_error())
             status = "exited"
-            deadline = time.monotonic() + timeout
             while True:
                 wait = api.WaitForSingleObject(process.process, 100)
                 if sum(os.fstat(stream.fileno()).st_size for stream in (stdout, stderr)) > output_limit:

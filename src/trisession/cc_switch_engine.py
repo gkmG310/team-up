@@ -8,7 +8,7 @@ Live config switching is strictly separated by Windows Integrity Level:
 - Medium IL (workbench HTTP API) may only enqueue redacted ``pending_approval``
   requests into ``SwitchQueueStore``.
 - High IL (``approval_window.py`` after physical mouse confirmation) enforces
-  ``is_process_high_il()`` and performs backup-first atomic updates.
+  ``is_process_high_il()``; user-profile IO runs with standard-user access.
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from contextlib import closing, contextmanager
 import base64
 import ctypes
 from ctypes import wintypes
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import math
@@ -54,8 +54,112 @@ APP_TYPE_TO_ROLE: dict[str, str] = {
     "opencode": "opencode",
 }
 
+_SWITCHABLE_APPS = frozenset({"codex", "kimi", "opencode"})
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _MAX_QUEUE_ITEMS = 50
+
+
+_PROFILE_IO = threading.local()
+
+
+def _thread_token(adv, kernel):
+    """Return an opened thread token, or None only for ERROR_NO_TOKEN."""
+    handle = wintypes.HANDLE()
+    adv.OpenThreadToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, ctypes.POINTER(wintypes.HANDLE))
+    kernel.GetCurrentThread.restype = wintypes.HANDLE
+    if adv.OpenThreadToken(kernel.GetCurrentThread(), 0x0008, True, ctypes.byref(handle)):
+        return handle
+    if ctypes.get_last_error() != 1008:
+        raise PermissionError("switch_thread_identity_unverified")
+    return None
+
+
+def _medium_desktop_identity(token):
+    return (token.identity_complete and token.integrity_level == "Medium" and not token.elevated
+            and not token.is_admin and token.ui_access is False and token.session_id is not None and token.session_id > 0)
+
+
+@contextmanager
+def _limited_profile_token(adv, kernel, identity):
+    """Derive a standard-user token from this process; never borrow another process's token."""
+    from .admin_auth import _parse_token_handle
+
+    level, token = wintypes.HANDLE(), wintypes.HANDLE()
+    adv.SaferCreateLevel.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), ctypes.c_void_p)
+    adv.SaferComputeTokenFromLevel.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, ctypes.c_void_p)
+    if not adv.SaferCreateLevel(2, 0x20000, 1, ctypes.byref(level), None):  # USER, NORMALUSER, OPEN
+        raise PermissionError("switch_medium_identity_required")
+    try:
+        if not adv.SaferComputeTokenFromLevel(level, None, ctypes.byref(token), 0, None):
+            raise PermissionError("switch_medium_identity_required")
+        try:
+            limited = _parse_token_handle(token, source="standard_user")
+            if (limited.integrity_level == "High" and not limited.is_admin):
+                # Some policies restrict groups but leave the input IL on the new token.
+                _set_medium_integrity(adv, kernel, token)
+                limited = _parse_token_handle(token, source="standard_user")
+            def matches(t):
+                return _medium_desktop_identity(t) and t.user_sid == identity.user_sid and t.session_id == identity.session_id
+            if not matches(limited) or not adv.ImpersonateLoggedOnUser(token):
+                raise PermissionError("switch_medium_identity_required")
+            try:
+                effective = _thread_token(adv, kernel)
+                if effective is None:
+                    raise PermissionError("switch_thread_identity_unverified")
+                try:
+                    if not matches(_parse_token_handle(effective, source="effective_thread")):
+                        raise PermissionError("switch_thread_identity_unverified")
+                finally:
+                    kernel.CloseHandle(effective)
+                yield
+            finally:
+                if not adv.RevertToSelf():
+                    raise PermissionError("switch_token_revert_failed")
+        finally:
+            kernel.CloseHandle(token)
+    finally:
+        adv.SaferCloseLevel(level)
+
+
+def _set_medium_integrity(adv, kernel, token):
+    from .admin_auth import _SID_AND_ATTRIBUTES
+    sid = ctypes.c_void_p()
+    adv.ConvertStringSidToSidW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p))
+    if not adv.ConvertStringSidToSidW("S-1-16-8192", ctypes.byref(sid)):
+        raise PermissionError("switch_medium_identity_required")
+    try:
+        label = _SID_AND_ATTRIBUTES(sid, 0x20)
+        if not adv.SetTokenInformation(token, 25, ctypes.byref(label), ctypes.sizeof(label) + adv.GetLengthSid(sid)):
+            raise PermissionError("switch_medium_identity_required")
+    finally:
+        kernel.LocalFree(sid)
+
+
+@contextmanager
+def desktop_profile_io():
+    """Keep SQLite, queue and client files at the interactive user's Medium authority."""
+    if os.name != "nt" or getattr(_PROFILE_IO, "active", False):
+        yield
+        return
+    from .admin_auth import get_current_windows_token_identity
+    adv, kernel = ctypes.WinDLL("advapi32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
+    existing = _thread_token(adv, kernel)
+    if existing is not None:
+        kernel.CloseHandle(existing)
+        raise PermissionError("switch_unexpected_thread_token")
+    identity = get_current_windows_token_identity()
+    if _medium_desktop_identity(identity):
+        yield
+        return
+    if (not identity.identity_complete or identity.integrity_level != "High" or not identity.is_admin
+            or not identity.elevated or identity.session_id is None or identity.session_id < 1):
+        raise PermissionError("switch_medium_identity_required")
+    with _limited_profile_token(adv, kernel, identity):
+        _PROFILE_IO.active = True
+        try:
+            yield
+        finally:
+            _PROFILE_IO.active = False
 
 
 def default_cc_switch_dir(home_dir: Path | None = None) -> Path:
@@ -64,10 +168,6 @@ def default_cc_switch_dir(home_dir: Path | None = None) -> Path:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def _utc_stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
 def _safe_float(val: object) -> float | None:
@@ -328,7 +428,7 @@ def _pinned_open_dir(dir_path: Path, expected_root: Path | None = None):
         return
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    handle = _win32_open_handle(dir_path, access=0x80000000, share=0x7, flags=0x02200000)
+    handle = _win32_open_handle(dir_path, access=0x80000000, share=0x3, flags=0x02200000)
     try:
         _win32_verify_open_handle(handle, expected_root, is_dir=True)
         yield handle
@@ -349,7 +449,7 @@ def _ensure_dir_pinned(dir_path: Path, *, expected_root: Path | None = None, own
             created = True
         with _pinned_open_dir(cur):
             pass
-        if owner_only_dacl and (created or cur == resolved):
+        if owner_only_dacl and created:
             _set_owner_only_dacl(cur, is_dir=True)
     if expected_root is not None:
         with _pinned_open_dir(resolved, expected_root=expected_root):
@@ -373,6 +473,26 @@ def _pinned_read_bytes(file_path: Path, *, expected_root: Path | None = None) ->
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             kernel32.CloseHandle(handle)
         raise
+
+
+@contextmanager
+def _provider_database(path: Path, *, readonly: bool):
+    """Pin the database entry while SQLite opens its own read/write or read-only handles."""
+    _assert_no_reparse_ancestors(path)
+    with _pinned_open_dir(path.parent):
+        handle = None
+        if os.name == "nt":
+            handle = _win32_open_handle(path, access=0x80000000, share=0x3)
+        try:
+            if handle is not None:
+                _win32_verify_open_handle(handle, path.parent)
+            mode = "ro" if readonly else "rw"
+            with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=1.5 if readonly else 5)) as conn:
+                conn.execute("PRAGMA trusted_schema=OFF")
+                yield conn
+        finally:
+            if handle is not None:
+                ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
 
 
 def is_process_high_il(_high_il_override: bool | None = None) -> bool:
@@ -502,6 +622,7 @@ def _redacted_provider_summary(row: tuple) -> dict[str, Any]:
         "websiteUrl": _sanitize_https_url(website_url),
         "models": model_names,
         "hasCredentials": _has_credentials(cfg),
+        "switchSupported": app_type in _SWITCHABLE_APPS,
     }
     return _sanitize_mapping(summary)
 
@@ -572,7 +693,8 @@ def read_cc_switch_snapshot(
     if db_path.is_file():
         try:
             _assert_no_reparse_ancestors(db_path)
-            with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.5)) as conn:
+            with _provider_database(db_path, readonly=True) as conn:
+                conn.execute("BEGIN")
                 db_available = True
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
 
@@ -621,7 +743,7 @@ def read_cc_switch_snapshot(
                         pid = str(row[1] or "")
                         model = str(row[2] or "")
                         local_day = str(row[3] or "")
-                        if today is not None and local_day and local_day > today_iso:
+                        if not local_day or local_day > today_iso:
                             continue
                         if local_day:
                             seen_proxy_keys.add((app, local_day, pid, model))
@@ -678,7 +800,7 @@ def read_cc_switch_snapshot(
                         model = str(row[3] or "")
                         if not day:
                             continue
-                        if today is not None and day > today_iso:
+                        if day > today_iso:
                             continue
                         if (app, day, pid, model) in seen_proxy_keys:
                             continue
@@ -716,6 +838,8 @@ def read_cc_switch_snapshot(
                             pass
         except (sqlite3.Error, OSError, PermissionError, ValueError, OverflowError):
             db_available = False
+            app_stats.clear()
+            providers_by_role = {r: [] for r in ALL_HOSTS}
 
     quotas_out: dict[str, dict[str, Any]] = {}
     for role in ALL_HOSTS:
@@ -843,11 +967,7 @@ def target_files_for_app_type(app_type: str, home_dir: Path) -> list[Path]:
         cfg2 = home_dir / ".opencode" / "config.json"
         _assert_no_reparse_ancestors(cfg2)
         return [cfg2 if cfg2.exists() else cfg1]
-    if app == "dsh":
-        return [home_dir / ".dsh" / "profiles" / "headless" / "cordis.patch.yml"]
-    if app in ("agy", "gemini"):
-        return [home_dir / ".gemini" / "antigravity" / "settings.json"]
-    raise ValueError(f"unsupported_app_type:{app_type}")
+    raise ValueError("provider_switch_format_unsupported")
 
 
 class SwitchQueueStore:
@@ -859,7 +979,7 @@ class SwitchQueueStore:
 
     @contextmanager
     def _cross_process_lock(self):
-        with self._lock:
+        with desktop_profile_io(), self._lock:
             _assert_no_reparse_ancestors(self.path.parent)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             lock_path = self.path.with_suffix(self.path.suffix + ".lock")
@@ -908,7 +1028,7 @@ class SwitchQueueStore:
                     return []
                 if st.st_size == 0:
                     return []
-                raw_text = self.path.read_text(encoding="utf-8")
+                raw_text = _pinned_read_bytes(self.path, expected_root=self.path.parent).decode("utf-8")
                 if not raw_text.strip():
                     return []
                 raw = json.loads(raw_text)
@@ -973,7 +1093,9 @@ class SwitchQueueStore:
         requested_by: str = "workbench",
         reason: str = "",
     ) -> dict[str, Any]:
-        if role not in ALL_HOSTS or not _SAFE_ID_RE.fullmatch(provider_id):
+        if app_type not in _SWITCHABLE_APPS:
+            raise ValueError("provider_switch_format_unsupported")
+        if APP_TYPE_TO_ROLE[app_type] != role or not _SAFE_ID_RE.fullmatch(provider_id):
             raise ValueError("invalid_switch_request")
         req = _sanitize_mapping({
             "requestId": f"SW-{uuid.uuid4().hex[:12].upper()}",
@@ -997,6 +1119,19 @@ class SwitchQueueStore:
             items.append(req)
             self._write_unlocked(items)
         return req
+
+    def decide_pending(self, request_id, decision):
+        """Serialize pending-row validation and its outcome, including concurrent approvers."""
+        with self._cross_process_lock():
+            items = self._read_unlocked(fail_on_unreadable=True)
+            matches = [i for i in items if i.get("requestId") == request_id]
+            if len(matches) != 1 or matches[0].get("status") != "pending_approval":
+                raise ValueError("switch_request_not_pending")
+            item = matches[0]
+            outcome = decision(item)
+            item.update(outcome, decidedAt=_utc_now_iso())
+            self._write_unlocked(items)
+            return _sanitize_mapping(item)
 
     def update_decision(
         self,
@@ -1066,15 +1201,13 @@ def _atomic_write_bytes(
         fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
         try:
             with os.fdopen(fd, "wb") as stream:
+                if os.name == "nt":
+                    _set_owner_only_dacl(Path(tmp), is_dir=False)
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            if owner_only_dacl:
-                _set_owner_only_dacl(Path(tmp), is_dir=False)
             _assert_no_reparse_ancestors(dest)
             os.replace(tmp, dest)
-            if owner_only_dacl:
-                _set_owner_only_dacl(dest, is_dir=False)
             if os.name == "nt":
                 h_after = _win32_open_handle(dest, access=0x80000000, share=0x7, flags=0x02200000)
                 try:
@@ -1192,11 +1325,15 @@ def _build_target_writes(
         writes: list[tuple[Path, str]] = []
         if isinstance(cfg_text, str):
             try:
-                tomllib.loads(cfg_text)
+                parsed_config = tomllib.loads(cfg_text)
+                if not any(isinstance(parsed_config.get(k), str) and parsed_config[k].strip() for k in ("model", "model_provider")):
+                    raise ValueError("codex_provider_model_missing")
             except tomllib.TOMLDecodeError as exc:
                 raise ValueError("codex_config_toml_invalid") from exc
             writes.append((home_dir / ".codex" / "config.toml", cfg_text))
         if isinstance(auth_obj, dict):
+            if not _has_credentials({"auth": auth_obj}):
+                raise ValueError("codex_provider_auth_missing")
             writes.append((home_dir / ".codex" / "auth.json", json.dumps(auth_obj, ensure_ascii=False, indent=2) + "\n"))
         return writes
 
@@ -1213,16 +1350,19 @@ def _build_target_writes(
             if not isinstance(parsed_existing, dict):
                 raise ValueError("corrupt_client_config:kimi")
             existing = parsed_existing
+        if any(k in existing and not isinstance(existing[k], dict) for k in ("providers", "models")):
+            raise ValueError("corrupt_client_config:kimi")
         provs = existing.get("providers") if isinstance(existing.get("providers"), dict) else {}
-        if isinstance(settings_config.get("provider"), dict):
-            provs[provider_id] = settings_config["provider"]
+        if not isinstance(settings_config.get("provider"), dict) or not isinstance(settings_config.get("models"), dict) or not settings_config["models"]:
+            raise ValueError("kimi_provider_model_missing")
+        provs[provider_id] = settings_config["provider"]
         existing["providers"] = provs
         models = existing.get("models") if isinstance(existing.get("models"), dict) else {}
-        if isinstance(settings_config.get("models"), dict):
-            models.update(settings_config["models"])
-            first_model = next(iter(settings_config["models"].keys()), None)
-            if isinstance(first_model, str) and first_model:
-                existing["default_model"] = first_model
+        for key, model in settings_config["models"].items():
+            if not isinstance(model, dict) or not key.strip() or model.get("provider", provider_id) != provider_id:
+                raise ValueError("kimi_model_provider_mismatch")
+            models[key] = {**model, "provider": provider_id}
+        existing["default_model"] = next(iter(settings_config["models"]))
         existing["models"] = models
         rendered = _dump_toml(existing)
         try:
@@ -1255,37 +1395,10 @@ def _build_target_writes(
         existing["model"] = _extract_opencode_model(provider_id, settings_config)
         return [(target, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")]
 
-    if app == "dsh":
-        target = target_files_for_app_type("dsh", home_dir)[0]
-        _assert_no_reparse_ancestors(target)
-        model = next(iter((settings_config.get("models") or {}).keys()), None) if isinstance(settings_config.get("models"), dict) else None
-        payload = {
-            "provider": provider_id,
-            "name": provider_name,
-            **({"defaultModel": model} if isinstance(model, str) and model else {}),
-            **({"baseURL": settings_config["baseURL"]} if isinstance(settings_config.get("baseURL"), str) else {}),
-            "updatedBy": "teamup-high-il-switch",
-        }
-        return [(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")]
-
-    if app in ("agy", "gemini"):
-        target = target_files_for_app_type(app, home_dir)[0]
-        _assert_no_reparse_ancestors(target)
-        existing = {}
-        if os.path.lexists(str(target)):
-            try:
-                loaded = json.loads(_pinned_read_bytes(target, expected_root=home_dir).decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
-                raise ValueError("corrupt_client_config:settings_json") from exc
-            if not isinstance(loaded, dict):
-                raise ValueError("corrupt_client_config:settings_json")
-            existing = loaded
-        existing.update({k: v for k, v in settings_config.items() if k in ("env", "config", "model")})
-        return [(target, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")]
-
     raise ValueError(f"unsupported_app_type:{app_type}")
 
 
+@desktop_profile_io()
 def verify_switch_request_against_db(
     request: dict[str, Any] | None,
     *,
@@ -1298,7 +1411,7 @@ def verify_switch_request_against_db(
     req_id = str(request.get("requestId") or "").strip()
     app_type = str(request.get("appType") or "").strip().lower()
     provider_id = str(request.get("providerId") or "").strip()
-    if not req_id or not app_type or not _SAFE_ID_RE.fullmatch(provider_id):
+    if not _SAFE_ID_RE.fullmatch(req_id) or app_type not in _SWITCHABLE_APPS or not _SAFE_ID_RE.fullmatch(provider_id):
         return None
     role = APP_TYPE_TO_ROLE.get(app_type, "")
     if not role:
@@ -1313,7 +1426,7 @@ def verify_switch_request_against_db(
         targets = target_files_for_app_type(app_type, base_home)
         for t in targets:
             _assert_no_reparse_ancestors(t)
-        with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.5)) as conn:
+        with _provider_database(db_path, readonly=True) as conn:
             row = conn.execute(
                 "SELECT id, name, settings_config FROM providers WHERE app_type = ? AND id = ?",
                 (app_type, provider_id),
@@ -1353,6 +1466,8 @@ def _restore_target_backups(
         if bkp is not None and bkp.is_file():
             raw = _pinned_read_bytes(bkp, expected_root=cc_dir)
             _atomic_write_bytes(dest, raw, expected_root=base_home)
+        elif bkp is not None:
+            raise ValueError("switch_backup_missing")
         elif bkp is None and os.path.lexists(str(dest)):
             if os.name == "nt":
                 h = _win32_open_handle(dest, access=0x80000000, share=0x7, flags=0x02200000)
@@ -1364,10 +1479,12 @@ def _restore_target_backups(
 
 
 def _restore_prev_db_current(conn: sqlite3.Connection, app_type: str, prev_ids: list[str]) -> None:
-    conn.execute("BEGIN IMMEDIATE")
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     conn.execute("UPDATE providers SET is_current = 0 WHERE app_type = ?", (app_type,))
     for pid in prev_ids:
-        conn.execute("UPDATE providers SET is_current = 1 WHERE app_type = ? AND id = ?", (app_type, pid))
+        if conn.execute("UPDATE providers SET is_current = 1 WHERE app_type = ? AND id = ?", (app_type, pid)).rowcount != 1:
+            raise ValueError("switch_prior_provider_missing")
     conn.commit()
 
 
@@ -1398,7 +1515,8 @@ def _verify_applied_targets(
         elif app_type == "kimi":
             parsed = tomllib.loads(text)
             provs = parsed.get("providers") if isinstance(parsed.get("providers"), dict) else {}
-            if provider_id not in provs:
+            selected = parsed.get("models", {}).get(parsed.get("default_model"))
+            if provider_id not in provs or not isinstance(selected, dict) or selected.get("provider") != provider_id:
                 raise ValueError("kimi_post_write_provider_missing")
         elif app_type == "opencode":
             parsed = json.loads(text)
@@ -1406,16 +1524,19 @@ def _verify_applied_targets(
             model_val = str(parsed.get("model") or "")
             if provider_id not in provs or not model_val.startswith(f"{provider_id}/"):
                 raise ValueError("opencode_post_write_mismatch")
-        elif app_type == "dsh":
-            parsed = json.loads(text)
-            if not isinstance(parsed, dict) or parsed.get("provider") != provider_id:
-                raise ValueError("dsh_post_write_mismatch")
-        elif app_type in ("agy", "gemini"):
-            if not isinstance(json.loads(text), dict):
-                raise ValueError("settings_post_write_invalid")
 
 
-def reconcile_incomplete_switches(
+@desktop_profile_io()
+def reconcile_incomplete_switches(*, cc_switch_dir: Path | None = None, home_dir: Path | None = None):
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    root = Path(cc_switch_dir) if cc_switch_dir is not None else default_cc_switch_dir(home)
+    if not (root / "backups").is_dir():
+        return []
+    with SwitchQueueStore(root / "teamup-switch-transaction")._cross_process_lock():
+        return _reconcile_incomplete_switches(cc_switch_dir=root, home_dir=home)
+
+
+def _reconcile_incomplete_switches(
     *,
     cc_switch_dir: Path | None = None,
     home_dir: Path | None = None,
@@ -1440,29 +1561,51 @@ def reconcile_incomplete_switches(
             raw = _pinned_read_bytes(intent_path, expected_root=cc_dir)
             intent = json.loads(raw.decode("utf-8"))
         except (OSError, PermissionError, UnicodeDecodeError, ValueError):
-            continue
+            raise ValueError("unreadable_switch_intent") from None
         if not isinstance(intent, dict) or intent.get("schema") != "teamup.switch_intent.v1":
-            continue
+            raise ValueError("invalid_switch_intent")
         if intent.get("state") != "applying":
             continue
         app_type = str(intent.get("appType") or "").strip().lower()
-        prev_ids = [str(p) for p in (intent.get("prevCurrentIds") or []) if isinstance(p, str)]
-        allowed_targets = {p.resolve() for p in target_files_for_app_type(app_type, base_home)} if app_type else set()
-        backups: list[tuple[Path, Path | None]] = []
-        for entry in intent.get("targets") or []:
-            if not isinstance(entry, dict):
-                continue
-            dest = Path(str(entry.get("target") or ""))
-            if not dest.is_absolute() or (allowed_targets and dest.resolve() not in allowed_targets):
-                raise PermissionError("reconcile_target_not_allowlisted")
-            bkp_rel = str(entry.get("backupFile") or "")
-            bkp = (bdir / bkp_rel) if (entry.get("existed") and bkp_rel) else None
-            backups.append((dest, bkp))
-        _restore_target_backups(backups, cc_dir=cc_dir, base_home=base_home)
-        if db_path.is_file() and app_type:
-            _assert_no_reparse_ancestors(db_path)
-            with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
-                _restore_prev_db_current(conn, app_type, prev_ids)
+        if app_type not in APP_TYPE_TO_ROLE or not _SAFE_ID_RE.fullmatch(str(intent.get("providerId") or "")):
+            raise ValueError("invalid_switch_intent")
+        prev_ids = intent.get("prevCurrentIds")
+        if not isinstance(prev_ids, list) or any(not isinstance(p, str) or not _SAFE_ID_RE.fullmatch(p) for p in prev_ids):
+            raise ValueError("invalid_switch_intent")
+        allowed = {str(p): p for p in target_files_for_app_type(app_type, base_home)}
+        entries = intent.get("targets")
+        if not isinstance(entries, list) or not 0 < len(entries) <= len(allowed):
+            raise ValueError("invalid_switch_intent_targets")
+        backups = []
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict) or type(entry.get("existed")) is not bool:
+                raise ValueError("reconcile_target_not_allowlisted")
+            dest = allowed.pop(str(entry.get("target")), None)
+            if dest is None:
+                raise ValueError("reconcile_target_not_allowlisted")
+            bkp_name = f"{index:02d}-{dest.name}" if entry["existed"] else ""
+            if entry.get("backupFile") != bkp_name:
+                raise ValueError("invalid_switch_backup")
+            backup = bdir / bkp_name if bkp_name else None
+            before = entry.get("beforeSha256")
+            after = entry.get("afterSha256")
+            if (not isinstance(after, str) or not re.fullmatch(r"[0-9a-f]{64}", after)
+                    or (backup is None and before is not None)
+                    or (backup is not None and hashlib.sha256(_pinned_read_bytes(backup, expected_root=bdir)).hexdigest() != before)):
+                raise ValueError("invalid_switch_backup")
+            _assert_no_reparse_ancestors(dest)
+            current = hashlib.sha256(_pinned_read_bytes(dest, expected_root=base_home)).hexdigest() if dest.exists() else None
+            if current not in (before, after):
+                raise ValueError("switch_target_changed_after_interruption")
+            backups.append((dest, backup))
+        _assert_no_reparse_ancestors(db_path)
+        with _provider_database(db_path, readonly=False) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current_ids = {r[0] for r in conn.execute("SELECT id FROM providers WHERE app_type=? AND is_current=1", (app_type,))}
+            if current_ids not in (set(prev_ids), {intent["providerId"]}):
+                raise ValueError("switch_selection_changed_after_interruption")
+            _restore_target_backups(backups, cc_dir=cc_dir, base_home=base_home)
+            _restore_prev_db_current(conn, app_type, prev_ids)
         intent["state"] = "rolled_back"
         intent["reconciledAt"] = _utc_now_iso()
         _atomic_write_bytes(
@@ -1493,6 +1636,16 @@ def apply_provider_switch(
     if require_high_il and not is_process_high_il(_high_il_override):
         raise PermissionError("provider_switch_requires_high_il")
 
+    with desktop_profile_io():
+        home = Path(home_dir) if home_dir is not None else Path.home()
+        root = Path(cc_switch_dir) if cc_switch_dir is not None else default_cc_switch_dir(home)
+        if not (root / "cc-switch.db").is_file():
+            raise FileNotFoundError("cc_switch_db_not_found")
+        with SwitchQueueStore(root / "teamup-switch-transaction")._cross_process_lock():
+            return _apply_provider_switch(request, cc_switch_dir=root, home_dir=home, expected_settings_digest=expected_settings_digest)
+
+
+def _apply_provider_switch(request, *, cc_switch_dir, home_dir, expected_settings_digest):
     base_home = Path(home_dir) if home_dir is not None else Path.home()
     cc_dir = Path(cc_switch_dir) if cc_switch_dir is not None else default_cc_switch_dir(base_home)
     db_path = cc_dir / "cc-switch.db"
@@ -1505,14 +1658,20 @@ def apply_provider_switch(
     provider_id = str(request.get("providerId") or "").strip()
     req_id = str(request.get("requestId") or f"SW-{uuid.uuid4().hex[:10].upper()}").strip()
     want_digest = str(expected_settings_digest or request.get("settingsDigest") or "").strip()
-    if not app_type or not _SAFE_ID_RE.fullmatch(provider_id):
+    if app_type not in _SWITCHABLE_APPS:
+        raise ValueError("provider_switch_format_unsupported")
+    if not _SAFE_ID_RE.fullmatch(req_id) or not _SAFE_ID_RE.fullmatch(provider_id):
         raise ValueError("invalid_switch_request")
 
-    reconcile_incomplete_switches(cc_switch_dir=cc_dir, home_dir=base_home)
+    _reconcile_incomplete_switches(cc_switch_dir=cc_dir, home_dir=base_home)
 
-    allowed_targets = {p.resolve() for p in target_files_for_app_type(app_type, base_home)}
+    targets = target_files_for_app_type(app_type, base_home)
+    if request.get("targetFiles") is not None and request["targetFiles"] != [str(t) for t in targets]:
+        raise ValueError("provider_targets_changed_since_preview")
+    allowed_targets = {p.resolve() for p in targets}
 
-    with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+    with _provider_database(db_path, readonly=False) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT id, name, settings_config FROM providers WHERE app_type = ? AND id = ?",
             (app_type, provider_id),
@@ -1544,13 +1703,27 @@ def apply_provider_switch(
                 raise PermissionError(f"target_path_not_allowlisted:{dest}")
 
         backups_root = cc_dir / "backups"
-        backup_dir = backups_root / f"teamup-switch-{_utc_stamp()}-{uuid.uuid4().hex[:8]}"
+        # A receipt lost between the committed journal and queue write must not reapply.
+        tag = hashlib.sha256(req_id.encode()).hexdigest()[:32]
+        backup_dir = backups_root / f"teamup-switch-{tag}"
+        intent_path = backup_dir / "intent.json"
+        if intent_path.exists():
+            journal = json.loads(_pinned_read_bytes(intent_path, expected_root=cc_dir))
+            if journal.get("state") == "committed":
+                if (journal.get("requestId") != req_id or journal.get("appType") != app_type
+                        or journal.get("providerId") != provider_id
+                        or journal.get("settingsDigest") != _settings_digest(prov_name, settings_raw)):
+                    raise ValueError("switch_request_identity_changed")
+                _verify_applied_targets(conn, app_type=app_type, provider_id=provider_id, writes=writes, base_home=base_home)
+                return {"ok": True, "applied": True, "requestId": req_id, "backupDir": str(backup_dir), "replayed": True}
+            if journal.get("state") != "rolled_back":
+                raise ValueError("switch_recovery_required")
         _ensure_dir_pinned(backups_root, expected_root=cc_dir, owner_only_dacl=True)
         _ensure_dir_pinned(backup_dir, expected_root=cc_dir, owner_only_dacl=True)
+        _set_owner_only_dacl(backup_dir, is_dir=True)
 
-        backups: list[tuple[Path, Path | None]] = []
         intent_targets: list[dict[str, Any]] = []
-        for idx, (dest, _) in enumerate(writes):
+        for idx, (dest, content) in enumerate(writes):
             _assert_no_reparse_ancestors(dest)
             if os.path.lexists(str(dest)):
                 bkp_name = f"{idx:02d}-{dest.name}"
@@ -1563,11 +1736,10 @@ def apply_provider_switch(
                     expected_root=cc_dir,
                     owner_only_dacl=True,
                 )
-                backups.append((dest, bkp_file))
-                intent_targets.append({"target": str(dest), "existed": True, "backupFile": bkp_name})
+                intent_targets.append({"target": str(dest), "existed": True, "backupFile": bkp_name, "beforeSha256": hashlib.sha256(raw_bytes).hexdigest()})
             else:
-                backups.append((dest, None))
-                intent_targets.append({"target": str(dest), "existed": False, "backupFile": ""})
+                intent_targets.append({"target": str(dest), "existed": False, "backupFile": "", "beforeSha256": None})
+            intent_targets[-1]["afterSha256"] = hashlib.sha256(content.encode("utf-8")).hexdigest()
 
         intent_path = backup_dir / "intent.json"
         intent_doc: dict[str, Any] = {
@@ -1576,6 +1748,7 @@ def apply_provider_switch(
             "appType": app_type,
             "providerId": provider_id,
             "prevCurrentIds": prev_current_ids,
+            "settingsDigest": _settings_digest(prov_name, settings_raw),
             "state": "applying",
             "startedAt": _utc_now_iso(),
             "targets": intent_targets,
@@ -1587,12 +1760,10 @@ def apply_provider_switch(
             owner_only_dacl=True,
         )
 
-        db_committed = False
         try:
             with _pinned_open_dir(backup_dir, expected_root=cc_dir), _pinned_expected_root_scope(base_home):
                 for dest, content in writes:
                     _atomic_write_text(dest, content)
-                conn.execute("BEGIN IMMEDIATE")
                 conn.execute("UPDATE providers SET is_current = 0 WHERE app_type = ?", (app_type,))
                 cur = conn.execute(
                     "UPDATE providers SET is_current = 1 WHERE app_type = ? AND id = ?",
@@ -1600,8 +1771,6 @@ def apply_provider_switch(
                 )
                 if cur.rowcount != 1:
                     raise ValueError(f"provider_update_rowcount_mismatch:{cur.rowcount}")
-                conn.commit()
-                db_committed = True
                 _verify_applied_targets(
                     conn,
                     app_type=app_type,
@@ -1609,6 +1778,7 @@ def apply_provider_switch(
                     writes=writes,
                     base_home=base_home,
                 )
+                conn.commit()
             intent_doc["state"] = "committed"
             intent_doc["committedAt"] = _utc_now_iso()
             _atomic_write_bytes(
@@ -1619,27 +1789,11 @@ def apply_provider_switch(
             )
         except Exception:
             if conn.in_transaction:
-                try:
-                    conn.rollback()
-                except sqlite3.Error:
-                    pass
-            elif db_committed:
-                try:
-                    _restore_prev_db_current(conn, app_type, prev_current_ids)
-                except sqlite3.Error:
-                    pass
+                conn.rollback()
             try:
-                _restore_target_backups(backups, cc_dir=cc_dir, base_home=base_home)
-                intent_doc["state"] = "rolled_back"
-                intent_doc["rolledBackAt"] = _utc_now_iso()
-                _atomic_write_bytes(
-                    intent_path,
-                    json.dumps(intent_doc, ensure_ascii=False, indent=2).encode("utf-8"),
-                    expected_root=cc_dir,
-                    owner_only_dacl=True,
-                )
-            except Exception:
-                pass
+                _reconcile_incomplete_switches(cc_switch_dir=cc_dir, home_dir=base_home)
+            except (OSError, sqlite3.Error, ValueError) as recovery_error:
+                raise RuntimeError("switch_recovery_required") from recovery_error
             raise
 
     return _sanitize_mapping({

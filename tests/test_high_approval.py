@@ -151,12 +151,21 @@ class HighApprovalTests(unittest.TestCase):
                     require_high_il=True, _high_il_override=False,
                 )
 
+            displayed = cc_switch_engine.verify_switch_request_against_db(req, cc_switch_dir=cc_dir, home_dir=home)
+            for changed in ({"providerName": "other"}, {"settingsDigest":"old"}, {"targetFiles":[]}):
+                with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "provider_config_changed_since_preview"):
+                    mod.decide_provider_switch(store, {**displayed, **changed}, "approve",
+                                               cc_switch_dir=cc_dir, home_dir=home, _high_il_override=True)
+            self.assertFalse((home / ".codex" / "auth.json").exists())
             applied = mod.decide_provider_switch(
-                store, req, "approve", cc_switch_dir=cc_dir, home_dir=home,
+                store, displayed, "approve", cc_switch_dir=cc_dir, home_dir=home,
                 require_high_il=True, _high_il_override=True,
             )
             self.assertTrue(applied["applied"])
             self.assertEqual(applied["status"], "applied")
+
+            with self.assertRaisesRegex(ValueError, "switch_request_not_pending"):
+                mod.decide_provider_switch(store, displayed, "approve", cc_switch_dir=cc_dir, home_dir=home, _high_il_override=True)
 
             req2 = store.enqueue(
                 role="codex", app_type="codex", provider_id="codex-official", provider_name="OpenAI Official",

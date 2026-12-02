@@ -1260,6 +1260,7 @@ def compute_worktree_content_sha256(
     cancelled: Any = None,
     max_files: int = 10000,
     max_dirs: int = 4096,
+    include_layout: bool = False,
     max_total_bytes: int = 128 * 1024 * 1024,
 ) -> str:
     """Compute canonical SHA-256 over non-.git regular files in a clean/sealed worktree within bounded limits."""
@@ -1288,26 +1289,30 @@ def compute_worktree_content_sha256(
         dirs.sort()
         files.sort()
         if parent == root and ".git" in dirs:
-            if _is_reparse_or_symlink(parent / ".git"):
+            if include_layout or _is_reparse_or_symlink(parent / ".git"):
                 raise VerifyHookError("verify_hook_config_invalid")
             dirs.remove(".git")
         if parent == root and ".git" in files:
             git_entry = parent / ".git"
             if _is_reparse_or_symlink(git_entry):
                 raise VerifyHookError("verify_hook_config_invalid")
-            files.remove(".git")
+            if not include_layout:
+                files.remove(".git")
         for d in dirs:
             _check_budget()
             dir_count += 1
             if dir_count > max_dirs:
                 raise VerifyHookError("verify_hook_failed")
             dp = parent / d
+            if include_layout:
+                entries.append([dp.relative_to(root).as_posix() + "/", ""])
             if d.casefold().rstrip(" .") == ".git" or _is_reparse_or_symlink(dp):
                 raise VerifyHookError("verify_hook_config_invalid")
         for f in files:
             _check_budget()
             fp = parent / f
-            if f.casefold().rstrip(" .") == ".git" or _is_reparse_or_symlink(fp):
+            git_pointer = include_layout and parent == root and f == ".git"
+            if (not git_pointer and f.casefold().rstrip(" .") == ".git") or _is_reparse_or_symlink(fp):
                 raise VerifyHookError("verify_hook_config_invalid")
             try:
                 st = fp.lstat()

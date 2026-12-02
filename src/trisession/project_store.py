@@ -645,6 +645,7 @@ def move_task_to_project(
             VALUES (?, ?, 0, 0, ?, ?)
             ON CONFLICT(task_id) DO UPDATE SET
                 project_id = excluded.project_id,
+                archived = 0,
                 deleted = 0,
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE workbench_task_state.title END,
                 updated_at = excluded.updated_at

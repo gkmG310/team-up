@@ -756,6 +756,33 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
                     self.assertNotEqual(heal.returncode, 0)
                     self.assertIn("Heal is disabled", heal.stderr + heal.stdout)
 
+    def test_health_card_preserves_missing_hosts_and_rejects_untrusted_fields(self):
+        for hosts in ({}, ops_engine.host_self_check({})):
+            card = ops_engine.build_ops_status_card(deployment_id="DEP", ledger_id="LEDGER", services_ok=True,
+                                                   services_verified=True, hosts_verified=True, host_summary=hosts)
+            self.assertNotEqual(card["overallStatus"], "healthy")
+            self.assertEqual([v["status"] for v in card["hosts"].values()], ["missing"] * 6)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "probe.json"
+            dep = "DEP-SIX-PROD-12345678"
+            secret = "example-private-string"
+            body = {"schema": "teamup.cli_health.v1", "deploymentId": dep, "checkedAt": 990,
+                    "roles": {"codex": {"pinVerified": False, "error": secret, "errorCode": secret,
+                                        "version": secret, "path": secret},
+                              "kimiwork": {"pinVerified": True}, "dsh": {"pinVerified": "false"}}}
+            with patch.object(ops_engine.time, "time", return_value=1000):
+                path.write_text(json.dumps(body), encoding="utf-8")
+                result = ops_engine._read_cli_health_snapshot(dep, path)
+                self.assertEqual(set(result["roles"]), {"codex"})
+                self.assertEqual(result["verifiedCount"], 0)
+                self.assertNotIn(secret, json.dumps(result))
+                for fields in ({"checkedAt": 1001}, {"checkedAt": 810}, {"checkedAt": float("nan")},
+                               {"checkedAt": 10**400}, {"roles": {}}, {"deploymentId": "other"}):
+                    path.write_text(json.dumps({**body, **fields}), encoding="utf-8")
+                    self.assertIsNone(ops_engine._read_cli_health_snapshot(dep, path), fields)
+                path.write_bytes(b" " * 65537 + json.dumps(body).encode())
+                self.assertIsNone(ops_engine._read_cli_health_snapshot(dep, path))
+
     def test_probe_local_ops_state_verifies_scm_and_cli_health_honestly(self):
         import time as _time
         with tempfile.TemporaryDirectory() as tmp:

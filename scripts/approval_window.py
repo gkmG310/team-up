@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import sqlite3
 import tempfile
 import time
 from uuid import uuid4
@@ -105,14 +106,22 @@ def main() -> int:
         reg_path = args.config_dir / "approval-window.json"
     dep_id = str(descriptor.get("deployment_id") or "")
     safe_dep = re.sub(r"[^A-Za-z0-9._-]", "_", dep_id or "local")
-    switch_store = (
-        cc_switch_engine.SwitchQueueStore(
-            Path(tempfile.gettempdir()) / "teamup-workbench" / f"provider-switches-{safe_dep}.json"
-        )
-        if dep_id
-        else None
-    )
+    switch_store = None
+    if dep_id:
+        try:
+            with cc_switch_engine.desktop_profile_io():
+                switch_store = cc_switch_engine.SwitchQueueStore(
+                    Path(tempfile.gettempdir()) / "teamup-workbench" / f"provider-switches-{safe_dep}.json"
+                )
+        except OSError:
+            print("Provider switch requires the standard interactive user token.", file=sys.stderr)
     cc_dir = getattr(args, "cc_switch_dir", None)
+    if switch_store is not None and args.same_desktop_high:
+        try:
+            cc_switch_engine.reconcile_incomplete_switches(cc_switch_dir=cc_dir, home_dir=cc_dir.parent if cc_dir is not None else None)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            print("Provider switch recovery requires review; other approvals remain available.", file=sys.stderr)
+            switch_store = None
     return run_window(
         call,
         manual_binding=args.same_desktop_high
@@ -364,7 +373,8 @@ def format_provider_switch_preview(
             return ""
     role = str(verified.get("role") or "")
     prov = str(verified.get("providerName") or verified.get("providerId") or "")
-    return f"待确认切换 {role} 配置至「{prov}」（备份后原子写入）"
+    targets = "\n".join(str(p) for p in verified["targetFiles"])
+    return f"待确认切换 {role} 配置至「{prov}」 · {verified['providerId']}\n{targets}\nSHA-256 {verified['settingsDigest']}"
 
 
 def _switch_gesture_key(req: dict | None) -> tuple[str, str, str, str, str, str, tuple[str, ...]] | None:
@@ -401,42 +411,23 @@ def decide_provider_switch(
     if not req_id:
         raise ValueError("missing_switch_request_id")
     if decision == "reject":
-        updated = store.update_decision(req_id, status="rejected", applied=False)
-        return updated or {"ok": False, "status": "rejected", "applied": False}
+        return store.decide_pending(req_id, lambda _: {"status": "rejected", "applied": False})
     if decision != "approve":
         raise ValueError("invalid_switch_decision")
-    orig_digest = str(req.get("settingsDigest") or "").strip() if isinstance(req, dict) else ""
-    verified = cc_switch_engine.verify_switch_request_against_db(
-        req, cc_switch_dir=cc_switch_dir, home_dir=home_dir
-    )
-    if verified is None:
-        store.update_decision(req_id, status="failed", applied=False, error="provider_verification_failed")
-        raise ValueError("provider_verification_failed")
-    for field in ("role", "appType", "providerId", "settingsDigest"):
-        raw_val = req.get(field)
-        if raw_val and str(raw_val) != str(verified.get(field) or ""):
-            store.update_decision(req_id, status="failed", applied=False, error="provider_config_changed_since_preview")
+    if require_high_il and not cc_switch_engine.is_process_high_il(_high_il_override):
+        raise PermissionError("provider_switch_requires_high_il")
+
+    def apply_queued(pending):
+        verified = cc_switch_engine.verify_switch_request_against_db(pending, cc_switch_dir=cc_switch_dir, home_dir=home_dir)
+        if not verified or not req.get("settingsDigest") or _switch_gesture_key(req) != _switch_gesture_key(verified):
             raise ValueError("provider_config_changed_since_preview")
-    try:
         receipt = cc_switch_engine.apply_provider_switch(
-            verified,
-            cc_switch_dir=cc_switch_dir,
-            home_dir=home_dir,
-            require_high_il=require_high_il,
-            _high_il_override=_high_il_override,
-            expected_settings_digest=orig_digest or verified.get("settingsDigest"),
+            verified, cc_switch_dir=cc_switch_dir, home_dir=home_dir, require_high_il=require_high_il,
+            _high_il_override=_high_il_override, expected_settings_digest=verified["settingsDigest"],
         )
-    except Exception as exc:
-        safe_err = ops_engine._redact_text(str(exc)) or type(exc).__name__
-        store.update_decision(req_id, status="failed", applied=False, error=safe_err)
-        raise
-    updated = store.update_decision(
-        req_id,
-        status="applied",
-        applied=True,
-        backup_dir=str(receipt.get("backupDir") or ""),
-    )
-    return updated or receipt
+        return {"status": "applied", "applied": True, "backupTag": Path(receipt["backupDir"]).name}
+
+    return store.decide_pending(req_id, apply_queued)
 
 
 def bring_window_to_front(app) -> bool:
@@ -878,7 +869,10 @@ def run_window(
                         if ep
                         else step["task_role"]
                     )
-                    fields.append((step["participant"], role_desc))
+                    label = step["participant"]
+                    if label == "codex" and card.get("codexWorker") is True:
+                        label = "Codex · 独立工作树执行"
+                    fields.append((label, role_desc))
                 if card.get("baseCommit"):
                     fields.append(("Git 基线", card["baseCommit"]))
             for idx, (label, value) in enumerate(fields):

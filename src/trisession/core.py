@@ -1989,6 +1989,7 @@ class Service:
     def _load_coordinator_mcp_tool(self, op: str, req: dict[str, Any], caller_token: Any,
                                    *, approval_setup: bool = False,
                                    kimiwork_internal: bool = False,
+                                   codex_worker_internal: bool = False,
                                    native_installed: bool = False) -> tuple[Any, str, dict[str, Any], str]:
         """在受保护协调器服务端权威加载本地 MCP 注册、分层核验 Windows 进程 SID/受信连接/逐调用 proof 与 roots 边界后执行 MCP 业务。"""
         from .admin_auth import PROTECTED_CONFIG_ANCHOR_SIDS, read_path_security_info, verify_protected_path
@@ -2008,7 +2009,8 @@ class Service:
             endpoint_id if runtime
             else "" if kimiwork_internal
             else "opencode" if endpoint_id == "opencode" and self._opencode_enabled()
-            else "codex" if endpoint_id == "codex" and "codex" in getattr(self, "_headless_runner_roles", ())
+            else "codex" if codex_worker_internal and approval_setup and endpoint_id == "codex"
+            and self._production_mode and "codex" in getattr(self, "_headless_runner_roles", ())
             else "dsh"
         )
         if kimiwork_internal and runtime is None:
@@ -2229,6 +2231,7 @@ class Service:
                 _coordinator_service=self,
                 _caller_token=caller_token,
                 _kimiwork_runtime=runtime,
+                _codex_worker_internal=codex_worker_internal,
             )
         except EndpointError as exc:
             raise DomainError(exc.code, str(exc), exit_code=EXIT_BLOCKED) from exc
@@ -2301,6 +2304,10 @@ class Service:
                  'kimicode': 'kimi-code-desktop', 'antigravity': 'antigravity-desktop'}
         headless = (method == 'protected-desktop-cli-broker' and self._production_mode
                     and role in getattr(self, '_headless_runner_roles', ()))
+        codex_worker = headless and role == 'codex'
+        if codex_worker:
+            methods['codex'] = method
+            hosts['codex'] = 'codex-desktop'
         if (not self._shared_ledger_test or self.source != 'real' or role not in methods
                 or (not headless and methods[role] != method) or not isinstance(endpoint, dict)):
             raise DomainError('mcp_binding_unverified', '实时绑定核验入口不可用', exit_code=EXIT_BLOCKED)
@@ -2316,9 +2323,20 @@ class Service:
             active_attempts = (any(int(branch.get('current_attempt') or 0) != 0
                                    for branch in self.store.rows('branches', session_key=role))
                                or bool(self.store.rows('attempts', role=role)))
+            if codex_worker and verified == '0' and active_attempts:
+                # A controller can have completed summary-only tasks before the
+                # first worker heartbeat. Do not treat archived summaries as live work.
+                with self.store.connect() as db:
+                    unfinished = db.execute(
+                        "SELECT 1 FROM branches b LEFT JOIN tasks t ON t.task_id=b.task_id "
+                        "WHERE b.session_key=? AND CAST(b.current_attempt AS INTEGER)>0 "
+                        "AND (t.status IS NULL OR t.status NOT IN ('accepted','cancelled')) LIMIT 1", (role,),
+                    ).fetchone()
+                active_attempts = bool(unfinished or self._unconfirmed_write_locks(binding_session_key=role))
             if (endpoint.get('endpointId') != role or endpoint.get('hostType') != role
                     or endpoint.get('sessionKey') != role or binding.get('harness') != role
-                    or binding.get('host') != hosts[role] or binding.get('transport') != 'mcp-claim'
+                    or binding.get('host') != hosts[role]
+                    or binding.get('transport') != ('self' if codex_worker else 'mcp-claim')
                     or binding.get('revoked_at') or not binding.get('generation')
                     or any(str(binding.get(k) or '') != str(endpoint.get(ek) or '') or not binding.get(k)
                            for k, ek in (('host', 'host'), ('session_id', 'sessionId'),
@@ -2330,13 +2348,19 @@ class Service:
                 raise DomainError('mcp_binding_expired', '绑定已过期', exit_code=EXIT_BLOCKED)
             cfg = (deployment.get('opencode_pilot') if role == 'opencode'
                    else deployment.get(role + '_manual') if role != 'dsh' else None)
-            if role != "dsh" and deployment.get("production_mode") is True:
+            if codex_worker:
+                acceptor = deployment['trusted_issuers'].get('codex-independent', {})
+                host, session = canonical_identity(binding['host'], binding['session_id'])
+                if (self._controller_binding_problem('codex')[0]
+                        or digest({'host': host, 'session_id': session}) != acceptor.get('acceptor_session_sha256')):
+                    raise DomainError('mcp_binding_unverified', '主控会话与登记摘要不符', exit_code=EXIT_BLOCKED)
+            elif role != "dsh" and deployment.get("production_mode") is True:
                 from .shared_rebind import effective_session_sha
 
                 session_sha = effective_session_sha(self, deployment, role, binding)
             else:
                 session_sha = cfg.get("session_sha256") if isinstance(cfg, dict) else None
-            if role != 'dsh' and (not isinstance(cfg, dict)
+            if role != 'dsh' and not codex_worker and (not isinstance(cfg, dict)
                     or cfg.get('host_version') != binding.get('host_version')
                     or session_sha != hashlib.sha256(binding['session_id'].encode('utf-8')).hexdigest()):
                 raise DomainError('mcp_binding_unverified', '宿主版本或会话摘要不一致', exit_code=EXIT_BLOCKED)
@@ -2584,6 +2608,14 @@ class Service:
                     probe = getattr(adapter, 'probe_live_health', None)
                     if not callable(probe) or probe(self.binding('dsh') or {}):
                         return {'ok': False, 'code': 'mcp_binding_unverified'}
+            if (self._production_mode and 'codex' in getattr(self, '_headless_runner_roles', ())
+                    and (action == 'codex_handback' or (action == 'dispatch' and payload['roles'] == ['codex']))):
+                from .shared_task_start import _require_approved_plan
+                with self.store.connect() as conn:
+                    approved_roles, _ = _require_approved_plan(conn, self, deployment, task_id)
+                worker_dispatch = action == 'dispatch' and payload.get('isolated_retry', {}).get('manual_wake') is True
+                if ('codex' in approved_roles) != worker_dispatch:
+                    return {'ok': False, 'code': 'task_preauthorization_required'}
             if action == 'dispatch' and (payload['roles'][0] != 'codex' or 'isolated_retry' in payload):
                 from .attempt_worktree import _git
                 target = self.binding(payload['roles'][0]) or {}
@@ -5178,6 +5210,7 @@ class Service:
         server, _, _, _ = self._load_coordinator_mcp_tool(
             "list_mcp_tasks", {"endpoint_id": role, "tool_args": {}},
             get_current_windows_token_identity(), approval_setup=True, kimiwork_internal=manual is not None,
+            codex_worker_internal=codex_headless,
         )
         if (server.endpoint["sessionKey"] != role or server.endpoint.get("hostType") != role
                 or not self._same_attempt_target(attempt, self._mcp_binding(server.endpoint))):
@@ -6459,6 +6492,7 @@ class Service:
                     self._service_token,
                     approval_setup=True,
                     kimiwork_internal=False,
+                    codex_worker_internal=harness == "codex",
                 )[0].endpoint
                 binding = self._mcp_binding(endpoint)
                 gaps = [] if (self._mcp_branch(task_id, endpoint)["role"] == role
@@ -9572,7 +9606,7 @@ class Service:
                             "SELECT * FROM attempts WHERE task_id=? AND role=? AND attempt_no=?",
                             (task_id, tb[0], att_no_tx),
                         ).fetchone()
-                        attempt_meta_tx = json.loads((attempt_row["worktree_json"] or "{}") if attempt_row else "{}") if attempt_row else {}
+                        attempt_meta_tx = json.loads(attempt_row["worktree_json"] or "{}") if attempt_row else {}
                         codex_headless_tx = tb[0] == "codex" and attempt_meta_tx.get("execution_origin") == "headless_cli"
                         if tb[0] != "codex" or codex_headless_tx:
                             bound_row = conn.execute("SELECT * FROM bindings WHERE role=?", (skey_tx,)).fetchone()

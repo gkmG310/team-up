@@ -1467,13 +1467,23 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
             ):
                 return False
             if role_name == 'codex':
+                from trisession.admin_auth import directory_physical_identity
                 winapps_root = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'WindowsApps'
+                cli_path = Path(spec['path'])
                 if not re.fullmatch(
                     re.escape(winapps_root.as_posix()) + r'/OpenAI\.Codex_[A-Za-z0-9._+-]+/app/resources/codex\.exe',
-                    Path(spec['path']).as_posix(),
+                    cli_path.as_posix(),
                     re.IGNORECASE,
                 ):
                     return False
+                parent_identity = directory_physical_identity(str(cli_path.parent))
+                if (not parent_identity.get('ok') or parent_identity.get('hasReparseAncestor')
+                        or Path(parent_identity['realPath']) != cli_path.parent or not cli_path.is_file()
+                        or cli_path.resolve(strict=True) != cli_path):
+                    return False
+                with cli_path.open('rb') as executable:
+                    if hashlib.file_digest(executable, 'sha256').hexdigest() != spec['sha256']:
+                        return False
             return True
         if (profile[1] != 'Prod' or not isinstance(cli, dict) or not set(ROLES) <= set(cli) <= set(ALL_ROLES)
                 or any(not _valid_cli_spec(role_name, spec) for role_name, spec in cli.items())):

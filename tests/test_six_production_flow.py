@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -23,10 +24,34 @@ class SixProductionFlowTests(unittest.TestCase):
     def test_subset_policy_handbacks_and_two_high_approval_cards(self):
         self.run_flow(("opencode", "kimicode"))
 
+    def test_installed_codex_worker_preserves_default_multirole_summary(self):
+        self.run_flow(("opencode", "kimicode"), codex_pin=True)
+
     def test_headless_policy_jobs_consume_only_one_claim_and_handback(self):
         self.run_flow(("kimicode", "antigravity"), headless=True)
 
-    def run_flow(self, executors, *, headless=False, live=None):
+    def test_codex_worker_from_draft_to_isolated_git_commit_and_independent_p256_acceptance(self):
+        self.run_flow(("codex",), headless=True)
+
+    def test_codex_only_draft_requires_enrolled_worker_and_eligible_policy(self):
+        from trisession.core import DomainError
+
+        fixture = start_fixture.SharedTaskStartTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.draft["plan"] = {"codex": "Implement the change in the assigned worktree"}
+        self.assertEqual(fixture.propose()["code"], "bad_task_draft")
+        svc = fixture.service
+        svc._headless_runner_roles = ("codex",)
+        with svc.store.connect() as conn:
+            start.set_approval_policy(conn, "strict")
+        self.assertEqual(fixture.propose()["code"], "bad_task_draft")
+        with self.assertRaises(DomainError) as denied:
+            svc._load_coordinator_mcp_tool("list_mcp_tasks", {"endpoint_id": "codex", "tool_args": {}},
+                                           fixture.medium, approval_setup=True)
+        self.assertEqual(denied.exception.code, "approval_endpoint_disabled")
+
+    def run_flow(self, executors, *, headless=False, live=None, codex_pin=False):
         fixture = start_fixture.SharedTaskStartTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -40,12 +65,17 @@ class SixProductionFlowTests(unittest.TestCase):
         (config / "mcp").mkdir(parents=True)
         summary = parent / "codex-summary"
         summary.mkdir()
-        roles = ("codex", *executors)
+        codex_worker = headless and "codex" in executors
+        roles = tuple(dict.fromkeys(("codex", *executors)))
         fixture.draft["plan"] = {role: fixture.draft["plan"][role] for role in roles}
         if live is not None:
             fixture.draft.update(live.draft)
         manual = {"kimiwork", "kimicode", "antigravity"}
         public = "ab" * 64
+        if codex_worker:
+            from trisession.intent_signing import EphemeralReceiptSigner
+            signing_key = self.enterContext(EphemeralReceiptSigner())
+            public = signing_key.public_key_hex
         fingerprint = hashlib.sha256(bytes.fromhex(public)).hexdigest()
         signer_sid = "S-1-5-21-100-100-100-1100"
         signer = replace(fixture.medium, user_sid=signer_sid, session_id=0,
@@ -55,6 +85,27 @@ class SixProductionFlowTests(unittest.TestCase):
         dep = fixture.deployment
         dep.update(production_mode=True, state_root=str(parent), service_sid="fixture-coordinator",
                    acceptor_client_sid=signer_sid, attempt_worktree={"pilot_base": live.base if live else "0" * 40})
+        if codex_worker:
+            def git(*args):
+                return subprocess.run(["git", *map(str, args)], check=True, capture_output=True,
+                                      text=True, cwd=parent).stdout.strip()
+
+            repo_parent = parent.resolve()
+            main, staging, attempts_dir = repo_parent / "main", repo_parent / "staging.git", repo_parent / "attempts"
+            git("init", main)
+            (main / "source.txt").write_text("base", encoding="utf-8")
+            git("-C", main, "add", "source.txt")
+            git("-C", main, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                "commit", "-m", "Fixture baseline")
+            git("init", "--bare", staging)
+            git("-C", main, "push", staging, "HEAD:refs/heads/pilot-base")
+            base = git("-C", main, "rev-parse", "HEAD")
+            attempts_dir.mkdir()
+            policy = dict(staging_repo=str(staging), worktree_parent=str(attempts_dir), main_repo=str(main))
+            dep["attempt_worktree"] = {**policy, "pilot_base": base}
+            dep.update(allowed_mcp_client_sids=[fixture.sid], protected_config_root_raw=str(config))
+            svc.adapters.config_dir = config
+            svc._service_token = replace(signer, user_sid=dep["service_sid"])
         dep["trusted_issuers"]["codex-independent"] = {
             "acceptor_p256": public, "acceptor_session_sha256": session_sha,
             "fingerprint_sha256": fingerprint, "allowed_roles": ["codex"],
@@ -62,6 +113,8 @@ class SixProductionFlowTests(unittest.TestCase):
         issuer = dep["trusted_issuers"]["shared-setup"]
         issuer["fingerprint_sha256"] = hashlib.sha256(issuer["key_material"].encode()).hexdigest()
         svc._coordinator_service = True
+        if codex_pin:
+            svc._headless_runner_roles = ("codex",)
         svc._opencode_pilot = {
             "host_version": "fixture", "session_sha256": hashlib.sha256(b"fixture-opencode").hexdigest(),
         }
@@ -78,7 +131,7 @@ class SixProductionFlowTests(unittest.TestCase):
             svc._headless_runner_credential_sha = hashlib.sha256(broker_proof.encode()).hexdigest()
             svc._headless_runner_roles = executors
             svc._headless_runner_live = {}
-            for role in executors:
+            for role in set(executors) & manual:
                 runtime = svc._manual_runtimes[role]
                 runtime.endpoint_id = role
                 runtime.matches_attempt.side_effect = (
@@ -87,9 +140,14 @@ class SixProductionFlowTests(unittest.TestCase):
         workspaces = {}
         with svc.store.connect() as db:
             db.execute("UPDATE bindings SET workspace=?,account='fixture' WHERE role='codex'", (str(summary),))
+            if codex_worker or codex_pin:
+                db.execute("UPDATE bindings SET verified='0',host_version='fixture' WHERE role='codex'")
             db.execute("UPDATE acceptor_trust_root SET token_sha256=?,public_session_sha256=? WHERE id=1",
                        (fingerprint, session_sha))
             for role in executors:
+                if role == "codex":
+                    workspaces[role] = summary
+                    continue
                 workspace = workspaces[role] = parent / role
                 workspace.mkdir()
                 db.execute("INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
@@ -99,6 +157,8 @@ class SixProductionFlowTests(unittest.TestCase):
         self.assertEqual(fixture.propose().get("state"), "pending")
         self.assertEqual(svc.store.rows("tasks"), [])
         start_card = fixture.card()
+        if codex_pin:
+            self.assertFalse(start_card.get("codexWorker"))
         self.assertEqual(start_card["tool"], "start_task")
         self.assertFalse(fixture.decide(start_card, token=fixture.medium)["ok"])
         decision = fixture.decide(start_card)
@@ -109,6 +169,8 @@ class SixProductionFlowTests(unittest.TestCase):
 
         # Simulated host delivery sets only the frozen attempt and workspace.
         for role in roles:
+            if role == "codex" and codex_worker:
+                continue  # The real production scheduler must reserve the first isolated attempt.
             binding = svc.binding(role)
             workspace = summary if role == "codex" else workspaces[role]
             dispatch = f"{task}/{role}/a1"
@@ -149,21 +211,24 @@ class SixProductionFlowTests(unittest.TestCase):
                 proof.touch()
                 (config / "mcp" / f"{role}.json").write_text(json.dumps({
                     "endpointId": role, "hostType": role, "sessionKey": role, "sessionId": binding["session_id"],
-                    "host": binding["host"], "workspace": binding["workspace"], "roots": [binding["workspace"]],
-                    "allowedClientSids": [fixture.sid],
+                    "host": binding["host"], "account": binding["account"], "workspace": binding["workspace"],
+                    "roots": [str(attempts_dir) if codex_worker else binding["workspace"]],
+                    "allowedClientSids": [fixture.sid], "proofDb": str(proof),
                 }), encoding="utf-8")
                 server = servers[role] = ToolServer(
                     parent, config, role, source="real", mode="native", proof_db=proof,
                     expected_conv_digest=digest(role), _coordinator_service=svc,
                     _caller_token=fixture.medium, _kimiwork_runtime=svc._manual_runtime_for(role),
+                    _codex_worker_internal=codex_worker and role == "codex",
                 )
                 credential = credentials[role] = {
                     "connection_id": "fixture-" + role, "connection_proof": digest("credential-" + role),
                 }
-                register_connection(server, connection_id=credential["connection_id"],
-                                    credential_sha=hashlib.sha256(credential["connection_proof"].encode()).hexdigest())
+                if role != "codex":
+                    register_connection(server, connection_id=credential["connection_id"],
+                                        credential_sha=hashlib.sha256(credential["connection_proof"].encode()).hexdigest())
 
-                if headless:
+                if headless and role in manual:
                     runtime = svc._manual_runtimes[role]
                     runtime.server.side_effect = lambda *_a, ref=server, **_kw: copy(ref)
                     runtime.config = credentials[role]
@@ -199,11 +264,17 @@ class SixProductionFlowTests(unittest.TestCase):
                 return result["structuredContent"]
 
             with ExitStack() as mocks:
-                mocks.enter_context(patch.object(svc, "_load_coordinator_mcp_tool",
-                    side_effect=lambda _op, request, *_a, **_kw: (servers[request["endpoint_id"]], {}, {}, {})))
+                if codex_worker:
+                    mocks.enter_context(patch("trisession.admin_auth.verify_medium_dsh_layout", return_value=True))
+                else:
+                    mocks.enter_context(patch.object(svc, "_load_coordinator_mcp_tool",
+                        side_effect=lambda _op, request, *_a, **_kw: (servers[request["endpoint_id"]], {}, {}, {})))
                 mocks.enter_context(patch("trisession.admin_auth.verify_protected_path", return_value=True))
-                mocks.enter_context(patch("trisession.admin_auth._verify_p256_signature", return_value=True))
-                if live is not None:
+                if not codex_worker:
+                    mocks.enter_context(patch("trisession.admin_auth._verify_p256_signature", return_value=True))
+                if codex_worker:
+                    mocks.enter_context(patch.object(svc, "_worktree_policy", return_value=(policy, acl)))
+                elif live is not None:
                     mocks.enter_context(patch.object(svc, "_worktree_policy", return_value=(live.policy, live.acl)))
                 else:
                     mocks.enter_context(patch.object(svc, "_worktree_validate", return_value={
@@ -223,6 +294,28 @@ class SixProductionFlowTests(unittest.TestCase):
 
                         run_id = digest(role)
                         self.assertFalse(broker("headless_take", token=fixture.high, runId=run_id)["ok"])
+                        if codex_worker:
+                            bypass = svc._execute_shared_pilot_step({
+                                "op": "shared_pilot_step", "action": "codex_handback", "task_id": task,
+                                "step_id": "summary-instead-of-worker", "payload": {"attempt_no": 1},
+                            }, dep)
+                            self.assertEqual(bypass.get("code"), "task_preauthorization_required")
+                            heartbeat = broker("headless_take", runId=run_id)
+                            self.assertTrue(heartbeat.get("ok"), heartbeat)
+                            self.assertIsNone(heartbeat.get("run"))
+                            self.assertEqual(svc.binding("codex")["transport"], "self")
+                            self.assertEqual(svc.binding("codex")["generation"], "1")
+                            self.assertEqual(svc.binding("codex")["verified"], "1")
+                            start.advance(svc, dep)
+                            attempt = svc.attempt(task, role, 1)
+                            self.assertTrue(attempt, svc.store.rows("shared_pilot_steps", task_id=task))
+                            self.assertEqual(attempt["state"], "manual_awaiting_claim",
+                                             svc.store.rows("shared_pilot_steps", task_id=task))
+                            workspace = Path(attempt["target_workspace"])
+                            self.assertEqual(workspace.parent, attempts_dir)
+                            self.assertRegex(workspace.name, "^[0-9a-f]{32}$")
+                            self.assertEqual(git("-C", workspace, "rev-parse", "HEAD"), base)
+                            artifact = workspace / "artifact.txt"
                         take = broker("headless_take", runId=run_id)
                         self.assertTrue(take.get("run"), take)
                         run_id = take["run"]["id"]
@@ -238,7 +331,10 @@ class SixProductionFlowTests(unittest.TestCase):
                         self.assertEqual(broker("headless_finish", runId=run_id,
                                                result={**readback, "hostCompletion": "verified"})["code"],
                                          "headless_result_unverified")
-                        if live is not None:
+                        if codex_worker:
+                            artifact.write_text("isolated worker edit", encoding="utf-8")
+                            finish = broker("headless_finish", runId=run_id, result=readback)
+                        elif live is not None:
                             readback = live.execute(take["run"])
                             finish = broker("headless_finish", runId=run_id, result=readback)
                         else:
@@ -273,7 +369,7 @@ class SixProductionFlowTests(unittest.TestCase):
                     start.advance(svc, dep)
                 self.assertEqual({branch["review_state"] for branch in svc.store.rows("branches", task_id=task)},
                                  {"accepted"})
-                if live is None:
+                if live is None and not codex_worker:
                     self.assertEqual(acl.seal.call_count, len(executors) * (2 if headless else 1))
 
                 intent_request = {"op": "accept_intent", "args": {"task_id": task}}
@@ -282,18 +378,39 @@ class SixProductionFlowTests(unittest.TestCase):
                 self.assertNotIn("statement", pending)
                 final = fixture.card()
                 self.assertEqual(final["tool"], "accept_task")
+                if codex_worker:
+                    branch, = final["branches"]
+                    self.assertEqual(branch["execution_origin"], "headless_cli")
+                    self.assertEqual(branch["commit_sha"], git("-C", staging, "rev-parse",
+                                                               "refs/heads/teamup/" + task + "/codex/a1"))
+                    self.assertEqual(git("-C", staging, "show", branch["commit_sha"] + ":artifact.txt"), "isolated worker edit")
+                    status = start.draft_status(svc, {"op": "draft_status", "request_id": fixture.draft["request_id"]}, 5)
+                    self.assertEqual(status["returnedRoles"], ["codex"])
                 self.assertEqual({row["name"] for row in final["artifacts"] if
                                   row.get("approvalMode") == "policy_preauthorized"}, set(executors))
                 self.assertFalse(fixture.decide(final, token=fixture.medium)["ok"])
                 self.assertEqual(fixture.decide(final).get("state"), "approved")
                 intent = svc.handle_coordinator_pipe_request(intent_request, signer)
-                grant = {**intent["statement"], "signature": "a" * 128}
+                import base64
+                signature = signing_key.sign(base64.b64decode(intent["canonical_b64"])) if codex_worker else "a" * 128
+                grant = {**intent["statement"], "signature": signature}
                 request = {"op": "accept_task", "args": {"task_id": task, "actor": "codex", "acceptor_grant": grant}}
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, fixture.high)["ok"])
+                if codex_worker:
+                    invalid = {**request, "args": {**request["args"], "acceptor_grant": {**grant, "signature": "0" * 128}}}
+                    self.assertFalse(svc.handle_coordinator_pipe_request(invalid, signer)["ok"])
                 applied = svc.handle_coordinator_pipe_request(request, signer)
                 self.assertTrue(applied.get("applied"), applied)
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, signer)["ok"])
         self.assertEqual(svc.task(task)["acceptance_state"], "accepted")
+        if codex_pin:
+            binding = svc.binding("codex")
+            endpoint = {"sessionKey": "codex", "hostType": "codex", "endpointId": "codex",
+                        "host": binding["host"], "account": binding["account"], "workspace": binding["workspace"],
+                        "sessionId": binding["session_id"]}
+            upgraded = svc._verify_shared_live_binding("codex", endpoint, method="protected-desktop-cli-broker")
+            self.assertEqual(upgraded["state"], "binding_verified")
+            self.assertEqual(svc.binding("codex")["generation"], binding["generation"])
         with svc.store.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM task_policy_uses WHERE task_id=?", (task,)).fetchone()[0],
                              2 * len(executors))
@@ -493,3 +610,24 @@ class SixProductionFlowTests(unittest.TestCase):
                 bad_missing_kc = {**req, "headless_cli": {"antigravity": headless_cli["antigravity"]}}
                 with self.assertRaisesRegex(ValueError, "invalid pinned desktop CLI definitions"):
                     pilot.publish_prepared_shared(bad_missing_kc, root=root)
+
+                program_files = (prog_data / "Program Files").resolve()
+                official = program_files / "WindowsApps/OpenAI.Codex_1.2.3_x64__fixture/app/resources/codex.exe"
+                official.parent.mkdir(parents=True)
+                official.write_bytes(b"test executable identity only")
+                codex_cli = {"path": str(official), "sha256": hashlib.sha256(official.read_bytes()).hexdigest(),
+                             "version": "1.2.3"}
+                with patch.dict("os.environ", {"ProgramFiles": str(program_files)}):
+                    worker_request = {**req, "headless_cli": {**headless_cli, "codex": codex_cli}}
+                    self.assertTrue(pilot.publish_prepared_shared(worker_request, root=root)["ok"])
+                    endpoint = json.loads((root / "private/mcp/codex.json").read_text(encoding="utf-8"))
+                    self.assertEqual(endpoint["sessionId"], targets["codex"]["sessionId"])
+                    self.assertEqual(Path(endpoint["proofDb"]).name, "proof-codex.sqlite3")
+                    self.assertFalse((root / "public/mcp/codex.json").exists())
+                    with patch("trisession.admin_auth.directory_physical_identity",
+                               return_value={"ok": True, "hasReparseAncestor": True}):
+                        with self.assertRaisesRegex(ValueError, "invalid pinned desktop CLI definitions"):
+                            pilot.publish_prepared_shared(worker_request, root=root)
+                    official.write_bytes(b"changed after preflight")
+                    with self.assertRaisesRegex(ValueError, "invalid pinned desktop CLI definitions"):
+                        pilot.publish_prepared_shared(worker_request, root=root)

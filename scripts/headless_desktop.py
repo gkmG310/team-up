@@ -22,8 +22,9 @@ from trisession.admin_auth import (
     get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
 )
 from trisession.headless_coordinator import ALL_ROLES, HEX, IDLE_WAIT_SECONDS, OPTIONAL_ROLES, ROLES, RUN_TIMEOUT
-from trisession.headless_job import run_headless_process
+from trisession.headless_job import HeadlessProcessResult, run_headless_process
 from trisession import verify_hooks
+from trisession.ops_engine import cli_version_label
 
 WORKER_STATIC_PREFIX = (
     "Non-interactive Team up job approved for direct execution. Do not ask clarifying questions or wait "
@@ -41,8 +42,6 @@ _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._:-]{3,127}$")
 _BASE_OID_RE = re.compile(r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")
 SESSION_REUSE_MAX_TURNS = 4
 SESSION_REUSE_CONTEXT_CAP = 0.70
-_SESSION_WORKSPACES: dict[tuple[str, str], str] = {}
-_SESSION_WORKSPACES_LOCK = threading.Lock()
 
 
 CLI_PATHS = {
@@ -132,62 +131,19 @@ def _norm_ws_path(raw: Any) -> str:
 
 
 _STALE_SESSION_STDERR_RE = re.compile(
-    r"(?:"
-    r"session[ _-]?(?:not[ _-]?found|expired)"
-    r"|thread.{0,24}(?:not[ _-]?found|expired)"
-    r"|conversation.{0,24}(?:not[ _-]?found|expired)"
-    r"|invalid[ _-]?session"
-    r"|unknown[ _-]?session"
-    r"|no such (?:conversation|session|thread)"
-    r")",
-    re.IGNORECASE,
+    r"(?:error: )?(?:(?:session|thread|conversation) (?:not found|expired)"
+    r"|(?:invalid|unknown) session|no such (?:conversation|session|thread))", re.IGNORECASE,
 )
 
 
-def _snapshot_worktree_state(workspace: Path) -> bytes:
-    """Capture a tamper-evident fingerprint of tracked and untracked files in workspace."""
-    if (workspace / ".git").exists():
-        try:
-            head_proc = subprocess.run(
-                ["git", "-C", str(workspace), "rev-parse", "--verify", "HEAD"],
-                capture_output=True, timeout=10.0, check=False,
-            )
-            st_proc = subprocess.run(
-                ["git", "-C", str(workspace), "status", "--porcelain=v1", "-uall"],
-                capture_output=True, timeout=10.0, check=False,
-            )
-            diff_proc = subprocess.run(
-                ["git", "-C", str(workspace), "diff", "--binary"],
-                capture_output=True, timeout=10.0, check=False,
-            )
-            if head_proc.returncode == 0 and st_proc.returncode == 0 and diff_proc.returncode == 0:
-                h = hashlib.sha256()
-                h.update(head_proc.stdout.strip())
-                h.update(b"\x00")
-                h.update(st_proc.stdout)
-                h.update(b"\x00")
-                h.update(diff_proc.stdout)
-                for line in st_proc.stdout.decode("utf-8", errors="replace").splitlines():
-                    if len(line) >= 4 and line[:2] == "??":
-                        rel = line[3:]
-                        p = workspace / rel
-                        if p.is_file() and not p.is_symlink():
-                            h.update(rel.encode("utf-8", errors="replace") + b"\x00" + p.read_bytes() + b"\x00")
-                return h.digest()
-        except (OSError, subprocess.SubprocessError):
-            pass
-    h = hashlib.sha256()
-    for p in sorted(workspace.rglob("*"), key=lambda item: item.relative_to(workspace).as_posix()):
-        rel = p.relative_to(workspace).as_posix()
-        if rel == ".git" or rel.startswith(".git/"):
-            continue
-        if p.is_symlink():
-            h.update(b"L:" + rel.encode("utf-8") + b"\x00")
-        elif p.is_dir():
-            h.update(b"D:" + rel.encode("utf-8") + b"\x00")
-        elif p.is_file():
-            h.update(b"F:" + rel.encode("utf-8") + b"\x00" + hashlib.sha256(p.read_bytes()).digest())
-    return h.digest()
+def _snapshot_worktree_state(workspace, deadline, cancelled):
+    """An unobservable tree cannot authorize a second process."""
+    try:
+        return verify_hooks.compute_worktree_content_sha256(
+            workspace, deadline_mono=deadline, cancelled=cancelled, include_layout=True,
+        )
+    except (verify_hooks.VerifyHookError, OSError):
+        return None
 
 
 def _valid_resume_session_id(role: str, run: dict) -> str:
@@ -205,19 +161,15 @@ def _valid_resume_session_id(role: str, run: dict) -> str:
     resume_ws_norm = _norm_ws_path(run.get("resumeWorkspace"))
     if not ws_norm or not resume_ws_norm or resume_ws_norm != ws_norm:
         return ""
-    with _SESSION_WORKSPACES_LOCK:
-        recorded_ws = _SESSION_WORKSPACES.get((role, sid))
-    if recorded_ws is not None and _norm_ws_path(recorded_ws) != ws_norm:
-        return ""
     raw_ctx = run.get("contextRatio", 0.0)
     raw_init_ctx = run.get("initialContextRatio", 0.0)
     for val in (raw_ctx, raw_init_ctx):
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0 <= val <= 1):
             return ""
     if max(float(raw_ctx), float(raw_init_ctx)) >= SESSION_REUSE_CONTEXT_CAP:
         return ""
     turns = run.get("resumeTurns", 0)
-    if type(turns) is not int or turns >= SESSION_REUSE_MAX_TURNS:
+    if type(turns) is not int or not 0 <= turns < SESSION_REUSE_MAX_TURNS:
         return ""
     return sid
 
@@ -412,6 +364,21 @@ def session_id(role, output):
     return sid.strip() if isinstance(sid, str) and sid.strip() else None
 
 
+def _worker_outcome(role, result):
+    if result.status != "exited":
+        reason = {"timeout": "timed_out", "cancelled": "cancelled", "output_limit": "output_limit"}[result.status]
+        return reason, reason, None
+    if result.exit_code:
+        return "cli_failed", "cli_exit", None
+    try:
+        sid = session_id(role, result.stdout.decode("utf-8-sig"))
+    except (UnicodeError, ValueError):
+        sid = None
+    if isinstance(sid, str) and 0 < len(sid) <= 256:
+        return "completed", "completed", sid
+    return "cli_failed", "output_parse", None
+
+
 def _emit_desktop_event(on_event, *, task_id: str, role: str, kind: str, text: str, meta: dict | None = None) -> None:
     if not callable(on_event):
         return
@@ -461,11 +428,11 @@ def _verify_pinned_cli_binary(role: str, pin: dict, *, allow_opt_in: bool = Fals
         if not winapps_re.fullmatch(cli.as_posix()):
             raise ValueError("desktop CLI pin does not match")
         real_cli = cli.resolve(strict=True)
-        if not winapps_re.fullmatch(real_cli.as_posix()):
+        if cli != real_cli or not winapps_re.fullmatch(real_cli.as_posix()):
             raise ValueError("desktop CLI pin does not match")
         real_parent_id = directory_physical_identity(str(real_cli.parent))
         if (not real_parent_id.get("ok") or real_parent_id.get("hasReparseAncestor")
-                or not real_cli.is_file() or _file_sha256(real_cli) != pin["sha256"]):
+                or Path(real_parent_id["realPath"]) != cli.parent or not real_cli.is_file() or _file_sha256(real_cli) != pin["sha256"]):
             raise ValueError("desktop CLI pin does not match")
         return real_cli
 
@@ -550,7 +517,7 @@ def probe_configured_clis(
             "availability": "pin_verified_on_demand" if ok else "unavailable",
             "mode": "headless_cli_on_demand",
             "cacheStrategy": "task_scoped_session_reuse" if role in _SESSION_REUSE_ROLES else "static_prefix",
-            "version": str(pin.get("version") or "")[:32],
+            "version": cli_version_label(pin.get("version")),
             **({"errorCode": err_code} if err_code in _ALLOWED_CLI_ERROR_CODES else {}),
         }
     report = {
@@ -585,34 +552,22 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
     active_roles = set(ALL_ROLES) if allow_opt_in else (set(ROLES) | set(OPTIONAL_ROLES) - {"opencode", "codex"})
     effective_run = dict(run) if isinstance(run, dict) else run
     used_cached_session = False
-    if isinstance(session_cache, dict) and isinstance(effective_run, dict):
-        cached = session_cache.get(role)
-        ws_str = str(effective_run.get("workspace") or "")
-        ws_norm = _norm_ws_path(ws_str)
-        cached_turns = int(cached.get("turns") or 0) if isinstance(cached, dict) else 0
-        cached_sid = str(cached.get("sessionId") or "") if isinstance(cached, dict) else ""
-        with _SESSION_WORKSPACES_LOCK:
-            recorded_ws = _SESSION_WORKSPACES.get((role, cached_sid)) if cached_sid else None
-        ws_ok = bool(ws_norm and isinstance(recorded_ws, str) and _norm_ws_path(recorded_ws) == ws_norm)
-        if (isinstance(cached, dict) and cached.get("taskId") == task_id
-                and ws_ok and cached_turns < SESSION_REUSE_MAX_TURNS):
-            if not effective_run.get("resumeSessionId"):
-                effective_run.setdefault("resumeSessionId", cached.get("sessionId"))
-                effective_run.setdefault("resumeTaskId", cached.get("taskId"))
-                effective_run.setdefault("resumeTurns", cached_turns)
-                effective_run.setdefault("resumeWorkspace", recorded_ws)
-                used_cached_session = bool(_valid_resume_session_id(role, effective_run))
-        elif cached is not None:
-            session_cache.pop(role, None)
-    if isinstance(effective_run, dict) and effective_run.get("resumeSessionId") and not used_cached_session:
-        ext_sid = str(effective_run.get("resumeSessionId") or "").strip()
-        ws_norm = _norm_ws_path(effective_run.get("workspace"))
-        with _SESSION_WORKSPACES_LOCK:
-            recorded_ws = _SESSION_WORKSPACES.get((role, ext_sid)) if ext_sid else None
-        if not ws_norm or not isinstance(recorded_ws, str) or _norm_ws_path(recorded_ws) != ws_norm:
-            effective_run.pop("resumeSessionId", None)
-            effective_run.pop("resumeWorkspace", None)
-            effective_run["resumeTurns"] = 0
+    cached_ratio = 0.0
+    if isinstance(effective_run, dict):
+        for field in ("resumeSessionId", "resumeTaskId", "resumeWorkspace", "resumeTurns"):
+            effective_run.pop(field, None)
+        cached = session_cache.pop(role, None) if isinstance(session_cache, dict) else None
+        if (task_id and isinstance(cached, dict) and cached.get("taskId") == task_id
+                and cached.get("workspaceIdentity") == effective_run.get("workspaceIdentity")
+                and type(cached.get("contextRatio")) in (int, float)
+                and 0 <= cached["contextRatio"] < SESSION_REUSE_CONTEXT_CAP):
+            candidate = dict(effective_run, resumeSessionId=cached.get("sessionId"),
+                             resumeTaskId=task_id, resumeWorkspace=cached.get("workspace"),
+                             resumeTurns=cached.get("turns"))
+            if _valid_resume_session_id(role, candidate):
+                effective_run = candidate
+                used_cached_session = True
+                cached_ratio = cached["contextRatio"]
     try:
         if role not in active_roles or (role not in ("dsh", "codex") and role not in active_paths):
             raise ValueError("unsupported headless role")
@@ -653,17 +608,25 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             max_turns = max(1, min(rem_cap, int(raw_max_rework)))
         except (TypeError, ValueError):
             max_turns = 1
-        try:
-            cur_ctx_ratio = max(0.0, min(1.0, float(effective_run.get("initialContextRatio") or 0.0)))
-        except (TypeError, ValueError):
-            cur_ctx_ratio = 0.0
+        ratios = [effective_run.get(key, 0.0) for key in ("initialContextRatio", "contextRatio")]
+        cur_ctx_ratio = max([cached_ratio] + [
+            value if type(value) in (int, float) and 0 <= value <= 1 else 1.0 for value in ratios
+        ])
+        session_turns = prior_turns
         rework_turns = 0
         session_reused_count = 0
         session_reset_count = 0
         cumulative_chars = 0
         last_turn_sid = ""
         rework_feedback = ""
-        cached_fallback_tried = False
+        def launch(argv):
+            remaining = job_deadline - time.monotonic()
+            if stop.is_set():
+                return HeadlessProcessResult("cancelled", 1, b"", b"")
+            if remaining <= 0:
+                return HeadlessProcessResult("timeout", 1, b"", b"")
+            return run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), remaining),
+                                        cancelled=stop.is_set, env=_child_env(role))
 
         for turn_idx in range(1, max_turns + 1):
             if stop.is_set():
@@ -678,7 +641,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             turn_run = dict(effective_run)
             if turn_idx > 1:
                 turn_run["reworkFeedback"] = rework_feedback
-                total_turns_so_far = prior_turns + turn_idx - 1
+                total_turns_so_far = session_turns
                 if (
                     role in _SESSION_REUSE_ROLES
                     and last_turn_sid
@@ -702,60 +665,40 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
 
             argv = command(role, cli, workspace, turn_run)
             reused = bool(_valid_resume_session_id(role, turn_run))
+            session_turns = session_turns + 1 if reused else 1
             rework_turns = turn_idx
-            pre_turn_tree_sig = _snapshot_worktree_state(workspace) if (turn_idx == 1 and reused) else None
+            pre_turn_tree_sig = (_snapshot_worktree_state(workspace, job_deadline, stop.is_set)
+                                 if turn_idx == 1 and used_cached_session and reused else None)
             _emit_desktop_event(on_event, task_id=task_id, role=role, kind="worker_progress",
                                 text=f"{role} headless CLI job started (turn {turn_idx})",
                                 meta={"runId": effective_run.get("id"),
                                       "prefixSha256": prefix_fingerprint(role, turn_run),
                                       "sessionReused": reused})
-            cli_rem = job_deadline - time.monotonic()
-            if cli_rem <= 0.0:
-                outcome, reason, native_id = "timed_out", "timed_out", None
-                break
-            cli_timeout = min(float(RUN_TIMEOUT), cli_rem)
-            result = run_headless_process(argv, workspace, timeout=cli_timeout, cancelled=stop.is_set,
-                                          env=_child_env(role))
+            result = launch(argv)
             stdout, stderr, code = result.stdout, result.stderr, result.exit_code
             cumulative_chars += sum(len(str(part)) for part in argv) + len(stdout)
             cur_ctx_ratio = _measure_worker_context_ratio(stdout, cumulative_chars, cur_ctx_ratio)
 
-            if result.status == "exited":
-                outcome, reason = "cli_failed", "cli_exit" if code else "output_parse"
-            else:
-                outcome = reason = {"timeout": "timed_out", "cancelled": "cancelled",
-                                    "output_limit": "output_limit"}[result.status]
-            native_id = None
-            if outcome == "cli_failed" and code == 0:
-                try:
-                    native_id = session_id(role, stdout.decode("utf-8-sig"))
-                except (UnicodeError, ValueError):
-                    pass
-                if isinstance(native_id, str) and 0 < len(native_id) <= 256:
-                    outcome, reason = "completed", "completed"
+            outcome, reason, native_id = _worker_outcome(role, result)
             if outcome != "completed":
                 stderr_text = stderr.decode("utf-8", errors="replace")
-                tree_clean_after = (
-                    pre_turn_tree_sig is not None
-                    and _snapshot_worktree_state(workspace) == pre_turn_tree_sig
-                )
                 if (
                     turn_idx == 1
                     and used_cached_session
                     and reused
-                    and not cached_fallback_tried
                     and outcome == "cli_failed"
                     and code != 0
-                    and _STALE_SESSION_STDERR_RE.search(stderr_text)
-                    and tree_clean_after
+                    and not stdout.strip()
+                    and _STALE_SESSION_STDERR_RE.fullmatch(stderr_text.strip())
+                    and pre_turn_tree_sig is not None and not stop.is_set()
+                    and _snapshot_worktree_state(workspace, job_deadline, stop.is_set) == pre_turn_tree_sig
                     and (job_deadline - time.monotonic()) > 10.0
                 ):
-                    cached_fallback_tried = True
                     used_cached_session = False
                     effective_run.pop("resumeSessionId", None)
                     effective_run.pop("resumeWorkspace", None)
                     effective_run["resumeTurns"] = 0
-                    prior_turns = 0
+                    session_turns = 1
                     session_reset_count += 1
                     if isinstance(session_cache, dict):
                         session_cache.pop(role, None)
@@ -763,31 +706,14 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     turn_run_fresh = dict(effective_run)
                     cli = _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt_in)
                     argv = command(role, cli, workspace, turn_run_fresh)
-                    result = run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), job_deadline - time.monotonic()),
-                                                  cancelled=stop.is_set, env=_child_env(role))
+                    result = launch(argv)
                     stdout, stderr, code = result.stdout, result.stderr, result.exit_code
-                    if result.status == "exited":
-                        outcome, reason = "cli_failed", "cli_exit" if code else "output_parse"
-                    else:
-                        outcome = reason = {"timeout": "timed_out", "cancelled": "cancelled",
-                                            "output_limit": "output_limit"}[result.status]
-                    native_id = None
-                    if outcome == "cli_failed" and code == 0:
-                        try:
-                            native_id = session_id(role, stdout.decode("utf-8-sig"))
-                        except (UnicodeError, ValueError):
-                            pass
-                        if isinstance(native_id, str) and 0 < len(native_id) <= 256:
-                            outcome, reason = "completed", "completed"
+                    cur_ctx_ratio = _measure_worker_context_ratio(stdout, sum(map(len, argv)) + len(stdout))
+                    outcome, reason, native_id = _worker_outcome(role, result)
                 if outcome != "completed":
                     break
 
             last_turn_sid = native_id.strip()
-            if role in _SESSION_REUSE_ROLES and _SAFE_SESSION_ID_RE.fullmatch(last_turn_sid):
-                with _SESSION_WORKSPACES_LOCK:
-                    if len(_SESSION_WORKSPACES) >= 256:
-                        _SESSION_WORKSPACES.clear()
-                    _SESSION_WORKSPACES[(role, last_turn_sid)] = str(workspace)
             if verify_material is not None:
                 try:
                     v_res = verify_hooks.run_lease_verify_hooks(
@@ -845,20 +771,17 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
     if isinstance(session_cache, dict):
         if (outcome == "completed" and role in _SESSION_REUSE_ROLES
                 and isinstance(native_id, str) and _SAFE_SESSION_ID_RE.fullmatch(native_id.strip())):
-            base_turns = int(effective_run.get("resumeTurns") or 0) if _valid_resume_session_id(role, effective_run) else 0
-            next_turns = base_turns + max(1, rework_turns)
-            if next_turns >= SESSION_REUSE_MAX_TURNS:
+            if session_turns >= SESSION_REUSE_MAX_TURNS or cur_ctx_ratio >= SESSION_REUSE_CONTEXT_CAP:
                 session_cache.pop(role, None)
             else:
                 clean_sid = native_id.strip()
-                with _SESSION_WORKSPACES_LOCK:
-                    if len(_SESSION_WORKSPACES) >= 256:
-                        _SESSION_WORKSPACES.clear()
-                    _SESSION_WORKSPACES[(role, clean_sid)] = str(workspace)
                 session_cache[role] = {
                     "taskId": task_id,
                     "sessionId": clean_sid,
-                    "turns": next_turns,
+                    "workspace": str(workspace),
+                    "workspaceIdentity": list(effective_run["workspaceIdentity"]),
+                    "turns": session_turns,
+                    "contextRatio": cur_ctx_ratio,
                 }
         else:
             session_cache.pop(role, None)
