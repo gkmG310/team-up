@@ -105,6 +105,43 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
             "Sec-Fetch-Site": "same-origin",
         }
 
+    def test_installed_board_uses_frozen_base_and_registry_before_saving_revision(self):
+        base = "f" * 40
+        registrations = []
+        def coordinator(op, **args):
+            if op == "blueprint_context":
+                return {"ok": True, "baseCommit": base}
+            if op == "register_blueprint_revision":
+                registrations.append(args)
+                if args["revision"] > 1:
+                    return {"ok": False, "code": "blueprint_revision_conflict"}
+                return {"ok": True, "revision": args["revision"], "blueprintDigest": args["blueprintDigest"]}
+            return {"ok": False}
+        with tempfile.TemporaryDirectory() as config:
+            server, origin, _, db = self._start_server(shared_config_dir=Path(config), draft_call=coordinator,
+                                                       models_provider=lambda: {"roles": {}})
+            def post(path, payload):
+                status, raw, _ = self._req(server.server_port, "POST", path, body=payload,
+                                           headers=self._post_headers(origin))
+                return status, json.loads(raw)
+            build = "/api/lead/blueprint"
+            payload = {"prompt": "核对工作树", "projectId": "proj-a", "leadRole": "codex"}
+            self.assertEqual(post(build, {**payload, "baseCommit": "a" * 40})[0], 409)
+            status, created = post(build, payload)
+            self.assertEqual(status, 200, created)
+            bp = created["blueprint"]
+            self.assertEqual(bp["baseCommit"], base)
+            self.assertEqual(registrations, [{"revision": 1, "expectedRevision": 0, "projectId": "proj-a",
+                                             "blueprintId": bp["blueprintId"], "blueprintDigest": bp["blueprintDigest"]}])
+            self.assertEqual(post(build + "/revise", {"blueprintId": bp["blueprintId"], "expectedRevision": 1,
+                                                       "strategyId": "dual"})[0], 409)
+            import sqlite3
+            from contextlib import closing
+            with closing(sqlite3.connect(db)) as conn:
+                self.assertEqual(conn.execute("SELECT revision FROM workbench_blueprints").fetchall(), [(1,)])
+            self.assertEqual(self._req(server.server_port, "GET", "/api/drafts/pending",
+                                      headers=self._get_headers(origin))[0], 503)
+
     def _get_headers(self, origin: str) -> dict[str, str]:
         return {
             "Origin": origin,

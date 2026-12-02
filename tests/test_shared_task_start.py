@@ -57,6 +57,22 @@ class SharedTaskStartTests(unittest.TestCase):
     def propose(self):
         return self.service.handle_coordinator_pipe_request(self.draft, self.medium)
 
+    def test_pending_projection_is_project_and_session_scoped(self):
+        call = self.service.handle_coordinator_pipe_request
+        query = {"op": "pending_drafts_summary", "project_id": "proj-a"}
+        self.draft.update(projectId="proj-a", scope="Bearer abcdefghijklmnopq12345")
+        self.assertTrue(self.propose()["ok"])
+        projected = call(query, self.medium)["drafts"]
+        self.assertEqual([item["requestId"] for item in projected], [self.draft["request_id"]])
+        self.assertEqual(projected[0]["projectId"], "proj-a")
+        self.assertNotIn("abcdefghijklmnopq12345", str(projected))
+        self.assertFalse({"displayedDigest", "requestArgs", "argsSha", "desktopSid"} & projected[0].keys())
+        self.assertEqual(call({**query, "project_id": "proj-b"}, self.medium)["drafts"], [])
+        for token in (self.high, replace(self.medium, session_id=4), replace(self.medium, user_sid="S-1-5-18"),
+                      replace(self.medium, ui_access=True)):
+            with self.subTest(token=token):
+                self.assertFalse(call(query, token)["ok"])
+
     def card(self, request_id=None):
         with patch("trisession.admin_auth.active_console_session_id", return_value=5):
             pending = self.service.handle_coordinator_pipe_request({"op": "approval_pending"}, self.high)

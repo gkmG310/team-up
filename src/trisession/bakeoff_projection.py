@@ -17,52 +17,26 @@ _MAX_CONTENT_CHARS = 4000
 _GIT_SECONDS = 12.0
 
 
-def _load_bound_draft(conn, task_id: str) -> dict[str, Any] | None:
-    has_table = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_task_drafts'"
-    ).fetchone()
-    if not has_table:
-        return None
-    row = conn.execute(
-        "SELECT card_json FROM shared_task_drafts WHERE task_id=? AND state='committed' LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    if not row:
-        return None
-    try:
-        card = json.loads(row[0])
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(card, dict) or not isinstance(card.get("draft"), dict):
-        return None
-    return card["draft"]
-
-
 def detect_bound_bakeoff(service, conn, task_id: str) -> dict[str, Any] | None:
-    """Detect whether *task_id* is an explicit bake-off task with >=2 worker exclusive paths."""
+    """Use the committed start card for authors, then check every exact proposal path."""
+    from .lead_router import derive_bakeoff_authors
+    from .shared_task_start import approved_card
+
     if not task_id or task_id == "no-task":
         return None
+    card = approved_card(conn, task_id)
+    if not card or card["draft"].get("taskKind") != "bakeoff":
+        return None
+    draft = card["draft"]
     plan = service.plan(task_id)
-    if not isinstance(plan, list):
+    if plan != draft["plan"]:
         return None
-    worker_paths: dict[str, list[str]] = {}
-    participants: list[str] = []
-    all_workers: list[str] = []
-    for entry in plan:
-        role = str(entry.get("participant") or "").strip().lower()
-        if not role or role == "codex":
-            continue
-        all_workers.append(role)
-        paths = [str(p).strip() for p in (entry.get("exclusive_paths") or []) if isinstance(p, str) and p.strip()]
-        if paths:
-            worker_paths[role] = paths
-            participants.append(role)
-    if len(participants) < 2 or len(participants) != len(all_workers):
+    lead = draft.get("leadRole", "codex")
+    paths = {row["participant"]: row["exclusive_paths"] for row in plan if row.get("exclusive_paths")}
+    participants = derive_bakeoff_authors(plan, lead_role=lead, exclusive_paths=paths)
+    if len(participants) < 2:
         return None
-    bound_draft = _load_bound_draft(conn, task_id)
-    explicit_bakeoff = bool(bound_draft and bound_draft.get("taskKind") == "bakeoff")
-    if not explicit_bakeoff:
-        return None
+    worker_paths = {role: paths[role] for role in participants}
     round_hashes: set[str] = set()
     for role in participants:
         paths = worker_paths.get(role) or []
@@ -251,6 +225,11 @@ def read_sealed_bakeoff_proposals(
             projected_files = []
             truncated = True
 
+        if (truncated or [f["path"] for f in projected_files] != expected_paths
+                or any(f["truncated"] or not f["contentText"].strip() or f["status"] == "deleted"
+                       for f in projected_files)):
+            proposals[role] = pending_entry
+            continue
         proposals[role] = {
             "role": role,
             "state": "handed-back",

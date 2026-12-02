@@ -12,6 +12,10 @@ from .core import DomainError, EXIT_BLOCKED, canonical, canonical_identity, dige
 
 ROLES = ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
 MANUAL_ROLES = ("kimiwork", "kimicode", "antigravity")
+LEAD_CONTROLLERS = ("codex", "antigravity")
+BLUEPRINT_FIELDS = {"blueprintId", "blueprintDigest", "revision", "expectedRevision", "workflow"}
+DRAFT_OPTIONS = {"baseCommit", "taskKind", "exclusivePaths", "leadRole", "projectId", "modelOverrides", *BLUEPRINT_FIELDS}
+SCOPED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TOOLS = ("trisession_claim_task", "trisession_submit_result")
 DRAFT_ID = re.compile(r"start-[A-Fa-f0-9]{32}")
 DRAFT_SECONDS = 600
@@ -69,6 +73,10 @@ def ensure_tables(conn):
                  "seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE, "
                  "approved_by_sid TEXT NOT NULL, displayed_digest TEXT NOT NULL, "
                  "plan_digest TEXT NOT NULL, environment_digest TEXT NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS shared_blueprint_revisions ("
+                 "desktop_session INTEGER NOT NULL,project_id TEXT NOT NULL,blueprint_id TEXT NOT NULL,"
+                 "revision INTEGER NOT NULL,digest TEXT NOT NULL,request_id TEXT,"
+                 "PRIMARY KEY(desktop_session,project_id,blueprint_id))")
     conn.execute("CREATE TABLE IF NOT EXISTS task_preauthorizations ("
                  "task_id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, deployment_id TEXT NOT NULL, "
                  "ledger_id TEXT NOT NULL, plan_version INTEGER NOT NULL, plan_digest TEXT NOT NULL, "
@@ -76,6 +84,8 @@ def ensure_tables(conn):
                  "roles_json TEXT NOT NULL, tools_json TEXT NOT NULL, "
                  "max_attempts_per_role INTEGER NOT NULL CHECK(max_attempts_per_role=1), "
                  "revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)))")
+    if "displayed_digest" not in {col[1] for col in conn.execute("PRAGMA table_info(task_preauthorizations)")}:
+        conn.execute("ALTER TABLE task_preauthorizations ADD COLUMN displayed_digest TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE TABLE IF NOT EXISTS task_policy_uses ("
                  "task_id TEXT NOT NULL, role TEXT NOT NULL, tool TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE, "
                  "approval_mode TEXT NOT NULL DEFAULT 'policy_preauthorized' "
@@ -103,10 +113,87 @@ def enabled(service, deployment):
             and service._approval_deployment_matches(deployment))
 
 
-def execution_roles(plan, *, include_codex: bool = False):
-    participants = {row["participant"] for row in plan}
-    allowed = (*ROLES, "codex") if include_codex else ROLES
-    return tuple(role for role in allowed if role in participants)
+def execution_roles(plan, *, include_codex=False, lead_role="codex"):
+    participants = {row["participant"] for row in plan if row["write_scope"] != "scope:readonly"}
+    workers = tuple(role for role in ROLES if role != lead_role and role in participants)
+    return (*workers, "codex") if include_codex and "codex" in participants else workers
+
+
+def _blueprint_key(request, session):
+    for key in ("projectId", "blueprintId"):
+        if not isinstance(request.get(key), str) or not SCOPED_ID.fullmatch(request[key]):
+            raise _denied("bad_task_draft")
+    if (type(request.get("revision")) is not int or not 1 <= request["revision"] <= 2147483647
+            or type(request.get("expectedRevision")) is not int
+            or not isinstance(request.get("blueprintDigest"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", request["blueprintDigest"])):
+        raise _denied("bad_task_draft")
+    return session, request["projectId"], request["blueprintId"]
+
+
+def register_blueprint_revision(service, request, session):
+    if set(request) != {"op", "projectId", "blueprintId", "expectedRevision", "revision", "blueprintDigest"}:
+        raise _denied("bad_task_draft")
+    key = _blueprint_key(request, session)
+    revision, bp_digest = request["revision"], request["blueprintDigest"]
+    if request["expectedRevision"] != revision - 1:
+        raise _denied("blueprint_revision_conflict")
+    with service.store.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ensure_tables(conn)
+        row = conn.execute("SELECT revision,digest,request_id FROM shared_blueprint_revisions "
+                           "WHERE desktop_session=? AND project_id=? AND blueprint_id=?", key).fetchone()
+        if not row or tuple(row[:2]) != (revision, bp_digest):
+            if (row[0] if row else 0) != revision - 1:
+                raise _denied("blueprint_revision_conflict")
+            if row and row[2]:
+                conn.execute("UPDATE shared_task_drafts SET state='stale' WHERE request_id=? "
+                             "AND state IN ('pending','queued')", (row[2],))
+                conn.execute("DELETE FROM shared_task_queue WHERE request_id=?", (row[2],))
+            conn.execute("INSERT INTO shared_blueprint_revisions VALUES (?,?,?,?,?,NULL) "
+                         "ON CONFLICT(desktop_session,project_id,blueprint_id) DO UPDATE SET "
+                         "revision=excluded.revision,digest=excluded.digest,request_id=NULL",
+                         (*key, revision, bp_digest))
+        conn.execute("COMMIT")
+    return {"ok": True, "revision": revision, "blueprintDigest": bp_digest}
+
+
+def _require_blueprint_revision(conn, draft, session, request_id):
+    if "blueprintDigest" not in draft:
+        return
+    key = _blueprint_key(draft, session)
+    row = conn.execute("SELECT revision,digest,request_id FROM shared_blueprint_revisions "
+                       "WHERE desktop_session=? AND project_id=? AND blueprint_id=?", key).fetchone()
+    if (not row or tuple(row[:2]) != (draft["revision"], draft["blueprintDigest"])
+            or row[2] not in (None, request_id)):
+        raise _denied("blueprint_revision_conflict")
+
+
+def _blueprint_fields(request, clean_plan, clean_ep):
+    from .lead_router import compute_blueprint_digest
+
+    if not BLUEPRINT_FIELDS.intersection(request):
+        return {}
+    if not BLUEPRINT_FIELDS.union({"projectId", "baseCommit"}) <= set(request):
+        raise _denied("bad_task_draft")
+    _blueprint_key(request, None)
+    if request["revision"] != request["expectedRevision"]:
+        raise _denied("blueprint_revision_conflict")
+    workflow = request["workflow"]
+    required = {"complexityTier", "strategyId", "gates", "maxReviewRounds"}
+    if (not isinstance(workflow, dict) or not required <= workflow.keys() <= required | {"stages"}
+            or workflow["complexityTier"] not in ("L0", "L1", "L2") or workflow["strategyId"] not in ("multi", "dual")
+            or type(workflow["maxReviewRounds"]) is not int or workflow["maxReviewRounds"] != 2
+            or ("stages" in workflow and workflow["stages"] != [f"S{i}" for i in range(7)])):
+        raise _denied("bad_task_draft")
+    gates = workflow["gates"]
+    if (not isinstance(gates, dict) or set(gates) != {"gate1", "gate2", "gate3", "gate4"}
+            or any(type(v) is not bool for v in gates.values()) or not gates["gate1"] or not gates["gate4"]):
+        raise _denied("bad_task_draft")
+    material = {**request, **workflow, "plan": clean_plan, "exclusivePaths": clean_ep}
+    if compute_blueprint_digest(material) != request["blueprintDigest"]:
+        raise _denied("blueprint_revision_conflict")
+    return {key: request[key] for key in BLUEPRINT_FIELDS}
 
 
 def _has_table(conn, name):
@@ -167,13 +254,16 @@ def _reply(conn, request_id, row):
 
 def propose(service, deployment, request, session):
     required = {"op", "request_id", "title", "scope", "plan"}
-    optional = {"baseCommit", "taskKind", "exclusivePaths"}
+    lead = request.get("leadRole", "codex")
+    upgraded = bool(set(request) & (DRAFT_OPTIONS - {"baseCommit", "taskKind", "exclusivePaths"}))
     codex_headless = "codex" in getattr(service, "_headless_runner_roles", ())
-    min_plan = 1 if codex_headless else 2
-    if (not required <= set(request) or not set(request) <= required | optional
+    min_plan = 1 if lead == "codex" and codex_headless else 2
+    if (not required <= set(request) or not set(request) <= required | DRAFT_OPTIONS
             or not isinstance(request["request_id"], str) or not DRAFT_ID.fullmatch(request["request_id"])
-            or not isinstance(request["plan"], dict) or "codex" not in request["plan"]
+            or lead not in LEAD_CONTROLLERS or not isinstance(request["plan"], dict) or lead not in request["plan"]
             or len(request["plan"]) < min_plan or not request["plan"].keys() <= {"codex", *ROLES}):
+        raise _denied("bad_task_draft")
+    if "projectId" in request and (not isinstance(request["projectId"], str) or not SCOPED_ID.fullmatch(request["projectId"])):
         raise _denied("bad_task_draft")
     task_kind = request.get("taskKind", "standard")
     if task_kind not in ("standard", "bakeoff"):
@@ -191,12 +281,18 @@ def propose(service, deployment, request, session):
                            for p in ep_list)):
                 raise _denied("bad_task_draft")
             clean_ep[ep_role] = list(dict.fromkeys(ep_list))
-    worker_roles_in_plan = [r for r in ROLES if r in request["plan"]]
-    if codex_headless and "codex" in clean_ep:
-        worker_roles_in_plan.append("codex")
+    if lead == "antigravity" and lead in clean_ep:
+        raise _denied("bad_task_draft")
     if task_kind == "bakeoff":
+        from .lead_router import derive_bakeoff_authors
+
+        worker_roles_in_plan = derive_bakeoff_authors(request["plan"], lead_role=lead, exclusive_paths=clean_ep)
+        # Older Codex-led drafts can assign their controller an isolated worker slot.
+        if lead == "codex" and "codex" in clean_ep:
+            worker_roles_in_plan.append("codex")
         bakeoff_path_re = re.compile(r"^docs/proposals/bakeoff-([0-9a-f]{8})-([a-z0-9_-]+)\.md$")
-        if len(worker_roles_in_plan) < 2 or set(clean_ep) != set(worker_roles_in_plan):
+        required_workers = set(request["plan"]) - {lead, "codex"}
+        if len(worker_roles_in_plan) < 2 or set(clean_ep) != set(worker_roles_in_plan) or not required_workers <= set(clean_ep):
             raise _denied("bad_task_draft")
         round_hashes: set[str] = set()
         for ep_role in worker_roles_in_plan:
@@ -221,22 +317,32 @@ def propose(service, deployment, request, session):
         item: dict[str, Any] = {
             "participant": role,
             "task_role": _text(request["plan"][role], 1200),
-            "write_scope": "scope:merge" if role == "codex" else "scope:branch",
+            "write_scope": "scope:merge" if role == lead else (
+                "scope:readonly" if (role == "codex" or "blueprintDigest" in request) and role not in clean_ep
+                else "scope:branch"),
         }
         if role in clean_ep:
             item["exclusive_paths"] = clean_ep[role]
         plan_inputs.append(item)
     plan = service.normalize_plan(plan_inputs)
-    service._require_six_host_plan(plan, allow_subset=True, allow_codex_solo=codex_headless)
+    service._require_six_host_plan(plan, allow_subset=True, allow_codex_solo=codex_headless, lead_role=lead)
     role, generation = service._read_live_control_state()
-    binding = service.binding("codex") or {}
-    if role != "codex" or service._controller_binding_problem("codex")[0]:
+    binding = service.binding(lead) or {}
+    if role != lead or service._controller_binding_problem(lead)[0]:
         raise _denied("controller_binding_required")
     summary: dict[str, Any] = {"title": title, "scope": scope, "plan": plan}
+    if "modelOverrides" in request:
+        overrides = request["modelOverrides"]
+        if not isinstance(overrides, dict) or not overrides.keys() <= request["plan"].keys():
+            raise _denied("bad_model_override")
+        summary["modelOverrides"] = overrides
+    summary.update({key: request[key] for key in ("projectId", "leadRole") if key in request})
+    summary.update(_blueprint_fields(request, {p["participant"]: p["task_role"] for p in plan}, clean_ep))
     if task_kind == "bakeoff":
         summary["taskKind"] = "bakeoff"
     now = time.time()
-    args_sha = digest(summary)
+    request_args = {key: value for key, value in request.items() if key != "op"}
+    args_sha = digest(request_args if upgraded else summary)
     request_id = request["request_id"].lower()
     card = {"requestId": request_id, "taskId": request_id, "tool": "start_task",
             "host": "Team up", "sessionDigest": digest(["desktop", session]), "attempt": 0,
@@ -245,29 +351,53 @@ def propose(service, deployment, request, session):
             "argsSha": args_sha, "expiresAt": now + DRAFT_SECONDS, "artifacts": [], "draft": summary}
     if base_commit:
         card["baseCommit"] = base_commit
+    if upgraded:
+        card["requestArgs"] = request_args
     with service.store.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         ensure_tables(conn)
+        _require_blueprint_revision(conn, summary, session, request_id)
         card["approvalPolicy"] = approval_policy(conn)
         # The board automatically adds Codex as the summarizer of a multi-role
         # draft. A worker needs its own explicit path there (or a solo plan).
         if codex_headless and card["approvalPolicy"] != "strict" and (len(plan) == 1 or "codex" in clean_ep):
             card["codexWorker"] = True
         card["displayedDigest"] = digest(card)
-        previous = conn.execute("SELECT args_sha,desktop_session,expires_at,state,task_id "
+        previous = conn.execute("SELECT args_sha,desktop_session,expires_at,state,task_id,card_json "
                                 "FROM shared_task_drafts WHERE request_id=?", (card["requestId"],)).fetchone()
         if previous:
             if previous[0] != args_sha or previous[1] != session:
                 raise _denied("task_draft_changed")
-            return _reply(conn, card["requestId"], previous[2:])
+            old = _verified_card(previous[5], previous[0])
+            if (old["bindingGeneration"], old["controlGeneration"]) != (card["bindingGeneration"], generation):
+                raise _denied("stale")
+            return _reply(conn, card["requestId"], previous[2:5])
         if not card.get("codexWorker") and (len(plan) == 1 or "codex" in clean_ep):
             raise _denied("bad_task_draft")
+        workers = execution_roles(plan, include_codex=bool(card.get("codexWorker")), lead_role=lead)
+        if not workers:
+            raise _denied("bad_task_draft")
+        if summary.get("modelOverrides"):
+            from .model_probe import ROLE_CLI_FLAGS, validate_model_override
+            from .headless_coordinator import registered_models
+
+            for target, model in summary["modelOverrides"].items():
+                if (card["approvalPolicy"] == "strict" or target not in workers or not ROLE_CLI_FLAGS.get(target)
+                        or target not in getattr(service, "_headless_runner_roles", ())):
+                    raise _denied("bad_model_override")
+                try:
+                    validate_model_override(model, allowed_models=registered_models(service, target))
+                except ValueError:
+                    raise _denied("bad_model_override") from None
         count = conn.execute("SELECT count(*) FROM shared_task_drafts WHERE state='pending' AND expires_at>?",
                              (now,)).fetchone()[0]
         if count >= 8:
             raise _denied("approval_queue_full")
         conn.execute("INSERT INTO shared_task_drafts VALUES (?,?,?,?,?,'pending',NULL)",
                      (card["requestId"], args_sha, canonical(card), session, card["expiresAt"]))
+        if "blueprintDigest" in summary:
+            conn.execute("UPDATE shared_blueprint_revisions SET request_id=? WHERE desktop_session=? "
+                         "AND project_id=? AND blueprint_id=?", (request_id, *_blueprint_key(summary, session)))
         conn.execute("COMMIT")
     return {"ok": True, "requestId": card["requestId"], "state": "pending"}
 
@@ -285,6 +415,11 @@ def draft_status(service, request, session):
             raise _denied("task_draft_not_found")
         result = _reply(conn, ref, row)
         if result["state"] == "committed" and row[2]:
+            card = approved_card(conn, row[2])
+            if not card:
+                raise _denied("task_preauthorization_required")
+            workers = execution_roles(card["draft"]["plan"], lead_role=card["draft"].get("leadRole", "codex"),
+                                      include_codex=card.get("codexWorker") is True)
             task = conn.execute("SELECT status FROM tasks WHERE task_id=?", (row[2],)).fetchone()
             if task and task[0] == "accepted":
                 result["taskAccepted"] = True
@@ -295,7 +430,7 @@ def draft_status(service, request, session):
                     "SELECT b.role,a.worktree_json FROM branches b LEFT JOIN attempts a ON a.task_id=b.task_id "
                     "AND a.role=b.role AND a.attempt_no=b.current_attempt "
                     "WHERE b.task_id=? AND b.handback_state='final' ORDER BY b.role", (row[2],)
-                ) if role in ROLES or (role == "codex" and json.loads(meta or "{}").get("execution_origin") == "headless_cli")
+                ) if role in workers and (role != "codex" or json.loads(meta or "{}").get("execution_origin") == "headless_cli")
             ]
             if returned:
                 result["returnedRoles"] = returned
@@ -313,10 +448,34 @@ def _verified_card(raw, args_sha):
         card = json.loads(raw)
         frozen_digest = card["displayedDigest"]
         if (frozen_digest != digest({key: value for key, value in card.items() if key != "displayedDigest"})
-                or args_sha != card["argsSha"] or args_sha != digest(card["draft"])):
+                or args_sha != card["argsSha"] or args_sha != digest(card.get("requestArgs", card["draft"]))):
             raise ValueError("approval card drift")
     except (KeyError, TypeError, ValueError):
         raise _denied("task_draft_changed") from None
+    return card
+
+
+def approved_card(conn, task_id):
+    if not _has_table(conn, "task_preauthorizations"):
+        if _has_table(conn, "shared_task_drafts") and conn.execute(
+                "SELECT 1 FROM shared_task_drafts WHERE task_id=? AND state='committed'", (task_id,)).fetchone():
+            raise _denied("task_preauthorization_required")
+        return None
+    # Older installations can be inspected read-only before their first migration.
+    pinned = "p.displayed_digest" if any(c[1] == "displayed_digest" for c in conn.execute(
+        "PRAGMA table_info(task_preauthorizations)")) else "''"
+    row = conn.execute(f"SELECT d.card_json,d.args_sha,d.state,p.revoked,{pinned} FROM task_preauthorizations p "
+                       "LEFT JOIN shared_task_drafts d ON d.request_id=p.request_id AND d.task_id=p.task_id "
+                       "WHERE p.task_id=?", (task_id,)).fetchone()
+    if not row:
+        if conn.execute("SELECT 1 FROM shared_task_drafts WHERE task_id=? AND state='committed'", (task_id,)).fetchone():
+            raise _denied("task_preauthorization_required")
+        return None
+    if row[2] != "committed" or row[3] != 0:
+        raise _denied("task_preauthorization_required")
+    card = _verified_card(row[0], row[1])
+    if (row[4] or "requestArgs" in card) and row[4] != card["displayedDigest"]:
+        raise _denied("task_draft_changed")
     return card
 
 
@@ -325,12 +484,13 @@ def _approval_pins(service, deployment, card, sid):
     if service._active_operation_grant is not None or service._shared_setup_active:
         raise _denied("task_queue_busy")
     role, generation = service._read_live_control_state()
-    binding = service.binding("codex") or {}
+    lead = card["draft"].get("leadRole", "codex")
+    binding = service.binding(lead) or {}
     root = service.acceptor_trust_root() or {}
     root_expiry = parse_timestamp(str(root.get("valid_until") or ""))
-    if (role != "codex" or generation != card["controlGeneration"]
+    if (role != lead or generation != card["controlGeneration"]
             or sid != deployment["approval_client_sid"]
-            or service._controller_binding_problem("codex")[0]
+            or service._controller_binding_problem(lead)[0]
             or str(binding.get("generation")) != card["bindingGeneration"]
             or card["deploymentId"] != deployment["deployment_id"]
             or card["ledgerId"] != deployment["ledger_instance_id"]
@@ -389,6 +549,8 @@ def decide(service, deployment, request, caller):
                 raise _denied()
             conn.execute("COMMIT")
             return {"ok": True, "requestId": request_id, "state": "rejected"}
+        _require_blueprint_revision(conn, card["draft"], caller.session_id, request_id)
+        _require_controller_generation(conn, card)
         plan_digest, environment_digest = _approval_pins(service, deployment, card, caller.user_sid)
         if start_will_queue(service, conn):
             if conn.execute("UPDATE shared_task_drafts SET state='queued' WHERE request_id=? "
@@ -412,11 +574,14 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
 
     queued = queued_environment is not None
     issuer = deployment["trusted_issuers"]["shared-setup"]
-    grant = sign_operation_grant(secret=issuer["key_material"], issuer_id="shared-setup", role="codex",
+    lead = card["draft"].get("leadRole", "codex")
+    grant = sign_operation_grant(secret=issuer["key_material"], issuer_id="shared-setup", role=lead,
                                  action="create_task", ledger_id=card["ledgerId"], deployment_id=card["deploymentId"],
                                  control_generation=card["controlGeneration"], binding_generation=card["bindingGeneration"])
 
     def commit_start(conn):
+        _require_blueprint_revision(conn, card["draft"], session, request_id)
+        _require_controller_generation(conn, card)
         # Store.record already applied task and branch rows in this transaction.
         task = conn.execute("SELECT task_id,source FROM tasks "
                             "WHERE status NOT IN ('accepted','cancelled')").fetchall()
@@ -441,13 +606,16 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
             raise _denied()
         if queued:
             conn.execute("DELETE FROM shared_task_queue WHERE request_id=?", (request_id,))
-        conn.execute("UPDATE plan_confirmations SET confirmed=1,confirmed_by='codex',confirmed_at=? "
-                     "WHERE task_id=?", (utcnow(), task_id))
-        conn.execute("INSERT INTO task_preauthorizations VALUES (?,?,?,?,?,?,?,?,?,?,1,0)",
+        conn.execute("UPDATE plan_confirmations SET confirmed=1,confirmed_by=?,confirmed_at=? "
+                     "WHERE task_id=?", (lead, utcnow(), task_id))
+        conn.execute("INSERT INTO task_preauthorizations (task_id,request_id,deployment_id,ledger_id,plan_version,"
+                     "plan_digest,control_generation,approved_by_sid,roles_json,tools_json,max_attempts_per_role,"
+                     "revoked,displayed_digest) VALUES (?,?,?,?,?,?,?,?,?,?,1,0,?)",
                      (task_id, request_id, card["deploymentId"], card["ledgerId"], plan[0], plan[1],
                       card["controlGeneration"], sid,
-                      canonical(execution_roles(card["draft"]["plan"], include_codex=card.get("codexWorker") is True)),
-                      canonical(TOOLS)))
+                      canonical(execution_roles(card["draft"]["plan"], include_codex=card.get("codexWorker") is True,
+                                                lead_role=lead)),
+                      canonical(TOOLS), card["displayedDigest"]))
 
     service._shared_setup_active = True
     service.set_operation_grant(grant)
@@ -457,7 +625,7 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
                 title=card["draft"]["title"],
                 scope=card["draft"]["scope"],
                 plan=card["draft"]["plan"],
-                actor="codex",
+                actor=lead,
                 require_plan_confirm=True,
             )
     finally:
@@ -473,7 +641,7 @@ def _promote(service, deployment, session):
             return
         row = conn.execute(
             "SELECT q.request_id,q.approved_by_sid,q.displayed_digest,q.plan_digest,q.environment_digest,"
-            "d.card_json,d.args_sha,d.state,d.task_id FROM shared_task_queue q "
+            "d.card_json,d.args_sha,d.state,d.task_id,d.desktop_session FROM shared_task_queue q "
             "LEFT JOIN shared_task_drafts d ON d.request_id=q.request_id ORDER BY q.seq LIMIT 1").fetchone()
         if row is None:
             if conn.execute("SELECT 1 FROM shared_task_drafts WHERE state='queued' LIMIT 1").fetchone():
@@ -488,9 +656,11 @@ def _promote(service, deployment, session):
     if card["requestId"] != request_id or card["displayedDigest"] != displayed_digest:
         raise _denied("task_queue_invalid")
     try:
-        match = _approval_pins(service, deployment, card, sid) == (plan_digest, environment_digest)
+        with service.store.connect() as conn:
+            _require_blueprint_revision(conn, card["draft"], session, request_id)
+        match = row[9] == session and _approval_pins(service, deployment, card, sid) == (plan_digest, environment_digest)
     except DomainError as exc:
-        if exc.code != "task_start_scope_denied":
+        if exc.code not in ("task_start_scope_denied", "blueprint_revision_conflict", "stale"):
             raise
         match = False
     if not match:
@@ -506,10 +676,19 @@ def _promote(service, deployment, session):
                   queued_environment=environment_digest)
 
 
+def _require_controller_generation(conn, card):
+    lead = card["draft"].get("leadRole", "codex")
+    controller = conn.execute("SELECT control_role,generation FROM control_state WHERE id=1").fetchone()
+    binding = conn.execute("SELECT generation,revoked_at FROM bindings WHERE role=?", (lead,)).fetchone()
+    if (not controller or tuple(controller) != (lead, card["controlGeneration"])
+            or not binding or binding[1] or str(binding[0]) != card["bindingGeneration"]):
+        raise _denied("stale")
+
+
 def _require_approved_plan(conn, service, deployment, task_id):
     task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
     approved = conn.execute(
-        "SELECT p.plan_digest,p.control_generation,c.plan_digest,d.state,p.roles_json,d.card_json FROM task_preauthorizations p "
+        "SELECT p.plan_digest,p.control_generation,c.plan_digest,d.state,p.roles_json FROM task_preauthorizations p "
         "JOIN plan_confirmations c ON c.task_id=p.task_id AND c.plan_version=p.plan_version "
         "JOIN shared_task_drafts d ON d.request_id=p.request_id AND d.task_id=p.task_id "
         "WHERE p.task_id=? AND p.deployment_id=? AND p.ledger_id=? AND p.approved_by_sid=? "
@@ -517,7 +696,6 @@ def _require_approved_plan(conn, service, deployment, task_id):
         (task_id, deployment["deployment_id"], deployment["ledger_instance_id"], deployment["approval_client_sid"],
          canonical(TOOLS)),
     ).fetchone()
-    controller = conn.execute("SELECT control_role,generation FROM control_state WHERE id=1").fetchone()
     root = conn.execute("SELECT generation,issuer_id,revoked_at,valid_until FROM acceptor_trust_root "
                         "WHERE id=1 AND deployment_id=? AND ledger_instance_id=?",
                         (deployment["deployment_id"], deployment["ledger_instance_id"])).fetchone()
@@ -525,21 +703,24 @@ def _require_approved_plan(conn, service, deployment, task_id):
     if (not task or task["source"] != "real" or task["cancel_state"] not in ("", "none")
             or task["status"] in ("cancelled", "paused")
             or not approved or approved[0] != approved[2] or approved[0] != service._task_plan_digest(dict(task))
-            or approved[3] != "committed" or not controller or tuple(controller) != ("codex", approved[1])
+            or approved[3] != "committed"
             or not root or tuple(root[:3]) != (1, "codex-independent", "")
             or (root[3] and (not root_expiry or root_expiry <= datetime.now(timezone.utc)))):
         raise _denied("task_preauthorization_required")
     codex_headless = "codex" in getattr(service, "_headless_runner_roles", ())
     plan = service.normalize_plan(json.loads(task["plan_json"]))
-    service._require_six_host_plan(plan, allow_subset=True, allow_codex_solo=codex_headless)
-    card = json.loads(approved[5])
+    card = approved_card(conn, task_id)
+    _require_controller_generation(conn, card)
+    if approved[1] != card["controlGeneration"]:
+        raise _denied("task_preauthorization_required")
+    lead = card["draft"].get("leadRole", "codex")
+    service._require_six_host_plan(plan, allow_subset=True, allow_codex_solo=codex_headless, lead_role=lead)
     codex_worker = card.get("codexWorker") is True
     if codex_worker and not codex_headless:
         raise _denied("task_preauthorization_required")
-    roles = execution_roles(plan, include_codex=codex_worker)
+    roles = execution_roles(plan, include_codex=codex_worker, lead_role=lead)
     policy = card.get("approvalPolicy", "default")
-    if (approved[4] != canonical(roles) or policy not in APPROVAL_POLICIES
-            or card.pop("displayedDigest", "") != digest(card)):
+    if approved[4] != canonical(roles) or policy not in APPROVAL_POLICIES:
         raise _denied("task_preauthorization_required")
     return roles, policy
 
@@ -650,8 +831,11 @@ def advance(service, deployment):
                 task_id = current[0][0]
                 try:
                     roles, policy = _require_approved_plan(conn, service, deployment, task_id)
+                    draft = approved_card(conn, task_id)["draft"]
                 except DomainError:
                     return
+                lead = draft.get("leadRole", "codex")
+                participants = {entry["participant"] for entry in draft["plan"]}
                 blocked = blocked_step(conn, task_id)
                 if blocked:
                     step_id, action, state = blocked
@@ -690,25 +874,20 @@ def advance(service, deployment):
                 if blocked_step(conn, task_id):
                     return
         branches = {branch["role"]: branch for branch in service.store.rows("branches", task_id=task_id)}
-        if set(branches) != {"codex", *roles} or any(service.branch_pause_reason(branch) for branch in branches.values()):
+        if set(branches) != participants or any(service.branch_pause_reason(branch) for branch in branches.values()):
             return
 
         def note_wake_problem(role, code):
             if branches[role].get("blocker") != code:
                 service._record("native.wake_waiting",
                                 rows={"branches": service._branch_put(task_id, role, blocker=code)},
-                                task_id=task_id, role=role, actor="codex", consume_proof=False)
+                                task_id=task_id, role=role, actor=lead, consume_proof=False)
 
-        worker_roles = [r for r in roles if r != "codex"]
-        for role in dict.fromkeys(("codex", *worker_roles)):
+        worker_roles = [r for r in roles if r != lead]
+        for role in (lead, *worker_roles):
             branch = branches[role]
             payload = {"roles": [role]}
-            codex_headless_mode = (
-                role == "codex"
-                and "codex" in roles
-                and policy != "strict"
-            )
-            if role != "codex" or codex_headless_mode:
+            if role in roles:
                 binding = service.binding(role) or {}
                 if int(branch["current_attempt"] or 0) == 0 and role in getattr(service, "_headless_runner_roles", ()):
                     if policy != "strict" and (
@@ -754,7 +933,7 @@ def advance(service, deployment):
                 with service.store.connect() as conn:
                     if blocked_step(conn, task_id):
                         return
-        for role in (*worker_roles, "codex"):
+        for role in (*worker_roles, lead):
             branch = branches[role]
             if branch["review_state"] == "accepted":
                 continue
@@ -764,12 +943,12 @@ def advance(service, deployment):
             attempt = service.attempt(task_id, role, 1)
             attempt_meta = json.loads(attempt.get("worktree_json") or "{}") if attempt else {}
             is_codex_headless = role == "codex" and attempt_meta.get("execution_origin") == "headless_cli"
-            if role == "codex" and not is_codex_headless and not receipt:
+            if role == lead and not is_codex_headless and not receipt:
                 step("codex_handback", role, {"attempt_no": 1})
                 return
             if not receipt or branch["handback_state"] != "final":
                 return
-            if role != "codex" or is_codex_headless:
+            if role != lead or is_codex_headless:
                 binding = service.binding(role)
                 if not attempt or not binding:
                     return

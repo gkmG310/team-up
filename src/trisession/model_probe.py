@@ -197,7 +197,7 @@ def _read_db_providers(cc_dir: Path) -> tuple[dict[str, list[dict[str, Any]]], b
         by_role[role].append({
             "id": str(pid),
             "name": str(name or pid),
-            "isCurrent": bool(is_current),
+            "isCurrent": is_current == 1,
             "defaultModel": default_model,
             "models": candidates,
         })
@@ -217,7 +217,7 @@ def _probe_codex(home: Path, db_provs: list[dict[str, Any]], db_err: bool) -> di
             candidates.append(default_model)
         candidates.extend(_extract_model_ids(data.get("models")))
 
-    if db_provs:
+    if db_provs and data is None and not err:
         sources.append("cc_switch_db")
         active = next((p for p in db_provs if p["isCurrent"]), db_provs[0])
         if default_model is None:
@@ -253,16 +253,22 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
         default_model = _valid_model_id(data.get("model") or data.get("default_model"))
         if default_model:
             candidates.append(default_model)
-        providers = data.get("provider")
-        if isinstance(providers, Mapping):
-            for prov_id, prov_cfg in providers.items():
-                if not isinstance(prov_cfg, Mapping):
-                    continue
-                prefix = str(prov_id).strip()
-                candidates.extend(_extract_model_ids(prov_cfg.get("models"), prefix=prefix))
-        candidates.extend(_extract_model_ids(data.get("models")))
+        # OpenCode accepts provider-qualified CLI IDs. Only the configured active
+        # provider can supply overrides for this run.
+        prefix = default_model.partition("/")[0] if default_model and "/" in default_model else None
+        enabled = data.get("enabled_providers")
+        disabled = data.get("disabled_providers", [])
+        if (not prefix or not isinstance(disabled, list) or prefix in disabled
+                or (enabled is not None and (not isinstance(enabled, list) or prefix not in enabled))):
+            candidates, default_model = [], None
+        else:
+            providers = data.get("provider")
+            active_settings = providers.get(prefix) if isinstance(providers, Mapping) else None
+            if isinstance(active_settings, Mapping):
+                candidates.extend(model for model in _extract_model_ids(active_settings.get("models"), prefix=prefix)
+                                  if model.startswith(prefix + "/"))
 
-    if db_provs:
+    if db_provs and data is None and not err:
         sources.append("cc_switch_db")
         active = next((p for p in db_provs if p["isCurrent"]), db_provs[0])
         if default_model is None:
@@ -303,9 +309,17 @@ def _probe_kimicode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
         default_model = _valid_model_id(data.get("default_model") or data.get("model"))
         if default_model:
             candidates.append(default_model)
-        candidates.extend(_extract_model_ids(data.get("models")))
+        models = data.get("models")
+        if isinstance(models, Mapping):
+            selected = models.get(default_model)
+            provider = selected.get("provider") if isinstance(selected, Mapping) else None
+            if provider:
+                candidates.extend(alias for alias, info in models.items() if isinstance(info, Mapping)
+                                  and info.get("provider") == provider and _valid_model_id(alias))
+        else:
+            candidates.extend(_extract_model_ids(models))
 
-    if db_provs:
+    if db_provs and data is None and not err:
         sources.append("cc_switch_db")
         active = next((p for p in db_provs if p["isCurrent"]), db_provs[0])
         if default_model is None:
@@ -371,6 +385,9 @@ def probe_host_models(
         else (home / ".cc-switch" if home_dir is not None else cc_switch_engine.default_cc_switch_dir())
     )
     db_provs, db_err = _read_db_providers(cc_dir)
+    for role, providers in db_provs.items():
+        active = [provider for provider in providers if provider["isCurrent"]]
+        db_provs[role] = active if len(active) == 1 else []
     roles: dict[str, dict[str, Any]] = {
         "codex": _probe_codex(home, db_provs.get("codex", []), db_err),
         "opencode": _probe_opencode(home, db_provs.get("opencode", []), db_err),

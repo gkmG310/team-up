@@ -1,13 +1,15 @@
 """Test the same-desktop authorization split and mouse-only decision binding."""
 from dataclasses import replace
+import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from threading import RLock
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_approval import HOST_SID
 from trisession.admin_auth import AdminTokenContext, BUILTIN_ADMINS_SID
@@ -23,6 +25,175 @@ HIGH = replace(MEDIUM, elevated=True, is_admin=True, integrity_level="High",
 
 
 class HighApprovalTests(unittest.TestCase):
+    def teamup_fixture(self):
+        from test_shared_task_start import SharedTaskStartTests
+
+        fixture = SharedTaskStartTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.deployment["attempt_worktree"] = {"pilot_base": "a" * 40}
+        return fixture
+
+    def test_blueprint_card_revision_and_cross_order_replay(self):
+        from trisession.core import digest
+        from trisession.lead_router import compute_blueprint_digest
+        from scripts.approval_window import submit_task_draft
+
+        fx = self.teamup_fixture()
+        active = fx.decide(fx._submit_draft("a"))["taskId"]
+        draft = dict(fx.draft, request_id="start-" + "b" * 32, projectId="project-a", blueprintId="bp-a",
+                     revision=1, expectedRevision=1, leadRole="codex", baseCommit="a" * 40,
+                     plan={"codex": "汇总", "dsh": "实现"}, exclusivePaths={"dsh": ["proof.md"]},
+                     modelOverrides={}, workflow={"strategyId": "dual", "complexityTier": "L0",
+                     "maxReviewRounds": 2, "gates": dict(gate1=True, gate2=False, gate3=True, gate4=True)})
+        draft["blueprintDigest"] = compute_blueprint_digest({**draft, **draft["workflow"]})
+        fx.draft = draft
+        register = {key: draft[key] for key in ("projectId", "blueprintId", "revision", "blueprintDigest")}
+        register.update(op="register_blueprint_revision", expectedRevision=0)
+        send = fx.service.handle_coordinator_pipe_request
+        self.assertEqual(fx.propose()["code"], "blueprint_revision_conflict")
+        self.assertTrue(send(register, fx.medium)["ok"])
+        self.assertTrue(send(register, fx.medium)["ok"])
+        callback = lambda op, **kw: send(dict(kw, op=op), fx.medium)
+        wire = {key: value for key, value in draft.items() if key != "op"}
+        self.assertEqual(submit_task_draft(callback, json.dumps(wire).encode())["state"], "pending")
+        card = fx.card()
+        self.assertEqual(card["argsSha"], digest(wire))
+        self.assertEqual(card["displayedDigest"], digest({k: v for k, v in card.items() if k != "displayedDigest"}))
+        self.assertEqual(len({card["argsSha"], card["displayedDigest"], draft["blueprintDigest"]}), 3)
+        self.assertEqual(send(dict(draft, request_id="start-" + "d" * 32), fx.medium)["code"], "blueprint_revision_conflict")
+        self.assertEqual(send(dict(draft, plan={"codex": "汇总", "dsh": "其他权限"}), fx.medium)["code"], "blueprint_revision_conflict")
+        self.assertEqual(fx.decide(card)["state"], "queued")
+        next_draft = dict(draft, revision=2, expectedRevision=2)
+        next_sha = compute_blueprint_digest({**next_draft, **next_draft["workflow"]})
+        next_reg = dict(register, revision=2, expectedRevision=1, blueprintDigest=next_sha)
+        self.assertTrue(send(next_reg, fx.medium)["ok"])
+        self.assertEqual(fx.decide(card)["state"], "stale")
+        self.assertEqual(send(register, fx.medium)["code"], "blueprint_revision_conflict")
+        self.assertEqual(fx.propose()["code"], "blueprint_revision_conflict")
+        with fx.service.store.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM shared_task_queue").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT task_id FROM tasks").fetchone()[0], active)
+
+    def test_antigravity_summary_skips_codex_reader_and_rechecks_generations(self):
+        from trisession import shared_task_start as start
+
+        fx = self.teamup_fixture()
+        service = fx.service
+        fx.draft.update(leadRole="antigravity", plan={"codex": "只读审查", "antigravity": "汇总", "dsh": "执行"})
+        self.assertEqual(fx.propose()["code"], "controller_binding_required")
+        issuer = fx.deployment["trusted_issuers"]["shared-setup"]
+        issuer["allowed_roles"].append("antigravity")
+        issuer["fingerprint_sha256"] = hashlib.sha256(issuer["key_material"].encode()).hexdigest()
+        with service.store.connect() as conn:
+            conn.execute("INSERT INTO bindings(role,generation,transport,verified,revoked_at,harness,host,session_id) "
+                         "VALUES ('antigravity','8','mcp-claim','1','','antigravity','agy','session-a')")
+        switched = service.handle_coordinator_pipe_request(
+            {"op": "approval_switch_controller", "expected_role": "codex", "expected_generation": 1,
+             "new_role": "antigravity"}, fx.high)
+        self.assertEqual(switched.get("generation"), 2, switched)
+        self.assertTrue(fx.propose()["ok"])
+        card = fx.card()
+        scopes = {row["participant"]: row["write_scope"] for row in card["draft"]["plan"]}
+        self.assertEqual(scopes, {"antigravity": "scope:merge", "codex": "scope:readonly", "dsh": "scope:branch"})
+        decision = fx.decide(card)
+        self.assertEqual(decision.get("state"), "committed", decision)
+        task = decision["taskId"]
+        with service.store.connect() as conn:
+            roles, _ = start._require_approved_plan(conn, service, fx.deployment, task)
+            self.assertEqual(roles, ("dsh",))
+            self.assertEqual(start.approved_card(conn, task)["bindingGeneration"], "8")
+            with self.assertRaises(DomainError):
+                start.require_policy(conn, service, task, "codex", "trisession_claim_task", 1)
+        with patch.object(service, "_execute_shared_pilot_step", return_value={"ok": True}) as step:
+            start.advance(service, fx.deployment)
+            self.assertEqual(step.call_args.args[0]["payload"]["roles"], ["antigravity"])
+        with service.store.connect() as conn:
+            conn.execute("UPDATE bindings SET generation='9' WHERE role='antigravity'")
+            with self.assertRaises(DomainError):
+                start._require_approved_plan(conn, service, fx.deployment, task)
+            conn.execute("UPDATE bindings SET generation='8' WHERE role='antigravity'")
+            conn.execute("UPDATE control_state SET control_role='codex',generation=3 WHERE id=1")
+            conn.execute("UPDATE control_state SET control_role='antigravity',generation=4 WHERE id=1")
+            with self.assertRaises(DomainError):
+                start._require_approved_plan(conn, service, fx.deployment, task)
+        self.assertEqual(fx.propose()["code"], "stale")
+
+    def test_invalid_lead_and_hard_gate_rejected(self):
+        from trisession import shared_task_start as start
+
+        fx = self.teamup_fixture()
+        for bad in ("", "unknown", None, True, []):
+            with self.subTest(bad=bad):
+                fx.draft["leadRole"] = bad
+                self.assertEqual(fx.propose()["code"], "bad_task_draft")
+        for gate in ("gate1", "gate4"):
+            gates = dict.fromkeys(("gate1", "gate2", "gate3", "gate4"), True)
+            gates[gate] = False
+            bp = dict(projectId="p", blueprintId="b", blueprintDigest="a" * 64, revision=1, expectedRevision=1,
+                      baseCommit="a" * 40, workflow=dict(strategyId="dual", complexityTier="L1", maxReviewRounds=2, gates=gates))
+            with self.assertRaisesRegex(DomainError, "草案"):
+                start._blueprint_fields(bp, {}, {})
+
+    def test_previous_controller_generation_cannot_promote_or_reapprove(self):
+        from trisession import shared_task_start as start
+        from trisession.core import digest
+
+        fx = self.teamup_fixture()
+        service = fx.service
+        active = fx.decide(fx._submit_draft("a"))["taskId"]
+        queued = fx._submit_draft("b")
+        pending = fx._submit_draft("c")
+        self.assertEqual(queued["argsSha"], digest(queued["draft"]))
+        self.assertNotIn("requestArgs", queued)
+        self.assertEqual(fx.decide(queued)["state"], "queued")
+        with service.store.connect() as conn:
+            conn.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
+            conn.execute("UPDATE control_state SET control_role='antigravity',generation=2 WHERE id=1")
+            conn.execute("UPDATE control_state SET control_role='codex',generation=3 WHERE id=1")
+        self.assertEqual(fx.propose()["code"], "stale")
+        self.assertEqual(fx.decide(pending)["code"], "stale")
+        start.advance(service, fx.deployment)
+        self.assertEqual(fx._draft_status(queued)["state"], "stale")
+        self.assertEqual(len(service.store.rows("tasks")), 1)
+
+    def test_model_overrides_require_fresh_runner_catalog_and_worker_scope(self):
+        from trisession import headless_coordinator
+        from trisession.shared_task_start import set_approval_policy
+
+        fx = self.teamup_fixture()
+        fx.draft.update(leadRole="codex", plan={"codex": "汇总", "dsh": "执行"})
+        fx.service._headless_runner_roles = ("codex", "dsh")
+        with patch.object(headless_coordinator, "registered_models", return_value={"p/model"}):
+            for target, model in (("dsh", "-m"), ("dsh", "other/model"), ("codex", "p/model")):
+                fx.draft["modelOverrides"] = {target: model}
+                self.assertEqual(fx.propose()["code"], "bad_model_override")
+            fx.draft["modelOverrides"] = {"dsh": "p/model"}
+            with fx.service.store.connect() as conn:
+                set_approval_policy(conn, "strict")
+            self.assertEqual(fx.propose()["code"], "bad_model_override")
+            with fx.service.store.connect() as conn:
+                set_approval_policy(conn, "auto")
+            self.assertTrue(fx.propose()["ok"])
+            card = fx.card()
+            self.assertEqual(card["draft"]["modelOverrides"], {"dsh": "p/model"})
+            committed = fx.decide(card)
+            self.assertEqual(committed["state"], "committed")
+            from trisession.shared_task_start import approved_card
+            from trisession.core import digest
+
+            # Rehashing modified display material cannot replace the High-approved digest.
+            with fx.service.store.connect() as conn:
+                card["draft"]["modelOverrides"] = {"dsh": "other/model"}
+                card["displayedDigest"] = digest({k: v for k, v in card.items() if k != "displayedDigest"})
+                conn.execute("UPDATE shared_task_drafts SET card_json=? WHERE task_id=?",
+                             (json.dumps(card), committed["taskId"]))
+                with self.assertRaises(DomainError):
+                    approved_card(conn, committed["taskId"])
+                conn.execute("DELETE FROM task_preauthorizations WHERE task_id=?", (committed["taskId"],))
+                with self.assertRaises(DomainError):
+                    approved_card(conn, committed["taskId"])
+
     @unittest.skipUnless(os.name == "nt", "requires Windows console detachment")
     def test_detached_approval_polls_after_optional_switch_initialization_fails(self):
         # A child can detach its real Windows console without affecting the test runner.

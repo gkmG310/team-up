@@ -299,6 +299,8 @@
   let liveProvidersByRole = null;
   let pendingProviderSwitches = [];
   let pendingExternalDrafts = [];
+  let pendingProject = "";
+  let pendingRequestSeq = 0;
   let modelsCatalog = null;
   let ccSwitchAvailable = false;
   let quotaSourceLabel = "";
@@ -315,8 +317,8 @@
   let currentLeadRole = (() => {
     try {
       const saved = window.localStorage.getItem("teamup_v4_lead_role");
-      return saved === "codex" ? "codex" : "antigravity";
-    } catch { return "antigravity"; }
+      return saved === "antigravity" ? "antigravity" : "codex";
+    } catch { return "codex"; }
   })();
 
   let eventSource = null;
@@ -921,6 +923,7 @@
           reply: text,
           source: meta.source || "rules_fallback",
           controllerUsed: meta.controllerUsed || "rules",
+          leadRole: meta.leadRole || meta.bakeoffDraft?.leadRole || "codex",
           mode: meta.mode || "discuss",
           title: meta.title || "",
           discussionId: evDiscId,
@@ -1751,6 +1754,7 @@
   }
 
   function renderSidebarTree() {
+    if (pendingProject !== activeProjectId) void loadPendingDrafts();
     if (!projectTree) return;
     const nodes = [];
     for (const proj of projects) {
@@ -2274,10 +2278,18 @@
   }
 
   async function loadPendingDrafts() {
-    const res = await apiJson("/api/drafts/pending");
-    if (!res.ok || !res.data || !Array.isArray(res.data.drafts)) return;
-    if (res.data.serverEpoch) syncServerEpoch(res.data.serverEpoch);
-    pendingExternalDrafts = res.data.drafts;
+    const project = activeProjectId;
+    const seq = ++pendingRequestSeq;
+    if (pendingProject !== project) showPendingDrafts([]);
+    pendingProject = project;
+    const res = await apiJson("/api/drafts/pending?project_id=" + encodeURIComponent(project));
+    if (activeProjectId !== project || seq !== pendingRequestSeq) return;
+    if (res.ok && res.data?.serverEpoch) syncServerEpoch(res.data.serverEpoch);
+    showPendingDrafts(res.ok && Array.isArray(res.data?.drafts) ? res.data.drafts : []);
+  }
+
+  function showPendingDrafts(items) {
+    pendingExternalDrafts = items;
     const count = pendingExternalDrafts.length;
     if (sidebarDraftsPill) sidebarDraftsPill.textContent = String(count);
     if (sidebarPendingWrap) sidebarPendingWrap.hidden = count === 0;
@@ -2355,6 +2367,10 @@
         task.draft.plan = { ...(nextBp.plan || task.draft.plan) };
         task.draft.exclusivePaths = { ...(nextBp.exclusivePaths || {}) };
         task.draft.leadRole = nextBp.leadRole;
+        task.draft.projectId = nextBp.projectId;
+        task.draft.baseCommit = nextBp.baseCommit;
+        task.draft.blueprintId = nextBp.blueprintId;
+        task.draft.revision = task.draft.expectedRevision = nextBp.revision;
         task.draft.blueprintDigest = nextBp.blueprintDigest;
         task.draft.modelOverrides = { ...(nextBp.modelOverrides || {}) };
         task.draft.workflow = {
@@ -2520,7 +2536,8 @@
       const roleCat = modelsCatalog?.[roleId];
       const avail = Array.isArray(roleCat?.availableModels) ? roleCat.availableModels : [];
       const curOverride = bp.modelOverrides?.[roleId] || "";
-      if (avail.length && roleCat?.supportsCliOverride !== false) {
+      if (avail.length && roleCat?.supportsCliOverride && bp.exclusivePaths?.[roleId]?.length
+          && approvalTier !== "strict") {
         const sel = node("select", "", "quota-select");
         sel.setAttribute("aria-label", `${humanRoleName(roleId)} 模型档位`);
         const defOpt = node("option", `跟随默认（${modelTierText(roleId, "")}）`);
@@ -2680,7 +2697,7 @@
       } else if (activeView === "task") {
         renderActiveWorkspace();
       }
-      showToast(`已将总负责切换为 ${humanRoleName(currentLeadRole)}`, "ok");
+      showToast(`草案总负责已选 ${humanRoleName(currentLeadRole)}。主控切换须在人工确认窗完成。`, "ok");
     });
   }
 
@@ -3660,7 +3677,8 @@
         );
         body.append(head, node("p", ev.reply || "", "chat-text lead-discuss-reply"));
 
-        const selectableRoles = ["dsh", "kimicode", "opencode", "kimiwork", "antigravity"];
+        const lead = ev.leadRole || ev.bakeoffDraft?.leadRole || "codex";
+        const selectableRoles = ["dsh", "kimicode", "opencode", "kimiwork", "antigravity", "codex"].filter(r => r !== lead);
         const selected = (Array.isArray(ev.selectedRoles) ? ev.selectedRoles : [])
           .filter((r) => selectableRoles.includes(r));
         ev.selectedRoles = selected;
@@ -5250,7 +5268,8 @@
       for (const roleId of Object.keys(draftObj.exclusivePaths).sort()) {
         const rawPaths = draftObj.exclusivePaths[roleId];
         if (Array.isArray(rawPaths) && rawPaths.length) {
-          excl[roleId] = rawPaths.map((p) => String(p)).sort();
+          const paths = rawPaths.map((p) => String(p));
+          excl[roleId] = draftObj.blueprintId ? paths : paths.sort();
         }
       }
       if (Object.keys(excl).length) snap.exclusivePaths = excl;
@@ -5261,6 +5280,9 @@
     if (typeof draftObj.blueprintDigest === "string" && draftObj.blueprintDigest.trim()) {
       snap.blueprintDigest = draftObj.blueprintDigest.trim().toLowerCase();
     }
+    for (const field of ["baseCommit", "projectId", "blueprintId", "revision", "expectedRevision"]) {
+      if (draftObj[field] !== undefined) snap[field] = draftObj[field];
+    }
     if (draftObj.modelOverrides && typeof draftObj.modelOverrides === "object" && !Array.isArray(draftObj.modelOverrides)) {
       const mo = {};
       for (const roleId of Object.keys(draftObj.modelOverrides).sort()) {
@@ -5268,7 +5290,7 @@
           mo[roleId] = draftObj.modelOverrides[roleId].trim();
         }
       }
-      if (Object.keys(mo).length) snap.modelOverrides = mo;
+      if (draftObj.blueprintId || Object.keys(mo).length) snap.modelOverrides = mo;
     }
     if (draftObj.workflow && typeof draftObj.workflow === "object" && !Array.isArray(draftObj.workflow)) {
       snap.workflow = draftObj.workflow;
@@ -5387,7 +5409,8 @@
   }
 
   function buildBakeoffDraftForRoles(ev, selectedRoles) {
-    const rolesList = [...new Set((selectedRoles || []).filter((r) => typeof r === "string" && r && r !== "codex"))].sort();
+    const lead = ev?.bakeoffDraft?.leadRole || ev?.leadRole || "codex";
+    const rolesList = [...new Set((selectedRoles || []).filter((r) => typeof r === "string" && r && r !== lead))].sort();
     const baseTitle = cleanText(ev?.title, "多端独立比稿").replace(/^比稿[:：]\s*/, "");
     const title = ("比稿：" + baseTitle).slice(0, 60);
     const basePlan = ev?.bakeoffDraft?.plan && typeof ev.bakeoffDraft.plan === "object" ? ev.bakeoffDraft.plan : {};
@@ -5409,14 +5432,14 @@
         plan[rId] = `独立完成「${title}」方案并写入 ${proposalPath}（涵盖目标、设计、权衡、风险与验证步骤），严禁修改其他成员的比稿文件。`;
       }
     }
-    plan.codex = "主控汇总各端独立比稿产出、对比权衡并提交人审";
+    plan[lead] = "主控汇总各端独立比稿产出、对比权衡并提交人审";
     const origScope = cleanText(ev?.bakeoffDraft?.scope, "").trim();
     const rolesChanged = !(rolesList.length === (ev?.bakeoffDraft?.participants || []).length
       && rolesList.every((r) => (ev?.bakeoffDraft?.participants || []).includes(r)));
     const scope = origScope
       ? (rolesChanged ? `${origScope}（已调整参与端：${rolesList.join(", ")}）`.slice(0, 2400) : origScope)
       : `多端独立比稿（参与端：${rolesList.join(", ")}；方案隔离互不覆盖）`;
-    return { title, scope, plan, taskKind: "bakeoff", exclusivePaths };
+    return { title, scope, plan, taskKind: "bakeoff", exclusivePaths, ...(lead !== "codex" ? { leadRole: lead } : {}) };
   }
 
   function buildDispatchDraftForRoles(ev, selectedRoles) {
@@ -5429,10 +5452,13 @@
         ? basePlan[rId].trim()
         : `完成「${baseTitle}」中属于 ${humanRoleName(rId)} 的分工项`;
     }
+    const lead = ev?.leadRole || "codex";
+    if (lead === "antigravity") partial[lead] = "主控汇总各端交回并提交人审";
     return {
       title: baseTitle.slice(0, 60),
       scope: cleanText(ev?.dispatchDraft?.scope, ev?.reply || baseTitle).slice(0, 2400),
-      plan: autoRoutePlan(ev?.reply || baseTitle, partial),
+      plan: lead === "codex" ? autoRoutePlan(ev?.reply || baseTitle, partial) : partial,
+      ...(lead !== "codex" ? { leadRole: lead } : {}),
     };
   }
 
@@ -5688,6 +5714,7 @@
         body: {
           messages: context,
           mode,
+          lead_role: currentLeadRole,
           project_id: sentProjectId,
           task_ref: sentTaskRef || undefined,
           discussion_id: sentTask.discussionId,
@@ -5720,13 +5747,14 @@
         if (sentTask.title === "新任务" && disc.title) sentTask.title = disc.title;
         if (!alreadyRendered) {
           const suggested = Array.isArray(disc.suggestedRoles)
-            ? disc.suggestedRoles.filter((r) => typeof r === "string" && r && r !== "codex")
+            ? disc.suggestedRoles.filter((r) => typeof r === "string" && r && r !== disc.leadRole)
             : [];
           sentTask.events.push({
             kind: "lead-discuss",
             reply: disc.reply,
             source: disc.source || "rules_fallback",
             controllerUsed: disc.controllerUsed || "rules",
+            leadRole: disc.bakeoffDraft?.leadRole || disc.leadRole || "codex",
             mode: disc.mode || mode,
             title: disc.title || "",
             discussionId: appliedDiscState.discussionId || sentTask.discussionId || "",
@@ -5855,6 +5883,11 @@
         plan: { ...bp.plan },
         exclusivePaths: { ...(bp.exclusivePaths || {}) },
         leadRole: bp.leadRole || currentLeadRole,
+        projectId: bp.projectId,
+        baseCommit: bp.baseCommit,
+        blueprintId: bp.blueprintId,
+        revision: bp.revision,
+        expectedRevision: bp.revision,
         blueprintDigest: bp.blueprintDigest,
         modelOverrides: { ...(bp.modelOverrides || {}) },
         workflow: {
@@ -5871,6 +5904,13 @@
       plannerHeadline = `${humanRoleName(bp.leadRole || currentLeadRole)} 已生成行动方案`;
     }
 
+    if (!composed && bpRes.status !== 404 && bpRes.status !== 501) {
+      suggesting = false;
+      draftControls();
+      sentDraftTask.statusNote = "蓝图未能登记，草案尚未提交。请检查连接后重试。";
+      if (isCurrentlyViewing(sentDraftProjectId, sentDraftTaskId, "")) status.textContent = sentDraftTask.statusNote;
+      return;
+    }
     if (!composed) {
       const leadRes = await apiJson("/api/lead/plan", {
         method: "POST",
@@ -6100,21 +6140,30 @@
         postHeaders["X-TeamUp-Discussion-Scope"] = lockScope;
       }
       const wirePlan = { ...(frozenDraft.plan || {}) };
-      if (!wirePlan.codex) {
+      if (!frozenDraft.blueprintId && !frozenDraft.leadRole && !wirePlan.codex) {
         wirePlan.codex = "统筹复核、集成验证与独立终验";
       }
-      // Project wire payload to legacy Part 1 schema until Part 2 shared_task_start unlocks 2.0 blueprint fields.
       const wireDraft = {
         title: frozenDraft.title,
         scope: frozenDraft.scope,
         plan: wirePlan,
       };
       if (frozenDraft.baseCommit) wireDraft.baseCommit = frozenDraft.baseCommit;
+      if (frozenDraft.leadRole) wireDraft.leadRole = frozenDraft.leadRole;
+      if (frozenDraft.projectId || sentProjectId && sentProjectId !== "proj-default") {
+        wireDraft.projectId = frozenDraft.projectId || sentProjectId;
+      }
       if (frozenDraft.taskKind) wireDraft.taskKind = frozenDraft.taskKind;
       if (frozenDraft.exclusivePaths) {
         const ep = { ...frozenDraft.exclusivePaths };
-        if (wireDraft.taskKind !== "bakeoff") delete ep.codex;
+        if (!frozenDraft.blueprintId && !frozenDraft.leadRole && wireDraft.taskKind !== "bakeoff") delete ep.codex;
         if (Object.keys(ep).length) wireDraft.exclusivePaths = ep;
+      }
+      if (frozenDraft.blueprintId) {
+        for (const field of ["projectId", "blueprintId", "revision", "expectedRevision", "blueprintDigest",
+                             "leadRole", "modelOverrides", "workflow"]) {
+          wireDraft[field] = frozenDraft[field];
+        }
       }
       const response = await fetch("/api/drafts/propose", {
         method: "POST", headers: postHeaders,
@@ -6123,7 +6172,10 @@
       });
       const value = await response.json();
       if (!response.ok || value.ok !== true) {
-        if (task) task.statusNote = "暂时没能加入队列，请稍后重试。";
+        if (task) task.statusNote = value.code === "controller_binding_required"
+          ? "请在人工确认窗切换到草案所选主控。"
+          : value.code === "blueprint_revision_conflict" ? "蓝图已有更新，请重新核对后提交。"
+          : "暂时没能加入队列，请稍后重试。";
         if (viewingAtReturn()) status.textContent = task?.statusNote || "";
       } else {
         report(requestId, value);

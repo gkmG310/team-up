@@ -1271,7 +1271,10 @@ class Service:
                             and ctx.get('action') == expected_act and ctx.get('task_id') == str(task_id or '')
                             and hmac.compare_digest(str(grant.get('args_sha256') or ''), str(ctx.get('args_sha256') or ''))
                             and re.fullmatch(r'[a-f0-9]{64}', str(ctx.get('args_sha256') or '')) is not None)
-            if not setup_allowed and not step_allowed:
+            switch_allowed = (self._production_mode and expected_act == 'switch_controller'
+                              and isinstance(ctx, dict) and ctx.get('action') == expected_act
+                              and ctx.get('args_sha256') == grant.get('args_sha256'))
+            if not setup_allowed and not step_allowed and not switch_allowed:
                 raise DomainError("shared_setup_scope_denied", "初始化签发者仅可执行当前受控步骤",
                                   exit_code=EXIT_BLOCKED)
         eff_task_id = str(task_id or "").strip()
@@ -1791,9 +1794,14 @@ class Service:
         "approval_request": {"category": "approval", "enabled": True, "auth": "pilot_endpoint", "task_scoped": True},
         "approval_status": {"category": "approval", "enabled": True, "auth": "pilot_endpoint", "task_scoped": True},
         "approval_pending": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
+        "approval_switch_controller": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
         "approval_set_policy": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
         "propose_task": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "task_draft_status": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
+        "pending_drafts_summary": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
+        "task_conclusions_summary": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
+        "blueprint_context": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
+        "register_blueprint_revision": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "rebind_session": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
         "approval_decide": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
         "shared_pilot_step": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": True},
@@ -2378,24 +2386,38 @@ class Service:
                     hashlib.sha256(secret.encode()).hexdigest() != issuer.get('fingerprint_sha256')):
                 raise DomainError('approval_unavailable', '共享签发配置无效', exit_code=EXIT_BLOCKED)
             live_role, generation = self._read_live_control_state()
-            if live_role != 'codex' or self._shared_setup_active or self._active_operation_grant is not None:
+            if live_role not in self.ALLOWED_CONTROLLERS or self._shared_setup_active or self._active_operation_grant is not None:
                 raise DomainError('shared_setup_scope_denied', '实时绑定核验无法进入受控作用域', exit_code=EXIT_BLOCKED)
-            grant = sign_operation_grant(secret=secret, issuer_id='shared-setup', role='codex', action='bind',
+            grant = sign_operation_grant(secret=secret, issuer_id='shared-setup', role=live_role, action='bind',
                                          ledger_id=deployment['ledger_instance_id'], deployment_id=deployment['deployment_id'],
                                          control_generation=generation,
-                                         binding_generation=str((self.binding('codex') or {}).get('generation') or '0'))
+                                         binding_generation=str((self.binding(live_role) or {}).get('generation') or '0'))
             evidence = {'method': method, 'checked_at': utcnow(), 'host_version': binding['host_version'],
                         'host': binding['host'], 'session_id': binding['session_id'],
                         'verificationStage': 'scoped_callback', 'hostCompletion': 'not_verified'}
             self._shared_setup_active = True
             self.set_operation_grant(grant)
             try:
-                result = self.bind(role=role, harness=binding['harness'], host=binding['host'],
-                    session_id=binding['session_id'], title=binding.get('title') or '', account=binding['account'],
-                    workspace=binding['workspace'], host_version=binding['host_version'], transport=binding['transport'],
-                    evidence=evidence, verified=True, evidence_path=binding.get('evidence_path') or '',
-                    capabilities=json.loads(binding.get('capabilities_json') or '[]'),
-                    manifest_hash=binding.get('manifest_hash') or '', valid_until=binding.get('valid_until') or '', actor='codex')
+                if codex_worker and live_role != 'codex':
+                    # A worker heartbeat proves availability of the enrolled self binding.
+                    # Keep identity, lifecycle, generation and independent signer material frozen.
+                    refreshed = dict(binding, verified='1', verified_at=evidence['checked_at'],
+                                     evidence_json=canonical(evidence))
+                    def same_enrolled_binding(conn):
+                        row = conn.execute("SELECT * FROM bindings WHERE role='codex'").fetchone()
+                        if not row or dict(row) != binding:
+                            raise DomainError('mcp_binding_stale', 'Codex 绑定已变化', exit_code=EXIT_BLOCKED)
+                        self._assert_binding_active_in_tx(conn, 'codex', str(binding['generation']))
+                    self._record('binding.updated', rows={'bindings': refreshed}, role='codex', actor=live_role,
+                                 check_controller=True, extra_tx=same_enrolled_binding)
+                    result = {'binding': refreshed}
+                else:
+                    result = self.bind(role=role, harness=binding['harness'], host=binding['host'],
+                        session_id=binding['session_id'], title=binding.get('title') or '', account=binding['account'],
+                        workspace=binding['workspace'], host_version=binding['host_version'], transport=binding['transport'],
+                        evidence=evidence, verified=True, evidence_path=binding.get('evidence_path') or '',
+                        capabilities=json.loads(binding.get('capabilities_json') or '[]'),
+                        manifest_hash=binding.get('manifest_hash') or '', valid_until=binding.get('valid_until') or '', actor=live_role)
             finally:
                 self.set_operation_grant(None)
                 self._shared_setup_active = False
@@ -2413,24 +2435,37 @@ class Service:
             raise DomainError('summary_root_unverified', '隔离汇总目录未通过保护校验', exit_code=EXIT_BLOCKED)
         return directory
 
+    def _committed_lead(self, task_id: str) -> str:
+        from .shared_task_start import approved_card
+
+        if self._production_mode and task_id:
+            with self.store.connect() as conn:
+                card = approved_card(conn, task_id)
+                if card:
+                    return card['draft'].get('leadRole', 'codex')
+        return 'codex'
+
     def _shared_codex_handback(self, task_id: str, attempt_no: int, step_id: str,
                                deployment: dict[str, Any]) -> dict[str, Any]:
         """Aggregate the selected executors' reviewed handbacks."""
         if (not re.fullmatch(r'T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}', task_id)
                 or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}', step_id)):
             raise DomainError('bad_handback', '汇总任务或步骤标识无效', exit_code=EXIT_USAGE)
-        own = self.branch(task_id, 'codex')
-        own_attempt = self.attempt(task_id, 'codex', attempt_no)
-        binding = self.binding(own.get('session_key') or 'codex') or {}
+        lead = self._committed_lead(task_id)
+        own = self.branch(task_id, lead)
+        own_attempt = self.attempt(task_id, lead, attempt_no)
+        binding = self.binding(own.get('session_key') or lead) or {}
         if (int(own.get('current_attempt') or 0) != attempt_no or own_attempt.get('state') not in ('delivered', 'claimed')
-                or binding.get('transport') != 'self' or not self._same_attempt_target(own_attempt, binding)):
-            raise DomainError('stale_attempt', 'Codex 当前尝试或绑定不可交回', exit_code=EXIT_BLOCKED)
+                or self._controller_binding_problem(lead)[0] or not self._same_attempt_target(own_attempt, binding)):
+            raise DomainError('stale_attempt', '主控当前尝试或绑定不可交回', exit_code=EXIT_BLOCKED)
         parts = []
         participants = set(self.participants(task_id))
-        for role in ('dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity'):
-            if role not in participants:
+        for role in ('dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity', 'codex'):
+            if role == lead or role not in participants:
                 continue
             branch = self.branch(task_id, role)
+            if branch.get('write_scope') == 'scope:readonly':
+                continue
             if (branch.get('status'), branch.get('review_state'), branch.get('handback_state')) != ('reviewed', 'accepted', 'final'):
                 raise DomainError('branches_not_accepted', '所选执行端尚未完成评审', exit_code=EXIT_BLOCKED)
             number = int(branch.get('current_attempt') or 0)
@@ -2452,7 +2487,7 @@ class Service:
             parts.append({'role': role, 'attempt': number, 'handback': hb['receipt_id'],
                           'review': review['receipt_id'], 'commit': meta['commit'],
                           'artifact_sha256': artifacts[0]['sha256']})
-        body = canonical({'task_id': task_id, 'origin': 'coordinator_aggregate_not_codex_session',
+        body = canonical({'task_id': task_id, 'origin': f'coordinator_aggregate_not_{lead}_session',
                           'branches': parts}).encode('utf-8')
         directory = self._shared_codex_summary_root(deployment)
         self._assert_frozen_workspace_identity(own_attempt, str(directory))
@@ -2463,7 +2498,7 @@ class Service:
             out.flush()
             os.fsync(out.fileno())
         checksum = hashlib.sha256(body).hexdigest()
-        return self.handback(task_id=task_id, role='codex', attempt_no=attempt_no, handback_state='final',
+        return self.handback(task_id=task_id, role=lead, attempt_no=attempt_no, handback_state='final',
                              summary='协调器汇总已评审交回：' + ', '.join(part['role'] for part in parts), run_no=1,
                              assertions=[{'name': 'selected_handbacks_reviewed', 'passed': True}],
                              evidence=[{'name': 'coordinator_summary', 'path': str(path), 'sha256': checksum}],
@@ -2517,7 +2552,7 @@ class Service:
         elif action == 'dispatch':
             roles = payload.get('roles')
             valid = isinstance(roles, list) and len(roles) == 1 and isinstance(roles[0], str)
-            if valid and roles[0] == 'codex' and not ('codex' in getattr(self, '_headless_runner_roles', ()) and 'isolated_retry' in payload):
+            if valid and roles[0] in self.ALLOWED_CONTROLLERS and 'isolated_retry' not in payload:
                 valid = set(payload) == {'roles'}
             elif valid:
                 spec = payload.get('isolated_retry')
@@ -2547,6 +2582,7 @@ class Service:
         if not valid:
             return {'ok': False, 'code': 'approval_bad_request'}
         with self.store.lock(), self.op_lock:
+            lead = self._committed_lead(task_id) if isinstance(task_id, str) else 'codex'
             tasks = self.store.rows('tasks')
             if self._production_mode:
                 tasks = [task for task in tasks if task['status'] not in ('accepted', 'cancelled')]
@@ -2554,7 +2590,7 @@ class Service:
                 if len(tasks) != 1 or tasks[0].get('source') != 'real':
                     return {'ok': False, 'code': 'shared_task_mismatch'}
                 self._require_six_host_plan(
-                    self.plan(tasks[0]['task_id']),
+                    self.plan(tasks[0]['task_id']), lead_role=self._committed_lead(tasks[0]['task_id']),
                     allow_subset=self._production_mode,
                     allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
                 )
@@ -2563,7 +2599,7 @@ class Service:
                 if len(tasks) != 1 or tasks[0].get('task_id') != task_id or tasks[0].get('source') != 'real':
                     return {'ok': False, 'code': 'shared_task_mismatch'}
                 self._require_six_host_plan(
-                    self.plan(task_id),
+                    self.plan(task_id), lead_role=lead,
                     allow_subset=self._production_mode,
                     allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
                 )
@@ -2608,15 +2644,18 @@ class Service:
                     probe = getattr(adapter, 'probe_live_health', None)
                     if not callable(probe) or probe(self.binding('dsh') or {}):
                         return {'ok': False, 'code': 'mcp_binding_unverified'}
-            if (self._production_mode and 'codex' in getattr(self, '_headless_runner_roles', ())
-                    and (action == 'codex_handback' or (action == 'dispatch' and payload['roles'] == ['codex']))):
+            summary_dispatch = action == 'dispatch' and 'isolated_retry' not in payload
+            if summary_dispatch and payload['roles'] != [lead]:
+                return {'ok': False, 'code': 'task_preauthorization_required'}
+            if (self._production_mode and (lead != 'codex' or 'codex' in getattr(self, '_headless_runner_roles', ()))
+                    and action in ('dispatch', 'codex_handback')):
                 from .shared_task_start import _require_approved_plan
                 with self.store.connect() as conn:
                     approved_roles, _ = _require_approved_plan(conn, self, deployment, task_id)
-                worker_dispatch = action == 'dispatch' and payload.get('isolated_retry', {}).get('manual_wake') is True
-                if ('codex' in approved_roles) != worker_dispatch:
+                target_role = payload['roles'][0] if action == 'dispatch' else lead
+                if (target_role in approved_roles) != (action == 'dispatch' and not summary_dispatch):
                     return {'ok': False, 'code': 'task_preauthorization_required'}
-            if action == 'dispatch' and (payload['roles'][0] != 'codex' or 'isolated_retry' in payload):
+            if action == 'dispatch' and not summary_dispatch:
                 from .attempt_worktree import _git
                 target = self.binding(payload['roles'][0]) or {}
                 verified_at = parse_timestamp(str(target.get('verified_at') or ''))
@@ -2644,7 +2683,7 @@ class Service:
                     if not idle:
                         return {'ok': False, 'code': 'worktree_session_busy'}
             role, generation = self._read_live_control_state()
-            if role != 'codex' or self._controller_binding_problem(role)[0]:
+            if (task_id and role != lead) or role not in self.ALLOWED_CONTROLLERS or self._controller_binding_problem(role)[0]:
                 return {'ok': False, 'code': 'controller_binding_required'}
             issuer = (deployment.get('trusted_issuers') or {}).get('shared-setup') or {}
             secret = issuer.get('key_material')
@@ -2724,9 +2763,9 @@ class Service:
                 return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
             if action == 'verify_delivery':
                 role_target = payload['role']
-                binding_generation = str((self.binding('codex') or {}).get('generation') or '0')
+                binding_generation = str((self.binding(lead) or {}).get('generation') or '0')
                 grant = sign_operation_grant(
-                    secret=secret, issuer_id='shared-setup', role='codex', action='verify_delivery',
+                    secret=secret, issuer_id='shared-setup', role=lead, action='verify_delivery',
                     ledger_id=deployment['ledger_instance_id'],
                     deployment_id=deployment['deployment_id'], control_generation=generation,
                     binding_generation=binding_generation, task_id=task_id,
@@ -2790,7 +2829,7 @@ class Service:
                         'verify_delivery', {'task_id': task_id, 'role': role_target}, grant,
                     )
                     with self._with_proof_consumer(finish_verify_in_tx, state_guard=check_state_cb):
-                        result = self.verify_delivery(task_id=task_id, role=role_target, actor='codex')
+                        result = self.verify_delivery(task_id=task_id, role=role_target, actor=lead)
                 except (DomainError, sqlite3.Error) as exc:
                     err_code = exc.code if isinstance(exc, DomainError) else 'verify_tx_failed'
                     note = {'ok': False, 'taskId': task_id, 'action': action, 'role': role_target, 'code': err_code}
@@ -2818,8 +2857,8 @@ class Service:
                                     credential_sha=payload['credential_sha'], _shared_preflight=action == 'register_opencode',
                                     _after_insert=finish_registration)
                 return {'ok': True, 'state': 'committed', 'stepId': step_id, 'result': safe}
-            binding_generation = str((self.binding('codex') or {}).get('generation') or '0')
-            grant = sign_operation_grant(secret=secret, issuer_id='shared-setup', role='codex', action=action,
+            binding_generation = str((self.binding(lead) or {}).get('generation') or '0')
+            grant = sign_operation_grant(secret=secret, issuer_id='shared-setup', role=lead, action=action,
                                          ledger_id=deployment['ledger_instance_id'],
                                          deployment_id=deployment['deployment_id'], control_generation=generation,
                                          binding_generation=binding_generation, task_id=task_id,
@@ -2834,13 +2873,13 @@ class Service:
             self.set_operation_grant(grant)
             safe = {'ok': True, 'taskId': task_id, 'action': action}
             if action == 'codex_handback':
-                safe.update(origin='coordinator_aggregate_not_codex_session', attempt=payload['attempt_no'])
+                safe.update(origin=f'coordinator_aggregate_not_{lead}_session', attempt=payload['attempt_no'])
 
             def finish_in_business_transaction(conn):
                 outcome, detail = 'committed', safe
                 if action in ('review', 'codex_handback'):
                     event = conn.execute('SELECT type FROM events WHERE task_id=? AND role=? ORDER BY seq DESC LIMIT 1',
-                                         (task_id, payload['role'] if action == 'review' else 'codex')).fetchone()
+                                         (task_id, payload['role'] if action == 'review' else lead)).fetchone()
                     expected_events = (('review.recorded', 'review.artifact_drift') if action == 'review'
                                        else ('handback.received', 'handback.needs_verification'))
                     if not event or event[0] not in expected_events:
@@ -2850,8 +2889,8 @@ class Service:
                 steps.finish(conn, step_id=step_id, fingerprint=record['argsSha256'], state=outcome, result=detail)
 
             try:
-                if action == 'dispatch' and payload['roles'] == ['codex'] and 'isolated_retry' not in payload:
-                    self._shared_pilot_step_context['codex_summary_root'] = str(self._shared_codex_summary_root(deployment))
+                if summary_dispatch:
+                    self._shared_pilot_step_context['summary_root'] = str(self._shared_codex_summary_root(deployment))
                 if action in ('confirm_plan', 'review', 'codex_handback'):
                     if self._pending_proof_consumer is not None:
                         raise PermissionError('another operation proof is active')
@@ -2860,9 +2899,9 @@ class Service:
                         if action == 'codex_handback':
                             result = self._shared_codex_handback(task_id, payload['attempt_no'], step_id, deployment)
                         else:
-                            result = getattr(self, action)(task_id=task_id, actor='codex', **payload)
+                            result = getattr(self, action)(task_id=task_id, actor=lead, **payload)
                 else:
-                    result = getattr(self, action)(task_id=task_id, actor='codex', **payload)
+                    result = getattr(self, action)(task_id=task_id, actor=lead, **payload)
             except (DomainError, OSError, ValueError, sqlite3.Error) as exc:
                 if action not in ('dispatch', 'codex_handback'):
                     raise
@@ -2877,7 +2916,7 @@ class Service:
                                            (step_id,)).fetchone()
                     if current and current[0] == 'unknown':
                         steps.note_unknown(conn, step_id=step_id, fingerprint=record['argsSha256'],
-                                           result={'ok': False, 'role': payload['roles'][0] if action == 'dispatch' else 'codex',
+                                           result={'ok': False, 'role': payload['roles'][0] if action == 'dispatch' else lead,
                                                    'phase': 'unknown', 'code': code})
                     conn.execute('COMMIT')
                 raise
@@ -2933,6 +2972,122 @@ class Service:
         self._desktop_anchor = None
         return None
 
+    def _pending_drafts_summary(self, req: dict[str, Any], session: int) -> dict[str, Any]:
+        from . import project_store, shared_task_start
+        from .readable_diff import redact_secrets_only
+
+        project = req.get("project_id")
+        if project is None:
+            project = project_store.DEFAULT_PROJECT_ID
+        if (set(req) - {"op", "project_id"} or not isinstance(project, str)
+                or not project_store._PROJECT_ID_RE.fullmatch(project)):
+            raise DomainError("bad_task_draft", "无效项目")
+        with self.store.connect() as conn:
+            if not shared_task_start._has_table(conn, "shared_task_drafts"):
+                return {"ok": True, "drafts": []}
+            rows = conn.execute(
+                "SELECT card_json,args_sha FROM shared_task_drafts WHERE desktop_session=? "
+                "AND state='pending' AND expires_at>? AND "
+                "coalesce(json_extract(card_json,'$.draft.projectId'), 'proj-default')=? "
+                "ORDER BY expires_at,request_id LIMIT 8", (session, time.time(), project),
+            ).fetchall()
+        drafts = []
+        for raw, args_sha in rows:
+            card = shared_task_start._verified_card(raw, args_sha)
+            draft = card["draft"]
+            plan = draft["plan"]
+            drafts.append({
+                "requestId": card["requestId"], "projectId": project, "expiresAt": card["expiresAt"],
+                "title": redact_secrets_only(draft["title"])[:160],
+                "scope": redact_secrets_only(draft["scope"])[:600],
+                "leadRole": draft.get("leadRole", "codex"),
+                "planSummary": {p["participant"]: redact_secrets_only(p["task_role"])[:200] for p in plan},
+                "exclusivePaths": {p["participant"]: [redact_secrets_only(path) for path in p["exclusive_paths"]]
+                                   for p in plan if p.get("exclusive_paths")},
+                "modelOverrides": {role: redact_secrets_only(model) for role, model in
+                                   draft.get("modelOverrides", {}).items()},
+                "blueprintDigest": draft.get("blueprintDigest", ""), "sourceOrigin": "desktop",
+            })
+        return {"ok": True, "drafts": drafts}
+
+    def _task_conclusions_summary(self, req: dict[str, Any], session: int, deployment: dict) -> dict[str, Any]:
+        from . import headless_coordinator, project_store, shared_task_start
+        from .readable_diff import redact_secrets_only
+        from .snapshot import _public_ref, SHARED_ROLE_NAMES
+
+        project, ref, since = req.get("project_id"), req.get("task_ref"), req.get("since_seq")
+        if (set(req) != {"op", "project_id", "task_ref", "since_seq"}
+                or not isinstance(project, str) or not project_store._PROJECT_ID_RE.fullmatch(project)
+                or not isinstance(ref, str) or not re.fullmatch(r"TASK-[0-9A-F]{8}", ref)
+                or type(since) is not int or not 0 <= since <= 9_999_999_999):
+            raise DomainError("bad_conclusions_request", "无效结论查询")
+        with self.store.connect() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            if not shared_task_start._has_table(conn, "shared_task_drafts"):
+                raise DomainError("conclusions_not_found", "该项目下没有可读取的任务")
+            conn.create_function("task_public_ref", 1, lambda key: _public_ref("TASK", key))
+            tasks = conn.execute(
+                "SELECT task_id,card_json,args_sha FROM shared_task_drafts WHERE state='committed' "
+                "AND desktop_session=? AND coalesce(json_extract(card_json,'$.draft.projectId'),?)=? "
+                "AND task_public_ref(task_id)=? LIMIT 2",
+                (session, project_store.DEFAULT_PROJECT_ID, project, ref),
+            ).fetchall()
+            if len(tasks) != 1:
+                raise DomainError("conclusions_not_found", "该项目下没有可读取的任务")
+            task_id, raw_card, args_sha = tasks[0]
+            card = shared_task_start._verified_card(raw_card, args_sha)
+            if (card["draft"].get("projectId", project_store.DEFAULT_PROJECT_ID) != project
+                    or card["deploymentId"] != deployment["deployment_id"]
+                    or card["ledgerId"] != deployment["ledger_instance_id"]):
+                raise DomainError("conclusions_not_found", "任务项目已变化")
+            rows = conn.execute(
+                "SELECT e.seq,e.payload FROM events e "
+                "JOIN receipts r ON r.receipt_id=json_extract(e.payload,'$.receipts.receipt_id') "
+                "AND r.task_id=e.task_id AND r.role=e.role AND r.kind='handback' AND r.state='accepted' "
+                "JOIN branches b ON b.task_id=r.task_id AND b.role=r.role AND b.current_attempt=r.attempt_no "
+                "WHERE e.task_id=? AND e.type='handback.received' AND b.handback_state='final' AND e.seq>? "
+                "ORDER BY e.seq LIMIT 8", (task_id, since),
+            ).fetchall()
+        conclusions = []
+        for seq, payload in rows:
+            event = json.loads(payload)
+            receipt, attempt = event["receipts"], event["attempts"]
+            role = receipt["role"]
+            if (role not in SHARED_ROLE_NAMES or attempt["state"] != "handed_back"
+                    or (task_id, role, receipt["attempt_no"]) != (
+                        attempt["task_id"], attempt["role"], attempt["attempt_no"])):
+                continue
+            item = {"receiptId": _public_ref("RCP", receipt["receipt_id"]), "seq": seq, "role": role,
+                    "summary": redact_secrets_only(receipt["detail"])[:800], "ts": receipt["created_at"]}
+            files = []
+            if headless_coordinator._is_headless(attempt):
+                headless_coordinator.require_completed(attempt)
+                lease = headless_coordinator._lease(attempt)
+                model = lease["result"].get("actualModel")
+                requested = card["draft"].get("modelOverrides", {}).get(role)
+                if model:
+                    item["actualModel"] = model
+                if requested and requested == lease.get("requestedModel") and redact_secrets_only(requested) == requested:
+                    item["requestedModel"] = requested
+                files = lease.get("changedPaths", [])
+            else:
+                root = Path(attempt["target_workspace"])
+                for artifact in json.loads(receipt["artifacts_json"] or "[]")[:20]:
+                    path = Path(artifact.get("path") or "")
+                    if root.is_absolute() and path.is_relative_to(root):
+                        files.append(path.relative_to(root).as_posix())
+            item["files"] = [redact_secrets_only(path)[:256] for path in files[:20]
+                             if isinstance(path, str) and not Path(path).anchor and ".." not in Path(path).parts]
+            checks = json.loads(receipt["assertions_json"] or "[]")
+            if checks:
+                item["checkPassed"] = all(chk.get("passed") is True for chk in checks)
+                item["checkText"] = redact_secrets_only("、".join(str(chk.get("name") or "") for chk in checks[:4]))[:240]
+            receipts = json.loads(receipt["refs"] or "{}")
+            item["citations"] = [_public_ref("MSG", msg) for msg in receipts.get("messageIds", [])[:8]]
+            conclusions.append(item)
+        return {"ok": True, "conclusions": conclusions}
+
     def _handle_approval(self, op: str, req: dict[str, Any], caller: Any) -> dict[str, Any]:
         from .admin_auth import AdminTokenContext
         from .approval import denied, register_connection, require_approver, require_medium_dsh
@@ -2948,6 +3103,15 @@ class Service:
                     raise denied("approval_unavailable", "本机尚未启用该审批试点")
                 starts_enabled = shared_task_start.enabled(self, deployment)
                 production = getattr(self, "_production_mode", False)
+                if op == "approval_switch_controller":
+                    require_approver(caller, self._approval_sid, self._current_desktop_session(),
+                                     desktop_mode=self._approval_desktop_mode)
+                    if (not starts_enabled or set(req) != {"op", "expected_role", "expected_generation", "new_role"}
+                            or req["expected_role"] not in self.ALLOWED_CONTROLLERS
+                            or req["new_role"] not in self.ALLOWED_CONTROLLERS or req["new_role"] == req["expected_role"]
+                            or type(req["expected_generation"]) is not int):
+                        raise denied("approval_bad_request", "主控切换请求无效")
+                    return self._switch_shared_controller(req, deployment)
                 if op == "approval_set_policy":
                     if not starts_enabled or set(req) != {"op", "policy"} or not isinstance(req["policy"], str):
                         raise denied("approval_bad_request", "生产审批策略请求无效")
@@ -2958,11 +3122,24 @@ class Service:
                         shared_task_start.set_approval_policy(conn, req["policy"])
                         conn.execute("COMMIT")
                     return {"ok": True, "approvalPolicy": req["policy"]}
-                if op in ("propose_task", "task_draft_status"):
+                if op in ("propose_task", "task_draft_status", "pending_drafts_summary", "task_conclusions_summary",
+                          "blueprint_context", "register_blueprint_revision"):
                     if not starts_enabled:
                         raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
                     session = self._current_desktop_session()
                     require_medium_dsh(caller, self._medium_dsh_sid, session, no_ui_access=True)
+                    if op == "pending_drafts_summary":
+                        return self._pending_drafts_summary(req, session)
+                    if op == "task_conclusions_summary":
+                        return self._task_conclusions_summary(req, session, deployment)
+                    if op == "blueprint_context":
+                        base = (deployment.get("attempt_worktree") or {}).get("pilot_base", "")
+                        if (set(req) != {"op"} or not isinstance(base, str)
+                                or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base)):
+                            raise denied("blueprint_context_unavailable", "无法核对项目基准")
+                        return {"ok": True, "baseCommit": base}
+                    if op == "register_blueprint_revision":
+                        return shared_task_start.register_blueprint_revision(self, req, session)
                     if op == "task_draft_status":
                         return shared_task_start.draft_status(self, req, session)
                     return shared_task_start.propose(self, deployment, req, session)
@@ -3013,6 +3190,9 @@ class Service:
                                 if starts_enabled:
                                     result['requests'].extend(shared_task_start.pending(conn, desktop_session))
                                     result['requests'].extend(shared_rebind.pending(conn, desktop_session))
+                                    controller = conn.execute("SELECT control_role,generation FROM control_state WHERE id=1").fetchone()
+                                    if controller:
+                                        result['controller'] = {'role': controller[0], 'generation': controller[1]}
                                     result['approvalPolicy'] = shared_task_start.approval_policy(conn)
                                     result['startWillQueue'] = shared_task_start.start_will_queue(self, conn)
                         if production and result.get("ok") is True:
@@ -3124,7 +3304,7 @@ class Service:
                 or (diff and (not isinstance(req.get("role"), str) or req["role"] not in ROLES))
                 or (bakeoff and "roles" in req and (
                     not isinstance(req["roles"], list) or not req["roles"]
-                    or any(not isinstance(r, str) or r not in SHARED_ROLE_NAMES.keys() - {"codex"} for r in req["roles"])
+                    or any(not isinstance(r, str) or r not in SHARED_ROLE_NAMES for r in req["roles"])
                 ))):
             return {"ok": False, "code": "board_bad_request"}
         try:
@@ -3235,10 +3415,11 @@ class Service:
                 if getattr(self, "_shared_ledger_test", False):
                     allowed += ("send_mcp_message",)
                 if getattr(self, "_production_task_preauth", False):
-                    allowed += ("propose_task", "task_draft_status")
+                    allowed += ("propose_task", "task_draft_status", "pending_drafts_summary", "task_conclusions_summary",
+                                "blueprint_context", "register_blueprint_revision")
                 high_decision_path = (
                     getattr(self, "_approval_desktop_mode", "separate_session") == "same_desktop_high"
-                    and (op in ("approval_pending", "approval_decide", "approval_set_policy", "rebind_session") or
+                    and (op in ("approval_pending", "approval_decide", "approval_set_policy", "approval_switch_controller", "rebind_session") or
                          (op == 'shared_pilot_step' and self._shared_ledger_test))
                 )
                 if op not in allowed and not high_decision_path:
@@ -3796,12 +3977,21 @@ class Service:
             "FROM receipts WHERE task_id = ? AND state = 'accepted' AND kind IN ('handback', 'review') "
             "ORDER BY role, attempt_no, kind, receipt_id", (task_id,),
         )
-        return digest({
+        evidence = {
             "task": list(task),
             "plan": list(plan) if plan else [],
             "branches": [list(row) for row in branches],
             "receipts": [list(row) for row in receipts],
-        })
+        }
+        from .shared_final import task_routing
+        lead, read_only, blueprint_digest = task_routing(conn, task_id)
+        if lead != "codex":
+            evidence["leadRole"] = lead
+        if read_only:
+            evidence["readOnlyRoles"] = sorted(read_only)
+        if blueprint_digest:
+            evidence["blueprintDigest"] = blueprint_digest
+        return digest(evidence)
 
     @staticmethod
     def _require_acceptor_signer(dep: dict[str, Any], caller_token: Any) -> None:
@@ -3851,7 +4041,7 @@ class Service:
                     "AND (a.statement_expires_at IS NULL OR a.statement_expires_at>?))) "
                     "AND (SELECT count(*) FROM branches b WHERE b.task_id=t.task_id "
                     "AND b.status='reviewed' AND b.review_state='accepted' AND b.handback_state='final')="
-                    "(SELECT count(*) FROM branches b WHERE b.task_id=t.task_id) "
+                    "(SELECT count(*) FROM branches b WHERE b.task_id=t.task_id AND coalesce(b.write_scope,'')<>'scope:readonly') "
                     "ORDER BY t.task_id LIMIT 1", (now, now),
                 ).fetchone()
                 if row:
@@ -4025,7 +4215,7 @@ class Service:
             ).fetchone()
             plan = conn.execute("SELECT confirmed FROM plan_confirmations WHERE task_id = ?", (task_id,)).fetchone()
             branches = conn.execute(
-                "SELECT b.status, b.review_state, b.handback_state, a.state FROM branches AS b "
+                "SELECT b.status, b.review_state, b.handback_state, a.state,b.role FROM branches AS b "
                 "LEFT JOIN attempts AS a ON a.task_id = b.task_id AND a.role = b.role "
                 "AND a.attempt_no = b.current_attempt WHERE b.task_id = ?", (task_id,),
             ).fetchall()
@@ -4033,18 +4223,24 @@ class Service:
                 "SELECT 1 FROM messages WHERE task_id = ? AND state IN ('queued', 'delivering', 'unknown') LIMIT 1",
                 (task_id,),
             ).fetchone()
+            lead, read_only = "codex", frozenset()
+            if self._shared_ledger_test:
+                from .shared_final import task_routing, validate_read_only_branch
+                lead, read_only, _ = task_routing(conn, task_id)
+                for role in read_only:
+                    validate_read_only_branch(conn, task_id, role)
             if (not control or not task or task[0] != self.source or (task[1] or "none") != "none"
                     or task[2] == "accepted" or (plan is not None and not plan[0])
                     or (self._shared_ledger_test and (plan is None or type(plan[0]) is not int or plan[0] != 1)) or unresolved
-                    or not branches or any(tuple(row) != ("reviewed", "accepted", "final", "handed_back")
-                                           for row in branches)):
+                    or not branches or any(tuple(row[:4]) != ("reviewed", "accepted", "final", "handed_back")
+                                           for row in branches if row[4] not in read_only)):
                 raise DomainError("accept_intent_not_ready", "任务或现行评审尚未达到终验签发条件",
                                   exit_code=EXIT_BLOCKED)
             if self._shared_ledger_test:
                 try:
                     plan_entries = self.normalize_plan(json.loads(task[3]))
                     self._require_six_host_plan(
-                        plan_entries,
+                        plan_entries, lead_role=lead,
                         allow_subset=self._production_mode,
                         allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
                     )
@@ -4209,7 +4405,11 @@ class Service:
                 if session_pin != codex_sess_digest or issuers[root_issuer].get("acceptor_session_sha256") != session_pin:
                     raise DomainError("codex_identity_unverified", "当前 Codex 绑定与终验公钥登记的原会话不符",
                                       exit_code=EXIT_BLOCKED)
-                evidence_sha256 = self._acceptance_evidence_digest(conn, task_id)
+                try:
+                    evidence_sha256 = self._acceptance_evidence_digest(conn, task_id)
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise DomainError("approval_decision_required", "已批准的终验依据发生变化",
+                                      exit_code=EXIT_BLOCKED) from exc
                 public_key_lookup = lambda iid: public_key if iid == root_issuer else ""
             live_lid = root_lid or str((dep_acc or {}).get("ledger_instance_id") or "")
             expected_dep_id = str((dep_acc or {}).get("deployment_id") or "").strip() if require_single_use_grant else ""
@@ -4283,6 +4483,32 @@ class Service:
             "candidate_json": str(task_row.get("candidate_json") or ""),
         })
 
+    def _switch_shared_controller(self, request, deployment):
+        from .admin_auth import sign_operation_grant
+
+        with self.store.lock(), self.op_lock:
+            role, generation = self._read_live_control_state()
+            if (role, generation) != (request["expected_role"], request["expected_generation"]):
+                raise DomainError("stale", "主控代次已变更", exit_code=EXIT_BLOCKED)
+            if self._active_operation_grant or self._shared_pilot_step_context:
+                raise DomainError("task_queue_busy", "已有受保护操作在途", exit_code=EXIT_BLOCKED)
+            issuer = deployment["trusted_issuers"]["shared-setup"]
+            args_sha = digest(request)
+            grant = sign_operation_grant(secret=issuer['key_material'], issuer_id='shared-setup', role=role,
+                                         action='switch_controller', ledger_id=deployment['ledger_instance_id'],
+                                         deployment_id=deployment['deployment_id'], control_generation=generation,
+                                         binding_generation=str((self.binding(role) or {}).get('generation') or '0'),
+                                         args_sha256=args_sha)
+            self._shared_pilot_step_context = {'action': 'switch_controller', 'args_sha256': args_sha}
+            self.set_operation_grant(grant)
+            try:
+                result = self.set_control_role(request["new_role"], actor=role)
+                self._bound_control_role, self._bound_control_gen = result["control_role"], result["generation"]
+                return result
+            finally:
+                self.set_operation_grant(None)
+                self._shared_pilot_step_context = None
+
     @_state_locked
     @_serialized
     def set_control_role(self, new_role: str, *, actor: str | None = None) -> dict[str, Any]:
@@ -4310,6 +4536,10 @@ class Service:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 self._assert_live_controller_in_tx(conn, "变更主控端")
+                if conn.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled') LIMIT 1").fetchone():
+                    raise DomainError("active_task_exists", "有活动任务，无法切换主控", exit_code=EXIT_BLOCKED)
+                if self._unconfirmed_write_locks(conn_override=conn):
+                    raise DomainError("unconfirmed_write_lock", "存在未确认停写的写锁", exit_code=EXIT_BLOCKED)
                 code_tx, msg_tx = self._controller_binding_problem(target, conn)
                 if code_tx:
                     raise DomainError(code_tx, f"事务内复核拒绝切换主控：{msg_tx}", exit_code=EXIT_BLOCKED)
@@ -5600,6 +5830,10 @@ class Service:
             raise DomainError("plan_unconfirmed", "任务计划尚未确认，禁止 MCP 领单",
                               exit_code=EXIT_BLOCKED)
         branch = self._mcp_branch(task_id, endpoint)
+        if self._production_mode and self._shared_ledger_test and (
+                branch.get('write_scope') == 'scope:readonly'
+                or (branch['role'] == 'antigravity' and self._committed_lead(task_id) == 'antigravity')):
+            raise DomainError('worktree_role_read_only', '该职责无执行端写权', exit_code=EXIT_BLOCKED)
         no = int(branch["current_attempt"] or 0)
         existing = self.attempt(task_id, branch["role"], no) if no else None
         if existing and existing.get("worktree_json"):
@@ -5838,13 +6072,16 @@ class Service:
         *,
         allow_subset: bool = False,
         allow_codex_solo: bool = False,
+        lead_role: str = "codex",
     ) -> None:
         from .shared_task_start import ROLES
 
         expected = {"codex", *ROLES}
         participants = {row.get("participant") for row in entries}
         min_len = 1 if (allow_subset and allow_codex_solo) else 2
-        if (len(entries) != len(participants) or "codex" not in participants or len(participants) < min_len
+        if (lead_role not in Service.ALLOWED_CONTROLLERS or lead_role not in participants
+                or (len(entries) == 1 and lead_role != "codex")
+                or len(entries) != len(participants) or len(participants) < min_len
                 or not participants <= expected or (not allow_subset and participants != expected)
                 or any(row.get("participant") != row.get("harness")
                        or row.get("participant") != row.get("session") for row in entries)):
@@ -6050,7 +6287,7 @@ class Service:
         plan_entries = self.normalize_plan(plan)
         if self._shared_ledger_test:
             self._require_six_host_plan(
-                plan_entries,
+                plan_entries, lead_role=actor if protected_start else "codex",
                 allow_subset=self._production_mode,
                 allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
             )
@@ -7177,6 +7414,7 @@ class Service:
         meta = self._worktree_validate(attempt)
         root = Path(attempt["target_workspace"])
         repo = Path(meta["staging_repo"])
+        headless_lease_deadline: float | None = None
         try:
             _, acl = self._worktree_policy(meta, saved=True)
             if self.source == "real" and not self._attempt_receipt(
@@ -7191,10 +7429,22 @@ class Service:
                     if not path.is_absolute() or any(part.casefold() == ".git" for part in Path(rel).parts):
                         raise ValueError("工件或证据指向 Git 管理目录")
                     files.append((rel, item.get("sha256")))
+            if self._production_mode and meta.get("execution_origin") != "headless_cli":
+                # Native submitters share the desktop identity. Their assertions (and the
+                # desktop broker credential) cannot attest to independent scoped execution.
+                try:
+                    native_checks = declarative_config_info(repo, meta["base"])
+                except VerifyHookError as exc:
+                    self._hold_manual_worktree(attempt, reason_code=exc.code)
+                    raise
+                if native_checks is not None:
+                    self._hold_manual_worktree(attempt, reason_code="native_verifier_unavailable")
+                    raise DomainError("native_verifier_unavailable",
+                                      "冻结基线要求声明式检查，当前原生轨道缺少独立低权限验证凭证，已拒绝交回",
+                                      exit_code=EXIT_BLOCKED)
             if acl:
                 acl.seal(root, require_no_write_handles=True)
             broker_receipt, paths_sha = "", ""
-            headless_lease_deadline: float | None = None
             if meta.get("execution_origin") == "headless_cli":
                 from .headless_coordinator import pin_material
 
@@ -7261,8 +7511,9 @@ class Service:
                             "无头执行租约在声明式验算前已过期",
                             exit_code=EXIT_BLOCKED,
                         )
-                    decl_info = declarative_config_info(repo, meta["base"], deadline_mono=_decl_mono)
-                    if decl_info is not None and meta.get("execution_origin") == "headless_cli":
+                    decl_info = (declarative_config_info(repo, meta["base"], deadline_mono=_decl_mono)
+                                 if meta.get("execution_origin") == "headless_cli" else None)
+                    if decl_info is not None:
                         decl_sha, min_required = decl_info
                         try:
                             lease = json.loads(attempt.get("native_delivery_json") or "{}")
@@ -7374,7 +7625,7 @@ class Service:
         task = self.task(task_id)
         if self._shared_ledger_test:
             self._require_six_host_plan(
-                self.plan(task_id),
+                self.plan(task_id), lead_role=self._committed_lead(task_id),
                 allow_subset=self._production_mode,
                 allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
             )
@@ -7387,6 +7638,9 @@ class Service:
         unknown_roles = [role for role in role_list if role not in participants]
         if unknown_roles:
             raise DomainError("bad_role", f"未知参与者：{','.join(unknown_roles)}", exit_code=EXIT_USAGE)
+        if self._production_mode and self._shared_ledger_test and any(
+                self.branch(task_id, role).get('write_scope') == 'scope:readonly' for role in role_list):
+            raise DomainError('worktree_role_read_only', '只读审查职责不可领取写权', exit_code=EXIT_BLOCKED)
         if isolated_retry is not None:
             if len(role_list) != 1:
                 raise DomainError("worktree_retry_role", "独立重试必须且只能指定一个角色", exit_code=EXIT_USAGE)
@@ -7485,7 +7739,16 @@ class Service:
                                     updated_at=utcnow())
                     self._record("message.archived", rows={"messages": archived},
                                  task_id=task_id, role=role, actor=actor or self.control_role)
-            binding, gaps, session_key, harness = self._binding_problem(task_id, role)
+            step_context = self._shared_pilot_step_context or {}
+            local_summary = (self._shared_ledger_test and step_context.get('action') == 'dispatch'
+                             and step_context.get('task_id') == task_id and step_context.get('role') == role
+                             and 'summary_root' in step_context)
+            if local_summary:
+                binding, session_key, harness = self.binding(role), role, role
+                code, msg = self._controller_binding_problem(role)
+                gaps = [msg] if code else []
+            else:
+                binding, gaps, session_key, harness = self._binding_problem(task_id, role)
             if gaps:
                 row = self._branch_put(task_id, role, status="blocked", blocker="；".join(gaps))
                 self._record("branch.blocked", rows={"branches": row}, task_id=task_id, role=role, actor=actor or self.control_role)
@@ -7512,11 +7775,8 @@ class Service:
             formal_delivery_id = f"DEL-{digest({'dispatch': dispatch_id})[:24]}"
             now = utcnow()
             target_ws = str(binding.get("workspace") or "")
-            step_context = self._shared_pilot_step_context
-            if (self._shared_ledger_test and role == 'codex' and binding.get('transport') == 'self'
-                    and isinstance(step_context, dict) and step_context.get('action') == 'dispatch'
-                    and step_context.get('task_id') == task_id):
-                target_ws = step_context['codex_summary_root']
+            if local_summary:
+                target_ws = step_context['summary_root']
             try:
                 ws_phys = self._require_workspace_physical_identity(target_ws)
             except DomainError as exc:
@@ -7587,6 +7847,22 @@ class Service:
                                       f"事务提交前检测到未确认停写写锁（{', '.join(locks_tx[:3])}），禁止派工",
                                       exit_code=EXIT_BLOCKED)
 
+            if local_summary and role != 'codex':
+                # Only the coordinator writes the summary. No desktop delivery or worker claim exists.
+                from . import shared_pilot_steps
+                attempt_row.update(state='delivered', write_state='not_delivered',
+                                   detail='coordinator_aggregate', delivery_id='')
+                branch_row.update(status='running')
+                def reserve_summary(conn):
+                    _assert_dispatch_tx(conn)
+                    shared_pilot_steps.finish(conn, step_id=step_context['step_id'],
+                                              fingerprint=step_context['args_sha256'], state='committed',
+                                              result={'ok': True, 'action': 'dispatch', 'role': role,
+                                                      'taskId': task_id, 'phase': 'coordinator_aggregate'})
+                self._record("attempt.created", rows={"attempts": attempt_row, "branches": branch_row},
+                             task_id=task_id, role=role, actor=actor, check_controller=True, extra_tx=reserve_summary)
+                outcomes.append({'ok': True, 'role': role, 'attempt': attempt_no, 'code': 'coordinator_aggregate'})
+                continue
             try:
                 self._record("attempt.created", rows={"attempts": attempt_row, "branches": branch_row},
                              task_id=task_id, role=role, actor=actor or self.control_role,
@@ -8736,11 +9012,11 @@ class Service:
             evidence=evidence_list, artifacts=artifacts_list, run_no=int(run_no),
             message_refs=message_refs_list)
         rid = receipt_id.strip() or f"R-{payload_sha[:16]}"
-        coordinator_codex = (self._shared_ledger_test and role == 'codex' and actor == 'coordinator'
+        coordinator_summary = (self._shared_ledger_test and actor == 'coordinator' and role == self._committed_lead(task_id)
                              and isinstance(self._shared_pilot_step_context, dict)
                              and self._shared_pilot_step_context.get('action') == 'codex_handback'
                              and self._shared_pilot_step_context.get('task_id') == task_id)
-        if actor != role and not coordinator_codex:
+        if actor != role and not coordinator_summary:
             self._reject_receipt(task_id=task_id, role=role, attempt_no=attempt_no, rid=rid,
                                  payload_sha=payload_sha, detail="发送身份与分支角色不一致", actor=actor or self.control_role)
             raise DomainError("actor_mismatch", f"{role} 的交回必须由 {role} 发起")
@@ -8775,16 +9051,16 @@ class Service:
         def _hb_tx_guard(conn: sqlite3.Connection) -> None:
             if expected_binding_generation:
                 self._assert_binding_active_in_tx(conn, skey_hb, expected_binding_generation)
-            if coordinator_codex:
+            if coordinator_summary:
                 self._assert_frozen_workspace_identity(isolated_attempt, isolated_attempt["target_workspace"])
 
-        hb_guard = _hb_tx_guard if expected_binding_generation or coordinator_codex else None
+        hb_guard = _hb_tx_guard if expected_binding_generation or coordinator_summary else None
         if not self._plan_confirmed(task_id):
             raise DomainError("plan_unconfirmed", "任务计划尚未确认（或范围已变更待重审），禁止交回",
                               exit_code=EXIT_BLOCKED)
         binding_for_excl = self.binding(skey_hb) or {}
         excl_root = str(
-            isolated_attempt["target_workspace"] if coordinator_codex or isolated_attempt.get("worktree_json")
+            isolated_attempt["target_workspace"] if coordinator_summary or isolated_attempt.get("worktree_json")
             else binding_for_excl.get("workspace") or (roots_list[0] if roots_list else "")
         )
         self._check_exclusive_paths(
@@ -9499,6 +9775,15 @@ class Service:
         if self._cancel_locked(task):
             raise DomainError("task_closed", "取消中的任务不能验收", exit_code=EXIT_BLOCKED)
         branches = self.store.rows("branches", task_id=task_id)
+        lead, read_only = 'codex', frozenset()
+        if self._shared_ledger_test:
+            from .shared_final import task_routing, validate_read_only_branch
+            with self.store.connect() as conn:
+                conn.execute('BEGIN')
+                lead, read_only, _ = task_routing(conn, task_id)
+                for role in read_only:
+                    validate_read_only_branch(conn, task_id, role)
+            branches = [branch for branch in branches if branch['role'] not in read_only]
         gaps = [f"{b['role']} 评审={b['review_state']}" for b in branches if b["review_state"] != "accepted"]
         for branch in branches:
             role = branch["role"]
@@ -9528,7 +9813,7 @@ class Service:
             if self._shared_ledger_test:
                 try:
                     self._require_six_host_plan(
-                        entries,
+                        entries, lead_role=lead,
                         allow_subset=self._production_mode,
                         allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
                     )
@@ -9587,7 +9872,7 @@ class Service:
                 plan_row = conn.execute("SELECT plan_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 tx_plan = self.normalize_plan(json.loads(plan_row[0])) if plan_row and plan_row[0] else []
                 self._require_six_host_plan(
-                    tx_plan,
+                    tx_plan, lead_role=lead,
                     allow_subset=self._production_mode,
                     allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
                 )
@@ -9595,6 +9880,9 @@ class Service:
                         or {row[0] for row in tx_branches} != {row["participant"] for row in tx_plan}):
                     raise DomainError("branches_not_accepted", "事务中计划或分支不完整", exit_code=EXIT_BLOCKED)
             for tb in tx_branches:
+                if tb[0] in read_only:
+                    validate_read_only_branch(conn, task_id, tb[0])
+                    continue
                 if str(tb[1] or "") != "reviewed" or str(tb[2] or "") != "accepted" or str(tb[5] or "") != "final":
                     raise DomainError("branches_not_accepted", f"事务提交前分支 {tb[0]} 状态已变化，拒绝终验", exit_code=EXIT_BLOCKED)
                 att_no_tx = str(tb[3] or "0")
@@ -9636,7 +9924,7 @@ class Service:
                         ).fetchone()
                         attempt_meta_tx = json.loads(attempt_row["worktree_json"] or "{}") if attempt_row else {}
                         codex_headless_tx = tb[0] == "codex" and attempt_meta_tx.get("execution_origin") == "headless_cli"
-                        if tb[0] != "codex" or codex_headless_tx:
+                        if tb[0] != lead or codex_headless_tx:
                             bound_row = conn.execute("SELECT * FROM bindings WHERE role=?", (skey_tx,)).fetchone()
                             if not attempt_row or not bound_row:
                                 raise DomainError("branches_not_accepted", "终验端点或尝试缺失", exit_code=EXIT_BLOCKED)

@@ -24,6 +24,7 @@ ALL_ROLES = ROLES + OPTIONAL_ROLES
 RUN_TIMEOUT = 1800
 IDLE_WAIT_SECONDS = 5
 RUNNER_FRESH_SECONDS = 15
+MODEL_CATALOG_TTL = 75
 HEX = re.compile(r"[a-f0-9]{64}")
 OUTCOMES = ("completed", "timed_out", "cancelled", "output_limit", "cli_failed", "launch_failed")
 
@@ -106,11 +107,27 @@ def initialize(service, deployment, config_dir):
     service._headless_runner_credential_sha = record["credentialSha256"]
     service._headless_runner_roles = roles
     service._headless_runner_live = {}
+    service._headless_model_catalogs = {}
 
 
 def runner_online(service, role):
     heartbeat = getattr(service, "_headless_runner_live", {}).get(role, -float("inf"))
     return time.monotonic() - heartbeat <= RUNNER_FRESH_SECONDS
+
+
+def registered_models(service, role):
+    """Models advertised from the registered desktop profile, never the service account profile."""
+    item = getattr(service, "_headless_model_catalogs", {}).get(role)
+    if item and time.monotonic() - item[0] < MODEL_CATALOG_TTL:
+        return item[1]
+    return frozenset()
+
+
+def _remember_models(service, role, catalog):
+    if catalog is not None:
+        if not hasattr(service, "_headless_model_catalogs"):
+            service._headless_model_catalogs = {}
+        service._headless_model_catalogs[role] = time.monotonic(), catalog
 
 
 def public_runner_states(service):
@@ -160,7 +177,7 @@ _RESULT_REASONS = {
         "verify_hook_timeout",
         "verify_hook_config_invalid",
     },
-    "launch_failed": {"worktree_identity", "cli_pin", "prompt_invalid", "spawn_error"},
+    "launch_failed": {"worktree_identity", "cli_pin", "prompt_invalid", "spawn_error", "bad_model_override"},
 }
 
 
@@ -173,10 +190,19 @@ def _result_valid(result):
         "verifyRunId", "verifyWorktreeSha256",
     }
     telemetry_fields = {"reworkTurns", "sessionReusedCount", "sessionResetCount", "contextRatioMilli"}
-    optional = {"reasonCode", "win32Error"} | verify_fields | telemetry_fields
+    optional = {"reasonCode", "win32Error", "actualModel"} | verify_fields | telemetry_fields
     if not required <= result.keys() <= required | optional:
         return False
     outcome, code = result["outcome"], result["exitCode"]
+    if "actualModel" in result:
+        from .model_probe import validate_model_override
+        from .readable_diff import redact_secrets_only
+        try:
+            validate_model_override(result["actualModel"])
+        except ValueError:
+            return False
+        if outcome != "completed" or redact_secrets_only(result["actualModel"]) != result["actualModel"]:
+            return False
     if (not isinstance(outcome, str) or outcome not in OUTCOMES
             or type(code) is not int or not 0 <= code < 2**32
             or not isinstance(result["outputSha256"], str) or not HEX.fullmatch(result["outputSha256"])
@@ -402,6 +428,8 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
                                     **({"base": base} if base else {})}}
     if isinstance(task, dict) and isinstance(branch, dict):
         payload["run"]["handoff"] = build_zero_context_handoff(task, branch, attempt)
+    if "requestedModel" in lease:
+        payload["run"]["requestedModel"] = lease["requestedModel"]
     return payload
 
 
@@ -516,6 +544,12 @@ def _take(service, deployment, role, runtime, caller, run_id):
                             text=f"{role} verify config invalid ({exc.code})", meta=diagnostic)
                 raise DomainError(exc.code, "项目冻结基线验证声明无效", exit_code=EXIT_BLOCKED) from None
             raise
+        from .shared_task_start import approved_card
+        with service.store.connect() as conn:
+            card = approved_card(conn, task_id)
+        overrides = card["draft"].get("modelOverrides", {}) if card else {}
+        if role in overrides:
+            lease["requestedModel"] = overrides[role]
         attempt = _record(service, attempt, lease, "headless.job_reserved")
         try:
             claim = _run_tool(service, runtime, server, attempt, lease, "trisession_claim_task", {"taskId": task_id})
@@ -619,7 +653,7 @@ def _finish(service, runtime, caller, attempt, lease, result):
             _require_lease_active(lease)
         completion_kind = "code_changes"
         sealed = {**lease, "state": "finished", "result": result, "pathsSha256": digest(changed),
-                  "completionKind": completion_kind}
+                  "completionKind": completion_kind, "changedPaths": changed[:20]}
         evidence = canonical({
             "origin": "headless_cli_job", "taskId": task_id, "role": role,
             "base": meta["base"], "changedPaths": changed, "completionKind": completion_kind,
@@ -683,6 +717,8 @@ def handle(service, req, caller):
     fields = {"op", "role", "runnerProof", "runId"}
     if op == "headless_finish":
         fields.add("result")
+    if op in ("headless_take", "headless_status") and "availableModels" in req:
+        fields.add("availableModels")
     role, proof = req.get("role"), req.get("runnerProof")
     if (set(req) != fields or not isinstance(role, str) or role not in getattr(service, "_headless_runner_roles", ())
             or not isinstance(proof, str) or not HEX.fullmatch(proof)
@@ -701,8 +737,21 @@ def handle(service, req, caller):
             run_id = req["runId"]
             if not isinstance(run_id, str) or not HEX.fullmatch(run_id):
                 return {"ok": False, "code": "headless_run_stale"}
+            catalog = None
+            if "availableModels" in req:
+                from .model_probe import ROLE_CLI_FLAGS, validate_model_override
+                models = req["availableModels"]
+                if not isinstance(models, list) or len(models) > 128 or (models and not ROLE_CLI_FLAGS.get(role)):
+                    return {"ok": False, "code": "bad_model_override"}
+                try:
+                    catalog = frozenset(validate_model_override(model) for model in models)
+                except ValueError:
+                    return {"ok": False, "code": "bad_model_override"}
             if op == "headless_take":
-                return _take(service, deployment, role, runtime, caller, run_id)
+                response = _take(service, deployment, role, runtime, caller, run_id)
+                if response.get("ok") is True:
+                    _remember_models(service, role, catalog)
+                return response
             for attempt in service.store.rows("attempts", role=role):
                 lease = _lease(attempt)
                 if (not _is_headless(attempt) or lease.get("run") != run_id
@@ -735,6 +784,7 @@ def handle(service, req, caller):
                 if op == "headless_status":
                     if active:
                         service._headless_runner_live[role] = time.monotonic()
+                        _remember_models(service, role, catalog)
                     return {"ok": True, "active": active}
                 if not _result_valid(req["result"]):
                     return {"ok": False, "code": "headless_result_unverified"}

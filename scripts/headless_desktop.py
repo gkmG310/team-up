@@ -24,6 +24,8 @@ from trisession.admin_auth import (
 from trisession.headless_coordinator import ALL_ROLES, HEX, IDLE_WAIT_SECONDS, OPTIONAL_ROLES, ROLES, RUN_TIMEOUT
 from trisession.headless_job import HeadlessProcessResult, run_headless_process
 from trisession import verify_hooks
+from trisession.model_probe import ROLE_CLI_FLAGS, probe_host_models, validate_model_override
+from trisession.readable_diff import redact_secrets_only
 from trisession.ops_engine import cli_version_label
 
 WORKER_STATIC_PREFIX = (
@@ -236,12 +238,20 @@ def _measure_worker_context_ratio(stdout_bytes: bytes, cumulative_chars: int, in
 def command(role, executable, workspace, run):
     run_obj = run if isinstance(run, dict) else {}
     resume_sid = _valid_resume_session_id(role, run_obj)
+    model_args = []
+    if "requestedModel" in run_obj:
+        flag = ROLE_CLI_FLAGS.get(role)
+        if not flag:
+            raise ValueError("bad_model_override")
+        model = validate_model_override(run_obj["requestedModel"])
+        catalog = probe_host_models()["roles"].get(role, {})
+        model_args = [flag, validate_model_override(model, allowed_models=catalog.get("availableModels") or [])]
     if role == "opencode":
         prompt = _zero_context_handoff_prompt(run_obj)
         if run_obj.get("reworkFeedback"):
             prompt += "\nRework Feedback:\n" + _sanitize_cli_text(run_obj["reworkFeedback"])
         # run_headless_process supplies the worktree as cwd. Keep the CLI server in its job.
-        argv = [str(executable), "--standalone", "run", "--format", "json"]
+        argv = [str(executable), "--standalone", "run", "--format", "json", *model_args]
         if resume_sid:
             argv.extend(["--session", resume_sid])
         argv.append(prompt)
@@ -252,9 +262,9 @@ def command(role, executable, workspace, run):
         prompt += "\n[VERIFY_REWORK_FEEDBACK]\n" + _sanitize_cli_text(run_obj["reworkFeedback"])
     if role == "codex":
         if resume_sid:
-            return [str(executable), "exec", "resume", "--json", "--skip-git-repo-check",
+            return [str(executable), "exec", "resume", *model_args, "--json", "--skip-git-repo-check",
                     "-c", 'sandbox_mode="workspace-write"', resume_sid, prompt]
-        return [str(executable), "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check",
+        return [str(executable), "exec", *model_args, "--json", "-s", "workspace-write", "--skip-git-repo-check",
                 "-C", str(workspace), prompt]
     if role == "antigravity":
         argv = [str(executable), "--print", prompt, "--mode", "accept-edits", "--sandbox",
@@ -265,13 +275,13 @@ def command(role, executable, workspace, run):
         return argv
     if role == "dsh":
         argv = [str(executable), "--expose-internals", str(_dsh_cli_js(Path(executable))),
-                "--profile", "headless", "--json", "--permission-mode", "workspace-write",
+                "--profile", "headless", "--json", *model_args, "--permission-mode", "workspace-write",
                 "--approval-policy", "never", "--add-dir", str(workspace)]
         if resume_sid:
             argv.extend(["--session-id", resume_sid])
         argv.append(prompt)
         return argv
-    argv = [str(executable), "--prompt", prompt, "--output-format", "stream-json"]
+    argv = [str(executable), *model_args, "--prompt", prompt, "--output-format", "stream-json"]
     if resume_sid:
         argv.extend(["--session", resume_sid])
     argv.extend(["--add-dir", str(workspace)])
@@ -378,6 +388,57 @@ def _worker_outcome(role, result):
     if isinstance(sid, str) and 0 < len(sid) <= 256:
         return "completed", "completed", sid
     return "cli_failed", "output_parse", None
+
+
+def _actual_model(role, stdout, native_id):
+    """Read only protocol metadata. Assistant text, CLI arguments and defaults are not receipts."""
+    output = stdout.decode("utf-8-sig", errors="replace")
+    if role == "antigravity":
+        try:
+            events = [json.loads(output)]
+        except ValueError:
+            return None
+    else:
+        events = _parse_jsonl_events(output)
+    for event in reversed(events):
+        if not isinstance(event, dict):
+            continue
+        event_session = (event.get("sessionId") or event.get("session_id") or event.get("sessionID")
+                         or event.get("conversation_id") or event.get("thread_id"))
+        if event_session and event_session != native_id:
+            continue
+        provider = None
+        if role == "opencode" and event.get("type") == "message.updated":
+            props = event.get("properties")
+            info = props.get("info") if isinstance(props, dict) else None
+            if not isinstance(info, dict) or info.get("role") != "assistant":
+                continue
+            if info.get("sessionID") != native_id:
+                continue
+            provider, model = info.get("providerID"), info.get("modelID")
+            if not isinstance(provider, str) or not isinstance(model, str):
+                continue
+        elif ((role == "codex" and event.get("type") == "turn.completed")
+              or (role == "dsh" and event.get("type") == "final")
+              or (role == "antigravity" and event.get("status") == "SUCCESS")
+              or (role == "kimicode" and event.get("role") == "assistant")):
+            model = event.get("actualModel") or event.get("model")
+            provider = event.get("providerID") or event.get("provider_id")
+        else:
+            continue
+        if model is not None:
+            try:
+                model = validate_model_override(model)
+                if provider:
+                    provider = validate_model_override(provider)
+                    if "/" in provider or ("/" in model and not model.startswith(provider + "/")):
+                        return None
+                    if "/" not in model:
+                        model = validate_model_override(provider + "/" + model)
+                return model if redact_secrets_only(model) == model else None
+            except ValueError:
+                return None
+    return None
 
 
 def _emit_desktop_event(on_event, *, task_id: str, role: str, kind: str, text: str, meta: dict | None = None) -> None:
@@ -559,6 +620,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             effective_run.pop(field, None)
         cached = session_cache.pop(role, None) if isinstance(session_cache, dict) else None
         if (task_id and isinstance(cached, dict) and cached.get("taskId") == task_id
+                and cached.get("requestedModel") == effective_run.get("requestedModel")
                 and cached.get("workspaceIdentity") == effective_run.get("workspaceIdentity")
                 and type(cached.get("contextRatio")) in (int, float)
                 and 0 <= cached["contextRatio"] < SESSION_REUSE_CONTEXT_CAP):
@@ -768,6 +830,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             break
     except (KeyError, OSError, TypeError, ValueError) as exc:
         outcome = "launch_failed"
+        if isinstance(exc, ValueError) and str(exc) == "bad_model_override":
+            reason = "bad_model_override"
         win_error = getattr(exc, "winerror", None)
     if isinstance(session_cache, dict):
         if (outcome == "completed" and role in _SESSION_REUSE_ROLES
@@ -778,6 +842,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 clean_sid = native_id.strip()
                 session_cache[role] = {
                     "taskId": task_id,
+                    **({"requestedModel": effective_run["requestedModel"]} if "requestedModel" in effective_run else {}),
                     "sessionId": clean_sid,
                     "workspace": str(workspace),
                     "workspaceIdentity": list(effective_run["workspaceIdentity"]),
@@ -792,6 +857,9 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                **verify_extra,
                **({"win32Error": win_error} if type(win_error) is int and 0 < win_error < 2**32 else {})}
     if outcome == "completed":
+        actual = _actual_model(role, stdout, native_id)
+        if actual:
+            receipt["actualModel"] = actual
         _emit_desktop_event(on_event, task_id=task_id, role=role, kind="worker_handback",
                             text=f"{role} headless CLI job finished",
                             meta={"exitCode": code, **verify_extra})
@@ -828,7 +896,24 @@ def main():
             or not HEX.fullmatch(config["credential"])):
         raise PermissionError("registered Medium desktop required")
 
+    catalog = {}
+    catalog_deadline = 0.0
+
     def call(role, op, **values):
+        nonlocal catalog, catalog_deadline
+        now = time.monotonic()
+        if op in ("headless_take", "headless_status"):
+            if now >= catalog_deadline:
+                try:
+                    probed = probe_host_models()["roles"]
+                    catalog = {
+                        host: [entry["id"] for entry in item["availableModels"]][:128]
+                        for host, item in probed.items() if ROLE_CLI_FLAGS.get(host)
+                    }
+                except (KeyError, OSError, TypeError, ValueError):
+                    catalog = {}
+                catalog_deadline = now + 60
+            values["availableModels"] = catalog.get(role, [])
         try:
             return call_admin_pipe(
                 descriptor["coordinator_pipe"], {"op": op, "role": role, "runnerProof": config["credential"], **values},

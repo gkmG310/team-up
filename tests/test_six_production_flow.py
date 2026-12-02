@@ -39,6 +39,40 @@ class SixProductionFlowTests(unittest.TestCase):
     def test_dsh_exclusive_file_with_codex_summary_to_independent_acceptance(self):
         self.run_flow(("dsh",), headless=True, codex_pin=True, exclusive_paths={"dsh": ["artifact.txt"]})
 
+    def test_antigravity_summary_and_isolated_codex_writer_to_independent_signature(self):
+        self.run_flow(("codex",), headless=True, lead="antigravity", exclusive_paths={"codex": ["artifact.txt"]})
+
+    def test_antigravity_summary_and_readonly_codex_to_independent_signature(self):
+        self.run_flow(("dsh",), headless=True, lead="antigravity", exclusive_paths={"dsh": ["artifact.txt"]})
+
+    def test_antigravity_bakeoff_waits_for_explicit_codex_manuscript(self):
+        from trisession.bakeoff_projection import detect_bound_bakeoff, read_sealed_bakeoff_proposals
+        from trisession.shared_diff import _public_ref
+
+        fixture = start_fixture.SharedTaskStartTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        svc = fixture.service
+        svc._headless_runner_roles = ("codex",)
+        fixture.deployment["trusted_issuers"]["shared-setup"]["allowed_roles"].append("antigravity")
+        with svc.store.connect() as db:
+            db.execute("INSERT INTO bindings(role,generation,transport,revoked_at,harness,host,session_id,verified) "
+                       "VALUES ('antigravity','1','mcp-claim','','antigravity','ag-desktop','ag-session','1')")
+        switch = {"op": "approval_switch_controller", "expected_role": "codex", "expected_generation": 1,
+                  "new_role": "antigravity"}
+        self.assertTrue(svc.handle_coordinator_pipe_request(switch, fixture.high)["ok"])
+        fixture.draft.update(leadRole="antigravity", taskKind="bakeoff",
+                             plan={"antigravity": "Aggregate proposals", "codex": "Write independently",
+                                   "dsh": "Write independently"},
+                             exclusivePaths={r: [f"docs/proposals/bakeoff-1234abcd-{r}.md"] for r in ("dsh", "codex")})
+        self.assertTrue(fixture.propose()["ok"])
+        task_id = fixture.decide(fixture.card())["taskId"]
+        with svc.store.connect() as db:
+            self.assertEqual(set(detect_bound_bakeoff(svc, db, task_id)["participants"]), {"codex", "dsh"})
+            projection = read_sealed_bakeoff_proposals(svc, db, _public_ref("TASK", task_id), roles=["codex"])
+            self.assertEqual(projection["proposals"]["codex"]["state"], "pending")
+            self.assertFalse(projection["proposals"]["codex"]["returned"])
+
     def test_codex_only_draft_requires_enrolled_worker_and_eligible_policy(self):
         from trisession.core import DomainError
 
@@ -57,7 +91,7 @@ class SixProductionFlowTests(unittest.TestCase):
                                            fixture.medium, approval_setup=True)
         self.assertEqual(denied.exception.code, "approval_endpoint_disabled")
 
-    def run_flow(self, executors, *, headless=False, live=None, codex_pin=False, exclusive_paths=None):
+    def run_flow(self, executors, *, headless=False, live=None, codex_pin=False, exclusive_paths=None, lead="codex"):
         fixture = start_fixture.SharedTaskStartTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -73,7 +107,7 @@ class SixProductionFlowTests(unittest.TestCase):
         summary.mkdir()
         codex_worker = headless and "codex" in executors
         broker_worktrees = headless and all(role in ("codex", "dsh", "opencode") for role in executors)
-        roles = tuple(dict.fromkeys(("codex", *executors)))
+        roles = tuple(dict.fromkeys(("codex", lead, *executors)))
         fixture.draft["plan"] = {role: fixture.draft["plan"][role] for role in roles}
         if exclusive_paths is not None:
             fixture.draft["exclusivePaths"] = exclusive_paths
@@ -186,7 +220,36 @@ class SixProductionFlowTests(unittest.TestCase):
 
         if broker_worktrees and codex_pin:
             verify_codex_heartbeat()
-        self.assertEqual(fixture.propose().get("state"), "pending")
+        if lead != "codex":
+            from trisession.lead_router import compute_blueprint_digest
+
+            issuer["allowed_roles"] = ["codex", "antigravity"]
+            lead_workspace = parent / lead
+            lead_workspace.mkdir()
+            with svc.store.connect() as db:
+                db.execute("INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
+                           "transport,verified,verified_at,revoked_at,generation) VALUES (?,?,?,?,'fixture',?,"
+                           "'fixture','mcp-claim','1',?,'','1')",
+                           (lead, lead, lead + "-desktop", "fixture-" + lead, str(lead_workspace), utcnow()))
+            workflow = {"strategyId": "dual", "complexityTier": "L1", "maxReviewRounds": 2,
+                        "gates": {f"gate{i}": True for i in range(1, 5)}}
+            fixture.draft.update(leadRole=lead, projectId="fixture-project", blueprintId="bp-fixture",
+                                 revision=1, expectedRevision=1, workflow=workflow, baseCommit=base)
+            fixture.draft["blueprintDigest"] = compute_blueprint_digest({**fixture.draft, **workflow})
+            switch = {"op": "approval_switch_controller", "expected_role": "codex",
+                      "expected_generation": 1, "new_role": lead}
+            self.assertFalse(svc.handle_coordinator_pipe_request(switch, fixture.medium)["ok"])
+            self.assertFalse(fixture.propose()["ok"])
+            self.assertEqual(svc._read_live_control_state(), ("codex", 1))
+            switched = svc.handle_coordinator_pipe_request(switch, fixture.high)
+            self.assertEqual(switched.get("generation"), 2, switched)
+            self.assertEqual(svc.handle_coordinator_pipe_request(switch, fixture.high)["code"], "stale")
+            revision = {k: fixture.draft[k] for k in ("projectId", "blueprintId", "revision", "blueprintDigest")}
+            registered = svc.handle_coordinator_pipe_request(
+                {**revision, "op": "register_blueprint_revision", "expectedRevision": 0}, fixture.medium)
+            self.assertTrue(registered.get("ok"), registered)
+        proposed = fixture.propose()
+        self.assertEqual(proposed.get("state"), "pending", proposed)
         self.assertEqual(svc.store.rows("tasks"), [])
         start_card = fixture.card()
         if codex_pin:
@@ -198,6 +261,19 @@ class SixProductionFlowTests(unittest.TestCase):
         self.assertEqual(fixture.decide(start_card), decision)
         task = decision["taskId"]
         self.assertTrue(svc._plan_confirmed(task))
+
+        if lead != "codex":
+            reverse = {"op": "approval_switch_controller", "expected_role": lead,
+                       "expected_generation": 2, "new_role": "codex"}
+            self.assertEqual(svc.handle_coordinator_pipe_request(reverse, fixture.high)["code"], "active_task_exists")
+            if not codex_worker:
+                from trisession.core import DomainError
+
+                with self.assertRaises(DomainError) as readonly:
+                    svc._dispatch_in_worktree(svc.task(task), "codex", {"expected_attempt": 0, "base": base},
+                                              actor=lead)
+                self.assertEqual(readonly.exception.code, "worktree_role_read_only")
+                self.assertFalse(svc.store.rows("attempts", task_id=task, role="codex"))
 
         # Simulated host delivery sets only the frozen attempt and workspace.
         for role in roles:
@@ -328,7 +404,7 @@ class SixProductionFlowTests(unittest.TestCase):
 
                         run_id = digest(role)
                         self.assertFalse(broker("headless_take", token=fixture.high, runId=run_id)["ok"])
-                        if codex_worker:
+                        if codex_worker and lead == "codex":
                             bypass = svc._execute_shared_pilot_step({
                                 "op": "shared_pilot_step", "action": "codex_handback", "task_id": task,
                                 "step_id": "summary-instead-of-worker", "payload": {"attempt_no": 1},
@@ -426,8 +502,13 @@ class SixProductionFlowTests(unittest.TestCase):
                 # The service advances reviews and the Codex summary independently.
                 for _ in range(7):
                     start.advance(svc, dep)
-                self.assertEqual({branch["review_state"] for branch in svc.store.rows("branches", task_id=task)},
-                                 {"accepted"})
+                for branch in svc.store.rows("branches", task_id=task):
+                    if branch["write_scope"] == "scope:readonly":
+                        self.assertEqual(branch["current_attempt"], "0")
+                        self.assertEqual(branch["review_state"], "pending")
+                    else:
+                        self.assertEqual(branch["review_state"], "accepted",
+                                         (branch, svc.store.rows("shared_pilot_steps", task_id=task)))
                 if live is None and not broker_worktrees:
                     self.assertEqual(acl.seal.call_count, len(executors) * (2 if headless else 1))
 
@@ -437,8 +518,12 @@ class SixProductionFlowTests(unittest.TestCase):
                 self.assertNotIn("statement", pending)
                 final = fixture.card()
                 self.assertEqual(final["tool"], "accept_task")
+                if lead != "codex":
+                    self.assertEqual(final["leadRole"], lead)
+                    self.assertEqual(final["blueprintDigest"], fixture.draft["blueprintDigest"])
+                    self.assertEqual(final.get("readOnlyRoles", []), [] if codex_worker else ["codex"])
                 if codex_worker:
-                    branch, = final["branches"]
+                    branch, = [row for row in final["branches"] if row["role"] == "codex"]
                     self.assertEqual(branch["execution_origin"], "headless_cli")
                     self.assertEqual(branch["commit_sha"], git("-C", staging, "rev-parse",
                                                                "refs/heads/teamup/" + task + "/codex/a1"))
@@ -452,12 +537,27 @@ class SixProductionFlowTests(unittest.TestCase):
                 intent = svc.handle_coordinator_pipe_request(intent_request, signer)
                 import base64
                 signature = signing_key.sign(base64.b64decode(intent["canonical_b64"])) if broker_worktrees else "a" * 128
+                self.assertEqual(intent["statement"]["issuer_id"], "codex-independent")
+                self.assertEqual(intent["statement"]["role"], "codex")
+                self.assertEqual(intent["statement"]["evidence_sha256"], final["argsSha"])
                 grant = {**intent["statement"], "signature": signature}
                 request = {"op": "accept_task", "args": {"task_id": task, "actor": "codex", "acceptor_grant": grant}}
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, fixture.high)["ok"])
                 if codex_worker:
                     invalid = {**request, "args": {**request["args"], "acceptor_grant": {**grant, "signature": "0" * 128}}}
                     self.assertFalse(svc.handle_coordinator_pipe_request(invalid, signer)["ok"])
+                if lead != "codex":
+                    with svc.store.connect() as db:
+                        old_card, = db.execute("SELECT card_json FROM shared_task_drafts WHERE task_id=?", (task,)).fetchone()
+                        edited = json.loads(old_card)
+                        edited["draft"]["blueprintDigest"] = "c" * 64
+                        edited.pop("displayedDigest")
+                        edited["displayedDigest"] = digest(edited)
+                        db.execute("UPDATE shared_task_drafts SET card_json=? WHERE task_id=?", (canonical(edited), task))
+                    stale = svc.handle_coordinator_pipe_request(request, signer)
+                    self.assertEqual(stale.get("code"), "approval_decision_required", stale)
+                    with svc.store.connect() as db:
+                        db.execute("UPDATE shared_task_drafts SET card_json=? WHERE task_id=?", (old_card, task))
                 applied = svc.handle_coordinator_pipe_request(request, signer)
                 self.assertTrue(applied.get("applied"), applied)
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, signer)["ok"])
@@ -635,6 +735,10 @@ class SixProductionFlowTests(unittest.TestCase):
                 res = pilot.publish_prepared_shared(req, root=root)
                 self.assertTrue(res["ok"], res)
                 self.assertEqual(res["deploymentId"], f"DEP-SIX-PROD-{tag}")
+
+                enrolled = json.loads((root / "private" / "deployment.shared.input.json").read_text(encoding="utf-8"))
+                self.assertEqual(enrolled["trusted_issuers"]["shared-setup"]["allowed_roles"], ["codex", "antigravity"])
+                self.assertEqual(enrolled["trusted_issuers"]["codex-independent"]["allowed_roles"], ["codex"])
 
                 pub_runner = json.loads((root / "public" / "headless-runner.json").read_text(encoding="utf-8"))
                 priv_runner = json.loads((root / "private" / "headless-runner.json").read_text(encoding="utf-8"))

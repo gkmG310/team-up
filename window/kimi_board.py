@@ -122,6 +122,10 @@ DRAFT_STATES = {"pending", "queued", "stale", "expired", "rejected", "committed"
 DRAFT_ERRORS = {
     "bad_task_draft": 400,
     "worktree_base_mismatch": 409,
+    "blueprint_revision_conflict": 409,
+    "controller_binding_required": 409,
+    "stale": 409,
+    "bad_model_override": 400,
     "task_draft_changed": 409,
     "approval_queue_full": 409,
     "task_draft_not_found": 404,
@@ -757,9 +761,9 @@ def make_handler(
     blueprint_lock = threading.RLock()
     gate_lock = threading.RLock()
     lead_session_lock = threading.RLock()
-    lead_session_cache: dict[tuple[str, str, str, str], dict[str, str]] = {}
+    lead_session_cache: dict[tuple[str, str, str, str, str | None], dict[str, str]] = {}
     lead_discussion_states: dict[str, dict[str, Any]] = {}
-    blueprints_cache: dict[str, dict[str, Any]] = {}
+    production_blueprints = shared_config_dir is not None and str(deployment_id).startswith("DEP-SIX-PROD-")
     stored_reviews: list[dict[str, Any]] = []
     pending_policies: list[dict[str, Any]] = []
     sse_stop = stop_event or threading.Event()
@@ -2368,11 +2372,16 @@ def make_handler(
                 "discussion_id", "discussionId",
                 "discussion_state", "discussionState",
                 "preferred_roles", "preferredRoles",
+                "lead_role",
             }
             if not set(data) <= allowed:
                 self._draft_error(400, "bad_lead_discuss_request")
                 return
             mode = data.get("mode", "discuss")
+            selected_lead = data.get("lead_role")
+            if "lead_role" in data and selected_lead not in ("codex", "antigravity"):
+                self._draft_error(400, "bad_lead_role")
+                return
             if mode not in ("discuss", "bakeoff"):
                 self._draft_error(400, "invalid_discuss_mode")
                 return
@@ -2480,7 +2489,7 @@ def make_handler(
             resolved_pins = _resolve_lead_cli_pins() if enable_local_lead_cli else None
             first_turn_sig = hashlib.sha256(messages_list[0]["content"].encode("utf-8")).hexdigest()[:16]
             disc_scope = discussion_id or first_turn_sig
-            cache_key = (project_id, task_id or "", disc_scope, mode)
+            cache_key = (project_id, task_id or "", disc_scope, mode, selected_lead)
             disc_state_key = f"{project_id}|{task_id or ''}|{disc_scope}"
             try:
                 ingress_seq, effective_prior_state, folded_state, ingress_state = _begin_disc_state_ingress(
@@ -2528,6 +2537,7 @@ def make_handler(
                 result = lead_router.discuss_with_lead(
                     messages_list,
                     mode=mode,
+                    lead_role=selected_lead,
                     quotas=quotas,
                     preferred_roles=preferred_roles,
                     local_discusser=lead_discusser,
@@ -2721,6 +2731,7 @@ def make_handler(
                 text=result["reply"],
                 meta={
                     "subkind": "lead_discuss",
+                    "leadRole": selected_lead or "codex",
                     "discussionId": disc_scope,
                     "stateSeq": final_seq,
                     "mode": result["mode"],
@@ -3073,9 +3084,6 @@ def make_handler(
             return quota_pool.read_quota_pools(cc_switch_dir=cc_switch_dir, force_refresh=force_refresh)
 
         def _load_blueprint_record(self, blueprint_id: str) -> dict[str, Any] | None:
-            cached = blueprints_cache.get(blueprint_id)
-            if isinstance(cached, dict):
-                return json.loads(json.dumps(cached, ensure_ascii=False))
             with db_lock, closing(self._open_db()) as conn:
                 row = conn.execute(
                     "SELECT blueprint_json FROM workbench_blueprints WHERE blueprint_id = ?",
@@ -3085,11 +3093,29 @@ def make_handler(
                 try:
                     loaded = json.loads(row[0])
                     if isinstance(loaded, dict):
-                        blueprints_cache[blueprint_id] = loaded
-                        return json.loads(json.dumps(loaded, ensure_ascii=False))
+                        return loaded
                 except json.JSONDecodeError:
                     return None
             return None
+
+        def _register_blueprint(self, bp, previous_revision):
+            if not production_blueprints:
+                return True
+            try:
+                result = draft_call("register_blueprint_revision", projectId=bp["projectId"],
+                                    blueprintId=bp["blueprintId"], revision=bp["revision"],
+                                    expectedRevision=previous_revision, blueprintDigest=bp["blueprintDigest"])
+            except (OSError, RuntimeError, ValueError):
+                result = None
+            if isinstance(result, Mapping):
+                if (result.get("ok") is True and result.get("revision") == bp["revision"]
+                        and result.get("blueprintDigest") == bp["blueprintDigest"]):
+                    return True
+                if result.get("code") == "blueprint_revision_conflict":
+                    self._draft_error(409, "blueprint_revision_conflict")
+                    return False
+            self._draft_error(503, "blueprint_registry_unavailable")
+            return False
 
         def _lead_blueprint_post(self) -> None:
             data = self._read_json_post(max_bytes=MAX_DRAFT_CHAT_BYTES)
@@ -3140,6 +3166,19 @@ def make_handler(
                 self._draft_error(400, "invalid_base_commit")
                 return
             base_commit = raw_base.strip() if isinstance(raw_base, str) else ""
+            if production_blueprints:
+                try:
+                    context = draft_call("blueprint_context")
+                except (OSError, RuntimeError, ValueError):
+                    context = None
+                if (not isinstance(context, Mapping) or context.get("ok") is not True
+                        or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", str(context.get("baseCommit") or ""))):
+                    self._draft_error(503, "blueprint_context_unavailable")
+                    return
+                if base_commit and base_commit != context["baseCommit"]:
+                    self._draft_error(409, "worktree_base_mismatch")
+                    return
+                base_commit = context["baseCommit"]
 
             snap_val, _, _ = self._snapshot()
             quotas = self._live_quotas(snap_val) if isinstance(snap_val, dict) else {}
@@ -3168,8 +3207,9 @@ def make_handler(
                     "revision=excluded.revision, blueprint_json=excluded.blueprint_json, updated_at=excluded.updated_at",
                     (bp["blueprintId"], bp["projectId"], task_ref, int(bp["revision"]), bp_wire, now_ts),
                 )
+                if not self._register_blueprint(bp, 0):
+                    return
                 conn.commit()
-                blueprints_cache[bp["blueprintId"]] = json.loads(bp_wire)
 
             self._draft_json(200, {
                 "ok": True,
@@ -3254,7 +3294,6 @@ def make_handler(
                         "WHERE blueprint_id = ? AND revision = ?",
                         (int(updated["revision"]), bp_wire, now_ts, bp_id, exp_rev),
                     )
-                    conn.commit()
                     if cur.rowcount != 1:
                         row = conn.execute(
                             "SELECT revision FROM workbench_blueprints WHERE blueprint_id = ?",
@@ -3266,7 +3305,9 @@ def make_handler(
                             "currentRevision": int(row[0]) if row else int(current.get("revision") or 1),
                         })
                         return
-                blueprints_cache[bp_id] = json.loads(bp_wire)
+                    if not self._register_blueprint(updated, exp_rev):
+                        return
+                    conn.commit()
 
             self._draft_json(200, {
                 "ok": True,
@@ -3311,8 +3352,12 @@ def make_handler(
                     res = draft_call("pending_drafts_summary", project_id=project_id)
                     if isinstance(res, Mapping) and res.get("ok") is True and isinstance(res.get("drafts"), list):
                         raw_items = list(res["drafts"])
+                    elif production_blueprints:
+                        self._draft_error(503, "pending_drafts_unavailable")
+                        return
                 except (OSError, ValueError, RuntimeError, TypeError):
-                    raw_items = []
+                    self._draft_error(503, "pending_drafts_unavailable")
+                    return
 
             now_ts = time.time()
             sanitized: list[dict[str, Any]] = []
@@ -3667,7 +3712,29 @@ def make_handler(
                     self._draft_error(503, "conclusions_unavailable")
                     return
             else:
-                snap_val, _, _ = self._snapshot()
+                snap_val = None
+                if production_blueprints:
+                    try:
+                        with db_lock, closing(self._open_db()) as conn:
+                            active_project = _resolve_effective_task_project(conn, task_ref, project_id)
+                            if active_project != project_id:
+                                self._draft_error(404, "conclusions_not_found")
+                                return
+                            response = draft_call("task_conclusions_summary", project_id=project_id,
+                                                  task_ref=task_ref, since_seq=since_seq)
+                        if not isinstance(response, Mapping) or response.get("ok") is not True:
+                            missing = isinstance(response, Mapping) and response.get("code") == "conclusions_not_found"
+                            self._draft_error(404 if missing else 503,
+                                              "conclusions_not_found" if missing else "conclusions_unavailable")
+                            return
+                        raw_items = response["conclusions"]
+                        if not isinstance(raw_items, list) or not all(isinstance(row, Mapping) for row in raw_items):
+                            raise ValueError("conclusions_unavailable")
+                    except (KeyError, TypeError, OSError, sqlite3.Error, ValueError, RuntimeError):
+                        self._draft_error(503, "conclusions_unavailable")
+                        return
+                else:
+                    snap_val, _, _ = self._snapshot()
                 snap_task = snap_val.get("task") if isinstance(snap_val, Mapping) and isinstance(snap_val.get("task"), Mapping) else {}
                 if str(snap_task.get("id") or "") == task_ref:
                     for ag in snap_val.get("agents") or ():
@@ -3698,7 +3765,8 @@ def make_handler(
                 gate_states: dict[str, Any] = {}
                 try:
                     with db_lock, closing(self._open_db()) as conn:
-                        msgs = project_store.list_messages(conn, project_id, task_id=task_ref, since_id=0, limit=100)
+                        msgs = ([] if production_blueprints else
+                                project_store.list_messages(conn, project_id, task_id=task_ref, since_id=0, limit=100))
                         gate_rows = conn.execute(
                             "SELECT gate_id, status, review_round, max_review_rounds, comments_json "
                             "FROM workbench_gate_states WHERE task_ref = ?",

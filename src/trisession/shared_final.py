@@ -17,6 +17,42 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def task_routing(conn, task_id):
+    """Read the exact approved plan that may exempt a role from a worker attempt."""
+    from .shared_task_start import approved_card
+
+    try:
+        card = approved_card(conn, task_id)
+    except DomainError as exc:
+        raise ValueError('approved start card is unavailable') from exc
+    if not card:
+        return 'codex', frozenset(), ''
+    draft = card['draft']
+    lead = draft.get('leadRole', 'codex')
+    read_only = frozenset(row['participant'] for row in draft['plan'] if row['write_scope'] == 'scope:readonly')
+    if lead not in Service.ALLOWED_CONTROLLERS or lead in read_only:
+        raise ValueError('invalid approved lead')
+    live = conn.execute("SELECT control_role,generation FROM control_state WHERE id=1").fetchone()
+    binding = conn.execute("SELECT generation,revoked_at FROM bindings WHERE role=?", (lead,)).fetchone()
+    plan = conn.execute("SELECT plan_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    if (not live or tuple(live) != (lead, card['controlGeneration'])
+            or not binding or str(binding[0]) != card['bindingGeneration'] or binding[1]
+            or not plan or json.loads(plan[0]) != draft['plan']):
+        raise ValueError('approved task routing changed')
+    return lead, read_only, draft.get('blueprintDigest', '')
+
+
+def validate_read_only_branch(conn, task_id, role):
+    branch = conn.execute(
+        "SELECT write_scope,current_attempt,status,review_state,handback_state FROM branches WHERE task_id=? AND role=?",
+        (task_id, role)).fetchone()
+    if (not branch or tuple(branch) != ('scope:readonly', '0', 'pending', 'pending', '')
+            or conn.execute("SELECT 1 FROM attempts WHERE task_id=? AND role=? LIMIT 1", (task_id, role)).fetchone()
+            or conn.execute("SELECT 1 FROM receipts WHERE task_id=? AND role=? AND kind IN ('claim','handback','review') LIMIT 1",
+                            (task_id, role)).fetchone()):
+        raise ValueError('read-only role has execution evidence')
+
+
 def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_id, now=None,
                                        _internal_write_transaction=False):
     """Read the display rows and digest in one existing read-only transaction.
@@ -57,12 +93,13 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
     from .shared_task_start import TOOLS, has_policy
     policy = deployment_id.startswith('DEP-SIX-PROD-') and has_policy(conn, task_id)
     authorized = conn.execute("SELECT roles_json FROM task_preauthorizations WHERE task_id=?", (task_id,)).fetchone() if policy else None
+    lead, read_only, blueprint_digest = task_routing(conn, task_id)
     codex_worker = bool(authorized and "codex" in json.loads(authorized[0]))
     try:
         Service._require_six_host_plan(
             plan_entries,
             allow_subset=deployment_id.startswith('DEP-SIX-PROD-'),
-            allow_codex_solo=codex_worker,
+            allow_codex_solo=codex_worker, lead_role=lead,
         )
     except (TypeError, ValueError, KeyError, DomainError) as exc:
         raise ValueError('shared final plan is invalid') from exc
@@ -71,6 +108,9 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
         raise ValueError('shared final branches are incomplete')
     branches = []
     for role, status, review_state, handback_state, attempt, attempt_state, worktree_json in rows:
+        if role in read_only:
+            validate_read_only_branch(conn, task_id, role)
+            continue
         if (status, review_state, handback_state, attempt_state) != ('reviewed', 'accepted', 'final', 'handed_back'):
             raise ValueError('shared final branch is not ready')
         try:
@@ -106,8 +146,10 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
                 raise ValueError('invalid worktree')
             if role == 'codex' and (worktree.get('execution_origin') == 'headless_cli') != codex_worker:
                 raise ValueError('codex handback differs from approved execution role')
-            codex_summary_only = role == 'codex' and not codex_worker
-            if not codex_summary_only:
+            summary_only = role == lead and not (role == 'codex' and codex_worker)
+            if summary_only and worktree:
+                raise ValueError('summary has worker evidence')
+            if not summary_only:
                 if not isinstance(worktree, dict) or not isinstance(artifacts, list) or len(artifacts) != 1:
                     raise ValueError('invalid artifact set')
                 if refs.get('worktree') != worktree:
@@ -119,7 +161,7 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
                          'review_id': review[0], 'commit_sha': commit, 'artifact_sha256': artifact})
         if worktree.get("execution_origin") == "headless_cli":
             branches[-1]["execution_origin"] = "headless_cli"
-        if not codex_summary_only and policy:
+        if not summary_only and policy:
             used = dict(conn.execute("SELECT tool,approval_mode FROM task_policy_uses WHERE task_id=? AND role=?",
                                      (task_id, role)))
             if set(used) != set(TOOLS) or set(used.values()) - {"policy_preauthorized", "human_confirmed"}:
@@ -131,6 +173,12 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
                'material_sha256': root[0], 'session_digest': root[1],
                'evidence_sha256': Service._acceptance_evidence_digest(conn, task_id),
                'expires_at': now + FINAL_APPROVAL_TTL_SECONDS, 'branches': branches}
+    if lead != 'codex':
+        summary['leadRole'] = lead
+    if read_only:
+        summary['readOnlyRoles'] = sorted(read_only)
+    if blueprint_digest:
+        summary['blueprintDigest'] = blueprint_digest
     build_shared_final_card(summary, now=now)
     return summary
 
@@ -146,13 +194,22 @@ def build_shared_final_card(summary, *, now=None):
     now = time.time() if now is None else now
     keys = {'deployment_id', 'ledger_id', 'task_id', 'binding_generation', 'control_generation', 'material_sha256',
             'session_digest', 'evidence_sha256', 'expires_at', 'branches'}
-    if not isinstance(summary, dict) or set(summary) != keys:
+    if not isinstance(summary, dict) or set(summary) - {'leadRole', 'blueprintDigest', 'readOnlyRoles'} != keys:
         raise ValueError('shared final summary is incomplete')
     match = SIX_DEPLOYMENT_RE.fullmatch(str(summary['deployment_id']))
     codex_headless_card = any(
         isinstance(b, dict) and b.get('role') == 'codex' and b.get('execution_origin') == 'headless_cli'
         for b in (summary.get('branches') if isinstance(summary, dict) and isinstance(summary.get('branches'), list) else [])
     )
+    lead = summary.get('leadRole', 'codex')
+    read_only = summary.get('readOnlyRoles', [])
+    if (lead not in Service.ALLOWED_CONTROLLERS or not isinstance(read_only, list)
+            or any(not isinstance(role, str) for role in read_only)
+            or sorted(set(read_only)) != read_only or lead in read_only
+            or ('blueprintDigest' in summary and (not isinstance(summary['blueprintDigest'], str)
+                                                  or not HEX.fullmatch(summary['blueprintDigest'])))
+            or (set(summary) != keys and (not match or match[1] != 'PROD'))):
+        raise ValueError('invalid approved task routing')
     min_prod_branches = 1 if codex_headless_card else 2
     if (not match or summary['ledger_id'] != summary['deployment_id'].replace("DEP-", "LEDGER-", 1)
             or not isinstance(summary['task_id'], str)
@@ -174,25 +231,28 @@ def build_shared_final_card(summary, *, now=None):
                 or ('execution_origin' in branch and (
                     match[1] != 'PROD' or branch['role'] not in ('antigravity', 'kimicode', 'codex', 'opencode', 'dsh')
                     or branch['execution_origin'] != 'headless_cli'))
+                or (lead == 'antigravity' and (
+                    (branch.get('role') == lead and 'execution_origin' in branch)
+                    or (branch.get('role') == 'codex' and branch.get('execution_origin') != 'headless_cli')))
                 or (branch.get('role') == 'codex' and branch.get('execution_origin') == 'headless_cli'
                     and branch.get('approval_mode') != 'policy_preauthorized')
                 or ('approval_mode' in branch and (match[1] != 'PROD'
-                                                   or (branch['role'] == 'codex' and branch.get('execution_origin') != 'headless_cli')
+                                                   or (branch['role'] == lead and branch.get('execution_origin') != 'headless_cli')
                                                    or branch['approval_mode'] not in
                                                    ('policy_preauthorized', 'human_confirmed', 'mixed')))
                 or not isinstance(branch['role'], str) or branch['role'] not in roles
                 or type(branch['attempt']) is not int or branch['attempt'] < 1
                 or any(not isinstance(branch[k], str) or not 0 < len(branch[k]) <= 128 for k in ('handback_id', 'review_id'))):
             raise ValueError('shared final branch is invalid')
-        if branch['role'] != 'codex' or branch.get('execution_origin') == 'headless_cli':
+        if branch['role'] != lead or branch.get('execution_origin') == 'headless_cli':
             if (not isinstance(branch['commit_sha'], str) or not re.fullmatch(r'(?:[a-f0-9]{40}|[a-f0-9]{64})', branch['commit_sha'])
                     or not isinstance(branch['artifact_sha256'], str) or not HEX.fullmatch(branch['artifact_sha256'])):
                 raise ValueError('shared final artifact is invalid')
         elif branch['commit_sha'] != '' or branch['artifact_sha256'] != '':
-            raise ValueError('codex final summary must not invent a worktree')
+            raise ValueError('lead summary must not claim a worktree')
         items.append(dict(branch))
     actual_roles = {item['role'] for item in items}
-    if ('codex' not in actual_roles or len(actual_roles) != len(items)
+    if (lead not in actual_roles or len(actual_roles) != len(items) or not set(read_only) <= roles - actual_roles
             or (match[1] != 'PROD' and actual_roles != roles)):
         raise ValueError('shared final branch roles are incomplete')
     items.sort(key=lambda item: item['role'])
@@ -209,6 +269,9 @@ def build_shared_final_card(summary, *, now=None):
                            **({'approvalMode': item['approval_mode']} if 'approval_mode' in item else {}),
                            **({'executionOrigin': item['execution_origin']} if 'execution_origin' in item else {})}
                           for item in items]}
+    for key in ('leadRole', 'blueprintDigest', 'readOnlyRoles'):
+        if key in summary:
+            card[key] = summary[key]
     card['displayedDigest'] = sha(canonical_json(card).encode())
     return card
 

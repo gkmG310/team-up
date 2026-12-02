@@ -18,6 +18,7 @@ from uuid import uuid4
 INSTALL_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALL_ROOT / "src"))
 from trisession import cc_switch_engine, ops_engine, policy_bridge  # noqa: E402
+from trisession.shared_task_start import DRAFT_OPTIONS, LEAD_CONTROLLERS  # noqa: E402
 from trisession.admin_auth import (  # noqa: E402
     BUILTIN_ADMINS_SID, OWNER_SECURITY_INFORMATION, SE_FILE_OBJECT, call_admin_pipe, detach_console,
     get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
@@ -41,8 +42,7 @@ def submit_task_draft(call, raw):
 
     draft = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields)
     required = {"request_id", "title", "scope", "plan"}
-    optional = {"baseCommit", "taskKind", "exclusivePaths"}
-    if not isinstance(draft, dict) or not required <= draft.keys() <= required | optional:
+    if not isinstance(draft, dict) or not required <= draft.keys() <= required | DRAFT_OPTIONS:
         raise ValueError("任务草案字段不符")
     return call("propose_task", **draft)
 
@@ -664,6 +664,8 @@ def run_window(
 
     policies = {**policy_bridge.POLICY_LABELS, "default": policy_bridge.POLICY_LABELS["auto"]}
     current_policy = tk.StringVar()
+    controller_pin = None
+    switch_lead_label = tk.StringVar(value="主控状态待读取")
 
     entries = tk.Listbox(
         frame,
@@ -877,6 +879,14 @@ def run_window(
                 fields += [("部署", card["deploymentId"]), ("账本", card["ledgerId"])]
             if card.get("controlGeneration") is not None and card.get("signerFingerprint"):
                 fields += [("主控代次", card["controlGeneration"]), ("签发公钥摘要", card["signerFingerprint"])]
+            if card.get("blueprintDigest") and not card.get("draft"):
+                fields.append(("执行蓝图摘要", card["blueprintDigest"]))
+            if card.get("leadRole") and not card.get("draft"):
+                fields.append(("主控", card["leadRole"]))
+                if card.get("controlGeneration") is not None and not card.get("signerFingerprint"):
+                    fields.append(("主控代次", card["controlGeneration"]))
+            if card.get("readOnlyRoles"):
+                fields.append(("只读审查", "、".join(card["readOnlyRoles"])))
             if card.get("hostCompletion") == "not_verified":
                 fields.append(("宿主完成", "未核实"))
             if card.get("rebind"):
@@ -898,6 +908,20 @@ def run_window(
                                ("预授权", "各执行端仅限当前任务的第一次领取和交回。终验另行批准。"),
                                ("宿主证据", "本单已配对的登记证据可使用预授权。"
                                 if policy in ("auto", "turbo") else "原会话只有登记证据时另请人工批准。")))
+                if "requestArgs" in card:
+                    fields.extend((("主控", draft.get("leadRole", "codex")), ("主控代次", card["controlGeneration"]),
+                                   ("展示卡摘要", card["displayedDigest"])))
+                    if "projectId" in draft:
+                        fields.append(("项目", draft["projectId"]))
+                    if "blueprintDigest" in draft:
+                        workflow = draft["workflow"]
+                        fields.extend((("行动方案", draft["blueprintId"]), ("版本", draft["revision"]),
+                                       ("蓝图摘要", draft["blueprintDigest"]),
+                                       ("策略", workflow["strategyId"]), ("复杂度", workflow["complexityTier"]),
+                                       ("启用闸门", "、".join(str(i) for i in range(1, 5) if workflow["gates"][f"gate{i}"])),
+                                       ("最多返工轮次", workflow["maxReviewRounds"])))
+                    if draft.get("modelOverrides"):
+                        fields.append(("按单模型", "、".join(f"{role} · {model}" for role, model in draft["modelOverrides"].items())))
                 for step in draft["plan"]:
                     ep = step.get("exclusive_paths") or []
                     role_desc = (
@@ -908,6 +932,8 @@ def run_window(
                     label = step["participant"]
                     if label == "codex" and card.get("codexWorker") is True:
                         label = "Codex · 独立工作树执行"
+                    elif step.get("write_scope") == "scope:readonly":
+                        label += " · 只读审查"
                     fields.append((label, role_desc))
                 if card.get("baseCommit"):
                     fields.append(("Git 基线", card["baseCommit"]))
@@ -917,7 +943,7 @@ def run_window(
                 body.insert(tk.END, f"{label}  ", "key")
                 body.insert(tk.END, f"{value}")
             for item in card.get("artifacts", []):
-                label = '主控分支' if item['name'] == 'codex' and not item['sha256'] else '工件'
+                label = '主控分支' if item['name'] == card.get('leadRole', 'codex') and not item['sha256'] else '工件'
                 body.insert(tk.END, f"\n{label}  ", "key")
                 body.insert(tk.END, f"{item['name']}  {item['sha256']}")
                 if item.get("attempt") is not None:
@@ -950,6 +976,9 @@ def run_window(
 
     def refresh(*, hide_delay_ms: int = 400):
         nonlocal start_will_queue, active_policy_request, active_switch_request, displayed_switch_key
+        nonlocal controller_pin
+        controller_pin = None
+        switch_lead_label.set("主控状态待读取")
         if provider_switch_store is not None:
             try:
                 pending_sw = provider_switch_store.list_items(status="pending_approval")
@@ -977,6 +1006,11 @@ def run_window(
             result = call("approval_pending")
             if isinstance(result, dict) and result.get("ok") is True:
                 updated = validated_pending_cards(result)
+                controller = result.get("controller")
+                if (manual_binding and isinstance(controller, dict) and controller.get("role") in LEAD_CONTROLLERS
+                        and type(controller.get("generation")) is int and controller["generation"] > 0):
+                    controller_pin = (controller["role"], controller["generation"])
+                    switch_lead_label.set(f"当前主控 {controller_pin[0]} · 代次 {controller_pin[1]}")
                 start_will_queue = result.get("startWillQueue") is True
                 if updated:
                     status.set(f"待确认 {len(updated)} 项")
@@ -1218,6 +1252,42 @@ def run_window(
 
         admin_drawer = ttk.Frame(frame, style="Surface.TFrame", padding=(0, 8, 0, 0))
         ops_label = ttk.Label(admin_drawer, textvariable=ops_line, style="Muted.TLabel")
+        lead_controls = ttk.Frame(admin_drawer, style="Surface.TFrame")
+        lead_controls.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(lead_controls, textvariable=switch_lead_label, style="Muted.TLabel").pack(side=tk.LEFT)
+        lead_mouse = MouseApproval()
+        lead_button = tk.Label(lead_controls, text="切换主控", cursor="hand2", takefocus=False,
+                               padx=8, pady=3, bg="#E2E8F0", fg=fg_primary, font=font_small)
+        lead_button.pack(side=tk.RIGHT)
+
+        def switch_lead(event):
+            from tkinter import messagebox
+
+            pin = controller_pin
+            inside = 0 <= event.x < lead_button.winfo_width() and 0 <= event.y < lead_button.winfo_height()
+            if not pin or not lead_mouse.release(pin if inside else None):
+                return
+            current, generation = pin
+            target = next(role for role in LEAD_CONTROLLERS if role != current)
+            if not messagebox.askyesno("切换主控", f"将主控从 {current}（第 {generation} 代）切换为 {target}？"
+                                       "旧代次的起跑批准将失效。", parent=app, default="no"):
+                return
+            if controller_pin != pin:
+                feedback.set("主控代次已变化，请核对后重试。")
+                return
+            try:
+                reply = call("approval_switch_controller", expected_role=current, expected_generation=generation,
+                             new_role=target)
+                feedback.set("已切换主控，请重新提交任务草案。" if reply.get("ok") is True else "切换未生效，请核对当前任务和绑定。")
+            except (OSError, ValueError):
+                feedback.set("切换结果未知，请核对当前主控。")
+            refresh()
+
+        lead_button.bind("<ButtonPress-1>", lambda _event: lead_mouse.press(controller_pin))
+        lead_button.bind("<ButtonRelease-1>", switch_lead)
+        lead_button.bind("<Leave>", lambda _event: lead_mouse.cancel())
+        app.bind("<FocusOut>", lambda _event: lead_mouse.cancel(), add="+")
+        app.bind("<Unmap>", lambda _event: lead_mouse.cancel(), add="+")
 
         policy_controls = ttk.LabelFrame(admin_drawer, text="审批档位", style="Compact.TLabelframe", padding=6)
         policy_controls.pack(fill=tk.X, pady=(0, 6))
