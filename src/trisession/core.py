@@ -2464,8 +2464,8 @@ class Service:
             os.fsync(out.fileno())
         checksum = hashlib.sha256(body).hexdigest()
         return self.handback(task_id=task_id, role='codex', attempt_no=attempt_no, handback_state='final',
-                             summary='协调器汇总五端已评审交回；不声称来自 Codex 原会话', run_no=1,
-                             assertions=[{'name': 'five_reviewed_handbacks', 'passed': True}],
+                             summary='协调器汇总已评审交回：' + ', '.join(part['role'] for part in parts), run_no=1,
+                             assertions=[{'name': 'selected_handbacks_reviewed', 'passed': True}],
                              evidence=[{'name': 'coordinator_summary', 'path': str(path), 'sha256': checksum}],
                              artifacts=[{'name': 'coordinator_summary', 'path': str(path), 'sha256': checksum}],
                              authorized_roots=[str(directory)], actor='coordinator')
@@ -2864,20 +2864,20 @@ class Service:
                 else:
                     result = getattr(self, action)(task_id=task_id, actor='codex', **payload)
             except (DomainError, OSError, ValueError, sqlite3.Error) as exc:
-                if action != 'dispatch':
+                if action not in ('dispatch', 'codex_handback'):
                     raise
-                code = exc.code if isinstance(exc, DomainError) else 'dispatch_storage_unavailable'
+                code = exc.code if isinstance(exc, DomainError) else f'{action}_storage_unavailable'
                 if not isinstance(code, str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', code):
-                    code = 'dispatch_unverified'
-                # The call may already have touched a host or reserved its worktree.
-                # Preserve the reservation and only add a bounded reason code.
+                    code = f'{action}_unverified'
+                # The host may have received the dispatch or the summary may already exist.
+                # Preserve the reservation and record only a bounded reason code.
                 with self.store.connect() as conn:
                     conn.execute('BEGIN IMMEDIATE')
                     current = conn.execute('SELECT state FROM shared_pilot_steps WHERE step_id=?',
                                            (step_id,)).fetchone()
                     if current and current[0] == 'unknown':
                         steps.note_unknown(conn, step_id=step_id, fingerprint=record['argsSha256'],
-                                           result={'ok': False, 'role': payload['roles'][0],
+                                           result={'ok': False, 'role': payload['roles'][0] if action == 'dispatch' else 'codex',
                                                    'phase': 'unknown', 'code': code})
                     conn.execute('COMMIT')
                 raise
@@ -8784,7 +8784,7 @@ class Service:
                               exit_code=EXIT_BLOCKED)
         binding_for_excl = self.binding(skey_hb) or {}
         excl_root = str(
-            isolated_attempt["target_workspace"] if isolated_attempt.get("worktree_json")
+            isolated_attempt["target_workspace"] if coordinator_codex or isolated_attempt.get("worktree_json")
             else binding_for_excl.get("workspace") or (roots_list[0] if roots_list else "")
         )
         self._check_exclusive_paths(

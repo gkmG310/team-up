@@ -219,6 +219,65 @@ class SharedPilotStepTests(unittest.TestCase):
             self.assertNotIn(str(desktop), [call.args[0] for call in svc._require_workspace_physical_identity.call_args_list])
             svc._assert_frozen_workspace_identity(attempt, str(summary))
 
+    def test_coordinator_summary_respects_frozen_workspace_with_dsh_exclusive_path(self):
+        import hashlib
+        from scripts.six_host_shared_pilot import make_test_plan
+        from trisession.adapters import build_registry
+        from trisession.core import DomainError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            svc = Service(root, build_registry(root, mode='synthetic'))
+            desktop, worker, summary = root / 'desktop', root / 'worker', root / 'codex-summary'
+            for workspace in (desktop, worker, summary):
+                workspace.mkdir()
+            for role, workspace, transport in [('codex', desktop, 'self'), ('dsh', worker, 'synthetic')]:
+                host, session = f'{role}-synthetic', f'{role}-original'
+                evidence = {'method': 'fixture', 'checked_at': datetime.now(timezone.utc).isoformat(),
+                            'host_version': 'fixture', 'host': host, 'session_id': session, 'verified': True}
+                svc.bind(role=role, harness=role, host=host, session_id=session, account='fixture',
+                         workspace=str(workspace), transport=transport, host_version='fixture',
+                         evidence=evidence, verified=True)
+            plan = [entry for entry in make_test_plan() if entry['participant'] in ('codex', 'dsh')]
+            plan[1]['exclusive_paths'] = ['marker.txt']
+            task = svc.create_task(title='Aggregate DSH receipt', plan=plan)['task']['task_id']
+            svc.confirm_plan(task_id=task, expected_version=1)
+            dispatched = svc.dispatch(task_id=task, roles=['dsh'])
+            self.assertTrue(dispatched['ok'], dispatched)
+            artifact = worker / 'marker.txt'
+            artifact.write_bytes(b'DSH marker')
+            sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
+            handback = dict(task_id=task, attempt_no=1, handback_state='final', run_no=1, summary='fixture',
+                            assertions=[{'name': 'marker', 'passed': True}],
+                            evidence=[{'path': str(artifact), 'sha256': sha}],
+                            artifacts=[{'name': 'marker', 'path': str(artifact), 'sha256': sha}])
+            receipt = svc.handback(role='dsh', authorized_roots=[str(worker)], **handback)['receipt']
+            svc.review(task_id=task, role='dsh', attempt_no=1, decision='accept',
+                       handback_id=receipt['receipt_id'])
+            svc._production_mode = svc._shared_ledger_test = True
+            svc._shared_pilot_step_context = {'action': 'dispatch', 'task_id': task,
+                                              'codex_summary_root': str(summary)}
+            self.assertTrue(svc.dispatch(task_id=task, roles=['codex'])['ok'])
+            with svc.store.connect() as db:
+                db.execute("UPDATE attempts SET worktree_json=? WHERE task_id=? AND role='dsh'",
+                           (json.dumps({'commit': 'a' * 40}), task))
+            svc._shared_pilot_step_context = {'action': 'codex_handback', 'task_id': task}
+            # An unrelated worker artifact cannot be submitted as the coordinator summary.
+            with self.assertRaises(DomainError) as rejected:
+                svc.handback(role='codex', actor='coordinator', authorized_roots=[str(summary)], **handback)
+            self.assertEqual(rejected.exception.code, 'exclusive_path_violation')
+            with patch('trisession.admin_auth.verify_protected_path', return_value=True), \
+                    patch.object(svc, '_assert_pinned_worktree'):
+                result = svc._shared_codex_handback(task, 1, 'summary-dsh',
+                                                    {'state_root': str(root), 'service_sid': 'fixture'})
+            self.assertTrue(result['ok'], result)
+            summary_path = summary / f'{task}-summary-dsh.json'
+            data = json.loads(summary_path.read_bytes())
+            self.assertEqual([(p['role'], p['handback'], p['artifact_sha256']) for p in data['branches']],
+                             [('dsh', receipt['receipt_id'], sha)])
+            self.assertEqual(svc._latest_receipt(task, 'codex', 'handback', 'accepted')['receipt_id'],
+                             result['receipt']['receipt_id'])
+
     def test_coordinator_summary_uses_five_current_reviewed_handbacks(self):
         with tempfile.TemporaryDirectory() as directory:
             svc = Service(Path(directory))

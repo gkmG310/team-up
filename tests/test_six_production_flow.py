@@ -36,6 +36,9 @@ class SixProductionFlowTests(unittest.TestCase):
     def test_dsh_and_opencode_workers_from_cold_bindings_to_independent_acceptance(self):
         self.run_flow(("dsh", "opencode"), headless=True)
 
+    def test_dsh_exclusive_file_with_codex_summary_to_independent_acceptance(self):
+        self.run_flow(("dsh",), headless=True, codex_pin=True, exclusive_paths={"dsh": ["artifact.txt"]})
+
     def test_codex_only_draft_requires_enrolled_worker_and_eligible_policy(self):
         from trisession.core import DomainError
 
@@ -54,7 +57,7 @@ class SixProductionFlowTests(unittest.TestCase):
                                            fixture.medium, approval_setup=True)
         self.assertEqual(denied.exception.code, "approval_endpoint_disabled")
 
-    def run_flow(self, executors, *, headless=False, live=None, codex_pin=False):
+    def run_flow(self, executors, *, headless=False, live=None, codex_pin=False, exclusive_paths=None):
         fixture = start_fixture.SharedTaskStartTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -72,6 +75,8 @@ class SixProductionFlowTests(unittest.TestCase):
         broker_worktrees = headless and all(role in ("codex", "dsh", "opencode") for role in executors)
         roles = tuple(dict.fromkeys(("codex", *executors)))
         fixture.draft["plan"] = {role: fixture.draft["plan"][role] for role in roles}
+        if exclusive_paths is not None:
+            fixture.draft["exclusivePaths"] = exclusive_paths
         if live is not None:
             fixture.draft.update(live.draft)
         manual = {"kimiwork", "kimicode", "antigravity"}
@@ -141,7 +146,7 @@ class SixProductionFlowTests(unittest.TestCase):
 
             broker_proof = digest("fixture-broker-credential")
             svc._headless_runner_credential_sha = hashlib.sha256(broker_proof.encode()).hexdigest()
-            svc._headless_runner_roles = executors
+            svc._headless_runner_roles = tuple(dict.fromkeys((*executors, "codex"))) if codex_pin else executors
             svc._headless_runner_live = {}
             for role in set(executors) & manual:
                 runtime = svc._manual_runtimes[role]
@@ -150,8 +155,10 @@ class SixProductionFlowTests(unittest.TestCase):
                     lambda *args, ref=runtime: KimiWorkCoordinator.matches_attempt(ref, *args))
 
         workspaces = {}
+        desktop_workspace = parent / "codex-desktop" if exclusive_paths is not None else summary
+        desktop_workspace.mkdir(exist_ok=True)
         with svc.store.connect() as db:
-            db.execute("UPDATE bindings SET workspace=?,account='fixture' WHERE role='codex'", (str(summary),))
+            db.execute("UPDATE bindings SET workspace=?,account='fixture' WHERE role='codex'", (str(desktop_workspace),))
             if codex_worker or codex_pin:
                 db.execute("UPDATE bindings SET verified='0',host_version='fixture' WHERE role='codex'")
             db.execute("UPDATE acceptor_trust_root SET token_sha256=?,public_session_sha256=? WHERE id=1",
@@ -168,6 +175,17 @@ class SixProductionFlowTests(unittest.TestCase):
                            (role, role, role + "-desktop", "fixture-" + role, str(workspace),
                             "0.2.2-rc.5" if broker_worktrees and role == "dsh" else "fixture",
                             "0" if broker_worktrees else "1", "" if broker_worktrees else utcnow()))
+        def verify_codex_heartbeat():
+            binding = svc.binding("codex")
+            endpoint = {"sessionKey": "codex", "hostType": "codex", "endpointId": "codex",
+                        "host": binding["host"], "account": binding["account"], "workspace": binding["workspace"],
+                        "sessionId": binding["session_id"]}
+            result = svc._verify_shared_live_binding("codex", endpoint, method="protected-desktop-cli-broker")
+            self.assertEqual(result["state"], "binding_verified")
+            self.assertEqual(svc.binding("codex")["generation"], binding["generation"])
+
+        if broker_worktrees and codex_pin:
+            verify_codex_heartbeat()
         self.assertEqual(fixture.propose().get("state"), "pending")
         self.assertEqual(svc.store.rows("tasks"), [])
         start_card = fixture.card()
@@ -445,13 +463,7 @@ class SixProductionFlowTests(unittest.TestCase):
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, signer)["ok"])
         self.assertEqual(svc.task(task)["acceptance_state"], "accepted")
         if codex_pin:
-            binding = svc.binding("codex")
-            endpoint = {"sessionKey": "codex", "hostType": "codex", "endpointId": "codex",
-                        "host": binding["host"], "account": binding["account"], "workspace": binding["workspace"],
-                        "sessionId": binding["session_id"]}
-            upgraded = svc._verify_shared_live_binding("codex", endpoint, method="protected-desktop-cli-broker")
-            self.assertEqual(upgraded["state"], "binding_verified")
-            self.assertEqual(svc.binding("codex")["generation"], binding["generation"])
+            verify_codex_heartbeat()
         with svc.store.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM task_policy_uses WHERE task_id=?", (task,)).fetchone()[0],
                              2 * len(executors))
