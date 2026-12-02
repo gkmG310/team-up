@@ -205,7 +205,7 @@ class ProductionSessionTests(unittest.TestCase):
             with closing(sqlite3.connect(db_path)) as db, db:
                 db.executescript("""
                     CREATE TABLE tasks(task_id, source, acceptance_state, status, cancel_state);
-                    CREATE TABLE branches(task_id, status, review_state, handback_state);
+                    CREATE TABLE branches(task_id, status, review_state, handback_state, write_scope);
                     CREATE TABLE final_acceptance_approvals(
                         task_id, request_id, used, state, created_at, expires_at, statement_expires_at);
                 """)
@@ -213,7 +213,9 @@ class ProductionSessionTests(unittest.TestCase):
                 for task in (rejected, expired, ready, done):
                     db.execute("INSERT INTO tasks VALUES(?, 'real', ?, 'reviewed', 'none')",
                                (task, "accepted" if task == done else ""))
-                    db.executemany("INSERT INTO branches VALUES(?, 'reviewed','accepted','final')", [(task,)] * 6)
+                    db.executemany("INSERT INTO branches VALUES(?, 'reviewed','accepted','final',?)",
+                                   [(task, "scope:merge"), (task, "scope:branch")])
+                    db.execute("INSERT INTO branches VALUES(?, 'pending','pending','','scope:readonly')", (task,))
                 db.execute("INSERT INTO final_acceptance_approvals VALUES(?, 'reject', 0, 'rejected', 1, ?, NULL)",
                            (rejected, time.time() + 60))
                 db.execute("INSERT INTO final_acceptance_approvals VALUES(?, 'expire', 0, 'approved', 2, ?, ?)",
