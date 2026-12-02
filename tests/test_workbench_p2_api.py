@@ -4421,6 +4421,17 @@ function findAll(el, pred, acc = []) {
   await new Promise((r) => setTimeout(r, 20));
   assert.strictEqual(switchCalls.length, 1);
   assert.deepStrictEqual(switchCalls[0], { role: 'codex', providerId: 'codex-alt', requestedBy: 'workbench' });
+  for (const [trigger, panel] of [
+    ['nav-ops-btn', 'workbench-ops-drawer'], ['nav-analytics-btn', 'workbench-analytics-drawer'],
+    ['rail-sessions', 'workbench-sessions-drawer'], ['rail-review', 'workbench-review'],
+  ]) {
+    assert.strictEqual(getEl('todos-split').hidden, true);
+    getEl(trigger).click();
+    assert.strictEqual(getEl('todos-split').hidden, false, trigger);
+    assert.strictEqual(getEl(panel).classList.contains('is-open'), true, panel);
+    getEl('nav-quota-btn').click();
+    assert.strictEqual(getEl(panel).classList.contains('is-open'), false, panel);
+  }
   console.log('PHASE13_WORKBENCH_VM_OK');
   process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

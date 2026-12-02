@@ -1290,6 +1290,10 @@
     const prevView = activeView;
     activeView = view === "quota" ? "quota" : "task";
     const isQuota = activeView === "quota";
+    if (isQuota && activeDrawer) {
+      setDrawer("");
+      navQuotaBtn?.focus({ preventScroll: true });
+    }
     splitPane.hidden = isQuota;
     if (quotaView) quotaView.hidden = !isQuota;
     if (navQuotaBtn) {
@@ -1310,7 +1314,10 @@
 
   navQuotaBtn?.addEventListener("click", () => {
     setActiveView(activeView === "quota" ? "task" : "quota");
-    if (window.innerWidth <= 1024) setMobileSidebarOpen(false);
+    if (window.innerWidth <= 1024) {
+      setMobileSidebarOpen(false);
+      (activeView === "quota" ? quotaSidebarExpand : sidebarExpandBtn)?.focus({ preventScroll: true });
+    }
   });
   quotaBackBtn?.addEventListener("click", () => setActiveView("task"));
 
@@ -1622,8 +1629,10 @@
   }
 
   function setDrawer(next) {
+    if (next && activeView === "quota") setActiveView("task");
     const prev = activeDrawer;
     activeDrawer = next === prev ? "" : next;
+    if (activeDrawer && window.innerWidth <= 1024) setMobileSidebarOpen(false);
     const isReview = activeDrawer === "review";
     const isSessions = activeDrawer === "sessions";
     const isOps = activeDrawer === "ops";
@@ -1651,7 +1660,8 @@
     } else if (isAnalytics) {
       analyticsDrawerClose?.focus({ preventScroll: true });
       void loadAnalyticsSummary();
-    } else if (prev === "review") railReview?.focus({ preventScroll: true });
+    } else if (prev && window.innerWidth <= 1024) sidebarExpandBtn?.focus({ preventScroll: true });
+    else if (prev === "review") railReview?.focus({ preventScroll: true });
     else if (prev === "sessions") railSessions?.focus({ preventScroll: true });
     else if (prev === "ops") navOpsBtn?.focus({ preventScroll: true });
     else if (prev === "analytics") navAnalyticsBtn?.focus({ preventScroll: true });
@@ -1661,16 +1671,10 @@
   railReview?.addEventListener("click", () => setDrawer("review"));
   railSessions?.addEventListener("click", () => setDrawer("sessions"));
   sessionsDrawerClose?.addEventListener("click", () => setDrawer(""));
-  navOpsBtn?.addEventListener("click", () => {
-    setDrawer("ops");
-    if (window.innerWidth <= 1024) setMobileSidebarOpen(false);
-  });
+  navOpsBtn?.addEventListener("click", () => setDrawer("ops"));
   opsDrawerClose?.addEventListener("click", () => setDrawer(""));
   opsRefreshBtn?.addEventListener("click", () => void loadOpsStatus());
-  navAnalyticsBtn?.addEventListener("click", () => {
-    setDrawer("analytics");
-    if (window.innerWidth <= 1024) setMobileSidebarOpen(false);
-  });
+  navAnalyticsBtn?.addEventListener("click", () => setDrawer("analytics"));
   analyticsDrawerClose?.addEventListener("click", () => setDrawer(""));
   analyticsRefreshBtn?.addEventListener("click", () => void loadAnalyticsSummary());
   analyticsWindowSelect?.addEventListener("change", () => void loadAnalyticsSummary());
