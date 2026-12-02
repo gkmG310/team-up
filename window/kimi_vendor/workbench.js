@@ -2028,6 +2028,16 @@
     if (changed && activeView === "quota") renderQuotaDashboard();
   }
 
+  const switchableApps = new Set(["codex", "kimi", "opencode"]);
+  const switchableRoles = new Set(["codex", "kimicode", "opencode"]);
+
+  function isProviderSwitchSupported(pv, roleId) {
+    if (typeof pv?.switchSupported === "boolean") return pv.switchSupported;
+    const app = String(pv?.appType || "").trim().toLowerCase();
+    if (app) return switchableApps.has(app);
+    return switchableRoles.has(String(roleId || "").trim().toLowerCase());
+  }
+
   function renderQuotaDashboard() {
     const snapshot = window.SANYUAN_SAMPLE || {};
     const live = !isSnapshotStale();
@@ -2142,7 +2152,7 @@
         const ratio = validQuotaRatio(q?.[key]);
         const row = node("div", "", "quota-bar-row");
         if (ratio === null) {
-          const emptyText = key === "remainingRatio" && hasData ? "未设上限" : (hasData ? "—" : "未上报");
+          const emptyText = hasData ? "—" : "未上报";
           row.append(node("span", label), node("span", emptyText, "quota-value is-unreported"));
           const track = node("div", "", "quota-bar-track is-unreported");
           bars.append(row, track);
@@ -2166,38 +2176,51 @@
 
       if (provList.length) {
         const swRow = node("div", "", "quota-provider-row");
-        const sel = node("select", "", "quota-provider-select");
-        sel.setAttribute("aria-label", `${roleName} Provider 切换`);
-        for (const pv of provList) {
-          const opt = node("option", pv.name + (pv.isCurrent ? "（当前）" : ""));
-          opt.value = pv.id;
-          if (pv.isCurrent) opt.selected = true;
-          sel.append(opt);
-        }
-        const swBtn = node("button", "申请切换", "button button-secondary quota-switch-btn");
-        swBtn.type = "button";
-        swBtn.addEventListener("click", async () => {
-          const chosenId = sel.value;
-          const chosen = provList.find((pv) => pv.id === chosenId);
-          swBtn.disabled = true;
-          const res = await apiJson("/api/providers/switch", {
-            method: "POST",
-            body: { role: roleId, providerId: chosenId, requestedBy: "workbench" },
-          });
-          swBtn.disabled = false;
-          if (res.ok && res.data?.status === "pending_approval") {
-            showToast(`已提交 ${roleName} 切换至「${chosen?.name || chosenId}」，请在 High IL 确认窗物理批准`, "ok");
-            void refreshQuotasApi();
-          } else {
-            showToast("无法提交配置切换请求", "warn");
+        const switchableProvs = provList.filter((pv) => isProviderSwitchSupported(pv, roleId));
+        if (switchableProvs.length) {
+          const sel = node("select", "", "quota-provider-select");
+          sel.setAttribute("aria-label", `${roleName} Provider 切换`);
+          const defaultPv = switchableProvs.find((pv) => pv.isCurrent) || switchableProvs[0];
+          for (const pv of switchableProvs) {
+            const opt = node("option", pv.name + (pv.isCurrent ? "（当前）" : ""));
+            opt.value = pv.id;
+            if (pv.id === defaultPv.id) opt.selected = true;
+            sel.append(opt);
           }
-        });
-        swRow.append(sel, swBtn);
-        card.append(swRow);
+          sel.value = defaultPv.id;
+          const swBtn = node("button", "申请切换", "button button-secondary quota-switch-btn");
+          swBtn.type = "button";
+          swBtn.addEventListener("click", async () => {
+            const chosenId = sel.value;
+            const chosen = switchableProvs.find((pv) => pv.id === chosenId);
+            if (!chosen || !isProviderSwitchSupported(chosen, roleId)) return;
+            swBtn.disabled = true;
+            const res = await apiJson("/api/providers/switch", {
+              method: "POST",
+              body: { role: roleId, providerId: chosenId, requestedBy: "workbench" },
+            });
+            swBtn.disabled = false;
+            if (res.ok && res.data?.status === "pending_approval") {
+              showToast(`已提交 ${roleName} 切换至「${chosen?.name || chosenId}」，请在 High IL 确认窗物理批准`, "ok");
+              void refreshQuotasApi();
+            } else {
+              showToast("无法提交配置切换请求", "warn");
+            }
+          });
+          swRow.append(sel, swBtn);
+          card.append(swRow);
 
-        const pendingSw = pendingProviderSwitches.find((item) => item.role === roleId);
-        if (pendingSw) {
-          card.append(node("div", `待确认窗批准：${pendingSw.providerName}`, "quota-switch-pending"));
+          const pendingSw = pendingProviderSwitches.find((item) => item.role === roleId);
+          if (pendingSw) {
+            card.append(node("div", `待确认窗批准：${pendingSw.providerName}`, "quota-switch-pending"));
+          }
+        } else {
+          const currentPv = provList.find((pv) => pv.isCurrent) || provList[0];
+          const viewLabel = provList.length > 1
+            ? `${currentPv.name} 等 ${provList.length} 项 · 仅查看`
+            : `${currentPv.name} · 仅查看`;
+          swRow.append(node("span", viewLabel, "workbench-session-meta"));
+          card.append(swRow);
         }
       }
       return card;
