@@ -1069,7 +1069,7 @@ class HeadlessDesktopTests(unittest.TestCase):
             argv_oc_2 = desktop.command("opencode", oc_exe, worktree, {
                 **run, "resumeSessionId": "ses_oc_99", "resumeTaskId": "TASK-5CLI", "resumeWorkspace": str(worktree), "resumeTurns": 1,
             })
-            self.assertEqual(argv_oc_2[6:8], ["--session", "ses_oc_99"])
+            self.assertEqual(argv_oc_2[-3:-1], ["--session", "ses_oc_99"])
             argv_dsh_2 = desktop.command("dsh", dsh_exe, worktree, {
                 **run, "resumeSessionId": "session-dsh-9", "resumeTaskId": "TASK-5CLI", "resumeWorkspace": str(worktree), "resumeTurns": 1,
             })
