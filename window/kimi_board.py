@@ -11,9 +11,13 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 import hashlib
+import importlib
+import inspect
 import json
+import math
 import os
 import re
+import secrets
 import select
 import socket
 import sqlite3
@@ -22,6 +26,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,10 +40,12 @@ from trisession import (
     cc_switch_engine,
     chat_events,
     lead_router,
+    model_probe,
     ops_engine,
     policy_bridge,
     project_store,
     quota_collector,
+    quota_pool,
     quota_telemetry,
     readable_diff,
     review_runner,
@@ -69,16 +76,24 @@ WORKBENCH_CSP = SHARED_CSP.replace("connect-src 'none'", "connect-src 'self'")
 DRAFT_STATUS_PATH = "/api/drafts/status"
 DRAFT_PROPOSE_PATH = "/api/drafts/propose"
 DRAFT_CHAT_PATH = "/api/drafts/chat"
+DRAFT_PENDING_PATH = "/api/drafts/pending"
 DIFF_PATH = "/api/diff"
 PROJECTS_PATH = "/api/projects"
 TASK_MESSAGES_RE = re.compile(r"^/api/tasks/([^/]+)/messages$")
 TASK_MANAGE_RE = re.compile(r"^/api/tasks/([^/]+)/manage$")
+TASK_GATE_DECIDE_RE = re.compile(r"^/api/tasks/([^/]+)/gates/([^/]+)/decide$")
+TASK_CONCLUSIONS_RE = re.compile(r"^/api/tasks/([^/]+)/conclusions$")
 QUOTAS_PATH = "/api/quotas"
+QUOTA_POOLS_PATH = "/api/quota-pools"
+QUOTA_POOLS_REFRESH_PATH = "/api/quota-pools/refresh"
+MODELS_PATH = "/api/models"
 PROVIDERS_PATH = "/api/providers"
 PROVIDERS_SWITCH_PATH = "/api/providers/switch"
 LEAD_PLAN_PATH = "/api/lead/plan"
 LEAD_DISCUSS_PATH = "/api/lead/discuss"
 LEAD_BAKEOFF_SUMMARY_PATH = "/api/lead/bakeoff-summary"
+LEAD_BLUEPRINT_PATH = "/api/lead/blueprint"
+LEAD_BLUEPRINT_REVISE_PATH = "/api/lead/blueprint/revise"
 EVENTS_PATH = "/api/events"
 POLICY_REQUEST_PATH = "/api/policy/request"
 APPROVAL_FOCUS_PATH = "/api/approval/focus"
@@ -517,6 +532,190 @@ def _host_configs_from_snapshot(
     return configs
 
 
+_SAFE_PENDING_REL_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]{1,128}$")
+_SAFE_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,96}$")
+_SAFE_IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+_PENDING_DRAFT_MAX_ITEMS = 8
+_PENDING_DRAFT_FIELDS = (
+    "requestId",
+    "title",
+    "scope",
+    "leadRole",
+    "planSummary",
+    "exclusivePaths",
+    "modelOverrides",
+    "blueprintDigest",
+    "sourceOrigin",
+    "expiresAt",
+)
+
+
+def _load_optional_trisession_module(module_name: str):
+    full_name = f"trisession.{module_name}"
+    mod = sys.modules.get(full_name)
+    if mod is not None:
+        return mod
+    try:
+        return importlib.import_module(full_name)
+    except ImportError:
+        return None
+
+
+def _call_with_supported_kwargs(fn: Callable[..., Any], **kwargs: Any) -> Any:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn()
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(**kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in params}
+    return fn(**filtered)
+
+
+def _is_safe_project_rel_path(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    p = value.strip()
+    if (
+        not p
+        or p.startswith("/")
+        or "\\" in p
+        or ":" in p
+        or not _SAFE_PENDING_REL_PATH_RE.fullmatch(p)
+    ):
+        return False
+    return all(part not in ("", ".", "..") for part in p.split("/"))
+
+
+def _clean_text_bounded(value: object, *, max_chars: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    norm = value.replace("\r\n", "\n").replace("\r", "\n")
+    redacted = readable_diff.redact_secrets_only(norm)
+    cleaned = "".join(
+        ch for ch in redacted
+        if ch == "\n" or not unicodedata.category(ch).startswith("C")
+    ).strip()
+    if len(cleaned) > max_chars:
+        return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+    return cleaned
+
+
+def _sanitize_pending_draft_item(
+    raw: Any,
+    *,
+    now: float,
+    project_filter: str | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    req_id = str(raw.get("requestId") or raw.get("request_id") or "").strip().lower()
+    if not DRAFT_ID.fullmatch(req_id):
+        return None
+    expires_raw = raw.get("expiresAt") if "expiresAt" in raw else raw.get("expires_at")
+    if isinstance(expires_raw, bool) or not isinstance(expires_raw, (int, float)):
+        return None
+    expires_at = float(expires_raw)
+    if not math.isfinite(expires_at) or expires_at <= now:
+        return None
+
+    draft_inner = raw.get("draft") if isinstance(raw.get("draft"), Mapping) else {}
+    raw_proj = raw.get("projectId") or raw.get("project_id") or draft_inner.get("projectId")
+    item_project = raw_proj.strip() if isinstance(raw_proj, str) and raw_proj.strip() else project_store.DEFAULT_PROJECT_ID
+    if project_filter and item_project != project_filter:
+        return None
+
+    title_raw = raw.get("title") or draft_inner.get("title") or ""
+    scope_raw = raw.get("scope") or draft_inner.get("scope") or ""
+    lead_raw = str(raw.get("leadRole") or draft_inner.get("leadRole") or "codex").strip().lower()
+    lead_role = lead_raw if lead_raw in lead_router.CONTROLLERS else "codex"
+
+    # Build bounded planSummary + project-relative-only exclusivePaths without leaking High card metadata.
+    plan_summary: dict[str, str] = {}
+    ep_out: dict[str, list[str]] = {}
+
+    raw_ps = raw.get("planSummary")
+    if isinstance(raw_ps, Mapping):
+        for role_k, desc_v in list(raw_ps.items())[:6]:
+            rk = str(role_k or "").strip().lower()
+            if rk in SHARED_ROLE_NAMES:
+                plan_summary[rk] = _clean_text_bounded(str(desc_v or ""), max_chars=200)
+    elif isinstance(raw_ps, str) and raw_ps.strip():
+        plan_summary["_summary"] = _clean_text_bounded(raw_ps, max_chars=200)
+
+    raw_plan = raw.get("plan") if isinstance(raw.get("plan"), (Mapping, list)) else draft_inner.get("plan")
+    if not plan_summary and isinstance(raw_plan, Mapping):
+        for role_k, desc_v in list(raw_plan.items())[:6]:
+            rk = str(role_k or "").strip().lower()
+            if rk in SHARED_ROLE_NAMES:
+                plan_summary[rk] = _clean_text_bounded(str(desc_v or ""), max_chars=200)
+    elif isinstance(raw_plan, list):
+        for entry in raw_plan[:6]:
+            if not isinstance(entry, Mapping):
+                continue
+            rk = str(entry.get("participant") or entry.get("role") or "").strip().lower()
+            if rk not in SHARED_ROLE_NAMES:
+                continue
+            if rk not in plan_summary:
+                plan_summary[rk] = _clean_text_bounded(
+                    str(entry.get("task_role") or entry.get("deliverable") or ""),
+                    max_chars=200,
+                )
+            raw_ep_list = entry.get("exclusive_paths") or entry.get("exclusivePaths")
+            if isinstance(raw_ep_list, list):
+                safe_paths = [
+                    readable_diff.redact_secrets_only(p.strip())
+                    for p in raw_ep_list[:8]
+                    if _is_safe_project_rel_path(p)
+                ]
+                if safe_paths:
+                    ep_out[rk] = safe_paths
+
+    raw_ep_map = raw.get("exclusivePaths") if isinstance(raw.get("exclusivePaths"), Mapping) else draft_inner.get("exclusivePaths")
+    if isinstance(raw_ep_map, Mapping):
+        for role_k, paths_v in list(raw_ep_map.items())[:6]:
+            rk = str(role_k or "").strip().lower()
+            if rk not in SHARED_ROLE_NAMES or not isinstance(paths_v, list):
+                continue
+            safe_paths = [
+                readable_diff.redact_secrets_only(p.strip())
+                for p in paths_v[:8]
+                if _is_safe_project_rel_path(p)
+            ]
+            if safe_paths:
+                ep_out[rk] = safe_paths
+
+    raw_mo = raw.get("modelOverrides") if isinstance(raw.get("modelOverrides"), Mapping) else draft_inner.get("modelOverrides")
+    mo_out: dict[str, str] = {}
+    if isinstance(raw_mo, Mapping):
+        for role_k, mid_v in list(raw_mo.items())[:6]:
+            rk = str(role_k or "").strip().lower()
+            if rk in SHARED_ROLE_NAMES and isinstance(mid_v, str):
+                ms = mid_v.strip()
+                if ms and not ms.startswith("-") and _SAFE_MODEL_ID_RE.fullmatch(ms):
+                    mo_out[rk] = ms
+
+    bp_digest_raw = str(raw.get("blueprintDigest") or draft_inner.get("blueprintDigest") or "").strip().lower()
+    bp_digest = bp_digest_raw if re.fullmatch(r"[0-9a-f]{64}", bp_digest_raw) else ""
+
+    src_raw = str(raw.get("sourceOrigin") or raw.get("source") or "workbench").strip()
+    source_origin = _clean_text_bounded(src_raw, max_chars=64) or "workbench"
+
+    return {
+        "requestId": req_id,
+        "title": _clean_text_bounded(title_raw, max_chars=160),
+        "scope": _clean_text_bounded(scope_raw, max_chars=600),
+        "leadRole": lead_role,
+        "planSummary": plan_summary,
+        "exclusivePaths": ep_out,
+        "modelOverrides": mo_out,
+        "blueprintDigest": bp_digest,
+        "sourceOrigin": source_origin,
+        "expiresAt": expires_at,
+    }
+
+
 def make_handler(
     state: WindowState | SharedWindowState | None,
     demo: bool,
@@ -542,17 +741,25 @@ def make_handler(
     ops_provider=None,
     cc_switch_dir: Path | None = None,
     provider_switch_store: cc_switch_engine.SwitchQueueStore | None = None,
+    pending_drafts_provider=None,
+    models_provider=None,
+    quota_pools_provider=None,
+    conclusions_provider=None,
     sse_heartbeat_sec: float = 5.0,
     stop_event: threading.Event | None = None,
 ):
     bus = event_bus or chat_events.ChatEventBus()
+    server_epoch = f"ep-{os.getpid()}-{secrets.token_hex(6)}"
     bus_cond = threading.Condition()
     db_lock = threading.Lock()
     reviews_lock = threading.Lock()
     policy_lock = threading.Lock()
+    blueprint_lock = threading.RLock()
+    gate_lock = threading.RLock()
     lead_session_lock = threading.RLock()
     lead_session_cache: dict[tuple[str, str, str, str], dict[str, str]] = {}
     lead_discussion_states: dict[str, dict[str, Any]] = {}
+    blueprints_cache: dict[str, dict[str, Any]] = {}
     stored_reviews: list[dict[str, Any]] = []
     pending_policies: list[dict[str, Any]] = []
     sse_stop = stop_event or threading.Event()
@@ -620,6 +827,36 @@ def make_handler(
                 conn.execute("ALTER TABLE lead_discussion_state ADD COLUMN state_seq INTEGER NOT NULL DEFAULT 0")
             if "turn_count" not in disc_cols:
                 conn.execute("ALTER TABLE lead_discussion_state ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 0")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS workbench_blueprints ("
+                "blueprint_id TEXT PRIMARY KEY, "
+                "project_id TEXT NOT NULL, "
+                "task_ref TEXT NOT NULL DEFAULT '', "
+                "revision INTEGER NOT NULL, "
+                "blueprint_json TEXT NOT NULL, "
+                "updated_at INTEGER NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS workbench_gate_states ("
+                "task_ref TEXT NOT NULL, "
+                "gate_id TEXT NOT NULL, "
+                "status TEXT NOT NULL, "
+                "review_round INTEGER NOT NULL DEFAULT 0, "
+                "max_review_rounds INTEGER NOT NULL DEFAULT 2, "
+                "comments_json TEXT NOT NULL DEFAULT '[]', "
+                "updated_at INTEGER NOT NULL, "
+                "PRIMARY KEY (task_ref, gate_id))"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS workbench_gate_decisions ("
+                "task_ref TEXT NOT NULL, "
+                "gate_id TEXT NOT NULL, "
+                "idempotency_key TEXT NOT NULL, "
+                "request_hash TEXT NOT NULL, "
+                "response_json TEXT NOT NULL, "
+                "created_at INTEGER NOT NULL, "
+                "PRIMARY KEY (task_ref, gate_id, idempotency_key))"
+            )
             conn.commit()
             db_state["ready"] = True
         return conn
@@ -1656,6 +1893,7 @@ def make_handler(
                 "taskRef": task_ref,
                 "messages": messages,
                 "cursor": cursor,
+                "serverEpoch": server_epoch,
             })
 
         def _task_messages_post(self, raw_task_ref: str) -> None:
@@ -1695,6 +1933,12 @@ def make_handler(
             title = data.get("title", "")
             raw_meta = data.get("meta")
             note_meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            for reserved_k in (
+                "receiptId", "receipt_id", "files", "checkText", "checkSummary",
+                "selfCheck", "checkPassed", "actualModel", "modelId",
+                "requestedModel", "citations",
+            ):
+                note_meta.pop(reserved_k, None)
             note_meta["deliveryMode"] = "local_workbench_note"
             note_meta["deliveredToHosts"] = False
             try:
@@ -1728,6 +1972,7 @@ def make_handler(
                 "event": event,
                 "deliveryMode": "local_workbench_note",
                 "deliveredToHosts": False,
+                "serverEpoch": server_epoch,
             })
 
         def _cc_snapshot(self) -> dict[str, Any]:
@@ -2503,8 +2748,9 @@ def make_handler(
             role: str,
             *,
             allowed_paths: Iterable[str] | None = None,
+            lead_role: str = "codex",
         ) -> dict[str, Any]:
-            if role == "codex":
+            if role == lead_role:
                 return {"files": [], "truncated": False, "diffMode": "none"}
             allowed_set = {str(p).strip() for p in (allowed_paths or ()) if isinstance(p, str) and p.strip()}
             if readable_diff_fn is not None or diff_repo_resolver is not None:
@@ -2533,6 +2779,7 @@ def make_handler(
             allowed = {
                 "task_ref", "taskRef", "task_id", "taskId",
                 "project_id", "projectId",
+                "lead_role", "leadRole",
                 "roles", "participants", "prompt",
             }
             if not set(data) <= allowed:
@@ -2550,6 +2797,13 @@ def make_handler(
                 except ValueError:
                     self._draft_error(400, "invalid_task_id")
                     return
+            raw_lead_role = data.get("lead_role", data.get("leadRole"))
+            explicit_lead_role: str | None = None
+            if raw_lead_role is not None:
+                if not isinstance(raw_lead_role, str) or raw_lead_role.strip().lower() not in lead_router.CONTROLLERS:
+                    self._draft_error(400, "bad_lead_role")
+                    return
+                explicit_lead_role = raw_lead_role.strip().lower()
             raw_prompt = data.get("prompt", "")
             if raw_prompt == "":
                 prompt = ""
@@ -2559,7 +2813,18 @@ def make_handler(
                     self._draft_error(400, "invalid_bakeoff_prompt")
                     return
                 prompt = norm_prompt
-            worker_roles = SHARED_ROLE_NAMES.keys() - {"codex"}
+
+            verified = self._require_live_snapshot_task(project_id=project_id, task_ref=task_ref)
+            if verified is None:
+                return
+            snapshot, live_task_id, trusted_project_id = verified
+
+            task_obj = snapshot.get("task") if isinstance(snapshot.get("task"), dict) else {}
+            bakeoff_meta = task_obj.get("bakeoff") if isinstance(task_obj.get("bakeoff"), dict) else {}
+            snap_lead_raw = str(bakeoff_meta.get("leadRole") or task_obj.get("leadRole") or "codex").strip().lower()
+            lead_role = explicit_lead_role or (snap_lead_raw if snap_lead_raw in lead_router.CONTROLLERS else "codex")
+            worker_roles = SHARED_ROLE_NAMES.keys() - {lead_role}
+
             raw_roles = data.get("roles", data.get("participants"))
             requested_roles: list[str] | None = None
             if raw_roles is not None:
@@ -2571,16 +2836,8 @@ def make_handler(
                     return
                 requested_roles = list(dict.fromkeys(r.strip().lower() for r in raw_roles))
 
-            verified = self._require_live_snapshot_task(project_id=project_id, task_ref=task_ref)
-            if verified is None:
-                return
-            snapshot, live_task_id, trusted_project_id = verified
-
             budget = float(lead_request_budget_sec) if isinstance(lead_request_budget_sec, (int, float)) and lead_request_budget_sec > 0 else 25.0
             req_deadline = time.monotonic() + budget
-
-            task_obj = snapshot.get("task") if isinstance(snapshot.get("task"), dict) else {}
-            bakeoff_meta = task_obj.get("bakeoff") if isinstance(task_obj.get("bakeoff"), dict) else {}
 
             agent_map: dict[str, dict[str, Any]] = {}
             for agent in snapshot.get("agents") or ():
@@ -2623,8 +2880,12 @@ def make_handler(
                 if isinstance(board_res, dict):
                     if board_res.get("ok") is not True:
                         code = str(board_res.get("code") or "not_a_bakeoff_task")
-                        self._draft_error(409 if code == "not_a_bakeoff_task" else 503, code)
-                        return
+                        if code == "unknown_op" and (readable_diff_fn is not None or diff_repo_resolver is not None):
+                            board_res = None
+                        else:
+                            self._draft_error(409 if code == "not_a_bakeoff_task" else 503, code)
+                            return
+                if isinstance(board_res, dict):
                     raw_prop_map = board_res.get("proposals")
                     if not isinstance(raw_prop_map, dict):
                         self._draft_error(503, "bakeoff_proposals_unavailable")
@@ -2633,6 +2894,8 @@ def make_handler(
                         if not isinstance(role_key, str) or not isinstance(raw_prop, dict):
                             continue
                         r_norm = role_key.strip().lower()
+                        if r_norm not in worker_roles:
+                            continue
                         if requested_roles is not None and r_norm not in requested_roles:
                             continue
                         files_list: list[dict[str, Any]] = []
@@ -2664,13 +2927,19 @@ def make_handler(
                     self._draft_error(503, "bakeoff_proposals_unavailable")
                     return
                 prop_paths = bakeoff_meta.get("proposalPaths") if isinstance(bakeoff_meta.get("proposalPaths"), dict) else {}
-                participants = (
-                    [r for r in requested_roles if r in agent_map]
-                    if requested_roles is not None
-                    else list(bakeoff_meta.get("participants") or agent_map.keys())
-                )
+                if requested_roles is not None:
+                    participants = [r for r in requested_roles if r in agent_map]
+                else:
+                    raw_part_list = list(bakeoff_meta.get("participants") or agent_map.keys())
+                    if lead_role == "antigravity" and "codex" in prop_paths and "codex" not in raw_part_list:
+                        raw_part_list.append("codex")
+                    participants = lead_router.derive_bakeoff_authors(
+                        raw_part_list,
+                        lead_role=lead_role,
+                        exclusive_paths=prop_paths or None,
+                    )
                 for role in participants:
-                    if role == "codex" or role not in agent_map:
+                    if role == lead_role or role not in agent_map:
                         continue
                     if time.monotonic() >= req_deadline:
                         self._draft_error(504, "bakeoff_summary_timeout")
@@ -2678,7 +2947,9 @@ def make_handler(
                     agent = agent_map.get(role) or {}
                     act = agent.get("activity") if isinstance(agent.get("activity"), dict) else {}
                     allowed_paths = prop_paths.get(role) if isinstance(prop_paths.get(role), list) else None
-                    diff_info = self._load_role_proposal_readonly(live_task_id, role, allowed_paths=allowed_paths)
+                    diff_info = self._load_role_proposal_readonly(
+                        live_task_id, role, allowed_paths=allowed_paths, lead_role=lead_role,
+                    )
                     proposals[role] = {
                         "state": str(act.get("state") or ""),
                         "receipts": list(agent.get("receipts") or []),
@@ -2704,6 +2975,7 @@ def make_handler(
                     require_pin=bool(enable_local_lead_cli and lead_synthesizer is None),
                     deadline=req_deadline,
                     timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, max(0.05, req_deadline - time.monotonic())),
+                    lead_role=lead_role,
                 )
             except TimeoutError:
                 _record_backend_telemetry(
@@ -2711,6 +2983,7 @@ def make_handler(
                     action="summary",
                     project_id=trusted_project_id,
                     task_id=live_task_id,
+                    mode=lead_role,
                     outcome="timeout",
                     reason_code="bakeoff_summary_timeout",
                 )
@@ -2726,6 +2999,7 @@ def make_handler(
                     action="summary",
                     project_id=trusted_project_id,
                     task_id=live_task_id,
+                    mode=lead_role,
                     outcome="timeout",
                     reason_code="bakeoff_summary_timeout",
                 )
@@ -2735,7 +3009,7 @@ def make_handler(
             sender_role = (
                 result["controllerUsed"]
                 if result.get("controllerUsed") in SHARED_ROLE_NAMES
-                else "codex"
+                else lead_role
             )
             bo_cache = result.get("cacheHints") if isinstance(result.get("cacheHints"), dict) else {}
             _record_backend_telemetry(
@@ -2774,6 +3048,780 @@ def make_handler(
                 "ok": True,
                 "bakeoff": result,
                 "event": event,
+                "serverEpoch": server_epoch,
+            })
+
+        def _get_models_snapshot(self) -> dict[str, Any]:
+            if callable(models_provider):
+                data = _call_with_supported_kwargs(models_provider, cc_switch_dir=cc_switch_dir)
+                if isinstance(data, Mapping):
+                    return dict(data)
+            try:
+                return model_probe.probe_host_models(cc_switch_dir=cc_switch_dir)
+            except (OSError, ValueError, sqlite3.Error):
+                return {"schema": "teamup.model_probe.v1", "probedAt": "", "roles": {}}
+
+        def _get_quota_pools_snapshot(self, *, force_refresh: bool = False) -> dict[str, Any]:
+            if callable(quota_pools_provider):
+                data = _call_with_supported_kwargs(
+                    quota_pools_provider,
+                    force_refresh=force_refresh,
+                    cc_switch_dir=cc_switch_dir,
+                )
+                if isinstance(data, Mapping):
+                    return dict(data)
+            return quota_pool.read_quota_pools(cc_switch_dir=cc_switch_dir, force_refresh=force_refresh)
+
+        def _load_blueprint_record(self, blueprint_id: str) -> dict[str, Any] | None:
+            cached = blueprints_cache.get(blueprint_id)
+            if isinstance(cached, dict):
+                return json.loads(json.dumps(cached, ensure_ascii=False))
+            with db_lock, closing(self._open_db()) as conn:
+                row = conn.execute(
+                    "SELECT blueprint_json FROM workbench_blueprints WHERE blueprint_id = ?",
+                    (blueprint_id,),
+                ).fetchone()
+            if row and isinstance(row[0], str):
+                try:
+                    loaded = json.loads(row[0])
+                    if isinstance(loaded, dict):
+                        blueprints_cache[blueprint_id] = loaded
+                        return json.loads(json.dumps(loaded, ensure_ascii=False))
+                except json.JSONDecodeError:
+                    return None
+            return None
+
+        def _lead_blueprint_post(self) -> None:
+            data = self._read_json_post(max_bytes=MAX_DRAFT_CHAT_BYTES)
+            if data is None:
+                return
+            allowed = {
+                "prompt", "project_id", "projectId", "task_ref", "taskRef",
+                "lead_role", "leadRole", "strategy_id", "strategyId",
+                "base_commit", "baseCommit",
+            }
+            if not set(data) <= allowed:
+                self._draft_error(400, "bad_blueprint_request")
+                return
+            prompt = data.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                self._draft_error(400, "blueprint_prompt_required")
+                return
+            raw_pid = data.get("project_id", data.get("projectId"))
+            if raw_pid is not None and not isinstance(raw_pid, str):
+                self._draft_error(400, "invalid_project_id")
+                return
+            project_id = (raw_pid.strip() if isinstance(raw_pid, str) and raw_pid.strip() else project_store.DEFAULT_PROJECT_ID)
+            raw_tref = data.get("task_ref", data.get("taskRef"))
+            if raw_tref is not None and not isinstance(raw_tref, str):
+                self._draft_error(400, "invalid_task_id")
+                return
+            task_ref = raw_tref.strip() if isinstance(raw_tref, str) else ""
+            if task_ref:
+                try:
+                    task_ref = _safe_task_ref_segment(task_ref)
+                except ValueError:
+                    self._draft_error(400, "invalid_task_id")
+                    return
+            raw_lead = data.get("lead_role", data.get("leadRole"))
+            lead_role: str | None = None
+            if raw_lead is not None:
+                if not isinstance(raw_lead, str) or raw_lead.strip().lower() not in lead_router.CONTROLLERS:
+                    self._draft_error(400, "bad_lead_role")
+                    return
+                lead_role = raw_lead.strip().lower()
+            raw_sid = data.get("strategy_id", data.get("strategyId"))
+            if raw_sid is not None and not isinstance(raw_sid, str):
+                self._draft_error(400, "invalid_strategy_id")
+                return
+            strategy_id = raw_sid.strip().lower() if isinstance(raw_sid, str) and raw_sid.strip() else None
+            raw_base = data.get("base_commit", data.get("baseCommit"))
+            if raw_base is not None and not isinstance(raw_base, str):
+                self._draft_error(400, "invalid_base_commit")
+                return
+            base_commit = raw_base.strip() if isinstance(raw_base, str) else ""
+
+            snap_val, _, _ = self._snapshot()
+            quotas = self._live_quotas(snap_val) if isinstance(snap_val, dict) else {}
+            models_snap = self._get_models_snapshot()
+            try:
+                bp = lead_router.build_blueprint(
+                    prompt,
+                    lead_role=lead_role,
+                    strategy_id=strategy_id,
+                    base_commit=base_commit,
+                    project_id=project_id,
+                    quotas=quotas,
+                    models=models_snap,
+                )
+            except ValueError as exc:
+                self._draft_error(400, str(exc) or "bad_blueprint_request")
+                return
+
+            now_ts = int(time.time())
+            bp_wire = json.dumps(bp, ensure_ascii=False)
+            with blueprint_lock, db_lock, closing(self._open_db()) as conn:
+                conn.execute(
+                    "INSERT INTO workbench_blueprints (blueprint_id, project_id, task_ref, revision, blueprint_json, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(blueprint_id) DO UPDATE SET project_id=excluded.project_id, task_ref=excluded.task_ref, "
+                    "revision=excluded.revision, blueprint_json=excluded.blueprint_json, updated_at=excluded.updated_at",
+                    (bp["blueprintId"], bp["projectId"], task_ref, int(bp["revision"]), bp_wire, now_ts),
+                )
+                conn.commit()
+                blueprints_cache[bp["blueprintId"]] = json.loads(bp_wire)
+
+            self._draft_json(200, {
+                "ok": True,
+                "blueprint": bp,
+                **bp,
+                "serverEpoch": server_epoch,
+            })
+
+        def _lead_blueprint_revise_post(self) -> None:
+            data = self._read_json_post(max_bytes=MAX_DRAFT_CHAT_BYTES)
+            if data is None:
+                return
+            allowed = {
+                "blueprintId", "blueprint_id",
+                "expectedRevision", "expected_revision",
+                "strategyId", "strategy_id",
+                "leadRole", "lead_role",
+                "inlineComments", "inline_comments",
+                "mutations",
+            }
+            if not set(data) <= allowed:
+                self._draft_error(400, "bad_blueprint_revision")
+                return
+            bp_id = data.get("blueprintId", data.get("blueprint_id"))
+            if not isinstance(bp_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{3,64}", bp_id.strip()):
+                self._draft_error(400, "invalid_blueprint_id")
+                return
+            bp_id = bp_id.strip()
+            exp_rev = data.get("expectedRevision", data.get("expected_revision"))
+            if type(exp_rev) is not int or exp_rev < 1:
+                self._draft_error(400, "invalid_expected_revision")
+                return
+            raw_lead = data.get("leadRole", data.get("lead_role"))
+            if raw_lead is not None and (not isinstance(raw_lead, str) or raw_lead.strip().lower() not in lead_router.CONTROLLERS):
+                self._draft_error(400, "bad_lead_role")
+                return
+            lead_role = raw_lead.strip().lower() if isinstance(raw_lead, str) else None
+            raw_sid = data.get("strategyId", data.get("strategy_id"))
+            strategy_id = raw_sid.strip().lower() if isinstance(raw_sid, str) and raw_sid.strip() else None
+            inline_comments = data.get("inlineComments", data.get("inline_comments"))
+            mutations = data.get("mutations")
+            if mutations is not None and not isinstance(mutations, Mapping):
+                self._draft_error(400, "invalid_blueprint_mutations")
+                return
+
+            models_snap = self._get_models_snapshot()
+            with blueprint_lock:
+                current = self._load_blueprint_record(bp_id)
+                if current is None:
+                    self._draft_error(404, "blueprint_not_found")
+                    return
+                try:
+                    updated = lead_router.revise_blueprint(
+                        current,
+                        expected_revision=exp_rev,
+                        strategy_id=strategy_id,
+                        lead_role=lead_role,
+                        inline_comments=inline_comments,
+                        mutations=mutations,
+                        models=models_snap,
+                    )
+                except ValueError as exc:
+                    code = str(exc) or "bad_blueprint_revision"
+                    if code == "blueprint_revision_conflict":
+                        self._draft_json(409, {
+                            "ok": False,
+                            "code": "blueprint_revision_conflict",
+                            "currentRevision": int(current.get("revision") or 1),
+                        })
+                        return
+                    if code == "hard_gate_cannot_be_disabled":
+                        self._draft_error(403, "hard_gate_cannot_be_disabled")
+                        return
+                    self._draft_error(400, code)
+                    return
+
+                now_ts = int(time.time())
+                bp_wire = json.dumps(updated, ensure_ascii=False)
+                with db_lock, closing(self._open_db()) as conn:
+                    cur = conn.execute(
+                        "UPDATE workbench_blueprints SET revision = ?, blueprint_json = ?, updated_at = ? "
+                        "WHERE blueprint_id = ? AND revision = ?",
+                        (int(updated["revision"]), bp_wire, now_ts, bp_id, exp_rev),
+                    )
+                    conn.commit()
+                    if cur.rowcount != 1:
+                        row = conn.execute(
+                            "SELECT revision FROM workbench_blueprints WHERE blueprint_id = ?",
+                            (bp_id,),
+                        ).fetchone()
+                        self._draft_json(409, {
+                            "ok": False,
+                            "code": "blueprint_revision_conflict",
+                            "currentRevision": int(row[0]) if row else int(current.get("revision") or 1),
+                        })
+                        return
+                blueprints_cache[bp_id] = json.loads(bp_wire)
+
+            self._draft_json(200, {
+                "ok": True,
+                "blueprint": updated,
+                "diffSummary": updated.get("diffSummary"),
+                **updated,
+                "serverEpoch": server_epoch,
+            })
+
+        def _drafts_pending_get(self, query: str) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            try:
+                params = self._parse_query(query, max_fields=2)
+                if not set(params) <= {"project_id", "projectId"}:
+                    raise ValueError("unexpected_query_param")
+                project_id = (params.get("project_id") or params.get("projectId") or "").strip() or None
+                if project_id is not None and not project_store._PROJECT_ID_RE.match(project_id):
+                    raise ValueError("invalid_project_id")
+            except ValueError as exc:
+                self._draft_error(400, str(exc) or "bad_request")
+                return
+
+            raw_items: list[Any] = []
+            if callable(pending_drafts_provider):
+                try:
+                    provided = _call_with_supported_kwargs(
+                        pending_drafts_provider,
+                        project_id=project_id,
+                    )
+                    if isinstance(provided, Mapping) and isinstance(provided.get("drafts"), list):
+                        raw_items = list(provided["drafts"])
+                    elif isinstance(provided, list):
+                        raw_items = list(provided)
+                except (OSError, ValueError, RuntimeError):
+                    self._draft_error(503, "pending_drafts_unavailable")
+                    return
+            elif callable(draft_call):
+                try:
+                    # Strictly Medium read-only summary op; never invoke High card RPCs here.
+                    res = draft_call("pending_drafts_summary", project_id=project_id)
+                    if isinstance(res, Mapping) and res.get("ok") is True and isinstance(res.get("drafts"), list):
+                        raw_items = list(res["drafts"])
+                except (OSError, ValueError, RuntimeError, TypeError):
+                    raw_items = []
+
+            now_ts = time.time()
+            sanitized: list[dict[str, Any]] = []
+            for item in raw_items:
+                clean_item = _sanitize_pending_draft_item(item, now=now_ts, project_filter=project_id)
+                if clean_item is not None:
+                    sanitized.append(clean_item)
+                if len(sanitized) >= 8:
+                    break
+
+            self._draft_json(200, {
+                "ok": True,
+                "drafts": sanitized,
+                "count": len(sanitized),
+                "serverEpoch": server_epoch,
+            })
+
+        def _task_gate_decide_post(self, raw_task_ref: str, raw_gate_id: str) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            gate_id = unquote(raw_gate_id).strip().lower()
+            if gate_id in ("gate1", "gate4"):
+                self._draft_error(403, "high_il_required")
+                return
+            if gate_id not in ("gate2", "gate3"):
+                self._draft_error(400, "bad_gate_id")
+                return
+            try:
+                task_ref = _canonical_task_ref(_task_id_candidates(_safe_task_ref_segment(raw_task_ref))[0])
+            except ValueError as exc:
+                self._draft_error(400, str(exc) or "invalid_task_id")
+                return
+
+            allowed = {
+                "decision", "comment", "comments",
+                "idempotencyKey", "idempotency_key",
+                "scopeChanged", "scope_changed",
+            }
+            if not set(data) <= allowed:
+                self._draft_error(400, "bad_gate_decision_request")
+                return
+            raw_decision = data.get("decision")
+            if not isinstance(raw_decision, str) or raw_decision.strip().lower() not in ("approve", "revise", "reject", "escalate"):
+                self._draft_error(400, "invalid_gate_decision")
+                return
+            decision = raw_decision.strip().lower()
+
+            scope_changed = data.get("scopeChanged", data.get("scope_changed", False))
+            if not isinstance(scope_changed, bool):
+                self._draft_error(400, "bad_gate_decision_request")
+                return
+            if scope_changed:
+                self._draft_error(409, "high_il_reapproval_required")
+                return
+
+            raw_idem = data.get("idempotencyKey", data.get("idempotency_key"))
+            idem_key: str | None = None
+            if raw_idem is not None:
+                if not isinstance(raw_idem, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,96}", raw_idem.strip()):
+                    self._draft_error(400, "invalid_idempotency_key")
+                    return
+                idem_key = raw_idem.strip()
+
+            norm_comments: list[str] = []
+            single_comment = data.get("comment")
+            if single_comment is not None:
+                if not isinstance(single_comment, str):
+                    self._draft_error(400, "invalid_gate_comment")
+                    return
+                cleaned = _clean_text_bounded(single_comment, max_chars=400)
+                if cleaned:
+                    norm_comments.append(cleaned)
+            multi_comments = data.get("comments")
+            if multi_comments is not None:
+                if not isinstance(multi_comments, list) or len(multi_comments) > 16:
+                    self._draft_error(400, "invalid_gate_comment")
+                    return
+                for c in multi_comments:
+                    if not isinstance(c, str):
+                        self._draft_error(400, "invalid_gate_comment")
+                        return
+                    cleaned = _clean_text_bounded(c, max_chars=400)
+                    if cleaned:
+                        norm_comments.append(cleaned)
+
+            req_canon = json.dumps(
+                {"taskRef": task_ref, "gateId": gate_id, "decision": decision, "comments": norm_comments},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            req_hash = hashlib.sha256(req_canon.encode("utf-8")).hexdigest()
+            now_ts = int(time.time())
+
+            with gate_lock, db_lock, closing(self._open_db()) as conn:
+                if idem_key is not None:
+                    prev_row = conn.execute(
+                        "SELECT request_hash, response_json FROM workbench_gate_decisions "
+                        "WHERE task_ref = ? AND gate_id = ? AND idempotency_key = ?",
+                        (task_ref, gate_id, idem_key),
+                    ).fetchone()
+                    if prev_row is not None:
+                        if prev_row[0] != req_hash:
+                            self._draft_error(409, "idempotency_conflict")
+                            return
+                        try:
+                            cached_resp = json.loads(prev_row[1])
+                            status_code = 409 if cached_resp.get("ok") is False else 200
+                            self._draft_json(status_code, cached_resp)
+                            return
+                        except json.JSONDecodeError:
+                            pass
+
+                row = conn.execute(
+                    "SELECT status, review_round, max_review_rounds, comments_json FROM workbench_gate_states "
+                    "WHERE task_ref = ? AND gate_id = ?",
+                    (task_ref, gate_id),
+                ).fetchone()
+                if row is None:
+                    cur_status = "pending"
+                    review_round = 0
+                    max_rounds = 2
+                    stored_comments: list[str] = []
+                else:
+                    cur_status = str(row[0] or "pending")
+                    review_round = int(row[1] or 0)
+                    max_rounds = int(row[2] or 2)
+                    try:
+                        loaded_c = json.loads(row[3] or "[]")
+                        stored_comments = [str(x) for x in loaded_c] if isinstance(loaded_c, list) else []
+                    except json.JSONDecodeError:
+                        stored_comments = []
+
+                merged_comments = (stored_comments + norm_comments)[-24:]
+                resp_status = 200
+                if decision in ("revise", "reject"):
+                    if cur_status == "gate_escalation":
+                        new_status = "gate_escalation"
+                        resp_status = 409
+                        resp_body: dict[str, Any] = {
+                            "ok": False,
+                            "code": "gate_escalation",
+                            "taskRef": task_ref,
+                            "gateId": gate_id,
+                            "status": "gate_escalation",
+                            "reviewRound": review_round,
+                            "maxReviewRounds": max_rounds,
+                            "comments": merged_comments,
+                            "serverEpoch": server_epoch,
+                        }
+                    else:
+                        next_round = review_round + 1
+                        if next_round > max_rounds:
+                            new_status = "gate_escalation"
+                            review_round = next_round
+                            resp_status = 409
+                            resp_body = {
+                                "ok": False,
+                                "code": "gate_escalation",
+                                "taskRef": task_ref,
+                                "gateId": gate_id,
+                                "status": "gate_escalation",
+                                "reviewRound": review_round,
+                                "maxReviewRounds": max_rounds,
+                                "comments": merged_comments,
+                                "serverEpoch": server_epoch,
+                            }
+                        else:
+                            new_status = "revising"
+                            review_round = next_round
+                            resp_body = {
+                                "ok": True,
+                                "taskRef": task_ref,
+                                "gateId": gate_id,
+                                "decision": decision,
+                                "status": new_status,
+                                "reviewRound": review_round,
+                                "maxReviewRounds": max_rounds,
+                                "comments": merged_comments,
+                                "serverEpoch": server_epoch,
+                            }
+                elif decision == "approve":
+                    if cur_status == "gate_escalation":
+                        new_status = "gate_escalation"
+                        resp_status = 409
+                        resp_body = {
+                            "ok": False,
+                            "code": "gate_escalation",
+                            "taskRef": task_ref,
+                            "gateId": gate_id,
+                            "status": "gate_escalation",
+                            "reviewRound": review_round,
+                            "maxReviewRounds": max_rounds,
+                            "comments": merged_comments,
+                            "serverEpoch": server_epoch,
+                        }
+                    else:
+                        new_status = "approved"
+                        resp_body = {
+                            "ok": True,
+                            "taskRef": task_ref,
+                            "gateId": gate_id,
+                            "decision": decision,
+                            "status": new_status,
+                            "reviewRound": review_round,
+                            "maxReviewRounds": max_rounds,
+                            "comments": merged_comments,
+                            "serverEpoch": server_epoch,
+                        }
+                else:
+                    new_status = "gate_escalation"
+                    resp_body = {
+                        "ok": True,
+                        "taskRef": task_ref,
+                        "gateId": gate_id,
+                        "decision": decision,
+                        "status": new_status,
+                        "reviewRound": review_round,
+                        "maxReviewRounds": max_rounds,
+                        "comments": merged_comments,
+                        "serverEpoch": server_epoch,
+                    }
+
+                conn.execute(
+                    "INSERT INTO workbench_gate_states (task_ref, gate_id, status, review_round, max_review_rounds, comments_json, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(task_ref, gate_id) DO UPDATE SET status=excluded.status, review_round=excluded.review_round, "
+                    "max_review_rounds=excluded.max_review_rounds, comments_json=excluded.comments_json, updated_at=excluded.updated_at",
+                    (task_ref, gate_id, new_status, review_round, max_rounds, json.dumps(merged_comments, ensure_ascii=False), now_ts),
+                )
+                if idem_key is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO workbench_gate_decisions (task_ref, gate_id, idempotency_key, request_hash, response_json, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (task_ref, gate_id, idem_key, req_hash, json.dumps(resp_body, ensure_ascii=False), now_ts),
+                    )
+                conn.commit()
+            self._draft_json(resp_status, resp_body)
+
+        def _normalize_conclusion_item(self, raw: Mapping[str, Any]) -> dict[str, Any] | None:
+            role_raw = str(raw.get("role") or raw.get("roleId") or raw.get("senderRole") or "").strip().lower()
+            if role_raw not in SHARED_ROLE_NAMES:
+                return None
+            receipt_id = _clean_text_bounded(str(raw.get("receiptId") or raw.get("receipt_id") or "").strip(), max_chars=96)
+            seq_val = raw.get("seq")
+            seq_int = int(seq_val) if isinstance(seq_val, int) and not isinstance(seq_val, bool) else 0
+
+            summary_raw = str(raw.get("summary") or raw.get("conclusion") or raw.get("text") or raw.get("body") or "")
+            summary = _clean_text_bounded(summary_raw, max_chars=800)
+
+            raw_files = raw.get("files") if isinstance(raw.get("files"), list) else []
+            files: list[str] = []
+            for f in raw_files[:20]:
+                fpath = f.get("path") if isinstance(f, Mapping) else f
+                if isinstance(fpath, str) and _is_safe_project_rel_path(fpath):
+                    cleaned_p = readable_diff.redact_secrets_only(fpath.strip())
+                    if cleaned_p not in files:
+                        files.append(cleaned_p)
+
+            check_raw = str(raw.get("checkText") or raw.get("checkSummary") or raw.get("selfCheck") or "")
+            check_text = _clean_text_bounded(check_raw, max_chars=240)
+            check_passed_raw = raw.get("checkPassed")
+            check_passed = check_passed_raw if isinstance(check_passed_raw, bool) else None
+
+            def _safe_model_str(val: Any) -> str:
+                if not isinstance(val, str):
+                    return ""
+                s = val.strip()
+                if not s or s.startswith("-") or not _SAFE_MODEL_ID_RE.fullmatch(s):
+                    return ""
+                return s if readable_diff.redact_secrets_only(s) == s else ""
+
+            raw_model = raw.get("model") if isinstance(raw.get("model"), Mapping) else {}
+            actual_model = _safe_model_str(raw_model.get("id") or raw.get("actualModel") or raw.get("modelId"))
+            requested_model = _safe_model_str(raw_model.get("requestedId") or raw.get("requestedModel"))
+            req_prov = str(raw_model.get("requestedProvider") or raw.get("requestedProvider") or "").strip() or None
+            act_prov = str(raw_model.get("actualProvider") or raw.get("actualProvider") or "").strip() or None
+            dg = model_probe.detect_model_downgrade(
+                requested_model,
+                actual_model,
+                requested_provider=req_prov,
+                actual_provider=act_prov,
+            )
+            actual_display = model_probe.display_name_for_model(actual_model) if actual_model else ""
+            req_display = model_probe.display_name_for_model(requested_model) if requested_model else ""
+
+            raw_cites = raw.get("citations") if isinstance(raw.get("citations"), list) else []
+            citations: list[str] = []
+            for c in raw_cites[:8]:
+                ctext = c.get("text") or c.get("label") if isinstance(c, Mapping) else c
+                if isinstance(ctext, str):
+                    cclean = _clean_text_bounded(ctext, max_chars=160)
+                    if cclean:
+                        citations.append(cclean)
+
+            ts_val = _clean_text_bounded(str(raw.get("ts") or raw.get("createdAt") or raw.get("created_at") or "").strip(), max_chars=64)
+            return {
+                "receiptId": receipt_id,
+                "role": role_raw,
+                "summary": summary or "已完成改动并交回结果",
+                "files": files,
+                "checkText": check_text,
+                "checkPassed": check_passed,
+                "model": {
+                    "id": actual_model,
+                    "displayName": actual_display,
+                    "requestedId": requested_model,
+                    "requestedDisplayName": req_display,
+                    "downgraded": bool(dg["downgraded"]),
+                    "status": str(dg["status"]),
+                },
+                "citations": citations,
+                "ts": ts_val,
+                "seq": seq_int,
+            }
+
+        def _task_conclusions_get(self, raw_task_ref: str, query: str) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            try:
+                task_ref = _canonical_task_ref(_task_id_candidates(_safe_task_ref_segment(raw_task_ref))[0])
+                params = self._parse_query(query, max_fields=3)
+                if not set(params) <= {"sinceSeq", "since_seq", "project_id"}:
+                    raise ValueError("unexpected_query_param")
+                since_raw = (params.get("sinceSeq") or params.get("since_seq") or "0").strip()
+                if not re.fullmatch(r"[0-9]{1,10}", since_raw):
+                    raise ValueError("invalid_cursor")
+                since_seq = int(since_raw)
+                project_id = params.get("project_id") or project_store.DEFAULT_PROJECT_ID
+                if not project_store._PROJECT_ID_RE.match(project_id):
+                    raise ValueError("invalid_project_id")
+            except ValueError as exc:
+                self._draft_error(400, str(exc) or "bad_request")
+                return
+
+            raw_items: list[Mapping[str, Any]] = []
+            if callable(conclusions_provider):
+                try:
+                    provided = _call_with_supported_kwargs(
+                        conclusions_provider,
+                        task_ref=task_ref,
+                        since_seq=since_seq,
+                        project_id=project_id,
+                    )
+                    if isinstance(provided, Mapping) and isinstance(provided.get("conclusions"), list):
+                        raw_items = [x for x in provided["conclusions"] if isinstance(x, Mapping)]
+                    elif isinstance(provided, list):
+                        raw_items = [x for x in provided if isinstance(x, Mapping)]
+                except (OSError, ValueError, RuntimeError):
+                    self._draft_error(503, "conclusions_unavailable")
+                    return
+            else:
+                snap_val, _, _ = self._snapshot()
+                snap_task = snap_val.get("task") if isinstance(snap_val, Mapping) and isinstance(snap_val.get("task"), Mapping) else {}
+                if str(snap_task.get("id") or "") == task_ref:
+                    for ag in snap_val.get("agents") or ():
+                        if not isinstance(ag, Mapping):
+                            continue
+                        aid = str(ag.get("id") or "").strip().lower()
+                        if aid not in SHARED_ROLE_NAMES:
+                            continue
+                        receipts = [r for r in (ag.get("receipts") or ()) if isinstance(r, Mapping)]
+                        last_r = receipts[-1] if receipts else {}
+                        act = ag.get("activity") if isinstance(ag.get("activity"), Mapping) else {}
+                        summary_str = str(last_r.get("summary") or act.get("note") or ag.get("summary") or "").strip()
+                        if not receipts and not summary_str:
+                            continue
+                        rid = str(last_r.get("receiptId") or last_r.get("publicRef") or last_r.get("id") or f"snap-{task_ref}-{aid}")
+                        raw_items.append({
+                            "receiptId": rid,
+                            "role": aid,
+                            "summary": summary_str or "已完成本阶段交回",
+                            "files": list(ag.get("files") or last_r.get("files") or ()),
+                            "checkText": str(last_r.get("checkText") or ag.get("checkText") or ""),
+                            "checkPassed": last_r.get("checkPassed") if "checkPassed" in last_r else ag.get("checkPassed"),
+                            "actualModel": str(ag.get("actualModel") or last_r.get("actualModel") or ""),
+                            "requestedModel": str(ag.get("requestedModel") or last_r.get("requestedModel") or ""),
+                            "citations": list(ag.get("citations") or last_r.get("citations") or ()),
+                            "ts": str(last_r.get("ts") or act.get("updatedAt") or ""),
+                        })
+                gate_states: dict[str, Any] = {}
+                try:
+                    with db_lock, closing(self._open_db()) as conn:
+                        msgs = project_store.list_messages(conn, project_id, task_id=task_ref, since_id=0, limit=100)
+                        gate_rows = conn.execute(
+                            "SELECT gate_id, status, review_round, max_review_rounds, comments_json "
+                            "FROM workbench_gate_states WHERE task_ref = ?",
+                            (task_ref,),
+                        ).fetchall()
+                        for grow in gate_rows:
+                            try:
+                                gcomments = json.loads(grow[4] or "[]")
+                            except json.JSONDecodeError:
+                                gcomments = []
+                            gate_states[str(grow[0])] = {
+                                "gateId": str(grow[0]),
+                                "status": str(grow[1]),
+                                "reviewRound": int(grow[2] or 0),
+                                "maxReviewRounds": int(grow[3] or 2),
+                                "comments": gcomments if isinstance(gcomments, list) else [],
+                            }
+                except (OSError, sqlite3.Error, ValueError):
+                    msgs = []
+                for msg in msgs:
+                    if not isinstance(msg, Mapping):
+                        continue
+                    msg_sender = str(msg.get("senderRole") or msg.get("sender_role") or "").strip().lower()
+                    kind = str(msg.get("kind") or "").strip().lower()
+                    if msg_sender == "user" or kind in ("user_followup", "user"):
+                        continue
+                    meta = msg.get("meta") if isinstance(msg.get("meta"), Mapping) else {}
+                    rid = str(meta.get("receiptId") or "").strip()
+                    if not rid and kind not in ("agent_conclusion", "conclusion", "role_return"):
+                        continue
+                    raw_items.append({
+                        "receiptId": rid or f"msg-{msg.get('id')}",
+                        "role": msg.get("senderRole") or msg.get("sender_role") or "",
+                        "summary": msg.get("body") or msg.get("text") or "",
+                        "files": meta.get("files") if isinstance(meta.get("files"), list) else [],
+                        "checkText": meta.get("checkText") or "",
+                        "checkPassed": meta.get("checkPassed"),
+                        "actualModel": meta.get("actualModel") or "",
+                        "requestedModel": meta.get("requestedModel") or "",
+                        "citations": meta.get("citations") if isinstance(meta.get("citations"), list) else [],
+                        "ts": msg.get("createdAt") or "",
+                        "seq": int(msg.get("id") or 0),
+                    })
+
+            deduped: dict[str, dict[str, Any]] = {}
+            ordered: list[dict[str, Any]] = []
+            for raw_item in raw_items:
+                norm = self._normalize_conclusion_item(raw_item)
+                if norm is None:
+                    continue
+                if since_seq > 0 and norm["seq"] and norm["seq"] <= since_seq:
+                    continue
+                rid = norm["receiptId"]
+                if rid and rid in deduped:
+                    prev = deduped[rid]
+                    if norm["summary"] != "已完成改动并交回结果" and len(norm["summary"]) > len(prev["summary"]):
+                        prev["summary"] = norm["summary"]
+                    if norm["files"] and not prev["files"]:
+                        prev["files"] = norm["files"]
+                    if norm["checkText"] and not prev["checkText"]:
+                        prev["checkText"] = norm["checkText"]
+                        prev["checkPassed"] = norm["checkPassed"]
+                    if norm["model"]["id"] and not prev["model"]["id"]:
+                        prev["model"] = norm["model"]
+                    if norm["citations"] and not prev["citations"]:
+                        prev["citations"] = norm["citations"]
+                    continue
+                if rid:
+                    deduped[rid] = norm
+                ordered.append(norm)
+
+            self._draft_json(200, {
+                "ok": True,
+                "taskRef": task_ref,
+                "conclusions": ordered,
+                "gateStates": gate_states if not callable(conclusions_provider) else {},
+                "serverEpoch": server_epoch,
+            })
+
+        def _models_get(self) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            data = self._get_models_snapshot()
+            self._draft_json(200, {
+                "ok": True,
+                **data,
+                "serverEpoch": server_epoch,
+            })
+
+        def _quota_pools_get(self) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            try:
+                data = self._get_quota_pools_snapshot(force_refresh=False)
+            except (OSError, ValueError, RuntimeError):
+                self._draft_error(503, "quota_pools_unavailable")
+                return
+            self._draft_json(200, {
+                "ok": True,
+                "updatedAt": data.get("syncedAt", ""),
+                **data,
+                "serverEpoch": server_epoch,
+            })
+
+        def _quota_pools_refresh_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            if not set(data) <= {"roles", "force"}:
+                self._draft_error(400, "bad_quota_refresh_request")
+                return
+            try:
+                snap = self._get_quota_pools_snapshot(force_refresh=True)
+            except (OSError, ValueError, RuntimeError):
+                self._draft_error(503, "quota_pools_unavailable")
+                return
+            self._draft_json(200, {
+                "ok": True,
+                "updatedAt": snap.get("syncedAt", ""),
+                **snap,
+                "serverEpoch": server_epoch,
             })
 
         def _client_disconnected(self) -> bool:
@@ -2830,6 +3878,7 @@ def make_handler(
                     "fellBehind": info["fell_behind"],
                     "latestSeq": info["latest_seq"],
                     "discussionStates": _snapshot_disc_states(project_id=project_id, task_id=task_id),
+                    "serverEpoch": server_epoch,
                 })
                 return
 
@@ -2844,6 +3893,8 @@ def make_handler(
             self.end_headers()
             cursor = since_seq
             try:
+                epoch_payload = json.dumps({"serverEpoch": server_epoch}, ensure_ascii=True, separators=(",", ":"))
+                self.wfile.write(f"event: server_epoch\ndata: {epoch_payload}\n\n".encode("ascii"))
                 disc_states = _snapshot_disc_states(project_id=project_id, task_id=task_id)
                 if disc_states:
                     payload = json.dumps(disc_states, ensure_ascii=True, separators=(",", ":"))
@@ -3390,6 +4441,18 @@ def make_handler(
             if path == LEAD_BAKEOFF_SUMMARY_PATH:
                 self._lead_bakeoff_summary_post()
                 return
+            if path == LEAD_BLUEPRINT_PATH:
+                self._lead_blueprint_post()
+                return
+            if path == LEAD_BLUEPRINT_REVISE_PATH:
+                self._lead_blueprint_revise_post()
+                return
+            if match := TASK_GATE_DECIDE_RE.fullmatch(path):
+                self._task_gate_decide_post(match.group(1), match.group(2))
+                return
+            if path == QUOTA_POOLS_REFRESH_PATH:
+                self._quota_pools_refresh_post()
+                return
             if path == POLICY_REQUEST_PATH:
                 self._policy_request_post()
                 return
@@ -3570,10 +4633,21 @@ def make_handler(
                     raise ValueError("invalid diff query")
                 pairs = parse_qsl(query, strict_parsing=True, max_num_fields=3)
                 values = dict(pairs)
+                snap_val, _, _ = self._snapshot()
+                snap_task = snap_val.get("task") if isinstance(snap_val, Mapping) and isinstance(snap_val.get("task"), Mapping) else {}
+                bakeoff_meta = snap_task.get("bakeoff") if isinstance(snap_task.get("bakeoff"), Mapping) else {}
+                active_lead = str(
+                    bakeoff_meta.get("leadRole")
+                    or snap_task.get("leadRole")
+                    or (snap_val.get("leadRole") if isinstance(snap_val, Mapping) else "")
+                    or "codex"
+                ).strip().lower()
+                if active_lead not in lead_router.CONTROLLERS:
+                    active_lead = "codex"
                 if (len(pairs) != len(values)
                         or set(values) not in ({"task_ref", "role"}, {"task_ref", "role", "mode"})
                         or not re.fullmatch(r"TASK-[0-9A-F]{8}", values["task_ref"])
-                        or values["role"] not in SHARED_ROLE_NAMES.keys() - {"codex"}):
+                        or values["role"] not in SHARED_ROLE_NAMES.keys() - {active_lead}):
                     raise ValueError("invalid diff query")
             except ValueError:
                 self._draft_error(400, "bad_diff_query")
@@ -3603,12 +4677,19 @@ def make_handler(
             self._send(200, wire, "application/json; charset=utf-8")
 
         def do_GET(self) -> None:  # noqa: N802
-            if shared and not self._local_host():
-                self._send(400, b"bad host", "text/plain; charset=utf-8")
-                return
             path, _, query = self.path.partition("?")
+            if shared and not self._local_host():
+                if (path in (DRAFT_PENDING_PATH, MODELS_PATH, QUOTA_POOLS_PATH)
+                        or TASK_CONCLUSIONS_RE.fullmatch(path)):
+                    self._draft_error(403, "origin_denied")
+                else:
+                    self._send(400, b"bad host", "text/plain; charset=utf-8")
+                return
             if path == DRAFT_STATUS_PATH and shared and draft_call is not None:
                 self._draft_status(query)
+                return
+            if path == DRAFT_PENDING_PATH and shared and draft_call is not None:
+                self._drafts_pending_get(query)
                 return
             if path == DIFF_PATH and shared and draft_call is not None:
                 self._diff(query)
@@ -3618,6 +4699,18 @@ def make_handler(
                 return
             if (match := TASK_MESSAGES_RE.fullmatch(path)) and shared and draft_call is not None:
                 self._task_messages_get(match.group(1), query)
+                return
+            if (match := TASK_CONCLUSIONS_RE.fullmatch(path)) and shared and draft_call is not None:
+                self._task_conclusions_get(match.group(1), query)
+                return
+            if path == MODELS_PATH and shared and draft_call is not None:
+                self._models_get()
+                return
+            if path == QUOTA_POOLS_PATH and shared and draft_call is not None:
+                self._quota_pools_get()
+                return
+            if path == QUOTA_POOLS_REFRESH_PATH and shared and draft_call is not None:
+                self._draft_error(405, "method_not_allowed")
                 return
             if path == EVENTS_PATH and shared and draft_call is not None:
                 self._events_get(query)

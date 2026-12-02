@@ -59,6 +59,11 @@ _ASSIGN_KV_RE = re.compile(
     rf'(\s*(?::?=|:)\s*)(?:{_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;#"\\\'`]+)',
     re.IGNORECASE,
 )
+_UNCLOSED_KV_RE = re.compile(
+    rf'(\b(?:[A-Za-z0-9_]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_]*|[A-Z0-9_]+_KEY))'
+    rf'(\s*(?::?=|:)\s*)(?:{_STRING_PREFIX_RE_PART}?["\'][^\r\n]*)',
+    re.IGNORECASE,
+)
 _ASSIGN_START_RE = re.compile(
     rf'^([ \t]*(?:(?:export|const|let|var|readonly)[ \t]+)*(?:[A-Za-z0-9_]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_]*|[A-Z0-9_]+_KEY))'
     r'(\s*(?::?=|:)\s*)(.*)$',
@@ -77,6 +82,7 @@ _TOKEN_PATTERNS = (
     re.compile(r'\bgithub_pat_[A-Za-z0-9_]{16,}\b'),
     re.compile(r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b'),
     re.compile(r'\bAIza[0-9A-Za-z_-]{20,}\b'),
+    re.compile(r'\bya29\.[A-Za-z0-9._-]{8,}'),
     re.compile(r'\bxox[baprs]-[0-9A-Za-z-]{10,}\b'),
     re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b'),
 )
@@ -314,6 +320,60 @@ def _redact_line_checked(text: str) -> tuple[str, bool]:
 def redact(text: str) -> str:
     redacted, _ = _redact_line_checked(text)
     return redacted
+
+
+def _redact_secrets_in_segment(seg: str) -> str:
+    if not seg:
+        return seg
+    out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", seg)
+    out, _, _ = _redact_json_kv_line_ex(out)
+    out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
+    out = _ASSIGN_KV_RE.sub(rf"\1\2{_REDACTED}", out)
+    out = _UNCLOSED_KV_RE.sub(rf"\1\2{_REDACTED}", out)
+    for pat in _TOKEN_PATTERNS:
+        out = pat.sub(_REDACTED, out)
+    return out
+
+
+def redact_secrets_only(text: str) -> str:
+    """Redact only secrets/credentials into [SECRET_REDACTED], preserving normal prose."""
+    if not isinstance(text, str):
+        return "" if text is None else str(text)
+    if not text:
+        return text
+    out_lines: list[str] = []
+    in_pem = False
+    for line in text.split("\n"):
+        if in_pem:
+            end_m = _PEM_END_RE.search(line)
+            if end_m is not None:
+                in_pem = False
+                tail = _redact_secrets_in_segment(line[end_m.end():])
+                out_lines.append(_REDACTED + tail)
+            else:
+                out_lines.append(_REDACTED)
+            continue
+
+        pos = 0
+        parts: list[str] = []
+        while pos < len(line):
+            begin_m = _PEM_BEGIN_RE.search(line, pos)
+            if begin_m is None:
+                parts.append(_redact_secrets_in_segment(line[pos:]))
+                break
+            if begin_m.start() > pos:
+                parts.append(_redact_secrets_in_segment(line[pos:begin_m.start()]))
+            end_m = _PEM_END_RE.search(line, begin_m.end())
+            if end_m is not None:
+                parts.append(_REDACTED)
+                pos = end_m.end()
+            else:
+                parts.append(_REDACTED)
+                in_pem = True
+                pos = len(line)
+                break
+        out_lines.append("".join(parts))
+    return "\n".join(out_lines)
 
 
 def _indent_width(line: str) -> int:

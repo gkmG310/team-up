@@ -91,6 +91,22 @@ def _nested_evidence(receipt: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _claim_receipt(service: Service, task_id: str, role: str, attempt_no: int) -> dict[str, Any] | None:
+    """取当前尝试已落盘的 accepted claim 凭证；无凭证时返回 None。"""
+    if attempt_no <= 0:
+        return None
+    rows = [
+        r for r in service.store.rows("receipts", task_id=task_id, role=role)
+        if r.get("kind") == "claim"
+        and r.get("state") == "accepted"
+        and str(r.get("attempt_no") or "") == str(attempt_no)
+    ]
+    if not rows:
+        return None
+    rows.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("receipt_id") or "")))
+    return rows[0]
+
+
 def _receipt_content(service: Service, task_id: str, role: str, attempt_no: int) -> tuple[str, str, list[dict], list[dict]]:
     """取当前尝试最近一次 accepted 交回；返回 (receipt_id, registered_sha, artifacts, evidence)。"""
     rows = [r for r in service.store.rows("receipts", task_id=task_id, role=role)
@@ -331,6 +347,7 @@ def _agents(service: Service, task_id: str, plan: list[dict[str, str]],
             branches: dict[str, dict[str, Any]], messages: list[dict[str, Any]],
             *, verify_files: bool) -> list[dict[str, Any]]:
     agents: list[dict[str, Any]] = []
+    seen_claimed_attempts: set[tuple[str, str, int]] = set()
     for entry in plan:
         role = entry["participant"]
         branch = branches.get(role) or {}
@@ -370,6 +387,28 @@ def _agents(service: Service, task_id: str, plan: list[dict[str, str]],
                         returned["messageBinding"] = message["binding"]
                         break
             receipts.append(returned)
+        claim_row = (
+            _claim_receipt(service, task_id, role, attempt_no)
+            if attempt is not None and attempt_no > 0 and attempt.get("state") != "claim_activating"
+            else None
+        )
+        claim_key = (task_id, role, attempt_no)
+        if claim_row and claim_key not in seen_claimed_attempts:
+            seen_claimed_attempts.add(claim_key)
+            claim_ref = _public_ref("RCP", claim_row["receipt_id"])
+            receipts.append({
+                "id": claim_ref,
+                "publicRef": claim_ref,
+                "attemptId": _attempt_id(task_id, role, attempt_no),
+                "kind": "claimed",
+                "time": claim_row.get("created_at") or attempt.get("updated_at"),
+                "verification": {
+                    "registeredStatus": "verified",
+                    "currentStatus": "not-applicable",
+                    "comparisonStatus": "not-applicable",
+                },
+                "summary": "已领单（凭证原文不在看板展示）",
+            })
         if attempt and attempt["state"] in ("delivered", "queued", "running", "delivering"):
             progress_ref = _public_ref("PG", f"{task_id}/{role}/{attempt_no}")
             receipts.append({"id": progress_ref,

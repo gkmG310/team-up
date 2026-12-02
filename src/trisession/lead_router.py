@@ -9,7 +9,7 @@ across multi-turn edits.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import copy
 from datetime import date
 import hashlib
@@ -22,11 +22,13 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from typing import Any
 import unicodedata
+import uuid
 
 from . import orchestration_primitives, quota_telemetry
 
@@ -46,8 +48,55 @@ WORKER_ROLES: tuple[str, ...] = (
     "antigravity",
 )
 CONTROLLERS: tuple[str, ...] = ("codex", "antigravity")
+LEAD_CONTROLLERS: tuple[str, ...] = CONTROLLERS
 BACKEND_POOL: tuple[str, ...] = ("dsh", "opencode", "codex")
 FRONTEND_POOL: tuple[str, ...] = ("kimicode", "kimiwork")
+_SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]{1,128}$")
+_BAKEOFF_PROPOSAL_PATH_RE = re.compile(r"^docs/proposals/bakeoff-([0-9a-f]{8})-([a-z0-9_-]+)\.md$")
+_MODEL_OVERRIDE_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,96}$")
+_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_COMPLEXITY_TIERS: tuple[str, ...] = ("L0", "L1", "L2")
+_STRATEGY_IDS: tuple[str, ...] = ("multi", "dual")
+
+
+def _get_model_probe():
+    mod = sys.modules.get("trisession.model_probe")
+    if mod is not None:
+        return mod
+    try:
+        from . import model_probe
+        return model_probe
+    except ImportError:
+        return None
+
+
+def _resolve_lead_role(
+    lead_role: object = None,
+    preferred_controller: object = None,
+) -> str | None:
+    lr: str | None = None
+    if lead_role is not None:
+        if not isinstance(lead_role, str) or not lead_role.strip():
+            raise ValueError("invalid_lead_role")
+        lr = lead_role.strip().lower()
+        if lr not in CONTROLLERS:
+            raise ValueError("invalid_lead_role")
+    pc: str | None = None
+    if preferred_controller is not None:
+        if not isinstance(preferred_controller, str) or not preferred_controller.strip():
+            raise ValueError("invalid_lead_role")
+        pc = preferred_controller.strip().lower()
+        if pc not in CONTROLLERS:
+            raise ValueError("invalid_lead_role")
+    if lr is not None and pc is not None and lr != pc:
+        raise ValueError("invalid_lead_role")
+    return lr or pc
+
+
+def _worker_roles_for_lead(lead_role: str | None) -> tuple[str, ...]:
+    if lead_role == "antigravity":
+        return ("dsh", "kimicode", "opencode", "kimiwork", "codex")
+    return WORKER_ROLES
 
 LOW_REMAINING_THRESHOLD = 0.15
 HIGH_CONTEXT_THRESHOLD = 0.85
@@ -707,6 +756,8 @@ def plan_task_dispatch(
     local_planner: Any = None,
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
     today: date | None = None,
+    preferred_controller: str | None = None,
+    lead_role: str | None = None,
 ) -> dict[str, Any]:
     """Plan or incrementally update a multi-role dispatch using local controllers and quotas."""
     if not isinstance(prompt, str) or not prompt.strip():
@@ -717,6 +768,7 @@ def plan_task_dispatch(
     if not math.isfinite(timeout_val) or timeout_val <= 0.0:
         raise ValueError("timeout_sec must be a positive finite number")
 
+    chosen_lead = _resolve_lead_role(lead_role, preferred_controller)
     projected = _project_quotas(quotas, today=today)
     pinned = {
         r.strip().lower()
@@ -734,12 +786,16 @@ def plan_task_dispatch(
     )
     mentioned_roles = _detect_mentioned_roles(prompt)
 
-    # Prefer Codex controller unless Codex is unhealthy and Antigravity is healthy.
-    codex_ok, _ = _assess_role_quota("codex", projected)
-    agy_ok, _ = _assess_role_quota("antigravity", projected)
-    controller_order = (
-        ("antigravity", "codex") if (not codex_ok and agy_ok) else CONTROLLERS
-    )
+    if chosen_lead is not None:
+        other_ctrl = "antigravity" if chosen_lead == "codex" else "codex"
+        controller_order: tuple[str, ...] = (chosen_lead, other_ctrl)
+    else:
+        # Prefer Codex controller unless Codex is unhealthy and Antigravity is healthy.
+        codex_ok, _ = _assess_role_quota("codex", projected)
+        agy_ok, _ = _assess_role_quota("antigravity", projected)
+        controller_order = (
+            ("antigravity", "codex") if (not codex_ok and agy_ok) else CONTROLLERS
+        )
 
     prev_subtasks: list[dict[str, Any]] = []
     if isinstance(previous_plan, Mapping) and isinstance(
@@ -769,6 +825,7 @@ def plan_task_dispatch(
         if incremental_targets is not None
         else None,
         "task_ref": task_ref,
+        "lead_role": chosen_lead or controller_order[0],
     }
 
     raw_plan, planner_used, warnings = _run_controller_chain(
@@ -996,6 +1053,7 @@ def plan_task_dispatch(
         "title": title,
         "scope": scope,
         "plannerUsed": planner_used,
+        "leadRole": chosen_lead or (planner_used if planner_used in CONTROLLERS else controller_order[0]),
         "warnings": warnings,
         "subtasks": final_subtasks,
     }
@@ -1486,15 +1544,20 @@ def build_bakeoff_draft(
     title: str | None = None,
     today: date | None = None,
     allow_quota_switch: bool = True,
+    lead_role: str | None = None,
+    preferred_controller: str | None = None,
 ) -> dict[str, Any]:
     """Build a multi-worker bake-off dispatch draft with strictly disjoint proposal file paths."""
     if not isinstance(topic, str) or not topic.strip():
         raise ValueError("topic must be a non-empty string")
     clean_topic = re.sub(r"[\r\n\t]+", " ", topic).strip()
 
+    effective_lead = _resolve_lead_role(lead_role, preferred_controller) or "codex"
+    allowed_workers = _worker_roles_for_lead(effective_lead)
+
     projected = _project_quotas(quotas, today=today)
     if participants is not None:
-        chosen = _normalize_role_list(participants, allowed=WORKER_ROLES)
+        chosen = _normalize_role_list(participants, allowed=allowed_workers)
         if len(chosen) < 2:
             raise ValueError("bakeoff_requires_at_least_two_participants")
     else:
@@ -1521,8 +1584,8 @@ def build_bakeoff_draft(
         clean_title = base_title if base_title.startswith("比稿：") else f"比稿：{base_title}"
         clean_title = clean_title[:60]
 
-    # Reserve "codex" so coordinator is never assigned as a competing bake-off worker.
-    used_roles: set[str] = {"codex"}
+    # Reserve the lead controller so coordinator is never assigned as a competing bake-off worker.
+    used_roles: set[str] = {effective_lead}
     for role in chosen:
         healthy, _ = _assess_role_quota(role, projected)
         if healthy or not allow_quota_switch:
@@ -1542,7 +1605,7 @@ def build_bakeoff_draft(
         if not healthy:
             if allow_quota_switch:
                 peer = _select_healthy_peer(role, projected, used_roles=used_roles)
-                if peer is not None and peer != "codex" and peer not in used_roles and peer not in final_roles:
+                if peer is not None and peer != effective_lead and peer not in used_roles and peer not in final_roles:
                     switched_from = role
                     assigned = peer
                     quota_note = f"{reason}，已切换至健康替补端 {peer}"
@@ -1603,6 +1666,7 @@ def build_bakeoff_draft(
         )[:2400],
         "taskRef": task_ref,
         "topicHash": topic_hash,
+        "leadRole": effective_lead,
         "participants": final_roles,
         "criteria": criteria_list,
         "proposalPaths": proposal_paths,
@@ -1721,6 +1785,8 @@ def discuss_with_lead(
     deadline: float | None = None,
     timeout_sec: float = DEFAULT_DISCUSS_TIMEOUT_SEC,
     today: date | None = None,
+    preferred_controller: str | None = None,
+    lead_role: str | None = None,
 ) -> dict[str, Any]:
     """Conduct a read-only multi-turn architecture/solution discussion owned by Lead."""
     if mode not in ("discuss", "bakeoff"):
@@ -1731,16 +1797,25 @@ def discuss_with_lead(
     if not math.isfinite(timeout_val) or timeout_val <= 0.0:
         raise ValueError("timeout_sec must be a positive finite number")
 
+    chosen_lead = _resolve_lead_role(lead_role, preferred_controller)
+    effective_lead = chosen_lead or "codex"
+    allowed_workers = _worker_roles_for_lead(effective_lead)
+    bakeoff_pool = tuple(r for r in ROLES if r != effective_lead)
+
     cleaned_messages = _validate_discuss_messages(messages)
     latest_user = next(
         t["content"] for t in reversed(cleaned_messages) if t["role"] == "user"
     )
     projected = _project_quotas(quotas, today=today)
-    controller_order = _controller_order_for_quotas(projected)
+    if chosen_lead is not None:
+        other_ctrl = "antigravity" if chosen_lead == "codex" else "codex"
+        controller_order: tuple[str, ...] = (chosen_lead, other_ctrl)
+    else:
+        controller_order = _controller_order_for_quotas(projected)
 
-    explicit_pref = _normalize_role_list(preferred_roles, allowed=WORKER_ROLES)
+    explicit_pref = _normalize_role_list(preferred_roles, allowed=allowed_workers)
     if preferred_roles is not None and any(
-        isinstance(r, str) and r.strip() and r.strip().lower() not in WORKER_ROLES
+        isinstance(r, str) and r.strip() and r.strip().lower() not in allowed_workers
         for r in preferred_roles
     ):
         raise ValueError("invalid_preferred_role")
@@ -1749,14 +1824,14 @@ def discuss_with_lead(
         " ".join(t["content"] for t in cleaned_messages if t["role"] == "user")[-800:],
         {
             "target_roles": set(explicit_pref),
-            "mentioned_roles": _detect_mentioned_roles(latest_user) - {"codex"},
+            "mentioned_roles": _detect_mentioned_roles(latest_user) - {effective_lead},
         },
     )
     baseline_roles = explicit_pref or [
-        sub["role"] for sub in rule_baseline["subtasks"] if sub.get("role") in WORKER_ROLES
+        sub["role"] for sub in rule_baseline["subtasks"] if sub.get("role") in allowed_workers
     ]
     if mode == "bakeoff" or not baseline_roles:
-        for candidate in DEFAULT_BAKEOFF_POOL:
+        for candidate in bakeoff_pool:
             if candidate not in baseline_roles:
                 baseline_roles.append(candidate)
                 if len(baseline_roles) >= 2:
@@ -1922,11 +1997,11 @@ def discuss_with_lead(
             raw_resp.get("suggestedRoles")
             if isinstance(raw_resp.get("suggestedRoles"), list)
             else None,
-            allowed=WORKER_ROLES,
+            allowed=allowed_workers,
         )
         suggested_roles = explicit_pref or model_roles or list(baseline_roles)
         if mode == "bakeoff" and len(suggested_roles) < 2:
-            for candidate in DEFAULT_BAKEOFF_POOL:
+            for candidate in bakeoff_pool:
                 if candidate not in suggested_roles:
                     suggested_roles.append(candidate)
                     if len(suggested_roles) >= 2:
@@ -2002,6 +2077,7 @@ def discuss_with_lead(
                 title=f"比稿：{clean_title}",
                 today=today,
                 allow_quota_switch=False,
+                lead_role=effective_lead,
             )
         dispatch_plan = plan_task_dispatch(
             synthesized_brief,
@@ -2009,6 +2085,7 @@ def discuss_with_lead(
             target_roles=suggested_roles,
             local_planner=lambda p, c: _rule_plan(p, {**c, "target_roles": set(suggested_roles)}),
             today=today,
+            lead_role=chosen_lead,
         )
         dispatch_draft = {
             "title": sanitize_draft_text(clean_title or dispatch_plan["title"], max_chars=160),
@@ -2027,6 +2104,7 @@ def discuss_with_lead(
         "reply": reply_text,
         "source": source,
         "controllerUsed": controller_used,
+        "leadRole": chosen_lead or (controller_used if controller_used in CONTROLLERS else "codex"),
         "mode": mode,
         "title": clean_title,
         "suggestedRoles": suggested_roles,
@@ -2139,6 +2217,8 @@ def synthesize_bakeoff(
     deadline: float | None = None,
     timeout_sec: float = DEFAULT_DISCUSS_TIMEOUT_SEC,
     today: date | None = None,
+    lead_role: str | None = None,
+    preferred_controller: str | None = None,
 ) -> dict[str, Any]:
     """Read-only comparison & recommendation across returned worker bake-off proposals."""
     if not isinstance(snapshot, Mapping):
@@ -2155,12 +2235,16 @@ def synthesize_bakeoff(
     if not math.isfinite(timeout_val) or timeout_val <= 0.0:
         raise ValueError("timeout_sec must be a positive finite number")
 
+    chosen_lead = _resolve_lead_role(lead_role, preferred_controller)
+    effective_lead = chosen_lead or "codex"
+    allowed_workers = _worker_roles_for_lead(effective_lead)
+
     proposals_clean: dict[str, dict[str, Any]] = {}
     for raw_role, raw_prop in proposals.items():
         if not isinstance(raw_role, str):
             continue
         role = raw_role.strip().lower()
-        if role not in WORKER_ROLES or not isinstance(raw_prop, Mapping):
+        if role not in allowed_workers or not isinstance(raw_prop, Mapping):
             continue
         ev = _extract_diff_evidence(raw_prop)
         receipts = raw_prop.get("receipts") if isinstance(raw_prop.get("receipts"), list) else []
@@ -2187,7 +2271,11 @@ def synthesize_bakeoff(
         raise ValueError("no_bakeoff_proposals")
 
     projected = _project_quotas(quotas, today=today)
-    controller_order = _controller_order_for_quotas(projected)
+    if chosen_lead is not None:
+        other_ctrl = "antigravity" if chosen_lead == "codex" else "codex"
+        controller_order: tuple[str, ...] = (chosen_lead, other_ctrl)
+    else:
+        controller_order = _controller_order_for_quotas(projected)
     ctx: dict[str, Any] = {
         "task_ref": task_ref,
         "prompt": sanitize_transcript_text(prompt, max_chars=800) if isinstance(prompt, str) else "",
@@ -2524,6 +2612,7 @@ def synthesize_bakeoff(
         "taskRef": task_ref,
         "source": source,
         "controllerUsed": controller_used,
+        "leadRole": chosen_lead or (controller_used if controller_used in CONTROLLERS else "codex"),
         "summary": summary_text,
         "recommendation": recommendation_text,
         "recommendedRole": recommended_role,
@@ -2532,3 +2621,607 @@ def synthesize_bakeoff(
         "warnings": warnings,
         "cacheHints": {"prefixSha256": bakeoff_prefix_sha},
     }
+
+
+def _is_safe_rel_path(path: object) -> bool:
+    if not isinstance(path, str):
+        return False
+    p = path.strip()
+    if not p or p.startswith("/") or "\\" in p or ":" in p or not _SAFE_REL_PATH_RE.fullmatch(p):
+        return False
+    return all(part not in ("", ".", "..") for part in p.split("/"))
+
+
+def derive_bakeoff_authors(
+    plan: Any,
+    *,
+    lead_role: str = "codex",
+    exclusive_paths: Mapping[str, Iterable[str] | str] | None = None,
+) -> list[str]:
+    """Derive the canonical bake-off author list shared by dispatch, projection, and summary."""
+    effective_lead = _resolve_lead_role(lead_role) or "codex"
+    roles_in_plan: list[str] = []
+    paths_by_role: dict[str, list[str]] = {}
+    saw_inline_paths = False
+
+    def _add_role(role_name: str) -> None:
+        if role_name in ROLES and role_name not in roles_in_plan:
+            roles_in_plan.append(role_name)
+
+    def _merge_paths(role_name: str, raw_paths: object) -> None:
+        if raw_paths is None:
+            return
+        nonlocal saw_inline_paths
+        if isinstance(raw_paths, str):
+            items: list[object] = [raw_paths]
+        elif isinstance(raw_paths, Iterable) and not isinstance(raw_paths, (bytes, Mapping)):
+            items = list(raw_paths)
+        else:
+            return
+        saw_inline_paths = True
+        cleaned = paths_by_role.setdefault(role_name, [])
+        for p in items:
+            if isinstance(p, str):
+                ps = p.strip()
+                if _is_safe_rel_path(ps) and ps not in cleaned:
+                    m = _BAKEOFF_PROPOSAL_PATH_RE.fullmatch(ps)
+                    if m is not None and m.group(2) != role_name:
+                        continue
+                    cleaned.append(ps)
+
+    if isinstance(plan, Mapping):
+        if isinstance(plan.get("subtasks"), list):
+            for sub in plan["subtasks"]:
+                if isinstance(sub, Mapping):
+                    r = str(sub.get("role") or sub.get("participant") or "").strip().lower()
+                    if r in ROLES:
+                        _add_role(r)
+                        _merge_paths(
+                            r,
+                            sub.get("exclusivePaths")
+                            or sub.get("exclusive_paths")
+                            or sub.get("proposalPath"),
+                        )
+        elif isinstance(plan.get("plan"), (Mapping, list)):
+            inner = plan["plan"]
+            if isinstance(inner, Mapping):
+                for k in inner:
+                    _add_role(str(k).strip().lower())
+            else:
+                for item in inner:
+                    if isinstance(item, Mapping):
+                        r = str(item.get("participant") or item.get("role") or "").strip().lower()
+                        if r in ROLES:
+                            _add_role(r)
+                            _merge_paths(
+                                r,
+                                item.get("exclusive_paths")
+                                or item.get("exclusivePaths")
+                                or item.get("proposalPath"),
+                            )
+        else:
+            for k in plan:
+                _add_role(str(k).strip().lower())
+        if isinstance(plan.get("exclusivePaths"), Mapping):
+            for k, v in plan["exclusivePaths"].items():
+                _merge_paths(str(k).strip().lower(), v)
+    elif isinstance(plan, Iterable) and not isinstance(plan, (str, bytes)):
+        for item in plan:
+            if isinstance(item, Mapping):
+                r = str(item.get("participant") or item.get("role") or "").strip().lower()
+                if r in ROLES:
+                    _add_role(r)
+                    _merge_paths(
+                        r,
+                        item.get("exclusive_paths")
+                        or item.get("exclusivePaths")
+                        or item.get("proposalPath"),
+                    )
+            elif isinstance(item, str):
+                _add_role(item.strip().lower())
+
+    has_explicit_ep = exclusive_paths is not None
+    if isinstance(exclusive_paths, Mapping):
+        for raw_role, raw_paths in exclusive_paths.items():
+            r = str(raw_role).strip().lower()
+            if r in ROLES:
+                _merge_paths(r, raw_paths)
+
+    authors: list[str] = []
+    for role in roles_in_plan:
+        if role == effective_lead:
+            continue
+        role_paths = paths_by_role.get(role) or []
+        if role == "codex":
+            if effective_lead == "antigravity" and role_paths:
+                authors.append(role)
+            continue
+        if has_explicit_ep or saw_inline_paths:
+            if role_paths:
+                authors.append(role)
+        else:
+            authors.append(role)
+    return authors
+
+
+def _infer_complexity_tier(prompt: str) -> str:
+    lower = prompt.casefold()
+    has_fe = any(tok in lower for tok in _FRONTEND_HINTS)
+    has_be = any(tok in lower for tok in _BACKEND_HINTS)
+    has_complex = any(tok in lower for tok in _COMPLEX_ARCH_HINTS)
+    if has_complex or (has_fe and has_be) or len(prompt.strip()) > 160:
+        return "L2"
+    if len(prompt.strip()) <= 36 and not has_complex and not (has_fe and has_be):
+        return "L0"
+    return "L1"
+
+
+def _extract_host_model_ids(models_catalog: Any, role: str) -> list[str] | None:
+    if not isinstance(models_catalog, Mapping):
+        return None
+    roles_map = models_catalog.get("roles") if isinstance(models_catalog.get("roles"), Mapping) else None
+    hosts_map = models_catalog.get("hosts") if isinstance(models_catalog.get("hosts"), Mapping) else None
+    models_map = models_catalog.get("models") if isinstance(models_catalog.get("models"), Mapping) else None
+    raw_entry = None
+    has_catalog = False
+    if roles_map is not None:
+        has_catalog = True
+        raw_entry = roles_map.get(role)
+    elif hosts_map is not None:
+        has_catalog = True
+        raw_entry = hosts_map.get(role)
+    elif models_map is not None:
+        has_catalog = True
+        raw_entry = models_map.get(role)
+    elif role in models_catalog:
+        has_catalog = True
+        raw_entry = models_catalog[role]
+    if raw_entry is None:
+        return [] if has_catalog else None
+    if isinstance(raw_entry, Mapping) and raw_entry.get("supportsCliOverride") is False:
+        return []
+    raw_list: list[Any] = []
+    if isinstance(raw_entry, Mapping):
+        if isinstance(raw_entry.get("availableModels"), list):
+            raw_list = raw_entry["availableModels"]
+        elif isinstance(raw_entry.get("models"), list):
+            raw_list = raw_entry["models"]
+        elif isinstance(raw_entry.get("available"), list):
+            raw_list = raw_entry["available"]
+    elif isinstance(raw_entry, list):
+        raw_list = raw_entry
+    else:
+        return None
+    ids: list[str] = []
+    for item in raw_list:
+        if isinstance(item, str) and item.strip():
+            ids.append(item.strip())
+        elif isinstance(item, Mapping):
+            mid = item.get("id") or item.get("modelId")
+            if isinstance(mid, str) and mid.strip():
+                ids.append(mid.strip())
+    return ids
+
+
+def _validate_model_override_value(
+    role: str,
+    model_id: object,
+    *,
+    models_catalog: Any = None,
+) -> str:
+    if not isinstance(model_id, str) or not model_id.strip():
+        raise ValueError("bad_model_override")
+    cleaned = model_id.strip()
+    if cleaned.startswith("-") or not _MODEL_OVERRIDE_ID_RE.fullmatch(cleaned):
+        raise ValueError("bad_model_override")
+
+    probe_mod = _get_model_probe()
+    catalog = models_catalog
+    if catalog is None and probe_mod is not None and callable(getattr(probe_mod, "probe_host_models", None)):
+        try:
+            catalog = probe_mod.probe_host_models()
+        except Exception:
+            catalog = None
+
+    validate_fn = getattr(probe_mod, "validate_model_override", None) if probe_mod is not None else None
+    if callable(validate_fn):
+        kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(validate_fn)
+            params = sig.parameters
+            if "catalog" in params:
+                kwargs["catalog"] = catalog
+            elif "models" in params:
+                kwargs["models"] = catalog
+            elif "allowed_models" in params:
+                kwargs["allowed_models"] = _extract_host_model_ids(catalog, role)
+            elif "available_models" in params:
+                kwargs["available_models"] = _extract_host_model_ids(catalog, role)
+            pos_count = sum(
+                1
+                for p in params.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            if pos_count >= 2:
+                res = validate_fn(role, cleaned, **kwargs)
+            elif "role" in params and "model_id" in params:
+                res = validate_fn(role=role, model_id=cleaned, **kwargs)
+            else:
+                res = validate_fn(cleaned, **kwargs)
+        except ValueError:
+            raise ValueError("bad_model_override") from None
+        except Exception:
+            raise ValueError("bad_model_override") from None
+        if res is False or (isinstance(res, Mapping) and res.get("ok") is False):
+            raise ValueError("bad_model_override")
+        # Always enforce local catalog match; fail closed if catalog unavailable.
+        host_ids = _extract_host_model_ids(catalog, role)
+        if host_ids is None or cleaned not in host_ids:
+            raise ValueError("bad_model_override")
+        return cleaned
+
+    host_ids = _extract_host_model_ids(catalog, role)
+    if host_ids is None or cleaned not in host_ids:
+        raise ValueError("bad_model_override")
+    return cleaned
+
+
+def _build_blueprint_strategies(
+    prompt: str,
+    *,
+    lead_role: str,
+    complexity_tier: str,
+    quotas: Mapping[str, Any] | None = None,
+    ops_state: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    del ops_state
+    title = _derive_title(prompt)
+    scope = _infer_scope(prompt)
+    projected = _project_quotas(quotas)
+    rule_res = _rule_plan(prompt, {"mentioned_roles": _detect_mentioned_roles(prompt) - {lead_role}})
+    worker_candidates: list[str] = []
+    for sub in rule_res.get("subtasks") or ():
+        r = str(sub.get("role") or "").strip().lower()
+        if r in ROLES and r != lead_role and r not in worker_candidates:
+            worker_candidates.append(r)
+
+    other_ctrl = "antigravity" if lead_role == "codex" else "codex"
+    fallback_pool = (
+        ("dsh", "opencode", "kimicode", other_ctrl)
+        if lead_role == "antigravity"
+        else ("dsh", "opencode", "kimicode", "antigravity")
+    )
+    for cand in fallback_pool:
+        if cand not in worker_candidates and cand != lead_role:
+            healthy, _ = _assess_role_quota(cand, projected)
+            if healthy or len(worker_candidates) < 2:
+                worker_candidates.append(cand)
+        if len(worker_candidates) >= 3:
+            break
+
+    multi_workers = worker_candidates[:4]
+    if len(multi_workers) < 2:
+        for cand in fallback_pool:
+            if cand != lead_role and cand not in multi_workers:
+                multi_workers.append(cand)
+            if len(multi_workers) >= 2:
+                break
+
+    dual_worker = other_ctrl if other_ctrl in worker_candidates else multi_workers[0]
+
+    def _strategy_entry(sid: str, label: str, desc: str, workers: list[str]) -> dict[str, Any]:
+        plan_map: dict[str, str] = {
+            lead_role: sanitize_draft_text(
+                f"担任 {lead_role} 主控：统筹方案边界、派工与只读汇总（任务：{title}）",
+                max_chars=1200,
+            )
+        }
+        ep_map: dict[str, list[str]] = {}
+        for idx, wr in enumerate(workers):
+            plan_map[wr] = sanitize_draft_text(_default_deliverable_for(wr, prompt, title), max_chars=1200)
+            ep_map[wr] = [f"docs/proposals/blueprint-{sid}-{wr}.md" if wr == "codex" else f"src/worktrees/{wr}_slice_{idx + 1}.py"]
+        return {
+            "id": sid,
+            "label": label,
+            "description": desc,
+            "leadRole": lead_role,
+            "scope": scope,
+            "complexityTier": complexity_tier,
+            "plan": plan_map,
+            "exclusivePaths": ep_map,
+        }
+
+    return [
+        _strategy_entry("multi", "多端并行", "多执行端按隔离写域并行推进并由主控收口", multi_workers),
+        _strategy_entry("dual", "双核精简", "主控与单核心执行端精简协作，减少协调开销", [dual_worker]),
+    ]
+
+
+def compute_blueprint_digest(blueprint: Mapping[str, Any]) -> str:
+    """Compute the canonical 64-hex SHA-256 blueprintDigest over the 12 contract fields."""
+    gates_raw = blueprint.get("gates") if isinstance(blueprint.get("gates"), Mapping) else {}
+    ep_raw = blueprint.get("exclusivePaths") if isinstance(blueprint.get("exclusivePaths"), Mapping) else {}
+    ep_norm = {
+        str(k): [str(p) for p in v]
+        for k, v in sorted(ep_raw.items())
+        if isinstance(v, Iterable) and not isinstance(v, (str, bytes))
+    }
+    plan_raw = blueprint.get("plan") if isinstance(blueprint.get("plan"), Mapping) else {}
+    mo_raw = blueprint.get("modelOverrides") if isinstance(blueprint.get("modelOverrides"), Mapping) else {}
+    payload = {
+        "projectId": str(blueprint.get("projectId") or "proj-default"),
+        "baseCommit": str(blueprint.get("baseCommit") or ""),
+        "blueprintId": str(blueprint.get("blueprintId") or ""),
+        "revision": int(blueprint.get("revision") or 1),
+        "leadRole": str(blueprint.get("leadRole") or "codex"),
+        "strategyId": str(blueprint.get("strategyId") or "multi"),
+        "complexityTier": str(blueprint.get("complexityTier") or "L1"),
+        "plan": {str(k): str(v) for k, v in sorted(plan_raw.items())},
+        "exclusivePaths": ep_norm,
+        "modelOverrides": {str(k): str(v) for k, v in sorted(mo_raw.items())},
+        "gates": {
+            "gate1": True,
+            "gate2": bool(gates_raw.get("gate2", False)),
+            "gate3": bool(gates_raw.get("gate3", False)),
+            "gate4": True,
+        },
+        "maxReviewRounds": int(blueprint.get("maxReviewRounds") or 2),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def build_blueprint(
+    prompt: str,
+    *,
+    lead_role: str | None = None,
+    strategy_id: str | None = None,
+    base_commit: str = "",
+    project_id: str = "",
+    quotas: Mapping[str, Any] | None = None,
+    models: Mapping[str, Any] | None = None,
+    ops_state: Mapping[str, Any] | None = None,
+    blueprint_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a read-only Team up 2.0 lead blueprint with canonical blueprintDigest."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("prompt must be a non-empty string")
+    clean_prompt = sanitize_transcript_text(prompt, max_chars=MAX_DISCUSS_TURN_CHARS)
+    if not clean_prompt:
+        raise ValueError("prompt must be a non-empty string")
+
+    effective_lead = _resolve_lead_role(lead_role) or "codex"
+    proj_id = str(project_id or "").strip() or "proj-default"
+    if not _PROJECT_ID_RE.fullmatch(proj_id):
+        raise ValueError("invalid_project_id")
+    if not isinstance(base_commit, str):
+        raise ValueError("invalid_base_commit")
+    clean_base = base_commit.strip()
+
+    tier = _infer_complexity_tier(clean_prompt)
+    if strategy_id is not None:
+        if not isinstance(strategy_id, str) or strategy_id.strip().lower() not in _STRATEGY_IDS:
+            raise ValueError("invalid_strategy_id")
+        active_sid = strategy_id.strip().lower()
+    else:
+        active_sid = "dual" if tier == "L0" else "multi"
+
+    bp_id = str(blueprint_id or "").strip() or f"bp-{uuid.uuid4().hex[:16]}"
+    strategies = _build_blueprint_strategies(
+        clean_prompt,
+        lead_role=effective_lead,
+        complexity_tier=tier,
+        quotas=quotas,
+        ops_state=ops_state,
+    )
+    active_strategy = next(s for s in strategies if s["id"] == active_sid)
+
+    scope_guess = _infer_scope(clean_prompt)
+    gates = {
+        "gate1": True,
+        "gate2": bool(tier == "L2" or scope_guess in ("frontend", "fullstack")),
+        "gate3": bool(tier in ("L1", "L2")),
+        "gate4": True,
+    }
+
+    bp: dict[str, Any] = {
+        "blueprintId": bp_id,
+        "revision": 1,
+        "projectId": proj_id,
+        "baseCommit": clean_base,
+        "title": _derive_title(clean_prompt),
+        "scope": scope_guess,
+        "prompt": clean_prompt,
+        "leadRole": effective_lead,
+        "strategyId": active_sid,
+        "complexityTier": tier,
+        "strategies": strategies,
+        "plan": copy.deepcopy(active_strategy["plan"]),
+        "exclusivePaths": copy.deepcopy(active_strategy["exclusivePaths"]),
+        "modelOverrides": {},
+        "gates": gates,
+        "maxReviewRounds": 2,
+        "inlineComments": [],
+    }
+    if isinstance(models, Mapping):
+        bp["availableModels"] = copy.deepcopy(dict(models))
+    bp["blueprintDigest"] = compute_blueprint_digest(bp)
+    return bp
+
+
+def revise_blueprint(
+    blueprint: Mapping[str, Any],
+    *,
+    expected_revision: int,
+    strategy_id: str | None = None,
+    lead_role: str | None = None,
+    inline_comments: Iterable[Any] | None = None,
+    mutations: Mapping[str, Any] | None = None,
+    models: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Revise a blueprint with optimistic revision concurrency check and digest recomputation."""
+    if not isinstance(blueprint, Mapping) or type(blueprint.get("revision")) is not int:
+        raise ValueError("invalid_blueprint")
+    current_rev = int(blueprint["revision"])
+    if type(expected_revision) is not int or expected_revision != current_rev:
+        raise ValueError("blueprint_revision_conflict")
+
+    mut = dict(mutations) if isinstance(mutations, Mapping) else {}
+    if mutations is not None and not isinstance(mutations, Mapping):
+        raise ValueError("invalid_blueprint_mutations")
+
+    allowed_mut_keys = {
+        "strategyId", "strategy_id",
+        "leadRole", "lead_role",
+        "gates",
+        "inlineComments", "inline_comments",
+        "modelOverrides", "model_overrides",
+    }
+    unknown_keys = set(mut) - allowed_mut_keys
+    if unknown_keys:
+        raise ValueError("disallowed_blueprint_mutation")
+
+    updated = copy.deepcopy(dict(blueprint))
+    changed_fields: list[str] = []
+
+    new_lead_raw = lead_role if lead_role is not None else mut.get("leadRole", mut.get("lead_role"))
+    if new_lead_raw is not None:
+        new_lead = _resolve_lead_role(new_lead_raw)
+        if new_lead != updated.get("leadRole"):
+            updated["leadRole"] = new_lead
+            updated["strategies"] = _build_blueprint_strategies(
+                str(updated.get("prompt") or updated.get("title") or "任务蓝图"),
+                lead_role=new_lead,
+                complexity_tier=str(updated.get("complexityTier") or "L1"),
+            )
+            cur_sid = str(updated.get("strategyId") or "multi")
+            active_s = next(
+                (s for s in updated["strategies"] if s["id"] == cur_sid),
+                updated["strategies"][0],
+            )
+            updated["plan"] = copy.deepcopy(active_s["plan"])
+            updated["exclusivePaths"] = copy.deepcopy(active_s["exclusivePaths"])
+            changed_fields.append("leadRole")
+
+    new_sid_raw = strategy_id if strategy_id is not None else mut.get("strategyId", mut.get("strategy_id"))
+    if new_sid_raw is not None:
+        if not isinstance(new_sid_raw, str) or new_sid_raw.strip().lower() not in _STRATEGY_IDS:
+            raise ValueError("invalid_strategy_id")
+        new_sid = new_sid_raw.strip().lower()
+        if new_sid != updated.get("strategyId"):
+            updated["strategyId"] = new_sid
+            active_s = next(
+                (s for s in (updated.get("strategies") or []) if s.get("id") == new_sid),
+                None,
+            )
+            if active_s is not None:
+                updated["plan"] = copy.deepcopy(active_s["plan"])
+                updated["exclusivePaths"] = copy.deepcopy(active_s["exclusivePaths"])
+            changed_fields.append("strategyId")
+
+    if "gates" in mut:
+        gates_mut = mut["gates"]
+        if not isinstance(gates_mut, Mapping):
+            raise ValueError("invalid_gate_value")
+        cur_gates = dict(updated.get("gates") or {"gate1": True, "gate2": False, "gate3": False, "gate4": True})
+        for gk, gv in gates_mut.items():
+            if gk not in ("gate1", "gate2", "gate3", "gate4"):
+                raise ValueError("invalid_gate_id")
+            if gk in ("gate1", "gate4"):
+                if gv is not True:
+                    raise ValueError("hard_gate_cannot_be_disabled")
+                continue
+            if not isinstance(gv, bool):
+                raise ValueError("invalid_gate_value")
+            if cur_gates.get(gk) != gv:
+                cur_gates[gk] = gv
+                if "gates" not in changed_fields:
+                    changed_fields.append("gates")
+        cur_gates["gate1"] = True
+        cur_gates["gate4"] = True
+        updated["gates"] = cur_gates
+
+    raw_mo = mut.get("modelOverrides", mut.get("model_overrides"))
+    if raw_mo is not None:
+        if not isinstance(raw_mo, Mapping):
+            raise ValueError("bad_model_override")
+        catalog = models if models is not None else updated.get("availableModels")
+        new_mo = dict(updated.get("modelOverrides") or {})
+        active_plan_roles = set((updated.get("plan") or {}).keys())
+        for raw_role, raw_model in raw_mo.items():
+            if not isinstance(raw_role, str):
+                raise ValueError("bad_model_override")
+            role_name = raw_role.strip().lower()
+            if role_name not in ROLES or (active_plan_roles and role_name not in active_plan_roles):
+                raise ValueError("bad_model_override")
+            if raw_model is None or (isinstance(raw_model, str) and not raw_model.strip()):
+                if role_name in new_mo:
+                    new_mo.pop(role_name, None)
+                    if "modelOverrides" not in changed_fields:
+                        changed_fields.append("modelOverrides")
+                continue
+            validated_mid = _validate_model_override_value(role_name, raw_model, models_catalog=catalog)
+            if new_mo.get(role_name) != validated_mid:
+                new_mo[role_name] = validated_mid
+                if "modelOverrides" not in changed_fields:
+                    changed_fields.append("modelOverrides")
+        updated["modelOverrides"] = new_mo
+
+    # Prune modelOverrides for roles no longer in active plan
+    active_roles = set((updated.get("plan") or {}).keys())
+    if active_roles:
+        pruned_mo = {k: v for k, v in (updated.get("modelOverrides") or {}).items() if k in active_roles}
+        if pruned_mo != (updated.get("modelOverrides") or {}):
+            updated["modelOverrides"] = pruned_mo
+            if "modelOverrides" not in changed_fields:
+                changed_fields.append("modelOverrides")
+
+    raw_comments = inline_comments if inline_comments is not None else mut.get("inlineComments", mut.get("inline_comments"))
+    if raw_comments is not None:
+        if isinstance(raw_comments, (str, Mapping)) or not isinstance(raw_comments, Iterable):
+            raise ValueError("invalid_inline_comments")
+        cleaned_comments: list[Any] = list(updated.get("inlineComments") or [])
+        for item in raw_comments:
+            if isinstance(item, str):
+                txt = sanitize_draft_text(item, max_chars=400)
+                if txt:
+                    cleaned_comments.append({"text": txt, "revision": current_rev + 1})
+            elif isinstance(item, Mapping):
+                txt = sanitize_draft_text(item.get("text") or item.get("comment") or "", max_chars=400)
+                if not txt:
+                    continue
+                entry: dict[str, Any] = {"text": txt, "revision": current_rev + 1}
+                if isinstance(item.get("role"), str) and item["role"].strip().lower() in ROLES:
+                    entry["role"] = item["role"].strip().lower()
+                if isinstance(item.get("target"), str) and item["target"].strip():
+                    entry["target"] = sanitize_draft_text(item["target"], max_chars=80)
+                cleaned_comments.append(entry)
+            else:
+                raise ValueError("invalid_inline_comments")
+        updated["inlineComments"] = cleaned_comments[-32:]
+        changed_fields.append("inlineComments")
+
+    updated["gates"] = {
+        "gate1": True,
+        "gate2": bool((updated.get("gates") or {}).get("gate2", False)),
+        "gate3": bool((updated.get("gates") or {}).get("gate3", False)),
+        "gate4": True,
+    }
+    updated["maxReviewRounds"] = 2
+    updated["revision"] = current_rev + 1
+    updated["blueprintDigest"] = compute_blueprint_digest(updated)
+    requires_reapproval = bool(
+        set(changed_fields) & {"leadRole", "strategyId", "plan", "exclusivePaths", "modelOverrides"}
+    )
+    updated["diffSummary"] = {
+        "fromRevision": current_rev,
+        "toRevision": updated["revision"],
+        "changedFields": changed_fields,
+        "requiresHighIlReapproval": requires_reapproval,
+        "summary": (
+            f"修订 v{current_rev} -> v{updated['revision']}（变更：{', '.join(changed_fields)}）"
+            if changed_fields
+            else f"修订 v{current_rev} -> v{updated['revision']}（无字段变更）"
+        ),
+    }
+    return updated

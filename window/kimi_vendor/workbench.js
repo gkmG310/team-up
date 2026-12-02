@@ -130,9 +130,11 @@
   const taskView = document.getElementById("teamup-task-view");
   const chatTaskTitle = document.getElementById("chat-task-title");
   const chatProjectTag = document.getElementById("chat-project-tag");
+  const chatCompareBtn = document.getElementById("chat-compare-btn");
   const chatBakeoffBtn = document.getElementById("chat-bakeoff-btn");
   const chatDiffBtn = document.getElementById("chat-diff-btn");
   const composerModeSelect = document.getElementById("composer-mode");
+  const leadSelect = document.getElementById("lead-select");
   const sseStatusPill = document.getElementById("sse-status-pill");
   const pauseBanner = document.getElementById("v4-pause-banner");
   const connBanner = document.getElementById("v4-conn-banner");
@@ -145,6 +147,9 @@
   const originButtons = [...document.querySelectorAll(".origin-filter .filter-pill")];
 
   const projectTree = document.getElementById("project-tree");
+  const sidebarPendingWrap = document.getElementById("sidebar-pending-wrap");
+  const navPendingDraftsBtn = document.getElementById("nav-pending-drafts-btn");
+  const sidebarDraftsPill = document.getElementById("sidebar-drafts-pill");
   const newProjectBtn = document.getElementById("new-project-btn");
   const newTaskBtn = document.getElementById("new-task-btn");
   const navQuotaBtn = document.getElementById("nav-quota-btn");
@@ -155,7 +160,11 @@
   const quotaView = document.getElementById("quota-view");
   const quotaSidebarExpand = document.getElementById("quota-sidebar-expand");
   const quotaSyncNote = document.getElementById("quota-sync-note");
+  const quotaRefreshBtn = document.getElementById("quota-refresh-btn");
+  const quotaRefreshIcon = document.getElementById("quota-refresh-icon");
   const quotaBackBtn = document.getElementById("quota-back-btn");
+  const quotaBindingsCard = document.getElementById("quota-bindings-card");
+  const quotaBindingsList = document.getElementById("quota-bindings-list");
   const quotaSummaryGrid = document.getElementById("quota-summary-grid");
   const quotaCardsGrid = document.getElementById("quota-cards-grid");
   const sidebarCollapseBtn = document.getElementById("sidebar-collapse-btn");
@@ -209,6 +218,16 @@
   const analyticsWindowSelect = document.getElementById("analytics-window-select");
   const analyticsStatusMsg = document.getElementById("analytics-status-msg");
   const analyticsContent = document.getElementById("analytics-content");
+  const blueprintDrawer = document.getElementById("workbench-blueprint-drawer");
+  const blueprintDrawerTitle = document.getElementById("blueprint-drawer-title");
+  const blueprintDrawerClose = document.getElementById("blueprint-drawer-close");
+  const blueprintDrawerBody = document.getElementById("blueprint-drawer-body");
+  const blueprintDrawerFoot = document.getElementById("blueprint-drawer-foot");
+  const draftsDrawer = document.getElementById("workbench-drafts-drawer");
+  const draftsDrawerClose = document.getElementById("drafts-drawer-close");
+  const draftsRefreshBtn = document.getElementById("drafts-refresh-btn");
+  const draftsDrawerBody = document.getElementById("drafts-drawer-body");
+  const draftsDrawerFoot = document.getElementById("drafts-drawer-foot");
   const noticeAudit = document.getElementById("workbench-notice-audit");
   const diffRole = document.getElementById("diff-role");
   const diffLoad = document.getElementById("diff-load");
@@ -276,8 +295,11 @@
   let seenLiveApprovalSig = "";
   let seenLiveTerminalSig = "";
   let liveQuotasOverride = null;
+  let liveQuotaPoolsData = null;
   let liveProvidersByRole = null;
   let pendingProviderSwitches = [];
+  let pendingExternalDrafts = [];
+  let modelsCatalog = null;
   let ccSwitchAvailable = false;
   let quotaSourceLabel = "";
   const serverTaskStates = new Map();
@@ -287,13 +309,24 @@
   let analyticsRequestSeq = 0;
   let reviewRequestSeq = 0;
   let toastTimer = null;
+  let blueprintFocusRole = "";
+  let blueprintDrawerMode = "plan";
+  let diffPendingFilePath = "";
+  let currentLeadRole = (() => {
+    try {
+      const saved = window.localStorage.getItem("teamup_v4_lead_role");
+      return saved === "codex" ? "codex" : "antigravity";
+    } catch { return "antigravity"; }
+  })();
 
   let eventSource = null;
   let eventPollTimer = null;
   let eventReconnectTimer = null;
   let lastEventSeq = 0;
+  let lastServerEpoch = "";
   let eventsMode = "init"; // init | sse | polling | disabled
   let messageLoadSeq = 0;
+  let conclusionsLoadSeq = 0;
   let snapshotFetchFailed = false;
 
   function isSnapshotStale() {
@@ -947,13 +980,15 @@
       return true;
     }
 
-    const roleId = sender === "lead" || sender === "coordinator" ? "codex" : sender;
+    const snapLead = getSnapshotLeadRole();
+    const roleId = sender === "lead" || sender === "coordinator" ? snapLead : sender;
     const roleName = humanRoleName(roleId);
+    const receiptId = String(meta.receiptId || meta.publicRef || rec.receiptId || rec.publicRef || "").trim();
     const toneMap = {
       worker_claimed: ["已领单", "executing", "executing"],
       worker_progress: ["进展更新", "executing", "executing"],
       worker_blocked: ["需要协助", "blocked", "review"],
-      worker_handback: ["已交回", "returned", "review"],
+      worker_handback: ["已交回成果", "returned", "review"],
       status: ["状态更新", "executing", "executing"],
     };
     const [badgeText, tone, col] = toneMap[kind] || ["进展", "executing", "executing"];
@@ -964,11 +999,25 @@
         col,
         statusKey: tone,
         statusText: badgeText,
-        canDiff: roleId !== "codex" && Boolean(shownTask || task.liveTaskId),
+        canDiff: roleId !== snapLead && Boolean(shownTask || task.liveTaskId),
       };
       if (task._routingEvent?.subtaskStates) {
         task._routingEvent.subtaskStates[roleId] = col === "review" ? "review" : "executing";
       }
+    }
+    if (kind === "worker_handback") {
+      return ingestConclusionRecord(task, {
+        receiptId,
+        role: roleId,
+        summary: text || title || badgeText,
+        files: meta.files || meta.changedFiles || [],
+        checks: meta.checks || (meta.checkText ? { label: meta.checkText, passed: meta.checksPassed !== false } : null),
+        model: meta.model || (meta.modelDisplayName ? { displayName: meta.modelDisplayName, downgraded: meta.downgraded === true, requestedDisplayName: meta.requestedModelDisplayName || "" } : null),
+        downgraded: meta.downgraded === true,
+        citations: meta.citations || (meta.linkText ? [meta.linkText] : []),
+        ts: rec.ts || rec.created_at || rec.createdAt,
+        badgeText,
+      });
     }
     task.events.push({
       kind: "worker-report",
@@ -978,9 +1027,178 @@
       badgeText,
       summaryText: text || title || badgeText,
       timeText,
-      canDiff: roleId !== "codex" && Boolean(shownTask || task.liveTaskId),
+      canDiff: roleId !== snapLead && Boolean(shownTask || task.liveTaskId),
     });
     return true;
+  }
+
+  function normalizeConclusionFiles(rawFiles) {
+    if (!Array.isArray(rawFiles)) return [];
+    const out = [];
+    for (const item of rawFiles) {
+      if (typeof item === "string" && item.trim()) {
+        const p = item.trim();
+        out.push({ path: p, label: p.split(/[\\/]/).pop() || p, status: "modified" });
+      } else if (item && typeof item === "object" && typeof (item.path || item.filePath) === "string") {
+        const p = String(item.path || item.filePath).trim();
+        if (!p) continue;
+        out.push({
+          path: p,
+          label: cleanText(item.label || item.name, p.split(/[\\/]/).pop() || p),
+          status: item.status || "modified",
+        });
+      }
+    }
+    return out;
+  }
+
+  function ingestConclusionRecord(task, raw) {
+    if (!task || !raw || typeof raw !== "object") return false;
+    const roleId = String(raw.role || raw.roleId || raw.senderRole || "dsh").trim() || "dsh";
+    const roleName = humanRoleName(roleId);
+    const receiptId = String(raw.receiptId || raw.receipt_id || raw.publicRef || raw.id || "").trim();
+    const files = normalizeConclusionFiles(raw.files || raw.changedFiles);
+    const rawChecks = raw.checks;
+    let checkText = "";
+    let checkPassed = true;
+    if (typeof rawChecks === "string") {
+      checkText = rawChecks.trim();
+    } else if (rawChecks && typeof rawChecks === "object") {
+      checkPassed = rawChecks.passed !== false && rawChecks.ok !== false && rawChecks.status !== "failed";
+      if (typeof rawChecks.label === "string" && rawChecks.label.trim()) {
+        checkText = rawChecks.label.trim();
+      } else if (Number.isFinite(Number(rawChecks.passedCount ?? rawChecks.passed)) && Number.isFinite(Number(rawChecks.total))) {
+        checkText = `${Number(rawChecks.passedCount ?? rawChecks.passed)}/${Number(rawChecks.total)} 项检查通过`;
+      } else if (Number.isFinite(Number(rawChecks.count))) {
+        checkText = `${Number(rawChecks.count)} 项检查${checkPassed ? "通过" : "未通过"}`;
+      } else {
+        checkText = checkPassed ? "检查通过" : "检查未通过";
+      }
+    } else if (typeof raw.checkText === "string" && raw.checkText.trim()) {
+      checkText = raw.checkText.trim();
+    }
+
+    const rawModel = raw.model && typeof raw.model === "object" ? raw.model : null;
+    const downgraded = Boolean(raw.downgraded === true || rawModel?.downgraded === true);
+    const actualModelName = String(
+      rawModel?.displayName || rawModel?.label || raw.modelLabel || raw.modelDisplayName || ""
+    ).trim();
+    const requestedModelName = String(
+      rawModel?.requestedDisplayName || raw.requestedModelDisplayName || ""
+    ).trim();
+    const modelLabel = downgraded
+      ? (requestedModelName && actualModelName
+        ? `原定 ${requestedModelName} · 已自动改用 ${actualModelName}`
+        : (actualModelName ? `已自动降级使用 ${actualModelName}` : "已自动改用备选模型"))
+      : actualModelName;
+
+    const rawCitations = Array.isArray(raw.citations)
+      ? raw.citations.map((c) => (typeof c === "string" ? c : c?.text || c?.label || "")).filter(Boolean)
+      : (typeof raw.linkText === "string" && raw.linkText.trim() ? [raw.linkText.trim()] : []);
+
+    const summaryText = cleanText(raw.summary || raw.conclusion || raw.text, "已完成改动并交回结果");
+    const timeText = formatShortTime(raw.ts || raw.time || raw.createdAt || raw.created_at);
+    const badgeText = raw.badgeText || "已交回成果";
+    const canDiff = roleId !== getSnapshotLeadRole() && Boolean(shownTask || task.liveTaskId || files.length);
+
+    task.conclusionsByReceiptId = task.conclusionsByReceiptId || new Map();
+    if (receiptId && task.conclusionsByReceiptId.has(receiptId)) {
+      const existing = task.conclusionsByReceiptId.get(receiptId);
+      if (summaryText && (!existing.summaryText || existing.summaryText === "已完成改动并交回结果" || summaryText.length > existing.summaryText.length)) {
+        existing.summaryText = summaryText;
+      }
+      if (files.length && (!existing.files || !existing.files.length)) existing.files = files;
+      if (checkText && !existing.checkText) {
+        existing.checkText = checkText;
+        existing.checkPassed = checkPassed;
+      }
+      if (modelLabel && !existing.modelLabel) {
+        existing.modelLabel = modelLabel;
+        existing.downgraded = downgraded;
+      }
+      if (rawCitations.length && (!existing.citations || !existing.citations.length)) {
+        existing.citations = rawCitations;
+      }
+      if (timeText && !existing.timeText) existing.timeText = timeText;
+      return true;
+    }
+
+    const evObj = {
+      kind: "conclusion",
+      receiptId,
+      roleId,
+      roleName,
+      tone: "returned",
+      badgeText,
+      summaryText,
+      files,
+      checkText,
+      checkPassed,
+      modelLabel,
+      downgraded,
+      citations: rawCitations,
+      timeText,
+      canDiff,
+    };
+    if (receiptId) task.conclusionsByReceiptId.set(receiptId, evObj);
+    task.events.push(evObj);
+    return true;
+  }
+
+  function getSnapshotLeadRole(snapshot = window.SANYUAN_SAMPLE) {
+    const raw = String(
+      snapshot?.task?.bakeoff?.leadRole
+      || snapshot?.task?.leadRole
+      || snapshot?.leadRole
+      || "codex"
+    ).trim().toLowerCase();
+    return raw === "antigravity" ? "antigravity" : "codex";
+  }
+
+  function syncServerEpoch(nextEpoch) {
+    if (typeof nextEpoch !== "string") return false;
+    const ep = nextEpoch.trim();
+    if (!ep) return false;
+    if (!lastServerEpoch) {
+      lastServerEpoch = ep;
+      return false;
+    }
+    if (lastServerEpoch !== ep) {
+      lastServerEpoch = ep;
+      lastEventSeq = 0;
+      seenPostEventIds.clear();
+      const active = findActiveTask();
+      if (active && active.kind === "live") {
+        void loadTaskMessages(active);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  async function loadTaskConclusions(task) {
+    const taskRef = resolveTaskRef(task);
+    if (!task || !taskRef || task.kind !== "live") return;
+    const seq = ++conclusionsLoadSeq;
+    const projId = taskOwnerProjectId(task) || activeProjectId;
+    const sentTaskId = task.id;
+    const projParam = projId ? `?project_id=${encodeURIComponent(projId)}` : "";
+    const res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/conclusions${projParam}`);
+    if (res.ok && res.data?.serverEpoch) syncServerEpoch(res.data.serverEpoch);
+    if (seq !== conclusionsLoadSeq || !res.ok || !res.data || !Array.isArray(res.data.conclusions)) return;
+    if (resolveTaskRef(task) !== taskRef) return;
+    let changed = false;
+    if (res.data.gateStates && typeof res.data.gateStates === "object" && Object.keys(res.data.gateStates).length) {
+      task.gateStates = { ...(task.gateStates || {}), ...res.data.gateStates };
+      changed = true;
+    }
+    for (const item of res.data.conclusions) {
+      if (ingestConclusionRecord(task, item)) changed = true;
+    }
+    if (changed && activeView === "task" && isCurrentlyViewing(projId, sentTaskId, taskRef)) {
+      renderActiveWorkspace();
+      if (activeDrawer === "blueprint") renderBlueprintDrawer();
+    }
   }
 
   async function loadTaskMessages(task) {
@@ -990,7 +1208,9 @@
     const projId = taskOwnerProjectId(task) || activeProjectId;
     const sentTaskId = task.id;
     const projParam = projId ? `?project_id=${encodeURIComponent(projId)}` : "";
+    if (task.kind === "live") void loadTaskConclusions(task);
     const res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/messages${projParam}`);
+    if (res.ok && res.data?.serverEpoch) syncServerEpoch(res.data.serverEpoch);
     if (seq !== messageLoadSeq || !res.ok || !res.data || resolveTaskRef(task) !== taskRef) return;
     const list = Array.isArray(res.data.messages) ? res.data.messages
       : Array.isArray(res.data.items) ? res.data.items
@@ -1086,6 +1306,7 @@
         liveTask.statusNote = taskAcceptance?.statusNote || "";
         liveTask.archived = Boolean(savedState?.archived ?? liveTask.archived);
       } else {
+        const matchedDraft = destProj.tasks.find((t) => t.kind === "draft" && (t.liveTaskId === liveId || (t._hasSubmittedDraft && t.blueprint)));
         liveTask = {
           id: liveKey,
           projectId: destProj.id,
@@ -1100,7 +1321,9 @@
           events: [],
           draftTurns: [],
           discussionState: null,
-          draft: null,
+          draft: matchedDraft?.draft || null,
+          blueprint: matchedDraft?.blueprint || null,
+          gateStates: matchedDraft?.gateStates ? { ...matchedDraft.gateStates } : {},
           leadPlan: null,
           pinnedRoles: new Set(),
           reviewResult: null,
@@ -1182,16 +1405,35 @@
 
       const hookText = runtime?.hooks === "passed" ? " · 检查通过" : runtime?.hooks === "failed" ? " · 检查未通过" : "";
       const summary = humanDeliverable(roleId, agent, latestReceipt, taskAcceptance);
-      liveTask.events.push({
-        kind: "worker-report",
-        roleId,
-        roleName,
-        tone: cls.statusKey,
-        badgeText: cls.statusText + hookText,
-        summaryText: summary,
-        timeText: formatShortTime(latestReceipt?.time || snapshot.snapshotAt),
-        canDiff: roleId !== "codex",
-      });
+      const rcpId = String(latestReceipt?.publicRef || latestReceipt?.receiptId || latestReceipt?.id || "").trim();
+      if (latestReceipt?.kind === "returned" || cls.statusKey === "returned") {
+        const hookPassed = runtime?.hooks === "failed" ? false : true;
+        ingestConclusionRecord(liveTask, {
+          receiptId: rcpId,
+          role: roleId,
+          summary,
+          files: Array.isArray(latestReceipt?.artifacts)
+            ? latestReceipt.artifacts
+              .filter((art) => typeof art?.path === "string" || typeof art?.name === "string")
+              .map((art) => ({ path: art.path || art.name, label: art.name || "" }))
+            : [],
+          checks: runtime?.hooks === "passed" ? "检查通过" : runtime?.hooks === "failed" ? "检查未通过" : "",
+          checkPassed: hookPassed,
+          ts: latestReceipt?.time || snapshot.snapshotAt,
+          badgeText: cls.statusText + hookText,
+        });
+      } else {
+        liveTask.events.push({
+          kind: "worker-report",
+          roleId,
+          roleName,
+          tone: cls.statusKey,
+          badgeText: cls.statusText + hookText,
+          summaryText: summary,
+          timeText: formatShortTime(latestReceipt?.time || snapshot.snapshotAt),
+          canDiff: roleId !== getSnapshotLeadRole(snapshot),
+        });
+      }
     }
 
     if (taskAcceptance?.historicalAccepted) {
@@ -1233,8 +1475,9 @@
       return;
     }
 
-    const nonCodex = active.filter((a) => a.id !== "codex");
-    const allReturned = nonCodex.length > 0 && nonCodex.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
+    const snapLead = getSnapshotLeadRole(snapshot);
+    const workerMembers = active.filter((a) => a.id !== snapLead);
+    const allReturned = workerMembers.length > 0 && workerMembers.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
       || ["returned", "accepted"].includes(a.activity?.state));
     const approvalSig = effectiveWaitingApproval ? `${snapshot.task.id}:${queueCounts?.pending || 0}:${stardust?.notification || ""}:${allReturned ? "1" : "0"}` : "";
     if (effectiveWaitingApproval && approvalSig && seenLiveApprovalSig !== approvalSig) {
@@ -1882,6 +2125,15 @@
   boardFullscreenBtn?.addEventListener("click", () => setBoardFullscreen(!boardFullscreen));
   boardUnfoldChat?.addEventListener("click", () => setBoardFullscreen(false));
 
+  const drawerRegistry = [
+    ["review", review, railReview, reviewClose],
+    ["sessions", sessionsDrawer, railSessions, sessionsDrawerClose],
+    ["ops", opsDrawer, navOpsBtn, opsDrawerClose],
+    ["analytics", analyticsDrawer, navAnalyticsBtn, analyticsDrawerClose],
+    ["blueprint", blueprintDrawer, null, blueprintDrawerClose],
+    ["drafts", draftsDrawer, navPendingDraftsBtn, draftsDrawerClose],
+  ];
+
   function setDrawerState(el, open) {
     if (!el) return;
     const prevTimer = drawerTimers.get(el);
@@ -1894,52 +2146,497 @@
     }
     el.classList.remove("is-open");
     if (reducedMotion.matches || el.hidden) { el.hidden = true; return; }
-    const drawerName = el === review ? "review" : el === opsDrawer ? "ops" : el === analyticsDrawer ? "analytics" : "sessions";
+    const entry = drawerRegistry.find(([, nodeEl]) => nodeEl === el);
+    const drawerName = entry ? entry[0] : "";
     const done = () => {
       if (activeDrawer !== drawerName) el.hidden = true;
       drawerTimers.delete(el);
     };
     el.addEventListener("transitionend", done, { once: true });
-    drawerTimers.set(el, window.setTimeout(done, 280));
+    drawerTimers.set(el, window.setTimeout(done, 290));
   }
 
-  function setDrawer(next) {
+  function setDrawer(next, opts = {}) {
     if (next && activeView === "quota") setActiveView("task");
     const prev = activeDrawer;
-    activeDrawer = next === prev ? "" : next;
+    activeDrawer = next === prev && !opts.keepOpen ? "" : next;
     if (activeDrawer && window.innerWidth <= 1024) setMobileSidebarOpen(false);
-    const isReview = activeDrawer === "review";
-    const isSessions = activeDrawer === "sessions";
-    const isOps = activeDrawer === "ops";
-    const isAnalytics = activeDrawer === "analytics";
-    setDrawerState(review, isReview);
-    setDrawerState(sessionsDrawer, isSessions);
-    setDrawerState(opsDrawer, isOps);
-    setDrawerState(analyticsDrawer, isAnalytics);
-    railReview?.setAttribute("aria-expanded", String(isReview));
-    railReview?.classList.toggle("is-active", isReview);
-    railSessions?.setAttribute("aria-expanded", String(isSessions));
-    railSessions?.classList.toggle("is-active", isSessions);
-    navOpsBtn?.setAttribute("aria-expanded", String(isOps));
-    navOpsBtn?.classList.toggle("is-active", isOps);
-    navAnalyticsBtn?.setAttribute("aria-expanded", String(isAnalytics));
-    navAnalyticsBtn?.classList.toggle("is-active", isAnalytics);
-    if (activeDrawer && activeDrawer !== prev) {
+    for (const [name, el, trigger] of drawerRegistry) {
+      const isOpen = activeDrawer === name;
+      setDrawerState(el, isOpen);
+      trigger?.setAttribute("aria-expanded", String(isOpen));
+      trigger?.classList.toggle("is-active", isOpen);
+    }
+    chatCompareBtn?.setAttribute("aria-expanded", String(activeDrawer === "blueprint" && blueprintDrawerMode === "compare"));
+    chatCompareBtn?.classList.toggle("is-active", activeDrawer === "blueprint" && blueprintDrawerMode === "compare");
+    if (activeDrawer && activeDrawer !== prev && ["review", "sessions", "ops", "analytics"].includes(activeDrawer)) {
       trackUiEvent("ui", "drawer_open", { meta: { drawer: activeDrawer } });
     }
-    if (isReview) reviewClose?.focus({ preventScroll: true });
-    else if (isSessions) sessionsDrawerClose?.focus({ preventScroll: true });
-    else if (isOps) {
-      opsDrawerClose?.focus({ preventScroll: true });
-      void loadOpsStatus();
-    } else if (isAnalytics) {
-      analyticsDrawerClose?.focus({ preventScroll: true });
-      void loadAnalyticsSummary();
-    } else if (prev && window.innerWidth <= 1024) sidebarExpandBtn?.focus({ preventScroll: true });
-    else if (prev === "review") railReview?.focus({ preventScroll: true });
-    else if (prev === "sessions") railSessions?.focus({ preventScroll: true });
-    else if (prev === "ops") navOpsBtn?.focus({ preventScroll: true });
-    else if (prev === "analytics") navAnalyticsBtn?.focus({ preventScroll: true });
+    const activeEntry = drawerRegistry.find(([name]) => name === activeDrawer);
+    if (activeEntry) {
+      activeEntry[3]?.focus({ preventScroll: true });
+      if (activeDrawer === "ops") void loadOpsStatus();
+      else if (activeDrawer === "analytics") void loadAnalyticsSummary();
+      else if (activeDrawer === "blueprint") {
+        if (!modelsCatalog) void loadModelsCatalog();
+        renderBlueprintDrawer();
+      } else if (activeDrawer === "drafts") {
+        void loadPendingDrafts();
+        renderDraftsDrawer();
+      }
+    } else if (prev) {
+      blueprintFocusRole = "";
+      if (window.innerWidth <= 1024) sidebarExpandBtn?.focus({ preventScroll: true });
+      else drawerRegistry.find(([name]) => name === prev)?.[2]?.focus({ preventScroll: true });
+    }
+  }
+
+  function openBlueprintDrawer(mode = "plan", focusRole = "") {
+    const task = findActiveTask();
+    if (!task) return;
+    const sameTarget = activeDrawer === "blueprint" && blueprintDrawerMode === mode && (!focusRole || blueprintFocusRole === focusRole);
+    if (sameTarget) {
+      setDrawer("");
+      return;
+    }
+    const wasOpen = activeDrawer === "blueprint";
+    blueprintDrawerMode = mode;
+    blueprintFocusRole = mode === "plan" ? (focusRole || "") : "";
+    if (wasOpen && blueprintDrawerBody && !reducedMotion.matches) {
+      blueprintDrawerBody.classList.add("is-swapping");
+      window.setTimeout(() => {
+        renderBlueprintDrawer();
+        blueprintDrawerBody.classList.remove("is-swapping");
+      }, 140);
+      setDrawer("blueprint", { keepOpen: true });
+    } else {
+      setDrawer("blueprint", { keepOpen: true });
+    }
+    if (activeView === "task") renderTaskChatHistory(task);
+  }
+
+  function normalizeQuotaPoolsArray(rawPools) {
+    if (Array.isArray(rawPools)) return rawPools.filter((p) => p && typeof p === "object");
+    if (rawPools && typeof rawPools === "object") {
+      return Object.entries(rawPools)
+        .filter(([, p]) => p && typeof p === "object")
+        .map(([pid, p]) => (p.id ? p : { id: pid, ...p }));
+    }
+    return [];
+  }
+
+  function roleMiniQuotaInfo(roleId) {
+    const poolsList = normalizeQuotaPoolsArray(liveQuotaPoolsData?.pools);
+    const bindings = liveQuotaPoolsData?.bindings && typeof liveQuotaPoolsData.bindings === "object"
+      ? liveQuotaPoolsData.bindings
+      : {};
+    const boundPoolId = bindings[roleId] || "";
+    const pool = (boundPoolId ? poolsList.find((p) => p.id === boundPoolId) : null)
+      || poolsList.find((p) => p.role === roleId || (Array.isArray(p.sharedByRoles) && p.sharedByRoles.includes(roleId)) || (Array.isArray(p.roles) && p.roles.includes(roleId)));
+    if (pool) {
+      const subs = validPoolSubPools(pool);
+      if (pool.supported !== false && pool.status !== "unsupported" && subs.length) {
+        const pct = Math.round(Math.min(...subs.map((s) => s.pct)));
+        return { pct, label: `${pct}%` };
+      }
+      if (pool.statusText) return { pct: null, label: String(pool.statusText) };
+    }
+    const q = liveQuotasOverride?.[roleId] || window.SANYUAN_SAMPLE?.stardust?.quota?.[roleId];
+    const ratio = validQuotaRatio(q?.remainingRatio) ?? validQuotaRatio(q?.fiveHourRatio) ?? validQuotaRatio(q?.weeklyRatio);
+    if (ratio !== null) {
+      const pct = Math.round(ratio * 100);
+      return { pct, label: `${pct}%` };
+    }
+    return { pct: null, label: roleId === "dsh" ? "未开放" : "—" };
+  }
+
+  function modelTierText(roleId, modelId) {
+    const id = typeof modelId === "string" ? modelId.trim() : "";
+    const roleEntry = modelsCatalog?.[roleId];
+    const list = Array.isArray(roleEntry?.availableModels)
+      ? roleEntry.availableModels
+      : (Array.isArray(roleEntry?.models) ? roleEntry.models : []);
+    if (!id) {
+      const defId = roleEntry?.defaultModel || "";
+      const defLabel = roleEntry?.defaultDisplayName || list.find((m) => m?.id === defId)?.displayName || "";
+      return defLabel ? `默认 · ${defLabel}` : "默认档位";
+    }
+    const hit = list.find((m) => m?.id === id);
+    return hit?.displayName ? `${hit.displayName}` : "未识别档位";
+  }
+
+  async function loadModelsCatalog() {
+    const res = await apiJson("/api/models");
+    if (res.ok && res.data?.roles && typeof res.data.roles === "object") {
+      modelsCatalog = res.data.roles;
+      if (activeDrawer === "blueprint") renderBlueprintDrawer();
+    }
+  }
+
+  async function loadPendingDrafts() {
+    const res = await apiJson("/api/drafts/pending");
+    if (!res.ok || !res.data || !Array.isArray(res.data.drafts)) return;
+    if (res.data.serverEpoch) syncServerEpoch(res.data.serverEpoch);
+    pendingExternalDrafts = res.data.drafts;
+    const count = pendingExternalDrafts.length;
+    if (sidebarDraftsPill) sidebarDraftsPill.textContent = String(count);
+    if (sidebarPendingWrap) sidebarPendingWrap.hidden = count === 0;
+    if (activeDrawer === "drafts") renderDraftsDrawer();
+  }
+
+  function renderDraftsDrawer() {
+    if (!draftsDrawerBody) return;
+    if (!pendingExternalDrafts.length) {
+      draftsDrawerBody.replaceChildren(node("p", "当前没有等待确认的外部安排。", "chat-msg-meta"));
+      if (draftsDrawerFoot) draftsDrawerFoot.replaceChildren();
+      return;
+    }
+    const items = pendingExternalDrafts.map((item) => {
+      const card = node("article", "", "drawer-row-card");
+      const top = node("div", "", "drawer-row-top");
+      const titleEl = node("strong", String(item.title || "外部待审安排"));
+      const leadPill = node("span", `主控 · ${humanRoleName(item.leadRole || "codex")}`, "conc-pill");
+      top.append(titleEl, leadPill);
+      card.append(top);
+      if (item.scope) card.append(node("p", String(item.scope), "chat-text"));
+      const ps = item.planSummary && typeof item.planSummary === "object" ? Object.entries(item.planSummary) : [];
+      if (ps.length) {
+        const ul = node("ul", "", "bakeoff-compare-points");
+        for (const [rk, desc] of ps) {
+          const prefix = rk === "_summary" ? "概述" : humanRoleName(rk);
+          ul.append(node("li", `${prefix}：${desc}`));
+        }
+        card.append(ul);
+      }
+      const metaRow = node("div", "", "conc-meta-row");
+      const epEntries = item.exclusivePaths && typeof item.exclusivePaths === "object" ? Object.keys(item.exclusivePaths) : [];
+      if (epEntries.length) metaRow.append(node("span", `写域：${epEntries.map(humanRoleName).join("、")}`, "conc-pill"));
+      metaRow.append(node("span", `来源：${item.sourceOrigin || "workbench"}`, "conc-pill"));
+      card.append(metaRow);
+      return card;
+    });
+    draftsDrawerBody.replaceChildren(...items);
+    if (draftsDrawerFoot) {
+      draftsDrawerFoot.replaceChildren(
+        node("span", "安全边界：涉及起跑与终验的最终确认，请在系统 High IL 确认窗完成。", "chat-msg-meta"),
+      );
+    }
+  }
+
+  async function reviseBlueprint(task, patch = {}) {
+    const bp = task?.blueprint;
+    if (!task || !bp?.blueprintId) return false;
+    const body = {
+      blueprintId: bp.blueprintId,
+      expectedRevision: bp.revision,
+    };
+    if (patch.leadRole) body.leadRole = patch.leadRole;
+    if (patch.strategyId) body.strategyId = patch.strategyId;
+    if (patch.inlineComments) body.inlineComments = patch.inlineComments;
+    if (patch.mutations) body.mutations = patch.mutations;
+    const res = await apiJson("/api/lead/blueprint/revise", { method: "POST", body });
+    if (!res.ok) {
+      const code = res.data?.code || "";
+      if (code === "blueprint_revision_conflict") {
+        showToast("方案已被更新，请刷新当前方案后再调整", "warn");
+      } else if (code === "hard_gate_cannot_be_disabled") {
+        showToast("启动与终验门禁为安全硬边界，不可关闭", "warn");
+      } else if (code === "bad_model_override") {
+        showToast("所选模型不在该成员可用目录中，已保留原设置", "warn");
+      } else {
+        showToast("方案调整未生效，请稍后重试", "warn");
+      }
+      return false;
+    }
+    const nextBp = res.data?.blueprint || res.data;
+    if (nextBp && nextBp.blueprintId) {
+      task.blueprint = nextBp;
+      if (task.draft) {
+        task.draft.plan = { ...(nextBp.plan || task.draft.plan) };
+        task.draft.exclusivePaths = { ...(nextBp.exclusivePaths || {}) };
+        task.draft.leadRole = nextBp.leadRole;
+        task.draft.blueprintDigest = nextBp.blueprintDigest;
+        task.draft.modelOverrides = { ...(nextBp.modelOverrides || {}) };
+        task.draft.workflow = {
+          complexityTier: nextBp.complexityTier,
+          strategyId: nextBp.strategyId,
+          gates: { ...(nextBp.gates || {}) },
+          maxReviewRounds: nextBp.maxReviewRounds || 2,
+        };
+      }
+      for (const ev of (task.events || [])) {
+        if (ev?.kind === "action-plan") ev.blueprint = nextBp;
+      }
+      if (task._routingEvent && task.draft) task._routingEvent.draft = task.draft;
+    }
+    if (activeDrawer === "blueprint") renderBlueprintDrawer();
+    if (activeView === "task") renderActiveWorkspace();
+    return true;
+  }
+
+  async function decideTaskGate(task, gateId, decision, comment = "") {
+    if (!task) return false;
+    const taskRef = resolveTaskRef(task) || task.id;
+    const safeGate = String(gateId || "").trim().toLowerCase();
+    if (safeGate !== "gate2" && safeGate !== "gate3") {
+      showToast("该节点必须通过系统安全确认窗处理", "warn");
+      return false;
+    }
+    const idemKey = `ui-${safeGate}-${decision}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const body = { decision, idempotencyKey: idemKey };
+    if (comment && comment.trim()) body.comment = comment.trim();
+    const res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/gates/${encodeURIComponent(safeGate)}/decide`, {
+      method: "POST",
+      body,
+    });
+    if (!res.ok) {
+      const code = res.data?.code || "";
+      if (code === "gate_escalation") {
+        task.gateStates = { ...(task.gateStates || {}), [safeGate]: res.data };
+        showToast("已超过 2 轮修改上限，已升级为人工裁决状态", "warn");
+        if (activeDrawer === "blueprint") renderBlueprintDrawer();
+      } else if (code === "high_il_required") {
+        showToast("该关键确认不可绕过桌面确认窗", "warn");
+      } else {
+        showToast("确认记录提交失败，请稍后重试", "warn");
+      }
+      return false;
+    }
+    task.gateStates = { ...(task.gateStates || {}), [safeGate]: res.data };
+    showToast(decision === "approve" ? "已记录本节点通过" : "已记录修改意见并进入新一轮", "ok");
+    if (activeDrawer === "blueprint") renderBlueprintDrawer();
+    if (activeView === "task") renderTaskChatHistory(task);
+    return true;
+  }
+
+  function renderBlueprintDrawer() {
+    if (!blueprintDrawerBody) return;
+    const task = findActiveTask();
+    const bp = task?.blueprint || null;
+    if (!bp) {
+      const snapshot = window.SANYUAN_SAMPLE || {};
+      const isLiveBo = blueprintDrawerMode === "compare" && isActiveLiveSnapshotTask(task) && snapshot?.task?.bakeoff?.enabled === true;
+      if (isLiveBo) {
+        if (blueprintDrawerTitle) blueprintDrawerTitle.textContent = "比稿对比";
+        const snapLead = getSnapshotLeadRole(snapshot);
+        const agentsList = Array.isArray(snapshot.agents) ? snapshot.agents.filter((a) => a?.id && a.id !== snapLead) : [];
+        const wrap = node("div", "", "drawer-section");
+        wrap.append(node("p", `当前正在进行多端比稿（总负责：${humanRoleName(snapLead)}），参与成员：${agentsList.map((a) => humanRoleName(a.id)).join("、") || "待读取"}。`, "chat-text"));
+        const runBoBtn = node("button", "生成主控比稿对比", "button workbench-primary");
+        runBoBtn.type = "button";
+        runBoBtn.addEventListener("click", () => { setDrawer(""); void runBakeoffSummary(); });
+        wrap.append(runBoBtn);
+        blueprintDrawerBody.replaceChildren(wrap);
+        if (blueprintDrawerFoot) blueprintDrawerFoot.replaceChildren(node("span", `实时任务 ${resolveTaskRef(task) || ""}`, "chat-msg-meta"));
+        return;
+      }
+      if (blueprintDrawerTitle) blueprintDrawerTitle.textContent = "方案与分工调整";
+      blueprintDrawerBody.replaceChildren(node("p", "发送需求后，可在此查看并调整方案档位、成员模型与分工细节。", "chat-msg-meta"));
+      if (blueprintDrawerFoot) blueprintDrawerFoot.replaceChildren();
+      return;
+    }
+
+    if (blueprintDrawerMode === "compare") {
+      if (blueprintDrawerTitle) blueprintDrawerTitle.textContent = "方案对比";
+      const strategies = Array.isArray(bp.strategies) ? bp.strategies : [];
+      if (!strategies.length) {
+        blueprintDrawerBody.replaceChildren(node("p", "当前任务仅有一个默认方案。", "chat-msg-meta"));
+      } else {
+        const tbl = node("table", "", "compare-table");
+        const thead = document.createElement("thead");
+        const hrow = document.createElement("tr");
+        hrow.append(node("th", "方案"), node("th", "成员数"), node("th", "核心分工"), node("th", "操作"));
+        thead.append(hrow);
+        tbl.append(thead);
+        const tbody = document.createElement("tbody");
+        for (const st of strategies) {
+          const tr = document.createElement("tr");
+          const isCur = st.id === bp.strategyId;
+          const rolesList = Object.keys(st.plan || {});
+          tr.append(
+            node("td", `${st.label || st.id}${isCur ? "（当前）" : ""}`),
+            node("td", `${rolesList.length} 端`),
+            node("td", rolesList.map((r) => `${humanRoleName(r)}`).join(" + ")),
+          );
+          const actTd = document.createElement("td");
+          const useBtn = node("button", isCur ? "当前使用" : "选用", "button " + (isCur ? "button-secondary" : "workbench-primary"));
+          useBtn.type = "button";
+          useBtn.disabled = isCur;
+          useBtn.addEventListener("click", () => void reviseBlueprint(task, { strategyId: st.id }));
+          actTd.append(useBtn);
+          tr.append(actTd);
+          tbody.append(tr);
+        }
+        tbl.append(tbody);
+        blueprintDrawerBody.replaceChildren(tbl);
+      }
+      if (blueprintDrawerFoot) {
+        blueprintDrawerFoot.replaceChildren(node("span", `总负责：${humanRoleName(bp.leadRole)} · 复杂度 ${bp.complexityTier || "L1"} · 修订 v${bp.revision || 1}`, "chat-msg-meta"));
+      }
+      return;
+    }
+
+    if (blueprintDrawerTitle) blueprintDrawerTitle.textContent = "方案与分工调整";
+    const fragments = [];
+
+    const strategies = Array.isArray(bp.strategies) ? bp.strategies : [];
+    if (strategies.length >= 2) {
+      const stratSec = node("div", "", "drawer-section");
+      stratSec.append(node("div", "推进方式", "drawer-section-title"));
+      const segWrap = node("div", "", "seg-wrap");
+      const activeIdx = Math.max(0, strategies.findIndex((s) => s.id === bp.strategyId));
+      segWrap.dataset.active = String(activeIdx > 0 ? 1 : 0);
+      segWrap.append(node("div", "", "seg-indicator"));
+      strategies.slice(0, 2).forEach((st, idx) => {
+        const isActive = st.id === bp.strategyId;
+        const btn = node("button", st.label || st.id, "seg-item" + (isActive ? " is-active" : ""));
+        btn.type = "button";
+        btn.addEventListener("click", () => {
+          if (!isActive) void reviseBlueprint(task, { strategyId: st.id });
+        });
+        segWrap.append(btn);
+      });
+      stratSec.append(segWrap);
+      fragments.push(stratSec);
+    }
+
+    const rosterSec = node("div", "", "drawer-section");
+    rosterSec.append(node("div", "成员分工与模型档位", "drawer-section-title"));
+    const planEntries = Object.entries(bp.plan || {});
+    for (const [roleId, roleDesc] of planEntries) {
+      const card = node("div", "", "drawer-row-card" + (blueprintFocusRole === roleId ? " is-highlighted" : ""));
+      const top = node("div", "", "drawer-row-top");
+      const left = node("div", "", "drawer-row-left");
+      const miniQ = roleMiniQuotaInfo(roleId);
+      left.append(
+        agentAvatar(roleId, "is-sm"),
+        node("strong", humanRoleName(roleId)),
+        node("span", miniQ.label ? `额度 ${miniQ.label}` : "", "conc-pill"),
+      );
+      top.append(left);
+      card.append(top, node("p", String(roleDesc || ""), "chat-text"));
+
+      const ctrlRow = node("div", "", "drawer-row-controls");
+      const roleCat = modelsCatalog?.[roleId];
+      const avail = Array.isArray(roleCat?.availableModels) ? roleCat.availableModels : [];
+      const curOverride = bp.modelOverrides?.[roleId] || "";
+      if (avail.length && roleCat?.supportsCliOverride !== false) {
+        const sel = node("select", "", "quota-select");
+        sel.setAttribute("aria-label", `${humanRoleName(roleId)} 模型档位`);
+        const defOpt = node("option", `跟随默认（${modelTierText(roleId, "")}）`);
+        defOpt.value = "";
+        sel.append(defOpt);
+        for (const m of avail) {
+          if (!m?.id) continue;
+          const label = m.displayName && m.displayName !== "未识别档位"
+            ? `${m.displayName} (${m.id})`
+            : `未识别档位 (${m.id})`;
+          const opt = node("option", label);
+          opt.value = m.id;
+          if (curOverride === m.id) opt.selected = true;
+          sel.append(opt);
+        }
+        sel.value = curOverride;
+        sel.addEventListener("change", async () => {
+          const ok = await reviseBlueprint(task, { mutations: { modelOverrides: { [roleId]: sel.value } } });
+          if (!ok && activeDrawer === "blueprint") renderBlueprintDrawer();
+        });
+        ctrlRow.append(sel);
+      } else {
+        ctrlRow.append(node("span", `模型：${modelTierText(roleId, curOverride)}`, "conc-pill"));
+      }
+      card.append(ctrlRow);
+
+      const epList = Array.isArray(bp.exclusivePaths?.[roleId]) ? bp.exclusivePaths[roleId] : [];
+      const det = document.createElement("details");
+      det.className = "scope-details";
+      det.append(node("summary", epList.length ? `负责范围（${epList.length} 项）` : "负责范围说明"));
+      const detBody = node("div", "", "scope-details-body");
+      detBody.append(node("span", epList.length ? epList.join("、") : "只读协调或全仓库只读审查，不直接改源码"));
+      det.append(detBody);
+      card.append(det);
+
+      rosterSec.append(card);
+    }
+    fragments.push(rosterSec);
+
+    const gatesSec = node("div", "", "drawer-section");
+    gatesSec.append(node("div", "节奏确认卡点", "drawer-section-title"));
+    const gatesMeta = [
+      ["gate1", "1. 正式开工前确认（硬门禁）", true],
+      ["gate2", "2. 界面交互与文案验收", false],
+      ["gate3", "3. 接口与验收标准对齐", false],
+      ["gate4", "4. 最终独立终验放行（硬门禁）", true],
+    ];
+    for (const [gid, glabel, isHard] of gatesMeta) {
+      const enabled = Boolean(bp.gates?.[gid]);
+      const gRow = node("div", "", "drawer-row-card");
+      const gTop = node("div", "", "drawer-row-top");
+      gTop.append(node("span", glabel));
+      if (isHard) {
+        gTop.append(node("span", "必经系统确认窗", "conc-pill is-ok"));
+      } else {
+        const swLabel = document.createElement("label");
+        swLabel.className = "switch-ctrl";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = enabled;
+        cb.addEventListener("change", async () => {
+          const ok = await reviseBlueprint(task, { mutations: { gates: { [gid]: cb.checked } } });
+          if (!ok && activeDrawer === "blueprint") renderBlueprintDrawer();
+        });
+        swLabel.append(cb, node("span", enabled ? "已开启" : "已跳过"));
+        gTop.append(swLabel);
+      }
+      gRow.append(gTop);
+      if (!isHard && enabled && (task.kind === "live" || task.liveTaskId)) {
+        const gState = task.gateStates?.[gid];
+        const actRow = node("div", "", "drawer-row-controls");
+        const roundText = gState?.status === "gate_escalation"
+          ? "已超 2 轮 · 待人工裁决"
+          : (gState?.status === "approved" ? "已确认通过" : `修改轮次 ${gState?.reviewRound || 0}/2`);
+        actRow.append(node("span", roundText, "conc-pill"));
+        if (gState?.status !== "gate_escalation" && gState?.status !== "approved") {
+          const okBtn = node("button", "确认通过", "button button-secondary");
+          okBtn.type = "button";
+          okBtn.addEventListener("click", () => void decideTaskGate(task, gid, "approve"));
+          const revBtn = node("button", "要求改一轮", "button button-ghost");
+          revBtn.type = "button";
+          revBtn.addEventListener("click", () => void decideTaskGate(task, gid, "revise"));
+          actRow.append(okBtn, revBtn);
+        }
+        gRow.append(actRow);
+      }
+      gatesSec.append(gRow);
+    }
+    fragments.push(gatesSec);
+
+    const commentForm = document.createElement("form");
+    commentForm.className = "comment-bar";
+    const commentIn = document.createElement("input");
+    commentIn.type = "text";
+    commentIn.placeholder = "补充一条调整要求或边界备注…";
+    commentIn.maxLength = 300;
+    const commentBtn = node("button", "应用备注", "button button-secondary");
+    commentBtn.type = "submit";
+    commentForm.append(commentIn, commentBtn);
+    commentForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const txt = commentIn.value.trim();
+      if (!txt) return;
+      commentBtn.disabled = true;
+      const ok = await reviseBlueprint(task, { inlineComments: [{ text: txt, role: blueprintFocusRole || undefined }] });
+      commentBtn.disabled = false;
+      if (ok) commentIn.value = "";
+    });
+    fragments.push(commentForm);
+
+    blueprintDrawerBody.replaceChildren(...fragments);
+    if (blueprintDrawerFoot) {
+      blueprintDrawerFoot.replaceChildren(
+        node("span", `版本 v${bp.revision || 1} · 摘要 ${(bp.blueprintDigest || "").slice(0, 10)}…`, "chat-msg-meta"),
+      );
+    }
   }
 
   reviewClose?.addEventListener("click", () => setDrawer(""));
@@ -1954,13 +2651,41 @@
   analyticsRefreshBtn?.addEventListener("click", () => void loadAnalyticsSummary());
   analyticsWindowSelect?.addEventListener("change", () => void loadAnalyticsSummary());
   analyticsCopyBtn?.addEventListener("click", () => void copyAnalyticsReport());
+  blueprintDrawerClose?.addEventListener("click", () => setDrawer(""));
+  draftsDrawerClose?.addEventListener("click", () => setDrawer(""));
+  navPendingDraftsBtn?.addEventListener("click", () => setDrawer("drafts"));
+  draftsRefreshBtn?.addEventListener("click", () => void loadPendingDrafts());
+  chatCompareBtn?.addEventListener("click", () => openBlueprintDrawer("compare"));
   chatDiffBtn?.addEventListener("click", () => {
     const first = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean) || "dsh";
     openDiffForRole(first);
   });
+  quotaRefreshBtn?.addEventListener("click", () => {
+    if (quotaRefreshIcon) {
+      quotaRefreshIcon.classList.remove("is-spinning");
+      void quotaRefreshIcon.offsetWidth;
+      quotaRefreshIcon.classList.add("is-spinning");
+    }
+    void refreshQuotasApi(true);
+  });
+
+  if (leadSelect) {
+    leadSelect.value = currentLeadRole;
+    leadSelect.addEventListener("change", () => {
+      currentLeadRole = leadSelect.value === "codex" ? "codex" : "antigravity";
+      try { window.localStorage.setItem("teamup_v4_lead_role", currentLeadRole); } catch {}
+      const task = findActiveTask();
+      if (task?.blueprint) {
+        void reviseBlueprint(task, { leadRole: currentLeadRole });
+      } else if (activeView === "task") {
+        renderActiveWorkspace();
+      }
+      showToast(`已将总负责切换为 ${humanRoleName(currentLeadRole)}`, "ok");
+    });
+  }
 
   const composerModePlaceholders = {
-    dispatch: "说下目标，自动安排分工并同步进展…",
+    dispatch: "说下想做什么，我来安排分工和进度…",
     discuss: "和主控讨论方案细节、技术选型或拆单边界（只读不改文件）…",
     bakeoff: "描述比稿主题，主控将安排多端写入各自独立方案文件以便对比…",
   };
@@ -1996,8 +2721,9 @@
     const sentTaskId = task.id;
     const sentTaskRef = taskRef;
     const snapshot = window.SANYUAN_SAMPLE || {};
+    const snapLead = getSnapshotLeadRole(snapshot);
     const workerRoles = Array.isArray(snapshot.agents)
-      ? snapshot.agents.map((a) => a?.id).filter((id) => typeof id === "string" && id !== "codex")
+      ? snapshot.agents.map((a) => a?.id).filter((id) => typeof id === "string" && id !== snapLead)
       : [];
 
     suggesting = true;
@@ -2008,6 +2734,7 @@
       body: {
         task_ref: sentTaskRef,
         project_id: sentProjectId,
+        lead_role: snapLead,
         roles: workerRoles.length ? workerRoles : undefined,
       },
       timeoutMs: 50000,
@@ -2281,12 +3008,71 @@
     return vals.reduce((a, b) => a + b, 0) / vals.length;
   }
 
-  async function refreshQuotasApi() {
-    const [qRes, pRes] = await Promise.all([
+  function validPoolSubPools(pool) {
+    const raw = Array.isArray(pool?.subPools) ? pool.subPools
+      : Array.isArray(pool?.windows) ? pool.windows : [];
+    return raw.map((sp) => {
+      const pct = typeof sp?.pct === "number" && Number.isFinite(sp.pct)
+        ? Math.max(0, Math.min(100, Math.round(sp.pct)))
+        : (typeof sp?.remainingRatio === "number" && Number.isFinite(sp.remainingRatio)
+          ? Math.max(0, Math.min(100, Math.round(sp.remainingRatio * 100)))
+          : null);
+      return {
+        name: String(sp?.name || sp?.label || "余量"),
+        pct,
+        reset: String(sp?.reset || sp?.resetText || sp?.resetIn || ""),
+      };
+    }).filter((sp) => sp.pct !== null);
+  }
+
+  function roleQuotaSummary(roleId) {
+    if (liveQuotaPoolsData && Array.isArray(liveQuotaPoolsData.pools)) {
+      const bindings = liveQuotaPoolsData.bindings || {};
+      const poolId = bindings[roleId];
+      const pool = liveQuotaPoolsData.pools.find((p) => p && (p.id === poolId || (Array.isArray(p.roles) && p.roles.includes(roleId))));
+      if (pool) {
+        const subPools = validPoolSubPools(pool);
+        if (pool.supported !== false && pool.ok !== false && subPools.length) {
+          const minPct = Math.min(...subPools.map((s) => s.pct));
+          return { pct: minPct, label: `${minPct}%` };
+        }
+        if (typeof pool.remainingRatio === "number" && Number.isFinite(pool.remainingRatio)) {
+          const pct = Math.max(0, Math.min(100, Math.round(pool.remainingRatio * 100)));
+          return { pct, label: `${pct}%` };
+        }
+        return { pct: null, label: "暂不可查" };
+      }
+    }
+    const snapshot = window.SANYUAN_SAMPLE || {};
+    const qMap = liveQuotasOverride || (!isSnapshotStale() ? (snapshot.stardust?.quota || {}) : {});
+    const q = qMap?.[roleId];
+    const ratio = validQuotaRatio(q?.remainingRatio) ?? validQuotaRatio(q?.fiveHourRatio) ?? validQuotaRatio(q?.weeklyRatio);
+    if (ratio !== null) {
+      const pct = Math.round(ratio * 100);
+      return { pct, label: `${pct}%` };
+    }
+    return { pct: null, label: roleId === "dsh" ? "暂不可查" : "未上报" };
+  }
+
+  async function refreshQuotasApi(forcePoolRefresh = false) {
+    const poolReq = forcePoolRefresh
+      ? apiJson("/api/quota-pools/refresh", { method: "POST", body: {} }).then((r) => (
+        r.ok && r.data && normalizeQuotaPoolsArray(r.data.pools).length ? r : apiJson("/api/quota-pools")
+      ))
+      : apiJson("/api/quota-pools");
+    const [qpRes, qRes, pRes] = await Promise.all([
+      poolReq,
       apiJson("/api/quotas"),
       apiJson("/api/providers"),
     ]);
     let changed = false;
+    const poolItems = normalizeQuotaPoolsArray(qpRes.data?.pools);
+    if (qpRes.ok && qpRes.data && poolItems.length > 0) {
+      liveQuotaPoolsData = qpRes.data;
+      changed = true;
+    } else if (forcePoolRefresh) {
+      showToast("已刷新本地额度视图", "ok");
+    }
     if (qRes.ok && qRes.data) {
       const raw = qRes.data.quotas || qRes.data.projected || qRes.data;
       if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -2304,7 +3090,16 @@
       pendingProviderSwitches = Array.isArray(pRes.data.pendingSwitches) ? pRes.data.pendingSwitches : [];
       if (typeof pRes.data.dbAvailable === "boolean") ccSwitchAvailable = pRes.data.dbAvailable;
     }
-    if (changed && activeView === "quota") renderQuotaDashboard();
+    if (forcePoolRefresh && qpRes.ok && qpRes.data && poolItems.length > 0) {
+      showToast("已刷新官方订阅与本地额度池", "ok");
+    }
+    if (changed) {
+      if (activeView === "quota") renderQuotaDashboard();
+      else if (activeView === "task") {
+        const activeTask = findActiveTask();
+        if (activeTask) renderTaskChatHistory(activeTask);
+      }
+    }
   }
 
   const switchableApps = new Set(["codex", "kimi", "opencode"]);
@@ -2317,7 +3112,209 @@
     return switchableRoles.has(String(roleId || "").trim().toLowerCase());
   }
 
+  function renderQuotaPoolView(poolsData) {
+    const poolsList = normalizeQuotaPoolsArray(poolsData.pools);
+    const bindings = poolsData.bindings && typeof poolsData.bindings === "object" ? poolsData.bindings : {};
+    const roleOptionsMap = poolsData.roleOptions && typeof poolsData.roleOptions === "object" ? poolsData.roleOptions : {};
+
+    let totalTodayUsd = 0;
+    const cacheRatios = [];
+    const remainRatios = [];
+    for (const pool of poolsList) {
+      if (Number.isFinite(Number(pool?.todayCostUsd))) totalTodayUsd += Number(pool.todayCostUsd);
+      const ch = validQuotaRatio(pool?.cacheHitRatio);
+      if (ch !== null) cacheRatios.push(ch);
+      const subs = validPoolSubPools(pool);
+      if (pool?.supported !== false && pool?.status !== "unsupported" && pool?.ok !== false && subs.length) {
+        remainRatios.push(Math.min(...subs.map((s) => s.pct)) / 100);
+      }
+    }
+    const avgCache = cacheRatios.length ? cacheRatios.reduce((a, b) => a + b, 0) / cacheRatios.length : null;
+    const avgRemain = remainRatios.length ? remainRatios.reduce((a, b) => a + b, 0) / remainRatios.length : null;
+
+    if (quotaSyncNote) {
+      const stampSource = poolsData.syncedAt || poolsData.updatedAt;
+      const stamp = stampSource ? ` · ${formatShortTime(stampSource) || "刚刚"}` : "";
+      quotaSyncNote.textContent = `只读额度池${stamp} · 今日 $${totalTodayUsd.toFixed(2)}`;
+    }
+    if (sidebarQuotaPill) {
+      if (avgRemain !== null) {
+        sidebarQuotaPill.textContent = Math.round(avgRemain * 100) + "%";
+        sidebarQuotaPill.classList.toggle("is-low", remainRatios.some((r) => r < 0.25));
+        sidebarQuotaPill.hidden = false;
+      } else {
+        sidebarQuotaPill.textContent = `${poolsList.length} 池`;
+        sidebarQuotaPill.classList.remove("is-low");
+        sidebarQuotaPill.hidden = false;
+      }
+    }
+
+    if (quotaBindingsCard && quotaBindingsList) {
+      const bindingRows = [];
+      for (const [roleId, roleName] of roles) {
+        const boundPoolId = bindings[roleId] || "";
+        const boundPool = poolsList.find((p) => p.id === boundPoolId)
+          || poolsList.find((p) => Array.isArray(p.sharedByRoles) && p.sharedByRoles.includes(roleId))
+          || poolsList.find((p) => Array.isArray(p.roles) && p.roles.includes(roleId));
+        const options = Array.isArray(roleOptionsMap[roleId]) ? roleOptionsMap[roleId]
+          : poolsList.filter((p) => (
+            p.role === roleId
+            || (Array.isArray(p.sharedByRoles) && p.sharedByRoles.includes(roleId))
+            || (Array.isArray(p.roles) && p.roles.includes(roleId))
+            || p.id === boundPoolId
+          ));
+        if (!boundPool && !options.length) continue;
+
+        const row = node("div", "", "quota-binding-row");
+        row.append(node("strong", roleName));
+        const provList = Array.isArray(liveProvidersByRole?.[roleId]) ? liveProvidersByRole[roleId] : [];
+        const switchableProvs = provList.filter((pv) => isProviderSwitchSupported(pv, roleId));
+        if (switchableProvs.length > 1) {
+          const sel = node("select", "", "quota-select quota-provider-select");
+          sel.setAttribute("aria-label", `${roleName} 当前账号切换`);
+          const defaultPv = switchableProvs.find((pv) => pv.isCurrent) || switchableProvs[0];
+          for (const pv of switchableProvs) {
+            const opt = node("option", pv.name + (pv.isCurrent ? "（当前）" : ""));
+            opt.value = pv.id;
+            if (pv.id === defaultPv.id) opt.selected = true;
+            sel.append(opt);
+          }
+          sel.addEventListener("change", async () => {
+            const res = await apiJson("/api/providers/switch", {
+              method: "POST",
+              body: { role: roleId, providerId: sel.value, requestedBy: "workbench" },
+            });
+            if (res.ok && res.data?.status === "pending_approval") {
+              showToast(`已提交 ${roleName} 账号切换，待系统确认窗批准生效`, "ok");
+              void refreshQuotasApi();
+            } else {
+              showToast("切换账号请求待确认或未受理", "warn");
+            }
+          });
+          row.append(sel);
+        } else {
+          const sel = node("select", "", "quota-select");
+          sel.setAttribute("aria-label", `${roleName} 当前关联额度池`);
+          const optsToRender = options.length ? options : (boundPool ? [boundPool] : []);
+          for (const optPool of optsToRender) {
+            const label = optPool.label || `${optPool.title || optPool.id}${optPool.account ? " · " + optPool.account : ""}`;
+            const opt = node("option", label);
+            opt.value = optPool.id;
+            if (optPool.id === (boundPool?.id || boundPoolId)) opt.selected = true;
+            sel.append(opt);
+          }
+          if (optsToRender.length <= 1) sel.disabled = true;
+          row.append(sel);
+        }
+
+        const subs = boundPool ? validPoolSubPools(boundPool) : [];
+        const isUnsupported = boundPool && (boundPool.supported === false || boundPool.ok === false || !subs.length);
+        const briefText = !boundPool ? "未关联"
+          : isUnsupported ? (boundPool.statusText || "暂不支持查余额")
+          : subs.map((s) => `${s.name} ${s.pct}%`).join(" · ");
+        row.append(node("span", briefText, "conc-pill" + (!isUnsupported && boundPool ? " is-ok" : "")));
+        bindingRows.push(row);
+      }
+      quotaBindingsCard.hidden = bindingRows.length === 0;
+      quotaBindingsList.replaceChildren(...bindingRows);
+    }
+
+    if (!quotaSummaryGrid || !quotaCardsGrid) return;
+    const activeCount = poolsList.filter((p) => p && p.supported !== false && p.ok !== false).length;
+    const kpis = [
+      {
+        label: "平均剩余额度",
+        value: avgRemain !== null ? Math.round(avgRemain * 100) + "%" : "—",
+        tone: avgRemain !== null && avgRemain < 0.2 ? "is-low" : avgRemain !== null && avgRemain < 0.45 ? "is-warn" : "",
+      },
+      { label: "可查额度池", value: `${activeCount} / ${poolsList.length}`, tone: "" },
+      { label: "今日累计花费", value: `$${totalTodayUsd.toFixed(2)}`, tone: "" },
+      { label: "平均缓存命中", value: avgCache !== null ? Math.round(avgCache * 100) + "%" : "—", tone: "" },
+    ];
+    quotaSummaryGrid.replaceChildren(...kpis.map((kpi) => {
+      const card = node("div", "", "quota-kpi-card");
+      card.append(node("span", kpi.label, "quota-kpi-label"), node("strong", kpi.value, "quota-kpi-value " + kpi.tone));
+      return card;
+    }));
+
+    quotaCardsGrid.replaceChildren(...poolsList.map((pool) => {
+      const subs = validPoolSubPools(pool);
+      const st = String(pool.status || "").toLowerCase();
+      const unsupported = pool.supported === false || st === "unsupported" || (st && st !== "ok") || !subs.length;
+      const boundRoles = Object.entries(bindings)
+        .filter(([, pid]) => pid === pool.id)
+        .map(([rid]) => humanRoleName(rid));
+      const sharedRolesList = Array.isArray(pool.sharedByRoles) ? pool.sharedByRoles : (Array.isArray(pool.roles) ? pool.roles : []);
+      if (!boundRoles.length && sharedRolesList.length) {
+        for (const rid of sharedRolesList) boundRoles.push(humanRoleName(rid));
+      }
+      const uniqueUsers = [...new Set(boundRoles)];
+      const card = node("article", "", "quota-agent-card");
+
+      const head = node("div", "", "quota-agent-head");
+      const meta = node("div", "", "quota-agent-meta");
+      meta.append(
+        node("strong", String(pool.title || pool.provider || pool.id || "额度池")),
+        node("span", `${pool.account || pool.accountLabel || ""}${uniqueUsers.length ? " · 当前在用" : ""}`),
+      );
+      const statusFallback = {
+        auth_expired: "登录失效 · 需重登",
+        no_samples: "暂无消费样本",
+        rate_limited: "查询限流",
+        network_error: "网络暂不可达",
+        ssrf_blocked: "地址受限",
+        unsupported: "官方未开放查询",
+      };
+      const statusLabel = unsupported
+        ? (pool.statusText || statusFallback[st] || "暂不支持查余额")
+        : (pool.statusText || "正常");
+      const badgeTone = st === "auth_expired" || st === "ssrf_blocked"
+        ? " is-danger"
+        : unsupported
+          ? (st === "rate_limited" || st === "network_error" ? " is-warn" : "")
+          : (subs.some((s) => s.pct < 25) ? " is-warn" : " is-ok");
+      head.append(meta, node("span", statusLabel, "conc-pill" + badgeTone));
+      card.append(head);
+
+      if (!unsupported && subs.length) {
+        const bars = node("div", "", "quota-bars");
+        for (const sp of subs) {
+          const row = node("div", "", "quota-bar-row");
+          const right = sp.reset ? `${sp.pct}% · ${sp.reset}` : `${sp.pct}%`;
+          row.append(node("span", sp.name), node("span", right, "quota-value"));
+          const track = node("div", "", "quota-bar-track");
+          const fill = node("div", "", "quota-bar-fill " + (sp.pct < 20 ? "is-low" : sp.pct < 30 ? "is-warn" : "is-ok"));
+          fill.style.width = `${sp.pct}%`;
+          track.append(fill);
+          row.append(track);
+          bars.append(row);
+        }
+        card.append(bars);
+      } else {
+        card.append(node("p", pool.errorNote || pool.unsupportedNote || "保留本地花费统计。", "chat-msg-meta"));
+      }
+
+      const costParts = [];
+      if (Number.isFinite(Number(pool.todayCostUsd))) costParts.push(`今日花费 $${Number(pool.todayCostUsd).toFixed(2)}`);
+      const ch = validQuotaRatio(pool.cacheHitRatio);
+      if (ch !== null) costParts.push(`缓存命中 ${Math.round(ch * 100)}%`);
+      if (pool.metaText && !costParts.length) costParts.push(String(pool.metaText));
+      const foot = node("div", "", "quota-pool-foot");
+      foot.append(
+        node("span", costParts.join(" · ") || "本地只读统计"),
+        node("span", uniqueUsers.length ? `正用于：${uniqueUsers.join(" + ")}` : "备用账号"),
+      );
+      card.append(foot);
+      return card;
+    }));
+  }
+
   function renderQuotaDashboard() {
+    if (liveQuotaPoolsData && normalizeQuotaPoolsArray(liveQuotaPoolsData.pools).length > 0) {
+      renderQuotaPoolView(liveQuotaPoolsData);
+      return;
+    }
+    if (quotaBindingsCard) quotaBindingsCard.hidden = true;
     const snapshot = window.SANYUAN_SAMPLE || {};
     const live = !isSnapshotStale();
     const quotaMap = liveQuotasOverride || (live ? (snapshot.stardust?.quota || {}) : {});
@@ -2405,18 +3402,20 @@
         if (q?.source === "estimate") badges.append(node("span", "估算", "kanban-chip is-muted"));
         const rem = validQuotaRatio(q?.remainingRatio) ?? validQuotaRatio(q?.fiveHourRatio);
         const activeName = q?.activeProvider?.name || "";
-        const statusInfo = rem === null ? [activeName || "已上报", "info"]
+        const statusInfo = roleId === "dsh" && rem === null
+          ? ["暂不支持查余额", "muted"]
+          : rem === null ? [activeName || "已上报", "info"]
           : rem < 0.2 ? ["紧缺", "danger"]
           : rem < 0.5 ? ["偏低", "warn"]
           : ["充足", "ok"];
         badges.append(node("span", statusInfo[0], "kanban-chip is-" + statusInfo[1]));
       } else {
-        badges.append(node("span", "未上报", "kanban-chip is-muted"));
+        badges.append(node("span", roleId === "dsh" ? "暂不支持查余额" : "未上报", "kanban-chip is-muted"));
       }
       head.append(agentAvatar(roleId, "is-lg"), meta, badges);
       card.append(head);
 
-      if (q && (Number(q.requestCount) > 0 || Number(q.totalCostUsd) > 0)) {
+      if (q && (Number(q.requestCount) > 0 || Number(q.totalCostUsd) > 0 || Number(q.todayCostUsd) > 0)) {
         const usageLine = node("div", "", "quota-agent-usage");
         usageLine.append(
           node("span", `今日 $${Number(q.todayCostUsd || 0).toFixed(2)}`),
@@ -2789,8 +3788,9 @@
         body.append(head, node("p", summaryBody, "chat-text"));
         const acts = node("div", "", "chat-msg-actions");
         if (isActiveLiveSnapshotTask(task)) {
+          const snapLead = getSnapshotLeadRole();
           const diffTarget = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean)
-            || (Array.isArray(window.SANYUAN_SAMPLE?.agents) ? window.SANYUAN_SAMPLE.agents.find((a) => a?.id && a.id !== "codex")?.id : "")
+            || (Array.isArray(window.SANYUAN_SAMPLE?.agents) ? window.SANYUAN_SAMPLE.agents.find((a) => a?.id && a.id !== snapLead)?.id : "")
             || "";
           if (diffTarget) {
             const diffBtn = node("button", "查看改动", "chat-link-btn");
@@ -2811,6 +3811,126 @@
           acts.append(confirmBtn);
         }
         if (acts.children?.length || acts.childNodes?.length) body.append(acts);
+        li.append(body);
+        history.append(li);
+      } else if (ev.kind === "action-plan") {
+        const bp = ev.blueprint || task.blueprint;
+        if (!bp) continue;
+        const li = node("li", "", "chat-msg is-lead");
+        li.append(agentAvatar("lead", "is-md"));
+        const body = node("div", "", "chat-msg-body");
+        const head = node("div", "", "chat-msg-head");
+        head.append(
+          node("strong", humanRoleName(bp.leadRole || currentLeadRole)),
+          node("span", `行动方案 · 修订 v${bp.revision || 1}`, "chat-msg-meta"),
+        );
+        body.append(head);
+
+        const card = node("div", "", "action-plan-card");
+        const rhythm = node("div", "", "rhythm-strip");
+        const gates = bp.gates || {};
+        const stageDefs = [
+          ["1. 开工确认", gates.gate1 !== false ? "current" : "done"],
+          ["2. 界面验收", gates.gate2 ? (task.gateStates?.gate2?.status === "approved" ? "done" : "current") : "skipped"],
+          ["3. 接口对齐", gates.gate3 ? (task.gateStates?.gate3?.status === "approved" ? "done" : "pending") : "skipped"],
+          ["4. 独立终验", "pending"],
+        ];
+        for (const [label, st] of stageDefs) {
+          rhythm.append(node("span", label, "rhythm-pill" + (st === "current" ? " is-current" : st === "done" ? " is-done" : st === "skipped" ? " is-skipped" : "")));
+        }
+        card.append(rhythm);
+
+        const roster = node("div", "", "plan-roster-rows");
+        for (const [roleId, roleDesc] of Object.entries(bp.plan || {})) {
+          const rowBtn = document.createElement("button");
+          rowBtn.type = "button";
+          rowBtn.className = "plan-roster-row" + (activeDrawer === "blueprint" && blueprintFocusRole === roleId ? " is-active-drawer" : "");
+          rowBtn.addEventListener("click", () => openBlueprintDrawer("plan", roleId));
+          const miniQ = roleMiniQuotaInfo(roleId);
+          const qWrap = node("span", "", "mini-quota");
+          if (miniQ.pct !== null) {
+            const bar = node("span", "", "mini-bar");
+            const fill = node("span", "", "mini-bar-fill" + (miniQ.pct < 20 ? " is-low" : miniQ.pct < 40 ? " is-warn" : ""));
+            fill.style.width = `${miniQ.pct}%`;
+            bar.append(fill);
+            qWrap.append(bar);
+          }
+          qWrap.append(node("span", miniQ.label));
+          rowBtn.append(
+            agentAvatar(roleId, "is-sm"),
+            node("span", humanRoleName(roleId), "plan-who"),
+            node("span", String(roleDesc || ""), "plan-role-desc"),
+            qWrap,
+          );
+          roster.append(rowBtn);
+        }
+        card.append(roster);
+
+        const actions = node("div", "", "plan-actions");
+        const adjBtn = node("button", "调整分工与模型", "button button-secondary");
+        adjBtn.type = "button";
+        adjBtn.addEventListener("click", () => openBlueprintDrawer("plan"));
+        actions.append(adjBtn);
+        if (task.status === "approval" || task.pendingStrict || (task.kind === "draft" && (!task.status || task.status === "draft"))) {
+          const goBtn = node("button", "确认并开始", "button workbench-primary");
+          goBtn.type = "button";
+          goBtn.addEventListener("click", () => openApprovalModal(task.pendingStrict ? "strict-dispatch" : "high-il-pending", task.draft || ev.draft, task));
+          actions.append(goBtn);
+        }
+        card.append(actions);
+        body.append(card);
+        li.append(body);
+        history.append(li);
+      } else if (ev.kind === "conclusion") {
+        const li = node("li", "", "chat-msg is-worker");
+        li.append(agentAvatar(ev.roleId, "is-md"));
+        const body = node("div", "", "chat-msg-body");
+        const head = node("div", "", "chat-msg-head");
+        head.append(
+          node("strong", ev.roleName || humanRoleName(ev.roleId)),
+          node("span", [ev.badgeText || "已交回成果", ev.timeText].filter(Boolean).join(" · "), "chat-msg-meta"),
+        );
+        body.append(head);
+
+        const bubble = node("div", "", "conclusion-bubble");
+        bubble.append(node("p", ev.summaryText || "已完成本阶段工作", "conc-line"));
+
+        if (Array.isArray(ev.files) && ev.files.length) {
+          const filesRow = node("div", "", "conc-meta-row");
+          for (const f of ev.files.slice(0, 6)) {
+            const fBtn = node("button", "", "conc-file-btn");
+            fBtn.type = "button";
+            fBtn.title = f.path;
+            fBtn.append(svgIcon("icon-git-compare"), node("span", f.label || f.path));
+            fBtn.addEventListener("click", () => {
+              diffPendingFilePath = f.path;
+              openDiffForRole(ev.roleId);
+            });
+            filesRow.append(fBtn);
+          }
+          bubble.append(filesRow);
+        }
+
+        if (ev.checkText || ev.modelLabel) {
+          const pillsRow = node("div", "", "conc-meta-row");
+          if (ev.checkText) {
+            pillsRow.append(node("span", ev.checkText, "conc-pill" + (ev.checkPassed === false ? " is-danger" : " is-ok")));
+          }
+          if (ev.modelLabel) {
+            pillsRow.append(node("span", ev.modelLabel, "conc-pill" + (ev.downgraded ? " is-warn" : "")));
+          }
+          bubble.append(pillsRow);
+        }
+
+        if (Array.isArray(ev.citations) && ev.citations.length) {
+          const citeRow = node("div", "", "conc-meta-row");
+          for (const c of ev.citations) {
+            citeRow.append(node("span", String(c), "conc-pill"));
+          }
+          bubble.append(citeRow);
+        }
+
+        body.append(bubble);
         li.append(body);
         history.append(li);
       }
@@ -2958,7 +4078,8 @@
         else if (runtime?.hooks === "failed") chips.push(["检查未通过", "danger"]);
 
         const deliverable = humanDeliverable(roleId, agent, receipts[receipts.length - 1], taskAcceptance);
-        const canDiff = roleId !== "codex" && Boolean(shownTask);
+        const snapLead = getSnapshotLeadRole(snapshot);
+        const canDiff = roleId !== snapLead && Boolean(shownTask);
         const card = buildKanbanCard({
           cardId: "live-" + roleId,
           title: deliverable,
@@ -3004,7 +4125,8 @@
           [originLabel, originType === "cli" ? "cli" : "desktop", originIcon],
           [statusText, chipTone],
         ];
-        const canDiff = Boolean(cardState?.canDiff && shownTask && roleId !== "codex");
+        const draftLead = activeTask.draft?.leadRole || "codex";
+        const canDiff = Boolean(cardState?.canDiff && shownTask && roleId !== draftLead);
         const card = buildKanbanCard({
           cardId: activeTask.id + "-" + roleId,
           title: taskText,
@@ -3080,10 +4202,15 @@
     if (chatProjectTag) chatProjectTag.textContent = proj?.name || "";
     chatTaskTitle.textContent = task?.title || "新任务";
     status.textContent = task?.statusNote || "";
+    const snapLead = getSnapshotLeadRole();
     const snapshotAgents = Array.isArray(window.SANYUAN_SAMPLE?.agents)
-      ? window.SANYUAN_SAMPLE.agents.filter((a) => a?.id && a.id !== "codex")
+      ? window.SANYUAN_SAMPLE.agents.filter((a) => a?.id && a.id !== snapLead)
       : [];
     const isBoundBakeoff = window.SANYUAN_SAMPLE?.task?.bakeoff?.enabled === true;
+    const hasComparePlans = Boolean(task?.blueprint?.strategies?.length > 1) || (isActiveLiveSnapshotTask(task) && isBoundBakeoff);
+    if (chatCompareBtn) {
+      chatCompareBtn.hidden = !hasComparePlans;
+    }
     if (chatBakeoffBtn) {
       chatBakeoffBtn.hidden = !(isActiveLiveSnapshotTask(task) && isBoundBakeoff && (snapshotAgents.length >= 2 || (diffRole?.options.length || 0) >= 2));
     }
@@ -3496,12 +4623,17 @@
     const open = new Set([...diffResults.querySelectorAll("details[open]")].map((item) => item.dataset.path));
     const focused = document.activeElement?.tagName === "SUMMARY" && diffResults.contains(document.activeElement)
       ? document.activeElement.closest(".workbench-diff-file")?.dataset.path : null;
+    const pendingTargetPath = diffPendingFilePath;
     diffResults.replaceChildren();
     for (const file of diffFiles) {
       const entry = node("details", "", "workbench-diff-file");
       const state = { added: "新增", modified: "修改", deleted: "删除" }[file.status];
       entry.dataset.path = file.path;
-      entry.open = open.has(file.path) || diffFiles.length === 1;
+      const isPendingMatch = Boolean(pendingTargetPath && file.path === pendingTargetPath);
+      entry.open = open.has(file.path) || diffFiles.length === 1 || isPendingMatch;
+      if (isPendingMatch) {
+        diffPendingFilePath = "";
+      }
       const sum = document.createElement("summary");
       renderRedactedText(sum, (state ? state + " · " : "") + file.path);
       entry.append(sum);
@@ -3545,8 +4677,9 @@
 
   function updateDiff(snapshot, active) {
     const task = snapshot.task?.id || "";
+    const snapLead = getSnapshotLeadRole(snapshot);
     const attempts = new Map(active.map((item) => [item.id, item.assignment?.currentAttemptId || ""]));
-    const participants = roles.filter(([role]) => role !== "codex" && attempts.has(role));
+    const participants = roles.filter(([role]) => role !== snapLead && attempts.has(role));
     const signature = participants.map(([role]) => role).join(",");
     const selected = diffRole.value;
     const reset = task !== shownTask || signature !== shownRoles || attempts.get(selected) !== shownAttempts.get(selected);
@@ -4122,6 +5255,24 @@
       }
       if (Object.keys(excl).length) snap.exclusivePaths = excl;
     }
+    if (typeof draftObj.leadRole === "string" && draftObj.leadRole.trim()) {
+      snap.leadRole = draftObj.leadRole.trim().toLowerCase();
+    }
+    if (typeof draftObj.blueprintDigest === "string" && draftObj.blueprintDigest.trim()) {
+      snap.blueprintDigest = draftObj.blueprintDigest.trim().toLowerCase();
+    }
+    if (draftObj.modelOverrides && typeof draftObj.modelOverrides === "object" && !Array.isArray(draftObj.modelOverrides)) {
+      const mo = {};
+      for (const roleId of Object.keys(draftObj.modelOverrides).sort()) {
+        if (typeof draftObj.modelOverrides[roleId] === "string" && draftObj.modelOverrides[roleId].trim()) {
+          mo[roleId] = draftObj.modelOverrides[roleId].trim();
+        }
+      }
+      if (Object.keys(mo).length) snap.modelOverrides = mo;
+    }
+    if (draftObj.workflow && typeof draftObj.workflow === "object" && !Array.isArray(draftObj.workflow)) {
+      snap.workflow = draftObj.workflow;
+    }
     return snap;
   }
 
@@ -4686,50 +5837,86 @@
     let thinkingSteps = null;
     let plannerHeadline = "";
 
-    const leadRes = await apiJson("/api/lead/plan", {
+    const bpRes = await apiJson("/api/lead/blueprint", {
       method: "POST",
       body: {
         prompt: rawText,
         project_id: sentDraftProjectId,
-        previous_plan: sentDraftTask.leadPlan || undefined,
-        pinned_roles: [...(sentDraftTask.pinnedRoles || [])],
-        messages: context,
+        lead_role: currentLeadRole,
       },
       timeoutMs: 10000,
     });
-
-    const lp = leadRes.data?.plan && Array.isArray(leadRes.data.plan.subtasks)
-      ? leadRes.data.plan
-      : (leadRes.data && Array.isArray(leadRes.data.subtasks) ? leadRes.data : null);
-    if (leadRes.ok && lp) {
-      sentDraftTask.leadPlan = lp;
-      if (Array.isArray(leadRes.data?.events)) {
-        const draftScope = resolveTaskRef(sentDraftTask) || sentDraftTask.id;
-        for (const ev of leadRes.data.events) {
-          markPostEventSeen(ev);
-          if (ev?.id) seenChatEventIds.add(`${sentDraftTask.id}::${draftScope}::${ev.id}`);
-        }
-      }
-      const planMap = {};
-      const quotaNotes = [];
-      for (const sub of lp.subtasks) {
-        if (!sub?.role || !sub?.deliverable) continue;
-        planMap[sub.role] = sub.deliverable;
-        if (sub.quotaNote) {
-          quotaNotes.push(`${humanRoleName(sub.role)}：${sub.quotaNote}`);
-        }
-      }
+    const bp = bpRes.ok && bpRes.data ? (bpRes.data.blueprint || bpRes.data) : null;
+    if (bp && bp.blueprintId && bp.plan && typeof bp.plan === "object") {
+      sentDraftTask.blueprint = bp;
       composed = {
-        title: cleanText(lp.title, rawText.split(/[\n。！？!?]/)[0].trim().slice(0, 40)),
-        scope: String(lp.scope || rawText).trim(),
-        plan: autoRoutePlan(rawText, planMap),
+        title: cleanText(bp.title, rawText.split(/[\n。！？!?]/)[0].trim().slice(0, 40)),
+        scope: String(bp.scope || rawText).trim(),
+        plan: { ...bp.plan },
+        exclusivePaths: { ...(bp.exclusivePaths || {}) },
+        leadRole: bp.leadRole || currentLeadRole,
+        blueprintDigest: bp.blueprintDigest,
+        modelOverrides: { ...(bp.modelOverrides || {}) },
+        workflow: {
+          complexityTier: bp.complexityTier || "L1",
+          strategyId: bp.strategyId || "multi",
+          gates: { ...(bp.gates || {}) },
+          maxReviewRounds: bp.maxReviewRounds || 2,
+        },
       };
       thinkingSteps = [
-        lp.thinkingSummary || `主控（${lp.plannerUsed || "lead"}）已完成拆单`,
-        ...(Array.isArray(lp.warnings) ? lp.warnings : []),
-        ...quotaNotes,
-      ].filter(Boolean);
-      plannerHeadline = `主控已拆解需求并路由至 ${Object.keys(composed.plan).length} 位成员`;
+        `主控（${humanRoleName(bp.leadRole || currentLeadRole)}）已完成勘察，复杂度 ${bp.complexityTier || "L1"}`,
+        `已制定 ${Object.keys(bp.plan).length} 方协同分工与四闸门确认节奏`,
+      ];
+      plannerHeadline = `${humanRoleName(bp.leadRole || currentLeadRole)} 已生成行动方案`;
+    }
+
+    if (!composed) {
+      const leadRes = await apiJson("/api/lead/plan", {
+        method: "POST",
+        body: {
+          prompt: rawText,
+          project_id: sentDraftProjectId,
+          previous_plan: sentDraftTask.leadPlan || undefined,
+          pinned_roles: [...(sentDraftTask.pinnedRoles || [])],
+          messages: context,
+        },
+        timeoutMs: 10000,
+      });
+
+      const lp = leadRes.data?.plan && Array.isArray(leadRes.data.plan.subtasks)
+        ? leadRes.data.plan
+        : (leadRes.data && Array.isArray(leadRes.data.subtasks) ? leadRes.data : null);
+      if (leadRes.ok && lp) {
+        sentDraftTask.leadPlan = lp;
+        if (Array.isArray(leadRes.data?.events)) {
+          const draftScope = resolveTaskRef(sentDraftTask) || sentDraftTask.id;
+          for (const ev of leadRes.data.events) {
+            markPostEventSeen(ev);
+            if (ev?.id) seenChatEventIds.add(`${sentDraftTask.id}::${draftScope}::${ev.id}`);
+          }
+        }
+        const planMap = {};
+        const quotaNotes = [];
+        for (const sub of lp.subtasks) {
+          if (!sub?.role || !sub?.deliverable) continue;
+          planMap[sub.role] = sub.deliverable;
+          if (sub.quotaNote) {
+            quotaNotes.push(`${humanRoleName(sub.role)}：${sub.quotaNote}`);
+          }
+        }
+        composed = {
+          title: cleanText(lp.title, rawText.split(/[\n。！？!?]/)[0].trim().slice(0, 40)),
+          scope: String(lp.scope || rawText).trim(),
+          plan: autoRoutePlan(rawText, planMap),
+        };
+        thinkingSteps = [
+          lp.thinkingSummary || `主控（${lp.plannerUsed || "lead"}）已完成拆单`,
+          ...(Array.isArray(lp.warnings) ? lp.warnings : []),
+          ...quotaNotes,
+        ].filter(Boolean);
+        plannerHeadline = `主控已拆解需求并路由至 ${Object.keys(composed.plan).length} 位成员`;
+      }
     }
 
     if (!composed) {
@@ -4772,6 +5959,14 @@
       steps: stepsToShow,
       open: false,
     });
+
+    if (sentDraftTask.blueprint) {
+      sentDraftTask.events.push({
+        kind: "action-plan",
+        blueprint: sentDraftTask.blueprint,
+        draft: composed,
+      });
+    }
 
     const routingEvent = {
       kind: "routing",
@@ -4858,7 +6053,8 @@
     const sentProjectId = task ? (taskOwnerProjectId(task) || activeProjectId) : activeProjectId;
     const sentTaskId = task?.id || "";
     const viewingAtReturn = () => !task || isCurrentlyViewing(sentProjectId, sentTaskId, resolveTaskRef(task));
-    if (!frozenDraft?.title || !frozenDraft?.scope || !frozenDraft?.plan?.codex || Object.keys(frozenDraft.plan).length < 2) {
+    const activeLeadKey = frozenDraft?.leadRole || "codex";
+    if (!frozenDraft?.title || !frozenDraft?.scope || !frozenDraft?.plan?.[activeLeadKey] || Object.keys(frozenDraft.plan).length < 2) {
       if (viewingAtReturn()) status.textContent = "请简单说明想要做什么。";
       return;
     }
@@ -4903,9 +6099,26 @@
       if (/^[A-Za-z0-9_.:-]{1,64}$/.test(lockScope) && lockScope !== discRef) {
         postHeaders["X-TeamUp-Discussion-Scope"] = lockScope;
       }
+      const wirePlan = { ...(frozenDraft.plan || {}) };
+      if (!wirePlan.codex) {
+        wirePlan.codex = "统筹复核、集成验证与独立终验";
+      }
+      // Project wire payload to legacy Part 1 schema until Part 2 shared_task_start unlocks 2.0 blueprint fields.
+      const wireDraft = {
+        title: frozenDraft.title,
+        scope: frozenDraft.scope,
+        plan: wirePlan,
+      };
+      if (frozenDraft.baseCommit) wireDraft.baseCommit = frozenDraft.baseCommit;
+      if (frozenDraft.taskKind) wireDraft.taskKind = frozenDraft.taskKind;
+      if (frozenDraft.exclusivePaths) {
+        const ep = { ...frozenDraft.exclusivePaths };
+        if (wireDraft.taskKind !== "bakeoff") delete ep.codex;
+        if (Object.keys(ep).length) wireDraft.exclusivePaths = ep;
+      }
       const response = await fetch("/api/drafts/propose", {
         method: "POST", headers: postHeaders,
-        body: JSON.stringify({ request_id: requestId, ...frozenDraft }),
+        body: JSON.stringify({ request_id: requestId, ...wireDraft }),
         signal: AbortSignal.timeout(10000),
       });
       const value = await response.json();
@@ -5035,6 +6248,17 @@
         return;
       }
       if (!res.ok || !res.data) break;
+      if (res.data.serverEpoch && syncServerEpoch(res.data.serverEpoch)) {
+        continue;
+      }
+      const latestSeqRaw = res.data.latestSeq ?? res.data.latest_seq;
+      if (Number.isInteger(latestSeqRaw) && latestSeqRaw < lastEventSeq) {
+        lastEventSeq = 0;
+        seenPostEventIds.clear();
+        const active = findActiveTask();
+        if (active && active.kind === "live") void loadTaskMessages(active);
+        continue;
+      }
       const list = Array.isArray(res.data.events) ? res.data.events : Array.isArray(res.data) ? res.data : [];
       let pageMaxSeq = lastEventSeq;
       for (const ev of list) {
@@ -5099,6 +6323,14 @@
         } catch (_) {}
       };
       es.onmessage = onPayload;
+      es.addEventListener("server_epoch", (msgEvent) => {
+        try {
+          const parsed = JSON.parse(msgEvent.data);
+          if (parsed?.serverEpoch && syncServerEpoch(parsed.serverEpoch)) {
+            connectEventStream();
+          }
+        } catch (_) {}
+      });
       es.addEventListener("discussion_states", (msgEvent) => {
         try { applyDiscussionSnapshots(JSON.parse(msgEvent.data)); } catch (_) {}
       });
@@ -5124,6 +6356,7 @@
       if (loaded) window.dispatchEvent(new Event("teamup:snapshot"));
       applyFilter();
       void readDraftStatus();
+      void loadPendingDrafts();
       if (activeView === "quota") void refreshQuotasApi();
       window.setTimeout(poll, 8000);
     };
@@ -5137,6 +6370,8 @@
   applyFilter();
   void loadProjects();
   void refreshQuotasApi();
+  void loadModelsCatalog();
+  void loadPendingDrafts();
   void loadOpsStatus();
   connectEventStream();
   window.setTimeout(poll, 8000);

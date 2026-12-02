@@ -1,0 +1,241 @@
+"""Murphy's Law unit tests for read-only host model probe & override validation."""
+from __future__ import annotations
+
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+IMPL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(IMPL / "src"))
+
+from trisession import model_probe  # noqa: E402
+
+
+def _seed_host_env(home: Path) -> list[str]:
+    secrets = [
+        "sk-codex-secret-1111111111",
+        "sk-opencode-secret-2222222222",
+        "sk-kimi-secret-3333333333",
+        "sk-dsh-secret-4444444444",
+    ]
+    codex_dir = home / ".codex"
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    (codex_dir / "config.toml").write_text(
+        'model = "gpt-5.3-codex"\n'
+        'models = ["gpt-5.3-codex", "gpt-5.2-codex", "gpt-9-experimental"]\n'
+        f'api_key = "{secrets[0]}"\n',
+        encoding="utf-8",
+    )
+
+    oc_dir = home / ".config" / "opencode"
+    oc_dir.mkdir(parents=True, exist_ok=True)
+    (oc_dir / "opencode.json").write_text(json.dumps({
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "provider": {
+            "opencode-go": {
+                "options": {"apiKey": secrets[1]},
+                "models": {
+                    "deepseek-v4.1-flash": {},
+                    "glm-4.7": {},
+                },
+            }
+        },
+    }), encoding="utf-8")
+
+    kimi_dir = home / ".kimi"
+    kimi_dir.mkdir(parents=True, exist_ok=True)
+    (kimi_dir / "config.toml").write_text(
+        'default_model = "kimi-k2.5"\n'
+        'models = ["kimi-k2.5", "kimi-k2-thinking"]\n'
+        '[providers.official]\n'
+        f'token = "{secrets[2]}"\n',
+        encoding="utf-8",
+    )
+
+    cc_dir = home / ".cc-switch"
+    cc_dir.mkdir(parents=True, exist_ok=True)
+    db_path = cc_dir / "cc-switch.db"
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        conn.execute(
+            """
+            CREATE TABLE providers (
+                id TEXT NOT NULL,
+                app_type TEXT NOT NULL,
+                name TEXT NOT NULL,
+                settings_config TEXT NOT NULL,
+                sort_index INTEGER DEFAULT 0,
+                is_current BOOLEAN NOT NULL DEFAULT 0,
+                PRIMARY KEY (id, app_type)
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO providers (id, app_type, name, settings_config, is_current) VALUES (?, ?, ?, ?, ?)",
+            ("dsh-main", "dsh", "DeepSeek", json.dumps({
+                "model": "deepseek-chat",
+                "models": ["deepseek-chat", "deepseek-reasoner"],
+                "env": {"DEEPSEEK_API_KEY": secrets[3]},
+            }), 1),
+        )
+        conn.execute(
+            "INSERT INTO providers (id, app_type, name, settings_config, is_current) VALUES (?, ?, ?, ?, ?)",
+            ("agy-main", "agy", "Antigravity", json.dumps({
+                "env": {"GOOGLE_API_KEY": "AIzaSySecretDoNotLeak12345"},
+            }), 1),
+        )
+        conn.commit()
+    return secrets
+
+
+class ModelProbeTest(unittest.TestCase):
+    def test_probe_host_models_readonly_labels_and_cli_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw)
+            secrets = _seed_host_env(home)
+            before = (home / ".codex" / "config.toml").read_bytes()
+
+            probed = model_probe.probe_host_models(home_dir=home, cc_switch_dir=home / ".cc-switch")
+            serialized = json.dumps(probed, ensure_ascii=False)
+            for sec in secrets + ["AIzaSySecretDoNotLeak12345"]:
+                self.assertNotIn(sec, serialized)
+
+            roles = probed["roles"]
+            self.assertEqual(roles["codex"]["defaultModel"], "gpt-5.3-codex")
+            self.assertEqual(roles["codex"]["defaultDisplayName"], "标准精编版")
+            self.assertEqual(roles["codex"]["cliFlag"], "-m")
+            self.assertTrue(roles["codex"]["supportsCliOverride"])
+            self.assertFalse(roles["codex"]["stale"])
+            codex_map = {m["id"]: m["displayName"] for m in roles["codex"]["availableModels"]}
+            self.assertEqual(codex_map["gpt-5.3-codex"], "标准精编版")
+            self.assertEqual(codex_map["gpt-5.2-codex"], "稳妥兼容版")
+            self.assertEqual(codex_map["gpt-9-experimental"], "未识别档位")
+
+            self.assertEqual(roles["kimicode"]["defaultModel"], "kimi-k2.5")
+            self.assertEqual(roles["kimicode"]["defaultDisplayName"], "通用标准版")
+            self.assertEqual(roles["kimicode"]["cliFlag"], "--model")
+            self.assertTrue(roles["kimicode"]["supportsCliOverride"])
+            kimi_map = {m["id"]: m["displayName"] for m in roles["kimicode"]["availableModels"]}
+            self.assertEqual(kimi_map["kimi-k2-thinking"], "深度思考版")
+
+            self.assertEqual(roles["opencode"]["defaultModel"], "opencode-go/deepseek-v4.1-flash")
+            self.assertEqual(roles["opencode"]["defaultDisplayName"], "轻快版")
+            self.assertEqual(roles["opencode"]["cliFlag"], "-m")
+            oc_map = {m["id"]: m["displayName"] for m in roles["opencode"]["availableModels"]}
+            self.assertEqual(oc_map["opencode-go/glm-4.7"], "均衡版")
+
+            self.assertEqual(roles["dsh"]["defaultModel"], "deepseek-chat")
+            self.assertEqual(roles["dsh"]["defaultDisplayName"], "快速对话版")
+            self.assertEqual(roles["dsh"]["cliFlag"], "--model")
+            self.assertTrue(roles["dsh"]["supportsCliOverride"])
+            dsh_map = {m["id"]: m["displayName"] for m in roles["dsh"]["availableModels"]}
+            self.assertEqual(dsh_map["deepseek-reasoner"], "深度推理版")
+
+            self.assertFalse(roles["antigravity"]["supportsCliOverride"])
+            self.assertIsNone(roles["antigravity"]["cliFlag"])
+            self.assertFalse(roles["kimiwork"]["supportsCliOverride"])
+            self.assertIsNone(roles["kimiwork"]["cliFlag"])
+
+            self.assertEqual((home / ".codex" / "config.toml").read_bytes(), before)
+
+    def test_corrupt_or_missing_configs_degrade_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw)
+            (home / ".codex").mkdir(parents=True, exist_ok=True)
+            (home / ".codex" / "config.toml").write_text("model = [broken\n", encoding="utf-8")
+            probed = model_probe.probe_host_models(home_dir=home, cc_switch_dir=home / ".cc-switch")
+            self.assertTrue(probed["roles"]["codex"]["stale"])
+            self.assertIsNone(probed["roles"]["codex"]["defaultModel"])
+            self.assertTrue(probed["roles"]["opencode"]["stale"])
+
+    def test_validate_model_override_rejects_injection_and_unlisted_models(self) -> None:
+        allowed = [{"id": "gpt-5.3-codex", "displayName": "标准精编版"}, {"id": "gpt-5.2-codex"}]
+        self.assertEqual(
+            model_probe.validate_model_override("gpt-5.3-codex", allowed_models=allowed),
+            "gpt-5.3-codex",
+        )
+        bad_inputs = [
+            "",
+            None,
+            123,
+            "-m",
+            "--config=evil",
+            "-gpt-5.3-codex",
+            "gpt-5.3-codex;rm -rf",
+            "gpt 5.3",
+            "gpt-5.3\n--help",
+            "a" * 97,
+            "gpt-99-unlisted",
+        ]
+        for bad in bad_inputs:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError) as ctx:
+                    model_probe.validate_model_override(bad, allowed_models=allowed)
+                self.assertEqual(str(ctx.exception), "bad_model_override")
+
+    def test_detect_model_downgrade_missing_and_cross_provider_rules(self) -> None:
+        self.assertEqual(
+            model_probe.detect_model_downgrade("gpt-5.3-codex", None),
+            {"downgraded": False, "status": "unknown"},
+        )
+        self.assertEqual(
+            model_probe.detect_model_downgrade("gpt-5.3-codex", ""),
+            {"downgraded": False, "status": "unknown"},
+        )
+        self.assertEqual(
+            model_probe.detect_model_downgrade("gpt-5.3-codex", "gpt-5.3-codex"),
+            {"downgraded": False, "status": "matched"},
+        )
+        self.assertEqual(
+            model_probe.detect_model_downgrade("gpt-5.3-codex", "gpt-5.2-codex"),
+            {"downgraded": True, "status": "downgraded"},
+        )
+        # Identical bare names across different providers must NOT be treated as equivalent.
+        self.assertEqual(
+            model_probe.detect_model_downgrade(
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash",
+                requested_provider="opencode-go",
+                actual_provider="custom-proxy",
+            ),
+            {"downgraded": True, "status": "downgraded"},
+        )
+        self.assertEqual(
+            model_probe.detect_model_downgrade(
+                "opencode-go/deepseek-v4.1-flash",
+                "other-provider/deepseek-v4.1-flash",
+            ),
+            {"downgraded": True, "status": "downgraded"},
+        )
+        self.assertEqual(
+            model_probe.detect_model_downgrade(
+                "opencode-go/deepseek-v4.1-flash",
+                "deepseek-v4.1-flash",
+            ),
+            {"downgraded": True, "status": "downgraded"},
+        )
+        self.assertEqual(
+            model_probe.detect_model_downgrade(
+                "opencode-go/deepseek-v4.1-flash",
+                "deepseek-v4.1-flash",
+                requested_provider="opencode-go",
+                actual_provider="opencode-go",
+            ),
+            {"downgraded": False, "status": "matched"},
+        )
+        self.assertEqual(
+            model_probe.detect_model_downgrade(
+                "deepseek-chat",
+                "deepseek-chat",
+                requested_provider="opencode-go",
+                actual_provider=None,
+            ),
+            {"downgraded": False, "status": "unknown"},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

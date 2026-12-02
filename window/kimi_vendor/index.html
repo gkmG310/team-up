@@ -113,6 +113,13 @@
           </div>
 
           <div class="sidebar-body">
+            <div class="sidebar-pending-wrap" id="sidebar-pending-wrap" hidden>
+              <button class="task-nav-item" id="nav-pending-drafts-btn" type="button" aria-controls="workbench-drafts-drawer" aria-expanded="false">
+                <span class="task-nav-dot is-approval" aria-hidden="true"></span>
+                <span class="task-nav-label">待你确认的新安排</span>
+                <span class="sidebar-pill is-warn" id="sidebar-drafts-pill">0</span>
+              </button>
+            </div>
             <div class="sidebar-section-head">
               <span>项目</span>
               <button class="sidebar-add-proj" id="new-project-btn" type="button" title="新建项目" aria-label="新建项目">
@@ -150,6 +157,9 @@
               </div>
               <div class="pane-header-actions">
                 <span class="sse-status-pill" id="sse-status-pill" role="status" hidden></span>
+                <button class="button button-ghost" id="chat-compare-btn" type="button" aria-controls="workbench-blueprint-drawer" aria-expanded="false" hidden>
+                  <span>方案对比</span>
+                </button>
                 <button class="button button-ghost" id="chat-bakeoff-btn" type="button" hidden>
                   <span>比稿汇总</span>
                 </button>
@@ -177,23 +187,30 @@
                   aria-live="polite" aria-relevant="additions" hidden></ol>
             </div>
 
-            <section class="workbench-composer todos-composer" aria-label="发布任务或微调分工">
+            <section class="workbench-composer todos-composer" aria-label="发布需求或补充要求">
               <form id="teamup-draft" novalidate>
                 <div class="draft-chat">
-                  <label class="sr-only" for="draft-message">说下目标，或直接调整分工</label>
-                  <textarea id="draft-message" maxlength="2400" rows="2" placeholder="说下目标，自动安排分工并同步进展…"></textarea>
+                  <label class="sr-only" for="draft-message">说下想做什么，我来安排分工和进度</label>
+                  <textarea id="draft-message" maxlength="2400" rows="2" placeholder="说下想做什么，我来安排分工和进度…"></textarea>
                   <p id="draft-status" role="status" aria-live="polite"></p>
                 </div>
                 <div class="composer-toolbar">
                   <div class="composer-meta">
-                    <div class="composer-mode-control approval-tier-control">
+                    <div class="composer-mode-control approval-tier-control" hidden>
                       <label class="sr-only" for="composer-mode">协作模式</label>
-                      <select id="composer-mode" class="approval-tier-select" title="协作模式">
+                      <select id="composer-mode" class="approval-tier-select" title="协作模式" hidden>
                         <option value="dispatch">直接派工</option>
                         <option value="discuss">方案讨论</option>
                         <option value="bakeoff">多端比稿</option>
                       </select>
                     </div>
+                    <label class="lead-pill-ctrl" title="由谁统筹全局">
+                      <span>总负责</span>
+                      <select id="lead-select" aria-label="总负责端">
+                        <option value="antigravity" selected>Antigravity</option>
+                        <option value="codex">Codex</option>
+                      </select>
+                    </label>
                     <div class="approval-tier-control">
                       <svg class="icon" aria-hidden="true"><use href="#icon-shield-alert"></use></svg>
                       <label class="sr-only" for="approval-tier">确认方式</label>
@@ -345,6 +362,34 @@
             <div id="ops-status-card" class="ops-status-card"></div>
           </aside>
 
+          <aside class="workbench-panel workbench-drawer workbench-blueprint-drawer" id="workbench-blueprint-drawer" aria-labelledby="blueprint-drawer-title" hidden>
+            <div class="drawer-head">
+              <h2 id="blueprint-drawer-title">方案与分工调整</h2>
+              <button class="button button-ghost sidebar-icon-btn" id="blueprint-drawer-close" type="button" aria-label="收起方案抽屉">
+                <svg class="icon" aria-hidden="true"><use href="#icon-x"></use></svg>
+              </button>
+            </div>
+            <div class="drawer-body" id="blueprint-drawer-body"></div>
+            <div class="drawer-foot" id="blueprint-drawer-foot"></div>
+          </aside>
+
+          <aside class="workbench-panel workbench-drawer workbench-drafts-drawer" id="workbench-drafts-drawer" aria-labelledby="drafts-drawer-title" hidden>
+            <div class="drawer-head">
+              <h2 id="drafts-drawer-title">待你确认的新安排</h2>
+              <div class="ops-header-actions">
+                <button class="button button-secondary" id="drafts-refresh-btn" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#icon-refresh-cw"></use></svg>
+                  <span>刷新</span>
+                </button>
+                <button class="button button-ghost sidebar-icon-btn" id="drafts-drawer-close" type="button" aria-label="收起待确认抽屉">
+                  <svg class="icon" aria-hidden="true"><use href="#icon-x"></use></svg>
+                </button>
+              </div>
+            </div>
+            <div class="drawer-body" id="drafts-drawer-body"></div>
+            <div class="drawer-foot" id="drafts-drawer-foot"></div>
+          </aside>
+
           <aside class="workbench-panel workbench-drawer workbench-analytics-drawer" id="workbench-analytics-drawer" aria-labelledby="analytics-drawer-title" hidden>
             <div class="workbench-review-header">
               <h2 id="analytics-drawer-title">使用与断点分析</h2>
@@ -438,9 +483,19 @@
               <h2>额度统计</h2>
               <span class="quota-sync-note" id="quota-sync-note">实时统计</span>
             </div>
-            <button class="button button-secondary" id="quota-back-btn" type="button">返回任务</button>
+            <div class="pane-header-actions">
+              <button class="button button-secondary" id="quota-refresh-btn" type="button">
+                <svg class="icon" id="quota-refresh-icon" aria-hidden="true"><use href="#icon-refresh-cw"></use></svg>
+                <span>刷新额度</span>
+              </button>
+              <button class="button button-secondary" id="quota-back-btn" type="button">返回任务</button>
+            </div>
           </div>
           <div class="quota-scroll">
+            <div class="quota-binding-card" id="quota-bindings-card" hidden>
+              <strong class="quota-binding-title">成员当前账号与额度池</strong>
+              <div id="quota-bindings-list"></div>
+            </div>
             <div class="quota-summary-grid" id="quota-summary-grid"></div>
             <div class="quota-cards-grid" id="quota-cards-grid"></div>
           </div>
