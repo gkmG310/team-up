@@ -1595,12 +1595,11 @@ class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
             self.assertEqual(denied["reasonCode"], "worktree_identity")
 
             argv = desktop.command("opencode", cli, worktree, run)
-            self.assertEqual(argv[:5], [str(cli), "run", "--format", "json", "--dir"])
-            self.assertEqual(argv[5], str(worktree))
+            self.assertEqual(argv[:-1], [str(cli), "--standalone", "run", "--format", "json"])
             self.assertNotIn("--continue", argv)
             self.assertNotIn("--session", argv)
-            self.assertIn("[目标]", argv[6])
-            self.assertIn("[真实约束]", argv[6])
+            self.assertIn("[目标]", argv[-1])
+            self.assertIn("[真实约束]", argv[-1])
 
             out = "\n".join([
                 json.dumps({"type": "text", "sessionID": "oc-headless-1", "part": {"text": "done"}}),

@@ -240,7 +240,8 @@ def command(role, executable, workspace, run):
         prompt = _zero_context_handoff_prompt(run_obj)
         if run_obj.get("reworkFeedback"):
             prompt += "\nRework Feedback:\n" + _sanitize_cli_text(run_obj["reworkFeedback"])
-        argv = [str(executable), "run", "--format", "json", "--dir", str(workspace)]
+        # run_headless_process supplies the worktree as cwd. Keep the CLI server in its job.
+        argv = [str(executable), "--standalone", "run", "--format", "json"]
         if resume_sid:
             argv.extend(["--session", resume_sid])
         argv.append(prompt)
