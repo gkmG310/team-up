@@ -1,6 +1,7 @@
 """End-to-end tests for BE-10 workbench HTTP APIs and High IL approval window integration."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 from http.client import HTTPConnection
 import json
 from pathlib import Path
@@ -3949,6 +3950,71 @@ function findAll(el, pred, acc = []) {
                     code, body, _ = self._req(server.server_port, "POST", f"/api/tasks/{tid}/manage",
                                              body={"action": action}, headers=headers)
                     self.assertEqual((code, json.loads(body).get("code")), (409, "live_task_status_unverified"))
+
+    def test_phase13_main_collects_default_quotas_and_ops_without_dropping_http(self):
+        from tests.test_cc_switch_engine import _create_fixture_db
+
+        window = load_window()
+        dep = "DEP-SIX-PROD-01234567"
+        server_type = window.ThreadingHTTPServer
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            public = root / "public"
+            public.mkdir()
+            native = root / ".dsh"
+            native.mkdir()
+            (native / "quota.json").write_text('{"source":"native","ratio":0.42}', encoding="utf-8")
+            _create_fixture_db(root / ".cc-switch")
+            snapshot = {"contractVersion": "2.2.0"}
+            channel = ({"deployment_id": dep}, Mock(return_value={
+                "ok": True, "deploymentId": dep, "snapshot": snapshot,
+            }))
+
+            for failure in ("none", "native", "cc-switch", "scm"):
+                with self.subTest(failure=failure), ExitStack() as stack:
+                    stack.enter_context(patch.object(Path, "home", return_value=root))
+                    stack.enter_context(patch.object(window.tempfile, "gettempdir", return_value=tmp))
+                    stack.enter_context(patch.object(window, "_shared_channel", return_value=channel))
+                    stack.enter_context(patch.object(
+                        window.ops_engine, "_win32_query_scm_service", return_value="Running",
+                        side_effect=OSError("SCM unavailable") if failure == "scm" else None,
+                    ))
+                    if failure == "native":
+                        stack.enter_context(patch.object(window.quota_collector, "collect_quotas",
+                                                         side_effect=TypeError("quota probe unavailable")))
+                    elif failure == "cc-switch":
+                        stack.enter_context(patch.object(window.cc_switch_engine, "read_cc_switch_snapshot",
+                                                         side_effect=OSError("cc-switch unavailable")))
+                    requests_seen = []
+
+                    class ProbeServer(server_type):
+                        def serve_forever(server, *args, **kwargs):
+                            serve = threading.Thread(target=super().serve_forever, daemon=True)
+                            serve.start()
+                            try:
+                                port = server.server_port
+                                headers = {"Origin": f"http://127.0.0.1:{port}"}
+                                for route in ("/api/quotas", "/api/ops/status"):
+                                    status, body, _ = self._req(port, "GET", route, headers=headers)
+                                    self.assertEqual(status, 200, route)
+                                    requests_seen.append(json.loads(body))
+                            finally:
+                                server.shutdown()
+                                serve.join(3)
+
+                    stack.enter_context(patch.object(window, "ThreadingHTTPServer", ProbeServer))
+                    result = window.main(["--shared-config-dir", str(public), "--port", "0",
+                                          "--workbench-db", str(root / "workbench.sqlite3")])
+                    self.assertEqual(result, 0)
+                    quotas, ops = requests_seen
+                    self.assertEqual(quotas["dbAvailable"], failure != "cc-switch")
+                    if failure != "cc-switch":
+                        self.assertEqual(quotas["quotas"]["codex"]["source"], "cc_switch_sqlite")
+                    if failure != "native":
+                        self.assertEqual(quotas["quotas"]["dsh"]["remainingRatio"], 0.42)
+                    self.assertEqual(ops["statusCard"]["deploymentId"], dep)
+                    self.assertEqual(ops["statusCard"]["servicesVerified"], failure != "scm")
+                    self.assertFalse(ops["statusCard"]["locksVerified"])
 
     def test_phase13_cc_switch_quotas_provider_switch_and_task_context_manage(self):
         from datetime import date as _date

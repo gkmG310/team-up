@@ -28,6 +28,29 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+
+def detach_console() -> None:
+    """Detach a Windows GUI process after replacing Python's console streams."""
+    if os.name != "nt":
+        return
+    import sys
+
+    previous = {getattr(sys, name) for name in
+                ("stdin", "stdout", "stderr", "__stdin__", "__stdout__", "__stderr__")}
+    sys.stdin = sys.__stdin__ = open(os.devnull, "r", encoding="utf-8")
+    sys.stdout = sys.__stdout__ = open(os.devnull, "w", encoding="utf-8")
+    sys.stderr = sys.__stderr__ = open(os.devnull, "w", encoding="utf-8")
+    for stream in previous - {None}:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+    free_console = ctypes.WinDLL("kernel32", use_last_error=True).FreeConsole
+    free_console.argtypes = []
+    free_console.restype = wt.BOOL
+    free_console()
+
+
 # Win32 常量
 TOKEN_QUERY = 0x0008
 TOKEN_USER = 1

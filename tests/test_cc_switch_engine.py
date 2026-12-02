@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from trisession import cc_switch_engine
 
@@ -386,12 +386,26 @@ class CCSwitchEngineTests(unittest.TestCase):
             self.assertFalse((home / ".codex").exists())
 
     def test_real_limited_windows_token_rejects_foreign_thread_impersonation(self):
-        import ctypes
+        from dataclasses import replace
         from trisession.admin_auth import get_current_windows_token_identity, _parse_token_handle
-        adv = ctypes.WinDLL("advapi32", use_last_error=True)
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        adv, kernel = cc_switch_engine._profile_token_apis()
         user = get_current_windows_token_identity()
-        with cc_switch_engine._limited_profile_token(adv, kernel, user):
+        first_parse = True
+
+        def parse_with_high_label(token, *, source):
+            nonlocal first_parse
+            identity = _parse_token_handle(token, source=source)
+            if first_parse:
+                first_parse = False
+                # Exercise the real lowering calls on the disposable SAFER token even
+                # when this test process was already launched at Medium integrity.
+                return replace(identity, integrity_level="High")
+            return identity
+
+        with patch("trisession.admin_auth._parse_token_handle", side_effect=parse_with_high_label), \
+                patch.object(cc_switch_engine, "_set_medium_integrity", wraps=cc_switch_engine._set_medium_integrity) as lower, \
+                cc_switch_engine._limited_profile_token(adv, kernel, user):
+            lower.assert_called_once()
             token = cc_switch_engine._thread_token(adv, kernel)
             try:
                 effective = _parse_token_handle(token, source="effective_thread")
@@ -403,6 +417,73 @@ class CCSwitchEngineTests(unittest.TestCase):
                 with cc_switch_engine.desktop_profile_io():
                     self.fail("foreign impersonation reached credential path")
         self.assertIsNone(cc_switch_engine._thread_token(adv, kernel))
+
+    def test_builtin_administrator_requires_verified_medium_token_and_reversion(self):
+        import ctypes
+        from ctypes import wintypes
+        from dataclasses import replace
+        from trisession.admin_auth import AdminTokenContext
+
+        builtin = AdminTokenContext(
+            user_sid="S-1-5-21-100-200-300-500", session_id=7, integrity_level="High",
+            elevated=True, is_admin=True, identity_complete=True, admin_group_present=True,
+            admin_group_enabled=True, ui_access=False,
+        )
+        restricted_high = replace(builtin, elevated=False, is_admin=False,
+                                  admin_group_deny_only=True, admin_group_enabled=False)
+        medium = replace(restricted_high, integrity_level="Medium")
+        level, primary, effective, sid = (0x100001001, 0x100002002, 0x100003003, 0x100004004)
+
+        def pointer_out(address, value):
+            ctypes.cast(address, ctypes.POINTER(ctypes.c_void_p)).contents.value = value
+            return True
+
+        for derived, effective_token, revert, error in (
+            (medium, medium, True, None),
+            (replace(medium, elevated=True), medium, True, PermissionError),
+            (replace(medium, admin_group_enabled=True), medium, True, PermissionError),
+            (medium, replace(medium, session_id=9), True, PermissionError),
+            (medium, medium, False, SystemExit),
+        ):
+            with self.subTest(derived=derived, effective=effective_token, revert=revert):
+                adv, kernel = Mock(), Mock()
+                adv.SaferCreateLevel.side_effect = lambda scope, code, flags, out, reserved: pointer_out(out, level)
+                adv.SaferComputeTokenFromLevel.side_effect = (
+                    lambda level_handle, token, out, flags, reserved: pointer_out(out, primary)
+                )
+                adv.ConvertStringSidToSidW.side_effect = lambda label, out: pointer_out(out, sid)
+                adv.GetLengthSid.return_value = 12
+                adv.SetTokenInformation.return_value = True
+                adv.ImpersonateLoggedOnUser.return_value = True
+                adv.RevertToSelf.return_value = revert
+                did_io = False
+
+                def profile_io():
+                    nonlocal did_io
+                    with cc_switch_engine.desktop_profile_io():
+                        did_io = True
+
+                with patch.object(ctypes, "WinDLL", side_effect=[adv, kernel]), \
+                        patch.object(cc_switch_engine, "_thread_token", side_effect=[None, wintypes.HANDLE(effective)]), \
+                        patch("trisession.admin_auth.get_current_windows_token_identity", return_value=builtin), \
+                        patch("trisession.admin_auth._parse_token_handle",
+                              side_effect=[restricted_high, derived, effective_token]):
+                    if error:
+                        with self.assertRaises(error):
+                            profile_io()
+                    else:
+                        profile_io()
+                self.assertEqual(did_io, error in (None, SystemExit))
+                self.assertEqual(adv.SetTokenInformation.call_args.args[0].value, primary)
+                self.assertEqual(adv.SetTokenInformation.argtypes[0], wintypes.HANDLE)
+                self.assertEqual(adv.SaferComputeTokenFromLevel.call_args.args[0].value, level)
+                self.assertEqual(adv.SaferComputeTokenFromLevel.argtypes[0], wintypes.HANDLE)
+                self.assertEqual(adv.GetLengthSid.call_args.args[0].value, sid)
+                self.assertEqual(adv.GetLengthSid.argtypes, (ctypes.c_void_p,))
+                self.assertEqual(kernel.LocalFree.call_args.args[0].value, sid)
+                self.assertEqual(kernel.LocalFree.restype, wintypes.HLOCAL)
+                self.assertEqual(kernel.CloseHandle.call_args.args[0].value, primary)
+                self.assertEqual(adv.SaferCloseLevel.call_args.args[0].value, level)
 
     def test_invalid_desktop_identity_blocks_all_profile_io(self):
         from dataclasses import replace

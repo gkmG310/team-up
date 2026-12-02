@@ -89,7 +89,7 @@ $headlessArgs = '-I -S -B "' + (Join-Path $boardRoot 'scripts\headless_desktop.p
 function Get-TeamUpHeadless {
     Get-CimInstance Win32_Process -Filter "Name='python.exe' AND SessionId=$desktopSession" |
         Where-Object { $_.ExecutablePath -ieq $boardPython -and $_.CommandLine -and
-            $_.CommandLine.EndsWith(' ' + $headlessArgs, [StringComparison]::OrdinalIgnoreCase) }
+            $_.CommandLine.TrimEnd().EndsWith(' ' + $headlessArgs, [StringComparison]::OrdinalIgnoreCase) }
 }
 function Start-TeamUpHeadless {
     if (-not (Test-Path -LiteralPath $headlessConfig)) { return }
@@ -109,7 +109,7 @@ function Start-TeamUpHeadless {
 function Get-TeamUpBoard {
     Get-CimInstance Win32_Process -Filter "Name='python.exe' AND SessionId=$desktopSession" |
         Where-Object { $_.ExecutablePath -ieq $boardPython -and $_.CommandLine -and
-            $_.CommandLine.EndsWith(' ' + $boardArgs, [StringComparison]::OrdinalIgnoreCase) }
+            $_.CommandLine.TrimEnd().EndsWith(' ' + $boardArgs, [StringComparison]::OrdinalIgnoreCase) }
 }
 function Start-TeamUpBoard {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()

@@ -39,6 +39,7 @@ from trisession import (
     policy_bridge,
     project_store,
     quota_collector,
+    quota_telemetry,
     readable_diff,
     review_runner,
     usage_telemetry,
@@ -46,6 +47,7 @@ from trisession import (
 from trisession.adapters import build_registry
 from trisession.admin_auth import (
     call_admin_pipe,
+    detach_console,
     get_current_windows_token_identity,
     load_coordinator_client,
     verify_protected_path,
@@ -87,6 +89,7 @@ TELEMETRY_EVENT_PATH = "/api/telemetry/event"
 TELEMETRY_SUMMARY_PATH = "/api/telemetry/summary"
 TELEMETRY_REPORT_PATH = "/api/telemetry/report"
 MAX_TELEMETRY_EVENT_BYTES = 4096
+_LOCAL_PROBE_ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError, OverflowError)
 MAX_WORKBENCH_POST_BYTES = MAX_TASK_DRAFT_BYTES
 MAX_DRAFT_CHAT_BYTES = 32768
 MAX_DRAFT_CHAT_CHARS = 2400
@@ -1729,7 +1732,10 @@ def make_handler(
 
         def _cc_snapshot(self) -> dict[str, Any]:
             if cc_switch_dir is not None:
-                return cc_switch_engine.read_cc_switch_snapshot(cc_switch_dir)
+                try:
+                    return cc_switch_engine.read_cc_switch_snapshot(cc_switch_dir)
+                except _LOCAL_PROBE_ERRORS:
+                    pass
             return {"schema": "teamup.cc_switch_snapshot.v1", "dbAvailable": False, "quotas": {}, "providersByRole": {}}
 
         def _live_quotas(self, snapshot: dict[str, Any] | None, *, cc_snap: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -3810,7 +3816,10 @@ def main(argv: list[str] | None = None) -> int:
             now_m = time.monotonic()
             if ops_cache["val"] is not None and (now_m - ops_cache["ts"]) < 5.0:
                 return ops_cache["val"]
-        res = ops_engine.probe_local_ops_state(args.shared_config_dir, deployment_id=dep_id)
+        try:
+            res = ops_engine.probe_local_ops_state(args.shared_config_dir, deployment_id=dep_id)
+        except _LOCAL_PROBE_ERRORS:
+            return None
         with cache_lock:
             ops_cache["val"] = res
             ops_cache["ts"] = time.monotonic()
@@ -3821,12 +3830,18 @@ def main(argv: list[str] | None = None) -> int:
             now_m = time.monotonic()
             if quota_cache["val"] is not None and (now_m - quota_cache["ts"]) < 5.0:
                 return quota_cache["val"]
-        local_q = quota_collector.collect_quotas(config_dir=args.shared_config_dir)
-        cc_snap = cc_switch_engine.read_cc_switch_snapshot(
-            cc_switch_engine.default_cc_switch_dir(),
-            local_quotas=local_q,
-        )
-        res = cc_snap.get("quotas") or {}
+        try:
+            local_q = quota_collector.collect_quotas()
+        except _LOCAL_PROBE_ERRORS:
+            local_q = None
+        try:
+            cc_snap = cc_switch_engine.read_cc_switch_snapshot(
+                cc_switch_engine.default_cc_switch_dir(),
+                local_quotas=local_q,
+            )
+            res = cc_snap.get("quotas") or {}
+        except _LOCAL_PROBE_ERRORS:
+            res = quota_telemetry.project_quota(local_q)
         with cache_lock:
             quota_cache["val"] = res
             quota_cache["ts"] = time.monotonic()
@@ -3855,8 +3870,7 @@ def main(argv: list[str] | None = None) -> int:
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
     server.daemon_threads = True
     if args.detach_console and shared and os.name == "nt":
-        import ctypes
-        ctypes.windll.kernel32.FreeConsole()
+        detach_console()
     else:
         print(f"Kimi 只读窗: http://127.0.0.1:{server.server_port}/", flush=True)
     poller = threading.Thread(target=state.poll, args=(stop,), daemon=True) if shared else None

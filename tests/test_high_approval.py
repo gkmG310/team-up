@@ -1,7 +1,10 @@
 """Test the same-desktop authorization split and mouse-only decision binding."""
 from dataclasses import replace
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
+import sys
 from threading import RLock
 import unittest
 from unittest.mock import Mock
@@ -20,6 +23,76 @@ HIGH = replace(MEDIUM, elevated=True, is_admin=True, integrity_level="High",
 
 
 class HighApprovalTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Windows console detachment")
+    def test_detached_approval_polls_after_optional_switch_initialization_fails(self):
+        # A child can detach its real Windows console without affecting the test runner.
+        code = """
+from contextlib import nullcontext
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+from scripts import approval_window as window
+from trisession import windows_approval
+
+class BrokenStderr:
+    closed = False
+    def write(self, text):
+        raise OSError("invalid console handle")
+    def flush(self):
+        raise OSError("invalid console handle")
+    def close(self):
+        self.closed = True
+        raise OSError("invalid console handle")
+
+def poll(call, **kwargs):
+    assert original.closed
+    assert sys.stderr is sys.__stderr__ and sys.stderr.name == os.devnull
+    assert sys.stdout is sys.__stdout__ and sys.stdout.name == os.devnull
+    assert sys.stdin is sys.__stdin__ and sys.stdin.name == os.devnull
+    assert kwargs["provider_switch_store"] is None
+    assert kwargs["registration_path"] == Path("fixture/approval-window.json")
+    assert kwargs["require_protected_registration"] is True
+    assert call("approval_pending") == {"ok": True, "requests": []}
+    return 0
+
+original = BrokenStderr()
+sys.stderr = sys.__stderr__ = original
+sys.argv = ["approval_window.py", "--config-dir", "fixture", "window",
+            "--detach-console", "--same-desktop-high"]
+descriptor = {"deployment_id": "DEP-SIX-PROD-fixture", "coordinator_pipe": "fixture",
+              "pipe_io_timeout_sec": 3, "service_sid": "fixture", "service_sid_mode": "token_user"}
+with (
+    patch.object(window, "load_coordinator_client", return_value=descriptor),
+    patch.object(window, "verify_protected_path", return_value=True),
+    patch.object(windows_approval, "protect_high_window") as protect,
+    patch.object(window, "call_admin_pipe", return_value={"ok": True, "requests": []}) as pipe,
+    patch.object(window, "run_window", side_effect=poll),
+):
+    first, second = "desktop_profile_io", "reconcile_incomplete_switches"
+    for name, error in ((first, OSError("token failed")), (second, TypeError("settings failed")),
+                        ("SwitchQueueStore", RuntimeError("queue failed"))):
+        # Start each time with the same failing streams, even after FreeConsole.
+        original = BrokenStderr()
+        if not isinstance(sys.stderr, BrokenStderr):
+            sys.stderr.close()
+        sys.stderr = sys.__stderr__ = original
+        with (
+            patch.object(window.cc_switch_engine, first, nullcontext),
+            patch.object(window.cc_switch_engine, second),
+            patch.object(window.cc_switch_engine, name, side_effect=error) as failed,
+        ):
+            assert window.main() == 0
+            failed.assert_called_once()
+    assert pipe.call_count == 3 and protect.call_count == 3
+"""
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        result = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True,
+                                cwd=Path(__file__).resolve().parents[1], startupinfo=startup,
+                                creationflags=subprocess.CREATE_NEW_CONSOLE, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
     def test_high_role_no_medium_or_ui_access_fallback(self):
         require_approver(HIGH, HOST_SID, 7, desktop_mode=MODE)
         require_medium_dsh(MEDIUM, HOST_SID, 7, no_ui_access=True)

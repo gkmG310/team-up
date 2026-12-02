@@ -16,9 +16,75 @@ from trisession import ops_engine
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TEAMUP_OPS_PS1 = REPO_ROOT / "scripts" / "TeamUpOps.ps1"
+TEAMUP_SERVICE_CONTROL_PS1 = REPO_ROOT / "scripts" / "TeamUpServiceControl.ps1"
 
 
 class OpsEngineTests(unittest.TestCase):
+    def test_ps51_desktop_process_match_accepts_trailing_whitespace(self):
+        shell = shutil.which("powershell.exe")
+        self.assertIsNotNone(shell, "Windows PowerShell 5.1 is required")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "TeamUpR9SixProd-daed0590"
+            (root / "public").mkdir(parents=True)
+            (root / "public" / "headless-runner.json").write_text("{}", encoding="utf-8")
+            env = dict(os.environ, TEAMUP_SERVICE_FIXTURE_ROOT=str(root),
+                       TEAMUP_SERVICE_FIXTURE_SCRIPT=str(TEAMUP_SERVICE_CONTROL_PS1))
+            ps = r"""
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+    throw 'Wrong PowerShell version'
+}
+$full = $env:TEAMUP_SERVICE_FIXTURE_ROOT
+$desktopSession = 5
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    $env:TEAMUP_SERVICE_FIXTURE_SCRIPT, [ref]$null, [ref]$parseErrors
+)
+if ($parseErrors) { throw $parseErrors[0] }
+foreach ($statement in $ast.EndBlock.Statements) {
+    $source = $statement.Extent.Text
+    $assignment = $statement -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $statement.Left.Extent.Text -in @('$boardRoot', '$boardPython', '$headlessConfig',
+                                        '$leadPinsConfig', '$boardArgs', '$headlessArgs')
+    $leadConfig = $statement -is [System.Management.Automation.Language.IfStatementAst] -and
+        $source.Contains("' --enable-pinned-lead-cli'")
+    $matcher = $statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $statement.Name -in @('Get-TeamUpBoard', 'Get-TeamUpHeadless')
+    if ($assignment -or $leadConfig -or $matcher) {
+        . ([scriptblock]::Create($source))
+    }
+}
+if (-not $boardArgs.EndsWith(' --detach-console --enable-pinned-lead-cli')) {
+    throw 'Did not exercise the production board argument list'
+}
+function Get-CimInstance([string]$ClassName, [string]$Filter) {
+    if ($ClassName -ne 'Win32_Process' -or $Filter -ne "Name='python.exe' AND SessionId=$desktopSession") {
+        throw 'Unexpected scope for desktop process list'
+    }
+    $candidates
+}
+foreach ($mode in @('Board', 'Headless')) {
+    $matchArgs = if ($mode -eq 'Board') { $boardArgs } else { $headlessArgs }
+    $commandLine = '"' + $boardPython + '" ' + $matchArgs
+    $candidates = @(
+        [pscustomobject]@{ ProcessId=1; ExecutablePath=$boardPython; CommandLine=$commandLine }
+        [pscustomobject]@{ ProcessId=2; ExecutablePath=$boardPython; CommandLine=($commandLine + '   ' + [char]9 + '  ') }
+        [pscustomobject]@{ ProcessId=3; ExecutablePath=$boardPython; CommandLine=($commandLine + ' --extra ') }
+        [pscustomobject]@{ ProcessId=4; ExecutablePath='C:\unrelated\python.exe'; CommandLine=$commandLine }
+        [pscustomobject]@{ ProcessId=5; ExecutablePath=$boardPython; CommandLine=$null }
+    )
+    $matched = @(& ('Get-TeamUp' + $mode))
+    if (($matched.ProcessId -join ',') -ne '1,2') {
+        throw ($mode + ' match returned PIDs ' + ($matched.ProcessId -join ','))
+    }
+}
+"""
+            proc = subprocess.run(
+                [shell, "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True, env=env, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"{proc.stderr}\n{proc.stdout}")
+
     def test_allocate_unique_tag_avoids_all_program_data_and_key_collisions(self):
         with tempfile.TemporaryDirectory() as tmp:
             program_data = Path(tmp)

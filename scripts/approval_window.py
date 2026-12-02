@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import re
 import sys
-import sqlite3
 import tempfile
 import time
 from uuid import uuid4
@@ -20,7 +19,8 @@ INSTALL_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALL_ROOT / "src"))
 from trisession import cc_switch_engine, ops_engine, policy_bridge  # noqa: E402
 from trisession.admin_auth import (  # noqa: E402
-    call_admin_pipe, get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
+    call_admin_pipe, detach_console, get_current_windows_token_identity, load_coordinator_client,
+    verify_protected_path,
 )
 
 
@@ -62,6 +62,8 @@ def main() -> int:
     propose = commands.add_parser("propose")
     propose.add_argument("draft", type=Path)
     args = parser.parse_args()
+    if args.command == "window" and args.detach_console:
+        detach_console()
     descriptor = load_coordinator_client(args.config_dir)
     if descriptor is None:
         print("缺少受保护的协调器连接描述", file=sys.stderr)
@@ -97,31 +99,26 @@ def main() -> int:
         except OSError:
             print("无法验证 High IL 审批进程及受保护安装", file=sys.stderr)
             return 2
-    if args.detach_console and os.name == "nt":
-        import ctypes
-        ctypes.windll.kernel32.FreeConsole()
     reg_path = args.registration_path
     if (reg_path is None and args.same_desktop_high
             and os.name == "nt" and verify_protected_path(args.config_dir, exact_trust=True)):
         reg_path = args.config_dir / "approval-window.json"
     dep_id = str(descriptor.get("deployment_id") or "")
-    safe_dep = re.sub(r"[^A-Za-z0-9._-]", "_", dep_id or "local")
+    cc_dir = args.cc_switch_dir
+    home_dir = cc_dir.parent if cc_dir is not None else None
     switch_store = None
     if dep_id:
+        safe_dep = re.sub(r"[^A-Za-z0-9._-]", "_", dep_id)
         try:
             with cc_switch_engine.desktop_profile_io():
+                if args.same_desktop_high:
+                    cc_switch_engine.reconcile_incomplete_switches(cc_switch_dir=cc_dir, home_dir=home_dir)
                 switch_store = cc_switch_engine.SwitchQueueStore(
                     Path(tempfile.gettempdir()) / "teamup-workbench" / f"provider-switches-{safe_dep}.json"
                 )
-        except OSError:
-            print("Provider switch requires the standard interactive user token.", file=sys.stderr)
-    cc_dir = getattr(args, "cc_switch_dir", None)
-    if switch_store is not None and args.same_desktop_high:
-        try:
-            cc_switch_engine.reconcile_incomplete_switches(cc_switch_dir=cc_dir, home_dir=cc_dir.parent if cc_dir is not None else None)
-        except (OSError, sqlite3.Error, ValueError, RuntimeError):
-            print("Provider switch recovery requires review; other approvals remain available.", file=sys.stderr)
+        except Exception:
             switch_store = None
+            print("Provider switching is unavailable; other approvals remain available.", file=sys.stderr)
     return run_window(
         call,
         manual_binding=args.same_desktop_high
@@ -133,7 +130,7 @@ def main() -> int:
         auto_hide_when_idle=bool(args.same_desktop_high and not args.no_auto_hide),
         provider_switch_store=switch_store,
         cc_switch_dir=cc_dir,
-        home_dir=cc_dir.parent if cc_dir is not None else None,
+        home_dir=home_dir,
     )
 
 

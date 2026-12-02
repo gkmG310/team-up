@@ -62,11 +62,35 @@ _MAX_QUEUE_ITEMS = 50
 _PROFILE_IO = threading.local()
 
 
+def _profile_token_apis():
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle, dword, boolean = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
+    pointer = ctypes.c_void_p
+    handle_out = ctypes.POINTER(handle)
+    signatures = (
+        (kernel.GetCurrentThread, handle, ()),
+        (kernel.CloseHandle, boolean, (handle,)),
+        (kernel.LocalFree, wintypes.HLOCAL, (wintypes.HLOCAL,)),
+        (adv.OpenThreadToken, boolean, (handle, dword, boolean, handle_out)),
+        (adv.SaferCreateLevel, boolean, (dword, dword, dword, handle_out, pointer)),
+        (adv.SaferComputeTokenFromLevel, boolean, (handle, handle, handle_out, dword, pointer)),
+        (adv.SaferCloseLevel, boolean, (handle,)),
+        (adv.ConvertStringSidToSidW, boolean, (wintypes.LPCWSTR, ctypes.POINTER(pointer))),
+        (adv.GetLengthSid, dword, (pointer,)),
+        (adv.SetTokenInformation, boolean, (handle, ctypes.c_int, pointer, dword)),
+        (adv.ImpersonateLoggedOnUser, boolean, (handle,)),
+        (adv.RevertToSelf, boolean, ()),
+    )
+    for function, result, parameters in signatures:
+        function.restype = result
+        function.argtypes = parameters
+    return adv, kernel
+
+
 def _thread_token(adv, kernel):
     """Return an opened thread token, or None only for ERROR_NO_TOKEN."""
     handle = wintypes.HANDLE()
-    adv.OpenThreadToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, ctypes.POINTER(wintypes.HANDLE))
-    kernel.GetCurrentThread.restype = wintypes.HANDLE
     if adv.OpenThreadToken(kernel.GetCurrentThread(), 0x0008, True, ctypes.byref(handle)):
         return handle
     if ctypes.get_last_error() != 1008:
@@ -76,7 +100,8 @@ def _thread_token(adv, kernel):
 
 def _medium_desktop_identity(token):
     return (token.identity_complete and token.integrity_level == "Medium" and not token.elevated
-            and not token.is_admin and token.ui_access is False and token.session_id is not None and token.session_id > 0)
+            and not token.is_admin and not token.admin_group_enabled
+            and token.ui_access is False and token.session_id is not None and token.session_id > 0)
 
 
 @contextmanager
@@ -85,8 +110,6 @@ def _limited_profile_token(adv, kernel, identity):
     from .admin_auth import _parse_token_handle
 
     level, token = wintypes.HANDLE(), wintypes.HANDLE()
-    adv.SaferCreateLevel.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), ctypes.c_void_p)
-    adv.SaferComputeTokenFromLevel.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, ctypes.c_void_p)
     if not adv.SaferCreateLevel(2, 0x20000, 1, ctypes.byref(level), None):  # USER, NORMALUSER, OPEN
         raise PermissionError("switch_medium_identity_required")
     try:
@@ -114,7 +137,8 @@ def _limited_profile_token(adv, kernel, identity):
                 yield
             finally:
                 if not adv.RevertToSelf():
-                    raise PermissionError("switch_token_revert_failed")
+                    # Never resume the approval UI with an impersonation token still attached.
+                    raise SystemExit("switch_token_revert_failed")
         finally:
             kernel.CloseHandle(token)
     finally:
@@ -124,12 +148,12 @@ def _limited_profile_token(adv, kernel, identity):
 def _set_medium_integrity(adv, kernel, token):
     from .admin_auth import _SID_AND_ATTRIBUTES
     sid = ctypes.c_void_p()
-    adv.ConvertStringSidToSidW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p))
     if not adv.ConvertStringSidToSidW("S-1-16-8192", ctypes.byref(sid)):
         raise PermissionError("switch_medium_identity_required")
     try:
         label = _SID_AND_ATTRIBUTES(sid, 0x20)
-        if not adv.SetTokenInformation(token, 25, ctypes.byref(label), ctypes.sizeof(label) + adv.GetLengthSid(sid)):
+        length = adv.GetLengthSid(sid)
+        if not length or not adv.SetTokenInformation(token, 25, ctypes.byref(label), ctypes.sizeof(label) + length):
             raise PermissionError("switch_medium_identity_required")
     finally:
         kernel.LocalFree(sid)
@@ -142,7 +166,7 @@ def desktop_profile_io():
         yield
         return
     from .admin_auth import get_current_windows_token_identity
-    adv, kernel = ctypes.WinDLL("advapi32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
+    adv, kernel = _profile_token_apis()
     existing = _thread_token(adv, kernel)
     if existing is not None:
         kernel.CloseHandle(existing)
