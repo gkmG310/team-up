@@ -32,11 +32,13 @@ WINDOW_DIR = Path(__file__).resolve().parent
 sys.path[:0] = [str(WINDOW_DIR.parent / "src"), str(WINDOW_DIR), str(WINDOW_DIR.parent / "scripts")]
 
 from trisession import (
+    cc_switch_engine,
     chat_events,
     lead_router,
     ops_engine,
     policy_bridge,
     project_store,
+    quota_collector,
     readable_diff,
     review_runner,
     usage_telemetry,
@@ -68,6 +70,10 @@ DRAFT_CHAT_PATH = "/api/drafts/chat"
 DIFF_PATH = "/api/diff"
 PROJECTS_PATH = "/api/projects"
 TASK_MESSAGES_RE = re.compile(r"^/api/tasks/([^/]+)/messages$")
+TASK_MANAGE_RE = re.compile(r"^/api/tasks/([^/]+)/manage$")
+QUOTAS_PATH = "/api/quotas"
+PROVIDERS_PATH = "/api/providers"
+PROVIDERS_SWITCH_PATH = "/api/providers/switch"
 LEAD_PLAN_PATH = "/api/lead/plan"
 LEAD_DISCUSS_PATH = "/api/lead/discuss"
 LEAD_BAKEOFF_SUMMARY_PATH = "/api/lead/bakeoff-summary"
@@ -531,6 +537,8 @@ def make_handler(
     registration_provider=None,
     review_runner_fn=None,
     ops_provider=None,
+    cc_switch_dir: Path | None = None,
+    provider_switch_store: cc_switch_engine.SwitchQueueStore | None = None,
     sse_heartbeat_sec: float = 5.0,
     stop_event: threading.Event | None = None,
 ):
@@ -550,6 +558,15 @@ def make_handler(
         "tmpdir": None,
         "ready": False,
     }
+    if provider_switch_store is not None:
+        switch_queue = provider_switch_store
+    elif db_state["path"] is not None:
+        switch_queue = cc_switch_engine.SwitchQueueStore(db_state["path"].parent / "provider-switches.json")
+    else:
+        safe_dep = re.sub(r"[^A-Za-z0-9._-]", "_", str(deployment_id or os.getpid()).strip() or "local")
+        switch_queue = cc_switch_engine.SwitchQueueStore(
+            Path(tempfile.gettempdir()) / "teamup-workbench" / f"provider-switches-{safe_dep}.json"
+        )
     telemetry_lock = threading.Lock()
     reconcile_lock = threading.Lock()
     telemetry_state: dict[str, Any] = {
@@ -1488,7 +1505,8 @@ def make_handler(
                 return
             with db_lock, closing(self._open_db()) as conn:
                 projects = project_store.list_projects(conn, include_archived=include_archived)
-            self._draft_json(200, {"ok": True, "projects": projects})
+                task_states = project_store.list_workbench_task_states(conn)
+            self._draft_json(200, {"ok": True, "projects": projects, "taskStates": task_states})
 
         def _projects_post(self) -> None:
             data = self._read_json_post()
@@ -1617,11 +1635,23 @@ def make_handler(
                 "deliveredToHosts": False,
             })
 
-        def _live_quotas(self, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+        def _cc_snapshot(self) -> dict[str, Any]:
+            if cc_switch_dir is not None:
+                return cc_switch_engine.read_cc_switch_snapshot(cc_switch_dir)
+            return {"schema": "teamup.cc_switch_snapshot.v1", "dbAvailable": False, "quotas": {}, "providersByRole": {}}
+
+        def _live_quotas(self, snapshot: dict[str, Any] | None, *, cc_snap: dict[str, Any] | None = None) -> dict[str, Any]:
             if callable(quotas_provider):
                 provided = quotas_provider()
                 if isinstance(provided, dict):
-                    return provided
+                    inner = provided["quotas"] if ("quotas" in provided and isinstance(provided["quotas"], dict)) else provided
+                    if inner:
+                        return inner
+            if cc_switch_dir is not None:
+                snap_obj = cc_snap if isinstance(cc_snap, dict) else self._cc_snapshot()
+                cc_quotas = snap_obj.get("quotas") or {}
+                if cc_quotas:
+                    return cc_quotas
             if isinstance(snapshot, dict):
                 stardust = snapshot.get("stardust")
                 if isinstance(stardust, dict) and isinstance(stardust.get("quota"), dict):
@@ -1629,6 +1659,182 @@ def make_handler(
                 if isinstance(snapshot.get("quota"), dict):
                     return snapshot["quota"]
             return {}
+
+        def _quotas_get(self) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            snapshot, _, _ = self._snapshot()
+            cc_snap = self._cc_snapshot()
+            quotas = self._live_quotas(snapshot, cc_snap=cc_snap)
+            merged = dict(cc_snap.get("quotas") or {})
+            for role, entry in quotas.items():
+                if isinstance(entry, dict):
+                    merged[role] = {**(merged.get(role) or {}), **entry}
+            self._draft_json(200, {
+                "ok": True,
+                "quotas": merged,
+                "dbAvailable": bool(cc_snap.get("dbAvailable")),
+                "source": (
+                    "cc_switch_sqlite" if cc_snap.get("dbAvailable")
+                    else ("custom_provider" if callable(quotas_provider) else ("protected_snapshot" if merged else "unavailable"))
+                ),
+            })
+
+        def _providers_get(self) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            cc_snap = self._cc_snapshot()
+            pending = [{k: v for k, v in it.items() if k != "backupDir"} for it in switch_queue.list_items(status="pending_approval")]
+            recent = [{k: v for k, v in it.items() if k != "backupDir"} for it in switch_queue.list_items()[-10:]]
+            self._draft_json(200, {
+                "ok": True,
+                "dbAvailable": bool(cc_snap.get("dbAvailable")),
+                "roles": cc_snap.get("providersByRole") or {},
+                "pendingSwitches": pending,
+                "recentSwitches": recent,
+                "requiresHighIl": True,
+            })
+
+        def _providers_switch_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            allowed = {"role", "providerId", "provider_id", "reason", "requestedBy", "requested_by"}
+            if not set(data) <= allowed:
+                self._draft_error(400, "bad_provider_switch_request")
+                return
+            raw_role = data.get("role")
+            raw_pid = data.get("providerId", data.get("provider_id", ""))
+            raw_reason = data.get("reason", "")
+            raw_req_by = data.get("requestedBy", data.get("requested_by", "workbench"))
+            if (not isinstance(raw_role, str) or not isinstance(raw_pid, str)
+                    or not isinstance(raw_reason, str) or not isinstance(raw_req_by, str)):
+                self._draft_error(400, "bad_provider_switch_request")
+                return
+            role = raw_role.strip().lower()
+            provider_id = raw_pid.strip()
+            reason = raw_reason
+            requested_by = raw_req_by or "workbench"
+            if role not in ops_engine.ALL_HOSTS or not cc_switch_engine._SAFE_ID_RE.fullmatch(provider_id):
+                self._draft_error(400, "invalid_provider_switch_target")
+                return
+            cc_snap = self._cc_snapshot()
+            role_provs = (cc_snap.get("providersByRole") or {}).get(role) or []
+            matched = next((p for p in role_provs if p.get("id") == provider_id), None)
+            if matched is None:
+                self._draft_error(404, "provider_not_found")
+                return
+            home_dir = cc_switch_dir.parent if cc_switch_dir is not None else Path.home()
+            try:
+                targets = cc_switch_engine.target_files_for_app_type(matched["appType"], home_dir)
+                queued = switch_queue.enqueue(
+                    role=role,
+                    app_type=matched["appType"],
+                    provider_id=provider_id,
+                    provider_name=matched["name"],
+                    target_files=[str(p) for p in targets],
+                    requested_by=requested_by,
+                    reason=reason,
+                )
+            except (ValueError, PermissionError) as exc:
+                self._draft_error(400, str(exc) or "bad_provider_switch_request")
+                return
+            self._draft_json(202, {
+                "ok": True,
+                "status": "pending_approval",
+                "applied": False,
+                "requiresHighIl": True,
+                "request": queued,
+                "hint": policy_bridge.MANUAL_SWITCH_HINT,
+            })
+
+        def _task_manage_post(self, raw_task_ref: str) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            allowed = {"action", "targetProjectId", "target_project_id", "projectId", "project_id", "title"}
+            if not set(data) <= allowed or "action" not in data:
+                self._draft_error(400, "bad_task_manage_request")
+                return
+            action = str(data.get("action") or "").strip().lower()
+            if action not in ("move", "archive", "unarchive", "delete"):
+                self._draft_error(400, "invalid_task_manage_action")
+                return
+            try:
+                task_ref = _safe_task_ref_segment(raw_task_ref)
+                is_live_ref = task_ref.lower().startswith("live:")
+                raw_base_id = _safe_task_ref_segment(task_ref[5:]) if is_live_ref else task_ref
+            except ValueError as exc:
+                self._draft_error(400, str(exc) or "invalid_task_id")
+                return
+
+            if action in ("delete", "archive"):
+                snapshot, online, _ = self._snapshot()
+                if is_live_ref and (not online or not isinstance(snapshot, dict)):
+                    self._draft_error(409, "live_task_status_unverified")
+                    return
+                if online and isinstance(snapshot, dict):
+                    snap_task = snapshot.get("task") if isinstance(snapshot.get("task"), dict) else {}
+                    snap_tid = str(snap_task.get("id") or "")
+                    canon_snap = _canonical_task_ref(snap_tid) if snap_tid else ""
+                    canon_req = _canonical_task_ref(raw_base_id)
+                    matches_live = bool(snap_tid and (raw_base_id == snap_tid or (canon_snap and canon_req == canon_snap)))
+                    if matches_live:
+                        stage_obj = snap_task.get("stage") if isinstance(snap_task.get("stage"), dict) else {}
+                        stage_label = str(stage_obj.get("label") or "").strip()
+                        lifecycle = str(snap_task.get("lifecycle") or snap_task.get("state") or snap_task.get("status") or "").lower()
+                        stardust = snapshot.get("stardust") if isinstance(snapshot.get("stardust"), dict) else {}
+                        q_counts = snapshot.get("queueCounts") if isinstance(snapshot.get("queueCounts"), dict) else (
+                            stardust.get("queueCounts") if isinstance(stardust.get("queueCounts"), dict) else {}
+                        )
+                        raw_pend = q_counts.get("pendingCount", q_counts.get("pending", 0))
+                        pending_cnt = int(raw_pend) if isinstance(raw_pend, int) else 0
+                        waiting = stardust.get("notification") == "pending_approval"
+                        is_terminal = (
+                            lifecycle in ("committed", "accepted", "completed", "done", "closed", "cancelled", "rejected", "expired", "failed")
+                            or stage_label in ("已验收", "已取消")
+                        )
+                        if not is_terminal or pending_cnt > 0 or waiting:
+                            err_code = "active_live_task_cannot_delete" if action == "delete" else "active_live_task_cannot_archive"
+                            self._draft_error(409, err_code)
+                            return
+
+            manage_id = raw_base_id if is_live_ref else task_ref
+            title = str(data.get("title") or "")
+            proj_arg = data.get("projectId", data.get("project_id"))
+            target_proj = data.get("targetProjectId", data.get("target_project_id"))
+            try:
+                with db_lock, closing(self._open_db()) as conn:
+                    if action == "move":
+                        if not isinstance(target_proj, str) or not target_proj.strip():
+                            raise ValueError("invalid_project_id")
+                        state_rec = project_store.move_task_to_project(
+                            conn, manage_id, target_proj.strip(), title=title,
+                        )
+                    elif action in ("archive", "unarchive"):
+                        state_rec = project_store.set_task_archived(
+                            conn, manage_id, action == "archive",
+                            project_id=proj_arg.strip() if isinstance(proj_arg, str) and proj_arg.strip() else None,
+                            title=title,
+                        )
+                    else:
+                        state_rec = project_store.delete_workbench_task(
+                            conn, manage_id,
+                            project_id=proj_arg.strip() if isinstance(proj_arg, str) and proj_arg.strip() else None,
+                        )
+            except ValueError as exc:
+                code = str(exc) or "bad_task_manage_request"
+                self._draft_error(404 if code == "unknown_project" else 400, code)
+                return
+
+            self._draft_json(200, {
+                "ok": True,
+                "action": action,
+                "taskId": manage_id,
+                "state": state_rec,
+            })
 
         def _lead_plan_post(self) -> None:
             data = self._read_json_post()
@@ -1762,8 +1968,39 @@ def make_handler(
                 or project_store.DEFAULT_PROJECT_ID
             )
             if project_id is not None and project_id != trusted_project_id:
-                self._draft_error(409, "project_id_mismatch")
-                return None
+                moved_ok = False
+                try:
+                    with db_lock, closing(self._open_db()) as conn:
+                        st_row = conn.execute(
+                            """
+                            SELECT w.project_id
+                            FROM workbench_task_state w
+                            JOIN projects p ON p.project_id = w.project_id
+                            WHERE w.task_id IN (?, ?) AND w.deleted = 0 AND p.archived = 0
+                            LIMIT 1
+                            """,
+                            (live_task_id, f"live:{live_task_id}"),
+                        ).fetchone()
+                        if st_row is not None and str(st_row[0]) == project_id:
+                            moved_ok = True
+                        else:
+                            tp_row = conn.execute(
+                                """
+                                SELECT tp.project_id
+                                FROM task_projects tp
+                                JOIN projects p ON p.project_id = tp.project_id
+                                WHERE tp.task_id = ? AND p.archived = 0
+                                """,
+                                (live_task_id,),
+                            ).fetchone()
+                            if tp_row is not None and str(tp_row[0]) == project_id:
+                                moved_ok = True
+                except Exception:
+                    moved_ok = False
+                if not moved_ok:
+                    self._draft_error(409, "project_id_mismatch")
+                    return None
+                trusted_project_id = project_id
             return snapshot, live_task_id, trusted_project_id
 
         def _lead_discuss_post(self) -> None:
@@ -2588,9 +2825,21 @@ def make_handler(
                 "quotaTelemetry": {
                     "wired": bool(quotas),
                     "source": (
-                        "custom_provider" if callable(quotas_provider)
-                        else ("protected_snapshot" if quotas else "unavailable")
+                        "cc_switch_sqlite" if (
+                            callable(quotas_provider)
+                            and isinstance(quotas, dict)
+                            and any(isinstance(v, dict) and v.get("source") == "cc_switch_sqlite" for v in quotas.values())
+                        ) else (
+                            "custom_provider" if callable(quotas_provider)
+                            else ("protected_snapshot" if quotas else "unavailable")
+                        )
                     ),
+                },
+                "providerSwitch": {
+                    "wired": True,
+                    "requiresHighIl": True,
+                    "pendingCount": len(switch_queue.list_items(status="pending_approval")),
+                    "source": "cc_switch_high_il_queue",
                 },
                 "notifySinks": {
                     "wiredToProduction": False,
@@ -2890,13 +3139,21 @@ def make_handler(
                 source_info = snapshot.get("source")
                 if isinstance(source_info, dict) and isinstance(source_info.get("snapshotId"), str):
                     ledger_id = source_info["snapshotId"]
+            services_verified = False
+            hosts_verified = False
+            locks_verified = False
+            cli_health: dict[str, Any] = {}
+            service_states: dict[str, str] = {}
             if callable(ops_provider):
                 provided = ops_provider()
                 if isinstance(provided, dict):
                     from_ops_provider = True
-                    if isinstance(provided.get("deployment_id"), str):
+                    services_verified = bool(provided.get("services_verified", True))
+                    hosts_verified = bool(provided.get("hosts_verified", True))
+                    locks_verified = bool(provided.get("locks_verified", True))
+                    if isinstance(provided.get("deployment_id"), str) and provided.get("deployment_id"):
                         dep_id = provided["deployment_id"]
-                    if isinstance(provided.get("ledger_id"), str):
+                    if isinstance(provided.get("ledger_id"), str) and provided.get("ledger_id"):
                         ledger_id = provided["ledger_id"]
                     if "services_ok" in provided:
                         services_ok = bool(provided["services_ok"])
@@ -2904,16 +3161,29 @@ def make_handler(
                         host_configs = provided["host_configs"]
                     if isinstance(provided.get("lock_holders"), list):
                         lock_holders = provided["lock_holders"]
+                    if isinstance(provided.get("services"), dict):
+                        service_states = {str(k): str(v) for k, v in provided["services"].items()}
+                    if isinstance(provided.get("cli_health"), dict):
+                        cli_health = provided["cli_health"]
             self_check = ops_engine.host_self_check(host_configs)
             capabilities = self._runtime_capabilities(snapshot)
             if from_ops_provider:
-                svc_probe_status = "verified" if services_ok else "degraded"
+                coord_st = service_states.get("TeamUpCoordinator")
+                signer_st = service_states.get("TeamUpSigner")
+                svc_default = "verified" if services_ok else "degraded"
+                coord_probe = "verified" if coord_st == "Running" else ("degraded" if coord_st else (svc_default if services_verified else "unverified"))
+                signer_probe = "verified" if signer_st == "Running" else ("degraded" if signer_st else (svc_default if services_verified else "unverified"))
                 probes = {
                     "snapshotPipe": {"status": "verified" if (online and snapshot is not None) else "offline", "measured": True, "label": "只读快照通道"},
-                    "coordinatorService": {"status": svc_probe_status, "measured": True, "label": "TeamUpCoordinator 服务"},
-                    "signerService": {"status": svc_probe_status, "measured": True, "label": "TeamUpSigner 服务"},
-                    "hosts": {"status": "verified" if self_check["summary"]["all_ready"] else "needs_attention", "measured": True, "label": "六端宿主自检"},
-                    "residualWriteLocks": {"status": "locked" if lock_holders else "clear", "measured": True, "label": "残留写锁/句柄"},
+                    "coordinatorService": {"status": coord_probe, "measured": services_verified, "label": "TeamUpCoordinator 服务", **({"note": coord_st} if coord_st else {})},
+                    "signerService": {"status": signer_probe, "measured": services_verified, "label": "TeamUpSigner 服务", **({"note": signer_st} if signer_st else {})},
+                    "hosts": {"status": "verified" if self_check["summary"]["all_ready"] else "needs_attention", "measured": hosts_verified, "label": "六端宿主自检"},
+                    "residualWriteLocks": {
+                        "status": ("locked" if lock_holders else "clear") if locks_verified else "unverified",
+                        "measured": locks_verified,
+                        "label": "残留写锁/句柄",
+                        **({} if locks_verified else {"note": "Medium IL 看板未执行内核句柄自检，高危操作由 High IL 封存核验"}),
+                    },
                 }
             else:
                 probes = {
@@ -2954,11 +3224,12 @@ def make_handler(
                 services_ok=services_ok,
                 host_summary=self_check,
                 lock_holders=lock_holders,
-                services_verified=from_ops_provider,
-                locks_verified=from_ops_provider,
+                services_verified=services_verified,
+                hosts_verified=hosts_verified,
+                locks_verified=locks_verified,
                 probes=probes,
             )
-            card = {**card, "capabilities": capabilities}
+            card = {**card, "capabilities": capabilities, **({"cliHealth": cli_health} if cli_health else {})}
             self._draft_json(200, {
                 "ok": True,
                 "statusCard": card,
@@ -2978,6 +3249,12 @@ def make_handler(
                 return
             if match := TASK_MESSAGES_RE.fullmatch(path):
                 self._task_messages_post(match.group(1))
+                return
+            if match := TASK_MANAGE_RE.fullmatch(path):
+                self._task_manage_post(match.group(1))
+                return
+            if path == PROVIDERS_SWITCH_PATH:
+                self._providers_switch_post()
                 return
             if path == LEAD_PLAN_PATH:
                 self._lead_plan_post()
@@ -3226,6 +3503,12 @@ def make_handler(
             if path == OPS_STATUS_PATH and shared and draft_call is not None:
                 self._ops_status_get()
                 return
+            if path == QUOTAS_PATH and shared and draft_call is not None:
+                self._quotas_get()
+                return
+            if path == PROVIDERS_PATH and shared and draft_call is not None:
+                self._providers_get()
+                return
             if path == TELEMETRY_SUMMARY_PATH and shared and draft_call is not None:
                 self._telemetry_summary_get(query)
                 return
@@ -3397,6 +3680,45 @@ def main(argv: list[str] | None = None) -> int:
         safe_dep = re.sub(r"[^A-Za-z0-9._-]", "_", dep_id or "local")
         wb_db = Path(tempfile.gettempdir()) / "teamup-workbench" / f"{safe_dep}.sqlite3"
     stop = threading.Event()
+    safe_dep = re.sub(r"[^A-Za-z0-9._-]", "_", dep_id or "local")
+    cache_lock = threading.Lock()
+    ops_cache: dict[str, Any] = {"ts": 0.0, "val": None}
+    quota_cache: dict[str, Any] = {"ts": 0.0, "val": None}
+
+    def _default_ops_provider() -> dict[str, Any] | None:
+        if not shared:
+            return None
+        with cache_lock:
+            now_m = time.monotonic()
+            if ops_cache["val"] is not None and (now_m - ops_cache["ts"]) < 5.0:
+                return ops_cache["val"]
+        res = ops_engine.probe_local_ops_state(args.shared_config_dir, deployment_id=dep_id)
+        with cache_lock:
+            ops_cache["val"] = res
+            ops_cache["ts"] = time.monotonic()
+        return res
+
+    def _default_quotas_provider() -> dict[str, Any]:
+        with cache_lock:
+            now_m = time.monotonic()
+            if quota_cache["val"] is not None and (now_m - quota_cache["ts"]) < 5.0:
+                return quota_cache["val"]
+        local_q = quota_collector.collect_quotas(config_dir=args.shared_config_dir)
+        cc_snap = cc_switch_engine.read_cc_switch_snapshot(
+            cc_switch_engine.default_cc_switch_dir(),
+            local_quotas=local_q,
+        )
+        res = cc_snap.get("quotas") or {}
+        with cache_lock:
+            quota_cache["val"] = res
+            quota_cache["ts"] = time.monotonic()
+        return res
+
+    switch_store = (
+        cc_switch_engine.SwitchQueueStore(Path(tempfile.gettempdir()) / "teamup-workbench" / f"provider-switches-{safe_dep}.json")
+        if shared and draft_call is not None
+        else None
+    )
     handler = make_handler(
         state,
         args.demo,
@@ -3406,6 +3728,10 @@ def main(argv: list[str] | None = None) -> int:
         shared_config_dir=args.shared_config_dir,
         workbench_db_path=wb_db,
         enable_local_lead_cli=bool(args.enable_pinned_lead_cli),
+        ops_provider=_default_ops_provider if (shared and draft_call is not None) else None,
+        quotas_provider=_default_quotas_provider if (shared and draft_call is not None) else None,
+        cc_switch_dir=cc_switch_engine.default_cc_switch_dir() if (shared and draft_call is not None) else None,
+        provider_switch_store=switch_store,
         stop_event=stop,
     )
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)

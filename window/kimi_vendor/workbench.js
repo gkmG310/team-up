@@ -273,6 +273,12 @@
   const archivedLiveTasks = new Map();
   let seenLiveApprovalSig = "";
   let liveQuotasOverride = null;
+  let liveProvidersByRole = null;
+  let pendingProviderSwitches = [];
+  let ccSwitchAvailable = false;
+  let quotaSourceLabel = "";
+  const serverTaskStates = new Map();
+  let taskContextMenuEl = null;
   let latestOpsCard = null;
   let latestAnalyticsSummary = null;
   let analyticsRequestSeq = 0;
@@ -811,31 +817,54 @@
       .replace("Kimi 只读窗联合调", "页面交互与协作推进");
     const liveId = snapshot.task.id;
     const liveKey = "live:" + liveId;
-    let liveTask = mainProj.tasks.find((t) => t.kind === "live" && t.liveTaskId === liveId);
-    if (!liveTask) {
-      const archived = archivedLiveTasks.get(liveKey);
-      const prevLives = mainProj.tasks.filter((t) => t.kind === "live" && t.liveTaskId !== liveId);
-      const wasViewingLive = activeTaskId === "live-task" || prevLives.some((t) => t.id === activeTaskId);
-      for (const prev of prevLives) {
-        archivedLiveTasks.set(prev.id, prev);
+    const savedState = serverTaskStates.get(liveId) || serverTaskStates.get(liveKey) || null;
+    const isTerminalLabel = ["已验收", "已取消"].includes(snapshot.task?.stage?.label || "");
+    const nextLiveStatus = waitingApproval ? "approval" : (isTerminalLabel ? "done" : "executing");
+    const desiredProjId = (savedState?.project_id && projects.some((p) => p.id === savedState.project_id))
+      ? savedState.project_id
+      : mainProj.id;
+    const destProj = projects.find((p) => p.id === desiredProjId) || mainProj;
+    let liveTask = null;
+    let liveOwnerProj = null;
+    for (const p of projects) {
+      const hit = p.tasks.find((t) => t.kind === "live" && t.liveTaskId === liveId);
+      if (hit) {
+        liveTask = hit;
+        liveOwnerProj = p;
+        break;
       }
-      if (prevLives.length) {
-        mainProj.tasks = mainProj.tasks.filter((t) => !(t.kind === "live" && t.liveTaskId !== liveId));
+    }
+    if (!liveTask) {
+      if (savedState?.deleted && isTerminalLabel) return;
+      const archived = archivedLiveTasks.get(liveKey);
+      const wasViewingLive = activeTaskId === "live-task"
+        || projects.some((p) => p.tasks.some((t) => t.kind === "live" && t.liveTaskId !== liveId && t.id === activeTaskId));
+      for (const p of projects) {
+        const prevLives = p.tasks.filter((t) => t.kind === "live" && t.liveTaskId !== liveId);
+        for (const prev of prevLives) {
+          archivedLiveTasks.set(prev.id, prev);
+        }
+        if (prevLives.length) {
+          p.tasks = p.tasks.filter((t) => !(t.kind === "live" && t.liveTaskId !== liveId));
+        }
       }
       if (archived) {
         archivedLiveTasks.delete(liveKey);
         liveTask = archived;
+        liveTask.projectId = destProj.id;
         liveTask.title = cleanedTitle;
-        liveTask.status = waitingApproval ? "approval" : "executing";
+        liveTask.status = nextLiveStatus;
+        liveTask.archived = Boolean(savedState?.archived ?? liveTask.archived);
       } else {
         liveTask = {
           id: liveKey,
-          projectId: mainProj.id,
+          projectId: destProj.id,
           kind: "live",
           taskRef: liveId,
           liveTaskId: liveId,
           title: cleanedTitle,
-          status: waitingApproval ? "approval" : "executing",
+          status: nextLiveStatus,
+          archived: Boolean(savedState?.archived),
           statusNote: "",
           events: [],
           draftTurns: [],
@@ -847,14 +876,14 @@
           cards: {},
         };
       }
-      mainProj.tasks.unshift(liveTask);
+      destProj.tasks.unshift(liveTask);
       seenLiveEventSigs.clear();
       seenLiveApprovalSig = "";
       reviewRequestSeq += 1;
       if (reviewRunBtn) reviewRunBtn.disabled = false;
       const activeExistsAnywhere = projects.some((p) => p.tasks.some((t) => t.id === activeTaskId));
       if (wasViewingLive || !activeExistsAnywhere) {
-        activeProjectId = mainProj.id;
+        activeProjectId = destProj.id;
         activeTaskId = liveTask.id;
       }
       if (reviewStatus) reviewStatus.textContent = "";
@@ -862,7 +891,13 @@
       renderReviewResults();
     } else {
       liveTask.title = cleanedTitle;
-      liveTask.status = waitingApproval ? "approval" : "executing";
+      liveTask.status = nextLiveStatus;
+      if (savedState?.project_id && liveOwnerProj && savedState.project_id !== liveOwnerProj.id && destProj !== liveOwnerProj) {
+        liveOwnerProj.tasks = liveOwnerProj.tasks.filter((t) => t !== liveTask);
+        liveTask.projectId = destProj.id;
+        destProj.tasks.unshift(liveTask);
+        if (activeTaskId === liveTask.id) activeProjectId = destProj.id;
+      }
     }
 
     const stardust = !isSnapshotStale() ? snapshot.stardust : null;
@@ -937,6 +972,227 @@
     }
   }
 
+  function isProtectedActiveLiveTask(task) {
+    if (!task || task.kind !== "live") return false;
+    return !["done", "committed", "accepted", "completed", "cancelled", "rejected", "expired", "failed"].includes(task.status);
+  }
+
+  function closeTaskContextMenu() {
+    if (taskContextMenuEl) {
+      taskContextMenuEl.remove();
+      taskContextMenuEl = null;
+    }
+  }
+
+  function persistLocalTaskStates() {
+    try {
+      const obj = Object.fromEntries(serverTaskStates.entries());
+      window.localStorage?.setItem("teamup_v4_task_states", JSON.stringify(obj));
+    } catch (_) {}
+  }
+
+  let taskManageSeq = 0;
+
+  function loadLocalTaskStates() {
+    try {
+      const raw = window.localStorage?.getItem("teamup_v4_task_states");
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && typeof v === "object") serverTaskStates.set(k, v);
+        }
+      }
+    } catch (_) {}
+  }
+  loadLocalTaskStates();
+
+  async function manageTaskSession(proj, task, action, targetProjectId) {
+    if (!proj || !task) return;
+    if ((action === "delete" || action === "archive") && isProtectedActiveLiveTask(task)) {
+      showToast(action === "delete" ? "运行中的当前主任务不能删除" : "运行中的当前主任务不能归档", "warn");
+      return;
+    }
+    const manageSeq = ++taskManageSeq;
+    const manageRef = resolveTaskRef(task) || task.id;
+    const res = await apiJson(`/api/tasks/${encodeURIComponent(manageRef)}/manage`, {
+      method: "POST",
+      body: {
+        action,
+        targetProjectId: targetProjectId || undefined,
+        projectId: task.projectId || proj.id,
+        title: task.title || "",
+      },
+    });
+    if (!res.unavailable && !res.ok) {
+      const code = res.data?.code || "";
+      if (code === "active_live_task_cannot_delete") {
+        showToast("运行中的当前主任务不能删除", "warn");
+        return;
+      }
+      if (code === "active_live_task_cannot_archive") {
+        showToast("运行中的当前主任务不能归档", "warn");
+        return;
+      }
+      showToast("操作未生效，请稍后重试", "warn");
+      return;
+    }
+    if (manageSeq !== taskManageSeq && !res.ok && !res.unavailable) return;
+
+    if (action === "move" && targetProjectId) {
+      const destProj = projects.find((p) => p.id === targetProjectId);
+      if (!destProj || destProj === proj) return;
+      proj.tasks = proj.tasks.filter((t) => t !== task);
+      task.projectId = destProj.id;
+      task.archived = false;
+      destProj.collapsed = false;
+      destProj.tasks.unshift(task);
+      const nextSt = { task_id: manageRef, project_id: destProj.id, archived: false, deleted: false, title: task.title || "" };
+      serverTaskStates.set(manageRef, nextSt);
+      if (manageRef !== task.id) serverTaskStates.delete(task.id);
+      persistLocalTaskStates();
+      selectTask(destProj.id, task.id);
+      showToast(`已移动至「${destProj.name}」`, "ok");
+      return;
+    }
+
+    if (action === "archive" || action === "unarchive") {
+      const nextArchived = action === "archive";
+      task.archived = nextArchived;
+      if (nextArchived) proj.showArchived = true;
+      const prevSt = serverTaskStates.get(manageRef) || serverTaskStates.get(task.id) || {};
+      serverTaskStates.set(manageRef, {
+        ...prevSt,
+        task_id: manageRef,
+        project_id: task.projectId || proj.id,
+        archived: nextArchived,
+        deleted: false,
+        title: task.title || "",
+      });
+      if (manageRef !== task.id) serverTaskStates.delete(task.id);
+      persistLocalTaskStates();
+      renderSidebarTree();
+      if (activeView === "task") renderActiveWorkspace();
+      showToast(nextArchived ? "已归档会话" : "已恢复会话", "ok");
+      return;
+    }
+
+    if (action === "delete") {
+      proj.tasks = proj.tasks.filter((t) => t !== task);
+      archivedLiveTasks.delete(task.id);
+      serverTaskStates.set(manageRef, { task_id: manageRef, project_id: proj.id, archived: false, deleted: true, title: "" });
+      if (manageRef !== task.id) serverTaskStates.delete(task.id);
+      persistLocalTaskStates();
+      if (activeTaskId === task.id) {
+        const nextTask = proj.tasks.find((t) => !t.archived);
+        if (nextTask) {
+          selectTask(proj.id, nextTask.id);
+        } else {
+          createTaskInProject(proj.id);
+        }
+      } else {
+        renderSidebarTree();
+      }
+      showToast("已删除会话", "ok");
+    }
+  }
+
+  function openTaskContextMenu(proj, task, clientX, clientY) {
+    closeTaskContextMenu();
+    const menu = node("div", "", "task-context-menu");
+    menu.id = "task-context-menu";
+    menu.setAttribute("role", "menu");
+    const protectedActive = isProtectedActiveLiveTask(task);
+
+    const archBtn = node("button", task.archived ? "取消归档" : "归档会话", "task-ctx-item");
+    archBtn.type = "button";
+    archBtn.disabled = protectedActive && !task.archived;
+    if (archBtn.disabled) archBtn.title = "运行中主任务不可归档";
+    archBtn.addEventListener("click", () => {
+      closeTaskContextMenu();
+      void manageTaskSession(proj, task, task.archived ? "unarchive" : "archive");
+    });
+    menu.append(archBtn);
+
+    const otherProjects = projects.filter((p) => p.id !== proj.id);
+    if (otherProjects.length) {
+      menu.append(node("div", "移动到项目", "task-ctx-section"));
+      for (const dest of otherProjects) {
+        const moveBtn = node("button", dest.name || dest.id, "task-ctx-item");
+        moveBtn.type = "button";
+        moveBtn.addEventListener("click", () => {
+          closeTaskContextMenu();
+          void manageTaskSession(proj, task, "move", dest.id);
+        });
+        menu.append(moveBtn);
+      }
+    }
+
+    menu.append(node("div", "", "task-ctx-section"));
+    const delBtn = node("button", "删除会话", "task-ctx-item is-danger");
+    delBtn.type = "button";
+    delBtn.disabled = protectedActive;
+    if (delBtn.disabled) delBtn.title = "运行中主任务不可删除";
+    delBtn.addEventListener("click", () => {
+      closeTaskContextMenu();
+      void manageTaskSession(proj, task, "delete");
+    });
+    menu.append(delBtn);
+
+    const hostRoot = document.querySelector(".workbench-v3") || document.body;
+    hostRoot.append(menu);
+    const maxW = typeof window.innerWidth === "number" ? window.innerWidth : 1280;
+    const maxH = typeof window.innerHeight === "number" ? window.innerHeight : 800;
+    const estH = Math.min(360, menu.offsetHeight || (menu.children.length * 32 + 24) || 240);
+    const x = Math.max(8, Math.min(Number(clientX) || 24, maxW - 210));
+    const y = Math.max(8, Math.min(Number(clientY) || 24, maxH - estH - 8));
+    menu.style.left = x + "px";
+    menu.style.top = y + "px";
+    taskContextMenuEl = menu;
+  }
+
+  document.addEventListener("pointerdown", (ev) => {
+    if (taskContextMenuEl && !taskContextMenuEl.contains(ev.target)) {
+      closeTaskContextMenu();
+    }
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeTaskContextMenu();
+  });
+  window.addEventListener("resize", closeTaskContextMenu);
+
+  function buildTaskNavRow(proj, task) {
+    const row = node("div", "", "task-nav-row");
+    const item = node(
+      "button",
+      "",
+      "task-nav-item"
+        + (activeView === "task" && task.id === activeTaskId ? " is-active" : "")
+        + (task.archived ? " is-archived" : ""),
+    );
+    item.type = "button";
+    item.dataset.taskId = task.id;
+    const dot = node("span", "", "task-nav-dot" + (task.status === "approval" ? " is-approval" : task.status === "executing" || task.status === "queued" ? " is-executing" : task.status === "done" ? " is-done" : ""));
+    item.append(dot, node("span", task.title || "新任务", "task-nav-label"));
+    item.addEventListener("click", () => selectTask(proj.id, task.id));
+    item.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      openTaskContextMenu(proj, task, ev.clientX, ev.clientY);
+    });
+
+    const moreBtn = node("button", "⋯", "task-nav-more");
+    moreBtn.type = "button";
+    moreBtn.title = "会话操作（归档/移动/删除）";
+    moreBtn.setAttribute("aria-label", "会话操作");
+    moreBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const rect = moreBtn.getBoundingClientRect ? moreBtn.getBoundingClientRect() : { right: 180, bottom: 120 };
+      openTaskContextMenu(proj, task, rect.right, rect.bottom);
+    });
+    row.append(item, moreBtn);
+    return row;
+  }
+
   function renderSidebarTree() {
     if (!projectTree) return;
     const nodes = [];
@@ -949,11 +1205,12 @@
         proj.collapsed = !proj.collapsed;
         if (!proj.collapsed && proj.id !== activeProjectId) {
           activeProjectId = proj.id;
-          if (!proj.tasks.length) {
+          const visible = proj.tasks.filter((t) => !t.archived);
+          if (!visible.length && !proj.tasks.length) {
             createTaskInProject(proj.id);
             return;
           }
-          selectTask(proj.id, proj.tasks[0].id);
+          selectTask(proj.id, (visible[0] || proj.tasks[0]).id);
           return;
         }
         renderSidebarTree();
@@ -965,14 +1222,24 @@
       }
 
       const list = node("div", "", "project-task-list");
-      for (const task of proj.tasks) {
-        const item = node("button", "", "task-nav-item" + (activeView === "task" && task.id === activeTaskId ? " is-active" : ""));
-        item.type = "button";
-        item.dataset.taskId = task.id;
-        const dot = node("span", "", "task-nav-dot" + (task.status === "approval" ? " is-approval" : task.status === "executing" || task.status === "queued" ? " is-executing" : task.status === "done" ? " is-done" : ""));
-        item.append(dot, node("span", task.title || "新任务", "task-nav-label"));
-        item.addEventListener("click", () => selectTask(proj.id, task.id));
-        list.append(item);
+      const activeTasks = proj.tasks.filter((t) => !t.archived);
+      const archivedTasks = proj.tasks.filter((t) => t.archived);
+      for (const task of activeTasks) {
+        list.append(buildTaskNavRow(proj, task));
+      }
+      if (archivedTasks.length) {
+        const archToggle = node("button", `${proj.showArchived ? "▾" : "▸"} 已归档 (${archivedTasks.length})`, "task-archive-toggle");
+        archToggle.type = "button";
+        archToggle.addEventListener("click", () => {
+          proj.showArchived = !proj.showArchived;
+          renderSidebarTree();
+        });
+        list.append(archToggle);
+        if (proj.showArchived) {
+          for (const task of archivedTasks) {
+            list.append(buildTaskNavRow(proj, task));
+          }
+        }
       }
       group.append(list);
       nodes.push(group);
@@ -1187,6 +1454,7 @@
   });
 
   async function loadProjects() {
+    const seqBefore = taskManageSeq;
     const res = await apiJson("/api/projects");
     if (!res.ok || !res.data) return;
     const list = Array.isArray(res.data.projects) ? res.data.projects
@@ -1224,6 +1492,54 @@
           }],
         });
       }
+    }
+    if (seqBefore === taskManageSeq && res.data.taskStates && typeof res.data.taskStates === "object") {
+      for (const [tid, st] of Object.entries(res.data.taskStates)) {
+        if (!st || typeof st !== "object") continue;
+        serverTaskStates.set(tid, st);
+        const existingTask = findTaskByRef(tid) || projects.flatMap((p) => p.tasks).find((t) => t.id === tid);
+        if (!existingTask) {
+          if (st.deleted || !st.project_id || tid === "task-welcome") continue;
+          const isLivePrefixed = tid.toLowerCase().startsWith("live:");
+          const bareRef = isLivePrefixed ? tid.slice(5) : tid;
+          const looksLikeTaskRef = isLivePrefixed || bareRef.startsWith("TASK-");
+          const targetProj = projects.find((p) => p.id === st.project_id) || projects[0];
+          targetProj.tasks.push({
+            id: tid,
+            projectId: targetProj.id,
+            kind: isLivePrefixed ? "live" : "draft",
+            taskRef: looksLikeTaskRef ? bareRef : tid,
+            liveTaskId: isLivePrefixed ? bareRef : undefined,
+            title: st.title || tid,
+            status: looksLikeTaskRef ? "done" : "draft",
+            archived: Boolean(st.archived),
+            events: [],
+            draftTurns: [],
+            discussionState: null,
+            draft: null,
+            leadPlan: null,
+            pinnedRoles: new Set(),
+            requestId: "",
+          });
+          continue;
+        }
+        const curProj = projects.find((p) => p.tasks.includes(existingTask));
+        if (st.deleted && !isProtectedActiveLiveTask(existingTask)) {
+          if (curProj) curProj.tasks = curProj.tasks.filter((t) => t !== existingTask);
+          continue;
+        }
+        existingTask.archived = Boolean(st.archived);
+        if (st.project_id && curProj && curProj.id !== st.project_id) {
+          const destProj = projects.find((p) => p.id === st.project_id);
+          if (destProj) {
+            curProj.tasks = curProj.tasks.filter((t) => t !== existingTask);
+            existingTask.projectId = destProj.id;
+            destProj.tasks.unshift(existingTask);
+            if (activeTaskId === existingTask.id) activeProjectId = destProj.id;
+          }
+        }
+      }
+      persistLocalTaskStates();
     }
     renderSidebarTree();
     if (activeView === "task") renderActiveWorkspace();
@@ -1675,30 +1991,55 @@
   }
 
   async function refreshQuotasApi() {
-    const res = await apiJson("/api/quotas");
-    if (!res.ok || !res.data) return;
-    const raw = res.data.quotas || res.data.projected || res.data;
-    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-      liveQuotasOverride = raw;
-      if (activeView === "quota") renderQuotaDashboard();
+    const [qRes, pRes] = await Promise.all([
+      apiJson("/api/quotas"),
+      apiJson("/api/providers"),
+    ]);
+    let changed = false;
+    if (qRes.ok && qRes.data) {
+      const raw = qRes.data.quotas || qRes.data.projected || qRes.data;
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        liveQuotasOverride = raw;
+        ccSwitchAvailable = Boolean(qRes.data.dbAvailable);
+        quotaSourceLabel = String(qRes.data.source || "");
+        changed = true;
+      }
     }
+    if (pRes.ok && pRes.data) {
+      if (pRes.data.roles && typeof pRes.data.roles === "object") {
+        liveProvidersByRole = pRes.data.roles;
+        changed = true;
+      }
+      pendingProviderSwitches = Array.isArray(pRes.data.pendingSwitches) ? pRes.data.pendingSwitches : [];
+      if (typeof pRes.data.dbAvailable === "boolean") ccSwitchAvailable = pRes.data.dbAvailable;
+    }
+    if (changed && activeView === "quota") renderQuotaDashboard();
   }
 
   function renderQuotaDashboard() {
     const snapshot = window.SANYUAN_SAMPLE || {};
     const live = !isSnapshotStale();
-    const quotaMap = live ? (liveQuotasOverride || snapshot.stardust?.quota || {}) : (liveQuotasOverride || {});
+    const quotaMap = liveQuotasOverride || (live ? (snapshot.stardust?.quota || {}) : {});
     if (quotaSyncNote) {
-      quotaSyncNote.textContent = live ? "实时同步" : "快照离线 · 未虚构数值";
+      quotaSyncNote.textContent = ccSwitchAvailable
+        ? "cc-switch 实时同步"
+        : (liveQuotasOverride ? "本地配额实时同步" : (live ? "实时同步" : "快照离线 · 未虚构数值"));
     }
 
     const reportedRoles = roles.filter(([r]) => {
       const q = quotaMap?.[r];
-      return q && Object.keys(quotaMetricLabels).some((k) => validQuotaRatio(q[k]) !== null);
+      if (!q) return false;
+      return Object.keys(quotaMetricLabels).some((k) => validQuotaRatio(q[k]) !== null)
+        || (Number(q.requestCount) > 0 || Number(q.providerCount) > 0);
     });
     const avgRemain = avgMetricRatio(quotaMap, "remainingRatio");
     const avgContext = avgMetricRatio(quotaMap, "contextRatio");
     const avgCache = avgMetricRatio(quotaMap, "cacheHitRatio");
+    const totalTodayUsd = roles.reduce((acc, [r]) => acc + (Number(quotaMap?.[r]?.todayCostUsd) || 0), 0);
+    const totalAllUsd = roles.reduce((acc, [r]) => acc + (Number(quotaMap?.[r]?.totalCostUsd) || 0), 0);
+    if (quotaSyncNote && ccSwitchAvailable && totalAllUsd > 0) {
+      quotaSyncNote.textContent = `cc-switch 实时 · 今日 $${totalTodayUsd.toFixed(2)} · 累计 $${totalAllUsd.toFixed(2)}`;
+    }
     const anyLow = reportedRoles.some(([r]) => {
       const q = quotaMap[r];
       const rem = validQuotaRatio(q?.remainingRatio);
@@ -1710,6 +2051,10 @@
       if (avgRemain !== null) {
         sidebarQuotaPill.textContent = Math.round(avgRemain * 100) + "%";
         sidebarQuotaPill.classList.toggle("is-low", anyLow);
+        sidebarQuotaPill.hidden = false;
+      } else if (avgCache !== null) {
+        sidebarQuotaPill.textContent = Math.round(avgCache * 100) + "%";
+        sidebarQuotaPill.classList.remove("is-low");
         sidebarQuotaPill.hidden = false;
       } else {
         sidebarQuotaPill.hidden = true;
@@ -1726,7 +2071,11 @@
       },
       { label: "已上报成员", value: `${reportedRoles.length} / ${roles.length}`, tone: "" },
       { label: "平均上下文占用", value: avgContext !== null ? Math.round(avgContext * 100) + "%" : "—", tone: "" },
-      { label: "平均缓存命中", value: avgCache !== null ? Math.round(avgCache * 100) + "%" : "—", tone: "" },
+      {
+        label: totalAllUsd > 0 && avgCache !== null ? "平均缓存命中" : (totalAllUsd > 0 ? "累计费用 / 今日" : "平均缓存命中"),
+        value: avgCache !== null ? Math.round(avgCache * 100) + "%" : (totalAllUsd > 0 ? `$${totalAllUsd.toFixed(2)}` : "—"),
+        tone: "",
+      },
     ];
     quotaSummaryGrid.replaceChildren(...kpis.map((kpi) => {
       const card = node("div", "", "quota-kpi-card");
@@ -1740,7 +2089,9 @@
     ];
     quotaCardsGrid.replaceChildren(...ordered.map(([roleId, roleName]) => {
       const q = quotaMap?.[roleId];
-      const hasData = q && Object.keys(quotaMetricLabels).some((k) => validQuotaRatio(q[k]) !== null);
+      const provList = Array.isArray(liveProvidersByRole?.[roleId]) ? liveProvidersByRole[roleId] : [];
+      const hasMetrics = q && Object.keys(quotaMetricLabels).some((k) => validQuotaRatio(q[k]) !== null);
+      const hasData = Boolean(hasMetrics || (q && (Number(q.requestCount) > 0 || Number(q.providerCount) > 0)) || provList.length);
       const card = node("article", "", "quota-agent-card");
 
       const head = node("div", "", "quota-agent-head");
@@ -1750,9 +2101,10 @@
 
       const badges = node("div", "", "quota-agent-badges");
       if (hasData) {
-        if (q.source === "estimate") badges.append(node("span", "估算", "kanban-chip is-muted"));
-        const rem = validQuotaRatio(q.remainingRatio) ?? validQuotaRatio(q.fiveHourRatio);
-        const statusInfo = rem === null ? ["已上报", "info"]
+        if (q?.source === "estimate") badges.append(node("span", "估算", "kanban-chip is-muted"));
+        const rem = validQuotaRatio(q?.remainingRatio) ?? validQuotaRatio(q?.fiveHourRatio);
+        const activeName = q?.activeProvider?.name || "";
+        const statusInfo = rem === null ? [activeName || "已上报", "info"]
           : rem < 0.2 ? ["紧缺", "danger"]
           : rem < 0.5 ? ["偏低", "warn"]
           : ["充足", "ok"];
@@ -1763,12 +2115,23 @@
       head.append(agentAvatar(roleId, "is-lg"), meta, badges);
       card.append(head);
 
+      if (q && (Number(q.requestCount) > 0 || Number(q.totalCostUsd) > 0)) {
+        const usageLine = node("div", "", "quota-agent-usage");
+        usageLine.append(
+          node("span", `今日 $${Number(q.todayCostUsd || 0).toFixed(2)}`),
+          node("span", `累计 $${Number(q.totalCostUsd || 0).toFixed(2)}`),
+          node("span", `${Number(q.requestCount || 0).toLocaleString()} 次请求`),
+        );
+        card.append(usageLine);
+      }
+
       const bars = node("div", "", "quota-bars");
       for (const [key, label] of Object.entries(quotaMetricLabels)) {
         const ratio = validQuotaRatio(q?.[key]);
         const row = node("div", "", "quota-bar-row");
         if (ratio === null) {
-          row.append(node("span", label), node("span", hasData ? "—" : "未上报", "quota-value is-unreported"));
+          const emptyText = key === "remainingRatio" && hasData ? "未设上限" : (hasData ? "—" : "未上报");
+          row.append(node("span", label), node("span", emptyText, "quota-value is-unreported"));
           const track = node("div", "", "quota-bar-track is-unreported");
           bars.append(row, track);
           continue;
@@ -1788,6 +2151,43 @@
         bars.append(row);
       }
       card.append(bars);
+
+      if (provList.length) {
+        const swRow = node("div", "", "quota-provider-row");
+        const sel = node("select", "", "quota-provider-select");
+        sel.setAttribute("aria-label", `${roleName} Provider 切换`);
+        for (const pv of provList) {
+          const opt = node("option", pv.name + (pv.isCurrent ? "（当前）" : ""));
+          opt.value = pv.id;
+          if (pv.isCurrent) opt.selected = true;
+          sel.append(opt);
+        }
+        const swBtn = node("button", "申请切换", "button button-secondary quota-switch-btn");
+        swBtn.type = "button";
+        swBtn.addEventListener("click", async () => {
+          const chosenId = sel.value;
+          const chosen = provList.find((pv) => pv.id === chosenId);
+          swBtn.disabled = true;
+          const res = await apiJson("/api/providers/switch", {
+            method: "POST",
+            body: { role: roleId, providerId: chosenId, requestedBy: "workbench" },
+          });
+          swBtn.disabled = false;
+          if (res.ok && res.data?.status === "pending_approval") {
+            showToast(`已提交 ${roleName} 切换至「${chosen?.name || chosenId}」，请在 High IL 确认窗物理批准`, "ok");
+            void refreshQuotasApi();
+          } else {
+            showToast("无法提交配置切换请求", "warn");
+          }
+        });
+        swRow.append(sel, swBtn);
+        card.append(swRow);
+
+        const pendingSw = pendingProviderSwitches.find((item) => item.role === roleId);
+        if (pendingSw) {
+          card.append(node("div", `待确认窗批准：${pendingSw.providerName}`, "quota-switch-pending"));
+        }
+      }
       return card;
     }));
   }
@@ -3045,6 +3445,7 @@
         ["declarativeVerifyHooks", "声明式验证钩子", (c) => `${c.wiredToProduction ? "已接线（仅无头 CLI 轨道 · 原生沿用旧钩子）" : "未接入生产"} · ${c.isolatedFromCoordinator ? "与协调器隔离" : ""}`],
         ["usageTelemetry", "本地断点埋点", (c) => `${c.wired ? "已采集" : "未启用"} · ${c.storage || "local_sqlite"}`],
         ["quotaTelemetry", "配额来源", (c) => `${c.wired ? "已采集" : "未接入"} · ${c.source || "unavailable"}`],
+        ["providerSwitch", "配置切换门禁", (c) => `${c.wired ? `High IL 物理确认 · 待审 ${c.pendingCount || 0} 项` : "未接入"}`],
         ["notifySinks", "外部通知", (c) => `${c.wiredToProduction ? "已接入" : "未接入生产"}`],
         ["leadDiscuss", "主控方案讨论", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.localCliEnabled ? (c.pinnedCliReady ? "固定 pin 本机 CLI + 规则回退" : "待固定 pin（规则回退）") : (c.source || "rules_fallback")}`],
         ["workerSessionReuse", "Worker 会话复用", (c) => c.withinLeaseRework ? `单租约内自动返工复用（<= ${c.maxReworkTurns || 3} 轮 · >=${Math.round((c.contextResetThreshold || 0.7) * 100)}% 重置）· 跨尝试仅 a1` : "未启用"],
@@ -3079,7 +3480,7 @@
     if (sidebarOpsPill) {
       sidebarOpsPill.textContent = ovLabel;
       sidebarOpsPill.className = "sidebar-ops-pill " + (card.overallStatus === "healthy" ? "is-healthy"
-        : card.overallStatus === "action_required" ? "is-warn" : "is-danger");
+        : (card.overallStatus === "action_required" || card.overallStatus === "unverified") ? "is-warn" : "is-danger");
       sidebarOpsPill.hidden = false;
     }
   }
@@ -4193,13 +4594,13 @@
       applyDiscussionSnapshots([{ ...ev.meta, projectId: evProjectId, taskId: "" }]);
       return;
     }
-    let targetTask = evTaskId ? findTaskByRef(evTaskId, evProjectId) : null;
+    let targetTask = evTaskId ? (findTaskByRef(evTaskId, evProjectId) || findTaskByRef(evTaskId)) : null;
     if (!targetTask && !evTaskId) {
       const proj = evProjectId ? projects.find((p) => p.id === evProjectId) : findActiveProject();
       targetTask = proj?.tasks.find((t) => t.kind === "live") || null;
     }
     if (!targetTask) return;
-    if (evProjectId) {
+    if (evProjectId && targetTask.kind !== "live") {
       const ownerId = taskOwnerProjectId(targetTask);
       if (ownerId && ownerId !== evProjectId) return;
     }
@@ -4219,7 +4620,7 @@
     for (const ds of states) {
       if (!ds?.discussionState || !ds.projectId || !ds.discussionId) continue;
       const target = ds.taskId
-        ? findTaskByRef(ds.taskId, ds.projectId)
+        ? (findTaskByRef(ds.taskId, ds.projectId) || findTaskByRef(ds.taskId))
         : projects.find((p) => p.id === ds.projectId)?.tasks.find((task) => task.discussionId === ds.discussionId);
       if (target) {
         applyDiscussionStateToTask(target, ds.discussionState, {
@@ -4335,6 +4736,7 @@
       if (loaded) window.dispatchEvent(new Event("teamup:snapshot"));
       applyFilter();
       void readDraftStatus();
+      if (activeView === "quota") void refreshQuotasApi();
       window.setTimeout(poll, 8000);
     };
     script.onload = () => finish(true);
@@ -4346,6 +4748,8 @@
   updateSessions();
   applyFilter();
   void loadProjects();
+  void refreshQuotasApi();
+  void loadOpsStatus();
   connectEventStream();
   window.setTimeout(poll, 8000);
 })();

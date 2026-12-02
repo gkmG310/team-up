@@ -10,12 +10,16 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterable, Mapping
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
 import secrets
 import sys
+import tempfile
+import time
 from typing import Any
 
 ALL_HOSTS: tuple[str, ...] = (
@@ -67,26 +71,33 @@ _SYSTEM_PROCESS_NAMES: frozenset[str] = frozenset({
 })
 
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(token|secret|password|passwd|credential|connectionproof|runnerproof|"
-    r"bridge_token|key_material|private_key|hmac|signature|authorization|bearer)"
+    r"(?i)\b(token|tokens|secret|password|passwd|credential|connectionproof|runnerproof|"
+    r"bridge_token|key_material|private_key|hmac|signature|authorization|bearer|"
+    r"api_?key|openai_api_key|anthropic_api_key|access_token|refresh_token|id_token|"
+    r"auth_token|session_token|oauth(?:_token)?|cookies?)"
     r"(\s*[:=]\s*|\s+)([^\s\"';,\]\}]+|\"[^\"]*\"|'[^']*')"
 )
 _SECRET_FLAG_RE = re.compile(
     r"(?i)(--?(?:token|secret|password|credential|proof|key-material|runner-proof|"
-    r"connection-proof|bridge-token))\s+(?:\"[^\"]*\"|'[^']*'|[^\s]+)"
+    r"connection-proof|bridge-token|api-key))\s+(?:\"[^\"]*\"|'[^']*'|[^\s]+)"
 )
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{8,}")
+_PROVIDER_KEY_RE = re.compile(
+    r"\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|"
+    r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})\b"
+)
 _LONG_HEX_SECRET_RE = re.compile(r"\b[a-fA-F0-9]{64,}\b")
 
 
 def _redact_text(value: Any) -> str:
-    """Redact tokens, proofs, passwords, and raw secret hex blobs from text."""
+    """Redact tokens, proofs, passwords, API keys, and raw secret hex blobs from text."""
     if value is None:
         return ""
     text = str(value)
     text = _BEARER_RE.sub("Bearer [REDACTED]", text)
     text = _SECRET_FLAG_RE.sub(r"\1 [REDACTED]", text)
     text = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", text)
+    text = _PROVIDER_KEY_RE.sub("[REDACTED_KEY]", text)
     text = _LONG_HEX_SECRET_RE.sub("[REDACTED_HEX]", text)
     return text
 
@@ -403,6 +414,8 @@ def _check_single_host(host: str, cfg: Any) -> dict[str, str]:
     issues: list[str] = []
     if cfg.get("error"):
         issues.append(_redact_text(cfg["error"]))
+    if cfg.get("needs_attention") is True:
+        issues.append(_redact_text(cfg.get("reason")) or f"{host} requires attention")
     if cfg.get("valid") is False:
         issues.append(f"{host} configuration failed validation")
     if cfg.get("pin_ok") is False or cfg.get("pinOk") is False:
@@ -499,14 +512,18 @@ def host_self_check(host_configs: dict) -> dict[str, Any]:
 def _sanitize_mapping(obj: Mapping[str, Any]) -> dict[str, Any]:
     """Shallow-to-deep redaction helper for status card fields."""
     sensitive_keys = frozenset({
-        "token", "secret", "password", "credential", "connectionproof",
-        "runnerproof", "bridge_token", "key_material", "private_key",
-        "hmac", "signature", "authorization",
+        "token", "tokens", "secret", "password", "passwd", "credential",
+        "connectionproof", "runnerproof", "bridge_token", "key_material",
+        "private_key", "hmac", "signature", "authorization", "apikey", "api_key",
+        "openai_api_key", "anthropic_api_key", "access_token", "refresh_token",
+        "id_token", "auth_token", "session_token", "oauth", "cookie", "cookies",
     })
+    sensitive_suffixes = ("_api_key", "_apikey", "_token", "_secret", "_password", "_cookie", "_cookies")
     cleaned: dict[str, Any] = {}
     for key, val in obj.items():
         key_str = str(key)
-        if key_str.lower() in sensitive_keys:
+        key_low = key_str.lower()
+        if key_low in sensitive_keys or key_low.endswith(sensitive_suffixes):
             cleaned[key_str] = "[REDACTED]"
         elif isinstance(val, Mapping):
             cleaned[key_str] = _sanitize_mapping(val)
@@ -522,6 +539,165 @@ def _sanitize_mapping(obj: Mapping[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _win32_query_scm_service(name: str) -> str | None:
+    """Read-only Medium-IL Win32 SCM QueryServiceStatus helper."""
+    if os.name != "nt" or not name:
+        return None
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    except OSError:
+        return None
+
+    class _SERVICE_STATUS(ctypes.Structure):
+        _fields_ = [
+            ("dwServiceType", wintypes.DWORD),
+            ("dwCurrentState", wintypes.DWORD),
+            ("dwControlsAccepted", wintypes.DWORD),
+            ("dwWin32ExitCode", wintypes.DWORD),
+            ("dwServiceSpecificExitCode", wintypes.DWORD),
+            ("dwCheckPoint", wintypes.DWORD),
+            ("dwWaitHint", wintypes.DWORD),
+        ]
+
+    advapi32.OpenSCManagerW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    advapi32.OpenSCManagerW.restype = wintypes.HANDLE
+    advapi32.OpenServiceW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD]
+    advapi32.OpenServiceW.restype = wintypes.HANDLE
+    advapi32.QueryServiceStatus.argtypes = [wintypes.HANDLE, ctypes.POINTER(_SERVICE_STATUS)]
+    advapi32.QueryServiceStatus.restype = wintypes.BOOL
+    advapi32.CloseServiceHandle.argtypes = [wintypes.HANDLE]
+    advapi32.CloseServiceHandle.restype = wintypes.BOOL
+
+    mgr = advapi32.OpenSCManagerW(None, None, 0x0001)
+    if not mgr:
+        return None
+    try:
+        svc = advapi32.OpenServiceW(mgr, name, 0x0004)
+        if not svc:
+            return None
+        try:
+            st = _SERVICE_STATUS()
+            if not advapi32.QueryServiceStatus(svc, ctypes.byref(st)):
+                return None
+            return {
+                1: "Stopped",
+                2: "StartPending",
+                3: "StopPending",
+                4: "Running",
+                5: "ContinuePending",
+                6: "PausePending",
+                7: "Paused",
+            }.get(int(st.dwCurrentState), f"Unknown({int(st.dwCurrentState)})")
+        finally:
+            advapi32.CloseServiceHandle(svc)
+    finally:
+        advapi32.CloseServiceHandle(mgr)
+
+
+def _read_cli_health_snapshot(deployment_id: str = "", cli_health_path: Path | None = None) -> dict[str, Any] | None:
+    safe_dep = re.sub(r"[^A-Za-z0-9._-]", "_", str(deployment_id or "local").strip() or "local")
+    path = cli_health_path if cli_health_path is not None else Path(tempfile.gettempdir()) / "teamup-workbench" / f"cli-health-{safe_dep}.json"
+    try:
+        if not path.is_file():
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("schema") != "teamup.cli_health.v1":
+            return None
+        checked_at = raw.get("checkedAt")
+        if type(checked_at) not in (int, float) or (time.time() - float(checked_at)) > 180.0:
+            return None
+        if deployment_id and raw.get("deploymentId") != deployment_id:
+            return None
+        return raw
+    except (OSError, ValueError):
+        return None
+
+
+def probe_local_ops_state(
+    shared_config_dir: Path | None,
+    *,
+    deployment_id: str = "",
+    cli_health_path: Path | None = None,
+    service_querier: Any = None,
+) -> dict[str, Any]:
+    """Read-only local Medium-IL probe of SCM services, deployment host configs, and CLI health.
+
+    Does not inspect kernel file handles (``locks_verified`` remains ``False``).
+    """
+    querier = service_querier if callable(service_querier) else _win32_query_scm_service
+    coord_state = querier("TeamUpCoordinator")
+    signer_state = querier("TeamUpSigner")
+    services_verified = coord_state is not None and signer_state is not None
+    services_ok = coord_state == "Running" and signer_state == "Running"
+
+    cli_health = _read_cli_health_snapshot(deployment_id, cli_health_path=cli_health_path)
+    cli_roles = (cli_health or {}).get("roles") if isinstance((cli_health or {}).get("roles"), dict) else {}
+
+    pub = Path(shared_config_dir) if shared_config_dir is not None else None
+    artifact_checks: dict[str, bool] = {}
+    if pub is not None and pub.is_dir():
+        artifact_checks = {
+            "antigravity": (pub / "plugins" / "antigravity" / "teamupagr9pilot" / "plugin.json").is_file(),
+            "kimicode": (pub / "plugins" / "kimicode" / "kimi.plugin.json").is_file(),
+            "kimiwork": (pub / "plugins" / "kimiwork" / "kimi.plugin.json").is_file(),
+            "dsh": (pub / "dsh-shared-config.json").is_file(),
+            "opencode": (pub / "opencode-config.json").is_file(),
+            "codex": (pub / "coordinator-client.json").is_file(),
+        }
+
+    host_configs: dict[str, dict[str, Any]] = {}
+    for host in ALL_HOSTS:
+        present = artifact_checks.get(host, False)
+        cli_info = cli_roles.get(host) if isinstance(cli_roles.get(host), dict) else None
+        if host == "codex":
+            if signer_state not in (None, "Running"):
+                host_configs[host] = {
+                    "present": True,
+                    "needs_attention": True,
+                    "reason": f"TeamUpSigner 服务状态为 {signer_state}",
+                }
+            elif not present:
+                host_configs[host] = {"present": False, "reason": "未检测到 coordinator-client.json"}
+            elif cli_info is not None:
+                if cli_info.get("pinVerified"):
+                    host_configs[host] = {"present": True, "reason": "本机 CLI 校验通过 · 无头+终验就绪"}
+                else:
+                    host_configs[host] = {"present": True, "needs_attention": True, "reason": "无头 CLI SHA-256 校验未通过"}
+            else:
+                host_configs[host] = {"present": True, "unverified": True, "reason": "终验配置在位 · 无头 CLI 探活未就绪"}
+        elif host == "kimiwork":
+            if present:
+                host_configs[host] = {"present": True, "reason": "桌面端已部署（人工协作交互）"}
+            else:
+                host_configs[host] = {"present": False, "reason": "未检测到 Kimi Work 桌面配置"}
+        else:
+            if not present:
+                host_configs[host] = {"present": False, "reason": f"未检测到 {host} 部署配置"}
+            elif cli_info is not None:
+                if cli_info.get("pinVerified"):
+                    host_configs[host] = {"present": True, "reason": "无头 CLI 在线待命（任务内复用缓存）"}
+                else:
+                    host_configs[host] = {"present": True, "needs_attention": True, "reason": "无头 CLI SHA-256 校验未通过"}
+            else:
+                host_configs[host] = {"present": True, "unverified": True, "reason": f"{host} 配置在位 · 无头 CLI 探活未就绪"}
+
+    hosts_verified = bool(pub is not None and pub.is_dir() and cli_health is not None)
+    return {
+        "deployment_id": deployment_id,
+        "services_ok": services_ok if services_verified else False,
+        "services_verified": services_verified,
+        "hosts_verified": hosts_verified,
+        "locks_verified": False,
+        "services": {
+            "TeamUpCoordinator": coord_state or "unverified",
+            "TeamUpSigner": signer_state or "unverified",
+        },
+        "host_configs": host_configs,
+        "lock_holders": [],
+        "cli_health": cli_health or {},
+    }
+
+
 def build_ops_status_card(
     *,
     deployment_id: str,
@@ -530,6 +706,7 @@ def build_ops_status_card(
     host_summary: dict,
     lock_holders: list[dict] | None = None,
     services_verified: bool | None = None,
+    hosts_verified: bool | None = None,
     locks_verified: bool | None = None,
     probes: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -553,6 +730,7 @@ def build_ops_status_card(
 
     counts = checked["summary"]
     svc_verified = True if services_verified is None else bool(services_verified)
+    hst_verified = svc_verified if hosts_verified is None else bool(hosts_verified)
     lck_verified = True if locks_verified is None else bool(locks_verified)
     if not svc_verified:
         if not services_ok:
@@ -580,6 +758,7 @@ def build_ops_status_card(
         "ledgerId": _redact_text(ledger_id),
         "servicesOk": bool(services_ok),
         "servicesVerified": svc_verified,
+        "hostsVerified": hst_verified,
         "locksVerified": lck_verified,
         "overallStatus": overall,
         "recommendedAction": recommended,

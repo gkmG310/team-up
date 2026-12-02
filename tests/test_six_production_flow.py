@@ -476,19 +476,19 @@ class SixProductionFlowTests(unittest.TestCase):
                 self.assertTrue(dsh_cfg["bridge"]["allow_real_delivery"])
                 self.assertTrue(dsh_cfg["bridge"]["session_rebind"])
 
-                bad_with_oc = {
+                bad_with_kw = {
                     **req,
                     "headless_cli": {
                         **headless_cli,
-                        "opencode": {
-                            "path": r"C:\Users\Administrator\.opencode\bin\opencode.exe",
+                        "kimiwork": {
+                            "path": r"C:\Users\Administrator\AppData\Local\Programs\kimi\kimi.exe",
                             "sha256": "3" * 64,
                             "version": "2.4.2",
                         },
                     },
                 }
                 with self.assertRaisesRegex(ValueError, "invalid pinned desktop CLI definitions"):
-                    pilot.publish_prepared_shared(bad_with_oc, root=root)
+                    pilot.publish_prepared_shared(bad_with_kw, root=root)
 
                 bad_missing_kc = {**req, "headless_cli": {"antigravity": headless_cli["antigravity"]}}
                 with self.assertRaisesRegex(ValueError, "invalid pinned desktop CLI definitions"):

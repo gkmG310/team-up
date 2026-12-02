@@ -19,7 +19,7 @@ from .mcp_server import EndpointError
 from .shared_task_start import _binding_fresh, _require_approved_plan, enabled
 
 ROLES = ("antigravity", "kimicode")
-OPTIONAL_ROLES = ("dsh",)
+OPTIONAL_ROLES = ("dsh", "opencode", "codex")
 ALL_ROLES = ROLES + OPTIONAL_ROLES
 RUN_TIMEOUT = 1800
 IDLE_WAIT_SECONDS = 5

@@ -1232,6 +1232,20 @@ class LeadRouterTests(unittest.TestCase):
         self.assertNotIn("--conversation", seen_argvs[0])
         self.assertFalse(res_outer["cacheHints"]["sessionReused"])
 
+    def test_high_difficulty_backend_task_prioritizes_codex_in_rule_plan(self) -> None:
+        res = plan_task_dispatch(
+            "重构核心并发调度引擎与安全锁机制",
+            quotas={
+                "codex": {"remainingRatio": 0.92, "contextRatio": 0.15},
+                "dsh": {"remainingRatio": 0.80, "contextRatio": 0.10},
+                "opencode": {"remainingRatio": 0.85, "contextRatio": 0.10},
+            },
+            local_planner=lambda _p, _c: None,
+        )
+        self.assertEqual(res["plannerUsed"], "rules")
+        sub_roles = [item["role"] for item in res["subtasks"]]
+        self.assertEqual(sub_roles[0], "codex")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

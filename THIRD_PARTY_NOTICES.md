@@ -56,3 +56,10 @@ SOFTWARE.
 - 契约版本：`contractVersion 2.0.0`；逐文件 SHA256 见 `window/FROZEN.json`（`window-check` 校验）。
 - 许可与参考边界：见 `window/vendor/THIRD-PARTY-NOTICES.md`（设计方声明：原创，未复用参考项目布局/组件/样式/图片/数据）。
 - 本实现仅做只读集成（快照内联、状态条、降级），不修改视觉设计。
+
+## 4. CC Switch（MIT，设计模式与数据结构兼容参考）
+
+- 仓库：https://github.com/farion1231/cc-switch
+- 许可证：MIT License
+- 借鉴与兼容点：`providers` / `usage_daily_rollups` / `proxy_request_logs` 本地数据模型映射、Token 缓存命中与费用汇总、`live-first-write` 写前备份原子落盘模式。
+- 本实现为独立编写的 Python 标准库代码，严禁 Medium IL 明文透传或直写凭据，所有 Provider/账号配置切换严格受 High IL 物理确认门禁保护。

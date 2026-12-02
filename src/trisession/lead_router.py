@@ -66,6 +66,7 @@ LEAD_DISCUSS_STATIC_PREFIX = (
     "1. Preserve prior settled constraints and the chosen option definition in 'conclusion' and 'constraints'.\n"
     "2. Keep 'reply' in concise Chinese (<=2200 chars).\n"
     "3. Output ONLY valid JSON (no markdown code fence) matching this exact schema:\n"
+    "4. Prefer assigning \"codex\" as primary executor for high-difficulty backend architecture, concurrency, security, and core-engine tasks when Codex quota is healthy.\n"
     '{"reply":"<concise helpful analysis & next-step choices>",'
     '"title":"<short title <=40 chars>",'
     '"conclusion":"<concrete chosen option definition & scope when ready>",'
@@ -287,7 +288,12 @@ _REVIEW_HINTS = ("审查", "验收", "评审", "复核", "review", "audit")
 _DESIGN_DOCS_HINTS = ("文案", "设计", "交接", "规范", "qa", "checklist", "docs")
 _FREE_BACKEND_HINTS = ("单测", "测试", "模块", "crud", "endpoint", "接口", "test")
 _SCRIPT_BACKEND_HINTS = ("脚本", "桥接", "无头", "适配", "采集", "路由", "bridge", "script")
-_COMPLEX_ARCH_HINTS = ("架构", "协议", "安全", "合并", "终验", "architecture", "security")
+_COMPLEX_ARCH_HINTS = (
+    "架构", "协议", "安全", "合并", "终验", "高难度", "复杂", "并发", "核心",
+    "重构", "状态机", "引擎", "性能", "分布式", "事务", "锁", "acl", "high-il",
+    "architecture", "security", "concurrency", "refactor", "engine", "core",
+    "scheduler", "migration",
+)
 
 
 def _valid_ratio(value: object) -> float | None:
@@ -528,12 +534,12 @@ def _rule_plan(prompt: str, context: Mapping[str, Any]) -> dict[str, Any]:
         chosen_roles = [r for r in ROLES if r in mentioned]
     else:
         if scope in ("backend", "fullstack"):
+            if any(tok in lower for tok in _COMPLEX_ARCH_HINTS):
+                chosen_roles.append("codex")
             if any(tok in lower for tok in _SCRIPT_BACKEND_HINTS):
                 chosen_roles.append("dsh")
             if any(tok in lower for tok in _FREE_BACKEND_HINTS) or "dsh" not in chosen_roles:
                 chosen_roles.append("opencode")
-            if any(tok in lower for tok in _COMPLEX_ARCH_HINTS):
-                chosen_roles.append("codex")
         if scope in ("frontend", "fullstack"):
             if any(tok in lower for tok in _DESIGN_DOCS_HINTS):
                 chosen_roles.append("kimiwork")

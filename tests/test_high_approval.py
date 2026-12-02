@@ -115,3 +115,76 @@ class HighApprovalTests(unittest.TestCase):
 
         non_hiding = mod.IdlePresentationController(auto_hide_when_idle=False)
         self.assertEqual(non_hiding.evaluate(card_keys=(), policy_target=None, challenge_active=False, drawer_open=False), "keep")
+
+    def test_idle_controller_provider_switch_wakeup_and_decide_helper(self):
+        import tempfile
+        from tests.test_cc_switch_engine import _create_fixture_db
+        from trisession import cc_switch_engine
+
+        path = Path(__file__).resolve().parents[1] / "scripts" / "approval_window.py"
+        spec = importlib.util.spec_from_file_location("approval_window_switch_test", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        ctrl = mod.IdlePresentationController(auto_hide_when_idle=True)
+        self.assertEqual(ctrl.evaluate(card_keys=(), policy_target=None, challenge_active=False, drawer_open=False), "hide")
+        self.assertEqual(ctrl.evaluate(card_keys=(), policy_target=None, challenge_active=False, drawer_open=False, switch_request_id="SW-1"), "show")
+        self.assertEqual(ctrl.evaluate(card_keys=(), policy_target=None, challenge_active=False, drawer_open=False, switch_request_id="SW-1"), "keep")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            cc_dir = home / ".cc-switch"
+            _create_fixture_db(cc_dir)
+            (home / ".codex").mkdir(parents=True)
+            store = cc_switch_engine.SwitchQueueStore(Path(tmp) / "q.json")
+            req = store.enqueue(
+                role="codex", app_type="codex", provider_id="codex-alt", provider_name="Spoof",
+                target_files=[str(home / ".codex" / "config.toml")],
+            )
+            preview = mod.format_provider_switch_preview(req, cc_switch_dir=cc_dir, home_dir=home)
+            self.assertIn("Codex Relay", preview)
+            self.assertNotIn("Spoof", preview)
+
+            with self.assertRaises(PermissionError):
+                mod.decide_provider_switch(
+                    store, req, "approve", cc_switch_dir=cc_dir, home_dir=home,
+                    require_high_il=True, _high_il_override=False,
+                )
+
+            applied = mod.decide_provider_switch(
+                store, req, "approve", cc_switch_dir=cc_dir, home_dir=home,
+                require_high_il=True, _high_il_override=True,
+            )
+            self.assertTrue(applied["applied"])
+            self.assertEqual(applied["status"], "applied")
+
+            req2 = store.enqueue(
+                role="codex", app_type="codex", provider_id="codex-official", provider_name="OpenAI Official",
+                target_files=[str(home / ".codex" / "config.toml")],
+            )
+            rejected = mod.decide_provider_switch(store, req2, "reject")
+            self.assertEqual(rejected["status"], "rejected")
+            self.assertFalse(rejected["applied"])
+
+            # Bad first queue item must not block verifying second item
+            req_bad = store.enqueue(
+                role="codex", app_type="codex", provider_id="nonexistent", provider_name="Ghost", target_files=[],
+            )
+            req_ok2 = store.enqueue(
+                role="codex", app_type="codex", provider_id="codex-official", provider_name="OpenAI Official",
+                target_files=[str(home / ".codex" / "config.toml")],
+            )
+            pending_list = store.list_items(status="pending_approval")
+            picked = next(
+                (
+                    v for v in (
+                        cc_switch_engine.verify_switch_request_against_db(c, cc_switch_dir=cc_dir, home_dir=home)
+                        for c in pending_list
+                    )
+                    if v is not None
+                ),
+                None,
+            )
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked["requestId"], req_ok2["requestId"])
+            self.assertNotEqual(picked["requestId"], req_bad["requestId"])

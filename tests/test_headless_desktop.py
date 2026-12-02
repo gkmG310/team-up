@@ -220,13 +220,22 @@ class HeadlessDesktopTests(unittest.TestCase):
             svc_legacy._manual_runtime_for.return_value = None
             self.assertIsNone(coordinator._headless_runtime_for(svc_legacy, "dsh"))
 
-            for bad_roles in (["antigravity"], ["antigravity", "kimicode", "codex"], ["antigravity", "antigravity", "kimicode"]):
+            for bad_roles in (["antigravity"], ["antigravity", "kimicode", "kimiwork"], ["antigravity", "antigravity", "kimicode"]):
                 (cfg / "headless-runner.json").write_text(
                     json.dumps({"credentialSha256": secret, "roles": bad_roles}), encoding="utf-8"
                 )
                 with patch("trisession.admin_auth.verify_protected_path", return_value=True):
                     with self.assertRaises(ValueError):
                         coordinator.initialize(Mock(), {"production_mode": True, "service_sid": "S-1-5-18"}, cfg)
+
+            (cfg / "headless-runner.json").write_text(
+                json.dumps({"credentialSha256": secret, "roles": ["antigravity", "kimicode", "dsh", "opencode", "codex"]}),
+                encoding="utf-8",
+            )
+            with patch("trisession.admin_auth.verify_protected_path", return_value=True):
+                svc_all = Mock()
+                coordinator.initialize(svc_all, {"production_mode": True, "service_sid": "S-1-5-18"}, cfg)
+                self.assertEqual(svc_all._headless_runner_roles, ("antigravity", "kimicode", "dsh", "opencode", "codex"))
 
             (cfg / "headless-runner.json").write_text(
                 json.dumps({"credentialSha256": secret, "roles": ["antigravity", "kimicode", "dsh"]}),
@@ -840,3 +849,102 @@ class HeadlessDesktopTests(unittest.TestCase):
             self.assertEqual(pin_err.exception.code, "headless_result_overdue")
             self.assertLessEqual(coordinator._lease_remaining_sec({"deadline": float("nan")}), 0.0)
             self.assertLessEqual(coordinator._lease_remaining_sec({"deadline": float("inf")}), 0.0)
+
+    def test_five_cli_roles_resume_and_health_probe(self):
+        self.assertEqual(coordinator.ALL_ROLES, ("antigravity", "kimicode", "dsh", "opencode", "codex"))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            worktree = root / "attempts" / ("9" * 32)
+            worktree.mkdir(parents=True)
+            identity = directory_physical_identity(str(worktree))
+
+            codex_exe = root / "codex.exe"
+            codex_exe.write_bytes(b"pinned codex cli bytes")
+            oc_exe = root / desktop.OPT_IN_ALT_PATHS["opencode"][1]
+            oc_exe.parent.mkdir(parents=True)
+            oc_exe.write_bytes(b"pinned opencode cli bytes")
+            ag_exe = root / desktop.CLI_PATHS["antigravity"]
+            ag_exe.parent.mkdir(parents=True)
+            ag_exe.write_bytes(b"pinned agy cli")
+            kc_exe = root / desktop.CLI_PATHS["kimicode"]
+            kc_exe.parent.mkdir(parents=True)
+            kc_exe.write_bytes(b"pinned kimi cli")
+            dsh_exe = root / "DSH" / "DeepSeek Harness.exe"
+            dsh_asar = dsh_exe.parent / "resources" / "app.asar"
+            dsh_asar.parent.mkdir(parents=True)
+            dsh_exe.write_bytes(b"pinned dsh cli")
+            dsh_asar.write_bytes(b"pinned dsh asar")
+
+            cfg = {
+                "cli": {
+                    "antigravity": {"path": str(ag_exe), "sha256": hashlib.sha256(ag_exe.read_bytes()).hexdigest(), "version": "1.5.20"},
+                    "kimicode": {"path": str(kc_exe), "sha256": hashlib.sha256(kc_exe.read_bytes()).hexdigest(), "version": "2.8.1"},
+                    "dsh": {"path": str(dsh_exe), "sha256": hashlib.sha256(dsh_exe.read_bytes()).hexdigest(),
+                            "asarSha256": hashlib.sha256(dsh_asar.read_bytes()).hexdigest(), "version": "0.2.2"},
+                    "opencode": {"path": str(oc_exe), "sha256": hashlib.sha256(oc_exe.read_bytes()).hexdigest(), "version": "2.4.2"},
+                    "codex": {"path": str(codex_exe), "sha256": hashlib.sha256(codex_exe.read_bytes()).hexdigest(), "version": "26.1120"},
+                }
+            }
+            health_path = root / "cli-health.json"
+            with patch.object(Path, "home", return_value=root):
+                health = desktop.probe_configured_clis(cfg, deployment_id="DEP-SIX-PROD-62b3fb19", health_path=health_path)
+            self.assertEqual(health["cliCount"], 5)
+            self.assertEqual(health["onlineCount"], 5)
+            self.assertTrue(all(v["pinVerified"] and v["online"] for v in health["roles"].values()))
+            self.assertEqual(json.loads(health_path.read_text(encoding="utf-8"))["onlineCount"], 5)
+
+            run = {"id": "a" * 64, "taskId": "TASK-5CLI", "title": "5cli", "scope": "s",
+                   "taskRole": "edit", "workspace": str(worktree),
+                   "workspaceIdentity": [str(identity["dev"]), str(identity["ino"])]}
+            # Fresh + Resume commands for codex, opencode, dsh; leading '-' blocked
+            argv_codex_1 = desktop.command("codex", codex_exe, worktree, run)
+            self.assertEqual(argv_codex_1[:4], [str(codex_exe), "exec", "--json", "-s"])
+            argv_codex_2 = desktop.command("codex", codex_exe, worktree, {
+                **run, "resumeSessionId": "thread-1234", "resumeTaskId": "TASK-5CLI", "resumeTurns": 1, "contextRatio": 0.2,
+            })
+            self.assertEqual(
+                argv_codex_2[:8],
+                [str(codex_exe), "exec", "resume", "--json", "--skip-git-repo-check",
+                 "-c", 'sandbox_mode="workspace-write"', "thread-1234"],
+            )
+            argv_oc_2 = desktop.command("opencode", oc_exe, worktree, {
+                **run, "resumeSessionId": "ses_oc_99", "resumeTaskId": "TASK-5CLI", "resumeTurns": 1,
+            })
+            self.assertEqual(argv_oc_2[6:8], ["--session", "ses_oc_99"])
+            argv_dsh_2 = desktop.command("dsh", dsh_exe, worktree, {
+                **run, "resumeSessionId": "session-dsh-9", "resumeTaskId": "TASK-5CLI", "resumeTurns": 1,
+            })
+            self.assertEqual(argv_dsh_2[-3:-1], ["--session-id", "session-dsh-9"])
+            # Unsafe leading '-' session id ignored
+            self.assertEqual(desktop._valid_resume_session_id("codex", {**run, "resumeSessionId": "--evil", "resumeTaskId": "TASK-5CLI"}), "")
+
+            codex_out = "\n".join([
+                json.dumps({"type": "thread.started", "thread_id": "thr-abc-123"}),
+                json.dumps({"type": "turn.completed"}),
+            ]).encode("utf-8")
+            with patch.object(Path, "home", return_value=root), \
+                 patch.object(desktop, "run_headless_process", return_value=HeadlessProcessResult("exited", 0, codex_out, b"")):
+                session_cache = {}
+                rec = desktop.run_job("codex", cfg["cli"]["codex"], root, run, threading.Event(), allow_opt_in=True, session_cache=session_cache)
+            self.assertEqual(rec["outcome"], "completed")
+            self.assertEqual(session_cache["codex"]["sessionId"], "thr-abc-123")
+
+            # Noisy non-JSON stdout warning line must not break session_id parsing
+            noisy_codex_out = "WARNING: harmless banner\n" + codex_out.decode("utf-8")
+            self.assertEqual(desktop.session_id("codex", noisy_codex_out), "thr-abc-123")
+
+            # Stale cached resume fails Turn 1 -> retries Turn 1 once fresh without resumeSessionId
+            calls = []
+            def fail_resume_then_ok(argv, *_a, **_kw):
+                calls.append(list(argv))
+                if "resume" in argv:
+                    return HeadlessProcessResult("exited", 1, b"", b"thread expired")
+                return HeadlessProcessResult("exited", 0, codex_out, b"")
+
+            with patch.object(Path, "home", return_value=root), \
+                 patch.object(desktop, "run_headless_process", side_effect=fail_resume_then_ok):
+                rec2 = desktop.run_job("codex", cfg["cli"]["codex"], root, run, threading.Event(), allow_opt_in=True, session_cache=session_cache)
+            self.assertEqual(rec2["outcome"], "completed")
+            self.assertEqual(len(calls), 2)
+            self.assertIn("resume", calls[0])
+            self.assertNotIn("resume", calls[1])

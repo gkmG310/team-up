@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import sys
+import tempfile
 import threading
 import time
 
@@ -20,7 +21,7 @@ from trisession.admin_auth import (
     active_console_session_id, call_admin_pipe, directory_physical_identity,
     get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
 )
-from trisession.headless_coordinator import ALL_ROLES, HEX, IDLE_WAIT_SECONDS, ROLES, RUN_TIMEOUT
+from trisession.headless_coordinator import ALL_ROLES, HEX, IDLE_WAIT_SECONDS, OPTIONAL_ROLES, ROLES, RUN_TIMEOUT
 from trisession.headless_job import run_headless_process
 from trisession import verify_hooks
 
@@ -40,6 +41,8 @@ _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._:-]{3,127}$")
 _BASE_OID_RE = re.compile(r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")
 SESSION_REUSE_MAX_TURNS = 4
 SESSION_REUSE_CONTEXT_CAP = 0.70
+_SESSION_WORKSPACES: dict[tuple[str, str], str] = {}
+_SESSION_WORKSPACES_LOCK = threading.Lock()
 
 
 CLI_PATHS = {
@@ -49,6 +52,13 @@ CLI_PATHS = {
 OPT_IN_CLI_PATHS = {
     "opencode": ".opencode/bin/opencode.exe",
 }
+OPT_IN_ALT_PATHS = {
+    "opencode": (
+        ".opencode/bin/opencode.exe",
+        "AppData/Local/Programs/ai.opencode.desktop/resources/opencode-cli.exe",
+    ),
+}
+_SESSION_REUSE_ROLES = ("antigravity", "kimicode", "codex", "opencode", "dsh")
 
 _UTF8_CHILD_ENV = {
     "PYTHONUTF8": "1",
@@ -75,7 +85,10 @@ def _utf8_child_env() -> dict[str, str]:
 
 def _child_env(role: str) -> dict[str, str]:
     env = _utf8_child_env()
-    for key in ("ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_V8_COVERAGE"):
+    for key in (
+        "ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
+        "NODE_V8_COVERAGE", "PYTHONSTARTUP", "PYTHONPATH", "ELECTRON_NO_ASAR",
+    ):
         env.pop(key, None)
     if role == "dsh":
         env["ELECTRON_RUN_AS_NODE"] = "1"
@@ -112,7 +125,7 @@ def prefix_fingerprint(role: str, run: dict) -> str:
 
 
 def _valid_resume_session_id(role: str, run: dict) -> str:
-    if role not in ("antigravity", "kimicode") or not isinstance(run, dict):
+    if role not in _SESSION_REUSE_ROLES or not isinstance(run, dict):
         return ""
     raw_sid = run.get("resumeSessionId")
     if not isinstance(raw_sid, str):
@@ -191,16 +204,27 @@ def _measure_worker_context_ratio(stdout_bytes: bytes, cumulative_chars: int, in
 
 
 def command(role, executable, workspace, run):
+    run_obj = run if isinstance(run, dict) else {}
+    resume_sid = _valid_resume_session_id(role, run_obj)
     if role == "opencode":
-        prompt = _zero_context_handoff_prompt(run)
-        if isinstance(run, dict) and run.get("reworkFeedback"):
-            prompt += "\nRework Feedback:\n" + _sanitize_cli_text(run["reworkFeedback"])
-        return [str(executable), "run", "--format", "json", "--dir", str(workspace), prompt]
-    payload = _stable_pinned_spec(run if isinstance(run, dict) else {})
+        prompt = _zero_context_handoff_prompt(run_obj)
+        if run_obj.get("reworkFeedback"):
+            prompt += "\nRework Feedback:\n" + _sanitize_cli_text(run_obj["reworkFeedback"])
+        argv = [str(executable), "run", "--format", "json", "--dir", str(workspace)]
+        if resume_sid:
+            argv.extend(["--session", resume_sid])
+        argv.append(prompt)
+        return argv
+    payload = _stable_pinned_spec(run_obj)
     prompt = WORKER_STATIC_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    if isinstance(run, dict) and run.get("reworkFeedback"):
-        prompt += "\n[VERIFY_REWORK_FEEDBACK]\n" + _sanitize_cli_text(run["reworkFeedback"])
-    resume_sid = _valid_resume_session_id(role, run if isinstance(run, dict) else {})
+    if run_obj.get("reworkFeedback"):
+        prompt += "\n[VERIFY_REWORK_FEEDBACK]\n" + _sanitize_cli_text(run_obj["reworkFeedback"])
+    if role == "codex":
+        if resume_sid:
+            return [str(executable), "exec", "resume", "--json", "--skip-git-repo-check",
+                    "-c", 'sandbox_mode="workspace-write"', resume_sid, prompt]
+        return [str(executable), "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check",
+                "-C", str(workspace), prompt]
     if role == "antigravity":
         argv = [str(executable), "--print", prompt, "--mode", "accept-edits", "--sandbox",
                 "--disable-slash-commands", "--output-format", "json"]
@@ -209,9 +233,13 @@ def command(role, executable, workspace, run):
         argv.extend(["--add-dir", str(workspace)])
         return argv
     if role == "dsh":
-        return [str(executable), "--expose-internals", str(_dsh_cli_js(Path(executable))),
+        argv = [str(executable), "--expose-internals", str(_dsh_cli_js(Path(executable))),
                 "--profile", "headless", "--json", "--permission-mode", "workspace-write",
-                "--approval-policy", "never", "--add-dir", str(workspace), prompt]
+                "--approval-policy", "never", "--add-dir", str(workspace)]
+        if resume_sid:
+            argv.extend(["--session-id", resume_sid])
+        argv.append(prompt)
+        return argv
     argv = [str(executable), "--prompt", prompt, "--output-format", "stream-json"]
     if resume_sid:
         argv.extend(["--session", resume_sid])
@@ -219,13 +247,49 @@ def command(role, executable, workspace, run):
     return argv
 
 
+def _parse_jsonl_events(output: str) -> list[dict]:
+    events: list[dict] = []
+    for line in str(output or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            events.append(obj)
+    return events
+
+
 def session_id(role, output):
     if role == "antigravity":
         obj = json.loads(output)
         return obj.get("conversation_id") if isinstance(obj, dict) and obj.get("status") == "SUCCESS" else None
+    if role == "codex":
+        events = _parse_jsonl_events(output)
+        if not events:
+            return None
+        completed = any(
+            event.get("type") in ("turn.completed", "final")
+            or event.get("status") in ("completed", "SUCCESS")
+            for event in events
+        )
+        if not completed:
+            return None
+        for event in reversed(events):
+            for candidate in (
+                event.get("thread_id"),
+                event.get("session_id"),
+                event.get("sessionId"),
+                (event.get("thread") or {}).get("id") if isinstance(event.get("thread"), dict) else None,
+            ):
+                if isinstance(candidate, str) and candidate.strip():
+                    return candidate.strip()
+        return None
     if role == "dsh":
-        events = [json.loads(line) for line in output.splitlines() if line.strip()]
-        if not events or not all(isinstance(event, dict) for event in events):
+        events = _parse_jsonl_events(output)
+        if not events:
             return None
         final = events[-1]
         reason = final.get("reason")
@@ -239,8 +303,8 @@ def session_id(role, output):
             return None
         return sid
     if role == "opencode":
-        events = [json.loads(line) for line in output.splitlines() if line.strip()]
-        if not events or not all(isinstance(event, dict) for event in events):
+        events = _parse_jsonl_events(output)
+        if not events:
             return None
         completed = any(
             event.get("type") in ("step_finish", "message.completed", "text", "session.idle")
@@ -260,13 +324,14 @@ def session_id(role, output):
                 if isinstance(candidate, str) and candidate.strip():
                     return candidate.strip()
         return None
-    events = [json.loads(line) for line in output.splitlines() if line.strip()]
-    if (not events or not all(isinstance(event, dict) for event in events)
+    events = _parse_jsonl_events(output)
+    if (not events
             or events[-1].get("type") != "session.resume_hint"
             or not any(event.get("role") == "assistant" and not event.get("tool_calls") and event.get("content")
                        for event in events)):
         return None
-    return events[-1].get("session_id")
+    sid = events[-1].get("session_id")
+    return sid.strip() if isinstance(sid, str) and sid.strip() else None
 
 
 def _emit_desktop_event(on_event, *, task_id: str, role: str, kind: str, text: str, meta: dict | None = None) -> None:
@@ -284,25 +349,152 @@ def _emit_desktop_event(on_event, *, task_id: str, role: str, kind: str, text: s
         pass
 
 
+def _verify_pinned_cli_binary(role: str, pin: dict, *, allow_opt_in: bool = False) -> Path:
+    """Validate pinned CLI binary existence, non-reparse physical identity, and exact SHA-256."""
+    if not isinstance(pin, dict) or not isinstance(pin.get("path"), str) or not isinstance(pin.get("sha256"), str):
+        raise ValueError("desktop CLI pin does not match")
+    cli = Path(pin["path"])
+    if role == "dsh":
+        cli_dir = directory_physical_identity(str(cli.parent))
+        res_dir = cli.parent / "resources"
+        res_id = directory_physical_identity(str(res_dir))
+        asar = res_dir / "app.asar"
+        expected_asar_sha = str(pin.get("asarSha256") or "")
+        if (not cli.is_absolute() or cli.name.casefold() != "deepseek harness.exe"
+                or not cli_dir.get("ok") or cli_dir.get("hasReparseAncestor")
+                or not res_id.get("ok") or res_id.get("hasReparseAncestor")
+                or Path(res_id["realPath"]) != res_dir
+                or cli.resolve(strict=True) != cli or not cli.is_file()
+                or not asar.is_file() or asar.resolve(strict=True) != asar
+                or not HEX.fullmatch(expected_asar_sha)
+                or _file_sha256(cli) != pin["sha256"]
+                or _file_sha256(asar) != expected_asar_sha):
+            raise ValueError("desktop CLI pin does not match")
+        return cli
+
+    if role == "codex":
+        if not allow_opt_in or not cli.is_absolute() or cli.name.casefold() not in ("codex.exe", "codex"):
+            raise ValueError("desktop CLI pin does not match")
+        real_cli = cli.resolve(strict=True)
+        winapps_prefix = (Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps").as_posix().casefold() + "/"
+        is_msix = cli.as_posix().casefold().startswith(winapps_prefix)
+        if not is_msix and real_cli != cli:
+            raise ValueError("desktop CLI pin does not match")
+        real_parent_id = directory_physical_identity(str(real_cli.parent))
+        if (not real_parent_id.get("ok") or real_parent_id.get("hasReparseAncestor")
+                or not real_cli.is_file() or _file_sha256(real_cli) != pin["sha256"]):
+            raise ValueError("desktop CLI pin does not match")
+        return real_cli
+
+    if role == "opencode":
+        if not allow_opt_in:
+            raise ValueError("desktop CLI pin does not match")
+        home = Path.home()
+        allowed_opencode = {home / rel for rel in OPT_IN_ALT_PATHS["opencode"]}
+        parent_id = directory_physical_identity(str(cli.parent))
+        if (cli not in allowed_opencode or cli.resolve(strict=True) != cli
+                or not parent_id.get("ok") or parent_id.get("hasReparseAncestor")
+                or not cli.is_file() or _file_sha256(cli) != pin["sha256"]):
+            raise ValueError("desktop CLI pin does not match")
+        return cli
+
+    if role not in CLI_PATHS:
+        raise ValueError("unsupported headless role")
+    parent_id = directory_physical_identity(str(cli.parent))
+    if (cli != Path.home() / CLI_PATHS[role] or cli.resolve(strict=True) != cli
+            or not parent_id.get("ok") or parent_id.get("hasReparseAncestor")
+            or not cli.is_file()
+            or hashlib.sha256(cli.read_bytes()).hexdigest() != pin["sha256"]):
+        raise ValueError("desktop CLI pin does not match")
+    return cli
+
+
+def _cli_health_file_path(deployment_id: str) -> Path:
+    safe_dep = re.sub(r"[^A-Za-z0-9._-]", "_", str(deployment_id or "local").strip() or "local")
+    return Path(tempfile.gettempdir()) / "teamup-workbench" / f"cli-health-{safe_dep}.json"
+
+
+def probe_configured_clis(
+    config: dict,
+    *,
+    deployment_id: str = "",
+    health_path: Path | None = None,
+) -> dict:
+    """Zero-token read-only probe of all configured CLI pins, writing an atomic health summary."""
+    cli_map = config.get("cli") if isinstance(config, dict) and isinstance(config.get("cli"), dict) else {}
+    roles_out: dict[str, dict] = {}
+    for role in ALL_ROLES:
+        pin = cli_map.get(role)
+        if not isinstance(pin, dict):
+            continue
+        allow_opt = role in ("opencode", "codex")
+        ok = False
+        err_code = ""
+        try:
+            _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt)
+            ok = True
+        except (OSError, ValueError, TypeError) as exc:
+            err_code = str(exc) or type(exc).__name__
+        roles_out[role] = {
+            "configured": True,
+            "pinVerified": ok,
+            "online": ok,
+            "mode": "headless_cli_on_demand",
+            "cacheStrategy": "task_scoped_session_reuse" if role in _SESSION_REUSE_ROLES else "static_prefix",
+            "version": str(pin.get("version") or ""),
+            **({"error": err_code} if err_code else {}),
+        }
+    report = {
+        "schema": "teamup.cli_health.v1",
+        "deploymentId": str(deployment_id or ""),
+        "checkedAt": time.time(),
+        "cliCount": len(roles_out),
+        "onlineCount": sum(1 for item in roles_out.values() if item.get("online")),
+        "roles": roles_out,
+    }
+    target = health_path if health_path is not None else _cli_health_file_path(deployment_id)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".cli-health-", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(report, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+    return report
+
+
 def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = False, session_cache=None):
     stdout, stderr, code, native_id = b"", b"", 0, None
     reason, win_error = "worktree_identity", None
     verify_extra: dict[str, object] = {}
     task_id = str((run or {}).get("taskId") or "") if isinstance(run, dict) else ""
     active_paths = {**CLI_PATHS, **OPT_IN_CLI_PATHS} if allow_opt_in else CLI_PATHS
-    active_roles = set(ALL_ROLES) | (set(OPT_IN_CLI_PATHS) if allow_opt_in else set())
+    active_roles = set(ALL_ROLES) if allow_opt_in else (set(ROLES) | set(OPTIONAL_ROLES) - {"opencode", "codex"})
     effective_run = dict(run) if isinstance(run, dict) else run
+    used_cached_session = False
     if isinstance(session_cache, dict) and isinstance(effective_run, dict):
         cached = session_cache.get(role)
-        if isinstance(cached, dict) and cached.get("taskId") == task_id:
+        ws_str = str(effective_run.get("workspace") or "")
+        cached_turns = int(cached.get("turns") or 0) if isinstance(cached, dict) else 0
+        cached_sid = str(cached.get("sessionId") or "") if isinstance(cached, dict) else ""
+        with _SESSION_WORKSPACES_LOCK:
+            recorded_ws = _SESSION_WORKSPACES.get((role, cached_sid)) if cached_sid else None
+        ws_ok = recorded_ws is None or recorded_ws == ws_str
+        if (isinstance(cached, dict) and cached.get("taskId") == task_id
+                and ws_ok and cached_turns < SESSION_REUSE_MAX_TURNS):
             if not effective_run.get("resumeSessionId"):
                 effective_run.setdefault("resumeSessionId", cached.get("sessionId"))
                 effective_run.setdefault("resumeTaskId", cached.get("taskId"))
-                effective_run.setdefault("resumeTurns", cached.get("turns", 0))
+                effective_run.setdefault("resumeTurns", cached_turns)
+                used_cached_session = bool(_valid_resume_session_id(role, effective_run))
         elif cached is not None:
             session_cache.pop(role, None)
     try:
-        if role not in active_roles or (role != "dsh" and role not in active_paths):
+        if role not in active_roles or (role not in ("dsh", "codex") and role not in active_paths):
             raise ValueError("unsupported headless role")
         workspace = Path(effective_run["workspace"])
         if (workspace.parent != root / "attempts" or not re.fullmatch(r"[a-f0-9]{32}", workspace.name)
@@ -318,27 +510,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 or effective_run["workspaceIdentity"] != [str(identity["dev"]), str(identity["ino"])]):
             raise ValueError("worktree identity unavailable")
         reason = "cli_pin"
-        cli = Path(pin["path"])
-        if role == "dsh":
-            cli_dir = directory_physical_identity(str(cli.parent))
-            res_dir = cli.parent / "resources"
-            res_id = directory_physical_identity(str(res_dir))
-            asar = res_dir / "app.asar"
-            expected_asar_sha = str(pin.get("asarSha256") or "")
-            if (not cli.is_absolute() or cli.name.casefold() != "deepseek harness.exe"
-                    or not cli_dir.get("ok") or cli_dir.get("hasReparseAncestor")
-                    or not res_id.get("ok") or res_id.get("hasReparseAncestor")
-                    or Path(res_id["realPath"]) != res_dir
-                    or cli.resolve(strict=True) != cli or not cli.is_file()
-                    or not asar.is_file() or asar.resolve(strict=True) != asar
-                    or not HEX.fullmatch(expected_asar_sha)
-                    or _file_sha256(cli) != pin["sha256"]
-                    or _file_sha256(asar) != expected_asar_sha):
-                raise ValueError("desktop CLI pin does not match")
-        elif (cli != Path.home() / active_paths[role] or cli.resolve(strict=True) != cli
-                or not cli.is_file()
-                or hashlib.sha256(cli.read_bytes()).hexdigest() != pin["sha256"]):
-            raise ValueError("desktop CLI pin does not match")
+        cli = _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt_in)
         reason = "prompt_invalid"
         _ = command(role, cli, workspace, effective_run)
         reason = "spawn_error"
@@ -354,9 +526,11 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             else:
                 job_budget = float(RUN_TIMEOUT)
         job_deadline = time.monotonic() + job_budget
+        prior_turns = int(effective_run.get("resumeTurns") or 0) if _valid_resume_session_id(role, effective_run) else 0
         raw_max_rework = effective_run.get("maxReworkTurns", 1) if verify_material is not None else 1
         try:
-            max_turns = max(1, min(SESSION_REUSE_MAX_TURNS, int(raw_max_rework)))
+            rem_cap = max(1, SESSION_REUSE_MAX_TURNS - max(0, prior_turns))
+            max_turns = max(1, min(rem_cap, int(raw_max_rework)))
         except (TypeError, ValueError):
             max_turns = 1
         try:
@@ -369,6 +543,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         cumulative_chars = 0
         last_turn_sid = ""
         rework_feedback = ""
+        cached_fallback_tried = False
 
         for turn_idx in range(1, max_turns + 1):
             if stop.is_set():
@@ -379,21 +554,29 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 outcome, reason, native_id = "timed_out", "timed_out", None
                 break
 
+            cli = _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt_in)
             turn_run = dict(effective_run)
             if turn_idx > 1:
                 turn_run["reworkFeedback"] = rework_feedback
+                total_turns_so_far = prior_turns + turn_idx - 1
                 if (
-                    role in ("antigravity", "kimicode")
+                    role in _SESSION_REUSE_ROLES
                     and last_turn_sid
                     and _SAFE_SESSION_ID_RE.fullmatch(last_turn_sid)
                     and cur_ctx_ratio < SESSION_REUSE_CONTEXT_CAP
+                    and total_turns_so_far < SESSION_REUSE_MAX_TURNS
                 ):
                     turn_run["resumeSessionId"] = last_turn_sid
                     turn_run["resumeTaskId"] = task_id
+                    turn_run["resumeTurns"] = total_turns_so_far
                     session_reused_count += 1
                 else:
                     turn_run.pop("resumeSessionId", None)
+                    turn_run["resumeTurns"] = 0
+                    prior_turns = 0
                     session_reset_count += 1
+            elif _valid_resume_session_id(role, turn_run):
+                session_reused_count += 1
 
             argv = command(role, cli, workspace, turn_run)
             reused = bool(_valid_resume_session_id(role, turn_run))
@@ -428,7 +611,38 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 if isinstance(native_id, str) and 0 < len(native_id) <= 256:
                     outcome, reason = "completed", "completed"
             if outcome != "completed":
-                break
+                if (turn_idx == 1 and used_cached_session and not cached_fallback_tried
+                        and outcome == "cli_failed" and (job_deadline - time.monotonic()) > 10.0):
+                    cached_fallback_tried = True
+                    used_cached_session = False
+                    effective_run.pop("resumeSessionId", None)
+                    effective_run["resumeTurns"] = 0
+                    prior_turns = 0
+                    session_reset_count += 1
+                    if isinstance(session_cache, dict):
+                        session_cache.pop(role, None)
+                    # Retry fresh Turn 1 without expired/stale cached session
+                    turn_run_fresh = dict(effective_run)
+                    cli = _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt_in)
+                    argv = command(role, cli, workspace, turn_run_fresh)
+                    result = run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), job_deadline - time.monotonic()),
+                                                  cancelled=stop.is_set, env=_child_env(role))
+                    stdout, stderr, code = result.stdout, result.stderr, result.exit_code
+                    if result.status == "exited":
+                        outcome, reason = "cli_failed", "cli_exit" if code else "output_parse"
+                    else:
+                        outcome = reason = {"timeout": "timed_out", "cancelled": "cancelled",
+                                            "output_limit": "output_limit"}[result.status]
+                    native_id = None
+                    if outcome == "cli_failed" and code == 0:
+                        try:
+                            native_id = session_id(role, stdout.decode("utf-8-sig"))
+                        except (UnicodeError, ValueError):
+                            pass
+                        if isinstance(native_id, str) and 0 < len(native_id) <= 256:
+                            outcome, reason = "completed", "completed"
+                if outcome != "completed":
+                    break
 
             last_turn_sid = native_id.strip()
             if verify_material is not None:
@@ -486,14 +700,23 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         outcome = "launch_failed"
         win_error = getattr(exc, "winerror", None)
     if isinstance(session_cache, dict):
-        if (outcome == "completed" and role in ("antigravity", "kimicode")
+        if (outcome == "completed" and role in _SESSION_REUSE_ROLES
                 and isinstance(native_id, str) and _SAFE_SESSION_ID_RE.fullmatch(native_id.strip())):
-            prev_turns = int(effective_run.get("resumeTurns") or 0) if _valid_resume_session_id(role, effective_run) else 0
-            next_turns = prev_turns + 1
+            base_turns = int(effective_run.get("resumeTurns") or 0) if _valid_resume_session_id(role, effective_run) else 0
+            next_turns = base_turns + max(1, rework_turns)
             if next_turns >= SESSION_REUSE_MAX_TURNS:
                 session_cache.pop(role, None)
             else:
-                session_cache[role] = {"taskId": task_id, "sessionId": native_id.strip(), "turns": next_turns}
+                clean_sid = native_id.strip()
+                with _SESSION_WORKSPACES_LOCK:
+                    if len(_SESSION_WORKSPACES) >= 256:
+                        _SESSION_WORKSPACES.clear()
+                    _SESSION_WORKSPACES[(role, clean_sid)] = str(workspace)
+                session_cache[role] = {
+                    "taskId": task_id,
+                    "sessionId": clean_sid,
+                    "turns": next_turns,
+                }
         else:
             session_cache.pop(role, None)
     receipt = {"outcome": outcome, "reasonCode": reason, "exitCode": code,
@@ -553,9 +776,15 @@ def main():
     requests = {}
     idle_until = {}
     session_cache = {}
+    dep_id = str(descriptor.get("deployment_id") or "")
+    probe_configured_clis(config, deployment_id=dep_id)
+    last_health_probe = time.monotonic()
     with ThreadPoolExecutor(max_workers=len(configured_roles)) as workers:
         try:
             while caller.session_id == active_console_session_id():
+                if time.monotonic() - last_health_probe >= 60.0:
+                    probe_configured_clis(config, deployment_id=dep_id)
+                    last_health_probe = time.monotonic()
                 for role in configured_roles:
                     if role in running:
                         run_id, result, stop = running[role]
@@ -579,7 +808,7 @@ def main():
                         stop = threading.Event()
                         result = workers.submit(
                             run_job, role, config["cli"][role], public.parent, run, stop,
-                            session_cache=session_cache,
+                            allow_opt_in=True, session_cache=session_cache,
                         )
                         running[role] = (run["id"], result, stop)
                     elif response:

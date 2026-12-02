@@ -11,12 +11,13 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 from uuid import uuid4
 
 INSTALL_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALL_ROOT / "src"))
-from trisession import ops_engine, policy_bridge  # noqa: E402
+from trisession import cc_switch_engine, ops_engine, policy_bridge  # noqa: E402
 from trisession.admin_auth import (  # noqa: E402
     call_admin_pipe, get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
 )
@@ -53,6 +54,7 @@ def main() -> int:
     window.add_argument("--detach-console", action="store_true")
     window.add_argument("--registration-path", type=Path, default=None)
     window.add_argument("--no-auto-hide", action="store_true")
+    window.add_argument("--cc-switch-dir", type=Path, default=None)
     register = commands.add_parser("register")
     register.add_argument("--connection-id", required=True)
     register.add_argument("--credential-sha", required=True)
@@ -101,6 +103,16 @@ def main() -> int:
     if (reg_path is None and args.same_desktop_high
             and os.name == "nt" and verify_protected_path(args.config_dir, exact_trust=True)):
         reg_path = args.config_dir / "approval-window.json"
+    dep_id = str(descriptor.get("deployment_id") or "")
+    safe_dep = re.sub(r"[^A-Za-z0-9._-]", "_", dep_id or "local")
+    switch_store = (
+        cc_switch_engine.SwitchQueueStore(
+            Path(tempfile.gettempdir()) / "teamup-workbench" / f"provider-switches-{safe_dep}.json"
+        )
+        if dep_id
+        else None
+    )
+    cc_dir = getattr(args, "cc_switch_dir", None)
     return run_window(
         call,
         manual_binding=args.same_desktop_high
@@ -110,6 +122,9 @@ def main() -> int:
             args.same_desktop_high or (token and (token.elevated or token.integrity_level == "High"))
         ),
         auto_hide_when_idle=bool(args.same_desktop_high and not args.no_auto_hide),
+        provider_switch_store=switch_store,
+        cc_switch_dir=cc_dir,
+        home_dir=cc_dir.parent if cc_dir is not None else None,
     )
 
 
@@ -331,6 +346,75 @@ def format_ops_summary_line(card: dict) -> str:
     return f"运行自检：{overall} · 宿主就绪 {ready}/{total} · 锁占用 {locks}"
 
 
+def format_provider_switch_preview(
+    req: dict,
+    *,
+    cc_switch_dir: Path | None = None,
+    home_dir: Path | None = None,
+) -> str:
+    if not isinstance(req, dict):
+        return ""
+    if req.get("settingsDigest") and req.get("providerName") and req.get("role"):
+        verified = req
+    else:
+        verified = cc_switch_engine.verify_switch_request_against_db(
+            req, cc_switch_dir=cc_switch_dir, home_dir=home_dir
+        )
+        if verified is None:
+            return ""
+    role = str(verified.get("role") or "")
+    prov = str(verified.get("providerName") or verified.get("providerId") or "")
+    return f"待确认切换 {role} 配置至「{prov}」（备份后原子写入）"
+
+
+def decide_provider_switch(
+    store: cc_switch_engine.SwitchQueueStore,
+    req: dict,
+    decision: str,
+    *,
+    cc_switch_dir: Path | None = None,
+    home_dir: Path | None = None,
+    require_high_il: bool = True,
+    _high_il_override: bool | None = None,
+) -> dict:
+    """Apply or reject a queued provider switch under High IL protection."""
+    req_id = str((req or {}).get("requestId") or "").strip()
+    if not req_id:
+        raise ValueError("missing_switch_request_id")
+    if decision == "reject":
+        updated = store.update_decision(req_id, status="rejected", applied=False)
+        return updated or {"ok": False, "status": "rejected", "applied": False}
+    if decision != "approve":
+        raise ValueError("invalid_switch_decision")
+    orig_digest = str(req.get("settingsDigest") or "").strip() if isinstance(req, dict) else ""
+    verified = cc_switch_engine.verify_switch_request_against_db(
+        req, cc_switch_dir=cc_switch_dir, home_dir=home_dir
+    )
+    if verified is None:
+        store.update_decision(req_id, status="failed", applied=False, error="provider_verification_failed")
+        raise ValueError("provider_verification_failed")
+    try:
+        receipt = cc_switch_engine.apply_provider_switch(
+            verified,
+            cc_switch_dir=cc_switch_dir,
+            home_dir=home_dir,
+            require_high_il=require_high_il,
+            _high_il_override=_high_il_override,
+            expected_settings_digest=orig_digest or verified.get("settingsDigest"),
+        )
+    except Exception as exc:
+        safe_err = ops_engine._redact_text(str(exc)) or type(exc).__name__
+        store.update_decision(req_id, status="failed", applied=False, error=safe_err)
+        raise
+    updated = store.update_decision(
+        req_id,
+        status="applied",
+        applied=True,
+        backup_dir=str(receipt.get("backupDir") or ""),
+    )
+    return updated or receipt
+
+
 def bring_window_to_front(app) -> bool:
     """Safely raise and focus the confirmation window without crashing on platform denials."""
     try:
@@ -368,6 +452,7 @@ class IdlePresentationController:
         self.auto_hide_when_idle = bool(auto_hide_when_idle)
         self._seen_cards: frozenset[tuple[str, str]] = frozenset()
         self._last_policy_target: str | None = None
+        self._last_switch_id: str | None = None
         self._manual_pinned: bool = False
 
     def mark_user_restored(self) -> None:
@@ -383,14 +468,19 @@ class IdlePresentationController:
         policy_target: str | None,
         challenge_active: bool,
         drawer_open: bool,
+        switch_request_id: str | None = None,
     ) -> str:
         keys = frozenset(card_keys)
         norm_policy = policy_target or None
-        new_arrival = bool(keys - self._seen_cards) or bool(
-            norm_policy and norm_policy != self._last_policy_target
+        norm_switch = switch_request_id or None
+        new_arrival = (
+            bool(keys - self._seen_cards)
+            or bool(norm_policy and norm_policy != self._last_policy_target)
+            or bool(norm_switch and norm_switch != self._last_switch_id)
         )
         self._seen_cards = keys
         self._last_policy_target = norm_policy
+        self._last_switch_id = norm_switch
         if new_arrival:
             self._manual_pinned = False
             return "show"
@@ -398,6 +488,7 @@ class IdlePresentationController:
             self.auto_hide_when_idle
             and not keys
             and norm_policy is None
+            and norm_switch is None
             and not challenge_active
             and not drawer_open
             and not self._manual_pinned
@@ -460,6 +551,9 @@ def run_window(
     ops_summary: dict | None = None,
     pending_policy_request: dict | None = None,
     auto_hide_when_idle: bool = False,
+    provider_switch_store: cc_switch_engine.SwitchQueueStore | None = None,
+    cc_switch_dir: Path | None = None,
+    home_dir: Path | None = None,
 ) -> int:
     import tkinter as tk
     from tkinter import ttk
@@ -582,6 +676,8 @@ def run_window(
     pending_policy_var = tk.StringVar(
         value=format_policy_request_preview(active_policy_request) if active_policy_request else ""
     )
+    active_switch_request: dict | None = None
+    pending_switch_var = tk.StringVar(value="")
 
     presenter = IdlePresentationController(auto_hide_when_idle=auto_hide_when_idle)
     drawer_open = False
@@ -642,6 +738,7 @@ def run_window(
         if (
             not cards
             and active_policy_request is None
+            and active_switch_request is None
             and not (challenge_text and challenge_expires > time.time())
             and not drawer_open
             and not presenter._manual_pinned
@@ -655,12 +752,14 @@ def run_window(
         nonlocal hide_timer
         challenge_active = bool(challenge_text and challenge_expires > time.time())
         policy_target = active_policy_request.get("target_policy") if active_policy_request else None
+        switch_req_id = active_switch_request.get("requestId") if active_switch_request else None
         card_keys = {(c["requestId"], c["displayedDigest"]) for c in cards}
         action = presenter.evaluate(
             card_keys=card_keys,
             policy_target=policy_target,
             challenge_active=challenge_active,
             drawer_open=drawer_open,
+            switch_request_id=switch_req_id,
         )
         if action == "show":
             show_window_now()
@@ -668,7 +767,7 @@ def run_window(
             if hide_timer is None:
                 hide_timer = app.after(delay_ms, _perform_idle_hide)
         else:
-            if not (not card_keys and policy_target is None and not challenge_active and not drawer_open):
+            if not (not card_keys and policy_target is None and switch_req_id is None and not challenge_active and not drawer_open):
                 cancel_hide_timer()
 
     def selected():
@@ -695,6 +794,16 @@ def run_window(
         else:
             if pending_policy_bar.winfo_manager():
                 pending_policy_bar.pack_forget()
+
+    def sync_pending_switch_banner():
+        if provider_switch_store is None:
+            return
+        if active_switch_request is not None:
+            if not pending_switch_bar.winfo_manager():
+                pending_switch_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        else:
+            if pending_switch_bar.winfo_manager():
+                pending_switch_bar.pack_forget()
 
     def show(_event=None):
         nonlocal displayed_key
@@ -785,7 +894,26 @@ def run_window(
         )
 
     def refresh(*, hide_delay_ms: int = 400):
-        nonlocal start_will_queue, active_policy_request
+        nonlocal start_will_queue, active_policy_request, active_switch_request
+        if provider_switch_store is not None:
+            try:
+                pending_sw = provider_switch_store.list_items(status="pending_approval")
+                verified_sw = None
+                for cand in pending_sw:
+                    verified_sw = cc_switch_engine.verify_switch_request_against_db(
+                        cand, cc_switch_dir=cc_switch_dir, home_dir=home_dir,
+                    )
+                    if verified_sw is not None:
+                        break
+                active_switch_request = verified_sw
+                if pending_sw and verified_sw is None:
+                    feedback.set("配置切换请求未通过 cc-switch 数据库校验。")
+            except Exception:
+                active_switch_request = None
+            pending_switch_var.set(
+                format_provider_switch_preview(active_switch_request) if active_switch_request else ""
+            )
+            sync_pending_switch_banner()
         try:
             result = call("approval_pending")
             if isinstance(result, dict) and result.get("ok") is True:
@@ -905,6 +1033,75 @@ def run_window(
     if auto_hide_when_idle:
         ttk.Button(header_btns, text="收起", style="Secondary.TButton", command=dismiss_to_taskbar).pack(side=tk.RIGHT)
         app.protocol("WM_DELETE_WINDOW", dismiss_to_taskbar)
+
+    if provider_switch_store is not None:
+        pending_switch_bar = ttk.Frame(frame, padding=(10, 6), style="Banner.TFrame")
+        ttk.Label(pending_switch_bar, textvariable=pending_switch_var, style="Banner.TLabel", wraplength=280).pack(
+            side=tk.LEFT, padx=(0, 8)
+        )
+        switch_mouse = MouseApproval()
+        reject_switch_btn = ttk.Button(
+            pending_switch_bar,
+            text="拒绝",
+            style="Secondary.TButton",
+            command=lambda: _reject_pending_switch(),
+        )
+        reject_switch_btn.pack(side=tk.RIGHT, padx=(4, 0))
+        apply_switch_btn = tk.Label(
+            pending_switch_bar,
+            text="确认切号",
+            relief="flat",
+            padx=10,
+            pady=4,
+            bg="#D97706",
+            fg="#FFFFFF",
+            font=font_small,
+            takefocus=False,
+            cursor="hand2",
+        )
+        apply_switch_btn.pack(side=tk.RIGHT)
+
+        def _reject_pending_switch():
+            nonlocal active_switch_request
+            req = active_switch_request
+            if not req:
+                return
+            decide_provider_switch(provider_switch_store, req, "reject")
+            active_switch_request = None
+            pending_switch_var.set("")
+            sync_pending_switch_banner()
+            feedback.set("已拒绝配置切换申请。")
+            apply_presentation(delay_ms=1800)
+
+        def confirm_pending_switch(event):
+            nonlocal active_switch_request
+            inside = 0 <= event.x < apply_switch_btn.winfo_width() and 0 <= event.y < apply_switch_btn.winfo_height()
+            req = active_switch_request
+            req_id = req.get("requestId") if req else None
+            if not switch_mouse.release(req_id if inside and req_id else None):
+                return
+            try:
+                res = decide_provider_switch(
+                    provider_switch_store, req, "approve",
+                    cc_switch_dir=cc_switch_dir, home_dir=home_dir, require_high_il=True,
+                )
+                feedback.set(f"已物理确认切换 {req.get('role')} -> {req.get('providerName')}（已备份）。" if res.get("applied") else "切换未生效。")
+            except PermissionError:
+                feedback.set("配置切换需要 High IL 确认窗权限。")
+            except Exception as exc:
+                safe_err = re.sub(r"[\r\n\t]+", " ", ops_engine._redact_text(str(exc))).strip()[:160]
+                feedback.set(f"切换失败：{safe_err or type(exc).__name__}")
+            active_switch_request = None
+            pending_switch_var.set("")
+            sync_pending_switch_banner()
+            apply_presentation(delay_ms=1800)
+
+        apply_switch_btn.bind(
+            "<ButtonPress-1>",
+            lambda _event: switch_mouse.press(active_switch_request.get("requestId") if active_switch_request else None),
+        )
+        apply_switch_btn.bind("<ButtonRelease-1>", confirm_pending_switch)
+        apply_switch_btn.bind("<Leave>", lambda _event: switch_mouse.cancel())
 
     if manual_binding:
         pending_policy_bar = ttk.Frame(frame, padding=(10, 6), style="Banner.TFrame")

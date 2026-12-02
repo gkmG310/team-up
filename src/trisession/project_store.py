@@ -273,6 +273,18 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         )
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS workbench_task_state (
+                task_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE INDEX IF NOT EXISTS idx_task_messages_proj_id
             ON task_messages(project_id, id)
             """
@@ -571,3 +583,187 @@ def list_messages(
             (project_id, since_id, limit),
         ).fetchall()
     return [_row_to_message(row) for row in rows]
+
+
+def _row_to_task_state(row: sqlite3.Row | tuple) -> dict:
+    return {
+        "task_id": row[0],
+        "project_id": row[1],
+        "archived": bool(row[2]),
+        "deleted": bool(row[3]),
+        "title": row[4] or "",
+        "updated_at": row[5],
+    }
+
+
+def list_workbench_task_states(conn: sqlite3.Connection) -> dict[str, dict]:
+    rows = conn.execute(
+        """
+        SELECT task_id, project_id, archived, deleted, title, updated_at
+        FROM workbench_task_state
+        """
+    ).fetchall()
+    return {row[0]: _row_to_task_state(row) for row in rows}
+
+
+def move_task_to_project(
+    conn: sqlite3.Connection,
+    task_id: str,
+    target_project_id: str,
+    *,
+    title: str = "",
+) -> dict:
+    clean_task_id = _validate_task_id(task_id)
+    if not isinstance(target_project_id, str) or not _PROJECT_ID_RE.match(target_project_id):
+        raise ValueError("invalid_project_id")
+    clean_title = _optional_text(title, "title", MAX_TITLE).strip()
+    now = _utc_now()
+    with _write_tx(conn):
+        proj = conn.execute(
+            "SELECT archived FROM projects WHERE project_id = ?",
+            (target_project_id,),
+        ).fetchone()
+        if proj is None:
+            raise ValueError("unknown_project")
+        if bool(proj[0]):
+            raise ValueError("target_project_archived")
+        conn.execute(
+            """
+            INSERT INTO task_projects (task_id, project_id, assigned_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(task_id) DO UPDATE SET project_id = excluded.project_id
+            """,
+            (clean_task_id, target_project_id, now),
+        )
+        conn.execute(
+            "UPDATE task_messages SET project_id = ? WHERE task_id = ?",
+            (target_project_id, clean_task_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO workbench_task_state (task_id, project_id, archived, deleted, title, updated_at)
+            VALUES (?, ?, 0, 0, ?, ?)
+            ON CONFLICT(task_id) DO UPDATE SET
+                project_id = excluded.project_id,
+                deleted = 0,
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE workbench_task_state.title END,
+                updated_at = excluded.updated_at
+            """,
+            (clean_task_id, target_project_id, clean_title, now),
+        )
+        row = conn.execute(
+            """
+            SELECT task_id, project_id, archived, deleted, title, updated_at
+            FROM workbench_task_state
+            WHERE task_id = ?
+            """,
+            (clean_task_id,),
+        ).fetchone()
+    assert row is not None
+    return _row_to_task_state(row)
+
+
+def set_task_archived(
+    conn: sqlite3.Connection,
+    task_id: str,
+    archived: bool,
+    *,
+    project_id: str | None = None,
+    title: str = "",
+) -> dict:
+    clean_task_id = _validate_task_id(task_id)
+    if project_id is not None and (not isinstance(project_id, str) or not _PROJECT_ID_RE.match(project_id)):
+        raise ValueError("invalid_project_id")
+    clean_title = _optional_text(title, "title", MAX_TITLE).strip()
+    now = _utc_now()
+    with _write_tx(conn):
+        owner = project_id
+        if owner is not None:
+            proj_row = conn.execute(
+                "SELECT 1 FROM projects WHERE project_id = ?",
+                (owner,),
+            ).fetchone()
+            if proj_row is None:
+                raise ValueError("unknown_project")
+        else:
+            tp = conn.execute(
+                "SELECT project_id FROM task_projects WHERE task_id = ?",
+                (clean_task_id,),
+            ).fetchone()
+            owner = tp[0] if tp is not None else DEFAULT_PROJECT_ID
+        conn.execute(
+            """
+            INSERT INTO workbench_task_state (task_id, project_id, archived, deleted, title, updated_at)
+            VALUES (?, ?, ?, 0, ?, ?)
+            ON CONFLICT(task_id) DO UPDATE SET
+                archived = excluded.archived,
+                deleted = 0,
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE workbench_task_state.title END,
+                updated_at = excluded.updated_at
+            """,
+            (clean_task_id, owner, 1 if archived else 0, clean_title, now),
+        )
+        row = conn.execute(
+            """
+            SELECT task_id, project_id, archived, deleted, title, updated_at
+            FROM workbench_task_state
+            WHERE task_id = ?
+            """,
+            (clean_task_id,),
+        ).fetchone()
+    assert row is not None
+    return _row_to_task_state(row)
+
+
+def delete_workbench_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    project_id: str | None = None,
+    delete_messages: bool = True,
+) -> dict:
+    clean_task_id = _validate_task_id(task_id)
+    if project_id is not None and (not isinstance(project_id, str) or not _PROJECT_ID_RE.match(project_id)):
+        raise ValueError("invalid_project_id")
+    now = _utc_now()
+    with _write_tx(conn):
+        owner = project_id
+        if owner is not None:
+            proj_row = conn.execute(
+                "SELECT 1 FROM projects WHERE project_id = ?",
+                (owner,),
+            ).fetchone()
+            if proj_row is None:
+                raise ValueError("unknown_project")
+        else:
+            tp = conn.execute(
+                "SELECT project_id FROM task_projects WHERE task_id = ?",
+                (clean_task_id,),
+            ).fetchone()
+            owner = tp[0] if tp is not None else DEFAULT_PROJECT_ID
+        if delete_messages:
+            if project_id is not None:
+                conn.execute("DELETE FROM task_messages WHERE task_id = ? AND project_id = ?", (clean_task_id, owner))
+            else:
+                conn.execute("DELETE FROM task_messages WHERE task_id = ?", (clean_task_id,))
+        conn.execute(
+            """
+            INSERT INTO workbench_task_state (task_id, project_id, archived, deleted, title, updated_at)
+            VALUES (?, ?, 0, 1, '', ?)
+            ON CONFLICT(task_id) DO UPDATE SET
+                deleted = 1,
+                archived = 0,
+                updated_at = excluded.updated_at
+            """,
+            (clean_task_id, owner, now),
+        )
+        row = conn.execute(
+            """
+            SELECT task_id, project_id, archived, deleted, title, updated_at
+            FROM workbench_task_state
+            WHERE task_id = ?
+            """,
+            (clean_task_id,),
+        ).fetchone()
+    assert row is not None
+    return _row_to_task_state(row)

@@ -3818,6 +3818,380 @@ function findAll(el, pred, acc = []) {
         self.assertEqual(proc_reload.returncode, 0, msg=f"Reload/SSE pause VM test failed:\n{proc_reload.stderr}\n{proc_reload.stdout}")
         self.assertIn("RELOAD_SSE_PAUSE_VM_OK", proc_reload.stdout)
 
+    def test_phase13_cc_switch_quotas_provider_switch_and_task_context_manage(self):
+        from datetime import date as _date
+        from tests.test_cc_switch_engine import _create_fixture_db
+        from trisession import cc_switch_engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            cc_dir = home / ".cc-switch"
+            today = _date(2026, 12, 2)
+            _create_fixture_db(cc_dir, wal_mode=True, today=today)
+            snap_live = {
+                "task": {"id": "TASK-ACTIVE99", "title": "Active Live Task", "status": "executing"},
+                "queueCounts": {"pending": 1},
+                "agents": [{"id": "dsh", "activity": {"state": "working"}, "receipts": []}],
+                "stardust": {"notification": "pending_approval"},
+            }
+            q_store = cc_switch_engine.SwitchQueueStore(root / "switchq.json")
+            server, origin, _, db_path = self._start_server(
+                snapshot=snap_live,
+                cc_switch_dir=cc_dir,
+                quotas_provider=lambda: cc_switch_engine.read_cc_switch_snapshot(cc_dir, today=today)["quotas"],
+                provider_switch_store=q_store,
+                ops_provider=lambda: {
+                    "deployment_id": "DEP-SIX-PROD-62b3fb19",
+                    "ledger_id": "LEDGER-1",
+                    "services_ok": True,
+                    "services_verified": True,
+                    "hosts_verified": True,
+                    "locks_verified": False,
+                    "services": {"TeamUpCoordinator": "Running", "TeamUpSigner": "Running"},
+                    "host_configs": {
+                        r: {"present": True}
+                        for r in ("codex", "antigravity", "opencode", "kimicode", "kimiwork", "dsh")
+                    },
+                },
+            )
+            port = server.server_port
+            get_h = {"Origin": origin}
+            post_h = {"Origin": origin, "Content-Type": "application/json"}
+
+            # 1) Ops status: services_verified=True + locks_verified=False -> healthy (not false unverified)
+            st_ops, raw_ops, _ = self._req(port, "GET", "/api/ops/status", headers=get_h)
+            self.assertEqual(st_ops, 200)
+            ops_d = json.loads(raw_ops)
+            self.assertEqual(ops_d["statusCard"]["overallStatus"], "healthy")
+            self.assertFalse(ops_d["statusCard"]["locksVerified"])
+            self.assertTrue(ops_d["capabilities"]["quotaTelemetry"]["wired"])
+            self.assertEqual(ops_d["capabilities"]["quotaTelemetry"]["source"], "cc_switch_sqlite")
+            self.assertTrue(ops_d["capabilities"]["providerSwitch"]["wired"])
+
+            # 2) Quotas & Providers: real cacheHitRatio, zero secret leakage, Medium IL cannot apply switch
+            self.assertEqual(self._req(port, "GET", "/api/quotas")[0], 403)
+            self.assertEqual(self._req(port, "GET", "/api/providers")[0], 403)
+            st_q, raw_q, _ = self._req(port, "GET", "/api/quotas", headers=get_h)
+            self.assertEqual(st_q, 200)
+            q_d = json.loads(raw_q)
+            self.assertTrue(q_d["dbAvailable"])
+            self.assertAlmostEqual(q_d["quotas"]["codex"]["remainingRatio"], 0.75)
+            self.assertAlmostEqual(q_d["quotas"]["codex"]["cacheHitRatio"], round(2600 / 3000.0, 4))
+
+            st_p, raw_p, _ = self._req(port, "GET", "/api/providers", headers=get_h)
+            self.assertEqual(st_p, 200)
+            for forbidden in ("sk-secret-token-999-codex", "sk-secret-token-888-alt", "eyJsecretKimiToken777"):
+                self.assertNotIn(forbidden, raw_p.decode("utf-8"))
+
+            st_sw_bad, _, _ = self._req(port, "POST", "/api/providers/switch", body={"role": "codex", "providerId": "missing"}, headers=post_h)
+            self.assertEqual(st_sw_bad, 404)
+
+            st_sw, raw_sw, _ = self._req(
+                port, "POST", "/api/providers/switch",
+                body={"role": "codex", "providerId": "codex-alt", "reason": "quota switch"},
+                headers=post_h,
+            )
+            self.assertEqual(st_sw, 202)
+            sw_d = json.loads(raw_sw)
+            self.assertEqual(sw_d["status"], "pending_approval")
+            self.assertFalse(sw_d["applied"])
+            self.assertTrue(sw_d["requiresHighIl"])
+            self.assertNotIn("sk-secret-token", raw_sw.decode("utf-8"))
+
+            # 3) Task session management: create dest project & archived project, test move/archive/unarchive/delete + 409 guards
+            st_cp, raw_cp, _ = self._req(
+                port, "POST", "/api/projects",
+                body={"project_id": "proj-dest", "name": "目标项目", "workspace_path": "D:/Work/Dest"},
+                headers=post_h,
+            )
+            self.assertEqual(st_cp, 201)
+            from contextlib import closing
+            import sqlite3
+            from trisession import project_store
+            with closing(sqlite3.connect(db_path)) as conn:
+                project_store.create_project(conn, "已归档项目", "D:/Work/Arch", project_id="proj-arch")
+                conn.execute("UPDATE projects SET archived = 1 WHERE project_id = 'proj-arch'")
+                conn.commit()
+                project_store.append_message(conn, "proj-default", "task-draft-1", "user", "note", body="hello")
+
+            # Active live task (case-insensitive prefix) cannot be deleted or archived
+            self.assertEqual(self._req(port, "POST", "/api/tasks/live:TASK-ACTIVE99/manage", body={"action": "delete"}, headers=post_h)[0], 409)
+            self.assertEqual(self._req(port, "POST", "/api/tasks/LIVE:TASK-ACTIVE99/manage", body={"action": "archive"}, headers=post_h)[0], 409)
+            # Active live task CAN be moved to an active destination project
+            st_mv_live, _, _ = self._req(
+                port, "POST", "/api/tasks/live:TASK-ACTIVE99/manage",
+                body={"action": "move", "targetProjectId": "proj-dest", "title": "Active Live Task"},
+                headers=post_h,
+            )
+            self.assertEqual(st_mv_live, 200)
+            # Follow-up message & bakeoff-summary on moved live task pass _require_live_snapshot_task in proj-dest
+            st_msg_mv, _, _ = self._req(
+                port, "POST", "/api/tasks/TASK-ACTIVE99/messages",
+                body={"projectId": "proj-dest", "body": "follow up after move"},
+                headers=post_h,
+            )
+            self.assertEqual(st_msg_mv, 201)
+            st_get_mv, raw_get_mv, _ = self._req(
+                port, "GET", "/api/tasks/TASK-ACTIVE99/messages?project_id=proj-dest",
+                headers=get_h,
+            )
+            self.assertEqual(st_get_mv, 200)
+            self.assertIn("follow up after move", raw_get_mv.decode("utf-8"))
+            st_bk_mv, raw_bk_mv, _ = self._req(
+                port, "POST", "/api/lead/bakeoff-summary",
+                body={"projectId": "proj-dest", "taskId": "TASK-ACTIVE99"},
+                headers=post_h,
+            )
+            self.assertEqual(st_bk_mv, 409)
+            self.assertEqual(json.loads(raw_bk_mv)["code"], "not_a_bakeoff_task")
+            st_bk_bad, raw_bk_bad, _ = self._req(
+                port, "POST", "/api/lead/bakeoff-summary",
+                body={"projectId": "proj-arch", "taskId": "TASK-ACTIVE99"},
+                headers=post_h,
+            )
+            self.assertEqual(st_bk_bad, 409)
+            self.assertEqual(json.loads(raw_bk_bad)["code"], "project_id_mismatch")
+            # Cannot move to archived project
+            self.assertEqual(
+                self._req(port, "POST", "/api/tasks/task-draft-1/manage", body={"action": "move", "targetProjectId": "proj-arch"}, headers=post_h)[0],
+                400,
+            )
+            # Move, archive, unarchive, delete regular draft task
+            self.assertEqual(self._req(port, "POST", "/api/tasks/task-draft-1/manage", body={"action": "move", "targetProjectId": "proj-dest"}, headers=post_h)[0], 200)
+            self.assertEqual(self._req(port, "POST", "/api/tasks/task-draft-1/manage", body={"action": "archive"}, headers=post_h)[0], 200)
+            self.assertEqual(self._req(port, "POST", "/api/tasks/task-draft-1/manage", body={"action": "unarchive"}, headers=post_h)[0], 200)
+            st_pr, raw_pr, _ = self._req(port, "GET", "/api/projects", headers=get_h)
+            self.assertEqual(st_pr, 200)
+            pr_states = json.loads(raw_pr)["taskStates"]
+            self.assertEqual(pr_states["TASK-ACTIVE99"]["project_id"], "proj-dest")
+            self.assertFalse(pr_states["task-draft-1"]["archived"])
+            self.assertEqual(self._req(port, "POST", "/api/tasks/task-draft-1/manage", body={"action": "delete"}, headers=post_h)[0], 200)
+
+        # 4) Node VM UI verification: quota switcher + right-click context menu (move / archive / delete + live protection)
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable")
+        wb_js = Path(__file__).resolve().parents[1] / "window" / "kimi_vendor" / "workbench.js"
+        ui_vm = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const wbCode = fs.readFileSync(process.argv[1], 'utf8');
+
+class FakeNode {
+  constructor(tag, id = '') {
+    this.tagName = String(tag).toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.listeners = {};
+    this.dataset = {};
+    this.className = '';
+    this.style = { setProperty() {} };
+    this.classList = {
+      _set: new Set(),
+      add: (...a) => a.forEach((x) => this.classList._set.add(x)),
+      remove: (...a) => a.forEach((x) => this.classList._set.delete(x)),
+      toggle: (x, f) => (f === undefined ? (this.classList._set.has(x) ? this.classList._set.delete(x) : this.classList._set.add(x)) : (f ? this.classList._set.add(x) : this.classList._set.delete(x))),
+      contains: (x) => this.classList._set.has(x),
+    };
+    this.hidden = false;
+    this.disabled = false;
+    this.textContent = '';
+    this.value = '';
+    this.selected = false;
+    this.options = [];
+  }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  removeEventListener() {}
+  append(...items) {
+    for (const x of items) if (x && typeof x === 'object') {
+      this.children.push(x);
+      if (this.tagName === 'SELECT' && x.tagName === 'OPTION' && x.selected) this.value = x.value;
+    }
+  }
+  prepend(...items) { for (const x of items.reverse()) if (x && typeof x === 'object') this.children.unshift(x); }
+  replaceChildren(...items) { this.children = []; this.append(...items); }
+  setAttribute() {}
+  getAttribute() { return null; }
+  removeAttribute() {}
+  focus() {}
+  blur() {}
+  remove() { this.removed = true; }
+  contains(t) { return t === this || this.children.some((c) => c.contains && c.contains(t)); }
+  getBoundingClientRect() { return { left: 10, top: 10, right: 120, bottom: 40, width: 110, height: 30 }; }
+  click() { for (const fn of (this.listeners.click || [])) fn({ target: this, preventDefault() {}, stopPropagation() {} }); }
+  dispatchEvent(type, ev = {}) { for (const fn of (this.listeners[type] || [])) fn({ target: this, preventDefault() {}, stopPropagation() {}, ...ev }); }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+}
+
+const byId = new Map();
+function getEl(id) {
+  if (!byId.has(id)) byId.set(id, new FakeNode('div', id));
+  return byId.get(id);
+}
+['teamup-workbench', 'todos-split', 'teamup-draft', 'composer-send', 'draft-new-copy',
+ 'draft-status', 'draft-preview', 'draft-message', 'draft-history', 'workbench-stream',
+ 'workbench-filter-bar', 'teamup-task-view', 'chat-task-title', 'chat-project-tag',
+ 'chat-bakeoff-btn', 'chat-diff-btn', 'composer-mode', 'kanban-col-backlog',
+ 'kanban-col-executing', 'kanban-col-review', 'kanban-count-backlog', 'kanban-count-executing',
+ 'kanban-count-review', 'teamup-sessions', 'project-tree', 'new-task-btn', 'new-project-btn',
+ 'nav-quota-btn', 'teamup-quota-view', 'quota-summary-grid', 'quota-cards-grid', 'quota-sync-note',
+ 'ops-status-card', 'ops-status-msg'].forEach(getEl);
+getEl('approval-modal').hidden = true;
+getEl('project-modal').hidden = true;
+
+const manageCalls = [];
+const switchCalls = [];
+const sandbox = {
+  console, setTimeout, clearTimeout, URLSearchParams, Map, Set, Math, Object, Array, JSON, Date, Number, String, Boolean, Promise,
+  AbortSignal: { timeout: () => undefined },
+  crypto: { randomUUID: () => '11223344-5566-7788-99aa-bbccddeeff00' },
+  SANYUAN_WINDOW_META: { online: true, stale: false, lastSuccessAt: '2026-12-02T12:00:00Z' },
+  SANYUAN_SAMPLE: {
+    projectId: 'proj-default',
+    task: { id: 'TASK-ACTIVE1', title: 'Live Task' },
+    queueCounts: { pending: 0 },
+    agents: [{ id: 'dsh', activity: { state: 'working' }, receipts: [] }],
+    stardust: { notification: 'idle', sessions: {} },
+  },
+  document: {
+    body: getEl('body'),
+    head: getEl('head'),
+    getElementById: getEl,
+    querySelector: (sel) => (sel === '.workbench-v3' ? getEl('teamup-workbench') : null),
+    querySelectorAll: () => [],
+    createElement: (tag) => new FakeNode(tag),
+    createElementNS: (_ns, tag) => new FakeNode(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t ?? '') }),
+    addEventListener() {},
+  },
+  EventSource: function FakeES() {},
+  fetch: async (url, opts = {}) => {
+    const p = String(url);
+    if (p.startsWith('/api/projects')) {
+      return { ok: true, status: 200, async json() { return { ok: true, projects: [
+        { project_id: 'proj-default', name: '默认项目', workspace_path: 'D:/a' },
+        { project_id: 'proj-dest', name: '二号项目', workspace_path: 'D:/b' },
+      ], taskStates: {} }; } };
+    }
+    if (p === '/api/quotas') {
+      return { ok: true, status: 200, async json() { return { ok: true, dbAvailable: true, source: 'cc_switch_sqlite', quotas: {
+        codex: { source: 'cc_switch_sqlite', remainingRatio: 0.75, cacheHitRatio: 0.8667, todayCostUsd: 2.5, totalCostUsd: 10.0, requestCount: 10, providerCount: 2, activeProvider: { id: 'codex-official', name: 'OpenAI Official' } },
+      } }; } };
+    }
+    if (p === '/api/providers') {
+      return { ok: true, status: 200, async json() { return { ok: true, dbAvailable: true, pendingSwitches: [], roles: {
+        codex: [{ id: 'codex-official', name: 'OpenAI Official', isCurrent: true }, { id: 'codex-alt', name: 'Codex Relay', isCurrent: false }],
+      } }; } };
+    }
+    if (p === '/api/providers/switch') {
+      const b = JSON.parse(opts.body);
+      switchCalls.push(b);
+      return { ok: true, status: 202, async json() { return { ok: true, status: 'pending_approval', applied: false, requiresHighIl: true }; } };
+    }
+    if (p.includes('/manage')) {
+      const b = JSON.parse(opts.body);
+      manageCalls.push({ url: p, body: b });
+      return { ok: true, status: 200, async json() { return { ok: true, action: b.action, taskId: 'x', state: {} }; } };
+    }
+    if (p.startsWith('/api/ops/status')) {
+      return { ok: true, status: 200, async json() { return { ok: true, statusCard: {
+        overallStatus: 'healthy', servicesOk: true, servicesVerified: true, locksVerified: false,
+        hosts: { codex: { status: 'ready' }, dsh: { status: 'ready' } },
+        capabilities: { quotaTelemetry: { wired: true, source: 'cc_switch_sqlite' }, providerSwitch: { wired: true, pendingCount: 0 } },
+      } }; } };
+    }
+    return { ok: true, status: 200, async json() { return { ok: true, events: [], cursor: 0, latestSeq: 0, items: [], messages: [] }; } };
+  },
+  window: { innerWidth: 1280, innerHeight: 800, setTimeout, clearTimeout, addEventListener() {}, dispatchEvent() {}, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), sessionStorage: { getItem: () => null, setItem() {} }, localStorage: { getItem: () => null, setItem() {} } },
+  Event: function Event(t) { this.type = t; },
+};
+sandbox.window.document = sandbox.document;
+sandbox.window.fetch = sandbox.fetch;
+sandbox.window.EventSource = sandbox.EventSource;
+sandbox.window.SANYUAN_SAMPLE = sandbox.SANYUAN_SAMPLE;
+sandbox.window.SANYUAN_WINDOW_META = sandbox.SANYUAN_WINDOW_META;
+vm.runInNewContext(wbCode, sandbox);
+
+function findAll(el, pred, acc = []) {
+  if (!el || typeof el !== 'object') return acc;
+  if (pred(el)) acc.push(el);
+  for (const ch of (el.children || [])) findAll(ch, pred, acc);
+  return acc;
+}
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 80));
+  // Create a fresh draft task in proj-default, open its context menu via contextmenu event
+  getEl('new-task-btn').click();
+  await new Promise((r) => setTimeout(r, 20));
+  const navItems = findAll(getEl('project-tree'), (n) => String(n.className || '').includes('task-nav-item'));
+  assert(navItems.length >= 2, 'Expected live task + new draft task in tree');
+
+  // 1) Active live task menu MUST disable archive & delete, allow move
+  const liveBtn = navItems.find((b) => String(b.dataset.taskId || '').startsWith('live:'));
+  assert(liveBtn, 'Live task button expected');
+  liveBtn.dispatchEvent('contextmenu', { clientX: 40, clientY: 50 });
+  let menu = findAll(getEl('teamup-workbench'), (n) => n.id === 'task-context-menu' && !n.removed).slice(-1)[0];
+  assert(menu, 'Context menu expected on right-click');
+  const liveArchBtn = findAll(menu, (n) => n.textContent === '归档会话')[0];
+  const liveDelBtn = findAll(menu, (n) => n.textContent === '删除会话')[0];
+  assert.strictEqual(liveArchBtn.disabled, true, 'Active live task archive button must be disabled');
+  assert.strictEqual(liveDelBtn.disabled, true, 'Active live task delete button must be disabled');
+
+  // 2) Draft task: archive -> unarchive -> move -> delete
+  const draftBtn = navItems.find((b) => !String(b.dataset.taskId || '').startsWith('live:'));
+  assert(draftBtn, 'Draft task button expected');
+  draftBtn.dispatchEvent('contextmenu', { clientX: 60, clientY: 80 });
+  menu = findAll(getEl('teamup-workbench'), (n) => n.id === 'task-context-menu' && !n.removed).slice(-1)[0];
+  findAll(menu, (n) => n.textContent === '归档会话')[0].click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(manageCalls[0].body.action, 'archive');
+
+  // Move draft task to proj-dest
+  const movedDraftBtn = findAll(getEl('project-tree'), (n) => n.dataset?.taskId === draftBtn.dataset.taskId)[0];
+  movedDraftBtn.dispatchEvent('contextmenu', { clientX: 60, clientY: 80 });
+  menu = findAll(getEl('teamup-workbench'), (n) => n.id === 'task-context-menu' && !n.removed).slice(-1)[0];
+  findAll(menu, (n) => n.textContent === '二号项目')[0].click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(manageCalls[1].body.action, 'move');
+  assert.strictEqual(manageCalls[1].body.targetProjectId, 'proj-dest');
+
+  // Delete draft task
+  const delDraftBtn = findAll(getEl('project-tree'), (n) => n.dataset?.taskId === draftBtn.dataset.taskId)[0];
+  delDraftBtn.dispatchEvent('contextmenu', { clientX: 60, clientY: 80 });
+  menu = findAll(getEl('teamup-workbench'), (n) => n.id === 'task-context-menu' && !n.removed).slice(-1)[0];
+  findAll(menu, (n) => n.textContent === '删除会话')[0].click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(manageCalls[2].body.action, 'delete');
+
+  // 3) Quota & Provider switcher view
+  getEl('nav-quota-btn').click();
+  await new Promise((r) => setTimeout(r, 40));
+  const sel = findAll(getEl('quota-cards-grid'), (n) => String(n.className || '').includes('quota-provider-select'))[0];
+  assert(sel, 'Provider select expected in quota view');
+  sel.value = 'codex-alt';
+  const swBtn = findAll(getEl('quota-cards-grid'), (n) => n.textContent === '申请切换')[0];
+  swBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(switchCalls.length, 1);
+  assert.deepStrictEqual(switchCalls[0], { role: 'codex', providerId: 'codex-alt', requestedBy: 'workbench' });
+  console.log('PHASE13_WORKBENCH_VM_OK');
+  process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        proc_ui = subprocess.run(
+            [node, "-e", ui_vm, str(wb_js)],
+            capture_output=True, text=True, encoding="utf-8", timeout=20, check=False,
+        )
+        self.assertEqual(proc_ui.returncode, 0, msg=f"Phase 13 Node VM test failed:\n{proc_ui.stderr}\n{proc_ui.stdout}")
+        self.assertIn("PHASE13_WORKBENCH_VM_OK", proc_ui.stdout)
+
+
 
 if __name__ == "__main__":
     unittest.main()

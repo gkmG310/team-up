@@ -1,8 +1,8 @@
 # Start one isolated shared pilot from the original elevated desktop.
 param(
-    [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{8}$')][string]$Tag,
+    [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{8}\z')][string]$Tag,
     [Parameter(Mandatory)][string]$Bundle,
-    [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ManifestSha256,
+    [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}\z')][string]$ManifestSha256,
     [string]$RuntimeArchive = 'C:\ProgramData\TeamUpR9Pilot-7e8d3a41\runtime.zip',
     [switch]$ValidateOnly,
     [switch]$InstallProduction
@@ -368,14 +368,43 @@ if ($InstallProduction) {
         antigravity='AppData\Local\agy\bin\agy.exe'
         kimicode='.kimi-code\bin\kimi.exe'
     }
+    function Assert-NoReparseAncestor([string]$TargetPath, [switch]$AllowWindowsAppsTarget) {
+        $probe = $TargetPath
+        $winAppsRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsApps'
+        while ($probe -and ($probe.Length -gt 3)) {
+            $item = Get-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+            if ($null -ne $item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                if ($AllowWindowsAppsTarget -and $probe.StartsWith($winAppsRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                    $resolvedTarget = [IO.Path]::GetFullPath((Get-Item -LiteralPath $TargetPath -Force).Target)
+                    if ($resolvedTarget) {
+                        $rProbe = $resolvedTarget
+                        while ($rProbe -and ($rProbe.Length -gt 3)) {
+                            $rItem = Get-Item -LiteralPath $rProbe -Force -ErrorAction SilentlyContinue
+                            if ($null -ne $rItem -and ($rItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                                throw ('Pinned desktop CLI real target uses an untrusted reparse point: ' + $rProbe)
+                            }
+                            $rProbe = Split-Path -Parent $rProbe
+                        }
+                    }
+                    break
+                }
+                throw ('Pinned desktop CLI path uses an untrusted reparse point: ' + $probe)
+            }
+            $probe = Split-Path -Parent $probe
+        }
+    }
     $profilePath = [Environment]::GetFolderPath('UserProfile')
     $headlessCli = @{}
     foreach ($role in $headlessPaths.Keys) {
         $path = Join-Path $profilePath $headlessPaths[$role]
         $entry = $pins.headlessCli.$role
-        if ($entry.path -ne $path -or $entry.sha256 -cnotmatch '^[a-f0-9]{64}$' -or
-            $entry.version -notmatch '^[A-Za-z0-9._+ -]{1,64}$' -or
-            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $entry.sha256) {
+        if ($entry.path -ne $path -or $entry.sha256 -cnotmatch '^[a-f0-9]{64}\z' -or
+            $entry.version -notmatch '^[A-Za-z0-9._+ -]{1,64}\z' -or
+            -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw ('Pinned desktop CLI is missing or differs for ' + $role)
+        }
+        Assert-NoReparseAncestor -TargetPath $path
+        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $entry.sha256) {
             throw ('Pinned desktop CLI is missing or differs for ' + $role)
         }
         $headlessCli[$role] = @{path=$path; sha256=$entry.sha256; version=$entry.version}
@@ -409,6 +438,39 @@ if ($InstallProduction) {
             throw 'Pinned desktop CLI hash mismatch for dsh'
         }
         $headlessCli['dsh'] = @{path=$dshPath; sha256=$dshEntry.sha256; asarSha256=$dshEntry.asarSha256; version=$dshEntry.version}
+    }
+    foreach ($optRole in @('opencode', 'codex')) {
+        if ($null -ne $pins.headlessCli.PSObject.Properties[$optRole]) {
+            $optEntry = $pins.headlessCli.$optRole
+            $optPath = $optEntry.path
+            if ($optPath -isnot [string] -or $optEntry.sha256 -isnot [string] -or $optEntry.version -isnot [string] -or
+                $optPath -notmatch '^[A-Za-z]:\\' -or
+                $optEntry.sha256 -cnotmatch '^[a-f0-9]{64}\z' -or
+                $optEntry.version -notmatch '^[A-Za-z0-9._+ -]{1,64}\z' -or
+                -not (Test-Path -LiteralPath $optPath -PathType Leaf)) {
+                throw ('Pinned desktop CLI definition is invalid or missing for ' + $optRole)
+            }
+            if ($optRole -eq 'opencode') {
+                $ocAllowed = @(
+                    (Join-Path $profilePath '.opencode\bin\opencode.exe'),
+                    (Join-Path $profilePath 'AppData\Local\Programs\ai.opencode.desktop\resources\opencode-cli.exe')
+                )
+                if ($ocAllowed -notcontains $optPath) {
+                    throw 'Pinned desktop CLI path is invalid for opencode'
+                }
+                Assert-NoReparseAncestor -TargetPath $optPath
+            } else {
+                $exeLeaf = [IO.Path]::GetFileName($optPath)
+                if ($exeLeaf -ine 'codex.exe' -and $exeLeaf -ine 'codex') {
+                    throw 'Pinned desktop CLI executable name is invalid for codex'
+                }
+                Assert-NoReparseAncestor -TargetPath $optPath -AllowWindowsAppsTarget
+            }
+            if ((Get-FileHash -LiteralPath $optPath -Algorithm SHA256).Hash -ne $optEntry.sha256) {
+                throw ('Pinned desktop CLI hash mismatch for ' + $optRole)
+            }
+            $headlessCli[$optRole] = @{path=$optPath; sha256=$optEntry.sha256; version=$optEntry.version}
+        }
     }
 }
 if ($ValidateOnly) {

@@ -1101,3 +1101,112 @@ main { padding: 16px 0 32px; }
   padding: 6px 8px; border-radius: 8px; background: var(--surface-subtle); border: 1px solid var(--line);
   font-size: 12px;
 }
+
+/* Task Context Menu & Archive Group */
+.task-nav-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.task-nav-row .task-nav-item { flex: 1; min-width: 0; padding-right: 24px; }
+.task-nav-more {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-tertiary);
+  cursor: pointer;
+  opacity: 0;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  line-height: 1;
+}
+.task-nav-row:hover .task-nav-more,
+.task-nav-row:focus-within .task-nav-more,
+.task-nav-more:focus-visible { opacity: 1; }
+.task-nav-more:hover { background: var(--surface-subtle); color: var(--ink); }
+.task-archive-toggle {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  padding: 4px 8px; margin-top: 4px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--ink-tertiary); font-size: 11px; cursor: pointer; text-align: left;
+}
+.task-archive-toggle:hover { color: var(--ink-secondary); background: var(--surface-subtle); }
+.task-nav-item.is-archived { opacity: 0.72; }
+.task-context-menu {
+  position: fixed;
+  z-index: 80;
+  min-width: 176px;
+  max-width: 240px;
+  max-height: min(360px, calc(100vh - 16px));
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18);
+  display: grid;
+  gap: 2px;
+}
+.task-ctx-item {
+  width: 100%;
+  text-align: left;
+  border: 0;
+  border-radius: 7px;
+  padding: 6px 10px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.task-ctx-item:hover:not(:disabled) { background: var(--surface-subtle); }
+.task-ctx-item:disabled { opacity: 0.45; cursor: not-allowed; }
+.task-ctx-item.is-danger { color: var(--danger, #dc2626); }
+.task-ctx-section {
+  font-size: 10px;
+  color: var(--ink-tertiary);
+  padding: 4px 10px 2px;
+  border-top: 1px solid var(--line);
+  margin-top: 2px;
+}
+
+/* CC Switch Quota Meta & High-IL Provider Switcher */
+.quota-agent-usage {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-variant-numeric: tabular-nums;
+}
+.quota-provider-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.quota-provider-select {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--ink);
+  background: var(--surface);
+}
+.quota-switch-btn { padding: 4px 10px; font-size: 12px; white-space: nowrap; }
+.quota-switch-pending { font-size: 11px; color: var(--warn, #b45309); }

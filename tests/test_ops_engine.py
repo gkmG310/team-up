@@ -756,6 +756,82 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
                     self.assertNotEqual(heal.returncode, 0)
                     self.assertIn("Heal is disabled", heal.stderr + heal.stdout)
 
+    def test_probe_local_ops_state_verifies_scm_and_cli_health_honestly(self):
+        import time as _time
+        with tempfile.TemporaryDirectory() as tmp:
+            pub = Path(tmp) / "public"
+            (pub / "plugins" / "antigravity" / "teamupagr9pilot").mkdir(parents=True)
+            (pub / "plugins" / "antigravity" / "teamupagr9pilot" / "plugin.json").write_text("{}", encoding="utf-8")
+            (pub / "plugins" / "kimicode").mkdir(parents=True)
+            (pub / "plugins" / "kimicode" / "kimi.plugin.json").write_text("{}", encoding="utf-8")
+            (pub / "plugins" / "kimiwork").mkdir(parents=True)
+            (pub / "plugins" / "kimiwork" / "kimi.plugin.json").write_text("{}", encoding="utf-8")
+            (pub / "dsh-shared-config.json").write_text("{}", encoding="utf-8")
+            (pub / "opencode-config.json").write_text("{}", encoding="utf-8")
+            (pub / "coordinator-client.json").write_text("{}", encoding="utf-8")
+
+            health = Path(tmp) / "cli-health.json"
+            health.write_text(json.dumps({
+                "schema": "teamup.cli_health.v1",
+                "deploymentId": "DEP-SIX-PROD-62b3fb19",
+                "checkedAt": _time.time(),
+                "roles": {
+                    r: {"pinVerified": True, "online": True}
+                    for r in ("antigravity", "kimicode", "dsh", "opencode", "codex")
+                },
+            }), encoding="utf-8")
+
+            probed_ok = ops_engine.probe_local_ops_state(
+                pub,
+                deployment_id="DEP-SIX-PROD-62b3fb19",
+                cli_health_path=health,
+                service_querier=lambda _name: "Running",
+            )
+            self.assertTrue(probed_ok["services_verified"])
+            self.assertTrue(probed_ok["services_ok"])
+            self.assertTrue(probed_ok["hosts_verified"])
+            self.assertFalse(probed_ok["locks_verified"])
+            card_ok = ops_engine.build_ops_status_card(
+                deployment_id="DEP-SIX-PROD-62b3fb19",
+                ledger_id="LEDGER-1",
+                services_ok=probed_ok["services_ok"],
+                host_summary=probed_ok["host_configs"],
+                services_verified=probed_ok["services_verified"],
+                hosts_verified=probed_ok["hosts_verified"],
+                locks_verified=probed_ok["locks_verified"],
+            )
+            self.assertEqual(card_ok["overallStatus"], "healthy")
+            self.assertFalse(card_ok["locksVerified"])
+
+            probed_down = ops_engine.probe_local_ops_state(
+                pub,
+                deployment_id="DEP-SIX-PROD-62b3fb19",
+                cli_health_path=health,
+                service_querier=lambda name: "Stopped" if name == "TeamUpSigner" else "Running",
+            )
+            self.assertFalse(probed_down["services_ok"])
+            self.assertTrue(probed_down["host_configs"]["codex"]["needs_attention"])
+            card_down = ops_engine.build_ops_status_card(
+                deployment_id="DEP-SIX-PROD-62b3fb19",
+                ledger_id="LEDGER-1",
+                services_ok=probed_down["services_ok"],
+                host_summary=probed_down["host_configs"],
+                services_verified=probed_down["services_verified"],
+                hosts_verified=probed_down["hosts_verified"],
+                locks_verified=probed_down["locks_verified"],
+            )
+            self.assertEqual(card_down["hosts"]["codex"]["status"], "needs_attention")
+
+            # Missing CLI health probe cannot claim hostsVerified=True
+            probed_no_cli = ops_engine.probe_local_ops_state(
+                pub,
+                deployment_id="DEP-SIX-PROD-62b3fb19",
+                cli_health_path=Path(tmp) / "missing-health.json",
+                service_querier=lambda _name: "Running",
+            )
+            self.assertFalse(probed_no_cli["hosts_verified"])
+
+
 
 if __name__ == "__main__":
     unittest.main()
