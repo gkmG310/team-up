@@ -6504,10 +6504,19 @@ class Service:
             harness = branch["harness"]
             runtime = self._manual_runtime_for(harness)
             if runtime is None and harness in getattr(self, "_headless_runner_roles", ()):
+                from .admin_auth import get_current_windows_token_identity, matches_service_worker_identity
+
+                service_caller = get_current_windows_token_identity()
+                deployment, _ = self._load_deployment()
+                if not deployment or not matches_service_worker_identity(
+                    service_caller, deployment["service_sid"], production=self._production_mode,
+                ):
+                    raise DomainError("service_identity_required", "无法核实无头派工协调器进程身份",
+                                      exit_code=EXIT_BLOCKED)
                 endpoint = self._load_coordinator_mcp_tool(
                     "list_mcp_tasks",
                     {"endpoint_id": harness, "tool_args": {}},
-                    self._service_token,
+                    service_caller,
                     approval_setup=True,
                     kimiwork_internal=False,
                     codex_worker_internal=harness == "codex",

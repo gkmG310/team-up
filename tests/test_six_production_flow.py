@@ -109,7 +109,12 @@ class SixProductionFlowTests(unittest.TestCase):
             dep["attempt_worktree"] = {**policy, "pilot_base": base}
             dep.update(allowed_mcp_client_sids=[fixture.sid], protected_config_root_raw=str(config))
             svc.adapters.config_dir = config
-            svc._service_token = replace(signer, user_sid=dep["service_sid"])
+            # SCM constructs Service without an injected token. The isolated fixture
+            # supplies the process identity at the OS boundary, like Session 0.
+            self.assertIsNone(svc._service_token)
+            service_identity = replace(signer, user_sid=dep["service_sid"], source="windows_process_token")
+            from trisession.admin_auth import read_path_security_info
+            svc._trusted_config_owners = (read_path_security_info(config)["ownerSid"],)
         dep["trusted_issuers"]["codex-independent"] = {
             "acceptor_p256": public, "acceptor_session_sha256": session_sha,
             "fingerprint_sha256": fingerprint, "allowed_roles": ["codex"],
@@ -274,6 +279,8 @@ class SixProductionFlowTests(unittest.TestCase):
 
             with ExitStack() as mocks:
                 if broker_worktrees:
+                    mocks.enter_context(patch("trisession.admin_auth.get_current_windows_token_identity",
+                                              return_value=service_identity))
                     mocks.enter_context(patch("trisession.admin_auth.verify_medium_dsh_layout", return_value=True))
                 else:
                     mocks.enter_context(patch.object(svc, "_load_coordinator_mcp_tool",
@@ -316,6 +323,15 @@ class SixProductionFlowTests(unittest.TestCase):
                             self.assertEqual(svc.binding(role)["transport"], "self" if codex_worker else "mcp-claim")
                             self.assertEqual(svc.binding(role)["generation"], "1")
                             self.assertEqual(svc.binding(role)["verified"], "1")
+                            if role == "dsh":
+                                from trisession.core import DomainError
+
+                                spec = {"expected_attempt": 0, "base": base, "manual_wake": True}
+                                with patch("trisession.admin_auth.get_current_windows_token_identity",
+                                           return_value=fixture.medium), self.assertRaises(DomainError) as denied:
+                                    svc._dispatch_in_worktree(svc.task(task), role, spec, actor="codex")
+                                self.assertEqual(denied.exception.code, "service_identity_required")
+                                self.assertEqual(svc.branch(task, role)["current_attempt"], "0")
                             for _ in range(3):
                                 start.advance(svc, dep)
                             attempt = svc.attempt(task, role, 1)
