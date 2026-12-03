@@ -579,6 +579,7 @@ try {
         $verifierAccount = New-PilotAccount $verifierName
         $verifierSid = $verifierAccount.Account.Sid.Value
         Add-Traversal $root $verifierSid
+        Add-Traversal $root 'S-1-15-2-1' 'ReadAttributes,ReadPermissions,Traverse'
     }
     # Public clients verify the owner/DACL of each ancestor in their descriptor path.
     $desktopTraversal = 'ReadAttributes,ReadPermissions,Traverse'
@@ -590,6 +591,7 @@ try {
     if ($InstallProduction) {
         Add-Traversal (Join-Path $root 'attempts') $desktopSid $desktopTraversal
         Add-Traversal (Join-Path $root 'attempts') $verifierSid $desktopTraversal
+        Add-Traversal (Join-Path $root 'attempts') 'S-1-15-2-1' $desktopTraversal
     }
     New-ProtectedDirectory (Join-Path $root 'package') @{$serviceSid='ReadAndExecute'}
     New-ProtectedDirectory (Join-Path $root 'signer-package') @{$signerSid='ReadAndExecute'}
@@ -600,8 +602,16 @@ try {
     New-ProtectedDirectory (Join-Path $root 'signer-config') @{$signerSid='ReadAndExecute'}
     New-ProtectedDirectory (Join-Path $root 'signer-output') @{$signerSid='Modify'}
     if ($InstallProduction) {
-        New-ProtectedDirectory (Join-Path $root 'verifier-package') @{$verifierSid='ReadAndExecute'}
+        $workerPackage = Join-Path $root 'verifier-package'
+        New-ProtectedDirectory $workerPackage @{$verifierSid='ReadAndExecute'}
+        Add-Traversal $workerPackage 'S-1-15-2-1' 'ReadAttributes,ReadPermissions,Traverse'
+        # Code and credentials stay private. A no-capability AppContainer
+        # can load only the interpreter payload under the broker's token.
+        New-ProtectedDirectory (Join-Path $workerPackage 'runtime') @{
+            $verifierSid='ReadAndExecute';'S-1-15-2-1'='ReadAndExecute'
+        }
         New-ProtectedDirectory (Join-Path $root 'verifier-config') @{$verifierSid='ReadAndExecute'}
+        New-ProtectedDirectory (Join-Path $root 'verifier-runtime') @{$verifierSid='Modify'}
     }
     New-ProtectedDirectory (Join-Path $root 'diagnostics') @{$serviceSid='ReadAndExecute';$signerSid='ReadAndExecute'}
     foreach ($folder in @('public','public\mcp','public\plugins','public\plugins\kimiwork',

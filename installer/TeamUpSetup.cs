@@ -2,144 +2,103 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace TeamUpSetup
 {
     internal static class Program
     {
-        private static bool IsAdministrator()
-        {
-            using (WindowsIdentity id = WindowsIdentity.GetCurrent())
-            {
-                WindowsPrincipal principal = new WindowsPrincipal(id);
-                return principal.IsInRole(WindowsBuiltInRole.Administrator);
-            }
-        }
-        private static bool IsHex64(string value)
-        {
-            if (string.IsNullOrEmpty(value) || value.Length != 64)
-            {
-                return false;
-            }
-            for (int i = 0; i < value.Length; i++)
-            {
-                char c = value[i];
-                bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-                if (!isHex)
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
+        private const string OpsResource = "TeamUpOps.ps1";
+        private const string LauncherResource = "Start-SixHostSharedPilot.ps1";
+        private const string ManifestName = "manifest.json";
+        private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
-        private static bool HasReparseAncestor(string path)
-        {
-            string full = Path.GetFullPath(path);
-            string root = Path.GetPathRoot(full);
-            string cur = root;
-            try
-            {
-                if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
-                {
-                    return true;
-                }
-            }
-            catch (FileNotFoundException) { }
-            catch (DirectoryNotFoundException) { }
-            string rest = full.Substring(root.Length);
-            string[] parts = rest.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string part in parts)
-            {
-                cur = Path.Combine(cur, part);
-                try
-                {
-                    if ((File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0)
-                    {
-                        return true;
-                    }
-                }
-                catch (FileNotFoundException) { }
-                catch (DirectoryNotFoundException) { }
-            }
-            return false;
-        }
+        // The command line carries the pin, while the private child stdin carries the bytes
+        // and argument data. Only the verified resource is turned into a script block.
+        private const string Bootstrap = @"
+$ErrorActionPreference = 'Stop'
+try {
+    $opsBytes = [Convert]::FromBase64String([Console]::ReadLine())
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { $actual = [BitConverter]::ToString($hasher.ComputeHash($opsBytes)).Replace('-', '') }
+    finally { $hasher.Dispose() }
+    if ($actual -cne $scriptSha) { throw 'Embedded script SHA-256 mismatch.' }
 
-        private static string ComputeSha256(string filePath)
-        {
-            using (FileStream fs = File.OpenRead(filePath))
-            using (SHA256 sha = SHA256.Create())
-            {
-                byte[] hash = sha.ComputeHash(fs);
-                StringBuilder sb = new StringBuilder(64);
-                for (int i = 0; i < hash.Length; i++)
-                {
-                    sb.Append(hash[i].ToString("X2"));
-                }
-                return sb.ToString();
-            }
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $arguments = @{}
+    while ($null -ne ($key = [Console]::ReadLine())) {
+        $arguments[$key] = $utf8.GetString([Convert]::FromBase64String([Console]::ReadLine()))
+    }
+    $script = [scriptblock]::Create($utf8.GetString($opsBytes).TrimStart([char]0xFEFF))
+    if ($validateInstall) {
+        $manifestBytes = [IO.File]::ReadAllBytes([IO.Path]::Combine($arguments.Bundle, 'manifest.json'))
+        $hasher = [Security.Cryptography.SHA256]::Create()
+        try { $manifestSha = [BitConverter]::ToString($hasher.ComputeHash($manifestBytes)).Replace('-', '') }
+        finally { $hasher.Dispose() }
+        if ($manifestSha -ine $arguments.ManifestSha256) { throw 'Manifest SHA-256 pin mismatch.' }
+        $manifest = $utf8.GetString($manifestBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
+        if ($manifest.production -isnot [bool] -or !$manifest.production -or
+            $manifest.tag -isnot [string] -or $manifest.tag -cnotmatch '\A[a-f0-9]{8}\z') {
+            throw 'Expected a production manifest with an 8-hex lowercase tag.'
         }
+        if ($arguments.ContainsKey('Tag') -and $arguments.Tag -cne $manifest.tag) {
+            throw 'Requested --tag does not match the pinned manifest tag.'
+        }
+        $arguments.Tag = $manifest.tag
+        & $script @arguments -ValidateOnly -InstallProduction | Out-Null
+    } else {
+        if ($arguments.Action -eq 'Status') { $arguments.Json = $true }
+        if ($requiresAdmin) { $arguments.ElevatedAttempt = $true }
+        & $script @arguments
+    }
+    exit 0
+} catch {
+    [Console]::Error.WriteLine($_.ToString())
+    exit 1
+}";
 
-        private static string QuotePsArg(string raw)
+        private static readonly Dictionary<string, string> Actions = new Dictionary<string, string>
         {
-            if (raw == null)
-            {
-                return "\"\"";
-            }
-            StringBuilder sb = new StringBuilder();
-            sb.Append('"');
-            int backslashes = 0;
-            for (int i = 0; i < raw.Length; i++)
-            {
-                char c = raw[i];
-                if (c == '\\')
-                {
-                    backslashes++;
-                }
-                else if (c == '"')
-                {
-                    sb.Append('\\', backslashes * 2 + 1);
-                    sb.Append('"');
-                    backslashes = 0;
-                }
-                else
-                {
-                    if (backslashes > 0)
-                    {
-                        sb.Append('\\', backslashes);
-                        backslashes = 0;
-                    }
-                    sb.Append(c);
-                }
-            }
-            if (backslashes > 0)
-            {
-                sb.Append('\\', backslashes * 2);
-            }
-            sb.Append('"');
-            return sb.ToString();
-        }
+            { "--status", "Status" }, { "--start", "Start" }, { "--stop", "Stop" },
+            { "--install", "Install" }, { "--upgrade", "Upgrade" },
+            { "--retire", "Retire" }, { "--heal", "Heal" }
+        };
+
+        private static readonly Dictionary<string, string> Options = new Dictionary<string, string>
+        {
+            { "--ops-script", "OpsScript" }, { "--expected-sha256", "ExpectedOpsSha256" },
+            { "--bundle", "Bundle" }, { "--tag", "Tag" }, { "--active-tag", "ActiveTag" },
+            { "--runtime-archive", "RuntimeArchive" }, { "--manifest-sha256", "ManifestSha256" },
+            { "--launcher-sha256", "LauncherSha256" }
+        };
 
         internal static int Main(string[] args)
         {
+            try
+            {
+                return Run(args);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return 1;
+            }
+        }
+
+        private static int Run(string[] args)
+        {
             bool validateOnly = false;
             bool elevatedAttempt = false;
-            string action = "Status";
-            string opsScript = "";
-            string expectedOpsSha = "";
-            string bundle = "";
-            string tag = "";
-            string activeTag = "";
-            string runtimeArchive = "";
-            string manifestSha = "";
-            string launcherSha = "";
-
+            string action = null;
+            var parameters = new Dictionary<string, string>();
             for (int i = 0; i < args.Length; i++)
             {
                 string flag = args[i];
+                string value;
                 if (flag == "--validate-only")
                 {
                     validateOnly = true;
@@ -148,207 +107,317 @@ namespace TeamUpSetup
                 {
                     elevatedAttempt = true;
                 }
-                else if (flag == "--install")
+                else if (Actions.TryGetValue(flag, out value) && action == null)
                 {
-                    action = "Install";
+                    action = value;
                 }
-                else if (flag == "--upgrade")
+                else if (Options.TryGetValue(flag, out value) && !parameters.ContainsKey(value) &&
+                         i + 1 < args.Length && !string.IsNullOrWhiteSpace(args[i + 1]) &&
+                         !args[i + 1].StartsWith("--", StringComparison.Ordinal))
                 {
-                    action = "Upgrade";
-                }
-                else if (flag == "--retire")
-                {
-                    action = "Retire";
-                }
-                else if (flag == "--heal")
-                {
-                    action = "Heal";
-                }
-                else if (flag == "--status")
-                {
-                    action = "Status";
-                }
-                else if (flag == "--ops-script" && i + 1 < args.Length)
-                {
-                    opsScript = args[++i];
-                }
-                else if (flag == "--expected-sha256" && i + 1 < args.Length)
-                {
-                    expectedOpsSha = args[++i];
-                }
-                else if (flag == "--bundle" && i + 1 < args.Length)
-                {
-                    bundle = args[++i];
-                }
-                else if (flag == "--tag" && i + 1 < args.Length)
-                {
-                    tag = args[++i];
-                }
-                else if (flag == "--active-tag" && i + 1 < args.Length)
-                {
-                    activeTag = args[++i];
-                }
-                else if (flag == "--runtime-archive" && i + 1 < args.Length)
-                {
-                    runtimeArchive = args[++i];
-                }
-                else if (flag == "--manifest-sha256" && i + 1 < args.Length)
-                {
-                    manifestSha = args[++i];
-                }
-                else if (flag == "--launcher-sha256" && i + 1 < args.Length)
-                {
-                    launcherSha = args[++i];
+                    parameters.Add(value, args[++i]);
                 }
                 else
                 {
-                    Console.Error.WriteLine("Unknown or incomplete argument: " + flag);
+                    Console.Error.WriteLine("Unknown, repeated or incomplete argument: " + flag);
                     return 2;
+                }
+            }
+
+            action = action ?? "Status";
+            bool installInputs = action == "Install" || action == "Upgrade";
+            bool needsAdmin = installInputs || action == "Retire" || action == "Heal";
+            CheckTag(parameters, "Tag");
+            CheckTag(parameters, "ActiveTag");
+
+            byte[] opsBytes = ReadResource(OpsResource);
+            byte[] launcherBytes = ReadResource(LauncherResource);
+            string opsSha = HashBytes(opsBytes);
+            string expectedOpsSha;
+            if (parameters.TryGetValue("ExpectedOpsSha256", out expectedOpsSha))
+            {
+                RequirePin(opsSha, expectedOpsSha, OpsResource);
+                parameters.Remove("ExpectedOpsSha256");
+            }
+
+            string opsPath;
+            if (parameters.TryGetValue("OpsScript", out opsPath))
+            {
+                // Kept for callers verifying a loose copy against the embedded payload.
+                RequirePin(HashFile(CheckedPath(opsPath, false)), opsSha, OpsResource);
+                parameters.Remove("OpsScript");
+            }
+
+            if (installInputs)
+            {
+                parameters["Bundle"] = Path.GetFullPath(RequireOption(parameters, "Bundle", "--bundle"));
+                RequireOption(parameters, "ManifestSha256", "--manifest-sha256");
+                RequirePin(HashBytes(launcherBytes),
+                    RequireOption(parameters, "LauncherSha256", "--launcher-sha256"), LauncherResource);
+                string runtimePath;
+                if (parameters.TryGetValue("RuntimeArchive", out runtimePath))
+                {
+                    parameters["RuntimeArchive"] = Path.GetFullPath(runtimePath);
+                }
+            }
+            else if (parameters.ContainsKey("Bundle") || parameters.ContainsKey("RuntimeArchive") ||
+                     parameters.ContainsKey("ManifestSha256") || parameters.ContainsKey("LauncherSha256"))
+            {
+                throw new ArgumentException("Bundle and runtime inputs require --install or --upgrade.");
+            }
+
+            if (!validateOnly && needsAdmin && !IsAdministrator())
+            {
+                if (elevatedAttempt)
+                {
+                    Console.Error.WriteLine("Administrator (High IL) privilege is required.");
+                    return 5;
+                }
+                return Elevate(action, parameters, opsSha);
+            }
+
+            if (installInputs)
+            {
+                int preflight = ValidateInstallInputs(parameters, launcherBytes);
+                if (preflight != 0)
+                {
+                    return preflight;
                 }
             }
 
             if (validateOnly)
             {
-                if (!string.IsNullOrEmpty(opsScript))
-                {
-                    if (!File.Exists(opsScript) || HasReparseAncestor(opsScript))
-                    {
-                        Console.Error.WriteLine("Untrusted or missing TeamUpOps.ps1 path.");
-                        return 3;
-                    }
-                    string actualSha = ComputeSha256(opsScript);
-                    if (!string.IsNullOrEmpty(expectedOpsSha))
-                    {
-                        if (!IsHex64(expectedOpsSha) || !string.Equals(actualSha, expectedOpsSha, StringComparison.OrdinalIgnoreCase))
-                        {
-                            Console.Error.WriteLine("TeamUpOps.ps1 SHA-256 pin mismatch.");
-                            return 4;
-                        }
-                    }
-                }
-                Console.WriteLine("{\"ok\":true,\"mode\":\"validate-only\",\"requiresAdminManifest\":true}");
+                string scope = installInputs ? "install-inputs" : "embedded-payload";
+                Console.WriteLine("{\"ok\":true,\"mode\":\"validate-only\",\"scope\":\"" + scope +
+                    "\",\"opsEmbedded\":true,\"launcherEmbedded\":true,\"fullInstallerEmbedded\":false" +
+                    ",\"installPerformed\":false,\"adminRequiredForAction\":" +
+                    (needsAdmin ? "true" : "false") + ",\"opsSha256\":\"" + opsSha +
+                    "\",\"launcherSha256\":\"" + HashBytes(launcherBytes) + "\"}");
                 return 0;
             }
 
-            if (string.IsNullOrEmpty(opsScript))
+            parameters.Add("Action", action);
+            return RunPowerShell(opsBytes, opsSha, parameters, false, needsAdmin);
+        }
+
+        private static int ValidateInstallInputs(Dictionary<string, string> parameters, byte[] launcherBytes)
+        {
+            string bundle = CheckedPath(parameters["Bundle"], true);
+            string manifestSha = parameters["ManifestSha256"];
+            string launcherSha = parameters["LauncherSha256"];
+            string runtimePath;
+            if (parameters.TryGetValue("RuntimeArchive", out runtimePath))
             {
-                string exeDir = AppDomain.CurrentDomain.BaseDirectory;
-                opsScript = Path.GetFullPath(Path.Combine(exeDir, "..", "scripts", "TeamUpOps.ps1"));
-            }
-            if (!File.Exists(opsScript) || HasReparseAncestor(opsScript))
-            {
-                Console.Error.WriteLine("TeamUpOps.ps1 missing or behind a reparse point: " + opsScript);
-                return 3;
-            }
-            string opsShaActual = ComputeSha256(opsScript);
-            if (!string.IsNullOrEmpty(expectedOpsSha))
-            {
-                if (!IsHex64(expectedOpsSha) || !string.Equals(opsShaActual, expectedOpsSha, StringComparison.OrdinalIgnoreCase))
-                {
-                    Console.Error.WriteLine("TeamUpOps.ps1 SHA-256 pin mismatch.");
-                    return 4;
-                }
+                CheckedPath(runtimePath, false);
             }
 
-            bool needsAdmin = action == "Install" || action == "Upgrade" || action == "Retire" || action == "Heal";
-            if (needsAdmin && !IsAdministrator())
+            RequirePin(HashFile(CheckedPath(Path.Combine(bundle, ManifestName), false)), manifestSha, ManifestName);
+            RequirePin(HashFile(CheckedPath(Path.Combine(bundle, LauncherResource), false)), launcherSha, LauncherResource);
+            foreach (string file in new[] { "candidate.zip", "LabLauncher.R9.dll", "project.bundle" })
             {
-                if (elevatedAttempt)
+                CheckedPath(Path.Combine(bundle, file), false);
+            }
+            // Manifest, identity, project bundle, runtime and desktop checks use the exact
+            // launcher shipped in this build, including its authoritative runtime pin.
+            var launcherParameters = new Dictionary<string, string>
+            {
+                { "Bundle", bundle },
+                { "ManifestSha256", manifestSha }
+            };
+            string tag;
+            if (parameters.TryGetValue("Tag", out tag))
+            {
+                launcherParameters.Add("Tag", tag);
+            }
+            if (runtimePath != null)
+            {
+                launcherParameters.Add("RuntimeArchive", runtimePath);
+            }
+            return RunPowerShell(launcherBytes, launcherSha.ToUpperInvariant(), launcherParameters, true, false);
+        }
+
+        private static string RequireOption(Dictionary<string, string> parameters, string key, string flag)
+        {
+            string value;
+            if (!parameters.TryGetValue(key, out value))
+            {
+                throw new ArgumentException("Missing required " + flag + ".");
+            }
+            return value;
+        }
+
+        private static void CheckTag(Dictionary<string, string> parameters, string key)
+        {
+            string value;
+            if (parameters.TryGetValue(key, out value) && !Regex.IsMatch(value, @"\A[a-f0-9]{8}\z"))
+            {
+                throw new ArgumentException(key + " must be 8 lowercase hexadecimal characters.");
+            }
+        }
+
+        private static byte[] ReadResource(string name)
+        {
+            using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
+            using (var output = new MemoryStream())
+            {
+                if (stream == null || stream.Length == 0)
                 {
-                    Console.Error.WriteLine("Administrator (High IL) privilege is required and single-UAC elevation did not elevate.");
-                    return 5;
+                    throw new InvalidOperationException("Missing embedded installer resource: " + name);
                 }
-                string selfExe = Process.GetCurrentProcess().MainModule.FileName;
-                if (string.IsNullOrEmpty(selfExe) || HasReparseAncestor(selfExe))
+                stream.CopyTo(output);
+                return output.ToArray();
+            }
+        }
+
+        private static string CheckedPath(string path, bool directory)
+        {
+            string full = Path.GetFullPath(path);
+            if (directory ? !Directory.Exists(full) : !File.Exists(full))
+            {
+                throw new IOException("Missing installer input: " + full);
+            }
+            for (string current = full; !string.IsNullOrEmpty(current); current = Path.GetDirectoryName(current))
+            {
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
                 {
-                    Console.Error.WriteLine("Installer binary path is invalid or uses a reparse point.");
-                    return 3;
+                    throw new IOException("Installer input uses a reparse point: " + current);
                 }
-                List<string> elevArgs = new List<string>(args.Length + 1);
-                for (int i = 0; i < args.Length; i++) { elevArgs.Add(QuotePsArg(args[i])); }
-                elevArgs.Add("--elevated-attempt");
-                ProcessStartInfo elevPsi = new ProcessStartInfo
+            }
+            return full;
+        }
+
+        private static string HashBytes(byte[] bytes)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "");
+            }
+        }
+
+        private static string HashFile(string filePath)
+        {
+            using (FileStream file = File.OpenRead(filePath))
+            using (SHA256 sha = SHA256.Create())
+            {
+                return BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "");
+            }
+        }
+
+        private static void RequirePin(string actual, string expected, string label)
+        {
+            if (!Regex.IsMatch(expected, @"\A[a-fA-F0-9]{64}\z") ||
+                !string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException(label + " SHA-256 pin mismatch.");
+            }
+        }
+
+        private static bool IsAdministrator()
+        {
+            using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+            {
+                return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+        }
+
+        private static int Elevate(string action, Dictionary<string, string> parameters, string opsSha)
+        {
+            string self = CheckedPath(Assembly.GetExecutingAssembly().Location, false);
+            // Hold the approved executable open without write or delete sharing during the UAC handoff.
+            using (FileStream executable = File.OpenRead(self))
+            {
+                var arguments = new List<string>
                 {
-                    FileName = selfExe,
-                    Arguments = string.Join(" ", elevArgs.ToArray()),
-                    UseShellExecute = true,
-                    Verb = "runas"
+                    "--" + action.ToLowerInvariant(), "--elevated-attempt", "--expected-sha256", opsSha
                 };
-                using (Process ep = Process.Start(elevPsi))
+                foreach (KeyValuePair<string, string> option in Options)
                 {
-                    if (ep == null) { return 5; }
-                    ep.WaitForExit();
-                    return ep.ExitCode;
-                }
-            }
-
-            string effectiveOpsScript = opsScript;
-            if (needsAdmin)
-            {
-                string setupDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "TeamUpR9SixSetup");
-                if (HasReparseAncestor(setupDir))
-                {
-                    Console.Error.WriteLine("Protected setup directory uses a reparse point.");
-                    return 3;
-                }
-                if (!Directory.Exists(setupDir))
-                {
-                    var dirSec = new System.Security.AccessControl.DirectorySecurity();
-                    dirSec.SetAccessRuleProtection(true, false);
-                    var adminsSid = new SecurityIdentifier("S-1-5-32-544");
-                    var systemSid = new SecurityIdentifier("S-1-5-18");
-                    dirSec.SetOwner(adminsSid);
-                    dirSec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(adminsSid, System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit, System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
-                    dirSec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(systemSid, System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit, System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
-                    Directory.CreateDirectory(setupDir, dirSec);
-                }
-                string stagedScript = Path.Combine(setupDir, "TeamUpOps-" + opsShaActual + ".ps1");
-                byte[] opsBytes = File.ReadAllBytes(opsScript);
-                using (var sha = SHA256.Create())
-                {
-                    byte[] h = sha.ComputeHash(opsBytes);
-                    StringBuilder sb = new StringBuilder(64);
-                    for (int j = 0; j < h.Length; j++) { sb.Append(h[j].ToString("X2")); }
-                    if (!string.Equals(sb.ToString(), opsShaActual, StringComparison.OrdinalIgnoreCase))
+                    string value;
+                    if (parameters.TryGetValue(option.Value, out value))
                     {
-                        Console.Error.WriteLine("TeamUpOps.ps1 bytes changed during staging.");
-                        return 4;
+                        arguments.Add(option.Key);
+                        arguments.Add(QuoteArgument(value));
                     }
                 }
-                File.WriteAllBytes(stagedScript, opsBytes);
-                effectiveOpsScript = stagedScript;
+                return StartAndWait(new ProcessStartInfo
+                {
+                    FileName = self,
+                    Arguments = string.Join(" ", arguments.ToArray()),
+                    WorkingDirectory = Environment.SystemDirectory,
+                    UseShellExecute = true,
+                    Verb = "runas"
+                });
             }
+        }
 
-            List<string> psArgs = new List<string>
+        private static string QuoteArgument(string raw)
+        {
+            var quoted = new StringBuilder("\"");
+            int backslashes = 0;
+            foreach (char character in raw)
             {
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy", "Bypass",
-                "-File", QuotePsArg(effectiveOpsScript),
-                "-Action", action,
-                "-ScriptPath", QuotePsArg(opsScript),
-                "-SelfSha256", QuotePsArg(opsShaActual)
-            };
-            if (!string.IsNullOrEmpty(bundle)) { psArgs.Add("-Bundle"); psArgs.Add(QuotePsArg(bundle)); }
-            if (!string.IsNullOrEmpty(tag)) { psArgs.Add("-Tag"); psArgs.Add(QuotePsArg(tag)); }
-            if (!string.IsNullOrEmpty(activeTag)) { psArgs.Add("-ActiveTag"); psArgs.Add(QuotePsArg(activeTag)); }
-            if (!string.IsNullOrEmpty(runtimeArchive)) { psArgs.Add("-RuntimeArchive"); psArgs.Add(QuotePsArg(runtimeArchive)); }
-            if (!string.IsNullOrEmpty(manifestSha)) { psArgs.Add("-ManifestSha256"); psArgs.Add(QuotePsArg(manifestSha)); }
-            if (!string.IsNullOrEmpty(launcherSha)) { psArgs.Add("-LauncherSha256"); psArgs.Add(QuotePsArg(launcherSha)); }
-            if (action == "Status") { psArgs.Add("-Json"); }
+                if (character == '\\')
+                {
+                    backslashes++;
+                }
+                else
+                {
+                    quoted.Append('\\', character == '"' ? backslashes * 2 + 1 : backslashes);
+                    quoted.Append(character);
+                    backslashes = 0;
+                }
+            }
+            quoted.Append('\\', backslashes * 2);
+            return quoted.Append('"').ToString();
+        }
 
-            ProcessStartInfo psi = new ProcessStartInfo
+        private static int RunPowerShell(byte[] bytes, string sha, Dictionary<string, string> parameters,
+            bool validateInstall, bool requiresAdmin)
+        {
+            string psHome = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0");
+            string command = "$scriptSha = '" + sha + "'\n" +
+                "$validateInstall = $" + (validateInstall ? "true" : "false") + "\n" +
+                "$requiresAdmin = $" + (requiresAdmin ? "true" : "false") + "\n" + Bootstrap;
+            var startInfo = new ProcessStartInfo
             {
-                FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe"),
-                Arguments = string.Join(" ", psArgs.ToArray()),
+                FileName = Path.Combine(psHome, "powershell.exe"),
+                Arguments = "-NoLogo -NoProfile -NonInteractive -EncodedCommand " +
+                    Convert.ToBase64String(Encoding.Unicode.GetBytes(command)),
+                WorkingDirectory = Environment.SystemDirectory,
                 UseShellExecute = false,
-                RedirectStandardOutput = false,
-                RedirectStandardError = false
+                RedirectStandardInput = true
             };
-            using (Process proc = Process.Start(psi))
+            startInfo.EnvironmentVariables["PSModulePath"] = Path.Combine(psHome, "Modules");
+            using (Process child = Process.Start(startInfo))
             {
-                proc.WaitForExit();
-                return proc.ExitCode;
+                if (child == null)
+                {
+                    throw new InvalidOperationException("Could not start Windows PowerShell.");
+                }
+                using (StreamWriter input = child.StandardInput)
+                {
+                    input.WriteLine(Convert.ToBase64String(bytes));
+                    foreach (KeyValuePair<string, string> parameter in parameters)
+                    {
+                        input.WriteLine(parameter.Key);
+                        input.WriteLine(Convert.ToBase64String(Utf8.GetBytes(parameter.Value)));
+                    }
+                }
+                child.WaitForExit();
+                return child.ExitCode;
+            }
+        }
+
+        private static int StartAndWait(ProcessStartInfo startInfo)
+        {
+            using (Process child = Process.Start(startInfo))
+            {
+                if (child == null)
+                {
+                    throw new InvalidOperationException("Could not start elevated installer.");
+                }
+                child.WaitForExit();
+                return child.ExitCode;
             }
         }
     }

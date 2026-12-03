@@ -44,25 +44,35 @@ class UpgradeEngineTests(unittest.TestCase):
                 active_tag="12345678",
             )
             self.assertEqual(plan["targetTag"], "abcdef12")
-            self.assertEqual(plan["rollbackTag"], "12345678")
-            self.assertEqual(plan["phases"], list(upgrade_engine.UPGRADE_PHASES))
+            self.assertEqual(plan["activeTag"], "12345678")
+            self.assertEqual(plan["state"], "blocked")
+            self.assertEqual(plan["reason"], "upgrade_same_ledger_required")
+            self.assertFalse(plan["rollbackAvailable"])
+            self.assertEqual(plan["phases"], [])
 
             journal = root / "journal.json"
-            self.assertEqual(upgrade_engine.read_upgrade_status(journal)["state"], "idle")
-            upgrade_engine.record_upgrade_journal(
-                journal,
-                {
-                    "state": "completed",
-                    "phase": "health_gate",
-                    "activeTag": "12345678",
-                    "targetTag": "abcdef12",
-                    "rollbackAvailable": True,
-                },
-            )
-            st = upgrade_engine.read_upgrade_status(journal)
-            self.assertEqual(st["state"], "completed")
-            self.assertEqual(st["targetTag"], "abcdef12")
-            self.assertTrue(st["rollbackAvailable"])
+            self.assertEqual(upgrade_engine.read_upgrade_status(journal)["journalStatus"], "absent")
+            former_success = {
+                "schema": "teamup.upgrade_status.v1",
+                "state": "completed",
+                "phase": "health_gate",
+                "activeTag": "12345678",
+                "targetTag": "abcdef12",
+                "rollbackAvailable": True,
+                "lastError": "private detail",
+                "updatedAt": "2026-12-03T08:21:01.0133365Z",
+            }
+            journal.write_text(json.dumps(former_success), encoding="utf-8-sig")
+            status = upgrade_engine.read_upgrade_status(journal)
+            self.assertEqual(status["state"], "blocked")
+            self.assertEqual(status["reportedState"], "completed")
+            self.assertEqual(status["journalStatus"], "historical_unverified")
+            self.assertEqual(status["targetTag"], "abcdef12")
+            self.assertFalse(status["rollbackAvailable"])
+            self.assertNotIn("private detail", json.dumps(status))
+
+            journal.write_text(json.dumps({**former_success, "state": []}), encoding="utf-8")
+            self.assertEqual(upgrade_engine.read_upgrade_status(journal)["journalStatus"], "invalid")
 
             heal = upgrade_engine.build_heal_plan({
                 "services": {"TeamUpCoordinator": "Stopped", "TeamUpSigner": "Running", "TeamUpVerifier": "Missing"},

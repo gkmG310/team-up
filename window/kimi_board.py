@@ -4022,7 +4022,10 @@ def make_handler(
                 self._draft_error(400, str(exc) or "invalid_policy")
                 return
             idem = (self.headers.get("Idempotency-Key") or "").strip() or f"policy-{uuid.uuid4().hex}"
-            if shared and draft_call is not None:
+            if shared:
+                if draft_call is None:
+                    self._draft_error(503, "approval_unavailable")
+                    return
                 try:
                     coord_res = draft_call(
                         "enqueue_policy_request",
@@ -4047,6 +4050,8 @@ def make_handler(
                         return
                 except (OSError, ValueError, RuntimeError, TypeError):
                     pass
+                self._draft_error(503, "approval_unavailable")
+                return
             with policy_lock:
                 pending_policies.append(pending)
                 if len(pending_policies) > 20:
@@ -4186,10 +4191,11 @@ def make_handler(
                     "attestation": "authorized_medium_il_runner_bound",
                 },
                 "nativeVerifyHooks": {
-                    "wired": True,
+                    "wired": False,
                     "isolatedIdentity": "TeamUpVerifier",
-                    "executionTier": "low_priv_service_sid",
-                    "attestation": "independent_low_priv_verifier_bound",
+                    "executionTier": "appcontainer_no_capabilities",
+                    "toolset": "bundled_python",
+                    "coverage": "unverified",
                 },
                 "usageTelemetry": {
                     "wired": True,
@@ -4545,6 +4551,9 @@ def make_handler(
                 coord_st = service_states.get("TeamUpCoordinator")
                 signer_st = service_states.get("TeamUpSigner")
                 verifier_st = service_states.get("TeamUpVerifier")
+                if online and verifier_st == "Running":
+                    capabilities["nativeVerifyHooks"].update(wired=True, coverage="service_running")
+
                 svc_default = "verified" if services_ok else "degraded"
                 coord_probe = "verified" if coord_st == "Running" else ("degraded" if coord_st else (svc_default if services_verified else "unverified"))
                 signer_probe = "verified" if signer_st == "Running" else ("degraded" if signer_st else (svc_default if services_verified else "unverified"))

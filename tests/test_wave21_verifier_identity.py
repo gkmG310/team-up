@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import os
+import subprocess
+import uuid
 from pathlib import Path
 import tempfile
 import unittest
@@ -12,7 +15,7 @@ from scripts import six_host_shared_pilot as pilot
 from tests import test_verify_hooks as hook_fixtures
 from trisession import verifier_runner
 from trisession.admin_auth import AdminTokenContext, directory_physical_identity
-from trisession.core import DomainError
+from trisession.core import DomainError, utcnow
 from trisession.verify_hooks import compute_worktree_content_sha256
 from trisession.worktree_acl import WindowsWorktreeAcl, _FILE_ALL_ACCESS, _READ_EXECUTE
 
@@ -29,6 +32,8 @@ class Wave21VerifierIdentityTests(unittest.TestCase):
             is_admin=False,
             elevated=False,
             identity_complete=True,
+            ui_access=False,
+            app_container=False,
         )
 
     def test_shared_pilot_policy_and_descriptor_enforce_distinct_verifier_sid(self):
@@ -124,7 +129,7 @@ class Wave21VerifierIdentityTests(unittest.TestCase):
         project = hook_fixtures.VerifyHooksTests()
         project.setUp()
         self.addCleanup(project.doCleanups)
-        declaration = {"version": 1, "checks": [{"command": ["git", "--version"], "name": "git-ver"}]}
+        declaration = {"version": 1, "checks": [{"command": ["python", "--version"], "name": "python-ver"}]}
         project.freeze({"teamup-verify.json": json.dumps(declaration).encode()})
         wt_resolved = project.worktree.resolve()
         (wt_resolved / "teamup-verify.json").unlink()
@@ -164,7 +169,7 @@ class Wave21VerifierIdentityTests(unittest.TestCase):
             def verify(self, *a, **kw):
                 pass
 
-            def grant_read_only(self, path, sid, *, expected_root):
+            def grant_read_only(self, path, sid, *, expected_root, package_sid=None):
                 self.granted.append((str(path), sid, expected_root))
 
             def revoke_sid(self, path, sid, *, expected_root):
@@ -194,18 +199,60 @@ class Wave21VerifierIdentityTests(unittest.TestCase):
 
         # Desktop/signer/admin SIDs are denied on verify_take / verify_finish
         signer_sid = dep.get("acceptor_client_sid") or dep.get("service_sid") or "S-1-5-21-1000-1000-1000-1002"
-        for bad_tok in (fixture.medium, fixture.high, replace(v_tok, user_sid=signer_sid)):
+        for bad_tok in (fixture.medium, fixture.high, replace(v_tok, user_sid=signer_sid),
+                        replace(v_tok, app_container=True), replace(v_tok, app_container=None)):
             res = service.handle_coordinator_pipe_request({"op": "verify_take"}, bad_tok)
             self.assertFalse(res["ok"])
             self.assertEqual(res["code"], "verifier_scope_denied")
 
         # Step 2: TeamUpVerifier polls via verify_take, executes isolated run_lease_verify_hooks, calls verify_finish
         rpc = lambda req: service.handle_coordinator_pipe_request(req, v_tok)
-        out = verifier_runner.run_once(rpc, worker_id="test-verifier")
+        from trisession.verifier_sandbox import lease_package_sid
+
+        expired_lease = rpc({"op": "verify_take"})["lease"]
+        with service.store.connect() as conn:
+            conn.execute("UPDATE native_verify_leases SET updated_at='2000-01-01T00:00:00+00:00' "
+                         "WHERE lease_id=?", (expired_lease["leaseId"],))
+        self.assertEqual(rpc({"op": "verify_take"})["expiredLease"]["runId"], expired_lease["runId"])
+        self.assertFalse(fake_acl.revoked)
+        from trisession import verifier_sandbox
+        with (
+            patch.object(service, "attempt", return_value=attempt),
+            patch.object(verifier_sandbox, "reap_lease_profile", return_value=False),
+        ):
+            self.assertIsNone(verifier_runner.run_once(rpc))
+        self.assertFalse(fake_acl.revoked)
+        with patch.object(service, "attempt", return_value=attempt):
+            cleaned = verifier_runner.run_once(rpc)
+        self.assertEqual(cleaned["reasonCode"], "verify_lease_expired")
+        # A result from a previous build without the sandbox attestation cannot
+        # block replacement or be consumed by the current release.
+        with service.store.connect() as conn:
+            conn.execute("UPDATE native_verify_leases SET state='finished',result_json=? WHERE lease_id=?",
+                         ('{"passed":true}', expired_lease["leaseId"]))
+        self.assertEqual(fake_acl.revoked[0][1], self.VERIFIER_SID)
+        late = rpc({"op": "verify_finish", "leaseId": expired_lease["leaseId"],
+                    "runId": expired_lease["runId"], "result": {}})
+        self.assertEqual(late["code"], "verify_lease_stale")
+        with self.assertRaises(DomainError) as requeued:
+            service._pin_attempt_worktree(attempt, [])
+        self.assertEqual(requeued.exception.code, "native_verify_pending")
+        with service.store.connect() as conn:
+            queued_run = conn.execute("SELECT run_id FROM native_verify_leases WHERE state='pending'").fetchone()[0]
+        self.assertNotEqual(queued_run, expired_lease["runId"])
+
+        def read_isolated_worker(lease, **kwargs):
+            return {"ok": True, "passed": True, "verifyRunId": lease["runId"],
+                    "verifyWorktreeSha256": lease["worktreeSha256"],
+                    "verifyConfigSha256": lease["configSha256"], "verifyRequiredPassed": 1,
+                    "verifyPassedCount": 1, "sandboxSid": lease_package_sid(lease["runId"])}
+
+        with patch.object(verifier_runner, "execute_lease", side_effect=read_isolated_worker):
+            out = verifier_runner.run_once(rpc, worker_id="test-verifier")
         self.assertIsNotNone(out)
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["state"], "finished")
-        self.assertEqual(len(fake_acl.revoked), 1)
+        self.assertEqual(len(fake_acl.revoked), 2)
 
         # Replay of verify_finish with same runId/leaseId must fail stale
         replay = rpc({"op": "verify_finish", "leaseId": out["leaseId"], "runId": "a" * 64, "result": {}})
@@ -219,16 +266,57 @@ class Wave21VerifierIdentityTests(unittest.TestCase):
         self.assertEqual(vh["declarativeWorktreeSha256"], feature_sha)
         self.assertEqual(vh["declarativeRequiredChecked"], 1)
 
-        # Lease is consumed — a second pin attempt must NOT reuse the old finished lease
-        with self.assertRaises(DomainError) as exc2:
-            service._pin_attempt_worktree(attempt, [])
-        self.assertEqual(exc2.exception.code, "native_verify_pending")
+        # The exact Git pin is reserved, but can't spend the lease before
+        # the business transaction commits the handback.
+        with service.store.connect() as conn:
+            row = conn.execute("SELECT state FROM native_verify_leases WHERE lease_id=?",
+                               (out["leaseId"],)).fetchone()
+            self.assertEqual(row[0], "finished")
+            conn.execute("BEGIN IMMEDIATE")
+            verifier_runner.consume_pin(conn, attempt, pinned, utcnow())
+            self.assertEqual(conn.execute("SELECT state FROM native_verify_leases WHERE lease_id=?", (out["leaseId"],)).fetchone()[0], "consumed")
+            conn.execute("ROLLBACK")
+            self.assertEqual(conn.execute("SELECT state FROM native_verify_leases WHERE lease_id=?", (out["leaseId"],)).fetchone()[0], "finished")
+            self.assertEqual(conn.execute("SELECT count(*) FROM native_verify_pin_intents").fetchone()[0], 1)
+            conn.execute("BEGIN IMMEDIATE")
+            verifier_runner.consume_pin(conn, attempt, pinned, utcnow())
+            conn.execute("COMMIT")
+            self.assertEqual(conn.execute("SELECT count(*) FROM native_verify_pin_intents").fetchone()[0], 0)
+            with self.assertRaises(PermissionError):
+                verifier_runner.consume_pin(conn, attempt, pinned, utcnow())
+
+    @unittest.skipUnless(os.name == "nt", "requires a Windows AppContainer")
+    def test_kernel_appcontainer_can_read_fixture_and_only_write_its_disposable_temp(self):
+        from trisession.headless_job import run_headless_process
+        from trisession.verifier_sandbox import appcontainer_profile, profile_path, verification_environment
+
+        windows = Path(os.environ["SystemRoot"]) / "System32"
+        with tempfile.TemporaryDirectory() as tmp, appcontainer_profile(
+            "TeamUpVerify." + uuid.uuid4().hex, provision=True, disposable=True,
+        ) as sandbox:
+            root = Path(tmp).resolve()
+            (root / "marker.txt").write_bytes(b"marker")
+            subprocess.run([str(windows / "icacls.exe"), str(root), "/grant",
+                            "*" + sandbox.sid + ":(OI)(CI)(RX)"], capture_output=True, check=True)
+            env = verification_environment(sandbox, windows.parent)
+            def run(command):
+                return run_headless_process([str(windows / "cmd.exe"), "/d", "/c", command],
+                                            root, timeout=5, appcontainer=sandbox, env=env)
+            self.assertEqual(run("type marker.txt").stdout, b"marker")
+            self.assertEqual(run("echo test>%TMP%\\teamup-test.txt").exit_code, 0)
+            self.assertNotEqual(run("echo denied>marker.txt").exit_code, 0)
+            self.assertEqual((root / "marker.txt").read_bytes(), b"marker")
+            profile = profile_path(sandbox)
+            self.assertTrue((profile / "Temp" / "teamup-test.txt").is_file())
+        self.assertFalse(profile.exists())
 
     def test_verifier_service_pins_coordinator_sid_with_call_admin_pipe(self):
         from scripts import verifier_service
 
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = Path(tmp)
+            cfg = Path(tmp) / "verifier-config"
+            cfg.mkdir()
+            (cfg.parent / "verifier-runtime").mkdir()
             (cfg / "connection.json").write_text(
                 json.dumps({
                     "pipeName": r"\\.\pipe\teamup-test",

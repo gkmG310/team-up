@@ -200,6 +200,7 @@ class AdminTokenContext:
     admin_group_enabled: bool = False
     session_id: int | None = None
     ui_access: bool | None = None
+    app_container: bool | None = None
 
     def redacted(self) -> dict[str, Any]:
         sid = self.user_sid
@@ -343,6 +344,9 @@ def _parse_token_handle(h_token: ctypes.c_void_p, *, source: str) -> AdminTokenC
     ui_buf, ui_size = _query_token_info(h_token, TOKEN_UI_ACCESS)
     ui_access = (bool(wt.DWORD.from_buffer(ui_buf).value)
                  if ui_buf is not None and ui_size >= ctypes.sizeof(wt.DWORD) else None)
+    app_buf, app_size = _query_token_info(h_token, 29)  # TokenIsAppContainer
+    app_container = (bool(wt.DWORD.from_buffer(app_buf).value)
+                     if app_buf is not None and app_size >= ctypes.sizeof(wt.DWORD) else None)
     return AdminTokenContext(
         user_sid=user_sid,
         elevated=elevated,
@@ -356,6 +360,7 @@ def _parse_token_handle(h_token: ctypes.c_void_p, *, source: str) -> AdminTokenC
         admin_group_enabled=admin_group_enabled,
         session_id=session_id,
         ui_access=ui_access,
+        app_container=app_container,
     )
 
 

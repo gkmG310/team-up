@@ -1,26 +1,25 @@
-"""Phase 3 P0-3 preflight, journaled upgrade, rollback, and non-destructive heal planner."""
+"""Candidate pin inspection and read-only upgrade status."""
 from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
-import tempfile
+import stat
 from typing import Any
 
-from .ops_engine import _redact_text, _sanitize_mapping
+from .admin_auth import verify_protected_path
+from .cc_switch_engine import _pinned_read_bytes
 
 _TAG_RE = re.compile(r"^[a-f0-9]{8}$")
 _HEX64_RE = re.compile(r"^[A-Fa-f0-9]{64}$")
 
-UPGRADE_PHASES: tuple[str, ...] = (
-    "preflight_verify",
-    "retire_active",
-    "install_candidate",
-    "health_gate",
-)
+UPGRADE_BLOCK_REASON = "upgrade_same_ledger_required"
+_LEGACY_STATES = {"in_progress", "completed", "failed"}
+_LEGACY_PHASES = {"retire_active", "install_candidate", "health_gate", "rollback_required"}
 
 
 def _utc_now_iso() -> str:
@@ -28,20 +27,8 @@ def _utc_now_iso() -> str:
 
 
 def default_journal_path(program_data: Path | str | None = None) -> Path:
-    if program_data is not None:
-        return Path(program_data) / "TeamUpR9SixUpgrade" / "teamup-upgrade-journal.json"
-    pd = Path(r"C:\ProgramData") / "TeamUpR9SixUpgrade" / "teamup-upgrade-journal.json"
-    if pd.exists():
-        return pd
-    return Path(tempfile.gettempdir()) / "teamup-workbench" / "teamup-upgrade-journal.json"
-
-
-def _sha256_upper(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1048576):
-            h.update(chunk)
-    return h.hexdigest().upper()
+    root = Path(program_data) if program_data is not None else Path(r"C:\ProgramData")
+    return root / "TeamUpR9SixUpgrade" / "teamup-upgrade-journal.json"
 
 
 def verify_bundle_preflight(
@@ -52,7 +39,7 @@ def verify_bundle_preflight(
     launcher_sha256: str,
     active_tag: str = "",
 ) -> dict[str, Any]:
-    """Verify candidate bundle pins before stopping services or retiring an active deployment."""
+    """Check launcher and manifest pins without giving permission to install or upgrade."""
     bundle = Path(bundle_dir)
     runtime = Path(runtime_archive)
     if not _HEX64_RE.fullmatch(str(manifest_sha256 or "")) or not _HEX64_RE.fullmatch(str(launcher_sha256 or "")):
@@ -67,17 +54,19 @@ def verify_bundle_preflight(
     if not manifest_path.is_file() or not launcher_path.is_file():
         raise FileNotFoundError("bundle_files_missing")
 
-    actual_manifest_sha = _sha256_upper(manifest_path)
-    actual_launcher_sha = _sha256_upper(launcher_path)
+    manifest_bytes = _pinned_read_bytes(manifest_path, expected_root=bundle)
+    launcher_bytes = _pinned_read_bytes(launcher_path, expected_root=bundle)
+    actual_manifest_sha = hashlib.sha256(manifest_bytes).hexdigest().upper()
+    actual_launcher_sha = hashlib.sha256(launcher_bytes).hexdigest().upper()
     if actual_manifest_sha != manifest_sha256.upper():
         raise ValueError("manifest_sha256_mismatch")
     if actual_launcher_sha != launcher_sha256.upper():
         raise ValueError("launcher_sha256_mismatch")
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    manifest = json.loads(manifest_bytes.decode("utf-8-sig"))
     if not isinstance(manifest, Mapping) or manifest.get("production") is not True:
         raise ValueError("manifest_not_production")
-    target_tag = str(manifest.get("tag") or "").strip().lower()
+    target_tag = str(manifest.get("tag") or "")
     if not _TAG_RE.fullmatch(target_tag):
         raise ValueError("manifest_tag_invalid")
     if active_tag and active_tag.strip().lower() == target_tag:
@@ -101,7 +90,7 @@ def build_upgrade_plan(
     launcher_sha256: str,
     active_tag: str = "",
 ) -> dict[str, Any]:
-    """Verify pins and construct an ordered journaled upgrade plan with explicit rollback target."""
+    """Inspect the available pins without marking a different ledger ready for upgrade."""
     preflight = verify_bundle_preflight(
         bundle_dir,
         runtime_archive,
@@ -112,80 +101,69 @@ def build_upgrade_plan(
     return {
         "schema": "teamup.upgrade_plan.v1",
         "createdAt": _utc_now_iso(),
-        "state": "verified_ready",
+        "state": "blocked",
+        "reason": UPGRADE_BLOCK_REASON,
         "activeTag": active_tag.strip().lower(),
         "targetTag": preflight["targetTag"],
         "manifestSha256": preflight["manifestSha256"],
         "launcherSha256": preflight["launcherSha256"],
-        "phases": list(UPGRADE_PHASES),
-        "rollbackTag": active_tag.strip().lower(),
+        "phases": [],
+        "rollbackAvailable": False,
     }
 
 
-def record_upgrade_journal(journal_path: Path | str, state: Mapping[str, Any]) -> dict[str, Any]:
-    path = Path(journal_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    safe = _sanitize_mapping({
-        "schema": "teamup.upgrade_status.v1",
-        "updatedAt": _utc_now_iso(),
-        **dict(state),
-    })
-    raw = (json.dumps(safe, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=".upg-journal-", suffix=".tmp", dir=str(path.parent))
-    try:
-        import os
-
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(raw)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            Path(tmp_name).unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return safe
+def _checked_tag(value: Any) -> str:
+    return value if isinstance(value, str) and _TAG_RE.fullmatch(value) else ""
 
 
 def read_upgrade_status(journal_path: Path | str | None = None) -> dict[str, Any]:
-    """Read redacted upgrade state safely at Medium IL."""
+    """Report the upgrade guard and classify any historical journal with limited evidence."""
     path = Path(journal_path) if journal_path is not None else default_journal_path()
-    if not path.is_file():
-        return {
-            "schema": "teamup.upgrade_status.v1",
-            "state": "idle",
-            "phase": "none",
-            "activeTag": "",
-            "targetTag": "",
-            "rollbackAvailable": False,
-            "lastError": "",
-            "updatedAt": "",
-        }
+    status = {
+        "schema": "teamup.upgrade_status.v1",
+        "state": "blocked",
+        "phase": "none",
+        "activeTag": "",
+        "targetTag": "",
+        "rollbackAvailable": False,
+        "reason": UPGRADE_BLOCK_REASON,
+        "journalStatus": "absent",
+        "lastError": "",
+        "updatedAt": "",
+    }
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, Mapping):
-            raise ValueError("invalid journal")
-        return _sanitize_mapping({
-            "schema": "teamup.upgrade_status.v1",
-            "state": str(raw.get("state") or "idle"),
-            "phase": str(raw.get("phase") or "none"),
-            "activeTag": str(raw.get("activeTag") or ""),
-            "targetTag": str(raw.get("targetTag") or ""),
-            "rollbackAvailable": bool(raw.get("rollbackAvailable", False)),
-            "lastError": _redact_text(raw.get("lastError") or ""),
-            "updatedAt": str(raw.get("updatedAt") or ""),
-        })
-    except Exception as exc:
-        return {
-            "schema": "teamup.upgrade_status.v1",
-            "state": "unknown",
-            "phase": "none",
-            "activeTag": "",
-            "targetTag": "",
-            "rollbackAvailable": False,
-            "lastError": _redact_text(str(exc)),
-            "updatedAt": "",
-        }
+        attrs = path.lstat()
+    except FileNotFoundError:
+        return status
+    except OSError:
+        return {**status, "journalStatus": "unreadable"}
+    if not stat.S_ISREG(attrs.st_mode):
+        return {**status, "journalStatus": "untrusted"}
+    if journal_path is None and (os.name != "nt" or not verify_protected_path(path)):
+        return {**status, "journalStatus": "unverified"}
+
+    try:
+        raw = json.loads(_pinned_read_bytes(path, expected_root=path.parent).decode("utf-8-sig"))
+        if (not isinstance(raw, Mapping) or raw.get("schema") != "teamup.upgrade_status.v1"
+                or raw.get("state") not in _LEGACY_STATES or raw.get("phase") not in _LEGACY_PHASES):
+            raise ValueError("unsupported journal")
+        updated = datetime.fromisoformat(raw["updatedAt"].replace("Z", "+00:00"))
+        if updated.tzinfo is None:
+            raise ValueError("invalid journal timestamp")
+    except OSError:
+        return {**status, "journalStatus": "unreadable"}
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return {**status, "journalStatus": "invalid"}
+
+    return {
+        **status,
+        "journalStatus": "historical_unverified",
+        "reportedState": raw["state"],
+        "phase": raw["phase"],
+        "activeTag": _checked_tag(raw.get("activeTag")),
+        "targetTag": _checked_tag(raw.get("targetTag")),
+        "updatedAt": updated.isoformat(),
+    }
 
 
 def build_heal_plan(status_card: Mapping[str, Any]) -> dict[str, Any]:
@@ -193,20 +171,22 @@ def build_heal_plan(status_card: Mapping[str, Any]) -> dict[str, Any]:
     services = status_card.get("services") if isinstance(status_card.get("services"), Mapping) else {}
     stopped_services = [
         name for name, st in services.items()
-        if st not in ("Running", "Missing")
+        if name in ("TeamUpCoordinator", "TeamUpSigner", "TeamUpVerifier") and st == "Stopped"
     ]
     desktop_actions: list[str] = []
     board = status_card.get("board") if isinstance(status_card.get("board"), Mapping) else {}
     runner = status_card.get("desktopRunner") if isinstance(status_card.get("desktopRunner"), Mapping) else {}
     if board.get("status") != "running":
         desktop_actions.append("Run TeamUpServiceControl.ps1 -Action Board from Medium IL desktop.")
-    if runner.get("status") != "running":
+    if runner.get("status") not in ("running", "not_configured"):
         desktop_actions.append("Run TeamUpServiceControl.ps1 -Action Start from Medium IL desktop.")
-    lock_count = int(status_card.get("lockCount") or 0)
+    lock_count = status_card.get("lockCount")
+    handle_evidence = status_card.get("handleEvidence")
+    handles_verified = isinstance(handle_evidence, Mapping) and handle_evidence.get("measured") is True
     return {
         "schema": "teamup.heal_plan.v1",
         "restartServices": stopped_services,
-        "requiresCloseoutSeal": lock_count > 0,
+        "requiresCloseoutSeal": not handles_verified or type(lock_count) is not int or lock_count != 0,
         "desktopActionsRequired": desktop_actions,
         "canCompleteFromHighIlAlone": not desktop_actions,
     }

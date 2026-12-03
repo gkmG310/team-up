@@ -174,7 +174,7 @@ class ProductionWriteCloseoutFifoTests(unittest.TestCase):
             self.assertEqual(att_dsh["stop_state"], "")
             self.assertEqual(svc._unconfirmed_write_locks(), [])
 
-    def test_legacy_accepted_writing_attempts_close_only_when_verified_and_promote_fifo_once(self):
+    def test_unsigned_legacy_acceptance_does_not_release_attempts(self):
         fixture, svc = self._setup_fixture()
         root = svc.root.resolve()
         summary_root = root / "codex-summary"
@@ -266,49 +266,14 @@ class ProductionWriteCloseoutFifoTests(unittest.TestCase):
 
         self.assertEqual(len(svc._unconfirmed_write_locks()), 2)
 
-        acl_bad = Mock()
-        acl_bad._check_no_writers.side_effect = PermissionError("open_write_handle")
-        with patch.object(svc, "_shared_codex_summary_root", return_value=summary_root), \
-             patch.object(svc, "_assert_frozen_workspace_identity"), \
-             patch.object(svc, "_assert_pinned_worktree"), \
-             patch.object(svc, "_manual_worktree_acl", return_value=(ws_dsh, acl_bad, (1, 2))), \
-             patch("trisession.shared_task_start.enabled", return_value=True):
-            start.advance(svc, fixture.deployment)
-            self.assertEqual(svc.attempt(task1, "dsh", 1)["write_state"], "writing")
-            self.assertEqual(svc.attempt(task1, "codex", 1)["write_state"], "not_delivered")
-            with svc.store.connect() as conn:
-                self.assertEqual(
-                    conn.execute(
-                        "SELECT state FROM shared_task_drafts WHERE request_id=?",
-                        (fixture.draft["request_id"],),
-                    ).fetchone()[0],
-                    "queued",
-                )
-
-        acl_ok = Mock()
-        with patch.object(svc, "_shared_codex_summary_root", return_value=summary_root), \
-             patch.object(svc, "_assert_frozen_workspace_identity"), \
-             patch.object(svc, "_assert_pinned_worktree"), \
-             patch.object(svc, "_manual_worktree_acl", return_value=(ws_dsh, acl_ok, (1, 2))), \
-             patch("trisession.shared_task_start.enabled", return_value=True):
+        with patch("trisession.shared_task_start.enabled", return_value=True):
             start.advance(svc, fixture.deployment)
             start.advance(svc, fixture.deployment)
-            self.assertEqual(svc.attempt(task1, "dsh", 1)["write_state"], "stopped")
-            self.assertEqual(svc._unconfirmed_write_locks(), [])
-            with svc.store.connect() as conn:
-                draft_row = conn.execute(
-                    "SELECT state, task_id FROM shared_task_drafts WHERE request_id=?",
-                    (fixture.draft["request_id"],),
-                ).fetchone()
-                q_count = conn.execute("SELECT count(*) FROM shared_task_queue").fetchone()[0]
-                active_tasks = conn.execute(
-                    "SELECT task_id FROM tasks WHERE status NOT IN ('accepted','cancelled')"
-                ).fetchall()
-            self.assertEqual(draft_row[0], "committed")
-            self.assertTrue(draft_row[1])
-            self.assertEqual(q_count, 0)
-            self.assertEqual(len(active_tasks), 1)
-            self.assertEqual(active_tasks[0][0], draft_row[1])
+        self.assertEqual(len(svc._unconfirmed_write_locks()), 2)
+        with svc.store.connect() as conn:
+            self.assertEqual(tuple(conn.execute(
+                "SELECT state,task_id FROM shared_task_drafts WHERE request_id=?", (fixture.draft["request_id"],),
+            ).fetchone()), ("queued", None))
 
     def test_corrupted_legacy_summary_retains_write_lock(self):
         fixture, svc = self._setup_fixture()
@@ -350,6 +315,6 @@ class ProductionWriteCloseoutFifoTests(unittest.TestCase):
 
         with patch.object(svc, "_shared_codex_summary_root", return_value=summary_root), \
              patch.object(svc, "_assert_frozen_workspace_identity"):
-            closed = svc._closeout_accepted_legacy_write_locks(deployment=fixture.deployment)
-        self.assertEqual(closed, 0)
+            from trisession.final_write_closeout import reconcile
+            reconcile(svc, fixture.deployment)
         self.assertEqual(svc.attempt(task1, "codex", 1)["write_state"], "writing")

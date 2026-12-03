@@ -46,6 +46,11 @@ class ApprovalHistorySecurityTests(TeamUp20WorkbenchApiTests):
             fixture.medium,
         )
         self.assertTrue(adm["ok"])
+        self.assertEqual(fixture.decide(fixture.card(adm["requestId"]))["state"], "committed")
+        project_b = call({"op": "approval_history_summary", "project_id": "proj-b"}, fixture.medium)
+        self.assertTrue(project_b["ok"])
+        self.assertNotIn(adm["requestId"], {item["request_id"] for item in project_b["items"]})
+
 
         # Medium caller CANNOT call High-only approval_history (even under same_desktop_high!)
         med_denied = call({"op": "approval_history", "limit": 20}, fixture.medium)
@@ -78,7 +83,7 @@ class ApprovalHistorySecurityTests(TeamUp20WorkbenchApiTests):
         with patch("trisession.admin_auth.active_console_session_id", return_value=5):
             res_high = call({"op": "approval_history", "limit": 50}, fixture.high)
         self.assertTrue(res_high["ok"])
-        self.assertEqual({i["request_id"] for i in res_high["items"]}, {"start-" + "a" * 32, "start-" + "b" * 32})
+        self.assertEqual({i["request_id"] for i in res_high["items"]}, {"start-" + "a" * 32, "start-" + "b" * 32, adm["requestId"]})
 
     def test_http_rejects_cross_origin_and_bad_query(self):
         call = Mock(return_value={"ok": True, "items": [], "total": 0, "truncated": False})

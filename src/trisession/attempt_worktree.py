@@ -290,7 +290,10 @@ def unpin_worktree_ref(
         identity = _git(repo, "show", "-s", "--format=%P%n%s", current).decode("utf-8").splitlines()
         if identity != [base, f"Team up handback {branch}"]:
             raise ValueError("worktree branch does not contain an uncommitted handback pin")
-        _git(repo, "cat-file", "-e", f"{current}:{broker_receipt}")
+        if broker_receipt:
+            _git(repo, "cat-file", "-e", f"{current}:{broker_receipt}")
+        elif not expected_commit:
+            raise ValueError("uncommitted native pin requires an exact reserved commit")
         _git(repo, "update-ref", ref, base, current)
         rolled_back = True
     _git(repo, "read-tree", base, worktree=root, metadata=metadata)

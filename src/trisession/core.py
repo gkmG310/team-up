@@ -45,7 +45,7 @@ TASK_STATUS = ("open", "dispatched", "collecting", "accepted", "blocked", "cance
 BRANCH_STATUS = ("pending", "delivering", "queued", "running", "handed_back", "rework", "reviewed", "blocked", "cancelled")
 ATTEMPT_STATE = ("delivering", "queued", "delivered", "unknown", "failed", "timed_out", "stopped", "handed_back", "cancelled")
 ATTEMPT_TERMINAL = ("failed", "stopped", "handed_back", "cancelled")
-WRITE_STATE = ("unknown", "writing", "stopped", "not_delivered")
+WRITE_STATE = ("unknown", "writing", "stopped", "not_delivered", "closed")
 HAND_BACK_STATE = ("final", "draft", "failed")
 REVIEW_STATE = ("pending", "accepted", "rejected", "superseded")
 ACCEPTANCE_STATE = ("pending", "accepted")
@@ -3266,11 +3266,11 @@ class Service:
             conn.execute("BEGIN IMMEDIATE")
             approval_history.ensure_tables(conn)
             existing = conn.execute(
-                "SELECT request_id, payload_sha256, state FROM pending_admin_requests WHERE idempotency_key=?",
+                "SELECT request_id, payload_sha256, state, desktop_session FROM pending_admin_requests WHERE idempotency_key=?",
                 (idem,),
             ).fetchone()
             if existing:
-                if existing[1] != payload_sha:
+                if existing[1] != payload_sha or int(existing[3]) != session:
                     conn.execute("ROLLBACK")
                     raise DomainError("idempotency_conflict", "相同幂等键提交了不同请求内容", exit_code=EXIT_BLOCKED)
                 conn.execute("COMMIT")
@@ -3314,16 +3314,21 @@ class Service:
             conn.execute("BEGIN IMMEDIATE")
             approval_history.ensure_tables(conn)
             row = conn.execute("SELECT * FROM pending_admin_requests WHERE request_id=?", (request_id,)).fetchone()
-            if not row or int(row["desktop_session"]) != int(caller.session_id):
-                raise denied()
+            if (not row or int(row["desktop_session"]) != int(caller.session_id)
+                    or row["deployment_id"] != deployment["deployment_id"]
+                    or row["ledger_id"] != deployment["ledger_instance_id"]):
+                raise denied("approval_admin_scope_denied", "管理请求不属于当前受保护会话或已经变化")
             card = approval_history.make_admin_card(row)
             if not hmac.compare_digest(card["displayedDigest"], req["displayed_digest"]):
-                raise denied("admin_request_changed")
+                raise denied("admin_request_changed", "管理确认卡已发生变化")
             now = time.time()
             state = "expired" if row["state"] == "pending" and float(row["expires_at"]) <= now else str(row["state"])
             if state != "pending" or decision == "status":
+                details = (shared_rebind.admin_issue_status(conn, deployment, request_id, int(caller.session_id))
+                           if state == "approved" and row["kind"] == "rebind_session" else {})
                 conn.execute("COMMIT")
-                return {"ok": True, "requestId": request_id, "state": state}
+                return {"ok": True, "requestId": request_id,
+                        "state": "committed" if state == "approved" else state, **details}
             kind = str(row["kind"])
             target = json.loads(row["target_json"] or "{}")
             title_map = {
@@ -3336,7 +3341,7 @@ class Service:
                     "UPDATE pending_admin_requests SET state='rejected', decided_at=? WHERE request_id=? AND state='pending' AND expires_at>?",
                     (now, request_id, now),
                 ).rowcount != 1:
-                    raise denied()
+                    raise denied("approval_admin_scope_denied", "管理请求不属于当前受保护会话或已经变化")
                 approval_history.record_history_in_tx(
                     conn,
                     kind=kind,
@@ -3344,7 +3349,7 @@ class Service:
                     title=title_map.get(kind, "管理请求"),
                     summary="用户在确认窗手动拒绝",
                     outcome="rejected",
-                    project_id=str(row["project_id"]),
+                    project_id="",
                     desktop_session=int(row["desktop_session"]),
                     meta={"request_id": request_id},
                     created_at=float(row["created_at"]),
@@ -3358,14 +3363,14 @@ class Service:
                 or row["ledger_id"] != deployment["ledger_instance_id"]
                 or self._current_desktop_session() != caller.session_id
             ):
-                raise denied()
+                raise denied("approval_admin_scope_denied", "管理请求不属于当前受保护会话或已经变化")
             if kind == "policy":
                 shared_task_start.set_approval_policy(conn, target["policy"])
                 if conn.execute(
                     "UPDATE pending_admin_requests SET state='approved', decided_at=? WHERE request_id=? AND state='pending' AND expires_at>?",
                     (now, request_id, now),
                 ).rowcount != 1:
-                    raise denied()
+                    raise denied("approval_admin_scope_denied", "管理请求不属于当前受保护会话或已经变化")
                 approval_history.record_history_in_tx(
                     conn,
                     kind="policy",
@@ -3373,7 +3378,7 @@ class Service:
                     title=title_map["policy"],
                     summary=target.get("reason") or "工作台发起的审批档位变更已物理确认",
                     outcome="used",
-                    project_id=str(row["project_id"]),
+                    project_id="",
                     desktop_session=int(row["desktop_session"]),
                     meta={"request_id": request_id, "policy": target["policy"]},
                     created_at=float(row["created_at"]),
@@ -3398,7 +3403,7 @@ class Service:
                         title=title_map["switch_lead"],
                         summary="主控代次已发生变化，原切换请求失效",
                         outcome="stale",
-                        project_id=str(row["project_id"]),
+                        project_id="",
                         desktop_session=int(row["desktop_session"]),
                         meta={"request_id": request_id},
                         created_at=float(row["created_at"]),
@@ -3436,7 +3441,7 @@ class Service:
                     "UPDATE pending_admin_requests SET state='approved', decided_at=? WHERE request_id=? AND state='pending' AND expires_at>?",
                     (now, request_id, now),
                 ).rowcount != 1:
-                    raise denied()
+                    raise denied("approval_admin_scope_denied", "管理请求不属于当前受保护会话或已经变化")
                 approval_history.record_history_in_tx(
                     conn,
                     kind="switch_lead",
@@ -3444,7 +3449,7 @@ class Service:
                     title=title_map["switch_lead"],
                     summary=f"已将主控从 {live_role}（第 {live_gen} 代）切换为 {new_role}（第 {next_gen} 代）",
                     outcome="used",
-                    project_id=str(row["project_id"]),
+                    project_id="",
                     desktop_session=int(row["desktop_session"]),
                     roles=[{"name": live_role, "is_lead": False}, {"name": new_role, "is_lead": True}],
                     meta={"request_id": request_id, "generation": str(next_gen)},
@@ -3456,39 +3461,34 @@ class Service:
                 self._bound_control_role, self._bound_control_gen = new_role, next_gen
                 return {"ok": True, "requestId": request_id, "state": "committed", "control_role": new_role, "generation": next_gen}
 
-            # kind == "rebind_session" -> verify and issue shared_rebind FIRST before marking admin request approved
+            live_role, live_gen = self._read_live_control_state()
+            live_binding = self.binding(live_role) or {}
+            if (live_role != "codex" or live_gen != int(row["control_generation"])
+                    or str(live_binding.get("generation") or "0") != row["binding_generation"]):
+                raise DomainError("stale", "主控代次已变更", exit_code=EXIT_BLOCKED)
             rebind_req = {"op": "rebind_session", "role": target["role"]}
             if "target_id" in target:
                 rebind_req["target_id"] = target["target_id"]
-            conn.execute("ROLLBACK")
-        issued = shared_rebind.issue(self, deployment, rebind_req, int(caller.session_id))
-        with self.store.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                if conn.execute(
-                    "UPDATE pending_admin_requests SET state='approved', decided_at=? WHERE request_id=? AND state='pending'",
-                    (now, request_id),
-                ).rowcount != 1:
-                    raise denied()
-                approval_history.record_history_in_tx(
-                    conn,
-                    kind="rebind_session",
-                    request_id=request_id,
-                    title=title_map["rebind_session"],
-                    summary="已在确认窗授权发起会话换绑流程",
-                    outcome="approved",
-                    project_id=str(row["project_id"]),
-                    desktop_session=int(row["desktop_session"]),
-                    roles=[{"name": str(target.get("role") or ""), "is_lead": False}],
-                    meta={"request_id": request_id},
-                    created_at=float(row["created_at"]),
-                    decided_at=now,
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-        return {**issued, "requestId": issued.get("requestId", request_id), "adminRequestId": request_id}
+            issued = shared_rebind.issue(self, deployment, rebind_req, int(caller.session_id),
+                                         transaction=conn, admin_id=request_id)
+            decided_at = time.time()
+            if conn.execute(
+                "UPDATE pending_admin_requests SET state='approved', decided_at=? "
+                "WHERE request_id=? AND state='pending' AND expires_at>?",
+                (decided_at, request_id, decided_at),
+            ).rowcount != 1:
+                raise denied("admin_request_changed", "管理确认卡已发生变化")
+            conn.execute("INSERT INTO admin_rebind_links (admin_id,rebind_id) VALUES (?,?)",
+                         (request_id, issued["requestId"]))
+            approval_history.record_history_in_tx(
+                conn, kind="rebind_session", request_id=request_id, title=title_map["rebind_session"],
+                summary="已在确认窗授权发起会话换绑流程", outcome="approved", project_id="",
+                desktop_session=int(row["desktop_session"]),
+                roles=[{"name": target["role"], "is_lead": False}], meta={"request_id": request_id},
+                created_at=float(row["created_at"]), decided_at=decided_at,
+            )
+            conn.execute("COMMIT")
+        return {**issued, "requestId": request_id, "state": "committed", "rebindRequestId": issued["requestId"]}
 
     def _handle_approval(self, op: str, req: dict[str, Any], caller: Any) -> dict[str, Any]:
         from .admin_auth import AdminTokenContext
@@ -7854,6 +7854,10 @@ class Service:
             verify_handback,
         )
 
+        from .verifier_runner import recover_pin, reserve_pin
+
+        if self.source == "real" and isinstance(getattr(self, "store", None), Store):
+            recover_pin(self, attempt)
         meta = self._worktree_validate(attempt)
         root = Path(attempt["target_workspace"])
         repo = Path(meta["staging_repo"])
@@ -7884,10 +7888,10 @@ class Service:
                     raise
                 if native_checks is not None:
                     from .verifier_runner import (
-                        consume_lease_in_tx,
                         enqueue_pending_lease,
                         ensure_table as ensure_native_verify_table,
                         get_finished_lease,
+                        recover_expired_leases,
                         verifier_sid_from_deployment,
                     )
 
@@ -7906,13 +7910,14 @@ class Service:
                             "冻结基线要求声明式检查，当前原生轨道缺少独立低权限验证凭证，已拒绝交回",
                             exit_code=EXIT_BLOCKED,
                         )
+                    recover_expired_leases(self, verifier_sid)
                     decl_sha, _min_req = native_checks
                     with self.store.connect() as conn:
                         ensure_native_verify_table(conn)
                         active_pending = conn.execute(
                             "SELECT lease_id, worktree_sha256, config_sha256, state FROM native_verify_leases "
                             "WHERE task_id=? AND role=? AND attempt_no=? AND config_sha256=? "
-                            "AND state IN ('pending', 'claimed') ORDER BY created_at DESC LIMIT 1",
+                            "AND state IN ('preparing', 'pending', 'claimed') ORDER BY created_at DESC LIMIT 1",
                             (attempt["task_id"], attempt["role"], str(attempt["attempt_no"]), decl_sha),
                         ).fetchone()
                     if active_pending is not None:
@@ -7955,26 +7960,28 @@ class Service:
                         decl_material = export_frozen_declarative_material(repo, meta["base"])
                         if decl_material is None:
                             raise VerifyHookError("verify_hook_config_invalid")
-                        if acl and hasattr(acl, "grant_read_only"):
-                            acl.grant_read_only(root, verifier_sid, expected_root=exp_root)
+                        from .verifier_runner import validate_native_verify_material
+                        from .verifier_sandbox import lease_package_sid
+
                         try:
-                            enqueue_pending_lease(
-                                self,
-                                task_id=attempt["task_id"],
-                                role=attempt["role"],
-                                attempt_no=str(attempt["attempt_no"]),
-                                worktree_root=str(root),
-                                worktree_sha256=sealed_wt_sha,
-                                material=decl_material,
-                                expected_root=exp_root,
-                            )
-                        except Exception:
-                            if acl and hasattr(acl, "revoke_sid"):
-                                try:
-                                    acl.revoke_sid(root, verifier_sid, expected_root=exp_root)
-                                except Exception:
-                                    pass
+                            validate_native_verify_material(decl_material)
+                        except VerifyHookError as exc:
+                            self._hold_manual_worktree(attempt, reason_code=exc.code)
                             raise
+
+                        if acl is None:
+                            raise PermissionError("verifier_worktree_acl_unavailable")
+
+                        def grant_verifier(run_id):
+                            acl.grant_read_only(root, verifier_sid, expected_root=exp_root,
+                                                package_sid=lease_package_sid(run_id))
+
+                        enqueue_pending_lease(
+                            self, task_id=attempt["task_id"], role=attempt["role"],
+                            attempt_no=str(attempt["attempt_no"]), worktree_root=str(root),
+                            worktree_sha256=sealed_wt_sha, material=decl_material,
+                            expected_root=exp_root, prepare_acl=grant_verifier,
+                        )
                         raise DomainError(
                             "native_verify_pending",
                             "已封存工作树并入队等待 TeamUpVerifier 独立核验",
@@ -8025,9 +8032,11 @@ class Service:
                     headless_lease_deadline = float(_raw_dl)
 
             hook_summary = None
+            pending_commit = ""
 
             def verify(commit: str, changed: list[str]) -> None:
-                nonlocal hook_summary
+                nonlocal hook_summary, pending_commit
+                pending_commit = commit
                 if headless_lease_deadline is not None and time.time() >= headless_lease_deadline:
                     raise DomainError(
                         "headless_result_overdue",
@@ -8115,7 +8124,11 @@ class Service:
                             "declarativeAttestation": "authorized_medium_il_runner_bound",
                         }
                     elif native_verify_lease is not None:
+                        from .verifier_sandbox import lease_package_sid
+
                         nv_res = json.loads(native_verify_lease["result_json"])
+                        if nv_res.get("sandboxSid") != lease_package_sid(native_verify_lease["run_id"]):
+                            raise VerifyHookError("verify_hook_failed")
                         actual_wt_sha = compute_worktree_content_sha256(root)
                         if actual_wt_sha != native_verify_lease["worktree_sha256"]:
                             raise VerifyHookError("verify_hook_failed")
@@ -8138,18 +8151,7 @@ class Service:
                         exit_code=EXIT_BLOCKED,
                     )
                 if native_verify_lease is not None:
-                    from .verifier_runner import consume_lease_in_tx
-
-                    with self.store.connect() as conn:
-                        conn.execute("BEGIN IMMEDIATE")
-                        try:
-                            if not consume_lease_in_tx(conn, lease_id=native_verify_lease["lease_id"], updated_at=utcnow()):
-                                conn.execute("ROLLBACK")
-                                raise DomainError("verify_lease_stale", "原生验证租约已被使用或失效", exit_code=EXIT_BLOCKED)
-                            conn.execute("COMMIT")
-                        except Exception:
-                            conn.execute("ROLLBACK")
-                            raise
+                    reserve_pin(self, native_verify_lease, pending_commit)
 
             commit = pin_worktree(
                 repo,
@@ -9979,11 +9981,19 @@ class Service:
                                       handback_state=handback_state, blocker="")
         task_row = self._task_status_after(task_id, "collecting")
 
+        def handback_guard(conn):
+            if hb_guard is not None:
+                hb_guard(conn)
+            if pinned_meta and self.source == "real":
+                from .verifier_runner import consume_pin
+
+                consume_pin(conn, attempt, pinned_meta, utcnow())
+
         try:
             self._record("handback.received",
                          rows={"receipts": receipt, "attempts": attempt, "branches": branch_row, "tasks": task_row},
                          task_id=task_id, role=role, actor=actor or self.control_role,
-                         extra_tx=self._headless_commit_guard(isolated_attempt, hb_guard),
+                         extra_tx=self._headless_commit_guard(isolated_attempt, handback_guard),
                          before_final_commit=self._headless_final_commit_guard(isolated_attempt))
         except BaseException as exc:
             try:
@@ -9997,6 +10007,10 @@ class Service:
                             isolated_attempt,
                             expected_commit=pinned_meta.get("commit"),
                         )
+                        if self.source == "real":
+                            from .verifier_runner import recover_pin
+
+                            recover_pin(self, latest_att)
                     except Exception:
                         pass
                 try:
@@ -10548,151 +10562,6 @@ class Service:
         self._record("task.accepted", rows={"tasks": event_row}, task_id=task_id, actor=actor or self.control_role,
                      extra_tx=_accept_tx_guard, after_event=event_link)
         return {"ok": True, "applied": True, "task": row}
-
-    def _closeout_accepted_legacy_write_locks(
-        self,
-        *,
-        deployment: dict[str, Any] | None = None,
-    ) -> int:
-        """Fail-closed closeout for already-accepted real attempts with verified sealed worktrees or summaries."""
-        if self.source != "real":
-            return 0
-        with self.store.connect() as conn:
-            rows = conn.execute(
-                "SELECT a.task_id, a.role, a.attempt_no "
-                "FROM attempts a "
-                "JOIN tasks t ON t.task_id = a.task_id "
-                "WHERE t.source = 'real' AND t.status = 'accepted' AND t.acceptance_state = 'accepted' "
-                "AND a.state = 'handed_back' AND a.write_state = 'writing' "
-                "ORDER BY a.task_id ASC, a.role ASC, CAST(a.attempt_no AS INTEGER) ASC"
-            ).fetchall()
-        if not rows:
-            return 0
-        closed = 0
-        for row_item in rows:
-            task_id = str(row_item["task_id"])
-            role = str(row_item["role"])
-            attempt_no = int(row_item["attempt_no"])
-            attempt = self.attempt(task_id, role, attempt_no)
-            if not attempt or attempt.get("state") != "handed_back" or attempt.get("write_state") != "writing":
-                continue
-            with self.store.connect() as conn_r:
-                r_row = conn_r.execute(
-                    "SELECT * FROM receipts WHERE task_id=? AND role=? AND attempt_no=? AND kind='handback' AND state='accepted' ORDER BY created_at DESC LIMIT 1",
-                    (task_id, role, str(attempt_no)),
-                ).fetchone()
-            receipt = dict(r_row) if r_row else None
-            if not receipt:
-                continue
-            try:
-                wt_meta_parsed = json.loads(attempt.get("worktree_json") or "{}")
-            except (ValueError, TypeError):
-                wt_meta_parsed = {}
-            if isinstance(wt_meta_parsed, dict) and wt_meta_parsed:
-                try:
-                    self._assert_pinned_worktree(attempt, receipt)
-                    root, acl, frozen = self._manual_worktree_acl(attempt)
-                    acl.verify(root, writable=False, expected_root=frozen)
-                    acl._check_no_writers(root, expected_root=frozen)
-                except (DomainError, OSError, ValueError, TypeError):
-                    continue
-                updated_attempt = dict(attempt, write_state="stopped", updated_at=utcnow())
-
-                def _guard_wt(conn: sqlite3.Connection, _tid=task_id, _r=role, _no=str(attempt_no)) -> None:
-                    row_tx = conn.execute(
-                        "SELECT a.state, a.write_state, t.status, t.acceptance_state "
-                        "FROM attempts a JOIN tasks t ON t.task_id = a.task_id "
-                        "WHERE a.task_id=? AND a.role=? AND a.attempt_no=?",
-                        (_tid, _r, _no),
-                    ).fetchone()
-                    if (
-                        not row_tx
-                        or row_tx[0] != "handed_back"
-                        or row_tx[1] != "writing"
-                        or row_tx[2] != "accepted"
-                        or row_tx[3] != "accepted"
-                    ):
-                        raise DomainError("closeout_stale", "写锁收尾前任务或尝试状态已变化", exit_code=EXIT_BLOCKED)
-
-                self._record(
-                    "attempt.worktree_write_closed",
-                    rows={"attempts": updated_attempt},
-                    task_id=task_id,
-                    role=role,
-                    actor=self.control_role,
-                    check_controller=False,
-                    consume_proof=False,
-                    check_op_guard=False,
-                    extra_tx=_guard_wt,
-                )
-                closed += 1
-                continue
-
-            if not deployment:
-                continue
-            try:
-                summary_dir = self._shared_codex_summary_root(deployment)
-                self._assert_frozen_workspace_identity(attempt, str(summary_dir))
-                lead = self._committed_lead(task_id)
-                if role != lead:
-                    continue
-                artifacts = json.loads(receipt.get("artifacts_json") or "[]")
-                if not isinstance(artifacts, list) or len(artifacts) != 1 or not isinstance(artifacts[0], dict):
-                    continue
-                art_path = Path(str(artifacts[0].get("path") or ""))
-                art_sha = str(artifacts[0].get("sha256") or "")
-                if not art_path.is_file() or art_path.parent.resolve() != summary_dir.resolve():
-                    continue
-                actual_sha, err = safe_file_digest(art_path)
-                if err or not hmac.compare_digest(actual_sha or "", art_sha):
-                    continue
-                payload_obj = json.loads(art_path.read_text(encoding="utf-8"))
-                if (
-                    not isinstance(payload_obj, dict)
-                    or payload_obj.get("origin") != f"coordinator_aggregate_not_{lead}_session"
-                ):
-                    continue
-                with self.store.connect() as conn:
-                    step_ok = conn.execute(
-                        "SELECT 1 FROM shared_pilot_steps WHERE task_id=? AND action='codex_handback' "
-                        "AND state='committed' LIMIT 1",
-                        (task_id,),
-                    ).fetchone()
-                if not step_ok:
-                    continue
-            except (DomainError, OSError, ValueError, TypeError, sqlite3.Error):
-                continue
-            updated_attempt = dict(attempt, write_state="not_delivered", updated_at=utcnow())
-
-            def _guard_sum(conn: sqlite3.Connection, _tid=task_id, _r=role, _no=str(attempt_no)) -> None:
-                row_tx = conn.execute(
-                    "SELECT a.state, a.write_state, t.status, t.acceptance_state "
-                    "FROM attempts a JOIN tasks t ON t.task_id = a.task_id "
-                    "WHERE a.task_id=? AND a.role=? AND a.attempt_no=?",
-                    (_tid, _r, _no),
-                ).fetchone()
-                if (
-                    not row_tx
-                    or row_tx[0] != "handed_back"
-                    or row_tx[1] != "writing"
-                    or row_tx[2] != "accepted"
-                    or row_tx[3] != "accepted"
-                ):
-                    raise DomainError("closeout_stale", "汇总收尾前状态已变化", exit_code=EXIT_BLOCKED)
-
-            self._record(
-                "attempt.summary_write_closed",
-                rows={"attempts": updated_attempt},
-                task_id=task_id,
-                role=role,
-                actor=self.control_role,
-                check_controller=False,
-                consume_proof=False,
-                check_op_guard=False,
-                extra_tx=_guard_sum,
-            )
-            closed += 1
-        return closed
 
     # ---- 消息 ----
     def _message_receipt(self, *, message: dict[str, Any], result: dict[str, Any],

@@ -1,9 +1,12 @@
 """Phase 3 P0-1 tests: standalone Medium-IL tray ops controller."""
 from __future__ import annotations
 
+import base64
 import json
+from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -20,6 +23,10 @@ class TrayOpsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tray_ops._assert_loopback_url("http://192.168.1.5:8766/")
 
+        with self.assertRaises(ValueError):
+            tray_ops._assert_loopback_url("http://user:pass@localhost:8766/")
+        self.assertEqual(tray_ops._assert_loopback_url("http://localhost:8766/"), "http://127.0.0.1:8766/")
+
         menu = tray_ops.build_tray_menu_model(
             {"overallStatus": "healthy"},
             rewire_status={"summary": {"synced": 5, "total": 6}},
@@ -32,6 +39,7 @@ class TrayOpsTests(unittest.TestCase):
         self.assertEqual(menu["upgradeState"], "verified_ready")
         ids = {item["id"] for item in menu["items"]}
         self.assertEqual(ids, {"open_workbench", "focus_approval", "status_refresh", "service_start", "service_stop"})
+        self.assertFalse(next(item["enabled"] for item in menu["items"] if item["id"] == "service_start"))
 
     def test_dispatch_actions_and_cli_menu_json(self):
         opened = []
@@ -60,6 +68,33 @@ class TrayOpsTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)
         self.assertEqual(data["summaryBadge"], "待确认 1 项")
+
+
+    def test_service_actions_require_verified_medium_context_and_readback(self):
+        with patch.object(tray_ops, "_medium_desktop_identity", return_value=False):
+            result = tray_ops.dispatch_tray_action("service_stop", service_control_sha256="A" * 64)
+            self.assertEqual(result["code"], "tray_medium_desktop_required")
+
+        if sys.platform != "win32":
+            return
+        script = Path(r"C:\ProgramData\TeamUpR9SixProd-abcdef12\public\client\scripts\TeamUpServiceControl.ps1")
+        with patch.object(tray_ops, "_installed_service_helper", return_value=(script, "")), \
+                patch.object(tray_ops.subprocess, "run") as run:
+            run.return_value = SimpleNamespace(returncode=0, stdout=b"")
+            result = tray_ops.dispatch_tray_action("service_start", service_control_sha256="A" * 64)
+            self.assertEqual(result["code"], "tray_service_outcome_unverified")
+            command = base64.b64decode(run.call_args.args[0][-1]).decode("utf-16-le")
+            self.assertIn("A" * 64, command)
+            self.assertIn("-Action Start", command)
+            self.assertNotIn("RunAs", command)
+
+            run.return_value.stdout = b"TEAMUP_SCM_READBACK_OK\r\n"
+            result = tray_ops.dispatch_tray_action("service_stop", service_control_sha256="B" * 64)
+            self.assertEqual(result, {"ok": True, "scmState": "Stopped", "desktopHealthVerified": False})
+
+            run.side_effect = subprocess.TimeoutExpired("powershell.exe", 300)
+            result = tray_ops.dispatch_tray_action("service_stop", service_control_sha256="B" * 64)
+            self.assertEqual(result["code"], "tray_service_outcome_unknown")
 
 
 class WorkbenchPhase3OpsApiTests(TeamUp20WorkbenchApiTests):

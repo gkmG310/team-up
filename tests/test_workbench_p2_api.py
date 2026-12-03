@@ -424,14 +424,23 @@ class WorkbenchP2ApiTests(unittest.TestCase):
         port = server.server_port
         post_headers = {"Origin": origin, "Content-Type": "application/json"}
 
-        # Policy request queues only, never mutates active policy
-        status, body, _ = self._req(
-            port,
-            "POST",
-            "/api/policy/request",
-            body={"policy": "default", "requested_by": "user", "reason": "常规模式"},
-            headers=post_headers,
-        )
+        # Policy requests acknowledge only the coordinator's durable queue.
+        def durable_policy(op, **kwargs):
+            self.assertEqual(op, "enqueue_policy_request")
+            return {"ok": True, "requestId": "adminreq-" + "a" * 32, "state": "pending"}
+
+        original_side_effect = call.side_effect
+        call.side_effect = durable_policy
+        try:
+            status, body, _ = self._req(
+                port,
+                "POST",
+                "/api/policy/request",
+                body={"policy": "default", "requested_by": "user", "reason": "常规模式"},
+                headers=post_headers,
+            )
+        finally:
+            call.side_effect = original_side_effect
         self.assertEqual(status, 202)
         res = json.loads(body)
         self.assertTrue(res["ok"])
@@ -448,6 +457,15 @@ class WorkbenchP2ApiTests(unittest.TestCase):
             self._req(port, "POST", "/api/policy/request", body={"policy": "invalid"}, headers=post_headers)[0],
             400,
         )
+
+        call.side_effect = lambda *a, **kw: {"ok": False, "code": "approval_unavailable"}
+        try:
+            failed, body, _ = self._req(port, "POST", "/api/policy/request",
+                                        body={"policy": "strict"}, headers=post_headers)
+        finally:
+            call.side_effect = original_side_effect
+        self.assertEqual(failed, 503)
+        self.assertEqual(json.loads(body)["code"], "approval_unavailable")
 
         # Approval focus without protected High IL registration fails closed gracefully
         status, body, _ = self._req(
@@ -912,9 +930,8 @@ class WorkbenchP2ApiTests(unittest.TestCase):
 
             self.assertEqual(self._req(port, "GET", "/api/diff?task_ref=TASK-AABB1234&role=dsh&mode=readable", headers=get_headers)[0], 404)
             st, pol_body, _ = self._req(port, "POST", "/api/policy/request", body={"policy": "strict"}, headers=post_headers)
-            self.assertEqual(st, 202)
-            self.assertFalse(json.loads(pol_body)["applied"])
-            self.assertEqual(json.loads(pol_body)["source"], "local_preview_manual_high_il_only")
+            self.assertEqual(st, 503)
+            self.assertEqual(json.loads(pol_body)["code"], "approval_unavailable")
 
             # Stale offline snapshot must fail closed on /api/reviews/run
             with patch.object(state, "snapshot", return_value=(snapshot, True, "01:00:00")):

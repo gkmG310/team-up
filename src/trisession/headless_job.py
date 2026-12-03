@@ -25,6 +25,11 @@ class _StartupInfoEx(ctypes.Structure):
     _fields_ = [("info", _StartupInfo), ("attributes", ctypes.c_void_p)]
 
 
+class _SecurityCapabilities(ctypes.Structure):
+    _fields_ = [("appcontainer", ctypes.c_void_p), ("capabilities", ctypes.c_void_p),
+                ("capability_count", win.DWORD), ("reserved", win.DWORD)]
+
+
 class _ProcessInfo(ctypes.Structure):
     _fields_ = [("process", win.HANDLE), ("thread", win.HANDLE), ("pid", win.DWORD), ("tid", win.DWORD)]
 
@@ -61,6 +66,7 @@ def _kernel():
     pointer = ctypes.c_void_p
     signatures = {
         "CreateJobObjectW": (handle, pointer, win.LPCWSTR),
+        "OpenJobObjectW": (handle, word, win.BOOL, win.LPCWSTR),
         "SetInformationJobObject": (win.BOOL, handle, ctypes.c_int, pointer, word),
         "QueryInformationJobObject": (win.BOOL, handle, ctypes.c_int, pointer, word, pointer),
         "InitializeProcThreadAttributeList": (win.BOOL, pointer, word, word, ctypes.POINTER(ctypes.c_size_t)),
@@ -100,7 +106,7 @@ def _build_unicode_env_block(env: Mapping[str, str]):
     return ctypes.create_string_buffer(payload.encode("utf-16-le"))
 
 
-def _create_suspended(api, job, argv, workspace, streams, process, env=None):
+def _create_suspended(api, job, argv, workspace, streams, process, env=None, appcontainer=None):
     import msvcrt
 
     handles = [msvcrt.get_osfhandle(stream.fileno()) for stream in streams]
@@ -109,9 +115,10 @@ def _create_suspended(api, job, argv, workspace, streams, process, env=None):
     startup.info.flags = 0x100  # STARTF_USESTDHANDLES
     startup.info.stdin, startup.info.stdout, startup.info.stderr = handles
     size = ctypes.c_size_t()
-    api.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
+    count = 3 if appcontainer is not None else 2
+    api.InitializeProcThreadAttributeList(None, count, 0, ctypes.byref(size))
     attributes = ctypes.create_string_buffer(size.value)
-    _checked(api.InitializeProcThreadAttributeList(attributes, 2, 0, ctypes.byref(size)))
+    _checked(api.InitializeProcThreadAttributeList(attributes, count, 0, ctypes.byref(size)))
     env_block = _build_unicode_env_block(env) if env is not None else None
     try:
         allowed = (win.HANDLE * len(handles))(*handles)
@@ -122,6 +129,10 @@ def _create_suspended(api, job, argv, workspace, streams, process, env=None):
         jobs = (win.HANDLE * 1)(job)
         # PROC_THREAD_ATTRIBUTE_JOB_LIST enrolls the child before it can outlive this broker.
         _checked(api.UpdateProcThreadAttribute(attributes, 0, 0x2000D, jobs, ctypes.sizeof(jobs), None, None))
+        if appcontainer is not None:
+            capability = _SecurityCapabilities(appcontainer.pointer, None, 0, 0)
+            _checked(api.UpdateProcThreadAttribute(attributes, 0, 0x20009, ctypes.byref(capability),
+                                                  ctypes.sizeof(capability), None, None))
         command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
         flags = 0x4 | 0x08000000 | 0x00080000  # SUSPENDED, NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT
         if env_block is not None:
@@ -140,9 +151,21 @@ def _active_processes(api, job):
     return counters.active
 
 
+def job_has_exited(name: str) -> bool:
+    api = _kernel()
+    job = api.OpenJobObjectW(0x0004, False, name)  # JOB_OBJECT_QUERY
+    if not job:
+        error = ctypes.get_last_error()
+        if error == 2:
+            return True
+        raise ctypes.WinError(error)
+    api.CloseHandle(job)
+    return False
+
+
 def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                          output_limit: int = 8 * 1024 * 1024, cancelled=None,
-                         env: Mapping[str, str] | None = None) -> HeadlessProcessResult:
+                         env: Mapping[str, str] | None = None, appcontainer=None, job_name: str | None = None) -> HeadlessProcessResult:
     """Run an approved command after enrolling it in a non-breakaway job."""
     if (os.name != "nt" or not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
             or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024
@@ -152,15 +175,22 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
     if cancelled is not None and cancelled():
         return HeadlessProcessResult("cancelled", 1, b"", b"")
     api = _kernel()
-    job = api.CreateJobObjectW(None, None)
+    ctypes.set_last_error(0)
+    job = api.CreateJobObjectW(None, job_name)
     _checked(job)
+    if job_name is not None and ctypes.get_last_error() == 183:
+        api.CloseHandle(job)
+        raise PermissionError("verifier_job_already_exists")
     process = _ProcessInfo()
     try:
         limits = _ExtendedLimits()
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         _checked(api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
         with open(os.devnull, "rb") as stdin, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-            _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process, env=env)
+            _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process, env=env,
+                              **({"appcontainer": appcontainer} if appcontainer is not None else {}))
+            if appcontainer is not None:
+                appcontainer.require_child_token(process.process)
             if cancelled is not None and cancelled():
                 return HeadlessProcessResult("cancelled", 1, b"", b"")
             if time.monotonic() >= deadline:

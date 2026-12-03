@@ -134,6 +134,10 @@ class RebindAndAdminEnqueueGuardTests(unittest.TestCase):
             fixture.high,
         )
         self.assertEqual(dec["approvalPolicy"], "strict")
+        self.assertEqual(fixture.decide(card, "status")["state"], "committed")
+        self.assertEqual(fixture.decide(card, "status", displayed_digest="0" * 64)["code"],
+                         "admin_request_changed")
+
 
         # §6.4 contract verification: shared_rebind.py keeps codex controller requirement intact
         from pathlib import Path

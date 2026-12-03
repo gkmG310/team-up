@@ -84,34 +84,41 @@ def signer(root: Path, stop, ready) -> int:
 
 
 def verifier(root: Path, stop, ready) -> int:
-    ready()
-    desc_dir = root / "verifier-config"
-    poll = 0.5
-    while not stop.is_set():
-        try:
-            from scripts.verifier_service import _load_verifier_descriptor
-            from trisession import verifier_runner
-            from trisession.admin_auth import call_admin_pipe
+    from scripts.verifier_service import _load_verifier_descriptor, verifier_worker_lock
+    from trisession import verifier_runner
+    from trisession.admin_auth import call_admin_pipe
+    from trisession.verifier_sandbox import probe_runtime
+    import os
 
-            desc = _load_verifier_descriptor(desc_dir)
-            pipe_name = str(desc["pipeName"])
-            coord_sid = str(desc["coordinatorSid"])
-            worker_id = f"TeamUpVerifier-{desc.get('deploymentId', '')}"
-            res = verifier_runner.run_once(
-                lambda payload: call_admin_pipe(
-                    pipe_name,
-                    payload,
-                    timeout_sec=10.0,
-                    expected_server_sid=coord_sid,
-                    expected_server_mode="token_user",
-                    require_server_identity=True,
-                ),
-                worker_id=worker_id,
-            )
-            if res is None:
-                stop.wait(poll)
-        except Exception:
-            stop.wait(1.0)
+    desc_dir = root / "verifier-config"
+    try:
+        desc = _load_verifier_descriptor(desc_dir)
+        if desc["verifierSid"] != get_current_windows_token_identity().user_sid:
+            return ServiceExit.WORKER_IDENTITY_REJECTED
+    except (OSError, ValueError, KeyError):
+        return ServiceExit.WORKER_PATH_REJECTED
+    pipe_name = str(desc["pipeName"])
+    coord_sid = str(desc["coordinatorSid"])
+    worker_id = f"TeamUpVerifier-{desc.get('deploymentId', '')}"
+    try:
+        with verifier_worker_lock(desc_dir, str(desc["verifierSid"])):
+            probe_runtime(Path(sys.executable).resolve(strict=True), Path(os.environ["SystemRoot"]))
+            ready()
+            while not stop.is_set():
+                try:
+                    result = verifier_runner.run_once(
+                        lambda payload: call_admin_pipe(
+                            pipe_name, payload, timeout_sec=10.0, expected_server_sid=coord_sid,
+                            expected_server_mode="token_user", require_server_identity=True,
+                        ),
+                        worker_id=worker_id, cancelled=stop.is_set,
+                    )
+                    if result is None:
+                        stop.wait(0.5)
+                except (OSError, ValueError):
+                    stop.wait(1.0)
+    except (OSError, ValueError, KeyError):
+        return ServiceExit.WORKER_PATH_REJECTED
     return 0
 
 

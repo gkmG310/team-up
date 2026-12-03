@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
@@ -38,6 +39,11 @@ class SixProductionFlowTests(unittest.TestCase):
 
     def test_dsh_exclusive_file_with_codex_summary_to_independent_acceptance(self):
         self.run_flow(("dsh",), headless=True, codex_pin=True, exclusive_paths={"dsh": ["artifact.txt"]})
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows file-handle checks")
+    def test_accepted_dsh_and_codex_close_writes_then_promote_same_approved_request(self):
+        self.run_flow(("dsh",), headless=True, codex_pin=True, exclusive_paths={"dsh": ["artifact.txt"]},
+                      closeout=True)
 
     def test_antigravity_summary_and_isolated_codex_writer_to_independent_signature(self):
         self.run_flow(("codex",), headless=True, lead="antigravity", exclusive_paths={"codex": ["artifact.txt"]})
@@ -91,7 +97,7 @@ class SixProductionFlowTests(unittest.TestCase):
                                            fixture.medium, approval_setup=True)
         self.assertEqual(denied.exception.code, "approval_endpoint_disabled")
 
-    def run_flow(self, executors, *, headless=False, live=None, codex_pin=False, exclusive_paths=None, lead="codex"):
+    def run_flow(self, executors, *, headless=False, live=None, codex_pin=False, exclusive_paths=None, lead="codex", closeout=False):
         fixture = start_fixture.SharedTaskStartTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -558,11 +564,19 @@ class SixProductionFlowTests(unittest.TestCase):
                     self.assertEqual(stale.get("code"), "approval_decision_required", stale)
                     with svc.store.connect() as db:
                         db.execute("UPDATE shared_task_drafts SET card_json=? WHERE task_id=?", (old_card, task))
+                if closeout:
+                    queued_id = "start-" + "b" * 32
+                    fixture.draft["request_id"] = queued_id
+                    later = fixture.propose()
+                    self.assertEqual(later.get("state"), "pending", later)
+                    self.assertEqual(fixture.decide(fixture.card(queued_id))["position"], 1)
                 applied = svc.handle_coordinator_pipe_request(request, signer)
                 self.assertTrue(applied.get("applied"), applied)
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, signer)["ok"])
+                if closeout:
+                    self._verify_terminal_closeout(svc, dep, task, queued_id, summary, acl)
         self.assertEqual(svc.task(task)["acceptance_state"], "accepted")
-        if exclusive_paths is not None:
+        if exclusive_paths is not None and not closeout:
             from trisession.snapshot import build_shared_snapshot
 
             projected = build_shared_snapshot(svc, production=True)["task"]
@@ -574,6 +588,82 @@ class SixProductionFlowTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM task_policy_uses WHERE task_id=?", (task,)).fetchone()[0],
                              2 * len(executors))
             self.assertEqual(db.execute("SELECT sum(used) FROM final_acceptance_approvals").fetchone()[0], 1)
+
+    def _verify_terminal_closeout(self, svc, dep, task, queued_id, summary_root, acl):
+        from trisession.core import Store
+        from trisession.worktree_acl import WindowsWorktreeAcl
+
+        summary, = summary_root.glob(f"{task}-*.json")
+        artifact = Path(svc.attempt(task, "dsh", 1)["target_workspace"]) / "artifact.txt"
+        watcher = WindowsWorktreeAcl("S-1-5-18", "S-1-5-21-1-2-3-1001")
+
+        def check(path, *, writable, expected_root, require_no_write_handles=False):
+            if require_no_write_handles:
+                self.assertFalse(writable)
+                watcher._check_no_writers(path, expected_root=expected_root)
+
+        def readback():
+            with svc.store.connect() as db:
+                return tuple(db.execute(
+                    "SELECT state,task_id FROM shared_task_drafts WHERE request_id=?", (queued_id,)
+                ).fetchone())
+
+        # Recreate the two pre-fix write states on an actually signed ledger.
+        with svc.store.connect() as db:
+            db.execute("UPDATE attempts SET write_state='writing' WHERE task_id=?", (task,))
+        before = {role: svc.attempt(task, role, 1) for role in ("codex", "dsh")}
+        self.assertEqual([attempt["write_state"] for attempt in before.values()], ["writing", "writing"])
+        acl.verify.side_effect = check
+        with svc.store.connect() as db:
+            nonce, original_proof = db.execute(
+                "SELECT nonce,proof_json FROM consumed_grants WHERE action='accept_task'"
+            ).fetchone()
+            proof = json.loads(original_proof)
+            proof["grant"]["signature"] = "0" * 128
+            db.execute("UPDATE consumed_grants SET proof_json=? WHERE nonce=?", (canonical(proof), nonce))
+        start.advance(svc, dep)
+        self.assertEqual(readback(), ("queued", None))
+        self.assertEqual(svc.attempt(task, "codex", 1)["write_state"], "writing")
+        self.assertEqual(svc.attempt(task, "dsh", 1)["write_state"], "writing")
+        with svc.store.connect() as db:
+            db.execute("UPDATE consumed_grants SET proof_json=? WHERE nonce=?", (original_proof, nonce))
+        with artifact.open("r+b"):
+            with summary.open("r+b"):
+                start.advance(svc, dep)
+                self.assertEqual(readback(), ("queued", None))
+                self.assertEqual(svc.attempt(task, "codex", 1)["write_state"], "writing")
+                self.assertEqual(svc.attempt(task, "dsh", 1)["write_state"], "writing")
+            start.advance(svc, dep)
+            self.assertEqual(readback(), ("queued", None))
+            self.assertEqual(svc.attempt(task, "codex", 1)["write_state"], "closed")
+            self.assertEqual(svc.attempt(task, "dsh", 1)["write_state"], "writing")
+
+        # Reopen the persisted store with a new lock owner. Keep the
+        # isolated coordinator's substituted platform and host identities.
+        restarted = copy(svc)
+        restarted.store = Store(svc.root, source="real", create=False)
+        start.advance(restarted, dep)
+        state, original_promotion = readback()
+        self.assertEqual(state, "committed")
+        self.assertTrue(original_promotion)
+        # Calling the normal promotion path again cannot make a second task.
+        start._promote(restarted, dep, restarted._current_desktop_session())
+        self.assertEqual(readback(), ("committed", original_promotion))
+        self.assertEqual(len(svc.store.rows("tasks")), 2)
+        with svc.store.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM shared_task_queue").fetchone()[0], 0)
+            kinds = db.execute(
+                "SELECT role,type FROM events WHERE task_id=? AND type IN ('attempt.write_access_closed','task.accepted')",
+                (task,),
+            ).fetchall()
+            self.assertEqual(sorted(tuple(event) for event in kinds if event[1] == "attempt.write_access_closed"),
+                             [("codex", "attempt.write_access_closed"), ("dsh", "attempt.write_access_closed")])
+            self.assertEqual(sum(event[1] == "task.accepted" for event in kinds), 1)
+        for role in before:
+            attempt = svc.attempt(task, role, 1)
+            self.assertEqual(attempt["write_state"], "closed")
+            for key in ("state", "stop_state", "children_stop_state", "receipt_id"):
+                self.assertEqual(attempt[key], before[role][key])
 
     def test_production_publish_prepared_shared_with_two_headless_clis_and_native_opencode(self):
         import shutil

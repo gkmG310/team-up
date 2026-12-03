@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import ctypes
 import ctypes.wintypes as wt
 import os
+import re
 from pathlib import Path
 import re
 import stat
@@ -131,6 +132,16 @@ def _open(path: Path, *, access: int, share: int = _FILE_SHARE_READ | _FILE_SHAR
         yield handle, directory
     finally:
         _K32.CloseHandle(handle)
+
+
+@contextmanager
+def hold_closed_file(path: Path):
+    """Require a regular NTFS file with no surviving writable handle."""
+    _check_ntfs(path)
+    with _open(path, access=1, share=_FILE_SHARE_READ) as (_, directory):
+        if directory:
+            _fail("worktree_acl_expected_file", path)
+        yield
 
 
 def _entries(dacl: ctypes.c_void_p) -> list[tuple[str, int, int]]:
@@ -301,7 +312,8 @@ class WindowsWorktreeAcl:
                     self._walk_apply(child, writable=child_writable, root=False,
                                      extra_read_only_sids=extra_read_only_sids, skip_git=False)
 
-    def grant_read_only(self, path: Path, sid: str, *, expected_root: tuple[int, int]) -> None:
+    def grant_read_only(self, path: Path, sid: str, *, expected_root: tuple[int, int],
+                        package_sid: str | None = None) -> None:
         """Grant strictly read-only ACL on non-.git nodes of a sealed worktree to an isolated verifier SID."""
         if not isinstance(sid, str) or not sid.startswith("S-1-"):
             raise PermissionError("worktree_acl_invalid_verifier_sid")
@@ -313,7 +325,7 @@ class WindowsWorktreeAcl:
             writable=False,
             root=True,
             expected_root=expected_root,
-            extra_read_only_sids=(sid,),
+            extra_read_only_sids=(sid,) if package_sid is None else (sid, package_sid),
             skip_git=True,
         )
 
@@ -347,11 +359,14 @@ class WindowsWorktreeAcl:
                 entries.append((ro_sid, _READ_EXECUTE, inheritance))
         return sorted(entries)
 
-    def verify(self, path: Path, *, writable: bool, expected_root: tuple[int, int]) -> None:
+    def verify(self, path: Path, *, writable: bool, expected_root: tuple[int, int],
+               require_no_write_handles: bool = False) -> None:
         """Read the complete ACL profile without granting, repairing, or closing handles."""
         self._prepare(path)
         self._verify_tree(path, writable=writable, root=True, expected_root=expected_root,
                           git_pointer=False)
+        if require_no_write_handles:
+            self._check_no_writers(path, expected_root=expected_root)
 
     def _verify_tree(self, path: Path, *, writable: bool, root: bool,
                      expected_root: tuple[int, int] | None, git_pointer: bool) -> None:

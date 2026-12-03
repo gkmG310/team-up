@@ -1,6 +1,7 @@
 """Unit tests for Phase 3 Zero-CLI self-service operations engine and TeamUpOps.ps1."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -558,6 +559,10 @@ $tUpgrade = Resolve-ActionTargets -ActionName 'Upgrade' -RequestedRoot '' -Reque
 if ($tUpgrade.ActiveRoot -ine '{base_1}\TeamUpR9SixProd-f38cb407' -or $tUpgrade.NewTag -cne 'abcdef12') {{
     throw 'Upgrade failed to separate existing deployment from new tag'
 }}
+$tInstallMissingSelector = Resolve-ActionTargets -ActionName 'Install' -RequestedActiveTag 'abcdef12' -RequestedTag 'abcdef12' -BaseDir '{base_1}'
+if ($tInstallMissingSelector.ActiveRoot -ine '{base_1}\TeamUpR9SixProd-f38cb407') {{
+    throw 'Install allowed an explicit selector to hide the current deployment'
+}}
 $tUpgradeExplicit = Resolve-ActionTargets -ActionName 'Upgrade' -RequestedRoot '' -RequestedActiveTag 'f38cb407' -RequestedTag 'abcdef12' -BaseDir '{base_2}'
 if ($tUpgradeExplicit.ActiveRoot -ine '{base_2}\TeamUpR9SixProd-f38cb407' -or $tUpgradeExplicit.NewTag -cne 'abcdef12') {{
     throw 'Upgrade with -ActiveTag failed on 2-dir base'
@@ -743,10 +748,20 @@ $healthyProcs = @(
     [pscustomobject]@{{ ProcessId = 104; Name = 'python.exe'; Component = 'service_worker'; Phase = 'stop_services' }},
     [pscustomobject]@{{ ProcessId = 105; Name = 'node.exe'; Component = 'dsh_bridge'; Phase = 'stop_plugin_components' }}
 )
-$svcRunning = @{{ TeamUpCoordinator = 'Running'; TeamUpSigner = 'Running' }}
-$cardHealthy = Get-TeamUpStatusCard -DeploymentRoot '{dep_root}' -Processes $healthyProcs -ServiceStatesOverride $svcRunning
+$svcRunning = @{{ TeamUpCoordinator = 'Running'; TeamUpSigner = 'Running'; TeamUpVerifier = 'Missing' }}
+$cardHealthy = Get-TeamUpStatusCard -DeploymentRoot '{dep_root}' -Processes $healthyProcs -ServiceStatesOverride $svcRunning -BoardListenerOverride 'verified'
 if ($cardHealthy.overallStatus -ne 'healthy' -or $cardHealthy.lockCount -ne 0) {{
     throw ('Healthy runtime components were miscounted as lock holders: ' + $cardHealthy.overallStatus + ' locks=' + $cardHealthy.lockCount)
+}}
+$noBoard = @($healthyProcs | Where-Object {{ $_.Component -ne 'kimi_board' }})
+$cardNoBoard = Get-TeamUpStatusCard -DeploymentRoot '{dep_root}' -Processes $noBoard -ServiceStatesOverride $svcRunning -BoardListenerOverride 'verified'
+if ($cardNoBoard.overallStatus -eq 'healthy') {{ throw 'A missing board appeared healthy.' }}
+$cardForeignBoard = Get-TeamUpStatusCard -DeploymentRoot '{dep_root}' -Processes $healthyProcs -ServiceStatesOverride $svcRunning -BoardListenerOverride 'foreign'
+if ($cardForeignBoard.overallStatus -ne 'action_required') {{ throw 'A foreign listener appeared healthy.' }}
+$noApproval = @($healthyProcs | Where-Object {{ $_.Component -ne 'approval_window' }})
+$cardNoApproval = Get-TeamUpStatusCard -DeploymentRoot '{dep_root}' -Processes $noApproval -ServiceStatesOverride $svcRunning -BoardListenerOverride 'verified'
+if ($cardNoApproval.overallStatus -ne 'unverified' -or $cardNoApproval.approvalWindow.status -ne 'unverified') {{
+    throw 'An unobserved approval window appeared healthy.'
 }}
 if ($cardHealthy.board.status -ne 'running' -or $cardHealthy.desktopRunner.status -ne 'running' -or $cardHealthy.approvalWindow.status -ne 'running') {{
     throw 'Expected board/runner/approvalWindow running in StatusCard'
@@ -755,7 +770,7 @@ if ($cardHealthy.handleEvidence.status -ne 'unverified' -or $cardHealthy.handleE
     throw 'Expected unverified handleEvidence under Medium IL'
 }}
 $strayProcs = $healthyProcs + @([pscustomobject]@{{ ProcessId = 202; Name = 'opencode-cli.exe'; Component = 'opencode_cli'; Phase = 'stop_child_pids' }})
-$cardLocked = Get-TeamUpStatusCard -DeploymentRoot '{dep_root}' -Processes $strayProcs -ServiceStatesOverride $svcRunning
+$cardLocked = Get-TeamUpStatusCard -DeploymentRoot '{dep_root}' -Processes $strayProcs -ServiceStatesOverride $svcRunning -BoardListenerOverride 'verified'
 if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $cardLocked.lockHolders[0].component -ne 'opencode_cli') {{
     throw ('Expected locked only on stray opencode_cli, got: ' + $cardLocked.overallStatus + ' count=' + $cardLocked.lockCount)
 }}
@@ -790,15 +805,19 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
                     self.assertIn("board", card)
                     self.assertIn("desktopRunner", card)
                     self.assertIn("hostProcesses", card)
+                    self.assertEqual(card["upgrade"]["state"], "blocked")
+                    self.assertFalse(card["upgrade"]["rollbackAvailable"])
                     self.assertEqual(card["handleEvidence"]["status"], "unverified")
 
+                    manifest_pin = hashlib.sha256(manifest_file.read_bytes()).hexdigest()
+                    launcher_pin = hashlib.sha256(launcher_file.read_bytes()).hexdigest()
                     for upg_args in (
                         ["-Action", "Upgrade"],
                         ["-Action", "Upgrade", "-Bundle", str(bundle_dir), "-RuntimeArchive", str(runtime_file),
                          "-ManifestSha256", "0" * 64, "-LauncherSha256", "0" * 64],
                         ["-Action", "Upgrade", "-ActiveTag", "f38cb407", "-Tag", "abcdef12",
                          "-Bundle", str(bundle_dir), "-RuntimeArchive", str(runtime_file),
-                         "-ManifestSha256", "A" * 64, "-LauncherSha256", "B" * 64],
+                         "-ManifestSha256", manifest_pin, "-LauncherSha256", launcher_pin],
                     ):
                         upg = subprocess.run(
                             [sh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -810,14 +829,12 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
                         )
                         self.assertNotEqual(upg.returncode, 0)
                         err_text = upg.stderr + upg.stdout
-                        self.assertTrue(
-                            "pins are required" in err_text or "SHA-256" in err_text or "mismatch" in err_text or "found" in err_text,
-                            err_text,
-                        )
+                        self.assertIn("upgrade_same_ledger_required", err_text)
+                        self.assertNotIn("LAUNCHER_RAN", err_text)
 
                     heal = subprocess.run(
                         [sh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                         "-File", str(TEAMUP_OPS_PS1), "-Action", "Heal"],
+                         "-File", str(TEAMUP_OPS_PS1), "-Action", "Heal", "-ActiveTag", "00000000"],
                         capture_output=True, env=ps_env,
                         text=True,
                         encoding="utf-8",

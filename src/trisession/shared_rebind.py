@@ -1,6 +1,7 @@
 """High-confirmed, one-use native and manual session replacement."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import hmac
 import json
@@ -83,7 +84,7 @@ def _unlocked(service, role):
         raise _denied("rebind_active_attempt")
 
 
-def issue(service, deployment, request, desktop_session):
+def issue(service, deployment, request, desktop_session, *, transaction=None, admin_id=None):
     role = request.get("role")
     native = role in NATIVE_ROLES
     keys = {"op", "role", "target_id"} if native else {"op", "role"}
@@ -104,15 +105,19 @@ def issue(service, deployment, request, desktop_session):
         raise _denied()
     _unlocked(service, role)
     request_id = "rebind-" + secrets.token_hex(16)
-    challenge = request_id if native else secrets.token_hex(32)
+    challenge = request_id if native else (
+        _admin_challenge(deployment, admin_id, request_id) if admin_id else secrets.token_hex(32)
+    )
     if native and target == binding["session_id"]:
         raise _denied("rebind_proof_invalid")
     if role == "dsh":
         _probe_dsh(service, binding, target)
     now = time.time()
     expires_at = now + TIMEOUT
-    with service.store.connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    response = {"ok": True, "state": "challenged", "requestId": request_id, "role": role, "expiresAt": expires_at}
+    with (service.store.connect() if transaction is None else nullcontext(transaction)) as conn:
+        if transaction is None:
+            conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS shared_session_rebinds ("
             "request_id TEXT PRIMARY KEY, role TEXT NOT NULL, deployment_id TEXT NOT NULL, ledger_id TEXT NOT NULL, "
@@ -128,14 +133,40 @@ def issue(service, deployment, request, desktop_session):
             request_id, role, deployment["deployment_id"], deployment["ledger_instance_id"],
             _configured_sha(deployment, role), binding["generation"], binding["session_id"],
             _session_sha(challenge), desktop_session, expires_at, target))
-        conn.execute("COMMIT")
-    response = {"ok": True, "state": "challenged", "requestId": request_id, "role": role, "expiresAt": expires_at}
-    if role == "dsh":
-        capture(service, deployment, role, target, challenge, desktop_session, native=True)
-        response["state"] = "pending"
+        if role == "dsh":
+            capture(service, deployment, role, target, challenge, desktop_session, native=True, transaction=conn)
+            response["state"] = "pending"
+        if transaction is None:
+            conn.execute("COMMIT")
     if not native:
         response["challenge"] = challenge
     return response
+
+
+def _admin_challenge(deployment, admin_id, rebind_id):
+    key = ((deployment.get("trusted_issuers") or {}).get("shared-setup") or {}).get("key_material")
+    if not isinstance(key, str) or not key:
+        raise _denied("rebind_challenge_unavailable")
+    return hmac.new(key.encode("utf-8"), canonical(
+        ["admin-rebind-challenge-v1", deployment["deployment_id"], deployment["ledger_instance_id"],
+         admin_id, rebind_id],
+    ).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def admin_issue_status(conn, deployment, admin_id, desktop_session):
+    row = conn.execute(
+        "SELECT r.* FROM admin_rebind_links a JOIN shared_session_rebinds r ON r.request_id=a.rebind_id "
+        "WHERE a.admin_id=? AND r.desktop_session=? AND r.deployment_id=? AND r.ledger_id=?",
+        (admin_id, desktop_session, deployment["deployment_id"], deployment["ledger_instance_id"]),
+    ).fetchone()
+    if not row:
+        return {}
+    result = {"rebindRequestId": row["request_id"], "role": row["role"], "expiresAt": row["expires_at"]}
+    if row["role"] in MANUAL_ROLES and row["state"] == "challenged" and row["expires_at"] > time.time():
+        challenge = _admin_challenge(deployment, admin_id, row["request_id"])
+        if hmac.compare_digest(_session_sha(challenge), row["challenge_sha"]):
+            result["challenge"] = challenge
+    return result
 
 
 def _probe_dsh(service, binding, target):
@@ -173,7 +204,7 @@ def observe_opencode(service, deployment, binding, candidate, request, desktop_s
     return {"ok": True, "status": "pending_high_approval", "requestId": request_id}
 
 
-def capture(service, deployment, role, session, challenge, desktop_session, *, native=False):
+def capture(service, deployment, role, session, challenge, desktop_session, *, native=False, transaction=None):
     """Consume the new session's challenge without changing the live binding."""
     if (role not in (NATIVE_ROLES if native else MANUAL_ROLES)
             or not isinstance(session, str) or not SESSION.fullmatch(session)
@@ -188,8 +219,9 @@ def capture(service, deployment, role, session, challenge, desktop_session, *, n
             or any(canonical_identity(other["host"], other["session_id"]) == target_identity
                    for other in service.store.rows("bindings"))):
         raise _denied("rebind_proof_invalid")
-    with service.store.connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with (service.store.connect() if transaction is None else nullcontext(transaction)) as conn:
+        if transaction is None:
+            conn.execute("BEGIN IMMEDIATE")
         row = (conn.execute("SELECT * FROM shared_session_rebinds WHERE challenge_sha=?",
                             (_session_sha(challenge),)).fetchone() if _table(conn) else None)
         if (not _matches(row, deployment, role, desktop_session, binding)
@@ -212,7 +244,8 @@ def capture(service, deployment, role, session, challenge, desktop_session, *, n
                         "WHERE request_id=? AND state='challenged' AND expires_at>?",
                         (session, canonical(card), row["request_id"], time.time())).rowcount != 1:
             raise _denied("rebind_proof_invalid")
-        conn.execute("COMMIT")
+        if transaction is None:
+            conn.execute("COMMIT")
     return {"status": "pending_high_approval", "requestId": row["request_id"]}
 
 

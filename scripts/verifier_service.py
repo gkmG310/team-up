@@ -29,6 +29,15 @@ def _load_verifier_descriptor(config_dir: Path) -> dict[str, Any]:
     return data
 
 
+def verifier_worker_lock(config_dir: Path, verifier_sid: str):
+    from trisession.lifecycle import _exclusive_lock_handle
+
+    runtime = config_dir.parent / "verifier-runtime"
+    if not verify_protected_path(runtime, service_sid=verifier_sid, private=True, exact_trust=True):
+        raise PermissionError("Verifier runtime ACL is untrusted")
+    return _exclusive_lock_handle(runtime / "worker.lock")
+
+
 def serve_verifier(config_dir: Path, *, poll_interval: float = 0.5, once: bool = False) -> int:
     desc = _load_verifier_descriptor(config_dir)
     pipe_name = str(desc["pipeName"])
@@ -45,19 +54,20 @@ def serve_verifier(config_dir: Path, *, poll_interval: float = 0.5, once: bool =
             require_server_identity=True,
         )
 
-    while True:
-        try:
-            res = verifier_runner.run_once(rpc, worker_id=worker_id)
-        except Exception as exc:  # noqa: BLE001
+    with verifier_worker_lock(config_dir, str(desc["verifierSid"])):
+        while True:
+            try:
+                res = verifier_runner.run_once(rpc, worker_id=worker_id)
+            except Exception as exc:  # noqa: BLE001
+                if once:
+                    print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+                    return 1
+                res = None
             if once:
-                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
-                return 1
-            res = None
-        if once:
-            print(json.dumps({"ok": True, "processed": bool(res)}, ensure_ascii=False))
-            return 0
-        if res is None:
-            time.sleep(max(0.1, float(poll_interval)))
+                print(json.dumps({"ok": True, "processed": bool(res)}, ensure_ascii=False))
+                return 0
+            if res is None:
+                time.sleep(max(0.1, float(poll_interval)))
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -868,6 +868,7 @@ def _run_bounded_check(
     worktree_root: Path | None = None,
     deadline_mono: float | None = None,
     cancelled: Any = None,
+    windows_runner=None,
 ) -> dict[str, Any]:
     name = check["name"]
     cmd = list(check["command"])
@@ -914,7 +915,11 @@ def _run_bounded_check(
     exe = cmd[0]
     resolved_cmd = list(cmd)
     if "/" not in exe and "\\" not in exe and ":" not in exe:
-        which = shutil.which(exe)
+        if windows_runner is not None and exe.casefold() in {"python", "python.exe", "python3", "python3.exe"}:
+            import sys
+            which = sys.executable
+        else:
+            which = shutil.which(exe)
         if not which:
             spawn_error = f"FileNotFoundError: executable not found: {exe}"
         else:
@@ -935,7 +940,8 @@ def _run_bounded_check(
             spawn_error = f"FileNotFoundError: executable path must be absolute: {exe}"
         else:
             try:
-                job_res = run_headless_process(
+                runner = run_headless_process if windows_runner is None else windows_runner
+                job_res = runner(
                     resolved_cmd,
                     cwd,
                     timeout=eff_timeout,
@@ -1351,6 +1357,7 @@ def _execute_resolved_checks(
     max_output_bytes: int,
     deadline_mono: float | None = None,
     cancelled: Any = None,
+    windows_runner=None,
 ) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     mutated_worktree = False
@@ -1371,6 +1378,7 @@ def _execute_resolved_checks(
                 worktree_root=root,
                 deadline_mono=deadline_mono,
                 cancelled=cancelled,
+                **({"windows_runner": windows_runner} if windows_runner is not None else {}),
             )
             results.append(res)
             if res.get("cancelled"):
@@ -1438,6 +1446,7 @@ def run_lease_verify_hooks(
     max_output_bytes: int = MAX_OUTPUT_BYTES,
     deadline_mono: float | None = None,
     cancelled: Any = None,
+    windows_runner=None,
 ) -> dict[str, Any]:
     """Run declarative verify checks purely from coordinator-supplied lease verifyMaterial (zero staging.git ACL)."""
     if isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int) or max_output_bytes <= 0:
@@ -1501,6 +1510,7 @@ def run_lease_verify_hooks(
         max_output_bytes=max_output_bytes,
         deadline_mono=deadline_mono,
         cancelled=cancelled,
+        **({"windows_runner": windows_runner} if windows_runner is not None else {}),
     )
 
 

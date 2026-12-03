@@ -94,6 +94,10 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
         raise ValueError("approval_history ensure_tables requires a writable transaction")
     conn.execute(_HISTORY_SCHEMA)
     conn.execute(_ADMIN_QUEUE_SCHEMA)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS admin_rebind_links ("
+        "admin_id TEXT PRIMARY KEY, rebind_id TEXT NOT NULL UNIQUE)"
+    )
 
 
 def _has_table(conn: sqlite3.Connection, name: str) -> bool:
@@ -396,7 +400,7 @@ def query_history_with_conn(
         clauses: list[str] = []
         params: list[Any] = []
         if not high_detail:
-            clauses.append("project_id = ? AND project_id <> ''")
+            clauses.append("project_id = ? AND project_id <> '' AND kind IN ('task','accept')")
             params.append(project_id)
             if desktop_session is not None:
                 clauses.append("desktop_session = ?")
@@ -503,7 +507,7 @@ def make_admin_card(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
             "projectId": str(row["project_id"]),
             "target": target,
             "digest": str(row["digest"]),
-            "state": str(row["state"]),
+            "state": "pending",
         },
         "artifacts": [],
     }

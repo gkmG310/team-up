@@ -63,6 +63,32 @@ class SessionRebindTests(TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def test_admin_rebind_rollback_and_lost_reply_recover_the_same_challenge(self):
+        svc = self.service
+        call = svc.handle_coordinator_pipe_request
+        queued = call({"op": "enqueue_rebind_request", "role": self.role,
+                       "idempotency_key": "rollback-and-replay"}, self.medium)
+        self.assertEqual(queued.get("state"), "pending", queued)
+        card = self.fixture.card(queued["requestId"])
+        with patch("trisession.approval_history.record_history_in_tx", side_effect=OSError("fixture fail")):
+            failed = self.fixture.decide(card)
+        self.assertFalse(failed["ok"])
+        self.assertEqual(self.fixture.decide(card, "status")["state"], "pending")
+        with svc.store.connect() as conn:
+            if shared_rebind._table(conn):
+                self.assertEqual(conn.execute("SELECT count(*) FROM shared_session_rebinds").fetchone()[0], 0)
+        approved = self.fixture.decide(card)
+        self.assertEqual(approved.get("state"), "committed", approved)
+        readback = self.fixture.decide(card, "status")
+        self.assertEqual(readback["challenge"], approved["challenge"])
+        self.assertEqual(readback["rebindRequestId"], approved["rebindRequestId"])
+        self.assertEqual(self.fixture.decide(card), readback)
+        with svc.store.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM shared_session_rebinds").fetchone()[0], 1)
+            self.assertFalse(conn.execute(
+                "SELECT 1 FROM approval_decision_history WHERE instr(meta_json,?) > 0", (approved["challenge"],),
+            ).fetchone())
+
     def runtime_again(self):
         runtime = KimiWorkCoordinator.__new__(KimiWorkCoordinator)
         runtime.service = self.service
