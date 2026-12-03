@@ -21,6 +21,7 @@ import secrets
 import select
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -106,6 +107,7 @@ OPS_STATUS_PATH = "/api/ops/status"
 OPS_REWIRE_STATUS_PATH = "/api/ops/rewire-status"
 OPS_UPGRADE_STATUS_PATH = "/api/ops/upgrade-status"
 OPS_TRAY_FOCUS_PATH = "/api/ops/tray-focus"
+OPS_CREDENTIAL_DIALOG_PATH = "/api/ops/credential-dialog"
 TELEMETRY_EVENT_PATH = "/api/telemetry/event"
 TELEMETRY_SUMMARY_PATH = "/api/telemetry/summary"
 TELEMETRY_REPORT_PATH = "/api/telemetry/report"
@@ -160,6 +162,70 @@ SHARED_STATUS_JS = """
 
 
 _DEMO_CACHE: dict[str, Any] | None = None
+
+
+def _credential_profile_and_status(shared_config_dir: Path | str | None) -> tuple[Path | None, Path]:
+    if not shared_config_dir:
+        return None, Path("__nonexistent__")
+    pub = Path(shared_config_dir)
+    profile_dir = pub.parent / "zcode-profile"
+    return profile_dir, profile_dir / "host-credentials-status.json"
+
+
+def _read_sanitized_credential_hosts(shared_config_dir: Path | str | None) -> list[dict[str, Any]]:
+    try:
+        from scripts import host_credential_dialog as hcd
+    except Exception:
+        try:
+            import host_credential_dialog as hcd
+        except Exception:
+            return [{
+                "role": "zcode",
+                "label": "Z-Code",
+                "configured": False,
+                "verified": False,
+                "sourceMode": "unconfigured",
+                "desktopAvailable": False,
+            }]
+    _, status_path = _credential_profile_and_status(shared_config_dir)
+    rec = hcd.read_sanitized_host_status(status_path)
+    desktop_found = hcd.inspect_desktop_zcode_providers(Path.home())
+    rec["desktopAvailable"] = bool(desktop_found)
+    if desktop_found and not rec.get("providerName"):
+        rec["providerName"] = str(desktop_found[0].get("providerName") or "")
+    return [rec]
+
+
+def _launch_host_credential_dialog(role: str, shared_config_dir: Path | None) -> dict[str, Any]:
+    if role != "zcode":
+        return {"ok": False, "code": "unsupported_credential_role"}
+    if os.name == "nt":
+        from trisession.cc_switch_engine import _medium_desktop_identity
+
+        if not _medium_desktop_identity(get_current_windows_token_identity()):
+            return {"ok": False, "code": "medium_desktop_required"}
+    script = WINDOW_DIR.parent / "scripts" / "host_credential_dialog.py"
+    if not script.is_file():
+        return {"ok": False, "code": "credential_dialog_script_missing"}
+    args = [sys.executable, "-I", "-S", "-B", str(script), "--gui", "--role", role]
+    if shared_config_dir is not None:
+        profile_dir, status_path = _credential_profile_and_status(shared_config_dir)
+        assert profile_dir is not None
+        if not profile_dir.is_dir():
+            return {"ok": False, "code": "zcode_profile_not_provisioned"}
+        args.extend(["--profile-dir", str(profile_dir), "--status-file", str(status_path)])
+    creation = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creation,
+        )
+    except OSError:
+        return {"ok": False, "code": "credential_dialog_launch_failed"}
+    return {"ok": True}
 
 
 def _draft_messages(raw: bytes) -> list[str]:
@@ -758,6 +824,7 @@ def make_handler(
     conclusions_provider=None,
     sse_heartbeat_sec: float = 5.0,
     stop_event: threading.Event | None = None,
+    credential_dialog_launcher: Callable[[str, Path | None], dict[str, Any]] | None = None,
 ):
     bus = event_bus or chat_events.ChatEventBus()
     server_epoch = f"ep-{os.getpid()}-{secrets.token_hex(6)}"
@@ -4621,7 +4688,13 @@ def make_handler(
                 probes=probes,
             )
             safe_cli_health = ops_engine.sanitize_cli_health(cli_health) if cli_health else {}
-            card = {**card, "capabilities": capabilities, **({"cliHealth": safe_cli_health} if safe_cli_health else {})}
+            credential_hosts = _read_sanitized_credential_hosts(shared_config_dir)
+            card = {
+                **card,
+                "capabilities": capabilities,
+                "credentialHosts": credential_hosts,
+                **({"cliHealth": safe_cli_health} if safe_cli_health else {}),
+            }
             self._draft_json(200, {
                 "ok": True,
                 "statusCard": card,
@@ -4629,6 +4702,7 @@ def make_handler(
                 "hosts": card["hosts"],
                 "hostSelfCheck": self_check,
                 "capabilities": capabilities,
+                "credentialHosts": credential_hosts,
             })
 
         def _ops_rewire_status_get(self) -> None:
@@ -4670,6 +4744,39 @@ def make_handler(
                 self._approval_focus_post(parsed_data=data)
                 return
             self._draft_json(200, {"ok": True, "action": action})
+
+        def _ops_credential_dialog_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            if set(data) != {"role"}:
+                self._draft_error(400, "bad_credential_dialog_request")
+                return
+            role = str(data.get("role") or "").strip().lower()
+            if role != "zcode":
+                self._draft_error(400, "unsupported_credential_role")
+                return
+            pub_dir = Path(shared_config_dir) if shared_config_dir else None
+            if callable(credential_dialog_launcher):
+                try:
+                    outcome = credential_dialog_launcher(role, pub_dir)
+                except _LOCAL_PROBE_ERRORS as exc:
+                    self._draft_json(409, {"ok": False, "code": "credential_dialog_unavailable",
+                                            "error": ops_engine._redact_text(str(exc))})
+                    return
+                if not isinstance(outcome, dict) or not outcome.get("ok"):
+                    self._draft_json(409, {
+                        "ok": False,
+                        "code": str((outcome or {}).get("code") or "credential_dialog_unavailable"),
+                    })
+                    return
+                self._draft_json(202, {"ok": True, "launched": True, "role": role})
+                return
+            launched = _launch_host_credential_dialog(role, pub_dir)
+            if not launched.get("ok"):
+                self._draft_json(409, {"ok": False, "code": str(launched.get("code") or "credential_dialog_unavailable")})
+                return
+            self._draft_json(202, {"ok": True, "launched": True, "role": role})
 
         def do_POST(self) -> None:  # noqa: N802
             if not shared or draft_call is None:
@@ -4723,6 +4830,9 @@ def make_handler(
                 return
             if path == OPS_TRAY_FOCUS_PATH:
                 self._ops_tray_focus_post()
+                return
+            if path == OPS_CREDENTIAL_DIALOG_PATH:
+                self._ops_credential_dialog_post()
                 return
             if path == REVIEWS_RUN_PATH:
                 self._reviews_run_post()

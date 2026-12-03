@@ -5003,6 +5003,53 @@
     }
 
     const blocks = [overview];
+    if (Array.isArray(card.credentialHosts) && card.credentialHosts.length) {
+      const credList = node("div", "", "ops-lock-list");
+      credList.append(node("strong", "端侧接入与凭据"));
+      for (const ch of card.credentialHosts) {
+        if (!ch || typeof ch !== "object") continue;
+        const cRow = node("div", "", "ops-cred-row");
+        const cHead = node("div", "", "ops-cred-head");
+        const titleWrap = node("span", "", "ops-cred-title");
+        titleWrap.append(svgIcon("icon-key-round"), node("span", String(ch.label || ch.role || "Z-Code")));
+        const chipText = ch.verified ? "已就绪" : (ch.errorCategory ? "需处理" : (ch.configured ? "待验证" : "未配置"));
+        const chipTone = ch.verified ? "ok" : (ch.errorCategory ? "danger" : "warn");
+        cHead.append(titleWrap, node("span", chipText, "kanban-chip is-" + chipTone));
+        cRow.append(cHead);
+        const detailLine = ch.verified
+          ? `${ch.providerName || ch.providerId || "独立隔离配置"} · 模型 ${ch.modelId || "deepseek-v4.1-flash"}`
+          : (ch.errorMessageZh || (ch.configured
+            ? "已写入隔离配置，等待完成连通性验证"
+            : (ch.desktopAvailable
+              ? "检测到桌面已有配置，可一键单条导入到隔离目录"
+              : "尚未接入，点击配置完成本地连通校验")));
+        cRow.append(node("span", detailLine, "ops-host-reason"));
+        const actRow = node("div", "", "ops-cred-actions");
+        actRow.append(node("span", "密钥仅在本地原生窗口使用，不经工作台传输", "ops-host-action"));
+        const btn = node("button", ch.verified ? "重新验证" : "配置连接", "button button-secondary");
+        btn.type = "button";
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          const prevLabel = btn.textContent;
+          btn.textContent = "正在打开…";
+          const out = await apiJson("/api/ops/credential-dialog", {
+            method: "POST",
+            body: { role: String(ch.role || "zcode") },
+          }).catch(() => ({ ok: false }));
+          btn.disabled = false;
+          btn.textContent = prevLabel;
+          if (out.ok) {
+            if (opsStatusMsg) opsStatusMsg.textContent = "已打开本地安全凭据配置窗，完成后请点「自检」刷新。";
+          } else {
+            if (opsStatusMsg) opsStatusMsg.textContent = "暂无法拉起本地配置窗，请确认桌面处于普通权限会话。";
+          }
+        });
+        actRow.append(btn);
+        cRow.append(actRow);
+        credList.append(cRow);
+      }
+      blocks.push(credList);
+    }
     if (card.probes && typeof card.probes === "object") {
       const probeList = node("div", "", "ops-lock-list");
       probeList.append(node("strong", "实测与待核验分项"));

@@ -22,7 +22,7 @@ $exe = [IO.Path]::Combine($OutDir, 'TeamUpSetup.exe')
 $compiler = [Diagnostics.ProcessStartInfo]::new()
 $compiler.FileName = $csc
 $compiler.UseShellExecute = $false
-$compiler.Arguments = ('/nologo /platform:x64 /optimize+ /win32manifest:"{0}" /out:"{1}" ' +
+$compiler.Arguments = ('/nologo /platform:x64 /optimize+ /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /win32manifest:"{0}" /out:"{1}" ' +
     '/resource:"{2}",TeamUpOps.ps1,private /resource:"{3}",Start-SixHostSharedPilot.ps1,private "{4}"') -f
     $manifest, $exe, $ops, $launcher, $src
 $process = [Diagnostics.Process]::Start($compiler)

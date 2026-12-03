@@ -1022,6 +1022,15 @@ main { padding: 16px 0 32px; }
 .ops-host-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .ops-host-reason { font-size: 11px; color: var(--ink-secondary); overflow-wrap: anywhere; }
 .ops-host-action { font-size: 11px; color: var(--accent); overflow-wrap: anywhere; }
+.ops-cred-row {
+  padding: 10px 12px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line);
+  display: grid; gap: 6px; font-size: 12px;
+  transition: border-color var(--dur-micro) ease-out, background-color var(--dur-micro) ease-out;
+}
+.ops-cred-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ops-cred-title { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--ink); }
+.ops-cred-title .icon { width: 14px; height: 14px; color: var(--accent); }
+.ops-cred-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 2px; }
 
 /* Create Project Modal & Pin Toggle */
 .project-modal-icon {

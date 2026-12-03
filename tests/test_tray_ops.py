@@ -96,6 +96,52 @@ class TrayOpsTests(unittest.TestCase):
             result = tray_ops.dispatch_tray_action("service_stop", service_control_sha256="B" * 64)
             self.assertEqual(result["code"], "tray_service_outcome_unknown")
 
+    def test_tray_visual_states_popover_exclusivity_and_ico_bytes(self):
+        s_healthy = tray_ops.resolve_tray_visual_state({"overallStatus": "healthy", "servicesOk": True}, pending_count=0)
+        self.assertEqual(s_healthy["state"], "healthy")
+        self.assertEqual(s_healthy["colorHex"], "#2f6070")
+
+        s_pending = tray_ops.resolve_tray_visual_state({"overallStatus": "healthy", "servicesOk": True}, pending_count=2)
+        self.assertEqual(s_pending["state"], "pending")
+        self.assertIn("2", s_pending["headline"])
+
+        s_stopped = tray_ops.resolve_tray_visual_state({"overallStatus": "degraded", "servicesOk": False}, pending_count=0)
+        self.assertEqual(s_stopped["state"], "stopped")
+
+        s_attn = tray_ops.resolve_tray_visual_state({"overallStatus": "locked", "servicesOk": True}, pending_count=0)
+        self.assertEqual(s_attn["state"], "attention")
+
+        pop_run = tray_ops.build_tray_popover_model(
+            {"overallStatus": "healthy", "servicesOk": True},
+            rewire_status={"summary": {"synced": 5, "total": 6}},
+            service_controls_available=True,
+        )
+        run_ids = [i["id"] for i in pop_run["items"]]
+        self.assertIn("service_stop", run_ids)
+        self.assertNotIn("service_start", run_ids)
+
+        pop_stop = tray_ops.build_tray_popover_model(
+            {"overallStatus": "degraded", "servicesOk": False},
+            service_controls_available=True,
+        )
+        stop_ids = [i["id"] for i in pop_stop["items"]]
+        self.assertIn("service_start", stop_ids)
+        self.assertNotIn("service_stop", stop_ids)
+
+        pop_unavail = tray_ops.build_tray_popover_model({"overallStatus": "healthy", "servicesOk": True}, service_controls_available=False)
+        unavail_ids = [i["id"] for i in pop_unavail["items"]]
+        self.assertNotIn("service_start", unavail_ids)
+        self.assertNotIn("service_stop", unavail_ids)
+
+        ico = tray_ops._build_ico_bytes(s_healthy["colorRgb"], size=16)
+        self.assertEqual(ico[:6], b"\x00\x00\x01\x00\x01\x00")
+        self.assertEqual(ico[6:8], b"\x10\x10")
+
+        cred_calls = []
+        cred_res = tray_ops.dispatch_tray_action("credential_dialog", credential_fn=lambda: cred_calls.append("zcode") or {"ok": True})
+        self.assertTrue(cred_res["ok"])
+        self.assertEqual(cred_calls, ["zcode"])
+
 
 class WorkbenchPhase3OpsApiTests(TeamUp20WorkbenchApiTests):
     def test_rewire_upgrade_status_and_tray_focus_endpoints(self):
@@ -123,6 +169,40 @@ class WorkbenchPhase3OpsApiTests(TeamUp20WorkbenchApiTests):
         self.assertEqual(st3, 200)
         self.assertFalse(json.loads(raw3)["ok"])
         self.assertEqual(json.loads(raw3)["reason"], "untrusted_window_identity")
+
+    def test_win64_ctypes_prototypes_and_fail_closed_credential_dispatch(self):
+        import ctypes
+        from ctypes import wintypes
+        import os
+        import tempfile
+
+        if os.name == "nt":
+            class _DummyNotify(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD)]
+
+            class _DummyWc(ctypes.Structure):
+                _fields_ = [("style", wintypes.UINT)]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            s32 = ctypes.WinDLL("shell32", use_last_error=True)
+            tray_ops._configure_win32_tray_apis(
+                k32, u32, s32,
+                ctypes.POINTER(_DummyNotify), ctypes.POINTER(wintypes.MSG), ctypes.POINTER(_DummyWc),
+            )
+            self.assertEqual(u32.DefWindowProcW.restype, ctypes.c_ssize_t)
+            # Verify 64-bit LPARAM values > 2**32 do not trigger OverflowError / ctypes.ArgumentError
+            res = u32.DefWindowProcW(None, 0x0400 + 20, 1, 0x1_0000_0202)
+            self.assertEqual(res, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "TeamUpR9SixProd-40831bb4"
+            root.mkdir()
+            with patch.object(tray_ops, "_installed_deployment_root", return_value=root), \
+                 patch.object(tray_ops, "_post_credential_dialog", side_effect=OSError("board_offline")):
+                out = tray_ops.dispatch_tray_action("credential_dialog")
+                self.assertFalse(out["ok"])
+                self.assertEqual(out["code"], "zcode_profile_not_provisioned")
 
 
 if __name__ == "__main__":

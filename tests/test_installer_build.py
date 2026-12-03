@@ -208,6 +208,19 @@ foreach ($pin in $pins.files.PSObject.Properties) {
                 self.invoke(exe, "--validate-only", *install_args, ok=False)
                 path.write_bytes(original)
 
+        gui_validate = json.loads(self.invoke(exe, "--gui", "--validate-only").stdout)
+        self.assertEqual(gui_validate["scope"], "gui-wizard")
+        self.assertFalse(gui_validate["installPerformed"])
+        self.assertTrue(gui_validate["opsEmbedded"])
+        self.assertTrue(gui_validate["launcherEmbedded"])
+
+        # Security gates must run BEFORE --gui
+        self.invoke(exe, "--gui", "--upgrade", ok=False)
+        self.invoke(exe, "--gui", "--validate-only", "--expected-sha256", "0" * 64, ok=False)
+
+        manifest_xml = (REPO / "installer" / "TeamUpSetup.manifest").read_text(encoding="utf-8")
+        self.assertIn("PerMonitorV2", manifest_xml)
+
 
 if __name__ == "__main__":
     unittest.main()
