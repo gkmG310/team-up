@@ -1512,7 +1512,7 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
         def _valid_cli_spec(role_name: str, spec: object) -> bool:
             required = (
                 {'path', 'sha256', 'asarSha256', 'version'} if role_name == 'dsh'
-                else {'path', 'sha256', 'entrySha256', 'version'} if role_name == 'zcode'
+                else {'path', 'sha256', 'entrySha256', 'providerSha256', 'version'} if role_name == 'zcode'
                 else {'path', 'sha256', 'version'}
             )
             if not (

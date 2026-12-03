@@ -119,14 +119,16 @@ def read_registration(deployment, config_dir):
         roles = tuple(item for item in SUPPORTED_CLI_ROLES if item in raw_roles)
     pin = record.get("zcodePin")
     if ("zcode" in roles) != ("zcodePin" in record):
-        raise ValueError("Z-Code enrollment must include both executable pins")
+        raise ValueError("Z-Code enrollment must include its CLI pins")
     if "zcode" in roles:
-        if (not isinstance(pin, dict) or set(pin) != {"path", "sha256", "entrySha256", "version"}
+        if isinstance(pin, dict) and "providerSha256" not in pin:
+            raise ValueError("Legacy Z-Code enrollment lacks providerSha256; re-enroll with the vendor config pin")
+        if (not isinstance(pin, dict) or set(pin) != {"path", "sha256", "entrySha256", "providerSha256", "version"}
                 or not all(isinstance(value, str) for value in pin.values())
                 or not Path(pin["path"]).is_absolute() or Path(pin["path"]).name.casefold() != "zcode.exe"
-                or not HEX.fullmatch(pin["sha256"]) or not HEX.fullmatch(pin["entrySha256"])
+                or not all(HEX.fullmatch(pin[key]) for key in ("sha256", "entrySha256", "providerSha256"))
                 or not 0 < len(pin["version"]) <= 64):
-            raise ValueError("Z-Code dual-file enrollment is invalid")
+            raise ValueError("Z-Code CLI enrollment is invalid")
         endpoint_path = path.parent / "mcp" / "zcode.json"
         if (not verify_protected_path(endpoint_path, service_sid=deployment["service_sid"], private=True, exact_trust=True)
                 or json.loads(endpoint_path.read_bytes()) != zcode_endpoint(deployment, pin)):

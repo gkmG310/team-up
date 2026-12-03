@@ -1,8 +1,9 @@
-"""Wave B verification: opt-in Z-Code 7th CLI host, dual-file SHA-256 pin, and backward compatibility."""
+"""Verify opt-in Z-Code enrollment, pinned vendor inputs and isolated provider paths."""
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -51,7 +52,7 @@ class WaveBZCodeTests(unittest.TestCase):
         self.assertEqual(san["cliCount"], 1)
         self.assertEqual(san["roles"]["zcode"]["pinVerified"], True)
 
-    def test_zcode_dual_file_pin_argv_env_and_stream_json_run(self):
+    def test_zcode_pins_argv_env_and_stream_json_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             work = root / "attempts" / ("a" * 32)
@@ -66,22 +67,28 @@ class WaveBZCodeTests(unittest.TestCase):
             exe = zc_dir / "ZCode.exe"
             exe.write_bytes(b"fake-electron-binary")
             entry.write_bytes(b"console.log('zcode')")
+            provider = zc_dir / "resources" / "config" / "provider" / "zcode-builtin.json"
+            provider.parent.mkdir(parents=True)
+            provider.write_text("{}", encoding="utf-8")
 
             exe_sha = hashlib.sha256(exe.read_bytes()).hexdigest()
             entry_sha = hashlib.sha256(entry.read_bytes()).hexdigest()
-            pin = {"path": str(exe), "sha256": exe_sha, "entrySha256": entry_sha, "version": "1.2.0"}
+            legacy = {"path": str(exe), "sha256": exe_sha, "entrySha256": entry_sha, "version": "1.2.0"}
+            pin = {**legacy, "providerSha256": hashlib.sha256(provider.read_bytes()).hexdigest()}
 
             with patch.object(desktop, "_zcode_expected_exe", return_value=exe):
                 # Without allow_opt_in, reject
                 with self.assertRaises(ValueError):
                     desktop._verify_pinned_cli_binary("zcode", pin, allow_opt_in=False)
-                for pin_name in ("sha256", "entrySha256"):
+                with self.assertRaisesRegex(ValueError, "providerSha256"):
+                    desktop._verify_pinned_cli_binary("zcode", legacy, allow_opt_in=True)
+                for pin_name in ("sha256", "entrySha256", "providerSha256"):
                     with self.subTest(pin_name=pin_name), self.assertRaises(ValueError):
                         desktop._verify_pinned_cli_binary("zcode", {**pin, pin_name: "0" * 64}, allow_opt_in=True)
                 self.assertEqual(desktop._verify_pinned_cli_binary("zcode", pin, allow_opt_in=True), exe)
 
-                env = desktop._child_env("zcode")
-                self.assertEqual(env.get("ELECTRON_RUN_AS_NODE"), "1")
+                with self.assertRaisesRegex(ValueError, "isolated deployment profile"):
+                    desktop._child_env("zcode")
 
                 run = {
                     "taskId": "T-zc-1",
@@ -98,6 +105,9 @@ class WaveBZCodeTests(unittest.TestCase):
                 ).encode("utf-8")
 
                 with (
+                    patch.dict(os.environ, {key: "inherited-outside-profile" for key in (
+                        "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE", "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE",
+                        "ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE")}),
                     patch.object(desktop, "run_headless_process", return_value=HeadlessProcessResult("exited", 0, out_bytes, b"")) as proc,
                 ):
                     receipt = desktop.run_job("zcode", pin, root, run, threading.Event(), allow_opt_in=True)
@@ -112,6 +122,10 @@ class WaveBZCodeTests(unittest.TestCase):
                     self.assertEqual(argv[argv.index("--mode") + 1], "guarded")
                     self.assertEqual(call_env["ZCODE_DATA_BASE_DIR"], str(profile))
                     self.assertEqual(call_env["ZCODE_STORAGE_DIR"], str(profile / ".zcode"))
+                    self.assertEqual(call_env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"], str(provider))
+                    self.assertNotIn("ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE", call_env)
+                    self.assertEqual(call_env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"],
+                                     str(profile / ".zcode" / "v2" / "provider_config.json"))
                     self.assertTrue(broker._result_valid(receipt), receipt)
                 with self.assertRaisesRegex(ValueError, "bad_model_override"):
                     desktop.command("zcode", exe, work, {**run, "requestedModel": "glm-4.7"})
@@ -124,3 +138,25 @@ class WaveBZCodeTests(unittest.TestCase):
                 self.assertIsNone(desktop.session_id("zcode", fail_out))
                 self.assertIsNone(desktop.session_id("zcode", json.dumps({"type": "session.resume_hint",
                                                                         "session_id": sid})))
+
+                provider.unlink()
+                with self.assertRaisesRegex(ValueError, "providerSha256"):
+                    desktop._verify_pinned_cli_binary("zcode", pin, allow_opt_in=True)
+                external = root / "external-provider"
+                external.mkdir()
+                (external / provider.name).write_text("{}", encoding="utf-8")
+                # Identical bytes alone cannot authorize a redirect.
+                provider.parent.rmdir()
+                (profile / ".zcode").mkdir()
+                personal_dir = profile / ".zcode" / "v2"
+                if os.name == "nt":
+                    import _winapi
+                    _winapi.CreateJunction(str(external), str(provider.parent))
+                    _winapi.CreateJunction(str(external), str(personal_dir))
+                else:
+                    provider.parent.symlink_to(external, target_is_directory=True)
+                    personal_dir.symlink_to(external, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, "providerSha256"):
+                    desktop._verify_pinned_cli_binary("zcode", pin, allow_opt_in=True)
+                with self.assertRaisesRegex(ValueError, "isolated profile"):
+                    desktop._child_env("zcode", zcode_profile=profile)

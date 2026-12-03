@@ -475,7 +475,7 @@ def _check_single_host(host: str, cfg: Any) -> dict[str, str]:
             "kimicode": "Register Kimi Code plugin manifest and check CLI pin.",
             "kimiwork": "Register raw Kimi Work manifest via official personal-market command.",
             "codex": "Verify TeamUpSigner service and Codex acceptor key registration.",
-            "zcode": "Verify Z-Code binary + zcode.cjs dual-file SHA-256 pin and headless runner enrollment.",
+            "zcode": "Verify Z-Code executable, zcode.cjs and bundled provider config SHA-256 pins and runner enrollment.",
         }[host]
         return {
             "status": "needs_attention",

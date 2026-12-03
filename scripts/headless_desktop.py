@@ -96,7 +96,17 @@ def _child_env(role: str, *, zcode_profile: Path | None = None) -> dict[str, str
         env.pop(key, None)
     if role in ("dsh", "zcode"):
         env["ELECTRON_RUN_AS_NODE"] = "1"
-    if role == "zcode" and zcode_profile is not None:
+    if role == "zcode":
+        if zcode_profile is None or not zcode_profile.is_dir():
+            raise ValueError("Z-Code CLI requires an isolated deployment profile")
+        personal = zcode_profile / ".zcode" / "v2" / "provider_config.json"
+        identity = directory_physical_identity(str(personal))
+        if (identity.get("hasReparseAncestor") or Path(identity.get("realPath", "")) != personal
+                or (personal.exists() and (not personal.is_file() or personal.stat().st_nlink != 1))):
+            raise ValueError("Z-Code personal provider config is outside the isolated profile")
+        env.pop("ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE", None)
+        env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] = str(_zcode_provider_file(_zcode_expected_exe()))
+        env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"] = str(personal)
         env["ZCODE_DATA_BASE_DIR"] = str(zcode_profile)
         env["ZCODE_STORAGE_DIR"] = str(zcode_profile / ".zcode")
     return env
@@ -120,6 +130,10 @@ def _zcode_expected_exe() -> Path:
 
 def _zcode_cli_js(executable: Path) -> Path:
     return executable.parent / "resources" / "glm" / "zcode.cjs"
+
+
+def _zcode_provider_file(executable: Path) -> Path:
+    return executable.parent / "resources" / "config" / "provider" / "zcode-builtin.json"
 
 
 def _stable_pinned_spec(run: dict) -> dict[str, Any]:
@@ -544,22 +558,17 @@ def _verify_pinned_cli_binary(role: str, pin: dict, *, allow_opt_in: bool = Fals
     if role == "zcode":
         if not allow_opt_in or not cli.is_absolute():
             raise ValueError("desktop CLI pin does not match")
-        expected_exe = _zcode_expected_exe()
-        entry = _zcode_cli_js(cli)
-        cli_dir = directory_physical_identity(str(cli.parent))
-        entry_dir = directory_physical_identity(str(entry.parent))
-        expected_entry_sha = str(pin.get("entrySha256") or "")
-        if (cli.name.casefold() != "zcode.exe" or cli != expected_exe
-                or not cli_dir.get("ok") or cli_dir.get("hasReparseAncestor")
-                or not entry_dir.get("ok") or entry_dir.get("hasReparseAncestor")
-                or Path(cli_dir["realPath"]) != cli.parent
-                or Path(entry_dir["realPath"]) != entry.parent
-                or cli.resolve(strict=True) != cli or not cli.is_file()
-                or entry.resolve(strict=True) != entry or not entry.is_file()
-                or not HEX.fullmatch(expected_entry_sha)
-                or _file_sha256(cli) != pin["sha256"]
-                or _file_sha256(entry) != expected_entry_sha):
+        if cli.name.casefold() != "zcode.exe" or cli != _zcode_expected_exe():
             raise ValueError("desktop CLI pin does not match")
+        for key, path in (("providerSha256", _zcode_provider_file(cli)),
+                          ("entrySha256", _zcode_cli_js(cli)), ("sha256", cli)):
+            expected = pin.get(key)
+            identity = directory_physical_identity(str(path))
+            if (not isinstance(expected, str) or not HEX.fullmatch(expected)
+                    or not path.is_file() or identity.get("hasReparseAncestor")
+                    or Path(identity.get("realPath", "")) != path
+                    or _file_sha256(path) != expected):
+                raise ValueError(f"Z-Code {key} pin does not match")
         return cli
 
     if role == "opencode":

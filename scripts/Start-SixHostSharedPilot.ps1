@@ -462,8 +462,12 @@ if ($InstallProduction) {
     if ($null -ne $pins.headlessCli.PSObject.Properties['zcode']) {
         $zEntry = $pins.headlessCli.zcode
         $zPath = $zEntry.path
+        if ($null -eq $zEntry.PSObject.Properties['providerSha256']) {
+            throw 'Legacy Z-Code manifest lacks providerSha256. Pin the bundled vendor config before enrolling Z-Code.'
+        }
         if ($zPath -isnot [string] -or $zEntry.sha256 -isnot [string] -or
             $zEntry.entrySha256 -isnot [string] -or $zEntry.version -isnot [string] -or
+            $zEntry.providerSha256 -isnot [string] -or $zEntry.providerSha256 -cnotmatch '^[a-f0-9]{64}\z' -or
             ($zPath -ine 'D:\Zcode\ZCode.exe') -or
             $zEntry.sha256 -cnotmatch '^[a-f0-9]{64}\z' -or
             $zEntry.entrySha256 -cnotmatch '^[a-f0-9]{64}\z' -or
@@ -473,17 +477,21 @@ if ($InstallProduction) {
         $zParent = Split-Path -Parent $zPath
         $zGlmDir = Join-Path $zParent 'resources\glm'
         $zCjs = Join-Path $zGlmDir 'zcode.cjs'
+        $zProvider = Join-Path $zParent 'resources\config\provider\zcode-builtin.json'
         if (-not (Test-Path -LiteralPath $zPath -PathType Leaf) -or
-            -not (Test-Path -LiteralPath $zCjs -PathType Leaf)) {
+            -not (Test-Path -LiteralPath $zCjs -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $zProvider -PathType Leaf)) {
             throw 'Pinned desktop CLI is missing for zcode'
         }
         Assert-NoReparseAncestor -TargetPath $zPath
         Assert-NoReparseAncestor -TargetPath $zCjs
+        Assert-NoReparseAncestor -TargetPath $zProvider
         if ((Get-FileHash -LiteralPath $zPath -Algorithm SHA256).Hash -ne $zEntry.sha256 -or
-            (Get-FileHash -LiteralPath $zCjs -Algorithm SHA256).Hash -ne $zEntry.entrySha256) {
+            (Get-FileHash -LiteralPath $zCjs -Algorithm SHA256).Hash -ne $zEntry.entrySha256 -or
+            (Get-FileHash -LiteralPath $zProvider -Algorithm SHA256).Hash -ne $zEntry.providerSha256) {
             throw 'Pinned desktop CLI hash mismatch for zcode'
         }
-        $headlessCli['zcode'] = @{path=$zPath; sha256=$zEntry.sha256; entrySha256=$zEntry.entrySha256; version=$zEntry.version}
+        $headlessCli['zcode'] = @{path=$zPath; sha256=$zEntry.sha256; entrySha256=$zEntry.entrySha256; providerSha256=$zEntry.providerSha256; version=$zEntry.version}
     }
 }
 if ($ValidateOnly) {

@@ -45,7 +45,7 @@ class SixProductionFlowTests(unittest.TestCase):
         self.run_flow(("dsh",), headless=True, codex_pin=True, exclusive_paths={"dsh": ["artifact.txt"]},
                       closeout=True)
 
-    def test_zcode_from_dual_pin_blueprint_to_verified_git_artifact_and_independent_signature(self):
+    def test_zcode_from_pinned_blueprint_to_verified_git_artifact_and_independent_signature(self):
         self.run_flow(("zcode",), headless=True, exclusive_paths={"zcode": ["src/worktrees/zcode_slice_1.py"]})
 
     def test_antigravity_summary_and_isolated_codex_writer_to_independent_signature(self):
@@ -213,11 +213,16 @@ class SixProductionFlowTests(unittest.TestCase):
                 zcode_exe = repo_parent / "Zcode" / "ZCode.exe"
                 zcode_entry = zcode_exe.parent / "resources" / "glm" / "zcode.cjs"
                 zcode_entry.parent.mkdir(parents=True)
+                provider = zcode_exe.parent / "resources" / "config" / "provider" / "zcode-builtin.json"
+                provider.parent.mkdir(parents=True)
+                provider.write_text("{}", encoding="utf-8")
                 shutil.copyfile(node, zcode_exe)
                 zcode_entry.write_text(
                     "const fs = require('node:fs'); const path = require('node:path');\n"
                     "const argv = process.argv.slice(2); const root = argv[argv.indexOf('--cwd') + 1];\n"
                     "const profile = path.join(path.dirname(path.dirname(root)), 'zcode-profile');\n"
+                    "if (fs.readFileSync(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, 'utf8') !== '{}' || "
+                    "process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE !== path.join(profile,'.zcode','v2','provider_config.json')) process.exit(8);\n"
                     "if (path.resolve(root) !== process.cwd() || process.env.ELECTRON_RUN_AS_NODE !== '1' || "
                     "process.env.ZCODE_DATA_BASE_DIR !== profile || argv[argv.indexOf('--mode') + 1] !== 'guarded') process.exit(7);\n"
                     f"const output = path.join(root, {json.dumps(artifact_relpath)});\n"
@@ -228,7 +233,8 @@ class SixProductionFlowTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 zcode_pin = {"path": str(zcode_exe), "sha256": hashlib.sha256(zcode_exe.read_bytes()).hexdigest(),
-                             "entrySha256": hashlib.sha256(zcode_entry.read_bytes()).hexdigest(), "version": "fixture-1"}
+                             "entrySha256": hashlib.sha256(zcode_entry.read_bytes()).hexdigest(),
+                             "providerSha256": hashlib.sha256(provider.read_bytes()).hexdigest(), "version": "fixture-1"}
                 dep["dsh_medium_client_sid"] = fixture.sid
                 zcode_endpoint = headless_coordinator.zcode_endpoint(dep, zcode_pin)
                 (config / "mcp" / "zcode.json").write_text(json.dumps(zcode_endpoint), encoding="utf-8")
@@ -240,7 +246,11 @@ class SixProductionFlowTests(unittest.TestCase):
                 registration.write_text(json.dumps(private_runner), encoding="utf-8")
                 self.assertEqual(fixture.propose().get("code"), "bad_task_draft")
                 with patch("trisession.admin_auth.verify_protected_path", return_value=True):
-                    with self.assertRaisesRegex(ValueError, "both executable pins"):
+                    with self.assertRaisesRegex(ValueError, "include its CLI pins"):
+                        headless_coordinator.initialize(svc, dep, config)
+                    legacy_pin = {k: v for k, v in zcode_pin.items() if k != "providerSha256"}
+                    registration.write_text(json.dumps({**private_runner, "zcodePin": legacy_pin}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "lacks providerSha256"):
                         headless_coordinator.initialize(svc, dep, config)
                     registration.write_text(json.dumps({**private_runner, "zcodePin": zcode_pin}), encoding="utf-8")
                     headless_coordinator.initialize(svc, dep, config)
@@ -994,8 +1004,12 @@ class SixProductionFlowTests(unittest.TestCase):
                 entry.parent.mkdir(parents=True)
                 exe.write_bytes(b"Z-Code executable fixture")
                 entry.write_bytes(b"Z-Code entrypoint fixture")
+                provider = exe.parent / "resources" / "config" / "provider" / "zcode-builtin.json"
+                provider.parent.mkdir(parents=True)
+                provider.write_text("{}", encoding="utf-8")
                 zcode_pin = {"path": str(exe), "sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
-                             "entrySha256": hashlib.sha256(entry.read_bytes()).hexdigest(), "version": "0.18.0"}
+                             "entrySha256": hashlib.sha256(entry.read_bytes()).hexdigest(),
+                             "providerSha256": hashlib.sha256(provider.read_bytes()).hexdigest(), "version": "0.18.0"}
                 with patch.object(headless_desktop, "_zcode_expected_exe", return_value=exe):
                     worker_request = {**req, "headless_cli": {**headless_cli, "zcode": zcode_pin}}
                     self.assertTrue(pilot.publish_prepared_shared(worker_request, root=root)["ok"])
