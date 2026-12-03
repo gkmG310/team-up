@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 import re
 import sqlite3
 import time
@@ -458,7 +459,7 @@ def query_history_readonly(
     desktop_session: int | None = None,
 ) -> dict[str, Any]:
     """Read-only history query opening SQLite mode=ro + query_only=ON (zero DDL, zero locks)."""
-    uri = f"file:{db_path}?mode=ro"
+    uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=2.0)
     conn.row_factory = sqlite3.Row
     try:

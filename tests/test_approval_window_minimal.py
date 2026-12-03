@@ -1,4 +1,5 @@
 """Minimalist High IL approval window layout, safety gesture, and history tests."""
+import json
 from pathlib import Path
 import sys
 import time
@@ -89,3 +90,26 @@ class ApprovalWindowMinimalTests(unittest.TestCase):
             ctrl.evaluate(card_keys={("req-1", "dig-1")}, policy_target=None, challenge_active=False, drawer_open=False),
             "show",
         )
+
+    def test_rebind_admin_card_requires_details_and_scroll(self):
+        from trisession import approval_history
+
+        card = approval_history.make_admin_card({
+            "request_id": "adminreq-" + "a" * 32,
+            "kind": "rebind_session",
+            "target_json": json.dumps({"role": "dsh", "target_id": "dsh-2"}),
+            "project_id": "proj-default",
+            "desktop_session": 1,
+            "binding_generation": "1",
+            "payload_sha256": "b" * 64,
+            "expires_at": 200.0,
+            "deployment_id": "DEP-SIX-PROD-a1b2c3d4",
+            "ledger_id": "LEDGER-SIX-PROD-a1b2c3d4",
+            "control_generation": 1,
+            "digest": "c" * 64,
+            "state": "pending",
+        })
+        self.assertTrue(approval_window.details_required_for_card(card))
+        self.assertFalse(approval_window.approval_details_viewed(card, 0.5, details_open=True))
+        self.assertFalse(approval_window.approval_details_viewed(card, 1.0, details_open=False))
+        self.assertTrue(approval_window.approval_details_viewed(card, 1.0, details_open=True))

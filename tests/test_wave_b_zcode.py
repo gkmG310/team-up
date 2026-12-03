@@ -110,3 +110,9 @@ class WaveBZCodeTests(unittest.TestCase):
                     self.assertEqual(argv[argv.index("--model") + 1], "glm-4.7")
                     self.assertTrue(broker._result_valid(receipt), receipt)
                     self.assertEqual(receipt["actualModel"], "glm-4.7")
+
+                # Error result events with exit 0 must NOT classify as completed
+                err_out = json.dumps({"type": "result", "is_error": True, "session_id": sid})
+                self.assertIsNone(desktop.session_id("zcode", err_out))
+                fail_out = json.dumps({"type": "result", "status": "failed", "session_id": sid})
+                self.assertIsNone(desktop.session_id("zcode", fail_out))

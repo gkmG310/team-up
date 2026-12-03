@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from trisession import verifier_runner
-from trisession.admin_auth import call_named_pipe, verify_protected_path
+from trisession.admin_auth import call_admin_pipe, verify_protected_path
 
 
 def _load_verifier_descriptor(config_dir: Path) -> dict[str, Any]:
@@ -17,7 +17,12 @@ def _load_verifier_descriptor(config_dir: Path) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"Missing verifier descriptor: {path}")
     data = json.loads(path.read_bytes())
-    if not isinstance(data, dict) or not data.get("pipeName") or not data.get("verifierSid"):
+    if (
+        not isinstance(data, dict)
+        or not data.get("pipeName")
+        or not data.get("verifierSid")
+        or not data.get("coordinatorSid")
+    ):
         raise ValueError("Invalid verifier descriptor")
     if not verify_protected_path(path, service_sid=str(data["verifierSid"]), private=True, exact_trust=True):
         raise PermissionError("Verifier descriptor ACL is untrusted")
@@ -27,10 +32,18 @@ def _load_verifier_descriptor(config_dir: Path) -> dict[str, Any]:
 def serve_verifier(config_dir: Path, *, poll_interval: float = 0.5, once: bool = False) -> int:
     desc = _load_verifier_descriptor(config_dir)
     pipe_name = str(desc["pipeName"])
+    coord_sid = str(desc["coordinatorSid"])
     worker_id = f"TeamUpVerifier-{desc.get('deploymentId', '')}"
 
     def rpc(payload: dict[str, Any]) -> dict[str, Any]:
-        return call_named_pipe(pipe_name, payload, timeout_sec=10.0)
+        return call_admin_pipe(
+            pipe_name,
+            payload,
+            timeout_sec=10.0,
+            expected_server_sid=coord_sid,
+            expected_server_mode="token_user",
+            require_server_identity=True,
+        )
 
     while True:
         try:

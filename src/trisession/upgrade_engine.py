@@ -28,8 +28,12 @@ def _utc_now_iso() -> str:
 
 
 def default_journal_path(program_data: Path | str | None = None) -> Path:
-    base = Path(program_data) if program_data is not None else Path(tempfile.gettempdir()) / "teamup-workbench"
-    return base / "teamup-upgrade-journal.json"
+    if program_data is not None:
+        return Path(program_data) / "TeamUpR9SixUpgrade" / "teamup-upgrade-journal.json"
+    pd = Path(r"C:\ProgramData") / "TeamUpR9SixUpgrade" / "teamup-upgrade-journal.json"
+    if pd.exists():
+        return pd
+    return Path(tempfile.gettempdir()) / "teamup-workbench" / "teamup-upgrade-journal.json"
 
 
 def _sha256_upper(path: Path) -> str:
@@ -194,9 +198,9 @@ def build_heal_plan(status_card: Mapping[str, Any]) -> dict[str, Any]:
     desktop_actions: list[str] = []
     board = status_card.get("board") if isinstance(status_card.get("board"), Mapping) else {}
     runner = status_card.get("desktopRunner") if isinstance(status_card.get("desktopRunner"), Mapping) else {}
-    if not board.get("running"):
+    if board.get("status") != "running":
         desktop_actions.append("Run TeamUpServiceControl.ps1 -Action Board from Medium IL desktop.")
-    if not runner.get("running"):
+    if runner.get("status") != "running":
         desktop_actions.append("Run TeamUpServiceControl.ps1 -Action Start from Medium IL desktop.")
     lock_count = int(status_card.get("lockCount") or 0)
     return {

@@ -223,3 +223,29 @@ class Wave21VerifierIdentityTests(unittest.TestCase):
         with self.assertRaises(DomainError) as exc2:
             service._pin_attempt_worktree(attempt, [])
         self.assertEqual(exc2.exception.code, "native_verify_pending")
+
+    def test_verifier_service_pins_coordinator_sid_with_call_admin_pipe(self):
+        from scripts import verifier_service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            (cfg / "connection.json").write_text(
+                json.dumps({
+                    "pipeName": r"\\.\pipe\teamup-test",
+                    "verifierSid": self.VERIFIER_SID,
+                    "coordinatorSid": "S-1-5-21-1-1-1-1001",
+                    "deploymentId": "DEP-SIX-PROD-a1b2c3d4",
+                }),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(verifier_service, "verify_protected_path", return_value=True),
+                patch.object(verifier_service, "call_admin_pipe", return_value={"ok": True, "lease": None}) as pipe_call,
+            ):
+                rc = verifier_service.serve_verifier(cfg, once=True)
+                self.assertEqual(rc, 0)
+                pipe_call.assert_called_once()
+                kw = pipe_call.call_args.kwargs
+                self.assertEqual(kw["expected_server_sid"], "S-1-5-21-1-1-1-1001")
+                self.assertEqual(kw["expected_server_mode"], "token_user")
+                self.assertTrue(kw["require_server_identity"])

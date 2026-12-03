@@ -387,8 +387,12 @@ def session_id(role, output):
         if not events:
             return None
         completed = any(
-            event.get("type") in ("result", "final", "turn.completed", "session.resume_hint")
-            or event.get("status") in ("completed", "SUCCESS")
+            (
+                event.get("type") in ("result", "final", "turn.completed", "session.resume_hint")
+                or event.get("status") in ("completed", "SUCCESS")
+            )
+            and not event.get("is_error")
+            and event.get("status") not in ("failed", "error", "cancelled")
             for event in events
         )
         if not completed:

@@ -709,7 +709,7 @@ def _promote(service, deployment, session):
                             "AND state='queued' AND card_json=?", (request_id, raw_card)).rowcount != 1:
                 raise _denied("task_queue_changed")
             conn.execute("DELETE FROM shared_task_queue WHERE request_id=?", (request_id,))
-            _record_draft_history(conn, request_id, card, session, "stale")
+            _record_draft_history(conn, request_id, card, int(row[9]), "stale")
             conn.execute("COMMIT")
         return
     _commit_start(service, deployment, request_id, card, raw_card, sid, session, plan_digest,

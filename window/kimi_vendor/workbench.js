@@ -5105,7 +5105,7 @@
     if (!approvalsHistoryList) return;
     if (approvalsStatusMsg) approvalsStatusMsg.textContent = "正在加载当前项目审批历史…";
     const outcome = approvalsFilterSelect?.value || "all";
-    const projectId = currentProjectId || "proj-default";
+    const projectId = activeProjectId || "proj-default";
     const url = `/api/approvals/history?limit=30&outcome=${encodeURIComponent(outcome)}&project_id=${encodeURIComponent(projectId)}`;
     const res = await apiJson(url);
     if (!res.ok || !res.data) {
@@ -5147,7 +5147,7 @@
     opsAdminFeedback.textContent = "正在提交主控切换申请…";
     const res = await apiJson("/api/lead/controller/request", {
       method: "POST",
-      body: { target_role: targetRole, project_id: currentProjectId || "proj-default" },
+      body: { target_role: targetRole, project_id: activeProjectId || "proj-default" },
     });
     if (res.ok && res.data?.requestId) {
       opsAdminFeedback.textContent = `已入队切换主控至 ${targetRole}（单号 ${res.data.requestId}），请前往桌面确认窗批准。`;
@@ -5160,7 +5160,7 @@
     if (!opsRebindRoleSelect || !opsAdminFeedback) return;
     const role = String(opsRebindRoleSelect.value || "").trim().toLowerCase();
     const targetId = String(opsRebindTargetInput?.value || "").trim();
-    const body = { role, project_id: currentProjectId || "proj-default" };
+    const body = { role, project_id: activeProjectId || "proj-default" };
     if (targetId) body.target_id = targetId;
     opsAdminFeedback.textContent = "正在提交会话换绑申请…";
     const res = await apiJson("/api/sessions/rebind/request", { method: "POST", body });

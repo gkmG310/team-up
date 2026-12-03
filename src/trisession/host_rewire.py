@@ -12,6 +12,7 @@ from typing import Any
 from .cc_switch_engine import (
     _assert_no_reparse_ancestors,
     _atomic_write_bytes,
+    _ensure_dir_pinned,
     _pinned_read_bytes,
     desktop_profile_io,
 )
@@ -168,8 +169,8 @@ def apply_rewire(
     pub = Path(public_dir)
     _assert_no_reparse_ancestors(home)
     b_dir = Path(backup_dir) if backup_dir is not None else (home / ".teamup-backups" / str(int(time.time())))
-    b_dir.mkdir(parents=True, exist_ok=True)
     _assert_no_reparse_ancestors(b_dir)
+    _ensure_dir_pinned(b_dir, expected_root=b_dir.parent, owner_only_dacl=True)
 
     selected = list(hosts) if hosts is not None else ["opencode", "dsh"]
     applied: list[dict[str, Any]] = []
@@ -252,11 +253,11 @@ def _render_synced_config(host: str, orig_bytes: bytes, pub: Path) -> bytes:
         lines = [line for line in text.splitlines() if not line.startswith("# teamup-rewired:")]
         return (marker + "\n".join(lines).rstrip() + ("\n" if lines else "")).encode("utf-8")
 
-    try:
-        obj = json.loads(orig_bytes.decode("utf-8")) if orig_bytes.strip() else {}
-    except ValueError:
-        obj = {}
-    if not isinstance(obj, dict):
+    if orig_bytes.strip():
+        obj = json.loads(orig_bytes.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError(f"invalid_json_config:{host}")
+    else:
         obj = {}
     if host == "dsh":
         shared_cfg = pub / "dsh-shared-config.json"
@@ -275,11 +276,28 @@ def _render_synced_config(host: str, orig_bytes: bytes, pub: Path) -> bytes:
     return (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-def _rollback_entries(entries: list[dict[str, Any]], *, home: Path | None = None) -> int:
+def _rollback_entries(entries: list[dict[str, Any]], *, home: Path | None = None, backup_root: Path | None = None) -> int:
     restored = 0
+    allowed_rel_set = {rel for rels in _HOST_TARGETS.values() for rel in rels}
     for item in reversed(entries):
-        target = Path(item["targetPath"])
-        backup = Path(item["backupPath"])
+        if not isinstance(item, Mapping):
+            continue
+        target = Path(str(item.get("targetPath") or ""))
+        backup = Path(str(item.get("backupPath") or ""))
+        host = str(item.get("host") or "")
+        if host not in _HOST_TARGETS or not target.is_absolute():
+            raise PermissionError("rewire_rollback_untrusted_target")
+        if home is not None:
+            try:
+                rel = target.relative_to(home).as_posix()
+            except ValueError as exc:
+                raise PermissionError("rewire_rollback_target_outside_home") from exc
+            if rel not in _HOST_TARGETS[host] or rel not in allowed_rel_set:
+                raise PermissionError("rewire_rollback_target_not_allowlisted")
+        if backup_root is not None and backup.parent.resolve() != backup_root.resolve():
+            raise PermissionError("rewire_rollback_backup_outside_dir")
+        _assert_no_reparse_ancestors(target)
+        _assert_no_reparse_ancestors(backup)
         if item.get("existed"):
             if backup.is_file():
                 data = _pinned_read_bytes(backup, expected_root=backup.parent)
@@ -302,7 +320,13 @@ def rollback_rewire(backup_dir: Path | str) -> dict[str, Any]:
     if not journal_path.is_file():
         return {"ok": False, "code": "rewire_journal_missing", "restoredCount": 0}
     journal = json.loads(_pinned_read_bytes(journal_path, expected_root=b_dir).decode("utf-8"))
-    home = Path(journal["homeRoot"]) if journal.get("homeRoot") else None
+    if not isinstance(journal, Mapping) or not isinstance(journal.get("entries"), list):
+        return {"ok": False, "code": "rewire_journal_invalid", "restoredCount": 0}
+    home_raw = journal.get("homeRoot")
+    home = Path(str(home_raw)) if isinstance(home_raw, str) and home_raw else None
+    if home is None or not home.is_dir():
+        return {"ok": False, "code": "rewire_journal_invalid_home", "restoredCount": 0}
+    _assert_no_reparse_ancestors(home)
     with desktop_profile_io():
-        restored = _rollback_entries(list(journal.get("entries") or []), home=home)
+        restored = _rollback_entries(list(journal["entries"]), home=home, backup_root=b_dir)
     return {"ok": True, "restoredCount": restored}

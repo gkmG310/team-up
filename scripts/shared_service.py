@@ -85,21 +85,27 @@ def signer(root: Path, stop, ready) -> int:
 
 def verifier(root: Path, stop, ready) -> int:
     ready()
-    from scripts.verifier_service import serve_verifier
-
     desc_dir = root / "verifier-config"
     poll = 0.5
     while not stop.is_set():
         try:
             from scripts.verifier_service import _load_verifier_descriptor
             from trisession import verifier_runner
-            from trisession.admin_auth import call_named_pipe
+            from trisession.admin_auth import call_admin_pipe
 
             desc = _load_verifier_descriptor(desc_dir)
             pipe_name = str(desc["pipeName"])
+            coord_sid = str(desc["coordinatorSid"])
             worker_id = f"TeamUpVerifier-{desc.get('deploymentId', '')}"
             res = verifier_runner.run_once(
-                lambda payload: call_named_pipe(pipe_name, payload, timeout_sec=10.0),
+                lambda payload: call_admin_pipe(
+                    pipe_name,
+                    payload,
+                    timeout_sec=10.0,
+                    expected_server_sid=coord_sid,
+                    expected_server_mode="token_user",
+                    require_server_identity=True,
+                ),
                 worker_id=worker_id,
             )
             if res is None:

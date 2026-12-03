@@ -41,27 +41,29 @@ namespace TeamUpSetup
             string full = Path.GetFullPath(path);
             string root = Path.GetPathRoot(full);
             string cur = root;
-            if (Directory.Exists(root))
+            try
             {
-                FileAttributes rootAttr = File.GetAttributes(root);
-                if ((rootAttr & FileAttributes.ReparsePoint) != 0)
+                if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
                 {
                     return true;
                 }
             }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
             string rest = full.Substring(root.Length);
             string[] parts = rest.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
             foreach (string part in parts)
             {
                 cur = Path.Combine(cur, part);
-                if (Directory.Exists(cur) || File.Exists(cur))
+                try
                 {
-                    FileAttributes attrs = File.GetAttributes(cur);
-                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    if ((File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0)
                     {
                         return true;
                     }
                 }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
             }
             return false;
         }
@@ -87,7 +89,38 @@ namespace TeamUpSetup
             {
                 return "\"\"";
             }
-            return "\"" + raw.Replace("\"", "\\\"") + "\"";
+            StringBuilder sb = new StringBuilder();
+            sb.Append('"');
+            int backslashes = 0;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (c == '\\')
+                {
+                    backslashes++;
+                }
+                else if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    if (backslashes > 0)
+                    {
+                        sb.Append('\\', backslashes);
+                        backslashes = 0;
+                    }
+                    sb.Append(c);
+                }
+            }
+            if (backslashes > 0)
+            {
+                sb.Append('\\', backslashes * 2);
+            }
+            sb.Append('"');
+            return sb.ToString();
         }
 
         internal static int Main(string[] args)
@@ -126,6 +159,10 @@ namespace TeamUpSetup
                 else if (flag == "--retire")
                 {
                     action = "Retire";
+                }
+                else if (flag == "--heal")
+                {
+                    action = "Heal";
                 }
                 else if (flag == "--status")
                 {
@@ -203,10 +240,10 @@ namespace TeamUpSetup
                 Console.Error.WriteLine("TeamUpOps.ps1 missing or behind a reparse point: " + opsScript);
                 return 3;
             }
+            string opsShaActual = ComputeSha256(opsScript);
             if (!string.IsNullOrEmpty(expectedOpsSha))
             {
-                string actualSha = ComputeSha256(opsScript);
-                if (!IsHex64(expectedOpsSha) || !string.Equals(actualSha, expectedOpsSha, StringComparison.OrdinalIgnoreCase))
+                if (!IsHex64(expectedOpsSha) || !string.Equals(opsShaActual, expectedOpsSha, StringComparison.OrdinalIgnoreCase))
                 {
                     Console.Error.WriteLine("TeamUpOps.ps1 SHA-256 pin mismatch.");
                     return 4;
@@ -245,13 +282,52 @@ namespace TeamUpSetup
                 }
             }
 
+            string effectiveOpsScript = opsScript;
+            if (needsAdmin)
+            {
+                string setupDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "TeamUpR9SixSetup");
+                if (HasReparseAncestor(setupDir))
+                {
+                    Console.Error.WriteLine("Protected setup directory uses a reparse point.");
+                    return 3;
+                }
+                if (!Directory.Exists(setupDir))
+                {
+                    var dirSec = new System.Security.AccessControl.DirectorySecurity();
+                    dirSec.SetAccessRuleProtection(true, false);
+                    var adminsSid = new SecurityIdentifier("S-1-5-32-544");
+                    var systemSid = new SecurityIdentifier("S-1-5-18");
+                    dirSec.SetOwner(adminsSid);
+                    dirSec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(adminsSid, System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit, System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+                    dirSec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(systemSid, System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit, System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+                    Directory.CreateDirectory(setupDir, dirSec);
+                }
+                string stagedScript = Path.Combine(setupDir, "TeamUpOps-" + opsShaActual + ".ps1");
+                byte[] opsBytes = File.ReadAllBytes(opsScript);
+                using (var sha = SHA256.Create())
+                {
+                    byte[] h = sha.ComputeHash(opsBytes);
+                    StringBuilder sb = new StringBuilder(64);
+                    for (int j = 0; j < h.Length; j++) { sb.Append(h[j].ToString("X2")); }
+                    if (!string.Equals(sb.ToString(), opsShaActual, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Console.Error.WriteLine("TeamUpOps.ps1 bytes changed during staging.");
+                        return 4;
+                    }
+                }
+                File.WriteAllBytes(stagedScript, opsBytes);
+                effectiveOpsScript = stagedScript;
+            }
+
             List<string> psArgs = new List<string>
             {
                 "-NoProfile",
                 "-NonInteractive",
                 "-ExecutionPolicy", "Bypass",
-                "-File", QuotePsArg(opsScript),
-                "-Action", action
+                "-File", QuotePsArg(effectiveOpsScript),
+                "-Action", action,
+                "-ScriptPath", QuotePsArg(opsScript),
+                "-SelfSha256", QuotePsArg(opsShaActual)
             };
             if (!string.IsNullOrEmpty(bundle)) { psArgs.Add("-Bundle"); psArgs.Add(QuotePsArg(bundle)); }
             if (!string.IsNullOrEmpty(tag)) { psArgs.Add("-Tag"); psArgs.Add(QuotePsArg(tag)); }

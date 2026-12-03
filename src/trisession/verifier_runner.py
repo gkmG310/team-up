@@ -306,7 +306,7 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
         material = json.loads(lease["material_json"])
 
         # Always revoke verifier ACL before inspecting final sealed tree integrity.
-        _, acl = service._worktree_policy()
+        _, acl = service._worktree_policy({}, saved=True)
         acl_err = ""
         try:
             acl.revoke_sid(wt_root, verifier_sid, expected_root=expected_root)

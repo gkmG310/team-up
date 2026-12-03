@@ -673,7 +673,14 @@ def details_required_for_card(card: dict | None) -> bool:
     """Return True when Gate 1 / Gate 4 / Rebind evidence must be expanded and scrolled to bottom."""
     if not isinstance(card, dict):
         return False
-    return bool(card.get("branches") or card.get("draft") or card.get("rebind") or card.get("tool") == "accept_task")
+    admin_req = card.get("adminRequest")
+    return bool(
+        card.get("branches")
+        or card.get("draft")
+        or card.get("rebind")
+        or card.get("tool") in ("accept_task", "rebind_session")
+        or (isinstance(admin_req, dict) and admin_req.get("kind") == "rebind_session")
+    )
 
 
 def approval_details_viewed(card, visible_end: float, *, details_open: bool = True) -> bool:
@@ -1011,6 +1018,8 @@ def run_window(
     history_filter = "all"
     selected_history: dict | None = None
     displayed_key: tuple[str, str, str, str] | None = None
+    last_rendered_key: tuple[str, str, str, str] | None = None
+    last_rendered_details: list[tuple[str, str]] | None = None
     mouse = MouseApproval()
     reject_mouse = MouseApproval()
     presenter = IdlePresentationController(auto_hide_when_idle=auto_hide_when_idle)
@@ -1180,12 +1189,18 @@ def run_window(
         btn_f.pack(side=tk.LEFT, padx=(0, 6))
         filter_buttons[key_f] = btn_f
 
-    hist_list_canvas = tk.Canvas(history_frame, bg=bg_page, highlightthickness=0, borderwidth=0)
+    hist_list_row = tk.Frame(history_frame, bg=bg_page)
+    hist_list_row.pack(expand=True, fill=tk.BOTH)
+    hist_list_canvas = tk.Canvas(hist_list_row, bg=bg_page, highlightthickness=0, borderwidth=0)
     hist_list_inner = tk.Frame(hist_list_canvas, bg=bg_page)
     hist_list_window = hist_list_canvas.create_window((0, 0), window=hist_list_inner, anchor="nw")
     hist_list_inner.bind("<Configure>", lambda _e: hist_list_canvas.configure(scrollregion=hist_list_canvas.bbox("all")))
     hist_list_canvas.bind("<Configure>", lambda e: hist_list_canvas.itemconfigure(hist_list_window, width=e.width))
-    hist_list_canvas.pack(expand=True, fill=tk.BOTH)
+    hist_list_scroll = ttk.Scrollbar(hist_list_row, orient=tk.VERTICAL, command=hist_list_canvas.yview, style="Thin.Vertical.TScrollbar")
+    hist_list_canvas.configure(yscrollcommand=hist_list_scroll.set)
+    hist_list_canvas.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
+    hist_list_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+    hist_list_canvas.bind("<MouseWheel>", lambda e: hist_list_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
 
     hist_detail_frame = tk.Frame(history_frame, bg=bg_page)
     hist_back_btn = tk.Label(hist_detail_frame, text="← 返回历史列表", bg=bg_page, fg=fg_accent, font=font_small, cursor="hand2")
@@ -1370,7 +1385,7 @@ def run_window(
                 footer_sep.pack_forget()
 
     def _render_pending() -> None:
-        nonlocal pending_index, displayed_key, details_open, details_scrolled_bottom
+        nonlocal pending_index, displayed_key, details_open, details_scrolled_bottom, last_rendered_key, last_rendered_details
         items = _unified_pending_items()
         challenge_active = len(items) == 0 and bool(challenge_text and challenge_expires > time.time())
 
@@ -1379,6 +1394,8 @@ def run_window(
             card_box.pack_forget()
             empty_box.pack(expand=True, fill=tk.BOTH)
             displayed_key = None
+            last_rendered_key = None
+            last_rendered_details = None
             _render_chrome()
             return
 
@@ -1449,22 +1466,27 @@ def run_window(
                 pady=2,
             ).pack(side=tk.LEFT, padx=(0, 6))
 
-        body.configure(state=tk.NORMAL)
-        body.delete("1.0", tk.END)
-        for idx_d, (k_d, v_d) in enumerate(vm["details"]):
-            if idx_d > 0:
-                body.insert(tk.END, "\n")
-            body.insert(tk.END, f"{k_d}  ", "key")
-            body.insert(tk.END, f"{v_d}")
-        body.configure(state=tk.DISABLED)
+        if (last_rendered_key != new_key) or (last_rendered_details != vm["details"]):
+            body.configure(state=tk.NORMAL)
+            body.delete("1.0", tk.END)
+            for idx_d, (k_d, v_d) in enumerate(vm["details"]):
+                if idx_d > 0:
+                    body.insert(tk.END, "\n")
+                body.insert(tk.END, f"{k_d}  ", "key")
+                body.insert(tk.END, f"{v_d}")
+            body.configure(state=tk.DISABLED)
+            last_rendered_key = new_key
+            last_rendered_details = list(vm["details"])
         details_toggle_btn.configure(text="收起核对细节 ▴" if details_open else "查看核对细节 ▾")
         if details_open:
-            details_wrap.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
-            app.update_idletasks()
+            if not details_wrap.winfo_manager():
+                details_wrap.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+                app.update_idletasks()
             if body.yview()[1] >= 0.999:
                 details_scrolled_bottom = True
         else:
-            details_wrap.pack_forget()
+            if details_wrap.winfo_manager():
+                details_wrap.pack_forget()
         _sync_approve_visual()
         _render_chrome()
 
@@ -1574,13 +1596,17 @@ def run_window(
     def _refresh_history():
         nonlocal history_items
         merged: list[dict] = []
+        fetch_ok = False
         try:
             res = call("approval_history", limit=50, outcome="all")
             if isinstance(res, dict) and res.get("ok") and isinstance(res.get("items"), list):
                 merged = list(res["items"])
+                fetch_ok = True
         except (OSError, ValueError, TypeError):
             merged = []
         history_items = _merge_local_provider_history(merged, provider_switch_store)
+        if not fetch_ok and active_tab == "history":
+            _set_feedback("暂时无法读取服务端审批历史", fg=fg_danger)
         if active_tab == "history":
             _render_history()
 

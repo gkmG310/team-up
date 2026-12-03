@@ -1319,11 +1319,16 @@ def make_shared_publication(assembled: dict, *, root: Path, dsh_port: int, dsh_c
     Values include connection secrets and native session identifiers. Never log or
     put this mapping in diagnostics; only write it into the corresponding roots.
     """
-    if not isinstance(assembled, dict) or set(assembled) != {
-            'shared', 'bootstrap', 'descriptor', 'signer_descriptor', 'endpoints',
-            'client_secrets', 'registrations', 'targets', 'plan'}:
+    base_keys = {
+        'shared', 'bootstrap', 'descriptor', 'signer_descriptor', 'endpoints',
+        'client_secrets', 'registrations', 'targets', 'plan',
+    }
+    allowed_keys = base_keys | ({'verifier_descriptor'} if isinstance(assembled, dict) and assembled.get('shared', {}).get('verifier_client_sid') else set())
+    if not isinstance(assembled, dict) or set(assembled) != allowed_keys:
         raise ValueError('shared launch inputs are incomplete')
     shared, bootstrap = assembled['shared'], assembled['bootstrap']
+    if shared.get('verifier_client_sid') and assembled['verifier_descriptor'] != make_shared_verifier_descriptor(shared):
+        raise ValueError('shared verifier descriptor changed')
     verify_policy_transition(bootstrap, shared, elevated_desktop_sid=shared.get('approval_client_sid', ''))
     root = Path(root)
     if root != Path(shared['state_root']).parent or assembled['descriptor'] != make_coordinator_descriptor(shared):

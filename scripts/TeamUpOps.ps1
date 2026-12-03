@@ -893,8 +893,9 @@ function Assert-ProductionDeploymentIdentity {
     }
 
     $scmUnits = @(
-        @{ Name='TeamUpCoordinator'; Package='package'; Worker='coordinator'; Account='teamup_coord' },
-        @{ Name='TeamUpSigner'; Package='signer-package'; Worker='signer'; Account='teamup_signer' }
+        @{ Name='TeamUpCoordinator'; Package='package'; Worker='coordinator'; Account='teamup_coord'; Optional=$false },
+        @{ Name='TeamUpSigner'; Package='signer-package'; Worker='signer'; Account='teamup_signer'; Optional=$false },
+        @{ Name='TeamUpVerifier'; Package='verifier-package'; Worker='verifier'; Account='teamup_verifier'; Optional=$true }
     )
     $existingServices = @()
     foreach ($unit in $scmUnits) {
@@ -930,11 +931,18 @@ function Assert-ProductionDeploymentIdentity {
         }
     }
 
-    $localAccounts = @()
-    foreach ($spec in @(
+    $acctSpecs = @(
         @{ Name='teamup_coord'; ExpectedSid=[string]$d.service_sid },
         @{ Name='teamup_signer'; ExpectedSid=[string]$d.acceptor_client_sid }
-    )) {
+    )
+    if ($d.PSObject.Properties['verifier_client_sid'] -and [string]$d.verifier_client_sid) {
+        if ([string]$d.verifier_client_sid -notmatch '^S-1-5-21(?:-[0-9]+){4}$') {
+            throw 'Protected deployment verifier_client_sid metadata failed validation.'
+        }
+        $acctSpecs += @{ Name='teamup_verifier'; ExpectedSid=[string]$d.verifier_client_sid }
+    }
+    $localAccounts = @()
+    foreach ($spec in $acctSpecs) {
         $acct = Get-LocalUser -Name $spec.Name -ErrorAction SilentlyContinue
         if ($acct) {
             if ($acct.Sid.Value -cne $spec.ExpectedSid) {
@@ -1109,7 +1117,7 @@ function Invoke-TeamUpRetire {
         $id.TaskFolder.DeleteTask('TeamUpApproval', 0)
     }
     $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
-    foreach ($svcName in @('TeamUpSigner', 'TeamUpCoordinator')) {
+    foreach ($svcName in @('TeamUpVerifier', 'TeamUpSigner', 'TeamUpCoordinator')) {
         $svcCheck = Get-Service -Name $svcName -ErrorAction SilentlyContinue
         if ($svcCheck) {
             try {
@@ -1221,9 +1229,22 @@ function Write-TeamUpUpgradeJournal {
         [bool]$RollbackAvailable = $false,
         [string]$LastError = ''
     )
-    $dir = Join-Path ([IO.Path]::GetTempPath()) 'teamup-workbench'
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Assert-SafeProgramData
+    $dir = Join-Path $ProgramData 'TeamUpR9SixUpgrade'
+    Assert-NoReparseAncestors -Path $dir -Label 'TeamUpR9SixUpgrade'
+    if (-not (Test-Path -LiteralPath $dir)) {
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+        foreach ($sid in @('S-1-5-32-544', 'S-1-5-18')) {
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                [Security.Principal.SecurityIdentifier]::new($sid), 'FullControl',
+                'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        }
+        [void][IO.Directory]::CreateDirectory($dir, $acl)
+    }
     $path = Join-Path $dir 'teamup-upgrade-journal.json'
+    Assert-NoReparseAncestors -Path $path -Label 'teamup-upgrade-journal.json'
     $doc = @{
         schema            = 'teamup.upgrade_status.v1'
         state             = $State
@@ -1234,14 +1255,18 @@ function Write-TeamUpUpgradeJournal {
         lastError         = $LastError
         updatedAt         = [DateTime]::UtcNow.ToString('o')
     } | ConvertTo-Json -Depth 4
-    [IO.File]::WriteAllText($path, ($doc + "`n"), [Text.Encoding]::UTF8)
+    $tmp = Join-Path $dir ('.upg-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    [IO.File]::WriteAllText($tmp, ($doc + "`n"), [Text.Encoding]::UTF8)
+    Move-Item -LiteralPath $tmp -Destination $path -Force
 }
 
 function Invoke-TeamUpHeal {
     param([string]$DeploymentRoot)
     if (-not $DeploymentRoot) { throw 'Heal requires an active TeamUpR9SixProd-* deployment.' }
     if (-not (Test-IsAdministrator)) { throw 'Heal requires Administrator (High IL) privilege.' }
-    Assert-SafeProgramData -Path $DeploymentRoot
+    Assert-SafeProgramData
+    Assert-NoReparseAncestors -Path $DeploymentRoot -Label $DeploymentRoot
+    $null = Assert-ProductionDeploymentIdentity -DeploymentRoot $DeploymentRoot
     $card = Get-TeamUpStatusCard -DeploymentRoot $DeploymentRoot
     $restarted = [System.Collections.Generic.List[string]]::new()
     $scExe = Join-Path $env:SystemRoot 'System32\sc.exe'
@@ -1254,7 +1279,7 @@ function Invoke-TeamUpHeal {
             $restarted.Add($svcName)
         }
     }
-    if (-not $card.board.running -or -not $card.desktopRunner.running) {
+    if ($card.board.status -ne 'running' -or $card.desktopRunner.status -ne 'running') {
         Write-Warning 'Services repaired cleanly. Run TeamUpServiceControl.ps1 -Action Start from ordinary desktop PowerShell to launch Medium IL board/runner.'
     }
     Write-Output ('Healed deployment ' + $DeploymentRoot + '; restarted services: ' + (($restarted -join ',') -replace '^$', 'none'))
@@ -1282,15 +1307,15 @@ function Invoke-TeamUpUpgrade {
     if (-not (Test-IsAdministrator)) {
         throw 'Upgrade requires Administrator (High IL) privilege.'
     }
-    Write-TeamUpUpgradeJournal -State 'in_progress' -Phase 'retire_active' -ActiveTag $activeTag -TargetTag $targetTag -RollbackAvailable $true
+    Write-TeamUpUpgradeJournal -State 'in_progress' -Phase 'retire_active' -ActiveTag $activeTag -TargetTag $targetTag -RollbackAvailable $false
     try {
         Invoke-TeamUpRetire -DeploymentRoot $ActiveRoot
-        Write-TeamUpUpgradeJournal -State 'in_progress' -Phase 'install_candidate' -ActiveTag $activeTag -TargetTag $targetTag -RollbackAvailable $true
+        Write-TeamUpUpgradeJournal -State 'in_progress' -Phase 'install_candidate' -ActiveTag $activeTag -TargetTag $targetTag -RollbackAvailable $false
         Invoke-TeamUpInstall -RequestedTag $targetTag -BundlePath $BundlePath `
             -ExpectedManifestSha256 $ExpectedManifestSha256 -ExpectedLauncherSha256 $ExpectedLauncherSha256 -ExcludeTags @($activeTag)
         Write-TeamUpUpgradeJournal -State 'completed' -Phase 'health_gate' -ActiveTag $activeTag -TargetTag $targetTag -RollbackAvailable $true
     } catch {
-        Write-TeamUpUpgradeJournal -State 'rolled_back' -Phase 'rollback_restore' -ActiveTag $activeTag -TargetTag $targetTag -RollbackAvailable $true -LastError $_.Exception.Message
+        Write-TeamUpUpgradeJournal -State 'failed' -Phase 'rollback_required' -ActiveTag $activeTag -TargetTag $targetTag -RollbackAvailable $false -LastError $_.Exception.Message
         throw
     }
 }

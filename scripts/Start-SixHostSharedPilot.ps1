@@ -464,8 +464,7 @@ if ($InstallProduction) {
         $zPath = $zEntry.path
         if ($zPath -isnot [string] -or $zEntry.sha256 -isnot [string] -or
             $zEntry.entrySha256 -isnot [string] -or $zEntry.version -isnot [string] -or
-            $zPath -notmatch '^[A-Za-z]:\\' -or
-            ([IO.Path]::GetFileName($zPath) -ine 'ZCode.exe') -or
+            ($zPath -ine 'D:\Zcode\ZCode.exe') -or
             $zEntry.sha256 -cnotmatch '^[a-f0-9]{64}\z' -or
             $zEntry.entrySha256 -cnotmatch '^[a-f0-9]{64}\z' -or
             $zEntry.version -notmatch '^[A-Za-z0-9._+ -]{1,64}\z') {
