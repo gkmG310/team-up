@@ -100,19 +100,21 @@ def verifier(root: Path, stop, ready) -> int:
     pipe_name = str(desc["pipeName"])
     coord_sid = str(desc["coordinatorSid"])
     worker_id = f"TeamUpVerifier-{desc.get('deploymentId', '')}"
+    def rpc(payload):
+        return call_admin_pipe(
+            pipe_name, payload, timeout_sec=10.0, expected_server_sid=coord_sid,
+            expected_server_mode="token_user", require_server_identity=True,
+        )
+
     try:
         with verifier_worker_lock(desc_dir, str(desc["verifierSid"])):
             probe_runtime(Path(sys.executable).resolve(strict=True), Path(os.environ["SystemRoot"]))
+            if rpc({"op": "verify_status"}).get("ok") is not True:
+                return ServiceExit.WORKER_IDENTITY_REJECTED
             ready()
             while not stop.is_set():
                 try:
-                    result = verifier_runner.run_once(
-                        lambda payload: call_admin_pipe(
-                            pipe_name, payload, timeout_sec=10.0, expected_server_sid=coord_sid,
-                            expected_server_mode="token_user", require_server_identity=True,
-                        ),
-                        worker_id=worker_id, cancelled=stop.is_set,
-                    )
+                    result = verifier_runner.run_once(rpc, worker_id=worker_id, cancelled=stop.is_set)
                     if result is None:
                         stop.wait(0.5)
                 except (OSError, ValueError):

@@ -442,6 +442,18 @@ def query_history_with_conn(
         filter_session=None if high_detail else desktop_session,
     )
 
+    if high_detail and _has_table(conn, "pending_admin_requests"):
+        expired = conn.execute(
+            "SELECT request_id,kind,desktop_session,created_at,expires_at FROM pending_admin_requests "
+            "WHERE state='pending' AND expires_at<=?", (now,),
+        )
+        for request_id, kind, session, created_at, expires_at in expired:
+            items.setdefault((kind, request_id), _format_row(
+                kind=kind, request_id=request_id, title=_KIND_LABELS.get(kind, kind),
+                summary="超过确认期限", outcome="expired", project_id="", desktop_session=session,
+                roles=[], meta={"request_id": request_id}, created_at=float(created_at),
+                decided_at=None, sort_ts=float(expires_at), high_detail=True,
+            ))
     ordered = [item for item in items.values() if _outcome_matches(item["outcome"], filt)]
     ordered.sort(key=lambda it: (-float(it["sort_ts"]), it["kind"], it["request_id"]))
     truncated = len(ordered) > bounded_limit

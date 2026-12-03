@@ -494,6 +494,18 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
     if type(shared_ledger_test) is not bool or (
             shared_ledger_test and (not high_desktop or not acceptor_client_sid or not approval_client_sid)):
         return None, "同账本试点需要独立签发主体和当前桌面审批"
+    verifier_client_sid = raw.get("verifier_client_sid", "")
+    if "verifier_client_sid" in raw and (
+        not production_mode
+        or not shared_ledger_test
+        or not isinstance(verifier_client_sid, str)
+        or not re.fullmatch(r"S-1-5-21(?:-[0-9]+){4}", verifier_client_sid)
+        or verifier_client_sid in {
+            service_sid, acceptor_client_sid, approval_client_sid,
+            limited_dsh_sid, *mcp_client_sids, *(sid.strip() for sid in admin_sids),
+        }
+    ):
+        return None, "verifier_client_sid 必须是专用生产 Windows 用户 SID"
     shared_targets_sha256 = raw.get("shared_targets_sha256", "")
     if (shared_ledger_test or shared_targets_sha256) and (not isinstance(shared_targets_sha256, str)
             or not re.fullmatch(r"[0-9a-f]{64}", shared_targets_sha256)):
@@ -655,6 +667,7 @@ def load_deployment_config(path: Path | None) -> tuple[dict[str, Any] | None, st
         "allowed_admin_sids": [s.strip() for s in admin_sids],
         "allowed_mcp_client_sids": mcp_client_sids,
         "acceptor_client_sid": acceptor_client_sid,
+        **({"verifier_client_sid": verifier_client_sid} if verifier_client_sid else {}),
         "approval_client_sid": approval_client_sid,
         "approval_desktop_mode": approval_desktop_mode,
         "dsh_medium_client_sid": limited_dsh_sid,

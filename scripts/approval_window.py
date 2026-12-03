@@ -1014,6 +1014,8 @@ def run_window(
     active_switch_request: dict | None = None
     challenge_text = ""
     challenge_expires = 0.0
+    active_challenges: list[dict] = []
+    rendered_challenges = ()
     history_items: list[dict] = []
     history_filter = "all"
     selected_history: dict | None = None
@@ -1092,6 +1094,8 @@ def run_window(
 
     # Pending view widgets
     pending_frame = tk.Frame(content_area, bg=bg_page)
+    challenge_row = tk.Frame(pending_frame, bg=bg_page)
+    challenge_row.pack(fill=tk.X)
     pager_row = tk.Frame(pending_frame, bg=bg_page)
     pager_lbl = tk.Label(pager_row, text="", bg=bg_page, fg=fg_muted, font=font_small)
     pager_lbl.pack(side=tk.LEFT)
@@ -1384,8 +1388,31 @@ def run_window(
                 footer.pack_forget()
                 footer_sep.pack_forget()
 
+    def _copy_challenge(token: str, expires: float) -> None:
+        if expires <= time.time():
+            _set_feedback("挑战码已过期")
+            return
+        app.clipboard_clear()
+        app.clipboard_append(token)
+        _set_feedback("已复制挑战码")
+
+    def _render_challenges() -> None:
+        nonlocal rendered_challenges
+        keys = tuple((item["role"], item["challenge"], item["expiresAt"]) for item in active_challenges)
+        if keys == rendered_challenges:
+            return
+        rendered_challenges = keys
+        for child in challenge_row.winfo_children():
+            child.destroy()
+        for role, token, expires in keys:
+            label = tk.Label(challenge_row, text=f"复制 {role} 换绑码", bg=bg_soft,
+                             fg=fg_accent, font=font_small, padx=8, pady=4, cursor="hand2")
+            label.bind("<Button-1>", lambda _e, t=token, exp=expires: _copy_challenge(t, exp))
+            label.pack(side=tk.LEFT, padx=(0, 6), pady=(0, 6))
+
     def _render_pending() -> None:
         nonlocal pending_index, displayed_key, details_open, details_scrolled_bottom, last_rendered_key, last_rendered_details
+        _render_challenges()
         items = _unified_pending_items()
         challenge_active = len(items) == 0 and bool(challenge_text and challenge_expires > time.time())
 
@@ -1641,7 +1668,7 @@ def run_window(
         _render_history()
 
     def refresh(*, hide_delay_ms: int = 400):
-        nonlocal active_switch_request
+        nonlocal active_switch_request, challenge_text, challenge_expires
         if provider_switch_store is not None:
             try:
                 pending_sw = provider_switch_store.list_items(status="pending_approval")
@@ -1655,10 +1682,21 @@ def run_window(
                 active_switch_request = verified_sw
             except Exception:
                 active_switch_request = None
+        active_challenges.clear()
+        challenge_text, challenge_expires = "", 0.0
         try:
             result = call("approval_pending")
             if isinstance(result, dict) and result.get("ok"):
                 cards[:] = validated_pending_cards(result)
+                for item in result.get("rebindChallenges", []):
+                    if (isinstance(item, dict) and item.get("role") in ("antigravity", "kimicode", "kimiwork")
+                            and re.fullmatch("[a-f0-9]{64}", str(item.get("challenge") or ""))
+                            and type(item.get("expiresAt")) in (int, float)
+                            and time.time() < item["expiresAt"] <= time.time() + 900):
+                        active_challenges.append(item)
+                if active_challenges:
+                    challenge_text = active_challenges[0]["challenge"]
+                    challenge_expires = active_challenges[0]["expiresAt"]
             else:
                 cards.clear()
         except (OSError, ValueError, TypeError, KeyError, OverflowError):

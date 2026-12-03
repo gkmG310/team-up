@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 from trisession import ops_engine
@@ -21,6 +23,37 @@ TEAMUP_SERVICE_CONTROL_PS1 = REPO_ROOT / "scripts" / "TeamUpServiceControl.ps1"
 
 
 class OpsEngineTests(unittest.TestCase):
+    def test_production_retirement_preserves_the_approved_queue_and_active_task(self):
+        from scripts import six_host_shared_pilot as pilot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp).resolve()
+            real = state / "real"
+            real.mkdir()
+            policy = {
+                "state_root": str(state), "service_sid": "fixture",
+                "deployment_id": "DEP-SIX-PROD-00000000", "ledger_instance_id": "LEDGER-SIX-PROD-00000000",
+            }
+            with closing(sqlite3.connect(real / "hub.sqlite3")) as db:
+                db.executescript(
+                    "CREATE TABLE ledger_meta(id INTEGER,deployment_id,ledger_instance_id);"
+                    "CREATE TABLE tasks(status); CREATE TABLE shared_task_drafts(state);"
+                )
+                db.execute("INSERT INTO ledger_meta VALUES (1,?,?)",
+                           (policy["deployment_id"], policy["ledger_instance_id"]))
+                db.commit()
+                with patch("trisession.admin_auth.verify_protected_path", return_value=True):
+                    pilot._verify_no_queued_retirement(policy)
+                    db.execute("INSERT INTO shared_task_drafts VALUES ('queued')")
+                    db.commit()
+                    with self.assertRaisesRegex(PermissionError, "retirement_approved_queue_retained"):
+                        pilot._verify_no_queued_retirement(policy)
+                    db.execute("UPDATE shared_task_drafts SET state='committed'")
+                    db.execute("INSERT INTO tasks VALUES ('collecting')")
+                    db.commit()
+                    with self.assertRaisesRegex(PermissionError, "retirement_active_task"):
+                        pilot._verify_no_queued_retirement(policy)
+
     def test_ps51_desktop_process_match_accepts_trailing_whitespace(self):
         shell = shutil.which("powershell.exe")
         self.assertIsNotNone(shell, "Windows PowerShell 5.1 is required")

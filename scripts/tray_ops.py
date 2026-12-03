@@ -74,6 +74,9 @@ def _run_installed_service_control(action: str, pin: str) -> dict[str, Any]:
     $services = @(Get-Service -Name TeamUpCoordinator,TeamUpSigner)
     $verifier = Get-Service -Name TeamUpVerifier -ErrorAction SilentlyContinue
     if ($verifier) {{ $services += $verifier }}
+    elseif (Test-Path -LiteralPath (Join-Path '{root_arg}' 'public\verifier-required')) {{
+        throw 'Required verifier service is missing.'
+    }}
     if ($services.Count -lt 2 -or @($services | Where-Object {{ $_.Status -ne '{target_state}' }}).Count -ne 0) {{
         throw 'Service state readback mismatch.'
     }}

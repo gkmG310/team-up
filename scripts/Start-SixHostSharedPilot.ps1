@@ -725,6 +725,9 @@ try {
         New-TeamUpWindowsService 'TeamUpCoordinator' $package 'coordinator' $serviceAccount
         New-TeamUpWindowsService 'TeamUpSigner' $signerPackage 'signer' $signerAccount
         New-TeamUpWindowsService 'TeamUpVerifier' $verifierPackage 'verifier' $verifierAccount
+        $verifierMarker = Join-Path $public 'verifier-required'
+        [IO.File]::WriteAllText($verifierMarker, 'TeamUpVerifier', [Text.Encoding]::ASCII)
+        Set-TrustedOwner $verifierMarker
         $null = Invoke-TeamUpSc @('start','TeamUpCoordinator')
         Wait-TeamUpWindowsService 'TeamUpCoordinator' 'Running'
         Wait-Pipe $true

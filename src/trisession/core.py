@@ -3240,19 +3240,14 @@ class Service:
         if not isinstance(project_id, str) or not project_store._PROJECT_ID_RE.fullmatch(project_id):
             raise denied("bad_task_draft", "无效项目标识")
 
-        live_role, live_gen = self._read_live_control_state()
-        binding_gen = str((self.binding(live_role) or {}).get("generation") or "0")
         target: dict[str, Any] = {}
         if kind == "switch_lead":
             if set(req) - {"op", "target_role", "idempotency_key", "project_id"}:
                 raise denied("approval_bad_request", "主控切换请求字段无效")
             new_role = str(req.get("target_role") or "").strip().lower()
-            if new_role not in self.ALLOWED_CONTROLLERS or new_role == live_role:
-                raise denied("bad_role", "目标主控端无效或未发生变化")
-            prob_code, prob_msg = self._controller_binding_problem(new_role)
-            if prob_code:
-                raise DomainError(prob_code, prob_msg, exit_code=EXIT_BLOCKED)
-            target = {"expected_role": live_role, "target_role": new_role}
+            if new_role not in self.ALLOWED_CONTROLLERS:
+                raise denied("bad_role", "目标主控端无效")
+            target = {"target_role": new_role}
         elif kind == "policy":
             if set(req) - {"op", "policy", "requested_by", "reason", "idempotency_key", "project_id"}:
                 raise denied("approval_bad_request", "审批策略请求字段无效")
@@ -3278,33 +3273,54 @@ class Service:
                 raise denied("rebind_bad_request", "手动端换绑无需传入会话标识")
             target = {"role": r_role, **({"target_id": target_id} if target_id else {})}
 
-        payload_sha = digest({"kind": kind, "project_id": project_id, "target": target})
-        req_id = "adminreq-" + secrets.token_hex(16)
-        now = time.time()
-        expires_at = now + 600.0
-        target_digest = digest({
-            "deployment": deployment["deployment_id"],
-            "ledger": deployment["ledger_instance_id"],
-            "desktop": session,
-            "kind": kind,
-            "generation": live_gen,
-            "binding": binding_gen,
-            "target": target,
-            "expiresAt": expires_at,
-        })
         with self.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             approval_history.ensure_tables(conn)
             existing = conn.execute(
-                "SELECT request_id, payload_sha256, state, desktop_session FROM pending_admin_requests WHERE idempotency_key=?",
-                (idem,),
+                "SELECT * FROM pending_admin_requests WHERE idempotency_key=?", (idem,),
             ).fetchone()
             if existing:
-                if existing[1] != payload_sha or int(existing[3]) != session:
+                existing_target = json.loads(existing["target_json"])
+                existing_target.pop("expected_role", None)
+                existing_target.pop("target_generation", None)
+                if (existing["kind"] != kind or existing["project_id"] != project_id
+                        or existing["deployment_id"] != deployment["deployment_id"]
+                        or existing["ledger_id"] != deployment["ledger_instance_id"]
+                        or int(existing["desktop_session"]) != session
+                        or existing_target != target):
                     conn.execute("ROLLBACK")
                     raise DomainError("idempotency_conflict", "相同幂等键提交了不同请求内容", exit_code=EXIT_BLOCKED)
                 conn.execute("COMMIT")
-                return {"ok": True, "requestId": existing[0], "state": existing[2], "replayed": True}
+                state = existing["state"]
+                if state == "pending" and float(existing["expires_at"]) <= time.time():
+                    state = "expired"
+                return {"ok": True, "requestId": existing["request_id"], "state": state, "replayed": True}
+            live_role, live_gen = self._read_live_control_state()
+            binding_gen = str((self.binding(live_role) or {}).get("generation") or "0")
+            if kind == "switch_lead":
+                if target["target_role"] == live_role:
+                    raise denied("bad_role", "目标主控端未发生变化")
+                prob_code, prob_msg = self._controller_binding_problem(target["target_role"], conn)
+                if prob_code:
+                    raise DomainError(prob_code, prob_msg, exit_code=EXIT_BLOCKED)
+                target["expected_role"] = live_role
+            target_role = target.get("target_role") if kind == "switch_lead" else target.get("role")
+            if target_role:
+                target["target_generation"] = str((self.binding(target_role) or {}).get("generation") or "0")
+            payload_sha = digest({"kind": kind, "project_id": project_id, "target": target})
+            req_id = "adminreq-" + secrets.token_hex(16)
+            now = time.time()
+            expires_at = now + 600.0
+            target_digest = digest({
+                "deployment": deployment["deployment_id"],
+                "ledger": deployment["ledger_instance_id"],
+                "desktop": session,
+                "kind": kind,
+                "generation": live_gen,
+                "binding": binding_gen,
+                "target": target,
+                "expiresAt": expires_at,
+            })
             conn.execute(
                 "INSERT INTO pending_admin_requests("
                 "request_id, idempotency_key, payload_sha256, kind, project_id, desktop_session, "
@@ -3417,11 +3433,19 @@ class Service:
                 conn.execute("COMMIT")
                 return {"ok": True, "requestId": request_id, "state": "committed", "approvalPolicy": target["policy"]}
 
+            if kind in ("switch_lead", "rebind_session"):
+                role_to_check = target.get("target_role") or target.get("role")
+                bound = conn.execute("SELECT generation FROM bindings WHERE role=?", (role_to_check,)).fetchone()
+                if str(bound[0] or "0" if bound else "0") != target.get("target_generation"):
+                    raise DomainError("stale", "原审批绑定的目标会话代次已变更", exit_code=EXIT_BLOCKED)
             if kind == "switch_lead":
                 got = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
                 live_role = str(got[0]).strip().lower() if got else self.control_role
                 live_gen = int(got[1]) if got else int(self._bound_control_gen)
-                if live_role != target["expected_role"] or live_gen != int(row["control_generation"]):
+                live_binding = conn.execute("SELECT generation FROM bindings WHERE role=?", (live_role,)).fetchone()
+                live_binding_gen = str(live_binding[0] or "0" if live_binding else "0")
+                if (live_role != target["expected_role"] or live_gen != int(row["control_generation"])
+                        or live_binding_gen != row["binding_generation"]):
                     conn.execute(
                         "UPDATE pending_admin_requests SET state='stale', decided_at=? WHERE request_id=? AND state='pending'",
                         (now, request_id),
@@ -3634,6 +3658,9 @@ class Service:
                                     result['requests'].extend(shared_task_start.pending(conn, desktop_session))
                                     result['requests'].extend(shared_rebind.pending(conn, desktop_session))
                                     result['requests'].extend(self._pending_admin_requests(conn, desktop_session))
+                                    result['rebindChallenges'] = shared_rebind.active_admin_challenges(
+                                        conn, deployment, desktop_session,
+                                    )
                                     controller = conn.execute("SELECT control_role,generation FROM control_state WHERE id=1").fetchone()
                                     if controller:
                                         result['controller'] = {'role': controller[0], 'generation': controller[1]}

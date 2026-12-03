@@ -745,6 +745,16 @@ function Get-TeamUpStatusCard {
             $svcStates['TeamUpVerifier'] = 'Missing'
         }
     }
+    $verifierMarker = if ($DeploymentRoot) { Join-Path $DeploymentRoot 'public\verifier-required' } else { '' }
+    if ($verifierMarker -and (Test-Path -LiteralPath $verifierMarker)) {
+        try {
+            Assert-TrustedProtectedPath -Path $verifierMarker
+            if ([IO.File]::ReadAllText($verifierMarker) -cne 'TeamUpVerifier') { throw 'Invalid verifier marker' }
+        } catch {
+            $svcStates['TeamUpVerifier'] = 'Unverified'
+        }
+        if ($svcStates['TeamUpVerifier'] -ne 'Running') { $allRunning = $false }
+    }
     if ($DeploymentRoot -and $null -eq $ServiceStatesOverride) {
         $expectedUnits = @(
             @{ Name='TeamUpCoordinator'; Package='package'; Worker='coordinator'; Account='teamup_coord' },
@@ -1056,6 +1066,28 @@ function Stop-VerifiedDeploymentProcesses {
         if ($s) { [void]$sidAllow.Add($s) }
     }
 
+    if (-not ('TeamUpRetireProcess' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class TeamUpRetireProcess {
+    [DllImport("kernel32", SetLastError=true)]
+    private static extern bool TerminateProcess(IntPtr process, uint status);
+    [DllImport("kernel32", SetLastError=true)]
+    private static extern uint WaitForSingleObject(IntPtr process, uint milliseconds);
+    public static void Stop(IntPtr process) {
+        if (WaitForSingleObject(process, 0) == 0) return;
+        if (!TerminateProcess(process, 1)) {
+            int error = Marshal.GetLastWin32Error();
+            if (WaitForSingleObject(process, 0) != 0) throw new Win32Exception(error);
+        }
+        if (WaitForSingleObject(process, 5000) != 0)
+            throw new InvalidOperationException("Deployment process exit is unconfirmed.");
+    }
+}
+'@
+    }
     $holders = @(Get-TeamUpLockHolders -DeploymentRoot $Identity.RootFull | Where-Object { $AllowedPhases -contains $_.Phase })
     if ($holders.Count -eq 0) { return }
     $cimByPid = @{}
@@ -1078,16 +1110,14 @@ function Stop-VerifiedDeploymentProcesses {
         $proc = Get-Process -Id $holder.ProcessId -ErrorAction SilentlyContinue
         if ($null -eq $proc) { continue }
         try {
+            $openedHandle = $proc.Handle
             if ($proc.Path -ine $exe -or
                 $proc.SessionId -ne [int]$cim.SessionId -or
                 [Math]::Abs(($proc.StartTime - $cim.CreationDate).TotalMilliseconds) -gt 1) {
                 throw ('Live process identity drift detected for PID ' + $holder.ProcessId)
             }
             if ($SystemExcludedNames -contains ($proc.ProcessName + '.exe').ToLowerInvariant()) { continue }
-            Stop-Process -Id $proc.Id -ErrorAction Stop
-            if (-not $proc.WaitForExit(5000)) {
-                throw ('Deployment process did not exit cleanly for PID ' + $proc.Id)
-            }
+            [TeamUpRetireProcess]::Stop($openedHandle)
         } catch {
             if (-not $IgnoreMissing) { throw }
             Write-Warning ('Process cleanup warning: ' + $_.Exception.Message)
@@ -1107,6 +1137,18 @@ function Invoke-TeamUpRetire {
     $publicDir = $id.PublicDir
     $privateDir = $id.PrivateDir
     $d = $id.Deployment
+    function Assert-RetirementQueueClear {
+        $queueRaw = (& $id.PythonExe -I -S -B $id.PilotHelper retire-check --config-dir $privateDir | Out-String)
+        if ($LASTEXITCODE -ne 0) { throw 'Retirement blocked by active work, approved queued drafts, or unverified ledger.' }
+        $queue = $queueRaw | ConvertFrom-Json
+        if ($queue.ok -ne $true -or $queue.state.retirementQueueClear -ne $true) {
+            throw 'The protected ledger did not confirm the retirement queue is clear.'
+        }
+    }
+    if ($CloseoutHelperSha256) {
+        $null = Read-VerifiedFileBytes -Path $id.PilotHelper -ExpectedSha256 $CloseoutHelperSha256 -Label 'six_host_shared_pilot.py'
+    }
+    Assert-RetirementQueueClear
 
     $dshConfigPath = Join-Path $publicDir 'dsh-shared-config.json'
     if (Test-Path -LiteralPath $dshConfigPath -PathType Leaf) {
@@ -1182,6 +1224,7 @@ function Invoke-TeamUpRetire {
         throw 'Coordinator named pipe remains active after closeout-seal.'
     }
 
+    Assert-RetirementQueueClear
     # Phase 5: unregister task, delete verified SCM services, delete accounts strictly by SID, and archive root
     if ($id.ApprovalTask) {
         $id.TaskFolder.DeleteTask('TeamUpApproval', 0)

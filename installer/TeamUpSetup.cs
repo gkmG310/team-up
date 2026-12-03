@@ -125,7 +125,12 @@ try {
             }
 
             action = action ?? "Status";
-            bool installInputs = action == "Install" || action == "Upgrade";
+            if (action == "Upgrade")
+            {
+                Console.Error.WriteLine("upgrade_same_ledger_required");
+                return 1;
+            }
+            bool installInputs = action == "Install";
             bool needsAdmin = installInputs || action == "Retire" || action == "Heal";
             CheckTag(parameters, "Tag");
             CheckTag(parameters, "ActiveTag");

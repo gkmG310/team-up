@@ -83,6 +83,14 @@ class SessionRebindTests(TestCase):
         self.assertEqual(readback["challenge"], approved["challenge"])
         self.assertEqual(readback["rebindRequestId"], approved["rebindRequestId"])
         self.assertEqual(self.fixture.decide(card), readback)
+        with patch("trisession.admin_auth.active_console_session_id", return_value=self.high.session_id):
+            reopened = call({"op": "approval_pending"}, self.high)
+            medium = call({"op": "approval_pending"}, self.medium)
+        self.assertEqual(reopened["rebindChallenges"][0]["challenge"], approved["challenge"])
+        self.assertNotIn("rebindChallenges", medium)
+        self.assertTrue(self.capture(self.new, approved["challenge"])["ok"])
+        with patch("trisession.admin_auth.active_console_session_id", return_value=self.high.session_id):
+            self.assertEqual(call({"op": "approval_pending"}, self.high)["rebindChallenges"], [])
         with svc.store.connect() as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM shared_session_rebinds").fetchone()[0], 1)
             self.assertFalse(conn.execute(

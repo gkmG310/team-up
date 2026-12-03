@@ -169,6 +169,30 @@ def admin_issue_status(conn, deployment, admin_id, desktop_session):
     return result
 
 
+def active_admin_challenges(conn, deployment, desktop_session):
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='admin_rebind_links'"
+    ).fetchone() or not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_session_rebinds'"
+    ).fetchone():
+        return []
+    rows = conn.execute(
+        "SELECT a.admin_id FROM admin_rebind_links a "
+        "JOIN pending_admin_requests q ON q.request_id=a.admin_id "
+        "JOIN shared_session_rebinds r ON r.request_id=a.rebind_id "
+        "WHERE r.desktop_session=? AND r.deployment_id=? AND r.ledger_id=? "
+        "AND r.state='challenged' AND r.expires_at>? AND q.state='approved' "
+        "ORDER BY r.expires_at ASC LIMIT 5",
+        (desktop_session, deployment["deployment_id"], deployment["ledger_instance_id"], time.time()),
+    )
+    results = []
+    for row in rows:
+        result = admin_issue_status(conn, deployment, row[0], desktop_session)
+        if result.get("challenge"):
+            results.append(result)
+    return results
+
+
 def _probe_dsh(service, binding, target):
     probe = getattr(service.adapters._get("dsh", "dsh"), "probe_rebind_candidate", None)
     if not probe or probe(binding, target) is not True:

@@ -355,9 +355,11 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
                 if active is not None:
                     conn.execute("COMMIT")
                     response = {"ok": True, "lease": None}
-                    if (json.loads(active[3]).get("namedJob") is True
-                            and time.time() >= _time_epoch(active[2]) + LEASE_SECONDS + STOP_GRACE):
-                        response["expiredLease"] = {"leaseId": active[0], "runId": active[1]}
+                    if time.time() >= _time_epoch(active[2]) + LEASE_SECONDS + STOP_GRACE:
+                        if json.loads(active[3]).get("namedJob") is True:
+                            response["expiredLease"] = {"leaseId": active[0], "runId": active[1]}
+                        else:
+                            response["code"] = "verify_legacy_claim_stop_unverified"
                     return response
                 row = conn.execute(
                     "SELECT lease_id, task_id, role, attempt_no, worktree_root, worktree_sha256, config_sha256, "
@@ -553,6 +555,8 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
 def validate_native_verify_material(material):
     from .verify_hooks import VerifyHookError
 
+    if not material["checks"]:
+        raise VerifyHookError("verify_hook_config_invalid")
     for check in material["checks"]:
         if check["command"][0].casefold() not in {"python", "python.exe", "python3", "python3.exe"}:
             raise VerifyHookError("native_verifier_tool_unavailable")

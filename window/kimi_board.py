@@ -4175,9 +4175,10 @@ def make_handler(
                     "source": "protected_registration" if reg_win is not None else "manual_switch_only",
                 },
                 "policyChange": {
-                    "wiredToCoordinator": False,
+                    "wiredToCoordinator": shared and callable(draft_call),
                     "applied": False,
-                    "source": "local_preview_manual_high_il_only",
+                    "source": ("coordinator_durable_queue" if shared and callable(draft_call)
+                               else ("unavailable" if shared else "local_preview_manual_high_il_only")),
                 },
                 "reviewCommittee": {
                     "wired": True,

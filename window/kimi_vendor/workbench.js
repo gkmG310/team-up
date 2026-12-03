@@ -417,6 +417,25 @@
     }
   }
 
+  const pendingAdminPosts = new Map();
+  function postAdminRequest(url, body) {
+    const signature = url + JSON.stringify(body);
+    let entry = pendingAdminPosts.get(signature);
+    if (!entry) {
+      entry = { key: "admin-" + window.crypto.randomUUID() };
+      pendingAdminPosts.set(signature, entry);
+    }
+    if (!entry.request) {
+      entry.request = apiJson(url, { method: "POST", body, headers: { "Idempotency-Key": entry.key } })
+        .then((result) => {
+          if (result.networkError || result.status >= 500) entry.request = null;
+          else pendingAdminPosts.delete(signature);
+          return result;
+        });
+    }
+    return entry.request;
+  }
+
   function trackUiEvent(category, action, extra = {}) {
     if (typeof fetch !== "function") return;
     const task = typeof findActiveTask === "function" ? findActiveTask() : null;
@@ -2856,22 +2875,40 @@
       if (!nextTier) return;
       const previousTier = approvalTier || confirmedPolicy || "auto";
       approvalTier = nextTier;
-      try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
 
-      const res = await apiJson("/api/policy/request", {
-        method: "POST",
-        body: {
-          target_policy: nextTier,
-          requested_by: "workbench",
-          reason: "用户从工作台切换确认方式",
-        },
+      const res = await postAdminRequest("/api/policy/request", {
+        target_policy: nextTier,
+        requested_by: "workbench",
+        reason: "用户从工作台切换确认方式",
       });
+      if (res.networkError || res.status >= 500) {
+        approvalTier = previousTier;
+        try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
+        status.textContent = "改档结果待核对，可查看确认窗，或重试同一请求";
+        syncPolicyUI();
+        return;
+      }
 
       if (res.ok && res.data) {
         const payload = res.data.request || res.data;
         const applied = payload.applied === true;
         const statusVal = payload.status;
         const label = payload.target_label || tierLabels[nextTier] || nextTier;
+        if (["expired", "rejected", "stale"].includes(payload.state)) {
+          approvalTier = previousTier;
+          setPendingPolicy(null);
+          try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
+          status.textContent = "原改档请求已失效，请重新提交";
+          syncPolicyUI();
+          return;
+        }
+        if (["approved", "committed", "used"].includes(payload.state)) {
+          approvalTier = confirmedPolicy || previousTier;
+          setPendingPolicy(null);
+          status.textContent = "原改档请求已处理，当前挡位以工作台状态为准";
+          syncPolicyUI();
+          return;
+        }
         if (!applied || statusVal === "pending_approval") {
           setPendingPolicy({ policy: payload.target_policy || nextTier, label });
           status.textContent = `已提交改档请求：${label}（待系统确认窗批准生效）`;
@@ -5004,7 +5041,7 @@
       const capLabels = [
         ["readableDiff", "可读 Diff", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.source || "unknown"}`],
         ["approvalFocus", "High IL 审批窗聚焦", (c) => `${c.wired ? "受保护登记" : "仅手动切换"} · ${c.source || "unknown"}`],
-        ["policyChange", "改档通道", (c) => `协调器未直连 · ${c.source || "manual"}`],
+        ["policyChange", "改档通道", (c) => c.wiredToCoordinator ? "协调器入队 · 桌面确认" : "当前未接入协调器"],
         ["reviewCommittee", "审查引擎", (c) => `${c.readOnly ? "只读" : "未知"} · ${c.source || "unknown"}`],
         ["declarativeVerifyHooks", "声明式验证钩子", (c) => `${c.wiredToProduction ? "已接线（仅无头 CLI 轨道 · 原生沿用旧钩子）" : "未接入生产"} · ${c.isolatedFromCoordinator ? "与协调器隔离" : ""}`],
         ["usageTelemetry", "本地断点埋点", (c) => `${c.wired ? "已采集" : "未启用"} · ${c.storage || "local_sqlite"}`],
@@ -5145,12 +5182,17 @@
     if (!opsLeadTargetSelect || !opsAdminFeedback) return;
     const targetRole = String(opsLeadTargetSelect.value || "").trim().toLowerCase();
     opsAdminFeedback.textContent = "正在提交主控切换申请…";
-    const res = await apiJson("/api/lead/controller/request", {
-      method: "POST",
-      body: { target_role: targetRole, project_id: activeProjectId || "proj-default" },
+    const res = await postAdminRequest("/api/lead/controller/request", {
+      target_role: targetRole, project_id: activeProjectId || "proj-default",
     });
+    if (res.networkError || res.status >= 500) {
+      opsAdminFeedback.textContent = "主控切换申请结果待核对，可查看确认窗，或重试同一请求";
+      return;
+    }
     if (res.ok && res.data?.requestId) {
-      opsAdminFeedback.textContent = `已入队切换主控至 ${targetRole}（单号 ${res.data.requestId}），请前往桌面确认窗批准。`;
+      opsAdminFeedback.textContent = res.data.state === "pending"
+        ? `已入队切换主控至 ${targetRole}（单号 ${res.data.requestId}），请前往桌面确认窗批准。`
+        : `原申请 ${res.data.requestId} 已处理，请查看确认窗历史。`;
       return;
     }
     opsAdminFeedback.textContent = `未受理：${res.data?.code || "请核对当前主控绑定与在途任务"}`;
@@ -5163,9 +5205,15 @@
     const body = { role, project_id: activeProjectId || "proj-default" };
     if (targetId) body.target_id = targetId;
     opsAdminFeedback.textContent = "正在提交会话换绑申请…";
-    const res = await apiJson("/api/sessions/rebind/request", { method: "POST", body });
+    const res = await postAdminRequest("/api/sessions/rebind/request", body);
+    if (res.networkError || res.status >= 500) {
+      opsAdminFeedback.textContent = "换绑申请结果待核对，可查看确认窗，或重试同一请求";
+      return;
+    }
     if (res.ok && res.data?.requestId) {
-      opsAdminFeedback.textContent = `已入队更换 ${role} 会话（单号 ${res.data.requestId}），请前往桌面确认窗批准。`;
+      opsAdminFeedback.textContent = res.data.state === "pending"
+        ? `已入队更换 ${role} 会话（单号 ${res.data.requestId}），请前往桌面确认窗批准。`
+        : `原申请 ${res.data.requestId} 已处理，请查看确认窗。`;
       return;
     }
     opsAdminFeedback.textContent = `未受理：${res.data?.code || "请核对目标会话与停写状态"}`;

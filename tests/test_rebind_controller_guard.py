@@ -80,6 +80,15 @@ class RebindAndAdminEnqueueGuardTests(unittest.TestCase):
         self.assertTrue(dec["ok"], dec)
         self.assertEqual(dec["control_role"], "antigravity")
         self.assertEqual(svc._read_live_control_state(), ("antigravity", 2))
+        replay = call(
+            {"op": "enqueue_controller_switch", "target_role": "antigravity",
+             "idempotency_key": "idem-ctrl-001", "project_id": "proj-a"},
+            fixture.medium,
+        )
+        self.assertTrue(replay["ok"], replay)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["requestId"], req1["requestId"])
+        self.assertEqual(replay["state"], "approved")
 
         with patch("trisession.admin_auth.active_console_session_id", return_value=5):
             hist = call({"op": "approval_history", "limit": 20, "outcome": "approved"}, fixture.high)
@@ -87,6 +96,22 @@ class RebindAndAdminEnqueueGuardTests(unittest.TestCase):
         matched = [it for it in hist["items"] if it["request_id"] == req1["requestId"]]
         self.assertEqual(len(matched), 1)
         self.assertEqual(matched[0]["outcome"], "used")
+
+    def test_expired_admin_request_is_replayable_and_visible_only_to_high(self):
+        fixture, svc = self._setup()
+        call = svc.handle_coordinator_pipe_request
+        message = {"op": "enqueue_policy_request", "policy": "strict", "idempotency_key": "idem-expired"}
+        first = call(message, fixture.medium)
+        self.assertTrue(first["ok"], first)
+        with svc.store.connect() as conn:
+            conn.execute("UPDATE pending_admin_requests SET expires_at=1 WHERE request_id=?", (first["requestId"],))
+        replay = call(message, fixture.medium)
+        self.assertEqual((replay["requestId"], replay["state"]), (first["requestId"], "expired"))
+        with patch("trisession.admin_auth.active_console_session_id", return_value=5):
+            high = call({"op": "approval_history", "outcome": "expired"}, fixture.high)
+            medium = call({"op": "approval_history_summary", "outcome": "expired"}, fixture.medium)
+        self.assertEqual([it["request_id"] for it in high["items"]], [first["requestId"]])
+        self.assertEqual(medium["items"], [])
 
     def test_stale_controller_generation_blocks_queued_switch(self):
         fixture, svc = self._setup()

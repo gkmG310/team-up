@@ -13,7 +13,7 @@ if ((Split-Path -Parent $full) -cne $common -or
 $units = @(
     @{ Name='TeamUpCoordinator'; Package='package'; Worker='coordinator'; Account='teamup_coord'; Optional=$false },
     @{ Name='TeamUpSigner'; Package='signer-package'; Worker='signer'; Account='teamup_signer'; Optional=$false },
-    @{ Name='TeamUpVerifier'; Package='verifier-package'; Worker='verifier'; Account='teamup_verifier'; Optional=$true }
+    @{ Name='TeamUpVerifier'; Package='verifier-package'; Worker='verifier'; Account='teamup_verifier'; Optional=$false }
 )
 $activeUnits = @()
 foreach ($unit in $units) {

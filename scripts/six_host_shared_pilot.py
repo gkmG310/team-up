@@ -380,6 +380,7 @@ def make_bootstrap_policy(shared: dict, *, elevated_desktop_sid: str) -> dict:
     bootstrap["shared_ledger_test"] = False
     bootstrap.pop("production_task_preauth", None)
     bootstrap.pop("dsh_session_sha256", None)
+    bootstrap.pop("verifier_client_sid", None)
     bootstrap["allowed_admin_sids"] = [elevated_desktop_sid]
     bootstrap["allowed_mcp_client_sids"] = []
     for field in ("approval_client_sid", "dsh_medium_client_sid", "dsh_windows_session_id",
@@ -1850,6 +1851,25 @@ def enroll_bootstrap_root(shared: dict, bootstrap: dict, *, elevated_desktop_sid
     return {"ok": True, "generation": 1}
 
 
+def _verify_no_queued_retirement(shared: dict) -> None:
+    from trisession.admin_auth import verify_protected_path
+
+    ledger = Path(shared["state_root"]) / "real" / "hub.sqlite3"
+    if not verify_protected_path(ledger, service_sid=shared["service_sid"], private=True, exact_trust=True):
+        raise PermissionError("retirement ledger is unverified")
+    with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        metadata = db.execute("SELECT deployment_id,ledger_instance_id FROM ledger_meta WHERE id=1").fetchone()
+        if metadata != (shared["deployment_id"], shared["ledger_instance_id"]):
+            raise PermissionError("retirement ledger identity changed")
+        if db.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled') LIMIT 1").fetchone():
+            raise PermissionError("retirement_active_task")
+        if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_task_drafts'").fetchone()
+                and db.execute("SELECT 1 FROM shared_task_drafts WHERE state='queued' LIMIT 1").fetchone()):
+            raise PermissionError("retirement_approved_queue_retained")
+
+
 def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
     """Revoke new writes after the caller has stopped the coordinator and its pipe.
 
@@ -1887,7 +1907,8 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
                 rows = [dict(row) for row in db.execute(
                     "SELECT task_id,role,attempt_no,state,write_state,target_workspace,target_workspace_real,"
                     "target_workspace_dev,target_workspace_ino FROM attempts WHERE role IN "
-                    "('dsh','opencode','kimiwork','kimicode','antigravity')")]
+                    "('dsh','opencode','kimiwork','kimicode','antigravity','zcode','codex') "
+                    "AND COALESCE(worktree_json,'') NOT IN ('','{}')")]
         except (OSError, ValueError, sqlite3.Error) as exc:
             ledger_error = type(exc).__name__
     parent_ok = attempts.exists() and verify_protected_path(attempts, service_sid=shared["service_sid"], private=False)
@@ -2024,7 +2045,7 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.pop("TRISESSION_ALLOW_REAL_DELIVERY", None)
     parser = argparse.ArgumentParser(description="Isolated six-host bootstrap coordinator")
     parser.add_argument("action", choices=("bootstrap", "shared", "stage-transition", "switch-transition", "recover-transition",
-                                           "enroll-bootstrap", "pilot-step", "closeout-seal", "preflight-targets",
+                                           "enroll-bootstrap", "pilot-step", "closeout-seal", "retire-check", "preflight-targets",
                                            "publish-deployment", "seed-base", "publish-tls", "verify-openssl"))
     parser.add_argument("--config-dir", required=True, type=Path)
     parser.add_argument("--step-json", default="")
@@ -2088,7 +2109,7 @@ def main(argv: list[str] | None = None) -> int:
     root = config_dir.parent
     profile = _SHARED_ROOT_RE.fullmatch(root.name)
     if args.action in ('stage-transition', 'switch-transition', 'recover-transition', 'enroll-bootstrap',
-                       'pilot-step', 'closeout-seal'):
+                       'pilot-step', 'closeout-seal', 'retire-check'):
         if (not config_dir.is_absolute() or config_dir.name != 'private'
                 or root.parent.resolve() != _PROGRAM_DATA.resolve()
                 or not profile
@@ -2123,6 +2144,9 @@ def main(argv: list[str] | None = None) -> int:
                                               config_dir=config_dir)
         elif args.action == 'enroll-bootstrap':
             result = enroll_bootstrap_root(shared, bootstrap, elevated_desktop_sid=caller.user_sid)
+        elif args.action == 'retire-check':
+            _verify_no_queued_retirement(shared)
+            result = {'retirementQueueClear': True}
         elif args.action == 'pilot-step':
             from trisession.admin_auth import call_admin_pipe
             request = step_request()

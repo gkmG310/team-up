@@ -107,7 +107,7 @@ class ProductionSessionTests(unittest.TestCase):
                 location, "3a801cb0", service_sid=account(1001), signer_sid=account(1002),
                 desktop_sid=account(500), desktop_session=42, codex_key="01" * 64,
                 codex_session_digest="02" * 32, opencode_session_digest="03" * 32,
-                targets_sha256="04" * 32, pilot_base="5" * 40,
+                targets_sha256="04" * 32, pilot_base="5" * 40, verifier_sid=account(1003),
                 manual_hosts={host: {"public_key_hex": (f"{i:02x}") * 64, "session_sha256": (f"{i:02x}") * 32}
                               for i, host in enumerate(("kimiwork", "kimicode", "antigravity"), 6)},
             )
@@ -121,6 +121,10 @@ class ProductionSessionTests(unittest.TestCase):
             self.assertIsNone(parsed["dsh_windows_session_id"])
             self.assertTrue(parsed["production_mode"])
             self.assertTrue(parsed["production_task_preauth"])
+            self.assertEqual(parsed["verifier_client_sid"], account(1003))
+            for sid in (account(500), account(1001), account(1002), "S-1-5-18", ""):
+                path.write_text(json.dumps({**config, "verifier_client_sid": sid}), encoding="utf-8")
+                self.assertIsNone(load_deployment_config(path)[0])
             for change in ({"dsh_windows_session_id": 42}, {"production_mode": False},
                            {"ledger_instance_id": "LEDGER-SIX-TEST-3a801cb0"},
                            {"state_root": str(location / "six-test-3a801cb0")}):
@@ -129,6 +133,9 @@ class ProductionSessionTests(unittest.TestCase):
             bootstrap = make_bootstrap_policy({**config, "production_task_preauth": True},
                                               elevated_desktop_sid=account(500))
             self.assertNotIn("production_task_preauth", bootstrap)
+            self.assertNotIn("verifier_client_sid", bootstrap)
+            path.write_text(json.dumps(bootstrap), encoding="utf-8")
+            self.assertTrue(load_deployment_config(path)[0])
             self.assertEqual(bootstrap["ledger_instance_id"], config["ledger_instance_id"])
             private = location / "private"
             private.mkdir(parents=True)
