@@ -19,6 +19,26 @@ from trisession.core import DomainError, Service
 
 
 class ProductionSessionTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(ctypes, "WINFUNCTYPE"), "requires Windows SCM")
+    def test_verifier_entrypoint_reaches_scm_from_console(self):
+        from scripts import shared_service
+
+        with patch("sys.argv", ["shared_service.py", "verifier", "--root", str(Path.cwd())]), \
+             patch.object(shared_service, "run_service", wraps=shared_service.run_service) as dispatch:
+            with self.assertRaises(OSError) as error:
+                shared_service.main()
+        self.assertEqual(dispatch.call_args.args[0], "TeamUpVerifier")
+        # ERROR_FAILED_SERVICE_CONTROLLER_CONNECT proves Windows received the dispatch table.
+        self.assertEqual(error.exception.winerror, 1063)
+
+    def test_scm_rejects_unknown_name_before_dispatch(self):
+        from trisession.windows_service import run_service
+
+        with patch("trisession.admin_auth._ADVAPI32") as api:
+            with self.assertRaisesRegex(ValueError, "registered Team up Windows service"):
+                run_service("TeamUpVerifierUnexpected", Mock())
+            api.StartServiceCtrlDispatcherW.assert_not_called()
+
     @unittest.skipUnless(hasattr(ctypes, "WINFUNCTYPE"), "requires Windows ctypes callbacks")
     def test_scm_reports_start_pending_before_preflight_and_stops_cleanly_on_rejection(self):
         from scripts import shared_service

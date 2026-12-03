@@ -19,7 +19,7 @@ def run_service(name: str, worker: Callable[[Event, Callable[[], None]], int]) -
     """Run only inside SCM. Readiness is reported by the actual worker."""
     from .admin_auth import _ADVAPI32
 
-    if _ADVAPI32 is None or name not in ("TeamUpCoordinator", "TeamUpSigner"):
+    if _ADVAPI32 is None or name not in ("TeamUpCoordinator", "TeamUpSigner", "TeamUpVerifier"):
         raise ValueError("a registered Team up Windows service is required")
     dword = wintypes.DWORD
     handler_type = ctypes.WINFUNCTYPE(dword, dword, dword, ctypes.c_void_p, ctypes.c_void_p)
