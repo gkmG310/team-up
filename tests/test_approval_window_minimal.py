@@ -30,6 +30,7 @@ class ApprovalWindowMinimalTests(unittest.TestCase):
             self.assertTrue(approval_window.details_required_for_card(card))
             self.assertFalse(approval_window.approval_details_viewed(card, 1.0, details_open=False))
             self.assertFalse(approval_window.approval_details_viewed(card, 0.7, details_open=True))
+            self.assertFalse(approval_window.approval_details_viewed(card, 0.9999, details_open=True))
             self.assertTrue(approval_window.approval_details_viewed(card, 1.0, details_open=True))
 
         admin_switch = {"tool": "switch_lead", "adminRequest": {"kind": "switch_lead"}}
@@ -130,3 +131,17 @@ class ApprovalWindowMinimalTests(unittest.TestCase):
         self.assertIn("footer.pack(side=tk.BOTTOM, fill=tk.X, before=content_area)", run_section)
         self.assertIn("right_middle_geometry", run_section)
         self.assertIn("details_open = details_required_for_card(item)", run_section)
+
+    def test_long_task_title_and_scope_remain_complete_in_required_details(self):
+        title = "验收" * 70 + "标题结尾"
+        scope = "长范围说明\n" * 190 + "范围结尾"
+        card = dict(
+            requestId="start-1", host="codex", tool="propose_task", taskId="draft-1",
+            attempt=0, expiresAt=time.time() + 30, argsSha="a" * 64,
+            draft={"title": title, "scope": scope, "plan": []},
+        )
+        vm = approval_window._card_kind_and_copy(card, {})
+        self.assertEqual(dict(vm["details"])["完整任务标题"], title)
+        self.assertEqual(dict(vm["details"])["完整任务范围"], scope)
+        self.assertEqual(len(approval_window._approval_preview(vm["summary"], 72)), 72)
+        self.assertNotIn("\n", approval_window._approval_preview(vm["summary"], 72))

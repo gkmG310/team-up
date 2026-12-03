@@ -547,8 +547,10 @@ def right_middle_geometry(
     *,
     margin_x: int = 28,
     margin_y: int = 36,
+    origin_x: int = 0,
+    origin_y: int = 0,
 ) -> str:
-    """Return a clamped right-middle window geometry string clear of the taskbar."""
+    """Position a window relative to the primary desktop work area."""
     sw = max(1, int(screen_w))
     sh = max(1, int(screen_h))
     mx = max(0, int(margin_x))
@@ -559,7 +561,22 @@ def right_middle_geometry(
     y = max(my, (sh - h) // 2)
     if y + h > sh - my:
         y = max(0, sh - h - my)
-    return f"{w}x{h}+{x}+{y}"
+    return f"{w}x{h}+{origin_x + x}+{origin_y + y}"
+
+
+def _primary_work_area(screen_width: int, screen_height: int) -> tuple[int, int, int, int]:
+    if os.name == "nt":
+        try:
+            work = wintypes.RECT()
+            get_work_area = ctypes.WinDLL("user32", use_last_error=True).SystemParametersInfoW
+            get_work_area.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+            get_work_area.restype = wintypes.BOOL
+            if (get_work_area(0x0030, 0, ctypes.byref(work), 0)  # SPI_GETWORKAREA
+                    and 0 <= work.left < work.right and 0 <= work.top < work.bottom):
+                return work.left, work.top, work.right - work.left, work.bottom - work.top
+        except (OSError, AttributeError, ctypes.ArgumentError):
+            pass
+    return 0, 0, screen_width, screen_height
 
 
 class IdlePresentationController:
@@ -710,7 +727,7 @@ def approval_details_viewed(card, visible_end: float, *, details_open: bool = Tr
     """Require full evidence details to be expanded AND scrolled to bottom for Gate 1/4/rebind."""
     if not details_required_for_card(card):
         return True
-    return bool(details_open and visible_end >= 0.999)
+    return bool(details_open and visible_end == 1.0)
 
 
 def validated_pending_cards(result, *, now=None):
@@ -815,6 +832,11 @@ def _gesture_lock_token(item: dict | None, decision: str) -> tuple[str, str, str
     return (kind, req_id, digest_val, decision)
 
 
+def _approval_preview(value: str, limit: int) -> str:
+    compact = " ".join(value.split())
+    return compact if len(compact) <= limit else compact[:limit - 1] + "…"
+
+
 def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
     """Project raw card dicts into structured plain-Chinese view model plus technical details."""
     ui_kind = str(card.get("_ui_kind") or "")
@@ -916,6 +938,10 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
         lead = str(draft.get("leadRole") or "codex")
         policy = card.get("approvalPolicy", "default")
         roles = [{"name": f"{lead} 主控", "is_lead": True}]
+        details.extend([
+            ("完整任务标题", str(draft.get("title") or "")),
+            ("完整任务范围", str(draft.get("scope") or "")),
+        ])
         for step in draft.get("plan", []):
             p = str(step.get("participant") or "")
             if p and p != lead:
@@ -985,7 +1011,7 @@ def run_window(
     home_dir: Path | None = None,
 ) -> int:
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import font, ttk
 
     enable_win32_dpi_v2()
 
@@ -1019,18 +1045,20 @@ def run_window(
         return max(1, int(round(v * dpi_scale)))
 
     compact_w, compact_h = _px(460), _px(600)
-    app.minsize(_px(380), _px(460))
+
+    def _place_window() -> None:
+        left, top, width, height = _primary_work_area(app.winfo_screenwidth(), app.winfo_screenheight())
+        margin_x, margin_y = min(_px(28), width // 16), min(_px(36), height // 12)
+        client_w = min(compact_w, max(1, width - 2 * margin_x))
+        client_h = min(compact_h, max(1, height - 2 * margin_y))
+        app.minsize(min(_px(380), client_w), min(_px(460), client_h))
+        app.geometry(right_middle_geometry(
+            width, height, client_w, client_h,
+            margin_x=margin_x, margin_y=margin_y, origin_x=left, origin_y=top,
+        ))
+
     app.resizable(True, True)
-    app.geometry(
-        right_middle_geometry(
-            app.winfo_screenwidth(),
-            app.winfo_screenheight(),
-            compact_w,
-            compact_h,
-            margin_x=_px(28),
-            margin_y=_px(48),
-        )
-    )
+    _place_window()
 
     style = ttk.Style()
     if "clam" in style.theme_names():
@@ -1046,7 +1074,6 @@ def run_window(
     cards: list[dict] = []
     pending_index = 0
     details_open = False
-    details_scrolled_bottom = False
     active_policy_request = normalize_policy_request(pending_policy_request)
     active_switch_request: dict | None = None
     challenge_text = ""
@@ -1070,7 +1097,7 @@ def run_window(
     shell.pack(expand=True, fill=tk.BOTH)
 
     # Top minimalist header: Brand + [待确认 | 历史] segmented pill + 收起
-    header = tk.Frame(shell, bg=bg_page, padx=_px(16), pady=_px(10))
+    header = tk.Frame(shell, bg=bg_page, padx=_px(16), pady=_px(6))
     header.pack(fill=tk.X)
     tk.Frame(shell, bg=border_subtle, height=1).pack(fill=tk.X)
 
@@ -1098,12 +1125,12 @@ def run_window(
         shell, textvariable=feedback_var, bg=bg_page, fg=fg_accent, font=font_small, anchor="w", padx=_px(16)
     )
 
-    content_area = tk.Frame(shell, bg=bg_page, padx=_px(16), pady=_px(12))
+    content_area = tk.Frame(shell, bg=bg_page, padx=_px(16), pady=_px(7))
     content_area.pack(expand=True, fill=tk.BOTH)
 
     # Bottom sticky action bar (always packed with side=BOTTOM before content_area so it stays visible)
     footer_sep = tk.Frame(shell, bg=border_subtle, height=1)
-    footer = tk.Frame(shell, bg=bg_card, padx=_px(16), pady=_px(10))
+    footer = tk.Frame(shell, bg=bg_card, padx=_px(16), pady=_px(6))
     reject_btn = tk.Label(
         footer,
         text="拒绝",
@@ -1111,7 +1138,7 @@ def run_window(
         fg=fg_secondary,
         font=font_title,
         padx=_px(18),
-        pady=_px(9),
+        pady=_px(6),
         cursor="hand2",
         takefocus=False,
     )
@@ -1122,7 +1149,7 @@ def run_window(
         fg="#FFFFFF",
         font=font_title,
         padx=_px(24),
-        pady=_px(9),
+        pady=_px(6),
         cursor="hand2",
         takefocus=False,
     )
@@ -1142,7 +1169,7 @@ def run_window(
     prev_card_btn.pack(side=tk.RIGHT)
 
     card_box = tk.Frame(
-        pending_frame, bg=bg_card, highlightthickness=1, highlightbackground=border_subtle, padx=_px(16), pady=_px(12)
+        pending_frame, bg=bg_card, highlightthickness=1, highlightbackground=border_subtle, padx=_px(16), pady=_px(7)
     )
     card_top = tk.Frame(card_box, bg=bg_card)
     card_top.pack(fill=tk.X)
@@ -1152,7 +1179,7 @@ def run_window(
     card_time.pack(side=tk.RIGHT)
 
     card_title = tk.Label(card_box, text="", bg=bg_card, fg=fg_primary, font=font_h1, justify=tk.LEFT, anchor="w", wraplength=_px(396))
-    card_title.pack(fill=tk.X, pady=(_px(8), _px(4)))
+    card_title.pack(fill=tk.X, pady=(_px(6), _px(2)))
     card_summary = tk.Label(card_box, text="", bg=bg_card, fg=fg_secondary, font=font_body, justify=tk.LEFT, anchor="w", wraplength=_px(396))
     card_summary.pack(fill=tk.X, pady=(0, _px(6)))
 
@@ -1179,7 +1206,7 @@ def run_window(
     details_hint_lbl = tk.Label(details_toggle_row, text="", bg=bg_card, fg="#B45309", font=font_small)
     details_hint_lbl.pack(side=tk.RIGHT)
 
-    details_wrap = tk.Frame(card_box, bg=bg_soft, highlightthickness=1, highlightbackground=border_subtle, padx=_px(8), pady=_px(6))
+    details_wrap = tk.Frame(card_box, bg=bg_soft, highlightthickness=1, highlightbackground=border_subtle, padx=_px(8), pady=_px(3))
     body = tk.Text(
         details_wrap,
         height=10,
@@ -1193,22 +1220,20 @@ def run_window(
         font=font_mono,
     )
     body.tag_configure("key", foreground=fg_muted, font=font_small)
+    line_height = max(font.Font(root=app, font=f).metrics("linespace") for f in (font_mono, font_small))
     scroll = ttk.Scrollbar(details_wrap, orient=tk.VERTICAL)
     body.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
 
     def _on_body_scroll(*args):
         scroll.set(*args)
-        nonlocal details_scrolled_bottom
         try:
             lo, hi = float(args[0]), float(args[1])
-            if lo <= 0.001 and hi >= 0.999:
+            if lo == 0.0 and hi == 1.0:
                 if scroll.winfo_manager():
                     scroll.pack_forget()
             elif not scroll.winfo_manager():
                 scroll.pack(side=tk.RIGHT, fill=tk.Y, before=body)
-            if details_open and hi >= 0.999:
-                details_scrolled_bottom = True
-                _sync_approve_visual()
+            _sync_approve_visual()
         except (ValueError, TypeError, IndexError):
             pass
 
@@ -1336,16 +1361,7 @@ def run_window(
             clear_prog_timer = None
         expecting_programmatic_show = True
         if auto_hide_when_idle:
-            app.geometry(
-                right_middle_geometry(
-                    app.winfo_screenwidth(),
-                    app.winfo_screenheight(),
-                    compact_w,
-                    compact_h,
-                    margin_x=_px(28),
-                    margin_y=_px(48),
-                )
-            )
+            _place_window()
         bring_window_to_front(app)
         clear_prog_timer = app.after(200, _clear_programmatic_flag)
 
@@ -1397,6 +1413,13 @@ def run_window(
                 nonlocal hide_timer
                 hide_timer = app.after(max(1, int(delay_ms)), _perform_idle_hide)
 
+    def _details_visible_end() -> float:
+        if (not details_open or not body.winfo_viewable()
+                or body.winfo_height() < line_height + 2 * body.winfo_pixels(body.cget("pady"))
+                or body.winfo_width() <= 2 * body.winfo_pixels(body.cget("padx"))):
+            return 0.0
+        return body.yview()[1]
+
     def _sync_approve_visual() -> None:
         item = _active_item()
         if item is None:
@@ -1404,11 +1427,10 @@ def run_window(
         req_details = details_required_for_card(item)
         viewed = approval_details_viewed(
             item,
-            body.yview()[1] if details_open else 0.0,
+            _details_visible_end(),
             details_open=details_open,
         )
-        unlocked = (not req_details) or (viewed and details_scrolled_bottom) or (not req_details)
-        if req_details and not unlocked:
+        if req_details and not viewed:
             approve_btn.configure(bg="#93C5FD", cursor="arrow")
             details_hint_lbl.configure(text="滑到底部核对后可批准", fg="#B45309")
         else:
@@ -1473,7 +1495,7 @@ def run_window(
             label.pack(side=tk.LEFT, padx=(0, 6), pady=(0, 6))
 
     def _render_pending() -> None:
-        nonlocal pending_index, displayed_key, details_open, details_scrolled_bottom, last_rendered_key, last_rendered_details
+        nonlocal pending_index, displayed_key, details_open, last_rendered_key, last_rendered_details
         _render_challenges()
         items = _unified_pending_items()
         challenge_active = len(items) == 0 and bool(challenge_text and challenge_expires > time.time())
@@ -1518,16 +1540,15 @@ def run_window(
         if new_key != displayed_key:
             _cancel_gestures()
             details_open = details_required_for_card(item)
-            details_scrolled_bottom = False
         displayed_key = new_key
 
+        card_box.pack(fill=tk.BOTH, expand=True)
         if len(items) > 1:
             pager_lbl.configure(text=f"第 {pending_index + 1} / {len(items)} 条待确认")
             pager_row.pack(fill=tk.X, pady=(0, _px(8)), before=card_box)
         else:
             pager_row.pack_forget()
 
-        card_box.pack(fill=tk.BOTH, expand=True)
         vm = _card_kind_and_copy(item, policies)
         badge_colors = {
             "accept": ("#DCFCE7", fg_success),
@@ -1538,9 +1559,13 @@ def run_window(
         b_bg, b_fg = badge_colors.get(vm["kind"], ("#DBEAFE", fg_accent))
         card_badge.configure(text=vm["badge"], bg=b_bg, fg=b_fg)
         card_time.configure(text=datetime.fromtimestamp(item["expiresAt"]).strftime("%H:%M") if "expiresAt" in item else "")
-        raw_title = str(vm["title"] or "")
-        card_title.configure(text=raw_title[:67] + "…" if len(raw_title) > 68 else raw_title)
-        card_summary.configure(text=vm["summary"])
+        title = str(vm["title"] or "")
+        summary = str(vm["summary"] or "")
+        if item.get("draft"):
+            title = _approval_preview(title, 24)
+            summary = _approval_preview(summary, 26)
+        card_title.configure(text=title)
+        card_summary.configure(text=summary)
 
         for w in roles_row.winfo_children():
             w.destroy()
@@ -1565,6 +1590,7 @@ def run_window(
                 body.insert(tk.END, f"{k_d}  ", "key")
                 body.insert(tk.END, f"{v_d}")
             body.configure(state=tk.DISABLED)
+            body.yview_moveto(0)
             last_rendered_key = new_key
             last_rendered_details = list(vm["details"])
         details_toggle_btn.configure(text="收起核对细节 ▴" if details_open else "查看核对细节 ▾")
@@ -1643,10 +1669,8 @@ def run_window(
         _render_chrome()
 
     def _toggle_details(_e=None):
-        nonlocal details_open, details_scrolled_bottom
+        nonlocal details_open
         details_open = not details_open
-        if not details_open:
-            details_scrolled_bottom = False
         _render_pending()
 
     details_toggle_btn.bind("<Button-1>", _toggle_details)
@@ -1772,10 +1796,10 @@ def run_window(
         if decision == "approve":
             viewed = approval_details_viewed(
                 item,
-                body.yview()[1] if details_open else 0.0,
+                _details_visible_end(),
                 details_open=details_open,
             )
-            if not viewed or (details_required_for_card(item) and not details_scrolled_bottom):
+            if not viewed:
                 _set_feedback("请先展开并滚动查看核对细节后再批准")
                 return
         if ui_kind == "policy":
