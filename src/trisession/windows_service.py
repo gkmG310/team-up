@@ -13,6 +13,8 @@ class ServiceExit(IntEnum):
     WORKER_PATH_REJECTED = 52
     INSTALL_CONFIGURATION_REJECTED = 53
     DRIVER_ACCESS_DENIED = 54
+    VERIFIER_RUNTIME_UNAVAILABLE = 55
+    VERIFIER_COORDINATOR_UNAVAILABLE = 56
 
 
 def run_service(name: str, worker: Callable[[Event, Callable[[], None]], int]) -> int:

@@ -108,8 +108,19 @@ def verifier(root: Path, stop, ready) -> int:
 
     try:
         with verifier_worker_lock(desc_dir, str(desc["verifierSid"])):
-            probe_runtime(Path(sys.executable).resolve(strict=True), Path(os.environ["SystemRoot"]))
-            if rpc({"op": "verify_status"}).get("ok") is not True:
+            try:
+                probe_runtime(Path(sys.executable).resolve(strict=True), Path(os.environ["SystemRoot"]))
+            except (OSError, ValueError, KeyError):
+                return ServiceExit.VERIFIER_RUNTIME_UNAVAILABLE
+            try:
+                status = rpc({"op": "verify_status"})
+            except PermissionError:
+                return ServiceExit.WORKER_IDENTITY_REJECTED
+            except (OSError, ValueError, KeyError):
+                return ServiceExit.VERIFIER_COORDINATOR_UNAVAILABLE
+            if not isinstance(status, dict):
+                return ServiceExit.VERIFIER_COORDINATOR_UNAVAILABLE
+            if status.get("ok") is not True:
                 return ServiceExit.WORKER_IDENTITY_REJECTED
             ready()
             while not stop.is_set():

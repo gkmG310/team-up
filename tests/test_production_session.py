@@ -4,6 +4,7 @@ from contextlib import closing, nullcontext
 import ctypes
 from ctypes import wintypes
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -30,6 +31,45 @@ class ProductionSessionTests(unittest.TestCase):
         self.assertEqual(dispatch.call_args.args[0], "TeamUpVerifier")
         # ERROR_FAILED_SERVICE_CONTROLLER_CONNECT proves Windows received the dispatch table.
         self.assertEqual(error.exception.winerror, 1063)
+
+    def test_verifier_start_reports_failed_phase_without_announcing_readiness(self):
+        from types import SimpleNamespace
+
+        from scripts import shared_service, verifier_service
+        from trisession import admin_auth, verifier_sandbox
+
+        descriptor = {"verifierSid": "S-1-5-21-100-100-100-1002",
+                      "pipeName": "test", "coordinatorSid": "S-1-5-21-100-100-100-1003"}
+        cases = (
+            ("descriptor", 52),
+            ("lock", 52),
+            ("runtime", 55),
+            ("pipe", 56),
+            ("malformed", 56),
+            ("denied", 51),
+            ("peer_identity", 51),
+            ("ready", 0),
+        )
+        for failure, expected in cases:
+            with self.subTest(failure=failure):
+                ready = Mock()
+                stop = Mock()
+                stop.is_set.return_value = True
+                reply = None if failure == "malformed" else {"ok": failure != "denied"}
+                pipe_error = {"pipe": OSError, "peer_identity": PermissionError}.get(failure)
+                with patch.dict(os.environ, {"SystemRoot": str(Path.cwd())}), \
+                     patch.object(verifier_service, "_load_verifier_descriptor", return_value=descriptor,
+                                  side_effect=OSError if failure == "descriptor" else None), \
+                     patch.object(verifier_service, "verifier_worker_lock", return_value=nullcontext(),
+                                  side_effect=OSError if failure == "lock" else None), \
+                     patch.object(shared_service, "get_current_windows_token_identity",
+                                  return_value=SimpleNamespace(user_sid=descriptor["verifierSid"])), \
+                     patch.object(verifier_sandbox, "probe_runtime",
+                                  side_effect=OSError if failure == "runtime" else None), \
+                     patch.object(admin_auth, "call_admin_pipe", return_value=reply,
+                                  side_effect=pipe_error):
+                    self.assertEqual(shared_service.verifier(Path.cwd(), stop, ready), expected)
+                self.assertEqual(ready.call_count, int(failure == "ready"))
 
     def test_scm_rejects_unknown_name_before_dispatch(self):
         from trisession.windows_service import run_service
