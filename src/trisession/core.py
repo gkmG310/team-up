@@ -3791,7 +3791,7 @@ class Service:
                 return handle_verifier_rpc(self, req, caller_token)
         if caller_token is not None:
             dep_v = getattr(self, "__dict__", {}).get("_deployment")
-            if not isinstance(dep_v, dict):
+            if not isinstance(dep_v, dict) and getattr(self, "_deployment_config_path", None) is not None:
                 try:
                     dep_v, _ = self._load_deployment()
                 except (DomainError, OSError, ValueError):
@@ -8433,10 +8433,11 @@ class Service:
                 branch_row.update(status='running')
                 def reserve_summary(conn):
                     _assert_dispatch_tx(conn)
-                    shared_pilot_steps.finish(conn, step_id=step_context['step_id'],
-                                              fingerprint=step_context['args_sha256'], state='committed',
-                                              result={'ok': True, 'action': 'dispatch', 'role': role,
-                                                      'taskId': task_id, 'phase': 'coordinator_aggregate'})
+                    if step_context.get('step_id') and step_context.get('args_sha256'):
+                        shared_pilot_steps.finish(conn, step_id=step_context['step_id'],
+                                                  fingerprint=step_context['args_sha256'], state='committed',
+                                                  result={'ok': True, 'action': 'dispatch', 'role': role,
+                                                          'taskId': task_id, 'phase': 'coordinator_aggregate'})
                 self._record("attempt.created", rows={"attempts": attempt_row, "branches": branch_row},
                              task_id=task_id, role=role, actor=actor, check_controller=True, extra_tx=reserve_summary)
                 outcomes.append({'ok': True, 'role': role, 'attempt': attempt_no, 'code': 'coordinator_aggregate'})

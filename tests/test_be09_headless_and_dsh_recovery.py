@@ -857,12 +857,15 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
              patch.object(svc.adapters, "deliver", side_effect=deliver_for_role) as deliver_mock:
             # Dispatch codex controller first, then exercise DSH first delivery
             start.advance(svc, dep)
-            self.assertEqual(deliver_mock.call_count, 1)
+            self.assertEqual(deliver_mock.call_count, 0)
+            codex_att = svc.attempt(task_id, "codex", 1)
+            self.assertEqual(codex_att["detail"], "coordinator_aggregate")
+            self.assertEqual(codex_att["write_state"], "not_delivered")
             # 1) Crash inside atomic first-delivery step commit MUST roll back attempt.delivery + step together
             with patch.object(steps, "finish", side_effect=crash_on_dispatch_step):
                 with self.assertRaises(sqlite3.OperationalError):
                     start.advance(svc, dep)
-            self.assertEqual(deliver_mock.call_count, 2)
+            self.assertEqual(deliver_mock.call_count, 1)
             crashed_attempt = svc.attempt(task_id, "dsh", 1)
             self.assertEqual(crashed_attempt["state"], "delivering")
             self.assertEqual(svc.branch(task_id, "dsh")["status"], "delivering")
@@ -897,7 +900,7 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
             # Restart recovery with original delivery_id + zero extra POST commits both steps and moves past DSH dispatch
             with patch.object(svc.adapters, "verify", return_value={"state": "delivered", "receipt": receipt}) as verify_mock:
                 start.advance(svc, dep)
-            self.assertEqual(deliver_mock.call_count, 2)
+            self.assertEqual(deliver_mock.call_count, 1)
             verify_mock.assert_called_once()
             with svc.store.connect() as conn:
                 self.assertEqual(conn.execute("SELECT state FROM shared_pilot_steps WHERE step_id=?", (disp_step_id,)).fetchone()[0], "committed")
