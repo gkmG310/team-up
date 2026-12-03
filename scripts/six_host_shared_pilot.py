@@ -1907,8 +1907,7 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
                 rows = [dict(row) for row in db.execute(
                     "SELECT task_id,role,attempt_no,state,write_state,target_workspace,target_workspace_real,"
                     "target_workspace_dev,target_workspace_ino FROM attempts WHERE role IN "
-                    "('dsh','opencode','kimiwork','kimicode','antigravity','zcode','codex') "
-                    "AND COALESCE(worktree_json,'') NOT IN ('','{}')")]
+                    "('dsh','opencode','kimiwork','kimicode','antigravity','zcode','codex')")]
         except (OSError, ValueError, sqlite3.Error) as exc:
             ledger_error = type(exc).__name__
     parent_ok = attempts.exists() and verify_protected_path(attempts, service_sid=shared["service_sid"], private=False)
@@ -1916,9 +1915,12 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
     acl = WindowsWorktreeAcl(shared["service_sid"], shared["dsh_medium_client_sid"])
     pending = []
     seen = set()
+    summary_root = Path(shared["state_root"]) / "codex-summary"
     for row in rows:
         value = str(row["target_workspace"] or "")
         path = Path(value)
+        if row["role"] == "codex" and path == summary_root:
+            continue
         entry = {"taskId": row["task_id"], "role": row["role"], "attempt": row["attempt_no"],
                  "state": row["state"], "writeState": row["write_state"], "orphan": False,
                  "workspace": value, "newWritesRevoked": False, "noOpenWriteHandles": False,

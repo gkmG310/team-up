@@ -1081,8 +1081,9 @@ with patch('trisession.lifecycle.transition_lifecycle',side_effect=lock), \
             attempts = root / "attempts"
             (state / "real").mkdir(parents=True)
             attempts.mkdir()
-            for name in "ABCDEF":
+            for name in "ABCDEFG":
                 (attempts / name).mkdir()
+            (state / "codex-summary").mkdir()
             policy = {"deployment_id": "DEP-SIX-TEST-01234567", "ledger_instance_id": "LEDGER-SIX-TEST-01234567",
                       "state_root": str(state), "service_sid": "S-1-5-21-1000-1000-1000-1002",
                       "dsh_medium_client_sid": "S-1-5-21-1000-1000-1000-1001", "service_sid_mode": "token_user",
@@ -1098,6 +1099,11 @@ with patch('trisession.lifecycle.transition_lifecycle',side_effect=lock), \
                                                             ("handed_back", "claimed", "claimed", "claimed", "manual_awaiting_claim")), 1):
                     path = str(attempts / name)
                     db.execute("INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?)", ("T-fixture", role, "1", phase, "writing", path, path, "42", str(i)))
+                worker = str(attempts / "G")
+                summary = str(state / "codex-summary")
+                for task_id, path, inode in (("T-worker", worker, "7"), ("T-summary", summary, "8")):
+                    db.execute("INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?)",
+                               (task_id, "codex", "1", "handed_back", "writing", path, path, "42", inode))
                 db.commit()
             before = hashlib.sha256(ledger.read_bytes()).hexdigest()
             calls = []
@@ -1123,8 +1129,10 @@ with patch('trisession.lifecycle.transition_lifecycle',side_effect=lock), \
                  patch("trisession.worktree_acl.WindowsWorktreeAcl", FakeAcl):
                 result = _seal_shared_worktrees_after_stopped(policy)
                 by_name = {Path(item["workspace"]).name: item for item in result["worktrees"]}
-                self.assertEqual(set(by_name), set("ABCDEF"))
-                self.assertTrue(all(by_name[x]["newWritesRevoked"] for x in "ABCDEF"))
+                self.assertEqual(set(by_name), set("ABCDEFG"))
+                self.assertTrue(all(by_name[x]["newWritesRevoked"] for x in "ABCDEFG"))
+                self.assertEqual(by_name["G"]["role"], "codex")
+                self.assertFalse(by_name["G"]["orphan"])
                 self.assertFalse(by_name["C"]["noOpenWriteHandles"])
                 self.assertTrue(by_name["D"]["noOpenWriteHandles"])
                 self.assertTrue(by_name["F"]["orphan"])
@@ -1137,7 +1145,7 @@ with patch('trisession.lifecycle.transition_lifecycle',side_effect=lock), \
                 with patch("trisession.admin_auth.verify_protected_path", side_effect=lambda path, **kw: path != ledger):
                     result = _seal_shared_worktrees_after_stopped(policy)
                 self.assertEqual(result["ledgerError"], "PermissionError")
-                self.assertEqual(len(result["worktrees"]), 6)
+                self.assertEqual(len(result["worktrees"]), 7)
                 self.assertFalse(result["newWritesRevoked"])
                 self.assertFalse(any(item["newWritesRevoked"] for item in result["worktrees"]))
                 self.assertEqual(calls, [])
