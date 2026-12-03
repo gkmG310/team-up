@@ -912,7 +912,7 @@ class WorkbenchP2ApiTests(unittest.TestCase):
             get_headers = {"Origin": origin}
             post_headers = {"Origin": origin, "Content-Type": "application/json"}
 
-            # Truthful unwired production capability surface
+            # Connected policy queue, feature-specific evidence for other capabilities.
             st, body, _ = self._req(port, "GET", "/api/ops/status", headers=get_headers)
             self.assertEqual(st, 200)
             caps = json.loads(body)["capabilities"]
@@ -920,7 +920,14 @@ class WorkbenchP2ApiTests(unittest.TestCase):
             self.assertEqual(caps["readableDiff"]["source"], "unwired_medium_il_readonly")
             self.assertFalse(caps["approvalFocus"]["wired"])
             self.assertEqual(caps["approvalFocus"]["source"], "manual_switch_only")
-            self.assertFalse(caps["policyChange"]["wiredToCoordinator"])
+            self.assertTrue(caps["policyChange"]["wiredToCoordinator"])
+            self.assertEqual(caps["policyChange"]["source"], "coordinator_durable_queue")
+            with patch.object(state, "snapshot", return_value=(snapshot, True, "01:00:01")):
+                code, body, _ = self._req(port, "GET", "/api/ops/status", headers=get_headers)
+            self.assertEqual(code, 200)
+            stale_policy = json.loads(body)["capabilities"]["policyChange"]
+            self.assertFalse(stale_policy["wiredToCoordinator"])
+            self.assertEqual(stale_policy["source"], "unavailable")
             self.assertEqual(caps["reviewCommittee"]["source"], "snapshot_state_rules")
             self.assertTrue(caps["declarativeVerifyHooks"]["wiredToProduction"])
             self.assertTrue(caps["declarativeVerifyHooks"]["isolatedFromCoordinator"])

@@ -4159,7 +4159,8 @@ def make_handler(
                 payload["target_id"] = data["target_id"]
             self._enqueue_admin_post("enqueue_rebind_request", payload=payload)
 
-        def _runtime_capabilities(self, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+        def _runtime_capabilities(self, snapshot: dict[str, Any] | None, *, online: bool) -> dict[str, Any]:
+            policy_connected = online and shared and callable(draft_call)
             reg_win = self._resolve_registered_window()
             quotas = self._live_quotas(snapshot)
             return {
@@ -4175,9 +4176,9 @@ def make_handler(
                     "source": "protected_registration" if reg_win is not None else "manual_switch_only",
                 },
                 "policyChange": {
-                    "wiredToCoordinator": shared and callable(draft_call),
+                    "wiredToCoordinator": policy_connected,
                     "applied": False,
-                    "source": ("coordinator_durable_queue" if shared and callable(draft_call)
+                    "source": ("coordinator_durable_queue" if policy_connected
                                else ("unavailable" if shared else "local_preview_manual_high_il_only")),
                 },
                 "reviewCommittee": {
@@ -4550,7 +4551,7 @@ def make_handler(
                     if isinstance(provided.get("cli_health"), dict):
                         cli_health = ops_engine.sanitize_cli_health(provided["cli_health"])
             self_check = ops_engine.host_self_check(host_configs)
-            capabilities = self._runtime_capabilities(snapshot)
+            capabilities = self._runtime_capabilities(snapshot, online=online)
             if from_ops_provider:
                 coord_st = service_states.get("TeamUpCoordinator")
                 signer_st = service_states.get("TeamUpSigner")
