@@ -593,6 +593,9 @@ try {
         Add-Traversal (Join-Path $root 'attempts') $verifierSid $desktopTraversal
         Add-Traversal (Join-Path $root 'attempts') 'S-1-15-2-1' $desktopTraversal
     }
+    if ($InstallProduction -and $headlessCli.ContainsKey('zcode')) {
+        New-ProtectedDirectory (Join-Path $root 'zcode-profile') @{$desktopSid='Modify'}
+    }
     New-ProtectedDirectory (Join-Path $root 'package') @{$serviceSid='ReadAndExecute'}
     New-ProtectedDirectory (Join-Path $root 'signer-package') @{$signerSid='ReadAndExecute'}
     New-ProtectedStateRoot (Join-Path $root $stateName) $serviceSid
@@ -684,6 +687,7 @@ try {
     $state = Join-Path $root $stateName
     $proofRoles = @('dsh','opencode','kimiwork','kimicode','antigravity')
     if ($InstallProduction -and $headlessCli.ContainsKey('codex')) { $proofRoles += 'codex' }
+    if ($InstallProduction -and $headlessCli.ContainsKey('zcode')) { $proofRoles += 'zcode' }
     foreach ($role in $proofRoles) {
         $file = [IO.File]::Open((Join-Path $state ('proof-' + $role + '.sqlite3')),
             [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)

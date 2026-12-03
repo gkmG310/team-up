@@ -934,14 +934,14 @@ def assemble_preflight_targets(targets: dict, *, test_root: Path, service_sid: s
             "targets": targets, "plan": make_test_plan()}
 
 
-def seed_shared_ledger(service, shared: dict, targets: dict) -> dict:
+def seed_shared_ledger(service, shared: dict, targets: dict, *, zcode_target: dict | None = None) -> dict:
     """Serialize the whole one-time seed before exposing any shared pipe."""
     with service.store.lock(), service.op_lock:
         if service._shared_setup_active:
             raise RuntimeError("nested shared initialization is forbidden")
         service._shared_setup_active = True
         try:
-            return _seed_shared_ledger_locked(service, shared, targets)
+            return _seed_shared_ledger_locked(service, shared, targets, zcode_target=zcode_target)
         finally:
             service._shared_setup_active = False
 
@@ -1004,7 +1004,7 @@ def _assert_no_orphan_business_state(db: sqlite3.Connection) -> None:
             raise RuntimeError("shared ledger contains unexpected events; preserve state")
 
 
-def _seed_shared_ledger_locked(service, shared: dict, targets: dict) -> dict:
+def _seed_shared_ledger_locked(service, shared: dict, targets: dict, *, zcode_target: dict | None = None) -> dict:
     """Create only unverified bindings and an unconfirmed test plan in a fresh ledger.
 
     The protected service must already be running under its verified identity.
@@ -1016,6 +1016,9 @@ def _seed_shared_ledger_locked(service, shared: dict, targets: dict) -> dict:
     roles = ("codex", "dsh", "kimiwork", "kimicode", "opencode", "antigravity")
     dep = _require_shared_seed_policy(service, shared)
     _validate_shared_targets(shared, targets)
+    if zcode_target:
+        targets = {**targets, "zcode": zcode_target}
+        roles += ("zcode",)
     if service.store.rows("tasks") or service.store.rows("bindings"):
         raise RuntimeError("shared seed requires a fresh ledger; preserve partial state")
     with service.store.connect() as db:
@@ -1068,7 +1071,8 @@ def _seed_or_check_shared_ledger_locked(service, shared: dict, config_dir: Path)
     _require_shared_seed_policy(service, shared)
     targets, status = _preflight_shared_ledger_locked(service, shared, config_dir)
     if status["state"] == "fresh":
-        return seed_shared_ledger(service, shared, targets)
+        zcode_target = targets.pop("zcode", None)
+        return seed_shared_ledger(service, shared, targets, zcode_target=zcode_target)
     return status
 
 
@@ -1112,6 +1116,17 @@ def _read_shared_preflight(shared: dict, config_dir: Path, *, ledger_path: Path 
         return result
     targets = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     _validate_shared_targets(shared, targets)
+    production = shared.get("production_mode") is True
+    if production:
+        from trisession.headless_coordinator import read_registration, zcode_endpoint
+
+        _, _, zcode_pin = read_registration(shared, config_dir)
+        if zcode_pin:
+            endpoint = zcode_endpoint(shared, zcode_pin)
+            targets["zcode"] = {
+                **{key: endpoint[key] for key in ("sessionId", "host", "workspace", "account")},
+                "hostVersion": zcode_pin["version"],
+            }
     ledger = Path(ledger_path) if ledger_path is not None else Path(shared["state_root"]) / "real" / "hub.sqlite3"
     if not verify_protected_path(ledger, service_sid=shared["service_sid"], private=True, exact_trust=True):
         raise PermissionError("shared bootstrap ledger is not protected")
@@ -1128,14 +1143,15 @@ def _read_shared_preflight(shared: dict, config_dir: Path, *, ledger_path: Path 
             _assert_no_orphan_business_state(db)
     if not tasks and not bindings:
         return targets, {"state": "fresh", "liveCallbackVerified": False}
-    expected = {entry["participant"] for entry in make_test_plan()}
-    production = shared.get("production_mode") is True
     if ((not production and len(tasks) != 1) or any(task.get("source") != "real" for task in tasks)
-            or len(bindings) != 6
-            or {row.get("role") for row in bindings} != expected):
+            or len(bindings) != len(targets)
+            or {row.get("role") for row in bindings} != targets.keys()):
         raise RuntimeError("shared ledger initialization is partial; preserve state")
     for task in tasks:
-        Service._require_six_host_plan(Service.normalize_plan(json.loads(task["plan_json"])), allow_subset=production)
+        plan = Service.normalize_plan(json.loads(task["plan_json"]))
+        lead = next((entry["participant"] for entry in plan if entry["write_scope"] == "scope:merge"), "codex")
+        Service._require_six_host_plan(plan, allow_subset=production,
+                                       allow_zcode="zcode" in targets, lead_role=lead)
     for row in bindings:
         role = row["role"]
         target = targets[role]
@@ -1489,7 +1505,7 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
         roots['verifier'] = root / 'verifier-config'
         readers['verifier'] = (verifier_sid, ())
     if 'headless_cli' in request:
-        from trisession.headless_coordinator import HEX, ROLES, SUPPORTED_CLI_ROLES
+        from trisession.headless_coordinator import HEX, ROLES, SUPPORTED_CLI_ROLES, zcode_endpoint
 
         cli = request['headless_cli']
         def _valid_cli_spec(role_name: str, spec: object) -> bool:
@@ -1510,23 +1526,12 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
             ):
                 return False
             if role_name == 'zcode':
-                from trisession.admin_auth import directory_physical_identity
-                cli_path = Path(spec['path'])
-                entry_path = cli_path.parent / 'resources' / 'glm' / 'zcode.cjs'
-                cli_dir = directory_physical_identity(str(cli_path.parent))
-                entry_dir = directory_physical_identity(str(entry_path.parent))
-                if (cli_path.name.casefold() != 'zcode.exe'
-                        or not cli_dir.get('ok') or cli_dir.get('hasReparseAncestor')
-                        or not entry_dir.get('ok') or entry_dir.get('hasReparseAncestor')
-                        or Path(cli_dir['realPath']) != cli_path.parent
-                        or Path(entry_dir['realPath']) != entry_path.parent
-                        or not cli_path.is_file() or cli_path.resolve(strict=True) != cli_path
-                        or not entry_path.is_file() or entry_path.resolve(strict=True) != entry_path):
+                from scripts.headless_desktop import _verify_pinned_cli_binary
+
+                try:
+                    _verify_pinned_cli_binary(role_name, spec, allow_opt_in=True)
+                except (OSError, ValueError):
                     return False
-                with cli_path.open('rb') as exe_f, entry_path.open('rb') as js_f:
-                    if (hashlib.file_digest(exe_f, 'sha256').hexdigest() != spec['sha256']
-                            or hashlib.file_digest(js_f, 'sha256').hexdigest() != spec['entrySha256']):
-                        return False
             if role_name == 'codex':
                 from trisession.admin_auth import directory_physical_identity
                 winapps_root = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'WindowsApps'
@@ -1557,6 +1562,9 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
             private_record['roles'] = [role for role in SUPPORTED_CLI_ROLES if role in cli]
         if 'codex' in cli:
             publication['private']['mcp/codex.json'] = make_codex_worker_endpoint(assembled['shared'], targets['codex'])
+        if 'zcode' in cli:
+            private_record['zcodePin'] = cli['zcode']
+            publication['private']['mcp/zcode.json'] = zcode_endpoint(assembled['shared'], cli['zcode'])
         publication['private']['headless-runner.json'] = private_record
         publication['public']['headless-runner.json'] = {
             'credential': credential, 'cli': cli, 'desktopSid': request['desktop_sid'],

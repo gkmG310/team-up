@@ -115,7 +115,7 @@ def enabled(service, deployment):
 
 def execution_roles(plan, *, include_codex=False, lead_role="codex"):
     participants = {row["participant"] for row in plan if row["write_scope"] != "scope:readonly"}
-    workers = tuple(role for role in ROLES if role != lead_role and role in participants)
+    workers = tuple(role for role in (*ROLES, "zcode") if role != lead_role and role in participants)
     return (*workers, "codex") if include_codex and "codex" in participants else workers
 
 
@@ -257,11 +257,12 @@ def propose(service, deployment, request, session):
     lead = request.get("leadRole", "codex")
     upgraded = bool(set(request) & (DRAFT_OPTIONS - {"baseCommit", "taskKind", "exclusivePaths"}))
     codex_headless = "codex" in getattr(service, "_headless_runner_roles", ())
+    worker_roles = (*ROLES, "zcode") if service._zcode_registered() else ROLES
     min_plan = 1 if lead == "codex" and codex_headless else 2
     if (not required <= set(request) or not set(request) <= required | DRAFT_OPTIONS
             or not isinstance(request["request_id"], str) or not DRAFT_ID.fullmatch(request["request_id"])
             or lead not in LEAD_CONTROLLERS or not isinstance(request["plan"], dict) or lead not in request["plan"]
-            or len(request["plan"]) < min_plan or not request["plan"].keys() <= {"codex", *ROLES}):
+            or len(request["plan"]) < min_plan or not request["plan"].keys() <= {"codex", *worker_roles}):
         raise _denied("bad_task_draft")
     if "projectId" in request and (not isinstance(request["projectId"], str) or not SCOPED_ID.fullmatch(request["projectId"])):
         raise _denied("bad_task_draft")
@@ -311,7 +312,7 @@ def propose(service, deployment, request, session):
     title = _text(request["title"], 160)
     scope = _text(request["scope"], 2400)
     plan_inputs = []
-    for role in ("codex", *ROLES):
+    for role in ("codex", *worker_roles):
         if role not in request["plan"]:
             continue
         item: dict[str, Any] = {
@@ -325,7 +326,8 @@ def propose(service, deployment, request, session):
             item["exclusive_paths"] = clean_ep[role]
         plan_inputs.append(item)
     plan = service.normalize_plan(plan_inputs)
-    service._require_six_host_plan(plan, allow_subset=True, allow_codex_solo=codex_headless, lead_role=lead)
+    service._require_six_host_plan(plan, allow_subset=True, allow_codex_solo=codex_headless, lead_role=lead,
+                                   allow_zcode=service._zcode_registered())
     role, generation = service._read_live_control_state()
     binding = service.binding(lead) or {}
     if role != lead or service._controller_binding_problem(lead)[0]:
@@ -358,6 +360,10 @@ def propose(service, deployment, request, session):
         ensure_tables(conn)
         _require_blueprint_revision(conn, summary, session, request_id)
         card["approvalPolicy"] = approval_policy(conn)
+        if "zcode" in request["plan"]:
+            if card["approvalPolicy"] == "strict" or "zcode" not in clean_ep:
+                raise _denied("bad_task_draft")
+            card["zcodePinDigest"] = digest(service._headless_zcode_pin)
         # The board automatically adds Codex as the summarizer of a multi-role
         # draft. A worker needs its own explicit path there (or a solo plan).
         if codex_headless and card["approvalPolicy"] != "strict" and (len(plan) == 1 or "codex" in clean_ep):
@@ -503,6 +509,7 @@ def _approval_pins(service, deployment, card, sid):
         raise _denied()
 
     draft = card["draft"]
+    _require_zcode_card(service, card)
     plan_digest = service._task_plan_digest({"scope": draft["scope"], "plan_json": canonical(draft["plan"])})
     identities = []
     seen_targets = set()
@@ -725,6 +732,13 @@ def _require_controller_generation(conn, card):
         raise _denied("stale")
 
 
+def _require_zcode_card(service, card):
+    if any(row["participant"] == "zcode" for row in card["draft"]["plan"]):
+        if (not service._zcode_registered() or card.get("approvalPolicy") == "strict"
+                or card.get("zcodePinDigest") != digest(service._headless_zcode_pin)):
+            raise _denied()
+
+
 def _require_approved_plan(conn, service, deployment, task_id):
     task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
     approved = conn.execute(
@@ -751,10 +765,12 @@ def _require_approved_plan(conn, service, deployment, task_id):
     plan = service.normalize_plan(json.loads(task["plan_json"]))
     card = approved_card(conn, task_id)
     _require_controller_generation(conn, card)
+    _require_zcode_card(service, card)
     if approved[1] != card["controlGeneration"]:
         raise _denied("task_preauthorization_required")
     lead = card["draft"].get("leadRole", "codex")
-    service._require_six_host_plan(plan, allow_subset=True, allow_codex_solo=codex_headless, lead_role=lead)
+    service._require_six_host_plan(plan, allow_subset=True, allow_codex_solo=codex_headless, lead_role=lead,
+                                   allow_zcode=service._zcode_registered())
     codex_worker = card.get("codexWorker") is True
     if codex_worker and not codex_headless:
         raise _denied("task_preauthorization_required")
@@ -768,8 +784,7 @@ def _require_approved_plan(conn, service, deployment, task_id):
 def require_policy(conn, service, task_id, role, tool, attempt):
     """Verify authorization against the live approved plan in the caller's transaction."""
     deployment, _ = service._load_deployment()
-    allowed_roles = (*ROLES, "codex") if "codex" in getattr(service, "_headless_runner_roles", ()) else ROLES
-    if (not deployment or not enabled(service, deployment) or role not in allowed_roles
+    if (not deployment or not enabled(service, deployment)
             or tool not in TOOLS or type(attempt) is not int or attempt != 1):
         raise _denied("task_preauthorization_required")
     roles, policy = _require_approved_plan(conn, service, deployment, task_id)

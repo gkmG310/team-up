@@ -64,7 +64,7 @@ from trisession.core import Service
 from trisession.kimi_contract import to_kimi_2_2
 from trisession.shared_task_start import DRAFT_ID
 from trisession.shared_diff import MAX_DIFF_BYTES, validate_diff_rows, validate_unified_diff
-from trisession.snapshot import SHARED_ROLE_NAMES, _public_ref, build_snapshot
+from trisession.snapshot import EXTENDED_SHARED_ROLE_NAMES, SHARED_ROLE_NAMES, _public_ref, build_snapshot
 
 from approval_window import MAX_TASK_DRAFT_BYTES, submit_task_draft
 from board_window import WindowState
@@ -517,7 +517,8 @@ def _host_configs_from_snapshot(
         if isinstance(row, dict) and isinstance(row.get("id"), str):
             by_id[row["id"]] = row
     configs: dict[str, Any] = {}
-    for host in ops_engine.ALL_HOSTS:
+    hosts = (*ops_engine.ALL_HOSTS, "zcode") if "zcode" in by_id else ops_engine.ALL_HOSTS
+    for host in hosts:
         row = by_id.get(host)
         if not row or str(row.get("state") or "") == "unbound":
             if mark_unverified:
@@ -647,25 +648,25 @@ def _sanitize_pending_draft_item(
 
     raw_ps = raw.get("planSummary")
     if isinstance(raw_ps, Mapping):
-        for role_k, desc_v in list(raw_ps.items())[:6]:
+        for role_k, desc_v in list(raw_ps.items())[:len(EXTENDED_SHARED_ROLE_NAMES)]:
             rk = str(role_k or "").strip().lower()
-            if rk in SHARED_ROLE_NAMES:
+            if rk in EXTENDED_SHARED_ROLE_NAMES:
                 plan_summary[rk] = _clean_text_bounded(str(desc_v or ""), max_chars=200)
     elif isinstance(raw_ps, str) and raw_ps.strip():
         plan_summary["_summary"] = _clean_text_bounded(raw_ps, max_chars=200)
 
     raw_plan = raw.get("plan") if isinstance(raw.get("plan"), (Mapping, list)) else draft_inner.get("plan")
     if not plan_summary and isinstance(raw_plan, Mapping):
-        for role_k, desc_v in list(raw_plan.items())[:6]:
+        for role_k, desc_v in list(raw_plan.items())[:len(EXTENDED_SHARED_ROLE_NAMES)]:
             rk = str(role_k or "").strip().lower()
-            if rk in SHARED_ROLE_NAMES:
+            if rk in EXTENDED_SHARED_ROLE_NAMES:
                 plan_summary[rk] = _clean_text_bounded(str(desc_v or ""), max_chars=200)
     elif isinstance(raw_plan, list):
-        for entry in raw_plan[:6]:
+        for entry in raw_plan[:len(EXTENDED_SHARED_ROLE_NAMES)]:
             if not isinstance(entry, Mapping):
                 continue
             rk = str(entry.get("participant") or entry.get("role") or "").strip().lower()
-            if rk not in SHARED_ROLE_NAMES:
+            if rk not in EXTENDED_SHARED_ROLE_NAMES:
                 continue
             if rk not in plan_summary:
                 plan_summary[rk] = _clean_text_bounded(
@@ -684,9 +685,9 @@ def _sanitize_pending_draft_item(
 
     raw_ep_map = raw.get("exclusivePaths") if isinstance(raw.get("exclusivePaths"), Mapping) else draft_inner.get("exclusivePaths")
     if isinstance(raw_ep_map, Mapping):
-        for role_k, paths_v in list(raw_ep_map.items())[:6]:
+        for role_k, paths_v in list(raw_ep_map.items())[:len(EXTENDED_SHARED_ROLE_NAMES)]:
             rk = str(role_k or "").strip().lower()
-            if rk not in SHARED_ROLE_NAMES or not isinstance(paths_v, list):
+            if rk not in EXTENDED_SHARED_ROLE_NAMES or not isinstance(paths_v, list):
                 continue
             safe_paths = [
                 readable_diff.redact_secrets_only(p.strip())
@@ -699,9 +700,9 @@ def _sanitize_pending_draft_item(
     raw_mo = raw.get("modelOverrides") if isinstance(raw.get("modelOverrides"), Mapping) else draft_inner.get("modelOverrides")
     mo_out: dict[str, str] = {}
     if isinstance(raw_mo, Mapping):
-        for role_k, mid_v in list(raw_mo.items())[:6]:
+        for role_k, mid_v in list(raw_mo.items())[:len(EXTENDED_SHARED_ROLE_NAMES)]:
             rk = str(role_k or "").strip().lower()
-            if rk in SHARED_ROLE_NAMES and isinstance(mid_v, str):
+            if rk in EXTENDED_SHARED_ROLE_NAMES and isinstance(mid_v, str):
                 ms = mid_v.strip()
                 if ms and not ms.startswith("-") and _SAFE_MODEL_ID_RE.fullmatch(ms):
                     mo_out[rk] = ms
@@ -3172,6 +3173,7 @@ def make_handler(
                 self._draft_error(400, "invalid_base_commit")
                 return
             base_commit = raw_base.strip() if isinstance(raw_base, str) else ""
+            context = None
             if production_blueprints:
                 try:
                     context = draft_call("blueprint_context")
@@ -3198,6 +3200,7 @@ def make_handler(
                     project_id=project_id,
                     quotas=quotas,
                     models=models_snap,
+                    allow_zcode=bool(context and context.get('zcodeCliEnrolled') is True),
                 )
             except ValueError as exc:
                 self._draft_error(400, str(exc) or "bad_blueprint_request")
@@ -3606,7 +3609,7 @@ def make_handler(
 
         def _normalize_conclusion_item(self, raw: Mapping[str, Any]) -> dict[str, Any] | None:
             role_raw = str(raw.get("role") or raw.get("roleId") or raw.get("senderRole") or "").strip().lower()
-            if role_raw not in SHARED_ROLE_NAMES:
+            if role_raw not in EXTENDED_SHARED_ROLE_NAMES:
                 return None
             receipt_id = _clean_text_bounded(str(raw.get("receiptId") or raw.get("receipt_id") or "").strip(), max_chars=96)
             seq_val = raw.get("seq")
@@ -4904,10 +4907,15 @@ def make_handler(
                 ).strip().lower()
                 if active_lead not in lead_router.CONTROLLERS:
                     active_lead = "codex"
+                roles = SHARED_ROLE_NAMES.keys() - {active_lead}
+                if draft_call is not None and isinstance(snap_val, Mapping) and any(
+                        isinstance(agent, Mapping) and agent.get("id") == "zcode"
+                        for agent in snap_val.get("agents") or []):
+                    roles.add("zcode")
                 if (len(pairs) != len(values)
                         or set(values) not in ({"task_ref", "role"}, {"task_ref", "role", "mode"})
                         or not re.fullmatch(r"TASK-[0-9A-F]{8}", values["task_ref"])
-                        or values["role"] not in SHARED_ROLE_NAMES.keys() - {active_lead}):
+                        or values["role"] not in roles):
                     raise ValueError("invalid diff query")
             except ValueError:
                 self._draft_error(400, "bad_diff_query")

@@ -99,7 +99,7 @@ class ToolServer:
                  proof_db: Path | None = None, expected_conv_digest: str = "",
                  coordinator_pipe: str = "", _coordinator_service: Service | None = None,
                  _caller_token: Any = None, _kimiwork_runtime: Any = None,
-                 _codex_worker_internal: bool = False):
+                 _codex_worker_internal: bool = False, _zcode_worker_internal: bool = False):
         if source not in ("synthetic", "real"):
             raise EndpointError("bad_source", "来源只能是 synthetic/real")
         if mode not in ("synthetic", "native"):
@@ -182,8 +182,11 @@ class ToolServer:
             from .orchestration_primitives import scoped_tools
 
             permitted = scoped_tools(self.endpoint_id, TOOL_NAMES)
-            if (_codex_worker_internal and self.endpoint_id == "codex" and _coordinator_service is not None
-                    and "codex" in getattr(_coordinator_service, "_headless_runner_roles", ())):
+            if _coordinator_service is not None and (
+                    (_codex_worker_internal and self.endpoint_id == "codex"
+                     and "codex" in getattr(_coordinator_service, "_headless_runner_roles", ()))
+                    or (_zcode_worker_internal and self.endpoint_id == "zcode"
+                        and _coordinator_service._zcode_registered())):
                 permitted = ("trisession_claim_task", "trisession_submit_result")
             self.tools = [tool for tool in TOOLS if tool["name"] in permitted]
         self._tool_names = {tool["name"] for tool in self.tools}

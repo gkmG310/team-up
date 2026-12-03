@@ -45,6 +45,9 @@ class SixProductionFlowTests(unittest.TestCase):
         self.run_flow(("dsh",), headless=True, codex_pin=True, exclusive_paths={"dsh": ["artifact.txt"]},
                       closeout=True)
 
+    def test_zcode_from_dual_pin_blueprint_to_verified_git_artifact_and_independent_signature(self):
+        self.run_flow(("zcode",), headless=True, exclusive_paths={"zcode": ["src/worktrees/zcode_slice_1.py"]})
+
     def test_antigravity_summary_and_isolated_codex_writer_to_independent_signature(self):
         self.run_flow(("codex",), headless=True, lead="antigravity", exclusive_paths={"codex": ["artifact.txt"]})
 
@@ -112,9 +115,11 @@ class SixProductionFlowTests(unittest.TestCase):
         summary = parent / "codex-summary"
         summary.mkdir()
         codex_worker = headless and "codex" in executors
-        broker_worktrees = headless and all(role in ("codex", "dsh", "opencode") for role in executors)
+        broker_worktrees = headless and all(role in ("codex", "dsh", "opencode", "zcode") for role in executors)
+        zcode_worker = "zcode" in executors
+        artifact_relpath = exclusive_paths["zcode"][0] if zcode_worker else "artifact.txt"
         roles = tuple(dict.fromkeys(("codex", lead, *executors)))
-        fixture.draft["plan"] = {role: fixture.draft["plan"][role] for role in roles}
+        fixture.draft["plan"] = {role: fixture.draft["plan"].get(role, "Write the isolated artifact") for role in roles}
         if exclusive_paths is not None:
             fixture.draft["exclusivePaths"] = exclusive_paths
         if live is not None:
@@ -143,7 +148,16 @@ class SixProductionFlowTests(unittest.TestCase):
             main, staging, attempts_dir = repo_parent / "main", repo_parent / "staging.git", repo_parent / "attempts"
             git("init", main)
             (main / "source.txt").write_text("base", encoding="utf-8")
-            git("-C", main, "add", "source.txt")
+            if zcode_worker:
+                import sys
+
+                verify_config = {"version": 1, "checks": [{
+                    "name": "artifact-content", "required": True,
+                    "command": [sys.executable, "-c", "from pathlib import Path; "
+                                f"assert Path({artifact_relpath!r}).read_text() == 'zcode isolated CLI edit'"],
+                }]}
+                (main / "teamup-verify.json").write_text(json.dumps(verify_config), encoding="utf-8")
+            git("-C", main, "add", ".")
             git("-C", main, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
                 "commit", "-m", "Fixture baseline")
             git("init", "--bare", staging)
@@ -188,6 +202,48 @@ class SixProductionFlowTests(unittest.TestCase):
             svc._headless_runner_credential_sha = hashlib.sha256(broker_proof.encode()).hexdigest()
             svc._headless_runner_roles = tuple(dict.fromkeys((*executors, "codex"))) if codex_pin else executors
             svc._headless_runner_live = {}
+            if zcode_worker:
+                import shutil
+                from trisession import headless_coordinator
+
+                node = shutil.which("node.exe")
+                if not node:
+                    self.skipTest("the isolated Z-Code CLI fixture requires Node.js")
+                (repo_parent / "zcode-profile").mkdir()
+                zcode_exe = repo_parent / "Zcode" / "ZCode.exe"
+                zcode_entry = zcode_exe.parent / "resources" / "glm" / "zcode.cjs"
+                zcode_entry.parent.mkdir(parents=True)
+                shutil.copyfile(node, zcode_exe)
+                zcode_entry.write_text(
+                    "const fs = require('node:fs'); const path = require('node:path');\n"
+                    "const argv = process.argv.slice(2); const root = argv[argv.indexOf('--cwd') + 1];\n"
+                    "const profile = path.join(path.dirname(path.dirname(root)), 'zcode-profile');\n"
+                    "if (path.resolve(root) !== process.cwd() || process.env.ELECTRON_RUN_AS_NODE !== '1' || "
+                    "process.env.ZCODE_DATA_BASE_DIR !== profile || argv[argv.indexOf('--mode') + 1] !== 'guarded') process.exit(7);\n"
+                    f"const output = path.join(root, {json.dumps(artifact_relpath)});\n"
+                    "fs.mkdirSync(path.dirname(output), {recursive:true});\n"
+                    "fs.writeFileSync(output, 'zcode isolated CLI edit');\n"
+                    "console.log(JSON.stringify({type:'result',projection:{status:'idle'},"
+                    "sessionId:'fixture-zcode-job',response:'Fixture result'}));\n",
+                    encoding="utf-8",
+                )
+                zcode_pin = {"path": str(zcode_exe), "sha256": hashlib.sha256(zcode_exe.read_bytes()).hexdigest(),
+                             "entrySha256": hashlib.sha256(zcode_entry.read_bytes()).hexdigest(), "version": "fixture-1"}
+                dep["dsh_medium_client_sid"] = fixture.sid
+                zcode_endpoint = headless_coordinator.zcode_endpoint(dep, zcode_pin)
+                (config / "mcp" / "zcode.json").write_text(json.dumps(zcode_endpoint), encoding="utf-8")
+                private_runner = {
+                    "credentialSha256": hashlib.sha256(broker_proof.encode()).hexdigest(),
+                    "roles": [*headless_coordinator.ROLES, "zcode"],
+                }
+                registration = config / "headless-runner.json"
+                registration.write_text(json.dumps(private_runner), encoding="utf-8")
+                self.assertEqual(fixture.propose().get("code"), "bad_task_draft")
+                with patch("trisession.admin_auth.verify_protected_path", return_value=True):
+                    with self.assertRaisesRegex(ValueError, "both executable pins"):
+                        headless_coordinator.initialize(svc, dep, config)
+                    registration.write_text(json.dumps({**private_runner, "zcodePin": zcode_pin}), encoding="utf-8")
+                    headless_coordinator.initialize(svc, dep, config)
             for role in set(executors) & manual:
                 runtime = svc._manual_runtimes[role]
                 runtime.endpoint_id = role
@@ -207,13 +263,18 @@ class SixProductionFlowTests(unittest.TestCase):
                 if role == "codex":
                     workspaces[role] = summary
                     continue
-                workspace = workspaces[role] = parent / role
-                workspace.mkdir()
+                endpoint = zcode_endpoint if role == "zcode" else {
+                    "host": role + "-desktop", "sessionId": "fixture-" + role, "account": "fixture",
+                    "workspace": str(parent / role),
+                }
+                workspace = workspaces[role] = Path(endpoint["workspace"])
+                workspace.mkdir(exist_ok=True)
                 db.execute("INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
-                           "transport,verified,verified_at,revoked_at,generation) VALUES (?,?,?,?,'fixture',?,"
+                           "transport,verified,verified_at,revoked_at,generation) VALUES (?,?,?,?,?,?,"
                            "?,'mcp-claim',?,?,'','1')",
-                           (role, role, role + "-desktop", "fixture-" + role, str(workspace),
-                            "0.2.2-rc.5" if broker_worktrees and role == "dsh" else "fixture",
+                           (role, role, endpoint["host"], endpoint["sessionId"], endpoint["account"], str(workspace),
+                            (zcode_pin["version"] if role == "zcode" else
+                             "0.2.2-rc.5" if broker_worktrees and role == "dsh" else "fixture"),
                             "0" if broker_worktrees else "1", "" if broker_worktrees else utcnow()))
         def verify_codex_heartbeat():
             binding = svc.binding("codex")
@@ -254,6 +315,29 @@ class SixProductionFlowTests(unittest.TestCase):
             registered = svc.handle_coordinator_pipe_request(
                 {**revision, "op": "register_blueprint_revision", "expectedRevision": 0}, fixture.medium)
             self.assertTrue(registered.get("ok"), registered)
+        if zcode_worker:
+            from trisession.lead_router import build_blueprint
+
+            args = {"lead_role": lead, "strategy_id": "dual", "project_id": "fixture-project",
+                    "blueprint_id": "bp-zcode", "base_commit": base}
+            prompt = "Use Z-Code to write the isolated worker artifact"
+            self.assertNotIn("zcode", build_blueprint(prompt, **args)["plan"])
+            blueprint = build_blueprint(prompt, **args, allow_zcode=True)
+            self.assertEqual(blueprint["exclusivePaths"], exclusive_paths)
+            keys = ("title", "scope", "leadRole", "projectId", "blueprintId", "revision", "baseCommit",
+                    "plan", "exclusivePaths", "blueprintDigest")
+            fixture.draft.update({key: blueprint[key] for key in keys},
+                                 expectedRevision=blueprint["revision"],
+                                 workflow={key: blueprint[key] for key in
+                                           ("strategyId", "complexityTier", "maxReviewRounds", "gates")})
+            revision = {k: fixture.draft[k] for k in ("projectId", "blueprintId", "revision", "blueprintDigest")}
+            self.assertTrue(svc.handle_coordinator_pipe_request(
+                {**revision, "op": "register_blueprint_revision", "expectedRevision": 0}, fixture.medium)["ok"])
+            with svc.store.connect() as conn:
+                start.set_approval_policy(conn, "strict")
+            self.assertEqual(fixture.propose().get("code"), "bad_task_draft")
+            with svc.store.connect() as conn:
+                start.set_approval_policy(conn, "auto")
         proposed = fixture.propose()
         self.assertEqual(proposed.get("state"), "pending", proposed)
         self.assertEqual(svc.store.rows("tasks"), [])
@@ -262,6 +346,10 @@ class SixProductionFlowTests(unittest.TestCase):
             self.assertFalse(start_card.get("codexWorker"))
         self.assertEqual(start_card["tool"], "start_task")
         self.assertFalse(fixture.decide(start_card, token=fixture.medium)["ok"])
+        if zcode_worker:
+            self.assertEqual(start_card["zcodePinDigest"], digest(zcode_pin))
+            with patch.object(svc, "_headless_zcode_pin", {**zcode_pin, "entrySha256": "0" * 64}):
+                self.assertFalse(fixture.decide(start_card)["ok"])
         decision = fixture.decide(start_card)
         self.assertEqual(decision.get("state"), "committed", decision)
         self.assertEqual(fixture.decide(start_card), decision)
@@ -334,6 +422,7 @@ class SixProductionFlowTests(unittest.TestCase):
                     expected_conv_digest=digest(role), _coordinator_service=svc,
                     _caller_token=fixture.medium, _kimiwork_runtime=svc._manual_runtime_for(role),
                     _codex_worker_internal=codex_worker and role == "codex",
+                    _zcode_worker_internal=zcode_worker and role == "zcode",
                 )
                 credential = credentials[role] = {
                     "connection_id": "fixture-" + role, "connection_proof": digest("credential-" + role),
@@ -434,15 +523,15 @@ class SixProductionFlowTests(unittest.TestCase):
                                 self.assertEqual(svc.branch(task, role)["current_attempt"], "0")
                             for _ in range(3):
                                 start.advance(svc, dep)
-                            attempt = svc.attempt(task, role, 1)
-                            self.assertTrue(attempt, svc.store.rows("shared_pilot_steps", task_id=task))
+                            attempt = svc.store.row("attempts", task_id=task, role=role, attempt_no="1")
+                            self.assertTrue(attempt, (svc.branch(task, role), svc.store.rows("shared_pilot_steps", task_id=task)))
                             self.assertEqual(attempt["state"], "manual_awaiting_claim",
                                              svc.store.rows("shared_pilot_steps", task_id=task))
                             workspace = Path(attempt["target_workspace"])
                             self.assertEqual(workspace.parent, attempts_dir)
                             self.assertRegex(workspace.name, "^[0-9a-f]{32}$")
                             self.assertEqual(git("-C", workspace, "rev-parse", "HEAD"), base)
-                            artifact = workspace / "artifact.txt"
+                            artifact = workspace / artifact_relpath
                             if role != "codex":
                                 from trisession.core import DomainError
 
@@ -472,7 +561,25 @@ class SixProductionFlowTests(unittest.TestCase):
                         self.assertEqual(broker("headless_finish", runId=run_id,
                                                result={**readback, "hostCompletion": "verified"})["code"],
                                          "headless_result_unverified")
-                        if broker_worktrees:
+                        if role == "zcode":
+                            import threading
+                            from scripts import headless_desktop
+
+                            with patch.object(headless_desktop, "_zcode_expected_exe", return_value=zcode_exe):
+                                tampered = headless_desktop.run_job(
+                                    role, {**zcode_pin, "entrySha256": "0" * 64}, repo_parent, take["run"],
+                                    threading.Event(), allow_opt_in=True,
+                                )
+                                self.assertEqual(tampered.get("reasonCode"), "cli_pin")
+                                self.assertFalse(artifact.exists())
+                                readback = headless_desktop.run_job(
+                                    role, zcode_pin, repo_parent, take["run"], threading.Event(), allow_opt_in=True,
+                                )
+                            self.assertEqual(readback["outcome"], "completed", readback)
+                            self.assertEqual(readback["verifyRequiredPassed"], 1)
+                            self.assertEqual(readback["verifyRunId"], run_id)
+                            finish = broker("headless_finish", runId=run_id, result=readback)
+                        elif broker_worktrees:
                             artifact.write_text("isolated worker edit", encoding="utf-8")
                             finish = broker("headless_finish", runId=run_id, result=readback)
                         elif live is not None:
@@ -536,6 +643,17 @@ class SixProductionFlowTests(unittest.TestCase):
                     self.assertEqual(git("-C", staging, "show", branch["commit_sha"] + ":artifact.txt"), "isolated worker edit")
                     status = start.draft_status(svc, {"op": "draft_status", "request_id": fixture.draft["request_id"]}, 5)
                     self.assertEqual(status["returnedRoles"], ["codex"])
+                if zcode_worker:
+                    branch, = [row for row in final["branches"] if row["role"] == "zcode"]
+                    self.assertEqual(final["blueprintDigest"], fixture.draft["blueprintDigest"])
+                    self.assertEqual(branch["execution_origin"], "headless_cli")
+                    self.assertEqual(branch["commit_sha"], git("-C", staging, "rev-parse",
+                                                               "refs/heads/teamup/" + task + "/zcode/a1"))
+                    self.assertEqual(git("-C", staging, "show", f'{branch["commit_sha"]}:{artifact_relpath}'),
+                                     "zcode isolated CLI edit")
+                    self.assertEqual(git("-C", main, "rev-parse", "HEAD"), base)
+                    status = start.draft_status(svc, {"op": "draft_status", "request_id": fixture.draft["request_id"]}, 5)
+                    self.assertEqual(status["returnedRoles"], ["zcode"])
                 self.assertEqual({row["name"] for row in final["artifacts"] if
                                   row.get("approvalMode") == "policy_preauthorized"}, set(executors))
                 self.assertFalse(fixture.decide(final, token=fixture.medium)["ok"])
@@ -579,7 +697,11 @@ class SixProductionFlowTests(unittest.TestCase):
         if exclusive_paths is not None and not closeout:
             from trisession.snapshot import build_shared_snapshot
 
-            projected = build_shared_snapshot(svc, production=True)["task"]
+            projected_snapshot = build_shared_snapshot(svc, production=True, zcode_enrolled=svc._zcode_registered())
+            if zcode_worker:
+                self.assertEqual({row["id"] for row in projected_snapshot["agents"]}, {"codex", "zcode"})
+                self.assertEqual(len(projected_snapshot["bindingSessions"]), 7)
+            projected = projected_snapshot["task"]
             self.assertEqual(projected["stage"]["label"], "已验收")
             self.assertEqual(projected["historyVerification"]["current"], "not_checked")
         if codex_pin:
@@ -863,6 +985,30 @@ class SixProductionFlowTests(unittest.TestCase):
                 bad_missing_kc = {**req, "headless_cli": {"antigravity": headless_cli["antigravity"]}}
                 with self.assertRaisesRegex(ValueError, "invalid pinned desktop CLI definitions"):
                     pilot.publish_prepared_shared(bad_missing_kc, root=root)
+
+                from scripts import headless_desktop
+                from trisession import headless_coordinator
+
+                exe = prog_data.resolve() / "Zcode" / "ZCode.exe"
+                entry = exe.parent / "resources" / "glm" / "zcode.cjs"
+                entry.parent.mkdir(parents=True)
+                exe.write_bytes(b"Z-Code executable fixture")
+                entry.write_bytes(b"Z-Code entrypoint fixture")
+                zcode_pin = {"path": str(exe), "sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
+                             "entrySha256": hashlib.sha256(entry.read_bytes()).hexdigest(), "version": "0.18.0"}
+                with patch.object(headless_desktop, "_zcode_expected_exe", return_value=exe):
+                    worker_request = {**req, "headless_cli": {**headless_cli, "zcode": zcode_pin}}
+                    self.assertTrue(pilot.publish_prepared_shared(worker_request, root=root)["ok"])
+                    _, roles, pin = headless_coordinator.read_registration(enrolled, root / "private")
+                    self.assertEqual(set(roles), {"antigravity", "kimicode", "zcode"})
+                    self.assertEqual(pin, zcode_pin)
+                    endpoint_path = root / "private/mcp/zcode.json"
+                    self.assertEqual(json.loads(endpoint_path.read_text(encoding="utf-8")),
+                                     headless_coordinator.zcode_endpoint(enrolled, zcode_pin))
+                    self.assertFalse((root / "public/mcp/zcode.json").exists())
+                    entry.write_bytes(b"tampered entrypoint")
+                    with self.assertRaisesRegex(ValueError, "invalid pinned desktop CLI definitions"):
+                        pilot.publish_prepared_shared(worker_request, root=root)
 
                 program_files = (prog_data / "Program Files").resolve()
                 official = program_files / "WindowsApps/OpenAI.Codex_1.2.3_x64__fixture/app/resources/codex.exe"

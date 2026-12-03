@@ -2873,13 +2873,15 @@ def _build_blueprint_strategies(
     complexity_tier: str,
     quotas: Mapping[str, Any] | None = None,
     ops_state: Mapping[str, Any] | None = None,
+    allow_zcode: bool = False,
 ) -> list[dict[str, Any]]:
     del ops_state
     title = _derive_title(prompt)
     scope = _infer_scope(prompt)
     projected = _project_quotas(quotas)
     rule_res = _rule_plan(prompt, {"mentioned_roles": _detect_mentioned_roles(prompt) - {lead_role}})
-    worker_candidates: list[str] = []
+    requested_zcode = allow_zcode and bool(re.search(r"\bz[ -]?code\b", prompt, re.IGNORECASE))
+    worker_candidates: list[str] = ["zcode"] if requested_zcode else []
     for sub in rule_res.get("subtasks") or ():
         r = str(sub.get("role") or "").strip().lower()
         if r in ROLES and r != lead_role and r not in worker_candidates:
@@ -2907,7 +2909,7 @@ def _build_blueprint_strategies(
             if len(multi_workers) >= 2:
                 break
 
-    dual_worker = other_ctrl if other_ctrl in worker_candidates else multi_workers[0]
+    dual_worker = other_ctrl if not requested_zcode and other_ctrl in worker_candidates else multi_workers[0]
 
     def _strategy_entry(sid: str, label: str, desc: str, workers: list[str]) -> dict[str, Any]:
         plan_map: dict[str, str] = {
@@ -2982,6 +2984,7 @@ def build_blueprint(
     models: Mapping[str, Any] | None = None,
     ops_state: Mapping[str, Any] | None = None,
     blueprint_id: str | None = None,
+    allow_zcode: bool = False,
 ) -> dict[str, Any]:
     """Build a read-only Team up 2.0 lead blueprint with canonical blueprintDigest."""
     if not isinstance(prompt, str) or not prompt.strip():
@@ -3013,6 +3016,7 @@ def build_blueprint(
         complexity_tier=tier,
         quotas=quotas,
         ops_state=ops_state,
+        allow_zcode=allow_zcode,
     )
     active_strategy = next(s for s in strategies if s["id"] == active_sid)
 
@@ -3093,6 +3097,8 @@ def revise_blueprint(
                 str(updated.get("prompt") or updated.get("title") or "任务蓝图"),
                 lead_role=new_lead,
                 complexity_tier=str(updated.get("complexityTier") or "L1"),
+                allow_zcode=any("zcode" in (strategy.get("plan") or {})
+                                for strategy in updated.get("strategies") or []),
             )
             cur_sid = str(updated.get("strategyId") or "multi")
             active_s = next(

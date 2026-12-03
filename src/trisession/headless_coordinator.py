@@ -77,17 +77,35 @@ def build_zero_context_handoff(task: dict, branch: dict, attempt: dict) -> dict:
     return {"kind": "handoff", "taskId": task_id, "role": role, "zeroContext": True, "sections": sections}
 
 
-def initialize(service, deployment, config_dir):
+def zcode_registered(service) -> bool:
+    return (getattr(service, "_production_mode", False)
+            and "zcode" in getattr(service, "_headless_runner_roles", ())
+            and bool(getattr(service, "_headless_zcode_pin", None)))
+
+
+def zcode_endpoint(deployment, pin):
+    """The registered session key identifies this pinned CLI, not a desktop conversation."""
+    parent = Path(deployment["attempt_worktree"]["worktree_parent"])
+    return {
+        "endpointId": "zcode", "hostType": "zcode", "sessionKey": "zcode",
+        "sessionId": "zcode-cli-" + digest([deployment["deployment_id"], pin])[:32],
+        "host": "zcode-cli", "workspace": str(parent), "account": "teamup-cli",
+        "roots": [str(parent)], "allowedClientSids": [deployment["dsh_medium_client_sid"]],
+        "proofDb": str(Path(deployment["state_root"]) / "proof-zcode.sqlite3"),
+    }
+
+
+def read_registration(deployment, config_dir):
     from .admin_auth import verify_protected_path
 
     path = Path(config_dir) / "headless-runner.json"
     if not path.exists():
-        return
+        return None, (), None
     if (deployment.get("production_mode") is not True
             or not verify_protected_path(path, service_sid=deployment["service_sid"], private=True, exact_trust=True)):
         raise PermissionError("headless runner registration is unverified")
     record = json.loads(path.read_bytes())
-    if (not isinstance(record, dict) or set(record) not in ({"credentialSha256"}, {"credentialSha256", "roles"})
+    if (not isinstance(record, dict) or not {"credentialSha256"} <= record.keys() <= {"credentialSha256", "roles", "zcodePin"}
             or not isinstance(record["credentialSha256"], str) or not HEX.fullmatch(record["credentialSha256"])):
         raise ValueError("headless runner registration is invalid")
     roles = ROLES
@@ -98,6 +116,27 @@ def initialize(service, deployment, config_dir):
                 or not set(ROLES) <= set(raw_roles) <= set(SUPPORTED_CLI_ROLES)):
             raise ValueError("headless runner roles are invalid")
         roles = tuple(item for item in SUPPORTED_CLI_ROLES if item in raw_roles)
+    pin = record.get("zcodePin")
+    if ("zcode" in roles) != ("zcodePin" in record):
+        raise ValueError("Z-Code enrollment must include both executable pins")
+    if "zcode" in roles:
+        if (not isinstance(pin, dict) or set(pin) != {"path", "sha256", "entrySha256", "version"}
+                or not all(isinstance(value, str) for value in pin.values())
+                or not Path(pin["path"]).is_absolute() or Path(pin["path"]).name.casefold() != "zcode.exe"
+                or not HEX.fullmatch(pin["sha256"]) or not HEX.fullmatch(pin["entrySha256"])
+                or not 0 < len(pin["version"]) <= 64):
+            raise ValueError("Z-Code dual-file enrollment is invalid")
+        endpoint_path = path.parent / "mcp" / "zcode.json"
+        if (not verify_protected_path(endpoint_path, service_sid=deployment["service_sid"], private=True, exact_trust=True)
+                or json.loads(endpoint_path.read_bytes()) != zcode_endpoint(deployment, pin)):
+            raise PermissionError("Z-Code CLI endpoint differs from its protected enrollment")
+    return record["credentialSha256"], roles, pin
+
+
+def initialize(service, deployment, config_dir):
+    credential_sha, roles, pin = read_registration(deployment, config_dir)
+    if credential_sha is None:
+        return
     issuer = ((deployment or {}).get("trusted_issuers") or {}).get("shared-setup") or {}
     issuer_key = issuer.get("key_material")
     if isinstance(issuer_key, str) and issuer_key:
@@ -106,8 +145,9 @@ def initialize(service, deployment, config_dir):
         ).hexdigest()
     elif not getattr(service, "_headless_internal_secret", ""):
         service._headless_internal_secret = secrets.token_hex(32)
-    service._headless_runner_credential_sha = record["credentialSha256"]
+    service._headless_runner_credential_sha = credential_sha
     service._headless_runner_roles = roles
+    service._headless_zcode_pin = pin
     service._headless_runner_live = {}
     service._headless_model_catalogs = {}
 
@@ -432,6 +472,8 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
         payload["run"]["handoff"] = build_zero_context_handoff(task, branch, attempt)
     if "requestedModel" in lease:
         payload["run"]["requestedModel"] = lease["requestedModel"]
+    if "cliPinDigest" in lease:
+        payload["run"]["cliPinDigest"] = lease["cliPinDigest"]
     return payload
 
 
@@ -482,6 +524,7 @@ class _HeadlessNativeRuntime:
             approval_setup=setup,
             kimiwork_internal=False,
             **({"codex_worker_internal": True} if self.endpoint_id == "codex" else {}),
+            **({"zcode_worker_internal": True} if self.endpoint_id == "zcode" else {}),
         )[0]
 
 
@@ -552,6 +595,8 @@ def _take(service, deployment, role, runtime, caller, run_id):
         overrides = card["draft"].get("modelOverrides", {}) if card else {}
         if role in overrides:
             lease["requestedModel"] = overrides[role]
+        if role == "zcode":
+            lease["cliPinDigest"] = card["zcodePinDigest"]
         attempt = _record(service, attempt, lease, "headless.job_reserved")
         try:
             claim = _run_tool(service, runtime, server, attempt, lease, "trisession_claim_task", {"taskId": task_id})
@@ -660,6 +705,7 @@ def _finish(service, runtime, caller, attempt, lease, result):
             "origin": "headless_cli_job", "taskId": task_id, "role": role,
             "base": meta["base"], "changedPaths": changed, "completionKind": completion_kind,
             "noProjectChangesWarning": False, "readback": result,
+            **({"cliPinDigest": lease["cliPinDigest"]} if role == "zcode" else {}),
         }).encode("utf-8")
         receipt_sha = hashlib.sha256(evidence).hexdigest()
         sealed["receiptSha256"] = receipt_sha
@@ -723,6 +769,7 @@ def handle(service, req, caller):
         fields.add("availableModels")
     role, proof = req.get("role"), req.get("runnerProof")
     if (set(req) != fields or not isinstance(role, str) or role not in getattr(service, "_headless_runner_roles", ())
+            or (role == "zcode" and not zcode_registered(service))
             or not isinstance(proof, str) or not HEX.fullmatch(proof)
             or not hmac.compare_digest(hashlib.sha256(proof.encode()).hexdigest(),
                                        service._headless_runner_credential_sha)):

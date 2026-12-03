@@ -21,6 +21,7 @@ from trisession.admin_auth import (
     active_console_session_id, call_admin_pipe, directory_physical_identity,
     get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
 )
+from trisession.core import digest
 from trisession.headless_coordinator import (
     ALL_ROLES, HEX, IDLE_WAIT_SECONDS, OPTIONAL_ROLES, ROLES, RUN_TIMEOUT, SUPPORTED_CLI_ROLES,
 )
@@ -86,7 +87,7 @@ def _utf8_child_env() -> dict[str, str]:
     return env
 
 
-def _child_env(role: str) -> dict[str, str]:
+def _child_env(role: str, *, zcode_profile: Path | None = None) -> dict[str, str]:
     env = _utf8_child_env()
     for key in (
         "ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
@@ -95,6 +96,9 @@ def _child_env(role: str) -> dict[str, str]:
         env.pop(key, None)
     if role in ("dsh", "zcode"):
         env["ELECTRON_RUN_AS_NODE"] = "1"
+    if role == "zcode" and zcode_profile is not None:
+        env["ZCODE_DATA_BASE_DIR"] = str(zcode_profile)
+        env["ZCODE_STORAGE_DIR"] = str(zcode_profile / ".zcode")
     return env
 
 
@@ -293,8 +297,8 @@ def command(role, executable, workspace, run):
         return argv
     if role == "zcode":
         argv = [str(executable), str(_zcode_cli_js(Path(executable))),
-                "-p", prompt, "--cwd", str(workspace), "--mode", "acceptEdits",
-                "--output-format", "stream-json", *model_args]
+                "-p", prompt, "--cwd", str(workspace), "--mode", "guarded",
+                "--output-format", "stream-json"]
         if resume_sid:
             argv.extend(["--resume", resume_sid])
         return argv
@@ -386,22 +390,15 @@ def session_id(role, output):
         events = _parse_jsonl_events(output)
         if not events:
             return None
-        completed = any(
-            (
-                event.get("type") in ("result", "final", "turn.completed", "session.resume_hint")
-                or event.get("status") in ("completed", "SUCCESS")
-            )
-            and not event.get("is_error")
-            and event.get("status") not in ("failed", "error", "cancelled")
-            for event in events
-        )
-        if not completed:
+        terminal = events[-1]
+        projection = terminal.get("projection")
+        failed_states = ("failed", "error", "cancelled", "aborted", "interrupted")
+        if (terminal.get("type") != "result" or terminal.get("is_error") or terminal.get("error")
+                or terminal.get("status") in failed_states or not isinstance(projection, dict)
+                or projection.get("status") in failed_states or not isinstance(terminal.get("response"), str)):
             return None
-        for event in reversed(events):
-            for candidate in (event.get("session_id"), event.get("sessionId"), event.get("sessionID")):
-                if isinstance(candidate, str) and candidate.strip():
-                    return candidate.strip()
-        return None
+        sid = terminal.get("sessionId")
+        return sid if isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid) else None
     events = _parse_jsonl_events(output)
     if (not events
             or events[-1].get("type") != "session.resume_hint"
@@ -707,7 +704,16 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 or effective_run["workspaceIdentity"] != [str(identity["dev"]), str(identity["ino"])]):
             raise ValueError("worktree identity unavailable")
         reason = "cli_pin"
+        if role == "zcode" and effective_run.get("cliPinDigest") != digest(pin):
+            raise ValueError("Z-Code CLI pin does not match the approved lease")
         cli = _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt_in)
+        zcode_profile = None
+        if role == "zcode":
+            zcode_profile = root / "zcode-profile"
+            if (not zcode_profile.is_dir() or zcode_profile.resolve(strict=True) != zcode_profile
+                    or directory_physical_identity(str(zcode_profile)).get("hasReparseAncestor")
+                    or (zcode_profile / ".zcode").resolve() != zcode_profile / ".zcode"):
+                raise ValueError("Z-Code CLI profile does not use the isolated deployment directory")
         reason = "prompt_invalid"
         _ = command(role, cli, workspace, effective_run)
         reason = "spawn_error"
@@ -748,7 +754,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             if remaining <= 0:
                 return HeadlessProcessResult("timeout", 1, b"", b"")
             return run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), remaining),
-                                        cancelled=stop.is_set, env=_child_env(role))
+                                        cancelled=stop.is_set, env=_child_env(role, zcode_profile=zcode_profile))
 
         for turn_idx in range(1, max_turns + 1):
             if stop.is_set():
@@ -962,6 +968,9 @@ def main():
         nonlocal catalog, catalog_deadline
         now = time.monotonic()
         if op in ("headless_take", "headless_status"):
+            if (role == "zcode" and op == "headless_take"
+                    and not health["roles"].get(role, {}).get("pinVerified")):
+                return {"ok": False, "code": "cli_pin"}
             if now >= catalog_deadline:
                 try:
                     probed = probe_host_models()["roles"]
@@ -988,13 +997,13 @@ def main():
     idle_until = {}
     session_cache = {}
     dep_id = str(descriptor.get("deployment_id") or "")
-    probe_configured_clis(config, deployment_id=dep_id)
+    health = probe_configured_clis(config, deployment_id=dep_id)
     last_health_probe = time.monotonic()
     with ThreadPoolExecutor(max_workers=len(configured_roles)) as workers:
         try:
             while caller.session_id == active_console_session_id():
                 if time.monotonic() - last_health_probe >= 60.0:
-                    probe_configured_clis(config, deployment_id=dep_id)
+                    health = probe_configured_clis(config, deployment_id=dep_id)
                     last_health_probe = time.monotonic()
                 for role in configured_roles:
                     if role in running:

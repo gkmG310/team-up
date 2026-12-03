@@ -12,6 +12,7 @@ from unittest.mock import patch
 from scripts import headless_desktop as desktop
 from trisession import cc_switch_engine, headless_coordinator as broker, ops_engine, snapshot
 from trisession.admin_auth import directory_physical_identity
+from trisession.core import digest
 from trisession.headless_job import HeadlessProcessResult
 
 
@@ -55,6 +56,8 @@ class WaveBZCodeTests(unittest.TestCase):
             root = Path(tmp).resolve()
             work = root / "attempts" / ("a" * 32)
             work.mkdir(parents=True)
+            profile = root / "zcode-profile"
+            profile.mkdir()
             ident = directory_physical_identity(str(work))
 
             zc_dir = root / "Zcode"
@@ -72,9 +75,9 @@ class WaveBZCodeTests(unittest.TestCase):
                 # Without allow_opt_in, reject
                 with self.assertRaises(ValueError):
                     desktop._verify_pinned_cli_binary("zcode", pin, allow_opt_in=False)
-                # Tampered zcode.cjs sha rejects cleanly
-                with self.assertRaises(ValueError):
-                    desktop._verify_pinned_cli_binary("zcode", {**pin, "entrySha256": "0" * 64}, allow_opt_in=True)
+                for pin_name in ("sha256", "entrySha256"):
+                    with self.subTest(pin_name=pin_name), self.assertRaises(ValueError):
+                        desktop._verify_pinned_cli_binary("zcode", {**pin, pin_name: "0" * 64}, allow_opt_in=True)
                 self.assertEqual(desktop._verify_pinned_cli_binary("zcode", pin, allow_opt_in=True), exe)
 
                 env = desktop._child_env("zcode")
@@ -85,16 +88,16 @@ class WaveBZCodeTests(unittest.TestCase):
                     "id": "b" * 64,
                     "workspace": str(work),
                     "workspaceIdentity": [str(ident["dev"]), str(ident["ino"])],
-                    "requestedModel": "glm-4.7",
+                    "cliPinDigest": digest(pin),
                 }
                 sid = "zc-sess-42"
                 out_bytes = (
-                    json.dumps({"type": "result", "status": "completed", "session_id": sid, "actualModel": "glm-4.7"})
+                    json.dumps({"type": "result", "sessionId": sid, "projection": {"status": "idle"},
+                                "response": "Fixture result"})
                     + "\n"
                 ).encode("utf-8")
 
                 with (
-                    patch.object(desktop, "probe_host_models", return_value={"roles": {"zcode": {"availableModels": ["glm-4.7"]}}}),
                     patch.object(desktop, "run_headless_process", return_value=HeadlessProcessResult("exited", 0, out_bytes, b"")) as proc,
                 ):
                     receipt = desktop.run_job("zcode", pin, root, run, threading.Event(), allow_opt_in=True)
@@ -106,13 +109,18 @@ class WaveBZCodeTests(unittest.TestCase):
                     self.assertIn("-p", argv)
                     self.assertIn("--cwd", argv)
                     self.assertEqual(argv[argv.index("--cwd") + 1], str(work))
-                    self.assertEqual(argv[argv.index("--mode") + 1], "acceptEdits")
-                    self.assertEqual(argv[argv.index("--model") + 1], "glm-4.7")
+                    self.assertEqual(argv[argv.index("--mode") + 1], "guarded")
+                    self.assertEqual(call_env["ZCODE_DATA_BASE_DIR"], str(profile))
+                    self.assertEqual(call_env["ZCODE_STORAGE_DIR"], str(profile / ".zcode"))
                     self.assertTrue(broker._result_valid(receipt), receipt)
-                    self.assertEqual(receipt["actualModel"], "glm-4.7")
+                with self.assertRaisesRegex(ValueError, "bad_model_override"):
+                    desktop.command("zcode", exe, work, {**run, "requestedModel": "glm-4.7"})
 
                 # Error result events with exit 0 must NOT classify as completed
                 err_out = json.dumps({"type": "result", "is_error": True, "session_id": sid})
                 self.assertIsNone(desktop.session_id("zcode", err_out))
-                fail_out = json.dumps({"type": "result", "status": "failed", "session_id": sid})
+                fail_out = json.dumps({"type": "result", "projection": {"status": "failed"},
+                                       "sessionId": sid, "response": ""})
                 self.assertIsNone(desktop.session_id("zcode", fail_out))
+                self.assertIsNone(desktop.session_id("zcode", json.dumps({"type": "session.resume_hint",
+                                                                        "session_id": sid})))

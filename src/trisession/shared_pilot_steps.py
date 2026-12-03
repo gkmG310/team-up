@@ -31,7 +31,8 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
             raise PermissionError('shared pilot step schema is unverified')
 
 
-def begin(conn: sqlite3.Connection, *, step_id: str, task_id: str, action: str, args: dict) -> dict:
+def begin(conn: sqlite3.Connection, *, step_id: str, task_id: str, action: str, args: dict,
+          allow_zcode: bool = False) -> dict:
     if not conn.in_transaction or conn.execute('PRAGMA query_only').fetchone()[0]:
         raise ValueError('shared step requires a write transaction')
     if (not isinstance(step_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}', step_id)
@@ -54,9 +55,11 @@ def begin(conn: sqlite3.Connection, *, step_id: str, task_id: str, action: str, 
         return {'new': False, 'state': row[3], 'result': json.loads(row[4]), 'argsSha256': fingerprint}
     roles = args.get('roles') if action == 'dispatch' else None
     if action == 'dispatch':
+        participants = {'codex', 'dsh', 'kimiwork', 'kimicode', 'opencode', 'antigravity'}
+        if allow_zcode:
+            participants.add('zcode')
         if (not isinstance(roles, list) or not roles
-                or any(not isinstance(role, str) or role not in
-                       ('codex', 'dsh', 'kimiwork', 'kimicode', 'opencode', 'antigravity') for role in roles)
+                or any(not isinstance(role, str) or role not in participants for role in roles)
                 or len(set(roles)) != len(roles)):
             raise ValueError('invalid dispatch roles')
         if any(conn.execute('SELECT 1 FROM shared_pilot_dispatch_roles WHERE task_id=? AND role=?',

@@ -2011,6 +2011,7 @@ class Service:
                                    *, approval_setup: bool = False,
                                    kimiwork_internal: bool = False,
                                    codex_worker_internal: bool = False,
+                                   zcode_worker_internal: bool = False,
                                    native_installed: bool = False) -> tuple[Any, str, dict[str, Any], str]:
         """在受保护协调器服务端权威加载本地 MCP 注册、分层核验 Windows 进程 SID/受信连接/逐调用 proof 与 roots 边界后执行 MCP 业务。"""
         from .admin_auth import PROTECTED_CONFIG_ANCHOR_SIDS, read_path_security_info, verify_protected_path
@@ -2030,13 +2031,15 @@ class Service:
             endpoint_id if runtime
             else "" if kimiwork_internal
             else "opencode" if endpoint_id == "opencode" and self._opencode_enabled()
+            else "zcode" if zcode_worker_internal and approval_setup and endpoint_id == "zcode"
+            and self._zcode_registered()
             else "codex" if codex_worker_internal and approval_setup and endpoint_id == "codex"
             and self._production_mode and "codex" in getattr(self, "_headless_runner_roles", ())
             else "dsh"
         )
         if kimiwork_internal and runtime is None:
             raise DomainError("approval_endpoint_disabled", "原会话钩子受保护端点未启用", exit_code=EXIT_BLOCKED)
-        if self._approval_queue is not None and endpoint_id != expected_host:
+        if (self._approval_queue is not None or endpoint_id == "zcode") and endpoint_id != expected_host:
             raise DomainError("approval_endpoint_disabled", "当前受保护部署未登记该审批端点", exit_code=EXIT_BLOCKED)
         if not endpoint_id or "/" in endpoint_id or "\\" in endpoint_id or ".." in endpoint_id:
             raise DomainError(
@@ -2128,6 +2131,12 @@ class Service:
             endpoint_cfg = load_endpoint(cfg_path, endpoint_id, require_session_id=(self.source == "real"))
         except EndpointError as exc:
             raise DomainError(exc.code, str(exc), exit_code=EXIT_BLOCKED) from exc
+        if endpoint_id == "zcode":
+            from .headless_coordinator import zcode_endpoint
+
+            if {key: value for key, value in endpoint_cfg.items() if key != "_configDir"} != zcode_endpoint(
+                    dep, self._headless_zcode_pin):
+                raise DomainError("mcp_binding_unverified", "Z-Code CLI 端点登记已变化", exit_code=EXIT_BLOCKED)
         # 分层核验 1：Windows 进程身份层（校验管道模拟令牌 SID 是否在受保护允许列表内）
         caller_sid = str(getattr(caller_token, "user_sid", "") or "").strip() if caller_token is not None else ""
         ep_allowed_sids = [str(s).strip() for s in (endpoint_cfg.get("allowedClientSids") or []) if str(s).strip()]
@@ -2253,6 +2262,7 @@ class Service:
                 _caller_token=caller_token,
                 _kimiwork_runtime=runtime,
                 _codex_worker_internal=codex_worker_internal,
+                _zcode_worker_internal=zcode_worker_internal,
             )
         except EndpointError as exc:
             raise DomainError(exc.code, str(exc), exit_code=EXIT_BLOCKED) from exc
@@ -2326,6 +2336,10 @@ class Service:
         headless = (method == 'protected-desktop-cli-broker' and self._production_mode
                     and role in getattr(self, '_headless_runner_roles', ()))
         codex_worker = headless and role == 'codex'
+        zcode_worker = headless and role == 'zcode' and self._zcode_registered()
+        if zcode_worker:
+            methods['zcode'] = method
+            hosts['zcode'] = 'zcode-cli'
         if codex_worker:
             methods['codex'] = method
             hosts['codex'] = 'codex-desktop'
@@ -2375,13 +2389,20 @@ class Service:
                 if (self._controller_binding_problem('codex')[0]
                         or digest({'host': host, 'session_id': session}) != acceptor.get('acceptor_session_sha256')):
                     raise DomainError('mcp_binding_unverified', '主控会话与登记摘要不符', exit_code=EXIT_BLOCKED)
+            elif zcode_worker:
+                from .headless_coordinator import zcode_endpoint
+
+                registered = zcode_endpoint(deployment, self._headless_zcode_pin)
+                if ({key: value for key, value in endpoint.items() if key != "_configDir"} != registered
+                        or binding.get("host_version") != self._headless_zcode_pin["version"]):
+                    raise DomainError('mcp_binding_unverified', 'Z-Code CLI 登记与固定版本不符', exit_code=EXIT_BLOCKED)
             elif role != "dsh" and deployment.get("production_mode") is True:
                 from .shared_rebind import effective_session_sha
 
                 session_sha = effective_session_sha(self, deployment, role, binding)
             else:
                 session_sha = cfg.get("session_sha256") if isinstance(cfg, dict) else None
-            if role != 'dsh' and not codex_worker and (not isinstance(cfg, dict)
+            if role != 'dsh' and not (codex_worker or zcode_worker) and (not isinstance(cfg, dict)
                     or cfg.get('host_version') != binding.get('host_version')
                     or session_sha != hashlib.sha256(binding['session_id'].encode('utf-8')).hexdigest()):
                 raise DomainError('mcp_binding_unverified', '宿主版本或会话摘要不一致', exit_code=EXIT_BLOCKED)
@@ -2574,7 +2595,9 @@ class Service:
                 manual = roles[0] in ('kimiwork', 'kimicode', 'antigravity')
                 headless_native = not manual and roles[0] in getattr(self, '_headless_runner_roles', ())
                 required = {'expected_attempt', 'base'} | ({'manual_wake'} if manual else set())
-                valid = (roles[0] in ('codex', 'dsh', 'opencode', 'kimiwork', 'kimicode', 'antigravity')
+                zcode = roles[0] == 'zcode'
+                valid = ((roles[0] in ('codex', 'dsh', 'opencode', 'kimiwork', 'kimicode', 'antigravity')
+                          or (zcode and self._zcode_registered() and spec.get('manual_wake') is True))
                          and set(payload) == {'roles', 'isolated_retry'} and isinstance(spec, dict)
                          and (set(spec) == required or (headless_native and set(spec) == {'expected_attempt', 'base', 'manual_wake'}))
                          and type(spec.get('expected_attempt')) is int
@@ -2584,7 +2607,8 @@ class Service:
         elif action == 'review':
             valid = (set(payload) <= {'role', 'decision', 'note', 'attempt_no', 'handback_id'}
                      and {'role', 'decision', 'attempt_no', 'handback_id'} <= set(payload)
-                     and payload['role'] in ('codex', 'dsh', 'kimiwork', 'kimicode', 'opencode', 'antigravity')
+                     and (payload['role'] in ('codex', 'dsh', 'kimiwork', 'kimicode', 'opencode', 'antigravity')
+                          or (payload['role'] == 'zcode' and self._zcode_registered()))
                      and payload['decision'] in ('accept', 'reject') and type(payload['attempt_no']) is int
                      and isinstance(payload['handback_id'], str) and isinstance(payload.get('note', ''), str))
         elif action == 'codex_handback':
@@ -2606,6 +2630,7 @@ class Service:
                     self.plan(tasks[0]['task_id']), lead_role=self._committed_lead(tasks[0]['task_id']),
                     allow_subset=self._production_mode,
                     allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+                    allow_zcode=self._zcode_registered(),
                 )
                 return {'ok': True, 'taskId': tasks[0]['task_id']}
             if not (production_challenge and task_id == ''):
@@ -2615,6 +2640,7 @@ class Service:
                     self.plan(task_id), lead_role=lead,
                     allow_subset=self._production_mode,
                     allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+                    allow_zcode=self._zcode_registered(),
                 )
             if action == 'task_status':
                 branches = []
@@ -2660,7 +2686,8 @@ class Service:
             summary_dispatch = action == 'dispatch' and 'isolated_retry' not in payload
             if summary_dispatch and payload['roles'] != [lead]:
                 return {'ok': False, 'code': 'task_preauthorization_required'}
-            if (self._production_mode and (lead != 'codex' or 'codex' in getattr(self, '_headless_runner_roles', ()))
+            if (self._production_mode and (lead != 'codex' or 'codex' in getattr(self, '_headless_runner_roles', ())
+                                           or (action == 'dispatch' and payload['roles'] == ['zcode']))
                     and action in ('dispatch', 'codex_handback')):
                 from .shared_task_start import _require_approved_plan
                 with self.store.connect() as conn:
@@ -2726,7 +2753,8 @@ class Service:
                 with self.store.connect() as conn:
                     conn.execute('BEGIN IMMEDIATE')
                     self._ensure_control_tables(conn)
-                    record = steps.begin(conn, step_id=step_id, task_id=task_id, action=action, args=payload)
+                    record = steps.begin(conn, step_id=step_id, task_id=task_id, action=action, args=payload,
+                                         allow_zcode=self._zcode_registered())
                     if action != 'issue_binding_challenge':
                         conn.execute('COMMIT')
                     elif not record['new']:
@@ -3067,7 +3095,9 @@ class Service:
             event = json.loads(payload)
             receipt, attempt = event["receipts"], event["attempts"]
             role = receipt["role"]
-            if (role not in SHARED_ROLE_NAMES or attempt["state"] != "handed_back"
+            if ((role not in SHARED_ROLE_NAMES and not (
+                    role == "zcode" and self._zcode_registered() and card.get("zcodePinDigest")))
+                    or attempt["state"] != "handed_back"
                     or (task_id, role, receipt["attempt_no"]) != (
                         attempt["task_id"], attempt["role"], attempt["attempt_no"])):
                 continue
@@ -3539,7 +3569,12 @@ class Service:
                         if (set(req) != {"op"} or not isinstance(base, str)
                                 or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base)):
                             raise denied("blueprint_context_unavailable", "无法核对项目基准")
-                        return {"ok": True, "baseCommit": base}
+                        context = {"ok": True, "baseCommit": base}
+                        if self._zcode_registered():
+                            with self.store.connect() as conn:
+                                if shared_task_start.approval_policy(conn) != "strict":
+                                    context["zcodeCliEnrolled"] = True
+                        return context
                     if op == "register_blueprint_revision":
                         return shared_task_start.register_blueprint_revision(self, req, session)
                     if op == "task_draft_status":
@@ -3714,7 +3749,8 @@ class Service:
             valid_fields = False
         if (not valid_fields
                 or ((diff or bakeoff) and (not isinstance(req.get("task_ref"), str) or not TASK_REF.fullmatch(req["task_ref"])))
-                or (diff and (not isinstance(req.get("role"), str) or req["role"] not in ROLES))
+                or (diff and (not isinstance(req.get("role"), str) or (req["role"] not in ROLES
+                           and not (req["role"] == "zcode" and self._zcode_registered()))))
                 or (bakeoff and "roles" in req and (
                     not isinstance(req["roles"], list) or not req["roles"]
                     or any(not isinstance(r, str) or r not in SHARED_ROLE_NAMES for r in req["roles"])
@@ -3763,7 +3799,7 @@ class Service:
                         task_queue = queue_projection(conn, session)
                 snapshot = to_kimi_2_2(build_shared_snapshot(
                     view, production=self._production_mode, runner_states=runner_states,
-                    awaiting_approval=awaiting_approval, quota=quota))
+                    awaiting_approval=awaiting_approval, quota=quota, zcode_enrolled=self._zcode_registered()))
                 if task_queue is not None:
                     snapshot["taskQueue"] = task_queue
         except (DomainError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
@@ -4424,6 +4460,12 @@ class Service:
             evidence["readOnlyRoles"] = sorted(read_only)
         if blueprint_digest:
             evidence["blueprintDigest"] = blueprint_digest
+        if any(row[0] == "zcode" for row in branches):
+            from .shared_task_start import approved_card
+
+            card = approved_card(conn, task_id)
+            if card and card.get("zcodePinDigest"):
+                evidence["zcodePinDigest"] = card["zcodePinDigest"]
         return digest(evidence)
 
     @staticmethod
@@ -4676,6 +4718,7 @@ class Service:
                         plan_entries, lead_role=lead,
                         allow_subset=self._production_mode,
                         allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+                        allow_zcode=self._zcode_registered(),
                     )
                     roles = conn.execute("SELECT role FROM branches WHERE task_id=?", (task_id,)).fetchall()
                     if len(roles) != len(plan_entries) or {row[0] for row in roles} != {row["participant"] for row in plan_entries}:
@@ -5873,7 +5916,10 @@ class Service:
             and binding.get("harness") == "codex"
             and binding.get("transport") == "self"
         )
-        worker_valid = role in ("dsh", "opencode", "kimiwork", "kimicode", "antigravity") and binding.get("harness") == role and binding.get("transport") == "mcp-claim"
+        zcode_headless = (role == "zcode" and self._zcode_registered()
+                          and metadata.get("execution_origin") == "headless_cli")
+        worker_valid = ((role in ("dsh", "opencode", "kimiwork", "kimicode", "antigravity") or zcode_headless)
+                        and binding.get("harness") == role and binding.get("transport") == "mcp-claim")
         if (not (worker_valid or codex_headless)
                 or attempt["state"] != "handed_back" or not self._same_attempt_target(attempt, binding)):
             raise DomainError("branches_not_accepted", "交回与原宿主绑定不一致", exit_code=EXIT_BLOCKED)
@@ -5891,7 +5937,7 @@ class Service:
         server, _, _, _ = self._load_coordinator_mcp_tool(
             "list_mcp_tasks", {"endpoint_id": role, "tool_args": {}},
             get_current_windows_token_identity(), approval_setup=True, kimiwork_internal=manual is not None,
-            codex_worker_internal=codex_headless,
+            codex_worker_internal=codex_headless, zcode_worker_internal=zcode_headless,
         )
         if (server.endpoint["sessionKey"] != role or server.endpoint.get("hostType") != role
                 or not self._same_attempt_target(attempt, self._mcp_binding(server.endpoint))):
@@ -6499,17 +6545,25 @@ class Service:
                 "receipt": receipt, "readback": readback}
 
     # ---- 任务 ----
+    def _zcode_registered(self) -> bool:
+        from .headless_coordinator import zcode_registered
+
+        return zcode_registered(self)
+
     @staticmethod
     def _require_six_host_plan(
         entries: list[dict[str, Any]],
         *,
         allow_subset: bool = False,
         allow_codex_solo: bool = False,
+        allow_zcode: bool = False,
         lead_role: str = "codex",
     ) -> None:
         from .shared_task_start import ROLES
 
         expected = {"codex", *ROLES}
+        if allow_subset and allow_zcode:
+            expected.add("zcode")
         participants = {row.get("participant") for row in entries}
         min_len = 1 if (allow_subset and allow_codex_solo) else 2
         if (lead_role not in Service.ALLOWED_CONTROLLERS or lead_role not in participants
@@ -6723,6 +6777,7 @@ class Service:
                 plan_entries, lead_role=actor if protected_start else "codex",
                 allow_subset=self._production_mode,
                 allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+                allow_zcode=self._zcode_registered(),
             )
             if require_plan_confirm is not True:
                 raise DomainError("plan_confirmation_required", "共享试点必须显式要求确认计划", exit_code=EXIT_BLOCKED)
@@ -7178,6 +7233,8 @@ class Service:
             )
         ):
             raise DomainError("worktree_retry_not_applicable", "当前尝试没有可保留的旧写锁", exit_code=EXIT_BLOCKED)
+        if role == "zcode" and self.source == "real" and not (self._zcode_registered() and manual_wake):
+            raise DomainError("worktree_dispatch_not_ready", "Z-Code 只支持已登记的无头派工", exit_code=EXIT_BLOCKED)
         if manual_wake and self.source == "real":
             session_key = branch["session_key"]
             harness = branch["harness"]
@@ -7198,7 +7255,7 @@ class Service:
                     service_caller,
                     approval_setup=True,
                     kimiwork_internal=False,
-                    codex_worker_internal=harness == "codex",
+                    codex_worker_internal=harness == "codex", zcode_worker_internal=harness == "zcode",
                 )[0].endpoint
                 binding = self._mcp_binding(endpoint)
                 gaps = [] if (self._mcp_branch(task_id, endpoint)["role"] == role
@@ -8208,6 +8265,7 @@ class Service:
                 self.plan(task_id), lead_role=self._committed_lead(task_id),
                 allow_subset=self._production_mode,
                 allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+                allow_zcode=self._zcode_registered(),
             )
         participants = self.participants(task_id)
         role_list = list(roles) if roles is not None else participants
@@ -10418,6 +10476,7 @@ class Service:
                         entries, lead_role=lead,
                         allow_subset=self._production_mode,
                         allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+                        allow_zcode=self._zcode_registered(),
                     )
                 except DomainError:
                     gaps.append("同账本计划角色无效")
@@ -10432,7 +10491,8 @@ class Service:
                     continue
                 if self._shared_ledger_test:
                     if (entry["participant"] != entry["harness"] or entry["session"] != entry["harness"]
-                            or entry["harness"] not in ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
+                            or (entry["harness"] not in ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
+                                and not (entry["harness"] == "zcode" and self._zcode_registered()))
                             or binding.get("transport") != "mcp-claim"):
                         gaps.append(f"{entry['participant']} 不属于已登记的同账本试点端点")
                     continue  # Approval and sealed-worktree evidence is checked in the commit transaction.
@@ -10477,6 +10537,7 @@ class Service:
                     tx_plan, lead_role=lead,
                     allow_subset=self._production_mode,
                     allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
+                    allow_zcode=self._zcode_registered(),
                 )
                 if (len(tx_branches) != len(tx_plan)
                         or {row[0] for row in tx_branches} != {row["participant"] for row in tx_plan}):

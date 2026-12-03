@@ -90,16 +90,23 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
         'FROM branches b LEFT JOIN attempts a ON a.task_id=b.task_id AND a.role=b.role '
         'AND a.attempt_no=b.current_attempt WHERE b.task_id=? ORDER BY b.role', (task_id,),
     ).fetchall()
-    from .shared_task_start import TOOLS, has_policy
+    from .shared_task_start import TOOLS, approved_card, has_policy
     policy = deployment_id.startswith('DEP-SIX-PROD-') and has_policy(conn, task_id)
     authorized = conn.execute("SELECT roles_json FROM task_preauthorizations WHERE task_id=?", (task_id,)).fetchone() if policy else None
     lead, read_only, blueprint_digest = task_routing(conn, task_id)
-    codex_worker = bool(authorized and "codex" in json.loads(authorized[0]))
+    authorized_roles = set(json.loads(authorized[0])) if authorized else set()
+    codex_worker = "codex" in authorized_roles
+    zcode_pin = ""
+    if "zcode" in authorized_roles:
+        card = approved_card(conn, task_id)
+        zcode_pin = card.get("zcodePinDigest", "") if card else ""
+        if not isinstance(zcode_pin, str) or not HEX.fullmatch(zcode_pin):
+            raise ValueError("Z-Code final evidence lacks its approved pin")
     try:
         Service._require_six_host_plan(
             plan_entries,
             allow_subset=deployment_id.startswith('DEP-SIX-PROD-'),
-            allow_codex_solo=codex_worker, lead_role=lead,
+            allow_codex_solo=codex_worker, lead_role=lead, allow_zcode=bool(zcode_pin),
         )
     except (TypeError, ValueError, KeyError, DomainError) as exc:
         raise ValueError('shared final plan is invalid') from exc
@@ -179,6 +186,8 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
         summary['readOnlyRoles'] = sorted(read_only)
     if blueprint_digest:
         summary['blueprintDigest'] = blueprint_digest
+    if zcode_pin:
+        summary['zcodePinDigest'] = zcode_pin
     build_shared_final_card(summary, now=now)
     return summary
 
@@ -194,7 +203,7 @@ def build_shared_final_card(summary, *, now=None):
     now = time.time() if now is None else now
     keys = {'deployment_id', 'ledger_id', 'task_id', 'binding_generation', 'control_generation', 'material_sha256',
             'session_digest', 'evidence_sha256', 'expires_at', 'branches'}
-    if not isinstance(summary, dict) or set(summary) - {'leadRole', 'blueprintDigest', 'readOnlyRoles'} != keys:
+    if not isinstance(summary, dict) or set(summary) - {'leadRole', 'blueprintDigest', 'readOnlyRoles', 'zcodePinDigest'} != keys:
         raise ValueError('shared final summary is incomplete')
     match = SIX_DEPLOYMENT_RE.fullmatch(str(summary['deployment_id']))
     codex_headless_card = any(
@@ -211,6 +220,10 @@ def build_shared_final_card(summary, *, now=None):
             or (set(summary) != keys and (not match or match[1] != 'PROD'))):
         raise ValueError('invalid approved task routing')
     min_prod_branches = 1 if codex_headless_card else 2
+    zcode_pin = summary.get("zcodePinDigest", "")
+    if "zcodePinDigest" in summary and (not isinstance(zcode_pin, str) or not HEX.fullmatch(zcode_pin)):
+        raise ValueError("Z-Code final evidence lacks its approved pin")
+    max_prod_branches = 7 if zcode_pin else 6
     if (not match or summary['ledger_id'] != summary['deployment_id'].replace("DEP-", "LEDGER-", 1)
             or not isinstance(summary['task_id'], str)
             or not re.fullmatch(r'T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}', summary['task_id'])
@@ -221,21 +234,25 @@ def build_shared_final_card(summary, *, now=None):
             or type(summary['expires_at']) not in (int, float) or not math.isfinite(summary['expires_at'])
             or not now < summary['expires_at'] <= now + FINAL_APPROVAL_TTL_SECONDS
             or not isinstance(summary['branches'], list)
-            or not (min_prod_branches <= len(summary['branches']) <= 6 if match[1] == 'PROD' else len(summary['branches']) == 6)):
+            or not (min_prod_branches <= len(summary['branches']) <= max_prod_branches if match[1] == 'PROD' else len(summary['branches']) == 6)):
         raise ValueError('shared final scope is invalid')
     roles = {'codex', 'dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity'}
+    if zcode_pin:
+        roles.add('zcode')
     items = []
     for branch in summary['branches']:
         if (not isinstance(branch, dict)
                 or set(branch) - {'approval_mode', 'execution_origin'} != {'role', 'attempt', 'handback_id', 'review_id', 'commit_sha', 'artifact_sha256'}
                 or ('execution_origin' in branch and (
-                    match[1] != 'PROD' or branch['role'] not in ('antigravity', 'kimicode', 'codex', 'opencode', 'dsh')
+                    match[1] != 'PROD' or branch['role'] not in ('antigravity', 'kimicode', 'codex', 'opencode', 'dsh', 'zcode')
                     or branch['execution_origin'] != 'headless_cli'))
                 or (lead == 'antigravity' and (
                     (branch.get('role') == lead and 'execution_origin' in branch)
                     or (branch.get('role') == 'codex' and branch.get('execution_origin') != 'headless_cli')))
                 or (branch.get('role') == 'codex' and branch.get('execution_origin') == 'headless_cli'
                     and branch.get('approval_mode') != 'policy_preauthorized')
+                or (branch.get('role') == 'zcode' and (
+                    branch.get('execution_origin') != 'headless_cli' or branch.get('approval_mode') != 'policy_preauthorized'))
                 or ('approval_mode' in branch and (match[1] != 'PROD'
                                                    or (branch['role'] == lead and branch.get('execution_origin') != 'headless_cli')
                                                    or branch['approval_mode'] not in
@@ -253,6 +270,7 @@ def build_shared_final_card(summary, *, now=None):
         items.append(dict(branch))
     actual_roles = {item['role'] for item in items}
     if (lead not in actual_roles or len(actual_roles) != len(items) or not set(read_only) <= roles - actual_roles
+            or ("zcode" in actual_roles) != bool(zcode_pin)
             or (match[1] != 'PROD' and actual_roles != roles)):
         raise ValueError('shared final branch roles are incomplete')
     items.sort(key=lambda item: item['role'])
@@ -269,7 +287,7 @@ def build_shared_final_card(summary, *, now=None):
                            **({'approvalMode': item['approval_mode']} if 'approval_mode' in item else {}),
                            **({'executionOrigin': item['execution_origin']} if 'execution_origin' in item else {})}
                           for item in items]}
-    for key in ('leadRole', 'blueprintDigest', 'readOnlyRoles'):
+    for key in ('leadRole', 'blueprintDigest', 'readOnlyRoles', 'zcodePinDigest'):
         if key in summary:
             card[key] = summary[key]
     card['displayedDigest'] = sha(canonical_json(card).encode())

@@ -718,7 +718,7 @@ def _is_public_ref(value: str) -> bool:
 
 
 def _pseudo_ref(value: str, prefix: str = "REF") -> str:
-    if value in SHARED_ROLE_NAMES or value in ("kimi", "kimi-work"):
+    if value in EXTENDED_SHARED_ROLE_NAMES or value in ("kimi", "kimi-work"):
         return value
     return f"{prefix}-{_hex(value)[:8].upper()}"
 
@@ -789,19 +789,21 @@ def build_snapshot(service: Service, task_id: str | None = None) -> dict[str, An
 
 
 def build_shared_snapshot(service: Service, *, production: bool = False,
-                          runner_states=None, awaiting_approval=False, quota=None) -> dict[str, Any]:
+                          runner_states=None, awaiting_approval=False, quota=None,
+                          zcode_enrolled: bool = False) -> dict[str, Any]:
     """Project shared-ledger status without copying user-authored display text."""
     snapshot = _build_snapshot_inner(service, verify_files=False)
     snapshot["snapshotAt"] = utcnow()
+    role_names = EXTENDED_SHARED_ROLE_NAMES if production and zcode_enrolled else SHARED_ROLE_NAMES
     if production:
-        from .headless_coordinator import ALL_ROLES, public_diagnostic
+        from .headless_coordinator import SUPPORTED_CLI_ROLES, public_diagnostic
         from .shared_task_start import approval_policy
 
         with service.store.connect() as conn:
             snapshot["approvalPolicy"] = approval_policy(conn)
         now = datetime.now(timezone.utc)
         sessions = []
-        for role in SHARED_ROLE_NAMES:
+        for role in role_names:
             binding = service.binding(role) or {}
             identity = binding.get("session_id") or ""
             checked = parse_timestamp(str(binding.get("verified_at") or ""))
@@ -815,7 +817,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
                     state = "unverified"
                 else:
                     state = "verified" if expiry > now else "expired"
-            sessions.append({"id": role, "name": SHARED_ROLE_NAMES[role], "state": state,
+            sessions.append({"id": role, "name": role_names[role], "state": state,
                              "bindingMode": "manual" if role in ("kimiwork", "kimicode", "antigravity") else "managed",
                              "sessionRef": _public_ref("SN", identity) if identity else "",
                              "generation": str(binding.get("generation") or ""),
@@ -835,7 +837,8 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
     if bound_bakeoff is not None:
         task["bakeoff"] = bound_bakeoff
     roles = {agent["id"] for agent in agents}
-    if (len(agents) != len(roles) or not roles <= SHARED_ROLE_NAMES.keys() or "codex" not in roles
+    if (len(agents) != len(roles) or not roles <= role_names.keys()
+            or ("codex" not in roles and not {"antigravity", "zcode"} <= roles)
             or (not production and roles != SHARED_ROLE_NAMES.keys())):
         raise ValueError("shared board roles differ from the registered plan")
 
@@ -843,11 +846,11 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
     pause = task["pause"]
     if pause["pauseActive"]:
         pause["pauseReason"] = "暂停保锁，详情请到受控工作台查看"
-        pause["pauseRoleName"] = SHARED_ROLE_NAMES.get(pause["pauseRole"], "执行端")
+        pause["pauseRoleName"] = role_names.get(pause["pauseRole"], "执行端")
     attempts = {}
     for agent in agents:
         role = agent["id"]
-        name = SHARED_ROLE_NAMES[role]
+        name = role_names[role]
         agent.update(name=name, sessionTitle=name, harness=role,
                      role="协调与终验" if role == "codex" else "执行与交回")
         agent["assignment"].update(sessionKey=role,
@@ -873,7 +876,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
                     "health_unverified", "idle_unverified", "wake_preflight_failed",
                     "wake_unknown", "wake_blocked", "wake_failed", "wake_receipt_overdue")}:
                 agent["activity"] = {"state": "needs-verification", "wakeDiagnostic": diagnostic}
-        if role in ALL_ROLES and (not attempt or headless_attempt):
+        if role in SUPPORTED_CLI_ROLES and (not attempt or headless_attempt):
             try:
                 delivery = json.loads((attempt or {}).get("native_delivery_json") or "{}")
             except (TypeError, ValueError):
@@ -889,7 +892,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
                 for item in snapshot["exceptions"]:
                     if item.get("agentId") == role and item.get("type") == "delivery-unknown":
                         item.update(title="无头执行待核", summary=code, **diagnostic)
-    snapshot["pilot"]["sessions"] = {role: name for role, name in SHARED_ROLE_NAMES.items() if role in roles}
+    snapshot["pilot"]["sessions"] = {role: name for role, name in role_names.items() if role in roles}
     # The vendor panel cannot display a confirmed stop without its private evidence.
     snapshot["exceptions"] = [item for item in snapshot["exceptions"]
                               if item["stop"]["state"] != "confirmed"]
@@ -900,13 +903,13 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
 
 
 def _add_production_status(public, attempts, runner_states, awaiting_approval, quota):
-    from .headless_coordinator import ALL_ROLES
+    from .headless_coordinator import SUPPORTED_CLI_ROLES
     from .im_notify import notification_cards
     from .mcp_server import TOOL_NAMES
     from .orchestration_primitives import advisor, committee, handoff
 
     states = {role: {"sleep": "sleeping"} for role, state in (runner_states or {}).items()
-              if role in ALL_ROLES and state == "sleeping"}
+              if role in SUPPORTED_CLI_ROLES and state == "sleeping"}
     for role, (branch, attempt) in attempts.items():
         try:
             meta = json.loads((attempt or {}).get("worktree_json") or "{}")
@@ -939,10 +942,11 @@ def _add_production_status(public, attempts, runner_states, awaiting_approval, q
     if cards:
         public["notificationCard"] = cards[0]
     if attempts:
-        roles = tuple(attempts)
+        roles = tuple(role for role in attempts if role in SHARED_ROLE_NAMES)
+        controller = "codex" if any(agent["id"] == "codex" for agent in public["agents"]) else "antigravity"
         public["orchestration"] = {
-            "handoff": handoff(public, "codex"),
-            "advisor": advisor(public, roles[0], TOOL_NAMES),
+            "handoff": handoff(public, controller),
+            **({"advisor": advisor(public, roles[0], TOOL_NAMES)} if roles else {}),
             **({"committee": committee(public, {role: TOOL_NAMES for role in roles[:3]})} if len(roles) > 1 else {}),
         }
 
