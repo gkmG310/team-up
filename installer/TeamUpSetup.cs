@@ -517,6 +517,7 @@ try {
             private readonly LinkLabel _toggleDetailsLink;
 
             private string _plannedAction = "";
+            private string _plannedActiveTag = "";
             private string _bundlePath = "";
             private string _manifestSha = "";
             private string _launcherSha = "";
@@ -816,6 +817,19 @@ try {
                 _bundlePath = bundleGuess;
                 _progressBar.Visible = false;
 
+                _plannedActiveTag = "";
+                if (activeFound)
+                {
+                    var match = Regex.Match(depId, @"^DEP-SIX-PROD-([a-f0-9]{8})\z");
+                    if (match.Success)
+                        _plannedActiveTag = match.Groups[1].Value;
+                    else
+                    {
+                        checkFailed = true;
+                        probeError = "Unrecognized production deployment identity.";
+                    }
+                }
+
                 if (checkFailed)
                 {
                     ResultCode = 1;
@@ -917,6 +931,9 @@ try {
                     string manifestPath = CheckedPath(Path.Combine(resolvedDir, ManifestName), false);
                     string launcherPath = CheckedPath(Path.Combine(resolvedDir, LauncherResource), false);
                     string manifestSha = HashFile(manifestPath);
+                    string expectedManifest;
+                    if (_initialParams.TryGetValue("ManifestSha256", out expectedManifest))
+                        RequirePin(manifestSha, expectedManifest, ManifestName);
                     string launcherSha = HashFile(launcherPath);
                     string embeddedLauncherSha = HashBytes(_launcherBytes);
                     if (!string.Equals(launcherSha, embeddedLauncherSha, StringComparison.OrdinalIgnoreCase))
@@ -993,6 +1010,12 @@ try {
                             args["ManifestSha256"] = _manifestSha;
                             args["LauncherSha256"] = _launcherSha;
                             if (!string.IsNullOrEmpty(_runtimePath)) args["RuntimeArchive"] = _runtimePath;
+                        }
+                        else
+                        {
+                            if (string.IsNullOrEmpty(_plannedActiveTag))
+                                throw new InvalidOperationException("Verified deployment identity is required.");
+                            args["ActiveTag"] = _plannedActiveTag;
                         }
                         if (IsAdministrator())
                         {

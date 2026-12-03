@@ -195,6 +195,37 @@ class HostCredentialDialogUnitTests(unittest.TestCase):
             self.assertEqual(out["category"], expected_cat)
             self.assertTrue(out["title"] and out["message"])
 
+    def test_probe_requires_registered_pins_and_native_result(self):
+        from types import SimpleNamespace
+        import scripts.headless_desktop as desktop
+        from trisession import headless_job
+
+        exe = self.tmp / "ZCode.exe"
+        exe.touch()
+        assistant = b'{"type":"assistant","response":"OK"}'
+        terminal = (
+            b'{"type":"result","response":"OK","sessionId":"test-session",'
+            b'"projection":{"status":"completed"}}'
+        )
+        with patch.object(hcd, "DEFAULT_ZCODE_EXE", exe), patch.object(
+            hcd, "_registered_zcode_pin", return_value={"fixture": True}
+        ), patch.object(desktop, "_child_env", return_value={}):
+            with patch.object(desktop, "_verify_pinned_cli_binary", side_effect=PermissionError), patch.object(
+                headless_job, "run_headless_process"
+            ) as spawn:
+                self.assertEqual(hcd.run_default_zcode_probe({}, self.profile)["reason"], "zcode_pin_unverified")
+                spawn.assert_not_called()
+            with patch.object(desktop, "_verify_pinned_cli_binary", return_value=exe), patch.object(
+                headless_job, "run_headless_process"
+            ) as spawn:
+                for stdout, stderr, expected in (
+                    (assistant, b"", False), (terminal, b"HTTP 401", False), (terminal, b"", True),
+                ):
+                    spawn.return_value = SimpleNamespace(
+                        stdout=stdout, stderr=stderr, status="exited", exit_code=0
+                    )
+                    self.assertEqual(hcd.run_default_zcode_probe({}, self.profile)["verified"], expected)
+
     def test_fail_closed_security_and_template_checks(self):
         # 1. verifier=None must fail closed (verified=False, probe_unavailable)
         status_path = self.profile / "host-credentials-status.json"

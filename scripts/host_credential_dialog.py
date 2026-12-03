@@ -17,6 +17,8 @@ import urllib.parse
 from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
@@ -502,101 +504,62 @@ def write_manual_zcode_provider(
     }
 
 
+def _registered_zcode_pin(profile: Path) -> dict[str, Any]:
+    from trisession.admin_auth import active_console_session_id, get_current_windows_token_identity, verify_protected_path
+    from trisession.cc_switch_engine import _medium_desktop_identity
+
+    if (profile.name != "zcode-profile" or profile.resolve(strict=True) != profile
+            or not re.fullmatch(r"TeamUpR9SixProd-[a-f0-9]{8}", profile.parent.name)):
+        raise PermissionError("registered_zcode_profile_required")
+    pin_file = profile.parent / "public" / "headless-runner.json"
+    if not verify_protected_path(pin_file):
+        raise PermissionError("zcode_pin_unverified")
+    config = json.loads(pin_file.read_bytes())
+    token = get_current_windows_token_identity()
+    if (not _medium_desktop_identity(token) or token.user_sid != config.get("desktopSid")
+            or token.session_id != active_console_session_id()):
+        raise PermissionError("credential_dialog_medium_identity_required")
+    pin = config["cli"]["zcode"]
+    if not isinstance(pin, dict):
+        raise PermissionError("zcode_pin_unverified")
+    return pin
+
+
 def run_default_zcode_probe(meta: Mapping[str, Any], profile_dir: Path | str) -> dict[str, Any]:
-    """Run a read-only isolated Medium-IL Z-Code CLI connectivity check (never logs or exposes secrets)."""
-    exe = DEFAULT_ZCODE_EXE
-    cjs = exe.parent / "resources" / "glm" / "zcode.cjs"
-    builtin = exe.parent / "resources" / "config" / "provider" / "zcode-builtin.json"
-    profile = Path(os.path.abspath(str(profile_dir)))
-    personal = profile / ".zcode" / "v2" / "provider_config.json"
-    if not (exe.is_file() and cjs.is_file() and builtin.is_file()):
+    """Verify one model turn using the registered desktop worker's pinned runtime."""
+    from scripts.headless_desktop import (
+        _child_env, _verify_pinned_cli_binary, _zcode_cli_js, session_id,
+    )
+    from trisession.headless_job import run_headless_process
+
+    if not DEFAULT_ZCODE_EXE.is_file():
         return {"ok": False, "verified": False, "exitCode": 1, "reason": "zcode_executable_missing"}
-    _assert_no_reparse_chain(exe)
-    _assert_no_reparse_chain(cjs)
-    _assert_no_reparse_chain(builtin)
-    _assert_no_reparse_chain(personal, stop_at=profile)
-    if not personal.is_file():
-        return {"ok": False, "verified": False, "exitCode": 1, "reason": "profile_config_missing"}
+    profile = Path(os.path.abspath(str(profile_dir)))
+    try:
+        exe = _verify_pinned_cli_binary("zcode", _registered_zcode_pin(profile), allow_opt_in=True)
+        env = _child_env("zcode", zcode_profile=profile)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"ok": False, "verified": False, "exitCode": 1, "reason": "zcode_pin_unverified"}
 
-    env = dict(os.environ)
-    for k in ("NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_V8_COVERAGE", "ELECTRON_NO_ASAR"):
-        env.pop(k, None)
-    env["ELECTRON_RUN_AS_NODE"] = "1"
-    env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] = str(builtin)
-    env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"] = str(personal)
-    env["ZCODE_DATA_BASE_DIR"] = str(profile)
-    env["ZCODE_STORAGE_DIR"] = str(profile / ".zcode")
-
-    with tempfile.TemporaryDirectory(prefix="teamup-zcode-probe-") as probe_cwd:
+    with tempfile.TemporaryDirectory(prefix="teamup-zcode-probe-") as probe_dir:
+        directory = Path(probe_dir)
         try:
-            proc = subprocess.run(
-                [
-                    str(exe),
-                    str(cjs),
-                    "-p",
-                    "Reply with OK only.",
-                    "--cwd",
-                    probe_cwd,
-                    "--mode",
-                    "guarded",
-                    "--output-format",
-                    "stream-json",
-                ],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=90,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            result = run_headless_process(
+                [str(exe), str(_zcode_cli_js(exe)), "-p", "Reply with OK only.",
+                 "--cwd", str(directory), "--mode", "guarded", "--output-format", "stream-json"],
+                directory, timeout=90, output_limit=262144, env=env,
             )
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "verified": False, "exitCode": 124, "reason": "deadline_expired"}
-        except OSError:
+        except (OSError, ValueError):
             return {"ok": False, "verified": False, "exitCode": 1, "reason": "probe_exec_failed"}
-
-    http_status: int | None = None
-    terminal_seen = False
-    has_error = proc.returncode != 0
-    for line in (proc.stdout or "").splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            ev = json.loads(s)
-        except ValueError:
-            continue
-        if not isinstance(ev, dict):
-            continue
-        if ev.get("type") in ("result", "final", "assistant"):
-            terminal_seen = True
-        if ev.get("is_error") or ev.get("error"):
-            has_error = True
-        st_val = ev.get("status") or ev.get("httpStatus")
-        if isinstance(st_val, int) and st_val in (401, 403, 404, 429):
-            http_status = st_val
-
-    if http_status is None:
-        m = _HTTP_STATUS_RE.search((proc.stdout or "") + "\n" + (proc.stderr or ""))
-        if m:
-            http_status = int(m.group(1))
-
-    if proc.returncode == 0 and terminal_seen and not has_error:
+    output = result.stdout.decode("utf-8", "replace")
+    diagnostic = output + "\n" + result.stderr.decode("utf-8", "replace")
+    match = _HTTP_STATUS_RE.search(diagnostic)
+    http_status = int(match.group(1)) if match else None
+    if (result.status == "exited" and result.exit_code == 0
+            and http_status is None and session_id("zcode", output)):
         return {"ok": True, "verified": True, "exitCode": 0, "httpStatus": 200}
-    reason = ""
-    joined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
-    if "timeout" in joined:
-        reason = "timeout"
-    elif "unsupported" in joined:
-        reason = "unsupported_model"
-    return {
-        "ok": False,
-        "verified": False,
-        "exitCode": proc.returncode or 1,
-        "httpStatus": http_status,
-        "reason": reason,
-    }
+    return {"ok": False, "verified": False, "exitCode": result.exit_code or 1,
+            "httpStatus": http_status, "reason": result.status if result.status != "exited" else ""}
 
 
 def classify_probe_error(
@@ -1254,6 +1217,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": True, "status": status}, ensure_ascii=False))
         return 0
     if args.gui:
+        if os.name == "nt":
+            from trisession.admin_auth import get_current_windows_token_identity
+            from trisession.cc_switch_engine import _medium_desktop_identity
+
+            if not _medium_desktop_identity(get_current_windows_token_identity()):
+                return 1
         return launch_credential_dialog(
             role=args.role,
             home_dir=args.home_dir,
