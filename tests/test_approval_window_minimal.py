@@ -113,3 +113,20 @@ class ApprovalWindowMinimalTests(unittest.TestCase):
         self.assertFalse(approval_window.approval_details_viewed(card, 0.5, details_open=True))
         self.assertFalse(approval_window.approval_details_viewed(card, 1.0, details_open=False))
         self.assertTrue(approval_window.approval_details_viewed(card, 1.0, details_open=True))
+
+    def test_right_middle_geometry_and_sticky_footer_contract(self):
+        # 3200x2000 @ 200% DPI: centered vertically on right edge, clear of taskbar
+        self.assertEqual(
+            approval_window.right_middle_geometry(3200, 2000, 920, 1200, margin_x=56, margin_y=96),
+            "920x1200+2224+400",
+        )
+        # Small screen clamps safely without negative coordinates or overflow
+        self.assertEqual(
+            approval_window.right_middle_geometry(800, 600, 920, 1200, margin_x=20, margin_y=40),
+            "760x520+20+40",
+        )
+        src = (Path(__file__).resolve().parents[1] / "scripts" / "approval_window.py").read_text(encoding="utf-8")
+        run_section = src[src.index("def run_window("):]
+        self.assertIn("footer.pack(side=tk.BOTTOM, fill=tk.X, before=content_area)", run_section)
+        self.assertIn("right_middle_geometry", run_section)
+        self.assertIn("details_open = details_required_for_card(item)", run_section)

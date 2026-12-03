@@ -539,6 +539,29 @@ def bottom_right_geometry(
     return f"{w}x{h}+{x}+{y}"
 
 
+def right_middle_geometry(
+    screen_w: int,
+    screen_h: int,
+    width: int,
+    height: int,
+    *,
+    margin_x: int = 28,
+    margin_y: int = 36,
+) -> str:
+    """Return a clamped right-middle window geometry string clear of the taskbar."""
+    sw = max(1, int(screen_w))
+    sh = max(1, int(screen_h))
+    mx = max(0, int(margin_x))
+    my = max(0, int(margin_y))
+    w = max(1, min(int(width), max(1, sw - mx * 2)))
+    h = max(1, min(int(height), max(1, sh - my * 2)))
+    x = max(0, sw - w - mx)
+    y = max(my, (sh - h) // 2)
+    if y + h > sh - my:
+        y = max(0, sh - h - my)
+    return f"{w}x{h}+{x}+{y}"
+
+
 class IdlePresentationController:
     """State tracker deciding whether the High IL window should show, hide, or stay put."""
 
@@ -979,21 +1002,35 @@ def run_window(
     fg_danger = "#B91C1C"
 
     font_title = ("Microsoft YaHei UI", 10, "bold")
-    font_h1 = ("Microsoft YaHei UI", 11, "bold")
+    font_h1 = ("Microsoft YaHei UI", 10, "bold")
     font_body = ("Microsoft YaHei UI", 9)
     font_small = ("Microsoft YaHei UI", 8)
     font_mono = ("Consolas", 8)
 
-    compact_w, compact_h = 480, 520
-
     app = tk.Tk()
     app.title(policy_bridge.WINDOW_TITLE)
     app.configure(bg=bg_page)
-    app.resizable(False, True)
-    if auto_hide_when_idle:
-        app.geometry(bottom_right_geometry(app.winfo_screenwidth(), app.winfo_screenheight(), compact_w, compact_h))
-    else:
-        app.geometry(f"{compact_w}x{compact_h}")
+    try:
+        dpi_scale = max(1.0, float(app.winfo_fpixels("1i")) / 96.0)
+    except Exception:
+        dpi_scale = 1.0
+
+    def _px(v: int) -> int:
+        return max(1, int(round(v * dpi_scale)))
+
+    compact_w, compact_h = _px(460), _px(600)
+    app.minsize(_px(380), _px(460))
+    app.resizable(True, True)
+    app.geometry(
+        right_middle_geometry(
+            app.winfo_screenwidth(),
+            app.winfo_screenheight(),
+            compact_w,
+            compact_h,
+            margin_x=_px(28),
+            margin_y=_px(48),
+        )
+    )
 
     style = ttk.Style()
     if "clam" in style.theme_names():
@@ -1033,48 +1070,48 @@ def run_window(
     shell.pack(expand=True, fill=tk.BOTH)
 
     # Top minimalist header: Brand + [待确认 | 历史] segmented pill + 收起
-    header = tk.Frame(shell, bg=bg_page, padx=16, pady=12)
+    header = tk.Frame(shell, bg=bg_page, padx=_px(16), pady=_px(10))
     header.pack(fill=tk.X)
     tk.Frame(shell, bg=border_subtle, height=1).pack(fill=tk.X)
 
     tk.Label(header, text="Team up", bg=bg_page, fg=fg_primary, font=font_title).pack(side=tk.LEFT)
 
-    seg_wrap = tk.Frame(header, bg=bg_seg, padx=3, pady=3)
-    seg_wrap.pack(side=tk.LEFT, padx=(24, 0))
+    seg_wrap = tk.Frame(header, bg=bg_seg, padx=_px(3), pady=_px(3))
+    seg_wrap.pack(side=tk.LEFT, padx=(_px(20), 0))
     pending_tab_btn = tk.Label(
-        seg_wrap, text="待确认", bg=bg_card, fg=fg_primary, font=font_body, padx=14, pady=4, cursor="hand2"
+        seg_wrap, text="待确认", bg=bg_card, fg=fg_primary, font=font_body, padx=_px(14), pady=_px(4), cursor="hand2"
     )
     pending_tab_btn.pack(side=tk.LEFT)
     history_tab_btn = tk.Label(
-        seg_wrap, text="历史", bg=bg_seg, fg=fg_muted, font=font_body, padx=14, pady=4, cursor="hand2"
+        seg_wrap, text="历史", bg=bg_seg, fg=fg_muted, font=font_body, padx=_px(14), pady=_px(4), cursor="hand2"
     )
     history_tab_btn.pack(side=tk.LEFT)
 
     if auto_hide_when_idle:
         collapse_btn = tk.Label(
-            header, text="收起", bg=bg_page, fg=fg_muted, font=font_small, padx=8, pady=4, cursor="hand2"
+            header, text="收起", bg=bg_page, fg=fg_muted, font=font_small, padx=_px(8), pady=_px(4), cursor="hand2"
         )
         collapse_btn.pack(side=tk.RIGHT)
 
     feedback_var = tk.StringVar(value="")
     feedback_lbl = tk.Label(
-        shell, textvariable=feedback_var, bg=bg_page, fg=fg_accent, font=font_small, anchor="w", padx=16
+        shell, textvariable=feedback_var, bg=bg_page, fg=fg_accent, font=font_small, anchor="w", padx=_px(16)
     )
 
-    content_area = tk.Frame(shell, bg=bg_page, padx=16, pady=14)
+    content_area = tk.Frame(shell, bg=bg_page, padx=_px(16), pady=_px(12))
     content_area.pack(expand=True, fill=tk.BOTH)
 
-    # Bottom sticky action bar (hidden completely when pending empty or on 历史 tab)
+    # Bottom sticky action bar (always packed with side=BOTTOM before content_area so it stays visible)
     footer_sep = tk.Frame(shell, bg=border_subtle, height=1)
-    footer = tk.Frame(shell, bg=bg_card, padx=16, pady=12)
+    footer = tk.Frame(shell, bg=bg_card, padx=_px(16), pady=_px(10))
     reject_btn = tk.Label(
         footer,
         text="拒绝",
         bg=bg_soft,
         fg=fg_secondary,
         font=font_title,
-        padx=18,
-        pady=9,
+        padx=_px(18),
+        pady=_px(9),
         cursor="hand2",
         takefocus=False,
     )
@@ -1084,12 +1121,12 @@ def run_window(
         bg=fg_accent,
         fg="#FFFFFF",
         font=font_title,
-        padx=24,
-        pady=9,
+        padx=_px(24),
+        pady=_px(9),
         cursor="hand2",
         takefocus=False,
     )
-    reject_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+    reject_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, _px(8)))
     approve_btn.pack(side=tk.RIGHT, fill=tk.X, expand=True)
 
     # Pending view widgets
@@ -1105,25 +1142,32 @@ def run_window(
     prev_card_btn.pack(side=tk.RIGHT)
 
     card_box = tk.Frame(
-        pending_frame, bg=bg_card, highlightthickness=1, highlightbackground=border_subtle, padx=16, pady=14
+        pending_frame, bg=bg_card, highlightthickness=1, highlightbackground=border_subtle, padx=_px(16), pady=_px(12)
     )
     card_top = tk.Frame(card_box, bg=bg_card)
     card_top.pack(fill=tk.X)
-    card_badge = tk.Label(card_top, text="", bg="#DBEAFE", fg=fg_accent, font=font_small, padx=8, pady=2)
+    card_badge = tk.Label(card_top, text="", bg="#DBEAFE", fg=fg_accent, font=font_small, padx=_px(8), pady=_px(2))
     card_badge.pack(side=tk.LEFT)
     card_time = tk.Label(card_top, text="", bg=bg_card, fg=fg_muted, font=font_small)
     card_time.pack(side=tk.RIGHT)
 
-    card_title = tk.Label(card_box, text="", bg=bg_card, fg=fg_primary, font=font_h1, justify=tk.LEFT, anchor="w", wraplength=412)
-    card_title.pack(fill=tk.X, pady=(10, 4))
-    card_summary = tk.Label(card_box, text="", bg=bg_card, fg=fg_secondary, font=font_body, justify=tk.LEFT, anchor="w", wraplength=412)
-    card_summary.pack(fill=tk.X, pady=(0, 8))
+    card_title = tk.Label(card_box, text="", bg=bg_card, fg=fg_primary, font=font_h1, justify=tk.LEFT, anchor="w", wraplength=_px(396))
+    card_title.pack(fill=tk.X, pady=(_px(8), _px(4)))
+    card_summary = tk.Label(card_box, text="", bg=bg_card, fg=fg_secondary, font=font_body, justify=tk.LEFT, anchor="w", wraplength=_px(396))
+    card_summary.pack(fill=tk.X, pady=(0, _px(6)))
+
+    def _on_card_configure(event):
+        wrap = max(_px(220), int(event.width) - _px(32))
+        card_title.configure(wraplength=wrap)
+        card_summary.configure(wraplength=wrap)
+
+    card_box.bind("<Configure>", _on_card_configure)
 
     roles_row = tk.Frame(card_box, bg=bg_card)
-    roles_row.pack(fill=tk.X, pady=(0, 8))
+    roles_row.pack(fill=tk.X, pady=(0, _px(6)))
 
     challenge_copy_btn = tk.Label(
-        card_box, text="复制挑战码", bg=bg_soft, fg=fg_accent, font=font_small, padx=10, pady=4, cursor="hand2"
+        card_box, text="复制挑战码", bg=bg_soft, fg=fg_accent, font=font_small, padx=_px(10), pady=_px(4), cursor="hand2"
     )
 
     details_toggle_row = tk.Frame(card_box, bg=bg_card)
@@ -1135,10 +1179,10 @@ def run_window(
     details_hint_lbl = tk.Label(details_toggle_row, text="", bg=bg_card, fg="#B45309", font=font_small)
     details_hint_lbl.pack(side=tk.RIGHT)
 
-    details_wrap = tk.Frame(card_box, bg=bg_soft, highlightthickness=1, highlightbackground=border_subtle, padx=8, pady=6)
+    details_wrap = tk.Frame(card_box, bg=bg_soft, highlightthickness=1, highlightbackground=border_subtle, padx=_px(8), pady=_px(6))
     body = tk.Text(
         details_wrap,
-        height=7,
+        height=10,
         wrap=tk.WORD,
         state=tk.DISABLED,
         bg=bg_soft,
@@ -1168,8 +1212,14 @@ def run_window(
         except (ValueError, TypeError, IndexError):
             pass
 
+    def _sync_visible_scroll(_e=None):
+        if details_open and body.winfo_ismapped():
+            lo, hi = body.yview()
+            _on_body_scroll(lo, hi)
+
     scroll.configure(command=body.yview)
     body.configure(yscrollcommand=_on_body_scroll)
+    body.bind("<Configure>", _sync_visible_scroll)
 
     empty_box = tk.Frame(pending_frame, bg=bg_page)
     tk.Label(empty_box, text="当前没有需要确认的操作", bg=bg_page, fg=fg_primary, font=font_h1).pack(pady=(56, 6))
@@ -1286,7 +1336,16 @@ def run_window(
             clear_prog_timer = None
         expecting_programmatic_show = True
         if auto_hide_when_idle:
-            app.geometry(bottom_right_geometry(app.winfo_screenwidth(), app.winfo_screenheight(), compact_w, compact_h))
+            app.geometry(
+                right_middle_geometry(
+                    app.winfo_screenwidth(),
+                    app.winfo_screenheight(),
+                    compact_w,
+                    compact_h,
+                    margin_x=_px(28),
+                    margin_y=_px(48),
+                )
+            )
         bring_window_to_front(app)
         clear_prog_timer = app.after(200, _clear_programmatic_flag)
 
@@ -1351,10 +1410,13 @@ def run_window(
         unlocked = (not req_details) or (viewed and details_scrolled_bottom) or (not req_details)
         if req_details and not unlocked:
             approve_btn.configure(bg="#93C5FD", cursor="arrow")
-            details_hint_lbl.configure(text="展开并滑到底部后可批准")
+            details_hint_lbl.configure(text="滑到底部核对后可批准", fg="#B45309")
         else:
             approve_btn.configure(bg=fg_accent, cursor="hand2")
-            details_hint_lbl.configure(text="已核对明细" if (req_details and details_open) else "")
+            details_hint_lbl.configure(
+                text="明细已完整展示" if (req_details and details_open) else "",
+                fg=fg_muted,
+            )
 
     def _render_chrome() -> None:
         items = _unified_pending_items()
@@ -1381,8 +1443,8 @@ def run_window(
         )
         if show_footer:
             if not footer.winfo_manager():
-                footer_sep.pack(fill=tk.X, before=None)
-                footer.pack(side=tk.BOTTOM, fill=tk.X)
+                footer.pack(side=tk.BOTTOM, fill=tk.X, before=content_area)
+                footer_sep.pack(side=tk.BOTTOM, fill=tk.X, before=content_area)
         else:
             if footer.winfo_manager():
                 footer.pack_forget()
@@ -1429,7 +1491,7 @@ def run_window(
         empty_box.pack_forget()
         if challenge_active:
             pager_row.pack_forget()
-            card_box.pack(fill=tk.BOTH, expand=False)
+            card_box.pack(fill=tk.BOTH, expand=True)
             card_badge.configure(text="一次性绑定码", bg="#DBEAFE", fg=fg_accent)
             card_time.configure(text="")
             card_title.configure(text="请将下方一次性挑战码提供给待绑定宿主")
@@ -1455,17 +1517,17 @@ def run_window(
         new_key = _gesture_lock_token(item, "approve")
         if new_key != displayed_key:
             _cancel_gestures()
-            details_open = False
+            details_open = details_required_for_card(item)
             details_scrolled_bottom = False
         displayed_key = new_key
 
         if len(items) > 1:
             pager_lbl.configure(text=f"第 {pending_index + 1} / {len(items)} 条待确认")
-            pager_row.pack(fill=tk.X, pady=(0, 8), before=card_box)
+            pager_row.pack(fill=tk.X, pady=(0, _px(8)), before=card_box)
         else:
             pager_row.pack_forget()
 
-        card_box.pack(fill=tk.BOTH, expand=False)
+        card_box.pack(fill=tk.BOTH, expand=True)
         vm = _card_kind_and_copy(item, policies)
         badge_colors = {
             "accept": ("#DCFCE7", fg_success),
@@ -1476,7 +1538,8 @@ def run_window(
         b_bg, b_fg = badge_colors.get(vm["kind"], ("#DBEAFE", fg_accent))
         card_badge.configure(text=vm["badge"], bg=b_bg, fg=b_fg)
         card_time.configure(text=datetime.fromtimestamp(item["expiresAt"]).strftime("%H:%M") if "expiresAt" in item else "")
-        card_title.configure(text=vm["title"])
+        raw_title = str(vm["title"] or "")
+        card_title.configure(text=raw_title[:67] + "…" if len(raw_title) > 68 else raw_title)
         card_summary.configure(text=vm["summary"])
 
         for w in roles_row.winfo_children():
@@ -1507,15 +1570,15 @@ def run_window(
         details_toggle_btn.configure(text="收起核对细节 ▴" if details_open else "查看核对细节 ▾")
         if details_open:
             if not details_wrap.winfo_manager():
-                details_wrap.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
-                app.update_idletasks()
-            if body.yview()[1] >= 0.999:
-                details_scrolled_bottom = True
+                details_wrap.pack(fill=tk.BOTH, expand=True, pady=(_px(6), 0))
         else:
             if details_wrap.winfo_manager():
                 details_wrap.pack_forget()
-        _sync_approve_visual()
         _render_chrome()
+        if details_open:
+            app.update_idletasks()
+            _sync_visible_scroll()
+        _sync_approve_visual()
 
     def _render_history() -> None:
         for fk, fbtn in filter_buttons.items():
@@ -1589,22 +1652,18 @@ def run_window(
     details_toggle_btn.bind("<Button-1>", _toggle_details)
 
     def _prev_card(_e=None):
-        nonlocal pending_index, details_open, details_scrolled_bottom
+        nonlocal pending_index
         if pending_index > 0:
             _cancel_gestures()
             pending_index -= 1
-            details_open = False
-            details_scrolled_bottom = False
             _render_pending()
 
     def _next_card(_e=None):
-        nonlocal pending_index, details_open, details_scrolled_bottom
+        nonlocal pending_index
         items = _unified_pending_items()
         if pending_index < len(items) - 1:
             _cancel_gestures()
             pending_index += 1
-            details_open = False
-            details_scrolled_bottom = False
             _render_pending()
 
     prev_card_btn.bind("<Button-1>", _prev_card)
