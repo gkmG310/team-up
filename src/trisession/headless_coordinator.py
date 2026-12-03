@@ -53,7 +53,7 @@ def _emit_event(service, *, task_id: str, role: str, kind: str, text: str, meta:
         pass
 
 
-def build_zero_context_handoff(task: dict, branch: dict, attempt: dict) -> dict:
+def build_zero_context_handoff(task: dict, branch: dict, attempt: dict, write_paths=()) -> dict:
     """Build a 5-part zero-context handoff packet for fresh CLI worker launches."""
     task_id = str(task.get("task_id") or attempt.get("task_id") or "")
     role = str(attempt.get("role") or branch.get("role") or "")
@@ -70,7 +70,8 @@ def build_zero_context_handoff(task: dict, branch: dict, attempt: dict) -> dict:
          "items": [f"attempt={attempt.get('attempt_no', '1')}", "零上下文全新 CLI 启动，不继承桌面历史会话"]},
         {"key": "constraints", "title": "真实约束",
          "items": ["只修改当前工作树内文件，禁止 git commit/push 或修改主仓。",
-                   "非交互直接执行，不向用户提问澄清。"]},
+                   "非交互直接执行，不向用户提问澄清。",
+                   *([f"本分支只能修改已批准的相对路径：{'、'.join(write_paths)}"] if write_paths else [])]},
         {"key": "decisions", "title": "已定决策",
          "items": ["交回由协调器托管封装并封存工作树。", f"任务范围：{scope}" if scope else "按派工单范围执行"]},
     ]
@@ -303,7 +304,7 @@ def _result_diagnostic(result):
 _PUBLIC_DIAGNOSTIC_CODES = frozenset(
     {"headless_" + reason for reasons in _RESULT_REASONS.values() for reason in reasons if reason != "completed"}
     | {"headless_claim_unverified", "headless_seal_unverified", "headless_diff_unverified",
-       "headless_no_project_changes",
+       "headless_no_project_changes", "headless_write_scope_mismatch",
        "headless_handback_unverified", "headless_result_overdue", "headless_launch_failed",
        "headless_cli_failed", "headless_coordinator_interrupted", "headless_interrupted_hold",
        "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout"}
@@ -428,6 +429,8 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
 
     task_id, role = attempt["task_id"], attempt["role"]
     task, branch = service.task(task_id), service.branch(task_id, role)
+    write_paths = next((entry["exclusive_paths"] for entry in service.plan(task_id)
+                        if entry["participant"] == role and entry.get("exclusive_paths")), [])
     try:
         wt_meta = json.loads(attempt.get("worktree_json") or "{}")
     except (ValueError, TypeError):
@@ -462,6 +465,7 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
                                     "workspaceIdentity": [attempt["target_workspace_dev"], attempt["target_workspace_ino"]],
                                     "title": task["title"],
                                     "scope": task["scope"], "taskRole": branch["task_role"],
+                                    "writePaths": list(write_paths),
                                     **({"deadline": float(lease["deadline"])} if type(lease.get("deadline")) in (int, float) else {}),
                                     "maxReworkTurns": 3,
                                     "initialContextRatio": initial_ctx,
@@ -469,7 +473,7 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
                                     "verifyMaterial": verify_material,
                                     **({"base": base} if base else {})}}
     if isinstance(task, dict) and isinstance(branch, dict):
-        payload["run"]["handoff"] = build_zero_context_handoff(task, branch, attempt)
+        payload["run"]["handoff"] = build_zero_context_handoff(task, branch, attempt, write_paths)
     if "requestedModel" in lease:
         payload["run"]["requestedModel"] = lease["requestedModel"]
     if "cliPinDigest" in lease:
@@ -694,7 +698,12 @@ def _finish(service, runtime, caller, attempt, lease, result):
                 "无头执行未产生工作树差异（零改动只读交付已延后，须落盘受控工作树工件）",
                 exit_code=EXIT_BLOCKED,
             )
-        service._check_exclusive_paths(task_id, role, [{"path": str(root / item)} for item in changed], str(root))
+        try:
+            service._check_exclusive_paths(task_id, role, [{"path": str(root / item)} for item in changed], str(root))
+        except DomainError as exc:
+            if exc.code == "exclusive_path_violation":
+                stage = "headless_write_scope_mismatch"
+            raise
         stage = "headless_handback_unverified"
         if has_deadline:
             _require_lease_active(lease)

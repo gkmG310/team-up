@@ -187,6 +187,21 @@ class HeadlessDesktopTests(unittest.TestCase):
                          {"reason_code": "headless_no_project_changes"})
         self.assertIsNotNone(coordinator.public_diagnostic("antigravity", raised.exception.code, {}))
 
+        service._hold_manual_worktree.reset_mock()
+        service._check_exclusive_paths.side_effect = DomainError("exclusive_path_violation", "outside scope")
+        with patch("trisession.attempt_worktree._verify_tree_paths"), \
+             patch("trisession.attempt_worktree._worktree_metadata"), \
+             patch("trisession.attempt_worktree._git", return_value=b"out-of-scope.py\0"):
+            with self.assertRaises(DomainError) as raised:
+                coordinator._finish(service, Mock(), Mock(), attempt, {"source": "headless_cli_job"}, result)
+        self.assertEqual(raised.exception.code, "exclusive_path_violation")
+        service._hold_manual_worktree.assert_called_once()
+        held = service._hold_manual_worktree.call_args
+        self.assertEqual(held.args[0]["task_id"], attempt["task_id"])
+        self.assertEqual(held.kwargs, {"reason_code": "headless_write_scope_mismatch"})
+        self.assertEqual(coordinator.public_diagnostic("antigravity", "headless_write_scope_mismatch", {}),
+                         {"reasonCode": "headless_write_scope_mismatch"})
+
     @unittest.skipUnless(os.name == "nt", "requires Windows CreateProcessW")
     def test_utf8_child_env_isolated_and_passed_via_unicode_env_block(self):
         before = dict(os.environ)
@@ -556,6 +571,10 @@ class HeadlessDesktopTests(unittest.TestCase):
             fp2 = desktop.prefix_fingerprint("antigravity", {**base_run, "attemptNo": 2})
             self.assertEqual(fp1, fp2)
             self.assertEqual(len(fp1), 64)
+            scoped_run = {**base_run, "writePaths": ["src/worker.py"]}
+            self.assertNotEqual(desktop.prefix_fingerprint("antigravity", scoped_run), fp1)
+            scoped_command = desktop.command("antigravity", Path("agy.exe"), worktree, scoped_run)
+            self.assertIn('"writePaths":["src/worker.py"]', scoped_command[2])
 
             ag_cli = root / desktop.CLI_PATHS["antigravity"]
             kc_cli = root / desktop.CLI_PATHS["kimicode"]

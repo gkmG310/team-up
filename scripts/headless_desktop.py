@@ -122,12 +122,20 @@ def _zcode_cli_js(executable: Path) -> Path:
     return executable.parent / "resources" / "glm" / "zcode.cjs"
 
 
-def _stable_pinned_spec(run: dict) -> dict[str, str]:
+def _stable_pinned_spec(run: dict) -> dict[str, Any]:
+    write_paths = run.get("writePaths")
+    if write_paths is not None and (not isinstance(write_paths, list) or not all(
+        isinstance(path, str) and _sanitize_cli_text(path) == path for path in write_paths
+    )):
+        raise ValueError("invalid approved write paths")
     return {
         "taskId": _sanitize_cli_text(run.get("taskId")),
         "title": _sanitize_cli_text(run.get("title")),
         "scope": _sanitize_cli_text(run.get("scope")),
         "taskRole": _sanitize_cli_text(run.get("taskRole")),
+        **({"writePaths": write_paths,
+            "writeRule": "Write only the listed paths or descendants of a listed directory. Leave other files untouched."}
+           if write_paths else {}),
     }
 
 

@@ -1576,8 +1576,16 @@ class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
         svc = Mock()
         svc.task.return_value = task
         svc.branch.return_value = branch
+        svc.plan.return_value = [
+            {"participant": "dsh", "exclusive_paths": ["dsh-only.py"]},
+            {"participant": "opencode", "exclusive_paths": ["src/worker.py"]},
+        ]
         payload = coordinator._payload(svc, attempt, {"run": "e" * 64})
+        self.assertEqual(payload["run"]["writePaths"], ["src/worker.py"])
         handoff = payload["run"]["handoff"]
+        command_text = desktop.command("opencode", Path("opencode.exe"), Path("C:/wt/oc"), payload["run"])[-1]
+        self.assertIn("src/worker.py", command_text)
+        self.assertNotIn("dsh-only.py", command_text)
         self.assertTrue(handoff["zeroContext"])
         self.assertEqual([s["key"] for s in handoff["sections"]],
                          ["goal", "files", "progress", "constraints", "decisions"])
