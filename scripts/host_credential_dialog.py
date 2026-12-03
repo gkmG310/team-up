@@ -504,6 +504,49 @@ def write_manual_zcode_provider(
     }
 
 
+def update_isolated_zcode_default_model(
+    target_profile_dir: Path | str,
+    model_id: str,
+    *,
+    status_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Update ONLY defaultModelSelection in an existing isolated Z-Code profile without altering apiKey."""
+    clean_model = str(model_id or "").strip()
+    if not clean_model or clean_model.startswith("-") or not _SAFE_ID_RE.fullmatch(clean_model):
+        raise ValueError("invalid_model_id")
+    profile = Path(os.path.abspath(str(target_profile_dir)))
+    _assert_no_reparse_chain(profile)
+    cfg_path = profile / ".zcode" / "v2" / "provider_config.json"
+    _assert_no_reparse_chain(cfg_path, stop_at=profile)
+    if not os.path.lexists(str(cfg_path)) or not cfg_path.is_file():
+        raise FileNotFoundError("zcode_profile_not_configured")
+    raw_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_doc, dict) or not isinstance(raw_doc.get("config"), dict):
+        raise ValueError("invalid_zcode_profile")
+    cfg = raw_doc["config"]
+    rules = ((cfg.get("providerConfigRules") or {}).get("providerRules"))
+    if not isinstance(rules, list) or not rules:
+        raise ValueError("invalid_zcode_profile")
+    dms = cfg.get("defaultModelSelection") if isinstance(cfg.get("defaultModelSelection"), dict) else {}
+    target_pid = str(dms.get("providerId") or rules[0].get("providerId") or DEFAULT_PROVIDER_ID).strip()
+    matched_rule = next((r for r in rules if isinstance(r, dict) and str(r.get("providerId") or "").strip() == target_pid), rules[0])
+    rcfg = matched_rule.setdefault("config", {})
+    morder = list(rcfg.get("modelOrder") or []) if isinstance(rcfg.get("modelOrder"), list) else []
+    if clean_model not in morder:
+        morder.append(clean_model)
+    rcfg["modelOrder"] = morder
+    cfg["defaultModelSelection"] = {"providerId": str(matched_rule.get("providerId") or target_pid), "modelId": clean_model}
+    _write_isolated_profile_json(profile, raw_doc)
+
+    sp = Path(status_path) if status_path is not None else (profile / "host-credentials-status.json")
+    if os.path.lexists(str(sp)) and sp.is_file():
+        cur_status = read_sanitized_host_status(sp)
+        if cur_status.get("configured"):
+            cur_status["modelId"] = clean_model
+            write_sanitized_host_status(sp, cur_status)
+    return {"ok": True, "role": "zcode", "modelId": clean_model, "providerId": str(matched_rule.get("providerId") or target_pid)}
+
+
 def _registered_zcode_pin(profile: Path) -> dict[str, Any]:
     from trisession.admin_auth import active_console_session_id, get_current_windows_token_identity, verify_protected_path
     from trisession.cc_switch_engine import _medium_desktop_identity

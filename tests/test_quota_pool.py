@@ -446,6 +446,91 @@ class QuotaPoolTest(unittest.TestCase):
             self.assertEqual(len(results), 8)
             self.assertEqual(calls, 1)
 
+    def test_cockpit_sqlite_fallback_zcode_binding_and_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cc_dir = root / "cc-switch"
+            _seed_cc_switch_dir(cc_dir)
+            cockpit = root / "cockpit_tools"
+            cockpit.mkdir()
+            secret_email = "real.secret.user@example.com"
+
+            # Seed Antigravity Cockpit SQLite
+            with closing(sqlite3.connect(str(cockpit / "antigravity_accounts.sqlite"))) as conn:
+                conn.execute(
+                    "CREATE TABLE summaries (source INTEGER, position INTEGER, account_id TEXT, email TEXT, name TEXT, plan_type TEXT)"
+                )
+                conn.execute("INSERT INTO summaries VALUES (0, 0, 'agy_uid_1', ?, 'Owner', 'pro')", (secret_email,))
+                conn.commit()
+            with closing(sqlite3.connect(str(cockpit / "platform-quota-history-v1.sqlite"))) as conn:
+                conn.execute(
+                    "CREATE TABLE quota_observations (platform TEXT, account_id TEXT, account_created_at INTEGER, metric TEXT, label TEXT, observed_at INTEGER, remaining INTEGER, reset_at INTEGER)"
+                )
+                future_ms = int((time.time() + 7200) * 1000)
+                conn.executemany(
+                    "INSERT INTO quota_observations VALUES (?, ?, 1, ?, ?, ?, ?, ?)",
+                    [
+                        ("antigravity", "agy_uid_1", "gemini-5h", "Gemini 5h", 1000, 82, future_ms),
+                        ("antigravity", "agy_uid_1", "gemini-weekly", "Gemini Weekly", 1000, 44, future_ms),
+                        ("antigravity", "agy_uid_1", "3p-5h", "3P 5h", 1000, 95, future_ms),
+                    ],
+                )
+                conn.commit()
+
+            # Seed Codex Cockpit SQLite
+            with closing(sqlite3.connect(str(cockpit / "codex_accounts.sqlite"))) as conn:
+                conn.execute(
+                    "CREATE TABLE summaries (source INTEGER, position INTEGER, account_id TEXT, email TEXT, name TEXT, plan_type TEXT)"
+                )
+                conn.execute("INSERT INTO summaries VALUES (0, 0, 'codex_uid_1', ?, NULL, 'prolite')", (secret_email,))
+                conn.commit()
+            with closing(sqlite3.connect(str(cockpit / "codex-quota-history-v1.sqlite"))) as conn:
+                conn.execute(
+                    "CREATE TABLE quota_samples (account_id TEXT, identity TEXT, minute INTEGER, observed_at INTEGER, short_remaining INTEGER, weekly_remaining INTEGER)"
+                )
+                conn.execute("INSERT INTO quota_samples VALUES ('codex_uid_1', 'id1', 10, 2000, 77, 33)")
+                conn.commit()
+
+            # Seed isolated zcode-profile pointing to OpenCode Go
+            zprof = root / "zcode-profile"
+            (zprof / ".zcode" / "v2").mkdir(parents=True)
+            (zprof / ".zcode" / "v2" / "provider_config.json").write_text(json.dumps({
+                "schemaVersion": 1,
+                "config": {
+                    "defaultModelSelection": {"providerId": "opencode-go-chat", "modelId": "glm-5.3-flash"},
+                    "providerConfigRules": {"providerRules": [{
+                        "providerId": "opencode-go-chat",
+                        "enabled": True,
+                        "config": {"api": {"type": "anthropic-messages", "baseUrl": "https://opencode.ai/zen/go"}},
+                    }]},
+                },
+            }), encoding="utf-8")
+
+            def expired_http(url: str, *, method: str, headers: dict, body: bytes | None, timeout: float):
+                if "opencode.ai" in url:
+                    return 403, {}, b"{}"
+                return 401, {}, b"{}"
+
+            quota_pool.clear_quota_pool_cache()
+            # Without cockpit_dir on a temp cc_dir, isolation must NOT read cockpit_dir or host ~/.cockpit_tools
+            isolated = quota_pool.read_quota_pools(cc_dir, http_fetcher=expired_http, now=900.0)
+            self.assertFalse(any(p.get("source") == "cockpit_tools_sqlite" for p in isolated["pools"].values()))
+
+            snap = quota_pool.read_quota_pools(
+                cc_dir, cockpit_dir=cockpit, zcode_profile_dir=zprof, http_fetcher=expired_http, force_refresh=True, now=901.0
+            )
+            serialized = json.dumps(snap, ensure_ascii=False)
+            self.assertNotIn(secret_email, serialized)
+            codex_pool = snap["pools"][snap["bindings"]["codex"]]
+            agy_pool = snap["pools"][snap["bindings"]["antigravity"]]
+            self.assertEqual(codex_pool["source"], "cockpit_tools_sqlite")
+            self.assertEqual(agy_pool["source"], "cockpit_tools_sqlite")
+            self.assertEqual([s["pct"] for s in codex_pool["subPools"]], [77.0, 33.0])
+            self.assertEqual([s["pct"] for s in agy_pool["subPools"]], [82.0, 44.0, 95.0])
+            self.assertEqual(snap["bindings"].get("zcode"), "opencode-go-shared")
+            self.assertEqual(snap["pools"]["opencode-go-shared"]["status"], "unsupported")
+            self.assertIn("zcode", snap["pools"]["opencode-go-shared"]["sharedByRoles"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

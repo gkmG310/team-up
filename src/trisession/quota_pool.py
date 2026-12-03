@@ -28,6 +28,8 @@ import urllib.request
 from . import cc_switch_engine
 from .ops_engine import ALL_HOSTS, _redact_text
 
+_SITE_OPENCODE_GO_RE = re.compile(r"^https://opencode\.ai/zen/go(?:/v1)?/?$", re.IGNORECASE)
+
 CACHE_TTL_SECONDS = 60.0
 STALE_TTL_SECONDS = 300.0
 DEFAULT_TIMEOUT_SEC = 5.0
@@ -359,6 +361,251 @@ def _subpool(name: str, pct: float | None, reset: str = "") -> dict[str, Any]:
     }
 
 
+def _fmt_reset_epoch(ts_val: object) -> str:
+    if isinstance(ts_val, str):
+        text = ts_val.strip()
+        if not text:
+            return ""
+        try:
+            ts_val = float(text)
+        except ValueError:
+            return _fmt_reset_iso(text)
+    if isinstance(ts_val, bool) or not isinstance(ts_val, (int, float)):
+        return ""
+    val = float(ts_val)
+    if not math.isfinite(val) or val <= 0:
+        return ""
+    sec = val / 1000.0 if val > 1e11 else val
+    return _fmt_reset_seconds(max(0.0, sec - time.time()))
+
+
+def _is_default_cc_switch_dir(cc_dir: Path) -> bool:
+    try:
+        return cc_dir.resolve() == cc_switch_engine.default_cc_switch_dir().resolve()
+    except OSError:
+        return False
+
+
+def _read_cockpit_summaries(db_path: Path, known_secrets: set[str]) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    if not db_path.is_file():
+        return out
+    try:
+        cc_switch_engine._assert_no_reparse_ancestors(db_path)
+        with cc_switch_engine._provider_database(db_path, readonly=True) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "summaries" not in tables:
+                return out
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(summaries)").fetchall()}
+            sel_plan = "plan_type" if "plan_type" in cols else "''"
+            sel_name = "name" if "name" in cols else "''"
+            for aid, email, name, plan_type in conn.execute(
+                f"SELECT account_id, email, {sel_name}, {sel_plan} FROM summaries ORDER BY position"
+            ).fetchall():
+                aid_s = str(aid or "").strip()
+                if not aid_s:
+                    continue
+                if isinstance(email, str) and email.strip():
+                    known_secrets.add(email.strip())
+                masked = mask_email(email) or (str(name or "").strip() if "@" not in str(name or "") else mask_email(name))
+                out[aid_s] = {
+                    "account": masked or aid_s[:10],
+                    "planType": str(plan_type or "").strip(),
+                }
+    except (sqlite3.Error, OSError, PermissionError, ValueError):
+        pass
+    return out
+
+
+def _read_cockpit_antigravity_pools(
+    cockpit_dir: Path,
+    agy_cost: Mapping[str, Any],
+    known_secrets: set[str],
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    obs_db = cockpit_dir / "platform-quota-history-v1.sqlite"
+    if not obs_db.is_file():
+        return {}, None
+    summaries = _read_cockpit_summaries(cockpit_dir / "antigravity_accounts.sqlite", known_secrets)
+    by_acct: dict[str, dict[str, tuple[str, int, Any, int]]] = {}
+    try:
+        cc_switch_engine._assert_no_reparse_ancestors(obs_db)
+        with cc_switch_engine._provider_database(obs_db, readonly=True) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "quota_observations" not in tables:
+                return {}, None
+            rows = conn.execute(
+                """
+                SELECT account_id, metric, label, remaining, reset_at, MAX(observed_at)
+                FROM quota_observations
+                WHERE platform = 'antigravity' AND remaining IS NOT NULL
+                GROUP BY account_id, metric
+                """
+            ).fetchall()
+            for aid, metric, label, remaining, reset_at, observed_at in rows:
+                aid_s = str(aid or "").strip()
+                met_s = str(metric or "").strip()
+                if not aid_s or not met_s or isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
+                    continue
+                obs_num = int(observed_at or 0)
+                if isinstance(aid, str) and "@" in aid:
+                    known_secrets.add(aid)
+                by_acct.setdefault(aid_s, {})[met_s] = (str(label or met_s), int(remaining), reset_at, obs_num)
+    except (sqlite3.Error, OSError, PermissionError, ValueError):
+        return {}, None
+
+    if not by_acct:
+        return {}, None
+
+    primary_metrics = (
+        ("gemini-5h", "Gemini 5 小时"),
+        ("gemini-weekly", "Gemini 每周"),
+        ("3p-5h", "Claude/GPT 5 小时"),
+        ("3p-weekly", "Claude/GPT 每周"),
+    )
+    skip_metrics = {k for k, _ in primary_metrics}
+    pools: dict[str, dict[str, Any]] = {}
+    best_pid: str | None = None
+    best_score = -1.0
+
+    for aid, metrics in by_acct.items():
+        subpools: list[dict[str, Any]] = []
+        for m_key, zh_label in primary_metrics:
+            if m_key in metrics:
+                _lbl, rem, rst, _obs = metrics[m_key]
+                subpools.append(_subpool(zh_label, float(rem), _fmt_reset_epoch(rst)))
+        if not subpools:
+            preferred = ("claude-opus-5-5-high", "claude-sonnet-5-5-high", "gemini-4-neon-high", "gemini-4-carbon-high")
+            picked_keys = [k for k in preferred if k in metrics]
+            if not picked_keys:
+                picked_keys = [k for k in sorted(metrics) if k not in skip_metrics][:4]
+            for m_key in picked_keys:
+                lbl, rem, rst, _obs = metrics[m_key]
+                subpools.append(_subpool(lbl, float(rem), _fmt_reset_epoch(rst)))
+        if not subpools:
+            continue
+        meta = summaries.get(aid) or {}
+        acct_label = meta.get("account") or mask_email(aid) or f"agy-{_short_id(aid)}"
+        pid = f"agy-cockpit-{_short_id(aid)}"
+        pools[pid] = {
+            "id": pid,
+            "provider": "antigravity",
+            "title": "Antigravity AI Pro",
+            "account": acct_label,
+            "status": "ok",
+            "ok": True,
+            "statusText": "正常 · Cockpit 同步",
+            "subPools": subpools,
+            "sharedByRoles": [],
+            "stale": False,
+            "source": "cockpit_tools_sqlite",
+            "errorNote": "",
+            **agy_cost,
+        }
+        avg_rem = sum(float(sp["pct"] or 0.0) for sp in subpools) / len(subpools)
+        if avg_rem > best_score:
+            best_score = avg_rem
+            best_pid = pid
+    return pools, best_pid
+
+
+def _read_cockpit_codex_pools(
+    cockpit_dir: Path,
+    codex_cost: Mapping[str, Any],
+    known_secrets: set[str],
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    samples_db = cockpit_dir / "codex-quota-history-v1.sqlite"
+    if not samples_db.is_file():
+        return {}, None
+    summaries = _read_cockpit_summaries(cockpit_dir / "codex_accounts.sqlite", known_secrets)
+    pools: dict[str, dict[str, Any]] = {}
+    best_pid: str | None = None
+    best_score = -1.0
+    try:
+        cc_switch_engine._assert_no_reparse_ancestors(samples_db)
+        with cc_switch_engine._provider_database(samples_db, readonly=True) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "quota_samples" not in tables:
+                return {}, None
+            rows = conn.execute(
+                """
+                SELECT account_id, short_remaining, weekly_remaining, MAX(observed_at)
+                FROM quota_samples
+                WHERE short_remaining IS NOT NULL OR weekly_remaining IS NOT NULL
+                GROUP BY account_id
+                """
+            ).fetchall()
+            for aid, short_rem, weekly_rem, _obs in rows:
+                aid_s = str(aid or "").strip()
+                if not aid_s:
+                    continue
+                subpools: list[dict[str, Any]] = []
+                if isinstance(short_rem, (int, float)) and not isinstance(short_rem, bool):
+                    subpools.append(_subpool("5 小时额度", float(short_rem)))
+                if isinstance(weekly_rem, (int, float)) and not isinstance(weekly_rem, bool):
+                    subpools.append(_subpool("每周额度", float(weekly_rem)))
+                if not subpools:
+                    continue
+                meta = summaries.get(aid_s) or {}
+                plan = f" ({meta['planType']})" if meta.get("planType") else ""
+                acct_label = (meta.get("account") or mask_email(aid_s) or f"codex-{_short_id(aid_s)}") + plan
+                pid = f"chatgpt-cockpit-{_short_id(aid_s)}"
+                pools[pid] = {
+                    "id": pid,
+                    "provider": "chatgpt_pro",
+                    "title": "ChatGPT Pro · 官方订阅",
+                    "account": acct_label,
+                    "status": "ok",
+                    "ok": True,
+                    "statusText": "正常 · Cockpit 同步",
+                    "subPools": subpools,
+                    "sharedByRoles": [],
+                    "stale": False,
+                    "source": "cockpit_tools_sqlite",
+                    "errorNote": "",
+                    **codex_cost,
+                }
+                avg_rem = sum(float(sp["pct"] or 0.0) for sp in subpools) / len(subpools)
+                if avg_rem > best_score:
+                    best_score = avg_rem
+                    best_pid = pid
+    except (sqlite3.Error, OSError, PermissionError, ValueError):
+        return {}, None
+    return pools, best_pid
+
+
+def _zcode_opencode_go_info(zcode_profile_dir: Path | None, known_secrets: set[str]) -> tuple[bool, str]:
+    if zcode_profile_dir is None:
+        return False, ""
+    cfg_path = zcode_profile_dir / ".zcode" / "v2" / "provider_config.json"
+    data = _safe_read_json(cfg_path)
+    if isinstance(data, Mapping):
+        _collect_secret_strings(data, known_secrets)
+        cfg = data.get("config") if isinstance(data.get("config"), Mapping) else {}
+        pcr = cfg.get("providerConfigRules") if isinstance(cfg.get("providerConfigRules"), Mapping) else {}
+        rules = pcr.get("providerRules")
+        if isinstance(rules, list):
+            for rule in rules:
+                if not isinstance(rule, Mapping) or rule.get("enabled") is False:
+                    continue
+                rcfg = rule.get("config") if isinstance(rule.get("config"), Mapping) else {}
+                api = rcfg.get("api") if isinstance(rcfg.get("api"), Mapping) else {}
+                access = rcfg.get("access") if isinstance(rcfg.get("access"), Mapping) else {}
+                url = str(api.get("baseUrl") or "").strip()
+                pid = str(rule.get("providerId") or "").strip().lower()
+                if _SITE_OPENCODE_GO_RE.fullmatch(url) or "opencode-go" in pid:
+                    key = str(access.get("apiKey") or "").strip()
+                    if key:
+                        known_secrets.add(key)
+                    return True, key
+    status_data = _safe_read_json(zcode_profile_dir / "host-credentials-status.json")
+    if isinstance(status_data, Mapping) and status_data.get("configured"):
+        url = str(status_data.get("baseUrl") or "").strip()
+        pid = str(status_data.get("providerId") or "").strip().lower()
+        if _SITE_OPENCODE_GO_RE.fullmatch(url) or "opencode-go" in pid:
+            return True, ""
+    return False, ""
+
+
 def _classify_fetch_exception(exc: Exception) -> tuple[str, str, str]:
     if isinstance(exc, SSRFBlockedError):
         return "ssrf_blocked", "安全拦截（非白名单或跨域重定向）", "ssrf_blocked"
@@ -653,19 +900,27 @@ def _collect_all_pools(
     *,
     http_fetcher: Callable[..., Any],
     timeout: float,
+    cockpit_dir: Path | None = None,
+    zcode_profile_dir: Path | None = None,
 ) -> dict[str, Any]:
     known_secrets: set[str] = set()
+    use_host_fallbacks = _is_default_cc_switch_dir(cc_dir)
+    eff_cockpit_dir = (
+        Path(cockpit_dir)
+        if cockpit_dir is not None
+        else (Path.home() / ".cockpit_tools" if use_host_fallbacks else None)
+    )
     snapshot, oc_hints = _read_db_hints(cc_dir, known_secrets)
     pools: dict[str, dict[str, Any]] = {}
     bindings: dict[str, str | None] = {role: None for role in ALL_HOSTS}
 
-    # 1. ChatGPT Pro (codex_oauth_auth.json)
+    # 1. ChatGPT Pro (codex_oauth_auth.json -> ~/.codex/auth.json fallback -> Cockpit SQLite fallback)
     codex_data = _safe_read_json(cc_dir / "codex_oauth_auth.json")
+    codex_cost = _role_cost_meta(snapshot, "codex")
     if codex_data is not None:
         _collect_secret_strings(codex_data, known_secrets)
         accounts = codex_data.get("accounts") if isinstance(codex_data.get("accounts"), Mapping) else {}
         default_aid = str(codex_data.get("default_account_id") or "")
-        codex_cost = _role_cost_meta(snapshot, "codex")
         for aid, acct in accounts.items():
             if not isinstance(acct, Mapping):
                 continue
@@ -703,12 +958,56 @@ def _collect_all_pools(
             if bindings["codex"] is None or str(aid) == default_aid:
                 bindings["codex"] = pool_id
 
-    # 2. Kimi Official (kimi_accounts.json)
+    if (bindings["codex"] is None or not pools[bindings["codex"]]["ok"]) and use_host_fallbacks:
+        codex_native = _safe_read_json(Path.home() / ".codex" / "auth.json")
+        if codex_native is not None:
+            _collect_secret_strings(codex_native, known_secrets)
+            toks = codex_native.get("tokens") if isinstance(codex_native.get("tokens"), Mapping) else {}
+            native_tok = toks.get("access_token") or codex_native.get("OPENAI_API_KEY")
+            if isinstance(native_tok, str) and native_tok.strip():
+                headers = {"Authorization": f"Bearer {native_tok.strip()}", "Accept": "application/json"}
+                acct_id = toks.get("account_id")
+                if isinstance(acct_id, str) and acct_id.strip():
+                    headers["ChatGPT-Account-Id"] = acct_id.strip()
+                status, st_text, payload, note = _fetch_json_status(
+                    http_fetcher, _ENDPOINT_CHATGPT_USAGE, headers=headers, timeout=timeout
+                )
+                subpools = _parse_chatgpt_usage(payload) if status == "ok" and payload is not None else []
+                if status == "ok" and subpools:
+                    for expired_pid in [k for k, v in list(pools.items()) if v.get("provider") == "chatgpt_pro" and not v.get("ok")]:
+                        pools.pop(expired_pid, None)
+                    pid = "chatgpt-pro-native"
+                    pools[pid] = {
+                        "id": pid,
+                        "provider": "chatgpt_pro",
+                        "title": "ChatGPT Pro · 官方订阅",
+                        "account": "本机 Codex 登录",
+                        "status": "ok",
+                        "ok": True,
+                        "statusText": "正常",
+                        "subPools": subpools,
+                        "sharedByRoles": [],
+                        "stale": False,
+                        "source": "chatgpt_wham_usage",
+                        "errorNote": "",
+                        **codex_cost,
+                    }
+                    bindings["codex"] = pid
+
+    if (bindings["codex"] is None or not pools[bindings["codex"]]["ok"]) and eff_cockpit_dir is not None:
+        cp_codex, cp_codex_best = _read_cockpit_codex_pools(eff_cockpit_dir, codex_cost, known_secrets)
+        if cp_codex:
+            for expired_pid in [k for k, v in list(pools.items()) if v.get("provider") == "chatgpt_pro" and not v.get("ok")]:
+                pools.pop(expired_pid, None)
+            pools.update(cp_codex)
+            bindings["codex"] = cp_codex_best
+
+    # 2. Kimi Official (kimi_accounts.json -> ~/.kimi-code/credentials/kimi-code.json fallback)
     kimi_data = _safe_read_json(cc_dir / "kimi_accounts.json")
+    kimi_cost = _role_cost_meta(snapshot, "kimicode")
     if kimi_data is not None:
         _collect_secret_strings(kimi_data, known_secrets)
         accounts = kimi_data.get("accounts") if isinstance(kimi_data.get("accounts"), Mapping) else {}
-        kimi_cost = _role_cost_meta(snapshot, "kimicode")
         for aid, acct in accounts.items():
             if not isinstance(acct, Mapping):
                 continue
@@ -747,12 +1046,44 @@ def _collect_all_pools(
             if bindings["kimicode"] is None:
                 bindings["kimicode"] = pool_id
 
-    # 3. Antigravity (ALL accounts in agy_accounts.json)
+    if (bindings["kimicode"] is None or not pools[bindings["kimicode"]]["ok"]) and use_host_fallbacks:
+        kc_cred = _safe_read_json(Path.home() / ".kimi-code" / "credentials" / "kimi-code.json")
+        if kc_cred is not None:
+            _collect_secret_strings(kc_cred, known_secrets)
+            ktok = kc_cred.get("access_token") or kc_cred.get("token")
+            if isinstance(ktok, str) and ktok.strip():
+                headers = {"Authorization": f"Bearer {ktok.strip()}", "Accept": "application/json"}
+                status, st_text, payload, note = _fetch_json_status(
+                    http_fetcher, _ENDPOINT_KIMI_USAGE, headers=headers, timeout=timeout
+                )
+                subpools = _parse_kimi_usage(payload) if status == "ok" and payload is not None else []
+                if status == "ok" and subpools:
+                    for expired_pid in [k for k, v in list(pools.items()) if v.get("provider") == "kimi_official" and not v.get("ok")]:
+                        pools.pop(expired_pid, None)
+                    pid = "kimi-official-native"
+                    pools[pid] = {
+                        "id": pid,
+                        "provider": "kimi_official",
+                        "title": "Kimi Official · 官方订阅",
+                        "account": "本机 Kimi Code 登录",
+                        "status": "ok",
+                        "ok": True,
+                        "statusText": "正常",
+                        "subPools": subpools,
+                        "sharedByRoles": [],
+                        "stale": False,
+                        "source": "kimi_coding_usages",
+                        "errorNote": "",
+                        **kimi_cost,
+                    }
+                    bindings["kimicode"] = pid
+
+    # 3. Antigravity (ALL accounts in agy_accounts.json -> Cockpit SQLite fallback)
     agy_data = _safe_read_json(cc_dir / "agy_accounts.json")
+    agy_cost = _role_cost_meta(snapshot, "antigravity")
     if agy_data is not None:
         _collect_secret_strings(agy_data, known_secrets)
         accounts = agy_data.get("accounts") if isinstance(agy_data.get("accounts"), Mapping) else {}
-        agy_cost = _role_cost_meta(snapshot, "antigravity")
         for aid, acct in accounts.items():
             if not isinstance(acct, Mapping):
                 continue
@@ -803,14 +1134,28 @@ def _collect_all_pools(
             if bindings["antigravity"] is None or (status == "ok" and not pools[bindings["antigravity"]]["ok"]):
                 bindings["antigravity"] = pool_id
 
-    # 4. OpenCode Go (shared pool across configured roles)
+    if (bindings["antigravity"] is None or not pools[bindings["antigravity"]]["ok"]) and eff_cockpit_dir is not None:
+        cp_agy, cp_agy_best = _read_cockpit_antigravity_pools(eff_cockpit_dir, agy_cost, known_secrets)
+        if cp_agy:
+            for expired_pid in [k for k, v in list(pools.items()) if v.get("provider") == "antigravity" and not v.get("ok")]:
+                pools.pop(expired_pid, None)
+            pools.update(cp_agy)
+            bindings["antigravity"] = cp_agy_best
+
+    # 4. OpenCode Go (shared pool across configured roles + optional Z-Code)
     oc_hint = oc_hints[0] if oc_hints else {"roles": [], "hasSecret": False, "secret": ""}
     oc_roles = list(oc_hint["roles"])
-    if oc_roles or "opencode" in (snapshot.get("quotas") or {}):
-        if "opencode" not in oc_roles:
-            oc_roles.append("opencode")
+    opencode_active = ("opencode" in oc_roles) or ("opencode" in (snapshot.get("quotas") or {}))
+    if opencode_active and "opencode" not in oc_roles:
+        oc_roles.append("opencode")
+    zcode_oc_go, zcode_oc_secret = _zcode_opencode_go_info(
+        Path(zcode_profile_dir) if zcode_profile_dir else None, known_secrets
+    )
+    if zcode_oc_go and "zcode" not in oc_roles:
+        oc_roles.append("zcode")
+    if oc_roles:
         oc_cost = _role_cost_meta(snapshot, "opencode")
-        secret = str(oc_hint.get("secret") or "")
+        secret = str(oc_hint.get("secret") or "") or zcode_oc_secret
         if not secret:
             status, st_text, subpools, note = "auth_expired", "登录已过期，请重登", [], "missing_token"
         else:
@@ -821,6 +1166,8 @@ def _collect_all_pools(
             subpools = _parse_opencode_go_usage(payload) if status == "ok" and payload is not None else []
             if status == "ok" and not subpools:
                 status, st_text = "no_samples", "暂无消费样本"
+            elif status == "auth_expired" and note == "http_403":
+                status, st_text = "unsupported", "官方未开放 API Key 查余额 · 推理可用"
         pools["opencode-go-shared"] = {
             "id": "opencode-go-shared",
             "provider": "opencode_go",
@@ -836,7 +1183,10 @@ def _collect_all_pools(
             "errorNote": note,
             **oc_cost,
         }
-        bindings["opencode"] = "opencode-go-shared"
+        if opencode_active:
+            bindings["opencode"] = "opencode-go-shared"
+        if zcode_oc_go:
+            bindings["zcode"] = "opencode-go-shared"
 
     # 5. DeepSeek Harness (official quota API unsupported; preserve local cost & cache hit)
     dsh_cost = _role_cost_meta(snapshot, "dsh")
@@ -881,13 +1231,18 @@ def _collect_all_pools(
 def read_quota_pools(
     cc_switch_dir: Path | str | None = None,
     *,
+    cockpit_dir: Path | str | None = None,
+    zcode_profile_dir: Path | str | None = None,
     force_refresh: bool = False,
     http_fetcher: Callable[..., Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Read-only two-layer Role -> Binding -> QuotaPool snapshot with 60s TTL & single-flight."""
     base_dir = Path(cc_switch_dir) if cc_switch_dir is not None else cc_switch_engine.default_cc_switch_dir()
-    cache_key = str(base_dir.resolve()) if base_dir.exists() else str(base_dir)
+    cp_key = str(Path(cockpit_dir).resolve()) if cockpit_dir is not None and Path(cockpit_dir).exists() else str(cockpit_dir or "")
+    zc_key = str(Path(zcode_profile_dir).resolve()) if zcode_profile_dir is not None and Path(zcode_profile_dir).exists() else str(zcode_profile_dir or "")
+    base_key = str(base_dir.resolve()) if base_dir.exists() else str(base_dir)
+    cache_key = f"{base_key}|{cp_key}|{zc_key}"
     eff_now = float(now) if now is not None else time.monotonic()
     fetcher = http_fetcher if http_fetcher is not None else _default_http_fetcher
 
@@ -937,7 +1292,13 @@ def read_quota_pools(
     assert inflight is not None
     result: dict[str, Any] | None = None
     try:
-        result = _collect_all_pools(base_dir, http_fetcher=fetcher, timeout=DEFAULT_TIMEOUT_SEC)
+        result = _collect_all_pools(
+            base_dir,
+            http_fetcher=fetcher,
+            timeout=DEFAULT_TIMEOUT_SEC,
+            cockpit_dir=Path(cockpit_dir) if cockpit_dir is not None else None,
+            zcode_profile_dir=Path(zcode_profile_dir) if zcode_profile_dir is not None else None,
+        )
     except BaseException as exc:
         inflight.error = exc
         raise

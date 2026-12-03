@@ -139,6 +139,16 @@
   const chatDiffBtn = document.getElementById("chat-diff-btn");
   const composerModeSelect = document.getElementById("composer-mode");
   const leadSelect = document.getElementById("lead-select");
+  const composerModelWrap = document.getElementById("composer-model-wrap");
+  const composerModelBtn = document.getElementById("composer-model-btn");
+  const composerModelBtnLabel = document.getElementById("composer-model-btn-label");
+  const composerModelQuotaTag = document.getElementById("composer-model-quota-tag");
+  const composerModelPopover = document.getElementById("composer-model-popover");
+  const composerModelRolesEl = document.getElementById("composer-model-roles");
+  const composerModelFlyoutEl = document.getElementById("composer-model-flyout");
+  const composerModelQuotaLink = document.getElementById("composer-model-quota-link");
+  let activeModelHoverRole = "";
+  let applyingDefaultModel = false;
   const sseStatusPill = document.getElementById("sse-status-pill");
   const pauseBanner = document.getElementById("v4-pause-banner");
   const connBanner = document.getElementById("v4-conn-banner");
@@ -2292,6 +2302,25 @@
     return { pct: null, label: roleId === "dsh" ? "未开放" : "—" };
   }
 
+  function activeDisplayRoles(extraSources = []) {
+    const out = [...roles];
+    let hasZcode = Boolean(modelsCatalog?.zcode || liveQuotaPoolsData?.bindings?.zcode);
+    for (const src of extraSources) {
+      if (!src || typeof src !== "object") continue;
+      if (Array.isArray(src)) {
+        if (src.some((it) => it && (it.id === "zcode" || it.role === "zcode") && it.state !== "unbound")) {
+          hasZcode = true;
+        }
+      } else if (src.zcode != null) {
+        hasZcode = true;
+      }
+    }
+    if (hasZcode && optInRoles.zcode) {
+      out.push(["zcode", optInRoles.zcode[0], optInRoles.zcode[1]]);
+    }
+    return out;
+  }
+
   function modelTierText(roleId, modelId) {
     const id = typeof modelId === "string" ? modelId.trim() : "";
     const roleEntry = modelsCatalog?.[roleId];
@@ -2299,18 +2328,220 @@
       ? roleEntry.availableModels
       : (Array.isArray(roleEntry?.models) ? roleEntry.models : []);
     if (!id) {
-      const defId = roleEntry?.defaultModel || "";
-      const defLabel = roleEntry?.defaultDisplayName || list.find((m) => m?.id === defId)?.displayName || "";
+      const defId = roleEntry?.selectedModel || roleEntry?.defaultModel || "";
+      const defHit = list.find((m) => m?.id === defId);
+      const defLabel = (defHit?.displayName && defHit.displayName !== "未识别档位")
+        ? defHit.displayName
+        : (roleEntry?.defaultDisplayName && roleEntry.defaultDisplayName !== "未识别档位" ? roleEntry.defaultDisplayName : defId);
       return defLabel ? `默认 · ${defLabel}` : "默认档位";
     }
     const hit = list.find((m) => m?.id === id);
-    return hit?.displayName ? `${hit.displayName}` : "未识别档位";
+    if (hit?.displayName && hit.displayName !== "未识别档位") return `${hit.displayName}`;
+    return id;
+  }
+
+  function shortModelLabel(roleId) {
+    const roleEntry = modelsCatalog?.[roleId];
+    const cur = roleEntry?.selectedModel || roleEntry?.defaultModel || "";
+    if (!cur) return "默认";
+    const list = Array.isArray(roleEntry?.availableModels) ? roleEntry.availableModels : [];
+    const hit = list.find((m) => m?.id === cur);
+    const lbl = (hit?.displayName && hit.displayName !== "未识别档位") ? hit.displayName : cur;
+    return lbl.replace(/^opencode-go\//i, "");
+  }
+
+  function updateComposerModelUi() {
+    if (!composerModelBtnLabel) return;
+    const activeLead = String(leadSelect?.value || "antigravity").trim().toLowerCase();
+    const displayRoles = activeDisplayRoles();
+    const fallbackRole = displayRoles.find(([rid]) => rid === activeLead)?.[0]
+      || displayRoles.find(([rid]) => modelsCatalog?.[rid]?.selectedModel || modelsCatalog?.[rid]?.defaultModel)?.[0]
+      || "codex";
+    const curModel = shortModelLabel(fallbackRole);
+    composerModelBtnLabel.textContent = curModel && curModel !== "默认"
+      ? `${humanRoleName(fallbackRole)} · ${curModel}`
+      : "各端模型";
+
+    if (composerModelQuotaTag) {
+      const poolsMap = new Map(normalizeQuotaPoolsArray(liveQuotaPoolsData?.pools).map((p) => [p.id, p]));
+      const pid = liveQuotaPoolsData?.bindings?.[fallbackRole];
+      const pool = pid ? poolsMap.get(pid) : null;
+      const subs = pool ? validPoolSubPools(pool) : [];
+      const minPct = subs.length ? Math.min(...subs.map((s) => s.pct)) : null;
+      if (minPct !== null && Number.isFinite(minPct)) {
+        composerModelQuotaTag.textContent = `${minPct}%`;
+        composerModelQuotaTag.hidden = false;
+      } else {
+        composerModelQuotaTag.hidden = true;
+      }
+    }
+    if (composerModelPopover && !composerModelPopover.hidden) {
+      if (composerModelPopover.contains(document.activeElement)) {
+        for (const el of composerModelRolesEl?.children || []) {
+          const rid = el.dataset?.role;
+          const curSpan = el.querySelector?.(".composer-model-role-cur");
+          if (rid && curSpan) curSpan.textContent = shortModelLabel(rid);
+        }
+      } else {
+        renderComposerModelPopover();
+      }
+    }
+  }
+
+  async function applyRoleDefaultModel(roleId, modelId) {
+    if (applyingDefaultModel) return;
+    applyingDefaultModel = true;
+    try {
+      const res = await apiJson("/api/models/default", {
+        method: "POST",
+        body: { role: roleId, modelId: modelId || "" },
+      });
+      if (!res.ok) {
+        showToast(`模型切换失败（${res.data?.code || "请求未受理"}）`, "warn");
+        return;
+      }
+      if (res.data?.roles && typeof res.data.roles === "object") {
+        modelsCatalog = res.data.roles;
+      } else {
+        await loadModelsCatalog();
+      }
+      const activeTask = findActiveTask();
+      const unsubmittedDraft = activeTask && !activeTask.requestId && !activeTask.taskId && activeTask.draft?.blueprintId;
+      if (unsubmittedDraft && modelsCatalog?.[roleId]?.supportsCliOverride
+          && roleId !== (activeTask.draft.leadRole || "codex")
+          && approvalTierSelect?.value !== "strict"
+          && activeTask.draft.exclusivePaths?.[roleId]?.length) {
+        await reviseBlueprint(activeTask, { mutations: { modelOverrides: { [roleId]: modelId || "" } } });
+      }
+      updateComposerModelUi();
+      renderComposerModelPopover();
+      if (activeDrawer === "blueprint") renderBlueprintDrawer();
+      if (opsDrawer && !opsDrawer.hidden) void loadOpsStatus();
+      const label = modelId ? shortModelLabel(roleId) : "端默认";
+      showToast(`已将 ${humanRoleName(roleId)} 默认模型设为 ${label}`, "ok");
+    } finally {
+      applyingDefaultModel = false;
+    }
+  }
+
+  function renderComposerModelFlyout(roleId) {
+    if (!composerModelFlyoutEl) return;
+    const roleEntry = modelsCatalog?.[roleId] || {};
+    const avail = Array.isArray(roleEntry.availableModels) ? roleEntry.availableModels : [];
+    const curId = roleEntry.selectedModel || roleEntry.defaultModel || "";
+    const defId = roleEntry.defaultModel || "";
+    const canExecOverride = Boolean(roleEntry.supportsCliOverride || roleEntry.supportsProfileDefaultUpdate);
+
+    const head = node("div", "", "composer-model-flyout-head");
+    head.append(
+      node("strong", `${humanRoleName(roleId)} 模型`),
+      node("span", canExecOverride ? "选择后立即设为该端默认模型" : "仅记录偏好 · 实际运行模型由桌面端控制"),
+    );
+
+    const items = [head];
+    if (!avail.length) {
+      items.push(node("div", "当前未探出可用模型清单", "composer-model-opt-sub"));
+      composerModelFlyoutEl.replaceChildren(...items);
+      return;
+    }
+
+    const followSelected = !roleEntry.workbenchOverride;
+    const defBtn = node("button", "", "composer-model-opt" + (followSelected ? " is-selected" : ""));
+    defBtn.type = "button";
+    defBtn.append(
+      node("span", defId ? `跟随端默认 (${defId})` : "跟随端默认"),
+      followSelected ? svgIcon("icon-check") : node("span", ""),
+    );
+    defBtn.addEventListener("click", () => void applyRoleDefaultModel(roleId, ""));
+    items.push(defBtn);
+
+    for (const m of avail) {
+      const mid = String(m?.id || "").trim();
+      if (!mid) continue;
+      const selected = Boolean(roleEntry.workbenchOverride && curId === mid);
+      const disp = (m.displayName && m.displayName !== "未识别档位" && m.displayName !== mid)
+        ? `${m.displayName} · ${mid}`
+        : mid;
+      const optBtn = node("button", "", "composer-model-opt" + (selected ? " is-selected" : ""));
+      optBtn.type = "button";
+      const txtSpan = node("span", disp);
+      const rightTag = selected
+        ? svgIcon("icon-check")
+        : node("span", defId === mid ? "端默认" : "", "composer-model-opt-sub");
+      optBtn.append(txtSpan, rightTag);
+      optBtn.addEventListener("click", () => void applyRoleDefaultModel(roleId, mid));
+      items.push(optBtn);
+    }
+    composerModelFlyoutEl.replaceChildren(...items);
+  }
+
+  function renderComposerModelPopover() {
+    if (!composerModelRolesEl || !composerModelFlyoutEl) return;
+    const displayRoles = activeDisplayRoles();
+    if (!activeModelHoverRole || !displayRoles.some(([rid]) => rid === activeModelHoverRole)) {
+      activeModelHoverRole = displayRoles[0]?.[0] || "codex";
+    }
+    const roleBtns = displayRoles.map(([roleId, roleName], idx) => {
+      const btn = node("button", "", "composer-model-role-btn" + (activeModelHoverRole === roleId ? " is-active" : ""));
+      btn.type = "button";
+      const meta = node("span", "", "composer-model-role-meta");
+      meta.append(agentAvatar(roleId, "is-sm"), node("strong", roleName));
+      const right = node("span", "", "composer-model-role-right");
+      right.append(node("span", shortModelLabel(roleId), "composer-model-role-cur"), svgIcon("icon-chevron-right"));
+      btn.append(meta, right);
+      const selectHoverRole = () => {
+        activeModelHoverRole = roleId;
+        for (const el of composerModelRolesEl.children) {
+          el.classList.toggle("is-active", el.dataset.role === roleId);
+        }
+        renderComposerModelFlyout(roleId);
+      };
+      btn.dataset.role = roleId;
+      btn.addEventListener("mouseenter", selectHoverRole);
+      btn.addEventListener("click", selectHoverRole);
+      btn.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          const next = composerModelRolesEl.children[(idx + 1) % composerModelRolesEl.children.length];
+          next?.focus();
+          next?.click();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          const prev = composerModelRolesEl.children[(idx - 1 + composerModelRolesEl.children.length) % composerModelRolesEl.children.length];
+          prev?.focus();
+          prev?.click();
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          selectHoverRole();
+          composerModelFlyoutEl.querySelector("button")?.focus();
+        }
+      });
+      return btn;
+    });
+    composerModelRolesEl.replaceChildren(...roleBtns);
+    renderComposerModelFlyout(activeModelHoverRole);
+  }
+
+  function setComposerModelPopoverOpen(open) {
+    if (!composerModelPopover || !composerModelBtn) return;
+    composerModelPopover.hidden = !open;
+    composerModelBtn.setAttribute("aria-expanded", String(open));
+    if (open) {
+      composerModelPopover.classList.remove("is-align-right");
+      if (!modelsCatalog) void loadModelsCatalog();
+      renderComposerModelPopover();
+      const rect = composerModelPopover.getBoundingClientRect();
+      if (rect.right > window.innerWidth - 12) {
+        composerModelPopover.classList.add("is-align-right");
+      }
+    }
   }
 
   async function loadModelsCatalog() {
     const res = await apiJson("/api/models");
     if (res.ok && res.data?.roles && typeof res.data.roles === "object") {
       modelsCatalog = res.data.roles;
+      updateComposerModelUi();
       if (activeDrawer === "blueprint") renderBlueprintDrawer();
     }
   }
@@ -2711,7 +2942,29 @@
   approvalsRefreshBtn?.addEventListener("click", () => void loadApprovalHistory());
   approvalsFilterSelect?.addEventListener("change", () => void loadApprovalHistory());
   opsLeadSwitchBtn?.addEventListener("click", () => void requestControllerSwitch());
+  opsRebindRoleSelect?.addEventListener("change", () => syncRebindRoleUi());
   opsRebindRequestBtn?.addEventListener("click", () => void requestSessionRebind());
+  syncRebindRoleUi();
+  composerModelBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setComposerModelPopoverOpen(Boolean(composerModelPopover?.hidden));
+  });
+  composerModelQuotaLink?.addEventListener("click", () => {
+    setComposerModelPopoverOpen(false);
+    setView("quota");
+  });
+  leadSelect?.addEventListener("change", () => updateComposerModelUi());
+  document.addEventListener("click", (e) => {
+    if (composerModelPopover && !composerModelPopover.hidden && composerModelWrap && !composerModelWrap.contains(e.target)) {
+      setComposerModelPopoverOpen(false);
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && composerModelPopover && !composerModelPopover.hidden) {
+      setComposerModelPopoverOpen(false);
+      composerModelBtn?.focus();
+    }
+  });
   blueprintDrawerClose?.addEventListener("click", () => setDrawer(""));
   draftsDrawerClose?.addEventListener("click", () => setDrawer(""));
   navPendingDraftsBtn?.addEventListener("click", () => setDrawer("drafts"));
@@ -2993,7 +3246,8 @@
     return node("span", label, "status-badge status-" + tone);
   }
 
-  for (const [role, name] of roles) {
+  function ensureSessionRow(role, name) {
+    if (sessions.has(role)) return sessions.get(role);
     const row = node("li", "", "workbench-session");
     const select = node("button", "", "workbench-session-select");
     select.type = "button";
@@ -3009,7 +3263,13 @@
     });
     row.append(select, details);
     sessionList.append(row);
-    sessions.set(role, { select, details });
+    const entry = { select, details };
+    sessions.set(role, entry);
+    return entry;
+  }
+
+  for (const [role, name] of roles) {
+    ensureSessionRow(role, name);
   }
 
   function applyFilter() {
@@ -3079,7 +3339,7 @@
 
   function avgMetricRatio(quotaMap, key) {
     const vals = [];
-    for (const [role] of roles) {
+    for (const [role] of activeDisplayRoles([quotaMap])) {
       const n = validQuotaRatio(quotaMap?.[role]?.[key]);
       if (n !== null) vals.push(n);
     }
@@ -3173,6 +3433,7 @@
       showToast("已刷新官方订阅与本地额度池", "ok");
     }
     if (changed) {
+      updateComposerModelUi();
       if (activeView === "quota") renderQuotaDashboard();
       else if (activeView === "task") {
         const activeTask = findActiveTask();
@@ -3230,7 +3491,7 @@
 
     if (quotaBindingsCard && quotaBindingsList) {
       const bindingRows = [];
-      for (const [roleId, roleName] of roles) {
+      for (const [roleId, roleName] of activeDisplayRoles([bindings])) {
         const boundPoolId = bindings[roleId] || "";
         const boundPool = poolsList.find((p) => p.id === boundPoolId)
           || poolsList.find((p) => Array.isArray(p.sharedByRoles) && p.sharedByRoles.includes(roleId))
@@ -4577,10 +4838,12 @@
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
     const quotaMap = liveQuotasOverride || stardust?.quota || {};
     let verifiedCount = 0;
-    for (const [role] of roles) {
+    let addedSessionRow = false;
+    for (const [role, roleName] of activeDisplayRoles([saved, active, quotaMap])) {
       const binding = saved.find((item) => item.id === role);
       const agent = active.find((item) => item.id === role);
-      const { select, details } = sessions.get(role);
+      if (!sessions.has(role)) addedSessionRow = true;
+      const { select, details } = ensureSessionRow(role, roleName);
       details.replaceChildren();
       select.dataset.state = agent?.activity?.state || binding?.state || "";
       if (binding?.state === "verified") verifiedCount += 1;
@@ -4603,6 +4866,10 @@
       const badgeCount = active.length || verifiedCount;
       railSessionsBadge.textContent = badgeCount ? String(badgeCount) : "";
       railSessionsBadge.hidden = !badgeCount;
+    }
+    if (addedSessionRow) {
+      applyFilter();
+      updateComposerModelUi();
     }
 
     updateDiff(snapshot, active);
@@ -5069,7 +5336,7 @@
     }
     const hostList = node("div", "", "ops-host-list");
     const hostsMap = card.hosts && typeof card.hosts === "object" ? card.hosts : {};
-    for (const [roleId, roleName] of roles) {
+    for (const [roleId, roleName] of activeDisplayRoles([hostsMap])) {
       const info = hostsMap[roleId];
       if (!info) continue;
       const [hLabel, hTone] = opsHostLabels[info.status] || [info.status || "未知", "muted"];
@@ -5245,9 +5512,35 @@
     opsAdminFeedback.textContent = `未受理：${res.data?.code || "请核对当前主控绑定与在途任务"}`;
   }
 
+  function syncRebindRoleUi() {
+    if (!opsRebindRoleSelect) return;
+    const isZcode = String(opsRebindRoleSelect.value || "").trim().toLowerCase() === "zcode";
+    if (opsRebindTargetInput) {
+      opsRebindTargetInput.disabled = isZcode;
+      if (isZcode) opsRebindTargetInput.value = "";
+      opsRebindTargetInput.placeholder = isZcode
+        ? "Z-Code 为隔离凭据端，点右侧按钮打开安全配置窗"
+        : "原生端填新会话 ID（手动端留空）";
+    }
+    if (opsRebindRequestBtn) {
+      opsRebindRequestBtn.textContent = isZcode ? "配置/更换 Z-Code 凭据" : "申请换绑";
+    }
+  }
+
   async function requestSessionRebind() {
     if (!opsRebindRoleSelect || !opsAdminFeedback) return;
     const role = String(opsRebindRoleSelect.value || "").trim().toLowerCase();
+    if (role === "zcode") {
+      opsAdminFeedback.textContent = "正在打开本地安全凭据配置窗…";
+      const out = await apiJson("/api/ops/credential-dialog", {
+        method: "POST",
+        body: { role: "zcode" },
+      }).catch(() => ({ ok: false }));
+      opsAdminFeedback.textContent = out.ok
+        ? "已打开 Z-Code 本地凭据配置窗，完成后点上方「自检」刷新状态。"
+        : "暂无法拉起本地配置窗，请确认桌面处于普通权限会话。";
+      return;
+    }
     const targetId = String(opsRebindTargetInput?.value || "").trim();
     const body = { role, project_id: activeProjectId || "proj-default" };
     if (targetId) body.target_id = targetId;
@@ -6385,6 +6678,17 @@
                              "leadRole", "modelOverrides", "workflow"]) {
           wireDraft[field] = frozenDraft[field];
         }
+      } else if (wireDraft.exclusivePaths && modelsCatalog && typeof modelsCatalog === "object" && approvalTierSelect?.value !== "strict") {
+        const directMo = {};
+        const directLead = String(wireDraft.leadRole || "codex").trim().toLowerCase();
+        for (const roleId of Object.keys(wireDraft.exclusivePaths)) {
+          if (roleId === directLead) continue;
+          const entry = modelsCatalog[roleId];
+          if (entry?.workbenchOverride && entry?.supportsCliOverride && typeof entry?.selectedModel === "string" && entry.selectedModel.trim()) {
+            directMo[roleId] = entry.selectedModel.trim();
+          }
+        }
+        if (Object.keys(directMo).length) wireDraft.modelOverrides = directMo;
       }
       const response = await fetch("/api/drafts/propose", {
         method: "POST", headers: postHeaders,

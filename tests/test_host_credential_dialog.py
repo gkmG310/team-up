@@ -432,6 +432,100 @@ class WorkbenchCredentialApiTests(TeamUp20WorkbenchApiTests):
             self.assertNotIn(b"must-strip-if-ever-present", raw3)
             self.assertFalse(json.loads(raw3)["credentialHosts"][0]["configured"])
 
+    def test_models_default_post_persists_updates_zcode_profile_and_quotas_merge_pools(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shared_dir = root / "public"
+            shared_dir.mkdir(parents=True)
+            zprof = root / "zcode-profile"
+            (zprof / ".zcode" / "v2").mkdir(parents=True)
+            hcd.write_manual_zcode_provider(
+                zprof, api_key="sk-fixture-preserve-key-999", model_id="glm-5.3-flash"
+            )
+            hcd.write_sanitized_host_status(
+                zprof / "host-credentials-status.json",
+                {"role": "zcode", "configured": True, "verified": True, "modelId": "glm-5.3-flash"},
+            )
+
+            sample_models = {
+                "schema": "teamup.model_probe.v1",
+                "probedAt": "2026-12-04T00:00:00Z",
+                "roles": {
+                    "codex": {
+                        "defaultModel": "gpt-6.2-sol",
+                        "availableModels": [{"id": "gpt-6.2-sol"}, {"id": "gpt-6-astra"}],
+                        "supportsCliOverride": True,
+                    },
+                    "zcode": {
+                        "defaultModel": "glm-5.3-flash",
+                        "availableModels": [{"id": "glm-5.3-flash"}, {"id": "kimi-k3.1-pro"}],
+                        "supportsCliOverride": False,
+                        "supportsProfileDefaultUpdate": True,
+                    },
+                },
+            }
+            sample_pools = {
+                "schema": "teamup.quota_pools.v1",
+                "syncedAt": "2026-12-04T00:00:00Z",
+                "bindings": {"codex": "chatgpt-pro-native"},
+                "pools": {
+                    "chatgpt-pro-native": {
+                        "id": "chatgpt-pro-native",
+                        "status": "ok",
+                        "ok": True,
+                        "source": "chatgpt_wham_usage",
+                        "subPools": [{"name": "5h", "pct": 91.0, "remainingRatio": 0.91}],
+                    }
+                },
+            }
+            server, origin, _, _ = self._start_server(
+                shared_config_dir=shared_dir,
+                snapshot={
+                    "contractVersion": "2.2.0",
+                    "projectId": "proj-default",
+                    "stardust": {"quota": {"codex": {"remainingRatio": None}}},
+                    "bindingSessions": [{"id": "codex", "state": "verified"}],
+                    "agents": [{"id": "codex", "activity": {"state": "idle"}}],
+                },
+                models_provider=lambda **_kw: sample_models,
+                quota_pools_provider=lambda **_kw: sample_pools,
+            )
+            port = server.server_port
+            headers = {"Host": f"127.0.0.1:{port}", "Origin": origin, "Sec-Fetch-Site": "same-origin"}
+
+            # Unlisted model fails closed with 400
+            bad_st, bad_raw, _ = self._req(
+                port, "POST", "/api/models/default",
+                body={"role": "codex", "modelId": "not-in-catalog"},
+                headers={**headers, "Content-Type": "application/json"},
+            )
+            self.assertEqual(bad_st, 400)
+            self.assertEqual(json.loads(bad_raw)["code"], "bad_model_override")
+
+            # Valid switch updates zcode-profile defaultModelSelection without altering apiKey
+            ok_st, ok_raw, _ = self._req(
+                port, "POST", "/api/models/default",
+                body={"role": "zcode", "modelId": "kimi-k3.1-pro"},
+                headers={**headers, "Content-Type": "application/json"},
+            )
+            self.assertEqual(ok_st, 200)
+            self.assertEqual(json.loads(ok_raw)["roles"]["zcode"]["selectedModel"], "kimi-k3.1-pro")
+            zcfg = json.loads((zprof / ".zcode" / "v2" / "provider_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(zcfg["config"]["defaultModelSelection"]["modelId"], "kimi-k3.1-pro")
+            self.assertEqual(
+                zcfg["config"]["providerConfigRules"]["providerRules"][0]["config"]["access"]["apiKey"],
+                "sk-fixture-preserve-key-999",
+            )
+            self.assertEqual(
+                hcd.read_sanitized_host_status(zprof / "host-credentials-status.json")["modelId"],
+                "kimi-k3.1-pro",
+            )
+
+            # /api/quotas merges pool remainingRatio when snapshot ratio is None
+            q_st, q_raw, _ = self._req(port, "GET", "/api/quotas", headers=headers)
+            self.assertEqual(q_st, 200)
+            self.assertAlmostEqual(json.loads(q_raw)["quotas"]["codex"]["remainingRatio"], 0.91)
+
 
 if __name__ == "__main__":
     unittest.main()

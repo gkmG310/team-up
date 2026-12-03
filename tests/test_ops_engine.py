@@ -982,6 +982,41 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
             )
             self.assertFalse(probed_no_cli["hosts_verified"])
 
+            # Z-Code is included in host_configs when zcode-profile or cli_health.zcode is enrolled
+            zprof = Path(tmp) / "zcode-profile"
+            zprof.mkdir()
+            (zprof / "host-credentials-status.json").write_text(
+                json.dumps({"role": "zcode", "configured": True, "verified": True, "modelId": "glm-5.3-flash"}),
+                encoding="utf-8",
+            )
+            probed_z_unverified = ops_engine.probe_local_ops_state(
+                pub,
+                deployment_id="DEP-SIX-PROD-62b3fb19",
+                cli_health_path=health,
+                service_querier=lambda _name: "Running",
+            )
+            self.assertIn("zcode", probed_z_unverified["host_configs"])
+            self.assertTrue(probed_z_unverified["host_configs"]["zcode"]["unverified"])
+
+            health_with_z = Path(tmp) / "cli-health-z.json"
+            health_with_z.write_text(json.dumps({
+                "schema": "teamup.cli_health.v1",
+                "deploymentId": "DEP-SIX-PROD-62b3fb19",
+                "checkedAt": _time.time(),
+                "roles": {
+                    r: {"pinVerified": True, "online": True}
+                    for r in ("antigravity", "kimicode", "dsh", "opencode", "codex", "zcode")
+                },
+            }), encoding="utf-8")
+            probed_z = ops_engine.probe_local_ops_state(
+                pub,
+                deployment_id="DEP-SIX-PROD-62b3fb19",
+                cli_health_path=health_with_z,
+                service_querier=lambda _name: "Running",
+            )
+            self.assertTrue(probed_z["host_configs"]["zcode"]["present"])
+            self.assertFalse(probed_z["host_configs"]["zcode"].get("needs_attention", False))
+            self.assertIn("glm-5.3-flash", probed_z["host_configs"]["zcode"]["reason"])
 
 
 if __name__ == "__main__":

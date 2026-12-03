@@ -16,7 +16,7 @@ import tomllib
 from typing import Any
 
 from . import cc_switch_engine
-from .ops_engine import ALL_HOSTS
+from .ops_engine import ALL_HOSTS, EXTENDED_HOSTS
 
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,96}$")
 UNKNOWN_DISPLAY_NAME = "未识别档位"
@@ -24,12 +24,30 @@ UNKNOWN_DISPLAY_NAME = "未识别档位"
 TRUSTED_MODEL_DISPLAY_NAMES: dict[str, str] = {
     "gpt-5.3-codex": "标准精编版",
     "gpt-5.2-codex": "稳妥兼容版",
+    "gpt-6.2-sol": "GPT-6.2 Sol",
+    "gpt-6-astra": "GPT-6 Astra",
+    "gpt-6-chat-thinking": "GPT-6 Thinking",
     "kimi-k2.5": "通用标准版",
     "kimi-k2-thinking": "深度思考版",
+    "kimi-k3.1-pro": "Kimi K3.1 Pro",
+    "kimi-k3": "Kimi K3",
     "deepseek-chat": "快速对话版",
     "deepseek-reasoner": "深度推理版",
     "opencode-go/deepseek-v4.1-flash": "轻快版",
     "opencode-go/glm-4.7": "均衡版",
+    "opencode-go/glm-5.3-flash": "GLM 5.3 Flash",
+    "opencode-go/glm-5.3": "GLM 5.3",
+    "opencode-go/kimi-k3.1-pro": "Kimi K3.1 Pro",
+    "opencode-go/mimo-v2.6-pro": "MiMo v2.6 Pro",
+    "glm-5.3-flash": "GLM 5.3 Flash",
+    "glm-5.3": "GLM 5.3",
+    "deepseek-v4.1-flash": "DeepSeek v4.1 Flash",
+    "mimo-v2.6-pro": "MiMo v2.6 Pro",
+    "claude-opus-5-5-high": "Claude Opus 5.5 (High)",
+    "claude-sonnet-5-5-high": "Claude Sonnet 5.5 (High)",
+    "gemini-4-neon-high": "Gemini 4 Neon (High)",
+    "gemini-4-carbon-high": "Gemini 4 Carbon (High)",
+    "gemini-4-hydrogen-high": "Gemini 4 Hydrogen (High)",
 }
 
 ROLE_CLI_FLAGS: dict[str, str | None] = {
@@ -39,6 +57,7 @@ ROLE_CLI_FLAGS: dict[str, str | None] = {
     "opencode": "-m",
     "antigravity": None,
     "kimiwork": None,
+    "zcode": None,
 }
 
 _CREDENTIAL_FIELDS = frozenset({
@@ -134,7 +153,7 @@ def _safe_read_json(path: Path) -> tuple[dict[str, Any] | None, bool]:
 
 def _read_db_providers(cc_dir: Path) -> tuple[dict[str, list[dict[str, Any]]], bool]:
     """Read providers table from cc-switch.db mode=ro without reading credentials."""
-    by_role: dict[str, list[dict[str, Any]]] = {r: [] for r in ALL_HOSTS}
+    by_role: dict[str, list[dict[str, Any]]] = {r: [] for r in EXTENDED_HOSTS}
     db_path = cc_dir / "cc-switch.db"
     if not db_path.is_file():
         return by_role, False
@@ -204,7 +223,58 @@ def _read_db_providers(cc_dir: Path) -> tuple[dict[str, list[dict[str, Any]]], b
     return by_role, False
 
 
-def _probe_codex(home: Path, db_provs: list[dict[str, Any]], db_err: bool) -> dict[str, Any]:
+def _probe_cockpit_codex_models(cockpit_dir: Path | None) -> list[str]:
+    if cockpit_dir is None:
+        return []
+    cache_path = cockpit_dir / "codex-client-models.cache.json"
+    data, err = _safe_read_json(cache_path)
+    if data is None or err:
+        return []
+    raw_models = data.get("models")
+    if not isinstance(raw_models, list):
+        return []
+    out: list[str] = []
+    for item in raw_models[:12]:
+        slug = item.get("slug") or item.get("id") if isinstance(item, Mapping) else item
+        mid = _valid_model_id(slug)
+        if mid and mid not in out:
+            out.append(mid)
+    return out
+
+
+def _probe_cockpit_agy_models(cockpit_dir: Path | None) -> list[str]:
+    if cockpit_dir is None:
+        return []
+    db_path = cockpit_dir / "platform-quota-history-v1.sqlite"
+    if not db_path.is_file():
+        return []
+    skip = frozenset({"3p-5h", "3p-weekly", "gemini-5h", "gemini-weekly"})
+    out: list[str] = []
+    try:
+        cc_switch_engine._assert_no_reparse_ancestors(db_path)
+        with cc_switch_engine._provider_database(db_path, readonly=True) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "quota_observations" not in tables:
+                return []
+            rows = conn.execute(
+                "SELECT DISTINCT metric FROM quota_observations WHERE platform = 'antigravity' ORDER BY metric"
+            ).fetchall()
+            for (raw_m,) in rows:
+                mid = _valid_model_id(raw_m)
+                if mid and mid.lower() not in skip and mid not in out:
+                    out.append(mid)
+    except (sqlite3.Error, OSError, PermissionError, ValueError):
+        return []
+    return out[:24]
+
+
+def _probe_codex(
+    home: Path,
+    db_provs: list[dict[str, Any]],
+    db_err: bool,
+    *,
+    cockpit_dir: Path | None = None,
+) -> dict[str, Any]:
     data, err = _safe_read_toml(home / ".codex" / "config.toml")
     default_model: str | None = None
     candidates: list[str] = []
@@ -217,13 +287,19 @@ def _probe_codex(home: Path, db_provs: list[dict[str, Any]], db_err: bool) -> di
             candidates.append(default_model)
         candidates.extend(_extract_model_ids(data.get("models")))
 
-    if db_provs and data is None and not err:
+    if db_provs and not err and (data is None or not candidates):
         sources.append("cc_switch_db")
         active = next((p for p in db_provs if p["isCurrent"]), db_provs[0])
-        if default_model is None:
+        if default_model is None and active.get("isCurrent"):
             default_model = active.get("defaultModel")
         for prov in db_provs:
             candidates.extend(prov.get("models") or ())
+
+    if not err:
+        cockpit_models = _probe_cockpit_codex_models(cockpit_dir)
+        if cockpit_models:
+            sources.append("cockpit_cache")
+            candidates.extend(cockpit_models)
 
     if default_model:
         candidates = [default_model] + candidates
@@ -257,18 +333,23 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
         # provider can supply overrides for this run.
         prefix = default_model.partition("/")[0] if default_model and "/" in default_model else None
         enabled = data.get("enabled_providers")
-        disabled = data.get("disabled_providers", [])
+        raw_disabled = data.get("disabled_providers", [])
+        disabled = [] if raw_disabled is None else raw_disabled
         if (not prefix or not isinstance(disabled, list) or prefix in disabled
                 or (enabled is not None and (not isinstance(enabled, list) or prefix not in enabled))):
             candidates, default_model = [], None
         else:
             providers = data.get("provider")
-            active_settings = providers.get(prefix) if isinstance(providers, Mapping) else None
+            active_settings = None
+            if isinstance(providers, Mapping):
+                active_settings = providers.get(prefix)
+                if active_settings is None and prefix.startswith("opencode"):
+                    active_settings = providers.get("opencode")
             if isinstance(active_settings, Mapping):
                 candidates.extend(model for model in _extract_model_ids(active_settings.get("models"), prefix=prefix)
                                   if model.startswith(prefix + "/"))
 
-    if db_provs and data is None and not err:
+    if db_provs and not err and (data is None or not candidates):
         sources.append("cc_switch_db")
         active = next((p for p in db_provs if p["isCurrent"]), db_provs[0])
         if default_model is None:
@@ -306,23 +387,39 @@ def _probe_kimicode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
 
     if data is not None:
         sources.append("host_config")
-        default_model = _valid_model_id(data.get("default_model") or data.get("model"))
+        raw_def = data.get("default_model") or data.get("model")
+        default_model = _valid_model_id(raw_def)
+        models = data.get("models")
+        if default_model is None and isinstance(raw_def, str) and isinstance(models, Mapping):
+            entry = models.get(raw_def.strip())
+            if isinstance(entry, Mapping):
+                default_model = _valid_model_id(entry.get("model"))
         if default_model:
             candidates.append(default_model)
-        models = data.get("models")
         if isinstance(models, Mapping):
-            selected = models.get(default_model)
+            selected = models.get(raw_def.strip()) if isinstance(raw_def, str) else models.get(default_model)
             provider = selected.get("provider") if isinstance(selected, Mapping) else None
             if provider:
-                candidates.extend(alias for alias, info in models.items() if isinstance(info, Mapping)
-                                  and info.get("provider") == provider and _valid_model_id(alias))
+                for alias, info in models.items():
+                    if not isinstance(info, Mapping) or info.get("provider") != provider:
+                        continue
+                    valid_alias = _valid_model_id(alias) or _valid_model_id(info.get("model"))
+                    if valid_alias:
+                        candidates.append(valid_alias)
+            elif not candidates:
+                for alias, info in models.items():
+                    valid_alias = _valid_model_id(alias) or (
+                        _valid_model_id(info.get("model")) if isinstance(info, Mapping) else None
+                    )
+                    if valid_alias:
+                        candidates.append(valid_alias)
         else:
             candidates.extend(_extract_model_ids(models))
 
-    if db_provs and data is None and not err:
+    if db_provs and not err and (data is None or not candidates):
         sources.append("cc_switch_db")
         active = next((p for p in db_provs if p["isCurrent"]), db_provs[0])
-        if default_model is None:
+        if default_model is None and active.get("isCurrent"):
             default_model = active.get("defaultModel")
         for prov in db_provs:
             candidates.extend(prov.get("models") or ())
@@ -347,6 +444,8 @@ def _probe_db_backed_role(
     db_err: bool,
     *,
     supports_cli_override: bool,
+    extra_candidates: Iterable[str] = (),
+    extra_source: str = "",
 ) -> dict[str, Any]:
     default_model: str | None = None
     candidates: list[str] = []
@@ -359,6 +458,10 @@ def _probe_db_backed_role(
             candidates.extend(prov.get("models") or ())
         if not default_model and candidates:
             default_model = _valid_model_id(candidates[0])
+    extra = [m for m in extra_candidates if _valid_model_id(m)]
+    if extra:
+        sources.append(extra_source or "cockpit_cache")
+        candidates.extend(extra)
     if default_model:
         candidates = [default_model] + candidates
     avail = _dedup_models(candidates)
@@ -373,37 +476,134 @@ def _probe_db_backed_role(
     }
 
 
+def _probe_zcode(
+    home: Path,
+    db_provs: list[dict[str, Any]],
+    db_err: bool,
+    *,
+    zcode_profile_dir: Path | None = None,
+) -> dict[str, Any]:
+    default_model: str | None = None
+    candidates: list[str] = []
+    sources: list[str] = []
+    had_err = False
+    uses_opencode_go = False
+
+    if zcode_profile_dir is not None:
+        cfg_candidates = [(zcode_profile_dir / ".zcode" / "v2" / "provider_config.json", "zcode_profile")]
+    else:
+        cfg_candidates = [(home / ".zcode" / "v2" / "provider_config.json", "host_config")]
+
+    for cfg_path, src_label in cfg_candidates:
+        data, err = _safe_read_json(cfg_path)
+        if err:
+            had_err = True
+            break
+        if data is None:
+            continue
+        cfg = data.get("config") if isinstance(data.get("config"), Mapping) else {}
+        dms = cfg.get("defaultModelSelection") if isinstance(cfg.get("defaultModelSelection"), Mapping) else {}
+        dm = _valid_model_id(dms.get("modelId"))
+        if dm and default_model is None:
+            default_model = dm
+            candidates.append(dm)
+        pcr = cfg.get("providerConfigRules") if isinstance(cfg.get("providerConfigRules"), Mapping) else {}
+        rules = pcr.get("providerRules")
+        if isinstance(rules, list):
+            for rule in rules:
+                if not isinstance(rule, Mapping) or rule.get("enabled") is False:
+                    continue
+                rcfg = rule.get("config") if isinstance(rule.get("config"), Mapping) else {}
+                api = rcfg.get("api") if isinstance(rcfg.get("api"), Mapping) else {}
+                base_url = str(api.get("baseUrl") or "").strip().lower()
+                pid = str(rule.get("providerId") or "").strip().lower()
+                if "opencode.ai/zen/go" in base_url or "opencode-go" in pid:
+                    uses_opencode_go = True
+                for field in ("modelOrder", "personalModelIds", "builtinModelIds"):
+                    candidates.extend(_extract_model_ids(rcfg.get(field)))
+        if candidates or dm:
+            sources.append(src_label)
+            break
+
+    # Include OpenCode Go sibling catalog ONLY when Z-Code actually targets OpenCode Go.
+    if uses_opencode_go:
+        oc_data, _ = _safe_read_json(home / ".config" / "opencode" / "opencode.json")
+        if isinstance(oc_data, Mapping) and isinstance(oc_data.get("provider"), Mapping):
+            for pkey in ("opencode", "opencode-go"):
+                pblk = oc_data["provider"].get(pkey)
+                if isinstance(pblk, Mapping):
+                    candidates.extend(_extract_model_ids(pblk.get("models")))
+
+    if db_provs and not had_err:
+        sources.append("cc_switch_db")
+        for prov in db_provs:
+            candidates.extend(prov.get("models") or ())
+
+    if default_model:
+        candidates = [default_model] + candidates
+    avail = _dedup_models(candidates)
+    return {
+        "defaultModel": default_model,
+        "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
+        "availableModels": avail,
+        "supportsCliOverride": False,
+        "supportsProfileDefaultUpdate": True,
+        "cliFlag": None,
+        "source": "+".join(sources) if sources else "unavailable",
+        "stale": had_err or db_err or not sources,
+    }
+
+
 def probe_host_models(
     home_dir: Path | str | None = None,
     cc_switch_dir: Path | str | None = None,
+    *,
+    cockpit_dir: Path | str | None = None,
+    zcode_profile_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Read-only probe of host CLI default/available models across all 6 Team up roles."""
+    """Read-only probe of host CLI default/available models across all configured Team up roles."""
     home = Path(home_dir) if home_dir is not None else Path.home()
     cc_dir = (
         Path(cc_switch_dir)
         if cc_switch_dir is not None
         else (home / ".cc-switch" if home_dir is not None else cc_switch_engine.default_cc_switch_dir())
     )
-    db_provs, db_err = _read_db_providers(cc_dir)
-    for role, providers in db_provs.items():
+    eff_cockpit: Path | None = (
+        Path(cockpit_dir)
+        if cockpit_dir is not None
+        else (
+            home / ".cockpit_tools"
+            if home_dir is None and (cc_switch_dir is None or cc_dir.resolve() == cc_switch_engine.default_cc_switch_dir().resolve())
+            else None
+        )
+    )
+    zprof = Path(zcode_profile_dir) if zcode_profile_dir is not None else None
+    raw_db_provs, db_err = _read_db_providers(cc_dir)
+    db_provs: dict[str, list[dict[str, Any]]] = {}
+    for role, providers in raw_db_provs.items():
         active = [provider for provider in providers if provider["isCurrent"]]
-        db_provs[role] = active if len(active) == 1 else []
+        db_provs[role] = active if len(active) == 1 else (providers if len(active) == 0 else [])
+
+    agy_cockpit_models = _probe_cockpit_agy_models(eff_cockpit)
     roles: dict[str, dict[str, Any]] = {
-        "codex": _probe_codex(home, db_provs.get("codex", []), db_err),
+        "codex": _probe_codex(home, db_provs.get("codex", []), db_err, cockpit_dir=eff_cockpit),
         "opencode": _probe_opencode(home, db_provs.get("opencode", []), db_err),
         "kimicode": _probe_kimicode(home, db_provs.get("kimicode", []), db_err),
         "dsh": _probe_db_backed_role("dsh", db_provs.get("dsh", []), db_err, supports_cli_override=True),
         "antigravity": _probe_db_backed_role(
-            "antigravity", db_provs.get("antigravity", []), db_err, supports_cli_override=False
+            "antigravity",
+            db_provs.get("antigravity", []),
+            db_err,
+            supports_cli_override=False,
+            extra_candidates=agy_cockpit_models,
+            extra_source="cockpit_sqlite",
         ),
         "kimiwork": _probe_db_backed_role(
             "kimiwork", db_provs.get("kimiwork", []), db_err, supports_cli_override=False
         ),
     }
-    if db_provs.get("zcode") or (home / ".zcode").is_dir():
-        roles["zcode"] = _probe_db_backed_role(
-            "zcode", db_provs.get("zcode", []), db_err, supports_cli_override=False
-        )
+    if zprof is not None or db_provs.get("zcode") or (home / ".zcode").is_dir():
+        roles["zcode"] = _probe_zcode(home, db_provs.get("zcode", []), db_err, zcode_profile_dir=zprof)
     return {
         "schema": "teamup.model_probe.v1",
         "probedAt": _utc_now_iso(),

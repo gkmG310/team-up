@@ -225,6 +225,27 @@
                         <option value="turbo">尽量自动</option>
                       </select>
                     </div>
+                    <div class="composer-model-wrap" id="composer-model-wrap">
+                      <button class="composer-model-btn" id="composer-model-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="composer-model-popover" title="查看与切换各端默认模型">
+                        <svg class="icon" aria-hidden="true"><use href="#icon-sliders"></use></svg>
+                        <span id="composer-model-btn-label">各端模型</span>
+                        <span class="composer-model-quota-tag" id="composer-model-quota-tag" hidden></span>
+                        <svg class="icon is-caret" aria-hidden="true"><use href="#icon-chevron-down"></use></svg>
+                      </button>
+                      <div class="composer-model-popover" id="composer-model-popover" role="dialog" aria-label="各端默认模型切换" hidden>
+                        <div class="composer-model-pane is-roles">
+                          <div class="composer-model-head">各端模型</div>
+                          <div class="composer-model-roles" id="composer-model-roles"></div>
+                          <div class="composer-model-foot">
+                            <button class="composer-model-quota-link" id="composer-model-quota-link" type="button">
+                              <span>查看用量明细</span>
+                              <svg class="icon" aria-hidden="true"><use href="#icon-chevron-right"></use></svg>
+                            </button>
+                          </div>
+                        </div>
+                        <div class="composer-model-pane is-flyout" id="composer-model-flyout"></div>
+                      </div>
+                    </div>
                     <span class="policy-pending-badge" id="policy-pending-badge" hidden>待系统确认</span>
                     <button class="approval-alert-pill" id="approval-alert-btn" type="button" hidden>
                       <svg class="icon" aria-hidden="true"><use href="#icon-shield-alert"></use></svg>
@@ -384,6 +405,7 @@
                     <option value="kimicode">Kimi Code</option>
                     <option value="kimiwork">Kimi Work</option>
                     <option value="antigravity">Antigravity</option>
+                    <option value="zcode">Z-Code（隔离凭据）</option>
                   </select>
                 </label>
                 <input id="ops-rebind-target-input" type="text" maxlength="256" placeholder="原生端填新会话 ID（手动端留空）">

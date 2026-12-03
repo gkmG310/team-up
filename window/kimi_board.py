@@ -88,6 +88,7 @@ QUOTAS_PATH = "/api/quotas"
 QUOTA_POOLS_PATH = "/api/quota-pools"
 QUOTA_POOLS_REFRESH_PATH = "/api/quota-pools/refresh"
 MODELS_PATH = "/api/models"
+MODELS_DEFAULT_PATH = "/api/models/default"
 PROVIDERS_PATH = "/api/providers"
 PROVIDERS_SWITCH_PATH = "/api/providers/switch"
 LEAD_PLAN_PATH = "/api/lead/plan"
@@ -934,6 +935,12 @@ def make_handler(
                 "response_json TEXT NOT NULL, "
                 "created_at INTEGER NOT NULL, "
                 "PRIMARY KEY (task_ref, gate_id, idempotency_key))"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS workbench_role_models ("
+                "role TEXT PRIMARY KEY, "
+                "model_id TEXT NOT NULL, "
+                "updated_at INTEGER NOT NULL)"
             )
             conn.commit()
             db_state["ready"] = True
@@ -2092,6 +2099,39 @@ def make_handler(
             for role, entry in quotas.items():
                 if isinstance(entry, dict):
                     merged[role] = {**(merged.get(role) or {}), **entry}
+            if cc_switch_dir is not None or callable(quota_pools_provider):
+                try:
+                    qp_snap = self._get_quota_pools_snapshot(force_refresh=False)
+                    pools_obj = qp_snap.get("pools") if isinstance(qp_snap, Mapping) else {}
+                    pools_map = (
+                        pools_obj
+                        if isinstance(pools_obj, Mapping)
+                        else {p.get("id"): p for p in (pools_obj or []) if isinstance(p, Mapping) and p.get("id")}
+                    )
+                    bindings_obj = qp_snap.get("bindings") if isinstance(qp_snap, Mapping) else {}
+                    if isinstance(bindings_obj, Mapping):
+                        for role, pid in bindings_obj.items():
+                            if not pid or pid not in pools_map:
+                                continue
+                            pool = pools_map[pid]
+                            cur = dict(merged.get(role) or {})
+                            if cur.get("remainingRatio") is None:
+                                subs = pool.get("subPools") or pool.get("windows") or []
+                                ratios = []
+                                for sp in subs:
+                                    if not isinstance(sp, Mapping):
+                                        continue
+                                    rr = sp.get("remainingRatio")
+                                    if isinstance(rr, (int, float)) and not isinstance(rr, bool):
+                                        ratios.append(float(rr))
+                                    elif isinstance(sp.get("pct"), (int, float)) and not isinstance(sp.get("pct"), bool):
+                                        ratios.append(float(sp["pct"]) / 100.0)
+                                if ratios:
+                                    cur["remainingRatio"] = round(min(ratios), 4)
+                                    cur.setdefault("source", str(pool.get("source") or "quota_pools"))
+                                    merged[role] = cur
+                except _LOCAL_PROBE_ERRORS:
+                    pass
             self._draft_json(200, {
                 "ok": True,
                 "quotas": merged,
@@ -3136,26 +3176,62 @@ def make_handler(
                 "serverEpoch": server_epoch,
             })
 
+        def _zcode_profile_dir(self) -> Path | None:
+            if not shared_config_dir:
+                return None
+            prof = Path(shared_config_dir).parent / "zcode-profile"
+            return prof if prof.is_dir() else None
+
+        def _load_saved_role_models(self) -> dict[str, str]:
+            out: dict[str, str] = {}
+            with db_lock, closing(self._open_db()) as conn:
+                for rk, mid in conn.execute("SELECT role, model_id FROM workbench_role_models").fetchall():
+                    if isinstance(rk, str) and isinstance(mid, str) and rk in ops_engine.EXTENDED_HOSTS and mid.strip():
+                        out[rk] = mid.strip()
+            return out
+
         def _get_models_snapshot(self) -> dict[str, Any]:
+            zprof = self._zcode_profile_dir()
+            base: dict[str, Any]
             if callable(models_provider):
-                data = _call_with_supported_kwargs(models_provider, cc_switch_dir=cc_switch_dir)
-                if isinstance(data, Mapping):
-                    return dict(data)
-            try:
-                return model_probe.probe_host_models(cc_switch_dir=cc_switch_dir)
-            except (OSError, ValueError, sqlite3.Error):
-                return {"schema": "teamup.model_probe.v1", "probedAt": "", "roles": {}}
+                data = _call_with_supported_kwargs(
+                    models_provider, cc_switch_dir=cc_switch_dir, zcode_profile_dir=zprof,
+                )
+                base = dict(data) if isinstance(data, Mapping) else {"schema": "teamup.model_probe.v1", "probedAt": "", "roles": {}}
+            else:
+                try:
+                    base = model_probe.probe_host_models(cc_switch_dir=cc_switch_dir, zcode_profile_dir=zprof)
+                except (OSError, ValueError, sqlite3.Error):
+                    base = {"schema": "teamup.model_probe.v1", "probedAt": "", "roles": {}}
+            saved = self._load_saved_role_models()
+            roles_obj = base.get("roles")
+            if isinstance(roles_obj, dict):
+                merged_roles: dict[str, Any] = {}
+                for rk, info in roles_obj.items():
+                    if not isinstance(info, Mapping):
+                        continue
+                    entry = dict(info)
+                    ov = saved.get(rk)
+                    entry["workbenchOverride"] = bool(ov)
+                    entry["selectedModel"] = ov or entry.get("defaultModel")
+                    merged_roles[rk] = entry
+                base["roles"] = merged_roles
+            return base
 
         def _get_quota_pools_snapshot(self, *, force_refresh: bool = False) -> dict[str, Any]:
+            zprof = self._zcode_profile_dir()
             if callable(quota_pools_provider):
                 data = _call_with_supported_kwargs(
                     quota_pools_provider,
                     force_refresh=force_refresh,
                     cc_switch_dir=cc_switch_dir,
+                    zcode_profile_dir=zprof,
                 )
                 if isinstance(data, Mapping):
                     return dict(data)
-            return quota_pool.read_quota_pools(cc_switch_dir=cc_switch_dir, force_refresh=force_refresh)
+            return quota_pool.read_quota_pools(
+                cc_switch_dir=cc_switch_dir, zcode_profile_dir=zprof, force_refresh=force_refresh,
+            )
 
         def _load_blueprint_record(self, blueprint_id: str) -> dict[str, Any] | None:
             with db_lock, closing(self._open_db()) as conn:
@@ -3269,6 +3345,31 @@ def make_handler(
                     models=models_snap,
                     allow_zcode=bool(context and context.get('zcodeCliEnrolled') is True),
                 )
+                saved_models = self._load_saved_role_models()
+                roles_cat = models_snap.get("roles") if isinstance(models_snap, Mapping) else {}
+                bp_lead = bp.get("leadRole")
+                is_strict = isinstance(snap_val, Mapping) and snap_val.get("approvalPolicy") == "strict"
+                seeded = False
+                if not is_strict:
+                    for rk, mid in saved_models.items():
+                        if rk == bp_lead or rk not in (bp.get("exclusivePaths") or {}):
+                            continue
+                        if not model_probe.ROLE_CLI_FLAGS.get(rk):
+                            continue
+                        rcat = roles_cat.get(rk) if isinstance(roles_cat, Mapping) else None
+                        if not isinstance(rcat, Mapping) or not rcat.get("supportsCliOverride"):
+                            continue
+                        avail = rcat.get("availableModels") or []
+                        if not avail:
+                            continue
+                        try:
+                            clean_mid = model_probe.validate_model_override(mid, allowed_models=avail)
+                        except ValueError:
+                            continue
+                        bp.setdefault("modelOverrides", {})[rk] = clean_mid
+                        seeded = True
+                if seeded:
+                    bp["blueprintDigest"] = lead_router.compute_blueprint_digest(bp)
             except ValueError as exc:
                 self._draft_error(400, str(exc) or "bad_blueprint_request")
                 return
@@ -3930,6 +4031,68 @@ def make_handler(
             self._draft_json(200, {
                 "ok": True,
                 **data,
+                "serverEpoch": server_epoch,
+            })
+
+        def _models_default_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            allowed = {"role", "modelId", "model_id"}
+            if not set(data) <= allowed or "role" not in data:
+                self._draft_error(400, "bad_model_override")
+                return
+            raw_role = data.get("role")
+            raw_mid = data.get("modelId", data.get("model_id", ""))
+            if not isinstance(raw_role, str) or not isinstance(raw_mid, str):
+                self._draft_error(400, "bad_model_override")
+                return
+            role = raw_role.strip().lower()
+            if role not in ops_engine.EXTENDED_HOSTS:
+                self._draft_error(400, "bad_role")
+                return
+            model_id = raw_mid.strip()
+            models_snap = self._get_models_snapshot()
+            role_entry = (models_snap.get("roles") or {}).get(role) or {}
+            avail = role_entry.get("availableModels") or []
+            if model_id:
+                if not avail:
+                    self._draft_error(400, "bad_model_override")
+                    return
+                try:
+                    model_id = model_probe.validate_model_override(model_id, allowed_models=avail)
+                except ValueError:
+                    self._draft_error(400, "bad_model_override")
+                    return
+            if role == "zcode" and model_id:
+                zprof = self._zcode_profile_dir()
+                if zprof is not None and (zprof / ".zcode" / "v2" / "provider_config.json").is_file():
+                    try:
+                        try:
+                            from scripts import host_credential_dialog as hcd
+                        except ImportError:
+                            import host_credential_dialog as hcd
+                        hcd.update_isolated_zcode_default_model(zprof, model_id)
+                    except (OSError, PermissionError, ValueError):
+                        self._draft_error(409, "zcode_profile_update_failed")
+                        return
+            now_ts = int(time.time())
+            with db_lock, closing(self._open_db()) as conn:
+                if model_id:
+                    conn.execute(
+                        "INSERT INTO workbench_role_models (role, model_id, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(role) DO UPDATE SET model_id=excluded.model_id, updated_at=excluded.updated_at",
+                        (role, model_id, now_ts),
+                    )
+                else:
+                    conn.execute("DELETE FROM workbench_role_models WHERE role = ?", (role,))
+                conn.commit()
+            updated = self._get_models_snapshot()
+            self._draft_json(200, {
+                "ok": True,
+                "role": role,
+                "modelId": model_id,
+                "roles": updated.get("roles") or {},
                 "serverEpoch": server_epoch,
             })
 
@@ -4794,6 +4957,9 @@ def make_handler(
                 return
             if path == PROVIDERS_SWITCH_PATH:
                 self._providers_switch_post()
+                return
+            if path == MODELS_DEFAULT_PATH:
+                self._models_default_post()
                 return
             if path == LEAD_PLAN_PATH:
                 self._lead_plan_post()

@@ -236,6 +236,83 @@ class ModelProbeTest(unittest.TestCase):
             {"downgraded": False, "status": "unknown"},
         )
 
+    def test_cockpit_kimi_space_aliases_opencode_alias_dsh_noncurrent_and_zcode_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw)
+            cc_dir = home / ".cc-switch"
+            cc_dir.mkdir()
+            cockpit = home / ".cockpit_tools"
+            cockpit.mkdir()
+            (cockpit / "codex-client-models.cache.json").write_text(json.dumps({
+                "models": [{"slug": "gpt-6.2-sol"}, {"slug": "bad slug"}, {"slug": "-injected"}],
+            }), encoding="utf-8")
+            with closing(sqlite3.connect(str(cockpit / "platform-quota-history-v1.sqlite"))) as conn:
+                conn.execute("CREATE TABLE quota_observations (platform TEXT, metric TEXT)")
+                conn.executemany(
+                    "INSERT INTO quota_observations VALUES ('antigravity', ?)",
+                    [("gemini-5h",), ("claude-opus-5-5-high",), ("gemini-4-neon-high",)],
+                )
+                conn.commit()
+
+            # Kimi Code space-containing TOML table key resolves cleanly without weakening MODEL_ID_RE
+            (home / ".kimi-code").mkdir()
+            (home / ".kimi-code" / "config.toml").write_text(
+                'default_model = "OpenCode Go/kimi-k3.1-pro"\n'
+                '[models."OpenCode Go/kimi-k3.1-pro"]\n'
+                'provider = "OpenCode Go"\n'
+                'model = "kimi-k3.1-pro"\n'
+                '[models."OpenCode Go/deepseek-v4.1-flash"]\n'
+                'provider = "OpenCode Go"\n'
+                'model = "deepseek-v4.1-flash"\n',
+                encoding="utf-8",
+            )
+
+            # OpenCode model prefix "opencode-go/*" with provider key "opencode"
+            (home / ".config" / "opencode").mkdir(parents=True)
+            (home / ".config" / "opencode" / "opencode.json").write_text(json.dumps({
+                "model": "opencode-go/glm-5.3-flash",
+                "provider": {"opencode": {"models": {"glm-5.3-flash": {}, "kimi-k3.1-pro": {}}}},
+            }), encoding="utf-8")
+
+            # DSH DB rows with is_current=0 still populate models
+            with closing(sqlite3.connect(str(cc_dir / "cc-switch.db"))) as conn:
+                conn.execute(
+                    "CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, sort_index INTEGER DEFAULT 0, is_current BOOLEAN DEFAULT 0)"
+                )
+                conn.execute(
+                    "INSERT INTO providers VALUES ('ds-go', 'dsh', 'OpenCode Go', ?, 0, 0)",
+                    (json.dumps({"models": ["glm-5.3-flash", "kimi-k3.1-pro"]}),),
+                )
+                conn.commit()
+
+            # Z-Code isolated profile
+            zprof = home / "zcode-profile"
+            (zprof / ".zcode" / "v2").mkdir(parents=True)
+            (zprof / ".zcode" / "v2" / "provider_config.json").write_text(json.dumps({
+                "schemaVersion": 1,
+                "config": {
+                    "defaultModelSelection": {"providerId": "opencode-go-chat", "modelId": "glm-5.3-flash"},
+                    "providerConfigRules": {"providerRules": [{
+                        "providerId": "opencode-go-chat",
+                        "enabled": True,
+                        "config": {"modelOrder": ["glm-5.3-flash"]},
+                    }]},
+                },
+            }), encoding="utf-8")
+
+            probed = model_probe.probe_host_models(
+                home_dir=home, cc_switch_dir=cc_dir, cockpit_dir=cockpit, zcode_profile_dir=zprof
+            )["roles"]
+
+            self.assertEqual([m["id"] for m in probed["codex"]["availableModels"]], ["gpt-6.2-sol"])
+            self.assertEqual(probed["kimicode"]["defaultModel"], "kimi-k3.1-pro")
+            self.assertEqual([m["id"] for m in probed["kimicode"]["availableModels"]], ["kimi-k3.1-pro", "deepseek-v4.1-flash"])
+            self.assertEqual([m["id"] for m in probed["opencode"]["availableModels"]], ["opencode-go/glm-5.3-flash", "opencode-go/kimi-k3.1-pro"])
+            self.assertEqual([m["id"] for m in probed["dsh"]["availableModels"]], ["glm-5.3-flash", "kimi-k3.1-pro"])
+            self.assertEqual([m["id"] for m in probed["antigravity"]["availableModels"]], ["claude-opus-5-5-high", "gemini-4-neon-high"])
+            self.assertEqual(probed["zcode"]["defaultModel"], "glm-5.3-flash")
+            self.assertIn("glm-5.3-flash", [m["id"] for m in probed["zcode"]["availableModels"]])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
