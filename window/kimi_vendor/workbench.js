@@ -2366,7 +2366,7 @@
       const poolsMap = new Map(normalizeQuotaPoolsArray(liveQuotaPoolsData?.pools).map((p) => [p.id, p]));
       const pid = liveQuotaPoolsData?.bindings?.[fallbackRole];
       const pool = pid ? poolsMap.get(pid) : null;
-      const subs = pool ? validPoolSubPools(pool) : [];
+      const subs = pool && !pool.stale && pool.status === "ok" ? validPoolSubPools(pool) : [];
       const minPct = subs.length ? Math.min(...subs.map((s) => s.pct)) : null;
       if (minPct !== null && Number.isFinite(minPct)) {
         composerModelQuotaTag.textContent = `${minPct}%`;
@@ -2405,20 +2405,12 @@
       } else {
         await loadModelsCatalog();
       }
-      const activeTask = findActiveTask();
-      const unsubmittedDraft = activeTask && !activeTask.requestId && !activeTask.taskId && activeTask.draft?.blueprintId;
-      if (unsubmittedDraft && modelsCatalog?.[roleId]?.supportsCliOverride
-          && roleId !== (activeTask.draft.leadRole || "codex")
-          && approvalTierSelect?.value !== "strict"
-          && activeTask.draft.exclusivePaths?.[roleId]?.length) {
-        await reviseBlueprint(activeTask, { mutations: { modelOverrides: { [roleId]: modelId || "" } } });
-      }
       updateComposerModelUi();
       renderComposerModelPopover();
       if (activeDrawer === "blueprint") renderBlueprintDrawer();
       if (opsDrawer && !opsDrawer.hidden) void loadOpsStatus();
       const label = modelId ? shortModelLabel(roleId) : "端默认";
-      showToast(`已将 ${humanRoleName(roleId)} 默认模型设为 ${label}`, "ok");
+      showToast(`已保存 ${humanRoleName(roleId)} 的后续任务偏好：${label}`, "ok");
     } finally {
       applyingDefaultModel = false;
     }
@@ -2430,15 +2422,29 @@
     const avail = Array.isArray(roleEntry.availableModels) ? roleEntry.availableModels : [];
     const curId = roleEntry.selectedModel || roleEntry.defaultModel || "";
     const defId = roleEntry.defaultModel || "";
-    const canExecOverride = Boolean(roleEntry.supportsCliOverride || roleEntry.supportsProfileDefaultUpdate);
+    const canExecOverride = Boolean(roleEntry.supportsCliOverride && !roleEntry.stale);
 
     const head = node("div", "", "composer-model-flyout-head");
     head.append(
       node("strong", `${humanRoleName(roleId)} 模型`),
-      node("span", canExecOverride ? "选择后立即设为该端默认模型" : "仅记录偏好 · 实际运行模型由桌面端控制"),
+      node("span", canExecOverride ? "适用于后续支持覆盖的无头任务" : "当前模型由本机配置决定"),
     );
 
     const items = [head];
+    if (!canExecOverride) {
+      if (curId) items.push(node("div", curId, "composer-model-opt"));
+      if (roleId === "zcode") {
+        const connect = node("button", "管理 Z-Code 连接", "composer-model-opt");
+        connect.type = "button";
+        connect.addEventListener("click", () => {
+          setComposerModelPopoverOpen(false);
+          setDrawer("ops");
+        });
+        items.push(connect);
+      }
+      composerModelFlyoutEl.replaceChildren(...items);
+      return;
+    }
     if (!avail.length) {
       items.push(node("div", "当前未探出可用模型清单", "composer-model-opt-sub"));
       composerModelFlyoutEl.replaceChildren(...items);
@@ -2951,7 +2957,7 @@
   });
   composerModelQuotaLink?.addEventListener("click", () => {
     setComposerModelPopoverOpen(false);
-    setView("quota");
+    setActiveView("quota");
   });
   leadSelect?.addEventListener("change", () => updateComposerModelUi());
   document.addEventListener("click", (e) => {
@@ -6678,17 +6684,6 @@
                              "leadRole", "modelOverrides", "workflow"]) {
           wireDraft[field] = frozenDraft[field];
         }
-      } else if (wireDraft.exclusivePaths && modelsCatalog && typeof modelsCatalog === "object" && approvalTierSelect?.value !== "strict") {
-        const directMo = {};
-        const directLead = String(wireDraft.leadRole || "codex").trim().toLowerCase();
-        for (const roleId of Object.keys(wireDraft.exclusivePaths)) {
-          if (roleId === directLead) continue;
-          const entry = modelsCatalog[roleId];
-          if (entry?.workbenchOverride && entry?.supportsCliOverride && typeof entry?.selectedModel === "string" && entry.selectedModel.trim()) {
-            directMo[roleId] = entry.selectedModel.trim();
-          }
-        }
-        if (Object.keys(directMo).length) wireDraft.modelOverrides = directMo;
       }
       const response = await fetch("/api/drafts/propose", {
         method: "POST", headers: postHeaders,

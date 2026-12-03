@@ -274,7 +274,7 @@ class ModelProbeTest(unittest.TestCase):
                 "provider": {"opencode": {"models": {"glm-5.3-flash": {}, "kimi-k3.1-pro": {}}}},
             }), encoding="utf-8")
 
-            # DSH DB rows with is_current=0 still populate models
+            # A historical provider does not authorize new model overrides.
             with closing(sqlite3.connect(str(cc_dir / "cc-switch.db"))) as conn:
                 conn.execute(
                     "CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, sort_index INTEGER DEFAULT 0, is_current BOOLEAN DEFAULT 0)"
@@ -295,7 +295,11 @@ class ModelProbeTest(unittest.TestCase):
                     "providerConfigRules": {"providerRules": [{
                         "providerId": "opencode-go-chat",
                         "enabled": True,
-                        "config": {"modelOrder": ["glm-5.3-flash"]},
+                        "config": {"personalModelIds": ["glm-5.3-flash"]},
+                    }, {
+                        "providerId": "other-provider",
+                        "enabled": True,
+                        "config": {"personalModelIds": ["other-model"]},
                     }]},
                 },
             }), encoding="utf-8")
@@ -308,10 +312,10 @@ class ModelProbeTest(unittest.TestCase):
             self.assertEqual(probed["kimicode"]["defaultModel"], "kimi-k3.1-pro")
             self.assertEqual([m["id"] for m in probed["kimicode"]["availableModels"]], ["kimi-k3.1-pro", "deepseek-v4.1-flash"])
             self.assertEqual([m["id"] for m in probed["opencode"]["availableModels"]], ["opencode-go/glm-5.3-flash", "opencode-go/kimi-k3.1-pro"])
-            self.assertEqual([m["id"] for m in probed["dsh"]["availableModels"]], ["glm-5.3-flash", "kimi-k3.1-pro"])
+            self.assertEqual(probed["dsh"]["availableModels"], [])
             self.assertEqual([m["id"] for m in probed["antigravity"]["availableModels"]], ["claude-opus-5-5-high", "gemini-4-neon-high"])
             self.assertEqual(probed["zcode"]["defaultModel"], "glm-5.3-flash")
-            self.assertIn("glm-5.3-flash", [m["id"] for m in probed["zcode"]["availableModels"]])
+            self.assertEqual([m["id"] for m in probed["zcode"]["availableModels"]], ["glm-5.3-flash"])
 
 
 if __name__ == "__main__":

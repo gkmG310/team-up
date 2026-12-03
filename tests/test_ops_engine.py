@@ -984,9 +984,18 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
 
             # Z-Code is included in host_configs when zcode-profile or cli_health.zcode is enrolled
             zprof = Path(tmp) / "zcode-profile"
-            zprof.mkdir()
+            cfg = zprof / ".zcode" / "v2" / "provider_config.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"config": {
+                "defaultModelSelection": {"providerId": "go-chat", "modelId": "glm-5.3-flash"},
+                "providerConfigRules": {"providerRules": [{"providerId": "go-chat", "config": {
+                    "api": {"baseUrl": "https://opencode.ai/zen/go/v1"},
+                    "personalModelIds": ["glm-5.3-flash"],
+                }}]},
+            }}), encoding="utf-8")
             (zprof / "host-credentials-status.json").write_text(
-                json.dumps({"role": "zcode", "configured": True, "verified": True, "modelId": "glm-5.3-flash"}),
+                json.dumps({"role": "zcode", "configured": True, "verified": True, "modelId": "glm-5.3-flash",
+                            "providerId": "go-chat", "baseUrl": "https://opencode.ai/zen/go/v1"}),
                 encoding="utf-8",
             )
             probed_z_unverified = ops_engine.probe_local_ops_state(
@@ -1017,6 +1026,12 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
             self.assertTrue(probed_z["host_configs"]["zcode"]["present"])
             self.assertFalse(probed_z["host_configs"]["zcode"].get("needs_attention", False))
             self.assertIn("glm-5.3-flash", probed_z["host_configs"]["zcode"]["reason"])
+            cfg.unlink()
+            stale_receipt = ops_engine.probe_local_ops_state(
+                pub, deployment_id="DEP-SIX-PROD-62b3fb19", cli_health_path=health_with_z,
+                service_querier=lambda _name: "Running",
+            )
+            self.assertTrue(stale_receipt["host_configs"]["zcode"]["needs_attention"])
 
 
 if __name__ == "__main__":

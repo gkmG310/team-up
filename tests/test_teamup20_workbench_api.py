@@ -148,6 +148,42 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
             "Sec-Fetch-Site": "same-origin",
         }
 
+    def test_new_blueprint_seeds_only_worker_models_registered_by_coordinator(self):
+        base = "f" * 40
+        catalog = {"dsh": ["deepseek-chat"], "codex": ["gpt-6.2-sol"]}
+
+        def coordinator(op, **args):
+            if op == "blueprint_context":
+                return {"ok": True, "baseCommit": base, "modelOverrideCatalog": catalog}
+            if op == "register_blueprint_revision":
+                return {"ok": True, "revision": args["revision"], "blueprintDigest": args["blueprintDigest"]}
+            return {"ok": False}
+
+        models = {"roles": {
+            "dsh": {"supportsCliOverride": True, "availableModels": [
+                {"id": "deepseek-chat"}, {"id": "deepseek-reasoner"},
+            ]},
+            "codex": {"supportsCliOverride": True, "availableModels": [{"id": "gpt-6.2-sol"}]},
+        }}
+        with tempfile.TemporaryDirectory() as temp:
+            server, origin, _, _ = self._start_server(
+                draft_call=coordinator, shared_config_dir=Path(temp), models_provider=lambda: models,
+            )
+            def post(path, body):
+                status, raw, _ = self._req(server.server_port, "POST", path, body=body, headers=self._post_headers(origin))
+                self.assertEqual(status, 200, raw)
+                return json.loads(raw)
+
+            post("/api/models/default", {"role": "codex", "modelId": "gpt-6.2-sol"})
+            post("/api/models/default", {"role": "dsh", "modelId": "deepseek-reasoner"})
+            request = {"prompt": "DSH 核对日志，Codex 汇总。", "leadRole": "codex", "strategyId": "multi"}
+            first = post("/api/lead/blueprint", request)["blueprint"]
+            self.assertIn("dsh", first["exclusivePaths"])
+            self.assertEqual(first.get("modelOverrides"), {})
+            catalog["dsh"].append("deepseek-reasoner")
+            second = post("/api/lead/blueprint", request)["blueprint"]
+            self.assertEqual(second["modelOverrides"], {"dsh": "deepseek-reasoner"})
+
     def test_origin_host_and_fetch_metadata_enforced_across_all_new_endpoints(self):
         fake_models = lambda: {
             "schema": "teamup.model_probe.v1",

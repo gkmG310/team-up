@@ -24,6 +24,7 @@ def _seed_cc_switch_dir(cc_dir: Path, *, with_malicious_script: bool = False) ->
     cc_dir.mkdir(parents=True, exist_ok=True)
     secrets_used = {
         "codex_refresh": "rt_codex_super_secret_token_12345",
+        "codex_access": "test_codex_access_only_token_12345",
         "codex_id": "eyJhbGciOiJSUzI1NiJ9.eyJlbWFpbCI6ImdrdW1hckBnbWFpbC5jb20ifQ.sig_codex_999",
         "kimi_tok": "eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOiIxMjMifQ.sig_kimi_888",
         "agy_tok_1": "ya29.a0AfH6SM_agy_secret_token_one_777",
@@ -40,6 +41,7 @@ def _seed_cc_switch_dir(cc_dir: Path, *, with_malicious_script: bool = False) ->
                 "chatgpt_account_id": "acct_cgpt_1",
                 "email": "gkumar@gmail.com",
                 "refresh_token": secrets_used["codex_refresh"],
+                "access_token": secrets_used["codex_access"],
                 "id_token": secrets_used["codex_id"],
             }
         },
@@ -196,6 +198,7 @@ class QuotaPoolTest(unittest.TestCase):
             def fake_fetcher(url: str, *, method: str, headers: dict, body: bytes | None, timeout: float):
                 self.assertLessEqual(timeout, 5.0)
                 if "chatgpt.com" in url:
+                    self.assertEqual(headers.get("Authorization"), f"Bearer {secrets_used['codex_access']}")
                     return 200, {}, json.dumps({
                         "rate_limit": {
                             "primary_window": {"used_percent": 10, "reset_after_seconds": 7200},
@@ -220,7 +223,7 @@ class QuotaPoolTest(unittest.TestCase):
                         }
                     }).encode("utf-8")
                 if "opencode.ai" in url:
-                    return 200, {}, json.dumps({"remainingPercent": 91}).encode("utf-8")
+                    self.fail("A model credential must not be used for a balance query")
                 raise AssertionError(f"unexpected url: {url}")
 
             with (
@@ -254,8 +257,8 @@ class QuotaPoolTest(unittest.TestCase):
                 )
 
             oc_pool = pools[bindings["opencode"]]
-            self.assertEqual(oc_pool["status"], "ok")
-            self.assertEqual(set(oc_pool["sharedByRoles"]), {"codex", "opencode", "kimicode"})
+            self.assertEqual(oc_pool["status"], "unsupported")
+            self.assertEqual(oc_pool["sharedByRoles"], ["opencode"])
 
             dsh_pool = pools[bindings["dsh"]]
             self.assertEqual(dsh_pool["status"], "unsupported")
@@ -270,6 +273,7 @@ class QuotaPoolTest(unittest.TestCase):
 
     def test_ssrf_url_validation_and_redirect_header_stripping(self) -> None:
         bad_urls = [
+            "https://opencode.ai/zen/go/v1/usage",
             "http://chatgpt.com/backend-api/wham/usage",
             "https://127.0.0.1/backend-api/wham/usage",
             "https://10.0.0.1/usage",
@@ -489,6 +493,7 @@ class QuotaPoolTest(unittest.TestCase):
                     "CREATE TABLE quota_samples (account_id TEXT, identity TEXT, minute INTEGER, observed_at INTEGER, short_remaining INTEGER, weekly_remaining INTEGER)"
                 )
                 conn.execute("INSERT INTO quota_samples VALUES ('codex_uid_1', 'id1', 10, 2000, 77, 33)")
+                conn.execute("INSERT INTO quota_samples VALUES ('unrelated', 'id2', 10, 2000, 99, 99)")
                 conn.commit()
 
             # Seed isolated zcode-profile pointing to OpenCode Go
@@ -501,14 +506,22 @@ class QuotaPoolTest(unittest.TestCase):
                     "providerConfigRules": {"providerRules": [{
                         "providerId": "opencode-go-chat",
                         "enabled": True,
-                        "config": {"api": {"type": "anthropic-messages", "baseUrl": "https://opencode.ai/zen/go"}},
+                        "config": {
+                            "api": {"type": "anthropic-messages", "baseUrl": "https://opencode.ai/zen/go"},
+                            "personalModelIds": ["glm-5.3-flash"],
+                            "access": {"type": "api-key", "apiKey": "sk-fixture-unrelated-go-key"},
+                        },
                     }]},
                 },
+            }), encoding="utf-8")
+            (zprof / "host-credentials-status.json").write_text(json.dumps({
+                "role": "zcode", "providerId": "opencode-go-chat", "modelId": "glm-5.3-flash",
+                "baseUrl": "https://opencode.ai/zen/go", "configured": True, "verified": True,
             }), encoding="utf-8")
 
             def expired_http(url: str, *, method: str, headers: dict, body: bytes | None, timeout: float):
                 if "opencode.ai" in url:
-                    return 403, {}, b"{}"
+                    self.fail("Quota polling must not send Z-Code or CC-Switch keys to OpenCode Go")
                 return 401, {}, b"{}"
 
             quota_pool.clear_quota_pool_cache()
@@ -521,15 +534,16 @@ class QuotaPoolTest(unittest.TestCase):
             )
             serialized = json.dumps(snap, ensure_ascii=False)
             self.assertNotIn(secret_email, serialized)
-            codex_pool = snap["pools"][snap["bindings"]["codex"]]
-            agy_pool = snap["pools"][snap["bindings"]["antigravity"]]
-            self.assertEqual(codex_pool["source"], "cockpit_tools_sqlite")
-            self.assertEqual(agy_pool["source"], "cockpit_tools_sqlite")
-            self.assertEqual([s["pct"] for s in codex_pool["subPools"]], [77.0, 33.0])
-            self.assertEqual([s["pct"] for s in agy_pool["subPools"]], [82.0, 44.0, 95.0])
-            self.assertEqual(snap["bindings"].get("zcode"), "opencode-go-shared")
+            cached = [p for p in snap["pools"].values() if p["source"] == "cockpit_tools_sqlite"]
+            self.assertEqual(len(cached), 3)
+            self.assertTrue(all(p["stale"] for p in cached))
+            self.assertIn([77.0, 33.0], [[s["pct"] for s in p["subPools"]] for p in cached])
+            self.assertIn([82.0, 44.0, 95.0], [[s["pct"] for s in p["subPools"]] for p in cached])
+            self.assertNotEqual(snap["pools"][snap["bindings"]["codex"]]["source"], "cockpit_tools_sqlite")
+            self.assertNotIn("sk-fixture-unrelated-go-key", serialized)
+            self.assertEqual(snap["bindings"].get("zcode"), "opencode-go-zcode")
             self.assertEqual(snap["pools"]["opencode-go-shared"]["status"], "unsupported")
-            self.assertIn("zcode", snap["pools"]["opencode-go-shared"]["sharedByRoles"])
+            self.assertEqual(snap["pools"]["opencode-go-zcode"]["sharedByRoles"], ["zcode"])
 
 
 if __name__ == "__main__":

@@ -776,49 +776,25 @@ def probe_local_ops_state(
         except (OSError, PermissionError, ValueError):
             zprofile_exists = False
     if "zcode" in cli_roles or zprofile_exists:
-        from . import cc_switch_engine
+        from . import model_probe
 
         zcli = cli_roles.get("zcode") if isinstance(cli_roles.get("zcode"), dict) else None
-        zcfg_path = (zprofile / ".zcode" / "v2" / "provider_config.json") if zprofile_exists else None
-        zcfg = False
-        if zcfg_path is not None and os.path.lexists(str(zcfg_path)):
-            try:
-                cc_switch_engine._assert_no_reparse_ancestors(zcfg_path)
-                zcfg = zcfg_path.is_file()
-            except (OSError, PermissionError, ValueError):
-                zcfg = False
-        zstatus_path = (zprofile / "host-credentials-status.json") if zprofile_exists else None
-        zstatus_exists = bool(zstatus_path is not None and os.path.lexists(str(zstatus_path)))
-        zverified = False
-        zmodel = ""
-        if zstatus_exists and zstatus_path is not None:
-            try:
-                raw_bytes = cc_switch_engine._pinned_read_bytes(zstatus_path, expected_root=zprofile)
-                if len(raw_bytes) <= 65536:
-                    zs = json.loads(raw_bytes.decode("utf-8"))
-                    if isinstance(zs, dict):
-                        zverified = zs.get("verified") is True
-                        cand_m = str(zs.get("modelId") or "").strip()
-                        if cand_m and not cand_m.startswith("-") and re.fullmatch(r"[A-Za-z0-9._:/-]{1,96}", cand_m):
-                            zmodel = _redact_text(cand_m)
-            except (OSError, PermissionError, UnicodeDecodeError, ValueError):
-                zverified = False
+        verified = model_probe.read_verified_zcode_selection(zprofile) if zprofile_exists else None
+        zmodel = _redact_text(verified[1]) if verified else ""
         if zcli is not None and not zcli.get("pinVerified"):
             host_configs["zcode"] = {"present": True, "needs_attention": True, "reason": "无头 CLI SHA-256 校验未通过"}
-        elif zstatus_exists and not zverified:
+        elif not verified:
             host_configs["zcode"] = {"present": True, "needs_attention": True, "reason": "隔离凭据待验证或需处理"}
         elif zcli is None:
             model_note = f"（{zmodel}）" if zmodel else ""
             host_configs["zcode"] = {
                 "present": True,
                 "unverified": True,
-                "reason": f"zcode 凭据已配置{model_note} · 无头 CLI 探活未就绪" if (zverified or zcfg) else "隔离目录在位 · 无头 CLI 探活未就绪",
+                "reason": f"Z-Code 凭据已验证{model_note} · 无头 CLI 探活未就绪",
             }
-        elif zcli.get("pinVerified") and (zverified or zcfg):
+        else:
             model_note = f"（{zmodel}）" if zmodel else ""
             host_configs["zcode"] = {"present": True, "reason": f"本机 CLI 校验通过 · 隔离凭据已就绪{model_note}"}
-        else:
-            host_configs["zcode"] = {"present": True, "needs_attention": True, "reason": "隔离目录在位 · 待完成 Z-Code 凭据配置"}
     return {
         "deployment_id": deployment_id,
         "services_ok": services_ok if services_verified else False,

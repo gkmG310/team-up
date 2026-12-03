@@ -287,7 +287,7 @@ def _probe_codex(
             candidates.append(default_model)
         candidates.extend(_extract_model_ids(data.get("models")))
 
-    if db_provs and not err and (data is None or not candidates):
+    if db_provs and not err and data is None:
         sources.append("cc_switch_db")
         active = next((p for p in db_provs if p["isCurrent"]), db_provs[0])
         if default_model is None and active.get("isCurrent"):
@@ -343,13 +343,13 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
             active_settings = None
             if isinstance(providers, Mapping):
                 active_settings = providers.get(prefix)
-                if active_settings is None and prefix.startswith("opencode"):
+                if active_settings is None and prefix == "opencode-go":
                     active_settings = providers.get("opencode")
             if isinstance(active_settings, Mapping):
                 candidates.extend(model for model in _extract_model_ids(active_settings.get("models"), prefix=prefix)
                                   if model.startswith(prefix + "/"))
 
-    if db_provs and not err and (data is None or not candidates):
+    if db_provs and not err and data is None:
         sources.append("cc_switch_db")
         active = next((p for p in db_provs if p["isCurrent"]), db_provs[0])
         if default_model is None:
@@ -416,7 +416,7 @@ def _probe_kimicode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
         else:
             candidates.extend(_extract_model_ids(models))
 
-    if db_provs and not err and (data is None or not candidates):
+    if db_provs and not err and data is None:
         sources.append("cc_switch_db")
         active = next((p for p in db_provs if p["isCurrent"]), db_provs[0])
         if default_model is None and active.get("isCurrent"):
@@ -476,81 +476,65 @@ def _probe_db_backed_role(
     }
 
 
-def _probe_zcode(
-    home: Path,
-    db_provs: list[dict[str, Any]],
-    db_err: bool,
-    *,
-    zcode_profile_dir: Path | None = None,
-) -> dict[str, Any]:
-    default_model: str | None = None
-    candidates: list[str] = []
-    sources: list[str] = []
-    had_err = False
-    uses_opencode_go = False
+def read_zcode_provider_selection(profile: Path) -> tuple[str, str, str, list[str]] | None:
+    """Return the selected provider's identifiers and model catalog only."""
+    data, error = _safe_read_json(profile / ".zcode" / "v2" / "provider_config.json")
+    if error or not isinstance(data, Mapping):
+        return None
+    cfg = data.get("config")
+    if not isinstance(cfg, Mapping):
+        return None
+    default = cfg.get("defaultModelSelection")
+    provider_rules = cfg.get("providerConfigRules")
+    if not isinstance(default, Mapping) or not isinstance(provider_rules, Mapping):
+        return None
+    pid = _valid_model_id(default.get("providerId"))
+    model = _valid_model_id(default.get("modelId"))
+    rules = provider_rules.get("providerRules")
+    if not pid or not model or not isinstance(rules, list):
+        return None
+    selected = [rule for rule in rules if isinstance(rule, Mapping)
+                and rule.get("providerId") == pid and rule.get("enabled") is not False]
+    if len(selected) != 1 or not isinstance(selected[0].get("config"), Mapping):
+        return None
+    provider_cfg = selected[0]["config"]
+    api = provider_cfg.get("api")
+    base_url = api.get("baseUrl") if isinstance(api, Mapping) else ""
+    if not isinstance(base_url, str) or len(base_url) > 400:
+        return None
+    models = []
+    for field in ("personalModelIds", "builtinModelIds"):
+        models.extend(_extract_model_ids(provider_cfg.get(field)))
+    if model not in models:
+        return None
+    return pid, model, base_url.strip().rstrip("/"), models
 
-    if zcode_profile_dir is not None:
-        cfg_candidates = [(zcode_profile_dir / ".zcode" / "v2" / "provider_config.json", "zcode_profile")]
-    else:
-        cfg_candidates = [(home / ".zcode" / "v2" / "provider_config.json", "host_config")]
 
-    for cfg_path, src_label in cfg_candidates:
-        data, err = _safe_read_json(cfg_path)
-        if err:
-            had_err = True
-            break
-        if data is None:
-            continue
-        cfg = data.get("config") if isinstance(data.get("config"), Mapping) else {}
-        dms = cfg.get("defaultModelSelection") if isinstance(cfg.get("defaultModelSelection"), Mapping) else {}
-        dm = _valid_model_id(dms.get("modelId"))
-        if dm and default_model is None:
-            default_model = dm
-            candidates.append(dm)
-        pcr = cfg.get("providerConfigRules") if isinstance(cfg.get("providerConfigRules"), Mapping) else {}
-        rules = pcr.get("providerRules")
-        if isinstance(rules, list):
-            for rule in rules:
-                if not isinstance(rule, Mapping) or rule.get("enabled") is False:
-                    continue
-                rcfg = rule.get("config") if isinstance(rule.get("config"), Mapping) else {}
-                api = rcfg.get("api") if isinstance(rcfg.get("api"), Mapping) else {}
-                base_url = str(api.get("baseUrl") or "").strip().lower()
-                pid = str(rule.get("providerId") or "").strip().lower()
-                if "opencode.ai/zen/go" in base_url or "opencode-go" in pid:
-                    uses_opencode_go = True
-                for field in ("modelOrder", "personalModelIds", "builtinModelIds"):
-                    candidates.extend(_extract_model_ids(rcfg.get(field)))
-        if candidates or dm:
-            sources.append(src_label)
-            break
+def read_verified_zcode_selection(profile: Path) -> tuple[str, str, str] | None:
+    selected = read_zcode_provider_selection(profile)
+    status, error = _safe_read_json(profile / "host-credentials-status.json")
+    if not selected or error or not isinstance(status, Mapping):
+        return None
+    pid, model, url, _ = selected
+    if (status.get("role") == "zcode" and status.get("configured") is True
+            and status.get("verified") is True and status.get("providerId") == pid
+            and status.get("modelId") == model and str(status.get("baseUrl") or "").rstrip("/") == url):
+        return pid, model, url
+    return None
 
-    # Include OpenCode Go sibling catalog ONLY when Z-Code actually targets OpenCode Go.
-    if uses_opencode_go:
-        oc_data, _ = _safe_read_json(home / ".config" / "opencode" / "opencode.json")
-        if isinstance(oc_data, Mapping) and isinstance(oc_data.get("provider"), Mapping):
-            for pkey in ("opencode", "opencode-go"):
-                pblk = oc_data["provider"].get(pkey)
-                if isinstance(pblk, Mapping):
-                    candidates.extend(_extract_model_ids(pblk.get("models")))
 
-    if db_provs and not had_err:
-        sources.append("cc_switch_db")
-        for prov in db_provs:
-            candidates.extend(prov.get("models") or ())
-
-    if default_model:
-        candidates = [default_model] + candidates
-    avail = _dedup_models(candidates)
+def _probe_zcode(profile: Path) -> dict[str, Any]:
+    selection = read_zcode_provider_selection(profile)
+    default_model = selection[1] if selection else None
+    candidates = _dedup_models([default_model, *selection[3]]) if selection else []
     return {
         "defaultModel": default_model,
         "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
-        "availableModels": avail,
+        "availableModels": candidates,
         "supportsCliOverride": False,
-        "supportsProfileDefaultUpdate": True,
         "cliFlag": None,
-        "source": "+".join(sources) if sources else "unavailable",
-        "stale": had_err or db_err or not sources,
+        "source": "zcode_profile" if selection else "unavailable",
+        "stale": not selection,
     }
 
 
@@ -582,7 +566,7 @@ def probe_host_models(
     db_provs: dict[str, list[dict[str, Any]]] = {}
     for role, providers in raw_db_provs.items():
         active = [provider for provider in providers if provider["isCurrent"]]
-        db_provs[role] = active if len(active) == 1 else (providers if len(active) == 0 else [])
+        db_provs[role] = active if len(active) == 1 else []
 
     agy_cockpit_models = _probe_cockpit_agy_models(eff_cockpit)
     roles: dict[str, dict[str, Any]] = {
@@ -602,8 +586,8 @@ def probe_host_models(
             "kimiwork", db_provs.get("kimiwork", []), db_err, supports_cli_override=False
         ),
     }
-    if zprof is not None or db_provs.get("zcode") or (home / ".zcode").is_dir():
-        roles["zcode"] = _probe_zcode(home, db_provs.get("zcode", []), db_err, zcode_profile_dir=zprof)
+    if zprof is not None and zprof.is_dir():
+        roles["zcode"] = _probe_zcode(zprof)
     return {
         "schema": "teamup.model_probe.v1",
         "probedAt": _utc_now_iso(),

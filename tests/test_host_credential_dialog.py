@@ -226,6 +226,24 @@ class HostCredentialDialogUnitTests(unittest.TestCase):
                     )
                     self.assertEqual(hcd.run_default_zcode_probe({}, self.profile)["verified"], expected)
 
+    def test_interrupted_replacement_invalidates_previous_verification(self):
+        status_path = self.profile / "host-credentials-status.json"
+        hcd.write_sanitized_host_status(status_path, {
+            "role": "zcode", "configured": True, "verified": True, "modelId": "glm-5",
+        })
+
+        def interrupted_probe(_meta, _profile_dir):
+            self.assertFalse(hcd.read_sanitized_host_status(status_path)["verified"])
+            raise OSError("probe_interrupted")
+
+        with self.assertRaisesRegex(OSError, "probe_interrupted"):
+            hcd.execute_credential_submission(
+                mode="manual", home_dir=self.home, profile_dir=self.profile, status_path=status_path,
+                providers=[], selected_index=0, model_id="glm-5", raw_key="sk-fixture-replacement",
+                verifier=interrupted_probe,
+            )
+        self.assertFalse(hcd.read_sanitized_host_status(status_path)["verified"])
+
     def test_fail_closed_security_and_template_checks(self):
         # 1. verifier=None must fail closed (verified=False, probe_unavailable)
         status_path = self.profile / "host-credentials-status.json"
@@ -432,7 +450,7 @@ class WorkbenchCredentialApiTests(TeamUp20WorkbenchApiTests):
             self.assertNotIn(b"must-strip-if-ever-present", raw3)
             self.assertFalse(json.loads(raw3)["credentialHosts"][0]["configured"])
 
-    def test_models_default_post_persists_updates_zcode_profile_and_quotas_merge_pools(self):
+    def test_model_preferences_do_not_modify_zcode_credentials_and_quotas_merge_pools(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             shared_dir = root / "public"
@@ -460,7 +478,6 @@ class WorkbenchCredentialApiTests(TeamUp20WorkbenchApiTests):
                         "defaultModel": "glm-5.3-flash",
                         "availableModels": [{"id": "glm-5.3-flash"}, {"id": "kimi-k3.1-pro"}],
                         "supportsCliOverride": False,
-                        "supportsProfileDefaultUpdate": True,
                     },
                 },
             }
@@ -502,24 +519,31 @@ class WorkbenchCredentialApiTests(TeamUp20WorkbenchApiTests):
             self.assertEqual(bad_st, 400)
             self.assertEqual(json.loads(bad_raw)["code"], "bad_model_override")
 
-            # Valid switch updates zcode-profile defaultModelSelection without altering apiKey
+            # A model preference cannot rewrite the isolated verified provider.
             ok_st, ok_raw, _ = self._req(
                 port, "POST", "/api/models/default",
                 body={"role": "zcode", "modelId": "kimi-k3.1-pro"},
                 headers={**headers, "Content-Type": "application/json"},
             )
-            self.assertEqual(ok_st, 200)
-            self.assertEqual(json.loads(ok_raw)["roles"]["zcode"]["selectedModel"], "kimi-k3.1-pro")
+            self.assertEqual(ok_st, 409)
+            self.assertEqual(json.loads(ok_raw)["code"], "model_override_not_supported")
             zcfg = json.loads((zprof / ".zcode" / "v2" / "provider_config.json").read_text(encoding="utf-8"))
-            self.assertEqual(zcfg["config"]["defaultModelSelection"]["modelId"], "kimi-k3.1-pro")
+            self.assertEqual(zcfg["config"]["defaultModelSelection"]["modelId"], "glm-5.3-flash")
             self.assertEqual(
                 zcfg["config"]["providerConfigRules"]["providerRules"][0]["config"]["access"]["apiKey"],
                 "sk-fixture-preserve-key-999",
             )
             self.assertEqual(
                 hcd.read_sanitized_host_status(zprof / "host-credentials-status.json")["modelId"],
-                "kimi-k3.1-pro",
+                "glm-5.3-flash",
             )
+            saved_st, saved_raw, _ = self._req(
+                port, "POST", "/api/models/default",
+                body={"role": "codex", "modelId": "gpt-6-astra"},
+                headers={**headers, "Content-Type": "application/json"},
+            )
+            self.assertEqual(saved_st, 200)
+            self.assertEqual(json.loads(saved_raw)["roles"]["codex"]["selectedModel"], "gpt-6-astra")
 
             # /api/quotas merges pool remainingRatio when snapshot ratio is None
             q_st, q_raw, _ = self._req(port, "GET", "/api/quotas", headers=headers)

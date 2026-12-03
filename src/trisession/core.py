@@ -3594,9 +3594,17 @@ class Service:
                                 or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base)):
                             raise denied("blueprint_context_unavailable", "无法核对项目基准")
                         context = {"ok": True, "baseCommit": base}
-                        if self._zcode_registered():
-                            with self.store.connect() as conn:
-                                if shared_task_start.approval_policy(conn) != "strict":
+                        with self.store.connect() as conn:
+                            if shared_task_start.approval_policy(conn) != "strict":
+                                from .headless_coordinator import registered_models
+                                from .model_probe import ROLE_CLI_FLAGS
+
+                                context["modelOverrideCatalog"] = {
+                                    role: sorted(registered_models(self, role))
+                                    for role in getattr(self, "_headless_runner_roles", ())
+                                    if ROLE_CLI_FLAGS.get(role)
+                                }
+                                if self._zcode_registered():
                                     context["zcodeCliEnrolled"] = True
                         return context
                     if op == "register_blueprint_revision":

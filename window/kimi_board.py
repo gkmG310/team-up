@@ -188,8 +188,9 @@ def _read_sanitized_credential_hosts(shared_config_dir: Path | str | None) -> li
                 "sourceMode": "unconfigured",
                 "desktopAvailable": False,
             }]
-    _, status_path = _credential_profile_and_status(shared_config_dir)
+    profile, status_path = _credential_profile_and_status(shared_config_dir)
     rec = hcd.read_sanitized_host_status(status_path)
+    rec["verified"] = bool(profile and rec.get("verified") and model_probe.read_verified_zcode_selection(profile))
     desktop_found = hcd.inspect_desktop_zcode_providers(Path.home())
     rec["desktopAvailable"] = bool(desktop_found)
     if desktop_found and not rec.get("providerName"):
@@ -2114,6 +2115,8 @@ def make_handler(
                             if not pid or pid not in pools_map:
                                 continue
                             pool = pools_map[pid]
+                            if pool.get("stale") or pool.get("status") != "ok":
+                                continue
                             cur = dict(merged.get(role) or {})
                             if cur.get("remainingRatio") is None:
                                 subs = pool.get("subPools") or pool.get("windows") or []
@@ -2122,10 +2125,12 @@ def make_handler(
                                     if not isinstance(sp, Mapping):
                                         continue
                                     rr = sp.get("remainingRatio")
-                                    if isinstance(rr, (int, float)) and not isinstance(rr, bool):
+                                    if type(rr) in (int, float) and 0 <= rr <= 1:
                                         ratios.append(float(rr))
-                                    elif isinstance(sp.get("pct"), (int, float)) and not isinstance(sp.get("pct"), bool):
-                                        ratios.append(float(sp["pct"]) / 100.0)
+                                    else:
+                                        pct = sp.get("pct")
+                                        if type(pct) in (int, float) and 0 <= pct <= 100:
+                                            ratios.append(float(pct) / 100.0)
                                 if ratios:
                                     cur["remainingRatio"] = round(min(ratios), 4)
                                     cur.setdefault("source", str(pool.get("source") or "quota_pools"))
@@ -3212,6 +3217,13 @@ def make_handler(
                         continue
                     entry = dict(info)
                     ov = saved.get(rk)
+                    if ov:
+                        try:
+                            if not entry.get("supportsCliOverride") or entry.get("stale") or not entry.get("availableModels"):
+                                raise ValueError("role_has_no_current_model_override")
+                            model_probe.validate_model_override(ov, allowed_models=entry["availableModels"])
+                        except ValueError:
+                            ov = None
                     entry["workbenchOverride"] = bool(ov)
                     entry["selectedModel"] = ov or entry.get("defaultModel")
                     merged_roles[rk] = entry
@@ -3350,8 +3362,11 @@ def make_handler(
                 bp_lead = bp.get("leadRole")
                 is_strict = isinstance(snap_val, Mapping) and snap_val.get("approvalPolicy") == "strict"
                 seeded = False
-                if not is_strict:
+                registered = context.get("modelOverrideCatalog", {}) if isinstance(context, Mapping) else {}
+                if not is_strict and isinstance(registered, Mapping):
                     for rk, mid in saved_models.items():
+                        if mid not in (registered.get(rk) or ()):
+                            continue
                         if rk == bp_lead or rk not in (bp.get("exclusivePaths") or {}):
                             continue
                         if not model_probe.ROLE_CLI_FLAGS.get(rk):
@@ -4038,12 +4053,11 @@ def make_handler(
             data = self._read_json_post()
             if data is None:
                 return
-            allowed = {"role", "modelId", "model_id"}
-            if not set(data) <= allowed or "role" not in data:
+            if set(data) != {"role", "modelId"}:
                 self._draft_error(400, "bad_model_override")
                 return
             raw_role = data.get("role")
-            raw_mid = data.get("modelId", data.get("model_id", ""))
+            raw_mid = data["modelId"]
             if not isinstance(raw_role, str) or not isinstance(raw_mid, str):
                 self._draft_error(400, "bad_model_override")
                 return
@@ -4054,9 +4068,12 @@ def make_handler(
             model_id = raw_mid.strip()
             models_snap = self._get_models_snapshot()
             role_entry = (models_snap.get("roles") or {}).get(role) or {}
+            if not model_probe.ROLE_CLI_FLAGS.get(role) or not role_entry.get("supportsCliOverride"):
+                self._draft_error(409, "model_override_not_supported")
+                return
             avail = role_entry.get("availableModels") or []
             if model_id:
-                if not avail:
+                if not avail or role_entry.get("stale"):
                     self._draft_error(400, "bad_model_override")
                     return
                 try:
@@ -4064,18 +4081,6 @@ def make_handler(
                 except ValueError:
                     self._draft_error(400, "bad_model_override")
                     return
-            if role == "zcode" and model_id:
-                zprof = self._zcode_profile_dir()
-                if zprof is not None and (zprof / ".zcode" / "v2" / "provider_config.json").is_file():
-                    try:
-                        try:
-                            from scripts import host_credential_dialog as hcd
-                        except ImportError:
-                            import host_credential_dialog as hcd
-                        hcd.update_isolated_zcode_default_model(zprof, model_id)
-                    except (OSError, PermissionError, ValueError):
-                        self._draft_error(409, "zcode_profile_update_failed")
-                        return
             now_ts = int(time.time())
             with db_lock, closing(self._open_db()) as conn:
                 if model_id:
