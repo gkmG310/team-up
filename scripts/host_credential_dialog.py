@@ -434,6 +434,8 @@ def import_single_zcode_provider(
     chosen_model = str(model_id or (models[0] if models else "")).strip()
     if not chosen_model:
         raise ValueError("desktop_provider_missing_model")
+    if chosen_model not in models:
+        raise ValueError("desktop_provider_model_unavailable")
 
     api_key = str(access.get("apiKey") or "").strip()
     provider_name = str(matched.get("providerName") or "").strip() or pid
@@ -604,6 +606,13 @@ def classify_probe_error(
             "title": "目录路径不安全",
             "message": "检测到目录路径包含符号链接或重定向点，已拒绝读写。",
             "hint": "请使用本地物理路径下的标准目录。",
+        }
+    if r_low == "desktop_provider_model_unavailable":
+        return {
+            "category": "incomplete_desktop_profile",
+            "title": "所选模型已不在桌面配置中",
+            "message": "导入前重新读取了供应商配置，当前清单已变化。",
+            "hint": "请重新打开窗口并选择可用模型。",
         }
     if r_low in ("desktop_provider_incomplete_api", "desktop_provider_missing_model"):
         return {
@@ -950,16 +959,18 @@ def launch_credential_dialog(
     import_frame = tk.Frame(body_wrap, bg=TOKENS["surface"])
     selected_idx = tk.IntVar(value=0)
     first_models = (providers[0].get("models") or [DEFAULT_MODEL_ID]) if providers else [DEFAULT_MODEL_ID]
-    model_var = tk.StringVar(value=first_models[0])
+    import_model_var = tk.StringVar(value=first_models[0])
     url_var = tk.StringVar(value=providers[0]["baseUrl"] if providers else DEFAULT_BASE_URL)
     details_text_var = tk.StringVar()
 
     def _sync_details_text():
+        model = import_model_var.get() if mode_var.get() == "import" else DEFAULT_MODEL_ID
         details_text_var.set(
-            f"目标模型：{model_var.get()}\n接口地址：{url_var.get()}\n"
+            f"目标模型：{model}\n接口地址：{url_var.get()}\n"
             "隔离边界：仅写入受保护的独立配置目录，绝不经浏览器或日志传输。"
         )
 
+    import_combos = []
     if providers:
         prov_box = tk.Frame(
             import_frame, bg=TOKENS["surface_subtle"],
@@ -972,31 +983,34 @@ def launch_credential_dialog(
             bg=TOKENS["surface_subtle"], fg=TOKENS["ink"], font=font_btn, anchor="w",
         )
         prov_name_lbl.pack(fill=tk.X)
-        prov_meta_lbl = tk.Label(
-            prov_box,
-            text=f"模型：{model_var.get()} · 仅导入此条配置，不读取其余个人供应商",
-            bg=TOKENS["surface_subtle"], fg=TOKENS["ink_secondary"], font=font_small,
-            justify=tk.LEFT, wraplength=max(260, wrap_px - 24), anchor="w",
-        )
-        prov_meta_lbl.pack(fill=tk.X, pady=(4, 0))
         if len(providers) > 1:
             combo_values = [f"{p['providerName']} ({p['providerId']})" for p in providers]
             prov_combo = ttk.Combobox(prov_box, values=combo_values, state="readonly")
             prov_combo.current(0)
             prov_combo.pack(fill=tk.X, pady=(6, 0))
+            import_combos.append(prov_combo)
 
             def _on_select_provider(_e=None):
                 idx = max(0, min(len(providers) - 1, prov_combo.current()))
                 selected_idx.set(idx)
                 chosen = providers[idx]
                 cmodels = chosen.get("models") or [DEFAULT_MODEL_ID]
-                model_var.set(cmodels[0])
+                model_combo.configure(values=cmodels)
+                model_combo.current(0)
                 url_var.set(chosen["baseUrl"])
                 prov_name_lbl.configure(text=f"{chosen['providerName']}（{chosen['providerId']}）")
-                prov_meta_lbl.configure(text=f"模型：{model_var.get()} · 仅导入此条配置，不读取其余个人供应商")
                 _sync_details_text()
 
             prov_combo.bind("<<ComboboxSelected>>", _on_select_provider)
+
+        tk.Label(
+            prov_box, text="模型", bg=TOKENS["surface_subtle"], fg=TOKENS["ink_secondary"],
+            font=font_small, anchor="w",
+        ).pack(fill=tk.X, pady=(6, 0))
+        model_combo = ttk.Combobox(prov_box, values=first_models, textvariable=import_model_var, state="readonly")
+        model_combo.pack(fill=tk.X)
+        model_combo.bind("<<ComboboxSelected>>", lambda _event: _sync_details_text())
+        import_combos.append(model_combo)
     else:
         tk.Label(
             import_frame, text="未检测到本机桌面 Z-Code 的 OpenCode Go API Key 配置，请使用右侧独立密钥。",
@@ -1115,17 +1129,16 @@ def launch_credential_dialog(
         manual_frame.pack_forget()
         if m == "import" and providers:
             chosen = providers[max(0, min(len(providers) - 1, selected_idx.get()))]
-            cmodels = chosen.get("models") or [DEFAULT_MODEL_ID]
-            model_var.set(cmodels[0])
             url_var.set(chosen["baseUrl"])
             _sync_details_text()
+            for combo in import_combos:
+                combo.configure(state="readonly")
             import_tab.configure(bg=TOKENS["surface"], fg=TOKENS["ink"])
             manual_tab.configure(bg=TOKENS["surface_subtle"], fg=TOKENS["ink_secondary"])
             import_frame.pack(fill=tk.X)
             submit_btn.configure(text="导入并验证", state=tk.NORMAL, bg=TOKENS["accent"])
         else:
             mode_var.set("manual")
-            model_var.set(DEFAULT_MODEL_ID)
             url_var.set(DEFAULT_BASE_URL)
             _sync_details_text()
             import_tab.configure(
@@ -1194,6 +1207,8 @@ def launch_credential_dialog(
         busy["flag"] = True
         submit_btn.configure(state=tk.DISABLED, bg=TOKENS["line_strong"], text="正在连接…")
         cancel_btn.configure(state=tk.DISABLED)
+        for combo in import_combos:
+            combo.configure(state=tk.DISABLED)
         key_wrap.configure(highlightbackground=TOKENS["line_strong"])
         feedback_lbl.configure(text="正在写入隔离配置并检验连通性…", fg=TOKENS["ink_secondary"])
         prog.pack(fill=tk.X, pady=(0, 6), before=feedback_lbl)
@@ -1201,7 +1216,7 @@ def launch_credential_dialog(
 
         mode_snap = mode_var.get()
         idx_snap = selected_idx.get()
-        model_snap = model_var.get()
+        model_snap = import_model_var.get() if mode_snap == "import" else DEFAULT_MODEL_ID
         raw_key = key_var.get()
 
         def _worker():

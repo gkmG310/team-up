@@ -101,7 +101,7 @@ class HostCredentialDialogUnitTests(unittest.TestCase):
                     "group": "standard-personal",
                     "access": {"type": "api-key", "apiKey": secret_go},
                     "api": {"type": "openai-chat-completions", "baseUrl": "https://opencode.ai/zen/go/v1/"},
-                    "builtinModelIds": ["deepseek-v4.1-flash"],
+                    "builtinModelIds": ["glm-5.3-flash", "deepseek-v4.1-flash"],
                 },
             },
         ])
@@ -109,6 +109,10 @@ class HostCredentialDialogUnitTests(unittest.TestCase):
             meta = hcd.import_single_zcode_provider(
                 self.home, self.profile, provider_id="opencode-go-chat", model_id="deepseek-v4.1-flash",
             )
+            with self.assertRaisesRegex(ValueError, "desktop_provider_model_unavailable"):
+                hcd.import_single_zcode_provider(
+                    self.home, self.profile, provider_id="opencode-go-chat", model_id="deepseek-flash",
+                )
         meta_json = json.dumps(meta, ensure_ascii=False)
         self.assertNotIn(secret_go, meta_json)
         self.assertNotIn(secret_other, meta_json)
