@@ -741,13 +741,17 @@ _DACL_SECURITY_INFORMATION = 0x4
 _INHERIT_ONLY_ACE = 0x8
 _ACCESS_ALLOWED_ACE_TYPE = 0
 _ACCESS_DENIED_ACE_TYPE = 1
+_ACCESS_ALLOWED_CALLBACK_ACE_TYPE = 9
+_BUILTIN_USERS_SID = "S-1-5-32-545"
+_FILE_GENERIC_READ_EXECUTE = 0x001200A9
 _TRUSTED_INSTALL_OWNERS = frozenset(PROTECTED_CONFIG_ANCHOR_SIDS)
 _WINDOWS_INSTALLER_ANCESTOR = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 
 
 def _path_access_is_protected(path: Path, trusted_sids: set[str], denied_rights: int,
                               *, include_inherited_targets: bool = False,
-                              exact_trust: bool = False) -> bool:
+                              exact_trust: bool = False,
+                              allow_users_read_execute_callback: bool = False) -> bool:
     if os.name != "nt" or _ADVAPI32 is None:
         return False
     owner, dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
@@ -772,10 +776,19 @@ def _path_access_is_protected(path: Path, trusted_sids: set[str], denied_rights:
                 flags & _INHERIT_ONLY_ACE and not include_inherited_targets
             )):
                 continue
-            if ace_type not in (_ACCESS_ALLOWED_ACE_TYPE, _ACCESS_DENIED_ACE_TYPE):
+            known_types = (_ACCESS_ALLOWED_ACE_TYPE, _ACCESS_DENIED_ACE_TYPE)
+            if ace_type not in known_types and ace_type != _ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
                 return False
             rights = ctypes.c_uint32.from_address(ace.value + 4).value
             sid = _sid_to_string(ctypes.c_void_p(ace.value + 8))
+            if ace_type == _ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
+                # WindowsApps may restrict this RX grant with an additional condition.
+                # The callback cannot grant rights outside its mask.
+                if (allow_users_read_execute_callback and not exact_trust and flags == 0
+                        and sid == _BUILTIN_USERS_SID and rights == _FILE_GENERIC_READ_EXECUTE
+                        and not rights & denied_rights):
+                    continue
+                return False
             if not sid or (sid not in trusted_sids and (exact_trust or rights & denied_rights)):
                 return False
         return True

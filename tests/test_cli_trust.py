@@ -40,6 +40,44 @@ class CliTrustTests(unittest.TestCase):
         expected.start(); handles.start()
         self.addCleanup(expected.stop); self.addCleanup(handles.stop)
 
+    @unittest.skipUnless(os.name == "nt", "Windows DACL inspection")
+    def test_windowsapps_users_callback_grants_only_read_and_execute(self):
+        import ctypes
+        import struct
+
+        auth = cli_trust.admin_auth
+
+        def sid(*parts):
+            return bytes((1, len(parts))) + bytes((0, 0, 0, 0, 0, 5)) + struct.pack("<" + "I" * len(parts), *parts)
+
+        owner = ctypes.create_string_buffer(sid(18))
+        cases = (
+            ("valid", 9, 0, 0x001200A9, sid(32, 545), True, False, auth._MODIFY_RIGHTS, True),
+            ("write", 9, 0, 0x001200AB, sid(32, 545), True, False, auth._MODIFY_RIGHTS, False),
+            ("delete child", 9, 0, 0x001200E9, sid(32, 545), True, False, auth._MODIFY_RIGHTS, False),
+            ("other SID", 9, 0, 0x001200A9, sid(11), True, False, auth._MODIFY_RIGHTS, False),
+            ("inheritable", 9, 2, 0x001200A9, sid(32, 545), True, False, auth._MODIFY_RIGHTS, False),
+            ("unknown ACE", 11, 0, 0x001200A9, sid(32, 545), True, False, auth._MODIFY_RIGHTS, False),
+            ("standard protected paths", 9, 0, 0x001200A9, sid(32, 545), False, False, auth._MODIFY_RIGHTS, False),
+            ("exact trust", 9, 0, 0x001200A9, sid(32, 545), True, True, auth._MODIFY_RIGHTS, False),
+            ("private", 9, 0, 0x001200A9, sid(32, 545), True, False, auth._MODIFY_RIGHTS | auth._READ_RIGHTS, False),
+        )
+        for label, ace_type, flags, mask, trustee, allow_callback, exact, denied, expected in cases:
+            with self.subTest(label=label):
+                ace = struct.pack("<BBHI", ace_type, flags, 8 + len(trustee), mask) + trustee
+                dacl = ctypes.create_string_buffer(struct.pack("<BBHHH", 4, 0, 8 + len(ace), 1, 0) + ace)
+
+                def query(_path, _object, _requested, owner_ptr, _group, dacl_ptr, _sacl, _descriptor):
+                    owner_ptr._obj.value = ctypes.addressof(owner)
+                    dacl_ptr._obj.value = ctypes.addressof(dacl)
+                    return 0
+
+                with patch.object(auth._ADVAPI32, "GetNamedSecurityInfoW", side_effect=query):
+                    self.assertEqual(auth._path_access_is_protected(
+                        self.root, {"S-1-5-18"}, denied, include_inherited_targets=True,
+                        exact_trust=exact, allow_users_read_execute_callback=allow_callback,
+                    ), expected)
+
     def test_exact_pin_and_lifetime(self):
         with cli_trust.verified_cli('dsh', self.pin) as identity:
             self.assertEqual(identity['path'], self.exe)

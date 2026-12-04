@@ -245,7 +245,8 @@ def publish_windowsapps_proof(public_dir, *, set_owner):
                 or not all(admin_auth._path_access_is_protected(ancestor, trusted, admin_auth._REPLACE_CHILD_RIGHTS)
                            for ancestor in program_files.parents)
                 or not admin_auth._path_access_is_protected(root, trusted, admin_auth._MODIFY_RIGHTS,
-                                                            include_inherited_targets=True)):
+                                                            include_inherited_targets=True,
+                                                            allow_users_read_execute_callback=True)):
             raise PermissionError("windowsapps_attestation_denied")
         native_program_files = _nt_final_path(pf_handle)
         native_root = native_program_files + "\\WindowsApps"
