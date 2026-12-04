@@ -3047,6 +3047,8 @@ class Service:
                 "modelOverrides": {role: redact_secrets_only(model) for role, model in
                                    draft.get("modelOverrides", {}).items()},
                 "effortOverrides": draft.get("effortOverrides", {}),
+                **({"executionModes": shared_task_start.frozen_execution_modes(card)}
+                   if shared_task_start.frozen_execution_modes(card) else {}),
                 "blueprintDigest": draft.get("blueprintDigest", ""), "sourceOrigin": "desktop",
             })
         return {"ok": True, "drafts": drafts}
@@ -7277,6 +7279,20 @@ class Service:
             raise DomainError("worktree_retry_not_applicable", "当前尝试没有可保留的旧写锁", exit_code=EXIT_BLOCKED)
         if role == "zcode" and self.source == "real" and not (self._zcode_registered() and manual_wake):
             raise DomainError("worktree_dispatch_not_ready", "Z-Code 只支持已登记的无头派工", exit_code=EXIT_BLOCKED)
+        approved_mode = None
+        if self.source == "real" and self._production_mode:
+            from .shared_task_start import approved_card, execution_capabilities, frozen_execution_modes
+
+            with self.store.connect() as conn:
+                card = approved_card(conn, task_id)
+            approved_mode = frozen_execution_modes(card or {}).get(role)
+            if approved_mode:
+                expected_manual = approved_mode == "cli" or role in ("kimicode", "antigravity")
+                if manual_wake != expected_manual or not execution_capabilities(
+                    self, role, card["approvalPolicy"],
+                )[approved_mode + "Ready"]:
+                    raise DomainError("execution_mode_unavailable", "批准的执行方式不可用，请核对绑定",
+                                      exit_code=EXIT_BLOCKED)
         if manual_wake and self.source == "real":
             session_key = branch["session_key"]
             harness = branch["harness"]
@@ -7385,7 +7401,9 @@ class Service:
                     "host_workspace": binding.get("workspace", ""), "old_attempt": old_no}
             if manual_wake:
                 meta["dispatch_mode"] = "manual_wake"
-                if harness in getattr(self, "_headless_runner_roles", ()):
+                if approved_mode == "cli":
+                    meta["execution_origin"] = "headless_cli"
+                elif approved_mode is None and harness in getattr(self, "_headless_runner_roles", ()):
                     from .shared_task_start import _require_approved_plan
 
                     deployment, _ = self._load_deployment()
@@ -7395,6 +7413,8 @@ class Service:
                         meta["execution_origin"] = "headless_cli"
             elif opencode_wake:
                 meta["dispatch_mode"] = "opencode_native"
+            if approved_mode == "desktop":
+                meta["execution_origin"] = "native_desktop"
             row = self.store.row("attempts", task_id=task_id, role=role, attempt_no=str(no))
             if row:
                 if (row["state"] != "worktree_reserved" or json.loads(row.get("worktree_json") or "{}") != meta

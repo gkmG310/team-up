@@ -31,6 +31,82 @@ def _git(repo: Path, *args: str) -> str:
 
 
 class WorkbenchP2ApiTests(unittest.TestCase):
+    def test_runtime_mode_preference_is_per_host_and_frozen_on_first_dispatch_request(self):
+        def draft_call(op, **payload):
+            if op == "propose_task":
+                submissions.append(payload)
+                return {"ok": True, "state": "pending", "requestId": payload["request_id"]}
+            return {"ok": False}
+
+        submissions = []
+        with tempfile.TemporaryDirectory() as folder:
+            server, origin, _, _ = self._start_server(draft_call=draft_call, shared_config_dir=Path(folder))
+            port = server.server_port
+            headers = {"Origin": origin, "Content-Type": "application/json"}
+            _, raw, _ = self._req(port, "GET", "/api/hosts/mode", headers=headers)
+            self.assertEqual(set(json.loads(raw)["roles"]), {"codex", "dsh", "opencode", "antigravity", "kimicode", "zcode"})
+            self.assertEqual(json.loads(raw)["roles"]["dsh"]["mode"], "cli")
+            self.assertEqual(self._req(port, "POST", "/api/hosts/mode", body={
+                "role": "kimiwork", "mode": "cli",
+            }, headers=headers)[0], 400)
+            self.assertEqual(self._req(port, "POST", "/api/hosts/mode", body={
+                "role": "dsh", "mode": "desktop",
+            }, headers={**headers, "Origin": "http://unknown.test"})[0], 403)
+            draft = {"request_id": "start-" + "c" * 32, "title": "执行方式固定", "scope": "只写标记",
+                     "plan": {"codex": "主控", "dsh": "改一行"}}
+            self.assertEqual(self._req(port, "POST", "/api/drafts/propose", body=draft, headers=headers)[0], 202)
+            self.assertEqual(self._req(port, "POST", "/api/hosts/mode", body={
+                "role": "dsh", "mode": "desktop",
+            }, headers=headers)[0], 200)
+            self.assertEqual(self._req(port, "POST", "/api/drafts/propose", body=draft, headers=headers)[0], 202)
+            self.assertEqual(self._req(port, "POST", "/api/drafts/propose", body={
+                **draft, "request_id": "start-" + "d" * 32,
+            }, headers=headers)[0], 202)
+            self.assertEqual([item["executionModes"] for item in submissions],
+                             [{"dsh": "cli"}, {"dsh": "cli"}, {"dsh": "desktop"}])
+
+    def test_rename_uses_native_snapshot_project_before_a_saved_task_state_exists(self):
+        server, origin, _, _ = self._start_server(snapshot={
+            "projectId": "proj-other", "task": {"id": "TASK-AABB1234", "title": "原始名称"},
+        })
+        port = server.server_port
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+        self.assertEqual(self._req(port, "POST", "/api/projects", body={
+            "project_id": "proj-other", "name": "Other", "workspace_path": "D:/Other",
+        }, headers=headers)[0], 201)
+        path = "/api/tasks/TASK-AABB1234/manage"
+        body = {"action": "rename", "projectId": "proj-other", "title": "本地名称"}
+        self.assertEqual(self._req(port, "POST", path, body={**body, "projectId": "proj-default"}, headers=headers)[0], 409)
+        self.assertEqual(self._req(port, "POST", path, body=body, headers=headers)[0], 200)
+
+    def test_credential_login_receipt_tracks_process_once_and_requires_local_origin(self):
+        window = load_window()
+        child = Mock()
+        child.poll.side_effect = [None, None, 0]
+        with (patch(__name__ + ".load_window", return_value=window),
+              patch.object(window, "_start_official_login", return_value=child) as start):
+            server, origin, _, _ = self._start_server(
+                quota_pools_provider=lambda **opts: {"pools": {
+                    "kimi": {"reauthRole": "kimicode", "reauthRegion": "mainland-cn"},
+                }},
+            )
+            port = server.server_port
+            headers = {"Origin": origin, "Content-Type": "application/json"}
+            path = "/api/ops/credential-dialog"
+            body = {"role": "kimicode", "poolId": "kimi", "region": "global"}
+            status, raw, _ = self._req(port, "POST", path, body=body, headers=headers)
+            self.assertEqual(status, 202)
+            receipt = json.loads(raw)["loginReceipt"]
+            self.assertRegex(receipt, r"^login-[a-f0-9]{24}$")
+            status, raw, _ = self._req(port, "POST", path, body=body, headers=headers)
+            self.assertEqual((status, json.loads(raw)["loginReceipt"]), (202, receipt))
+            start.assert_called_once_with("kimicode", None, "global")
+            query = path + "?receipt=" + receipt
+            self.assertEqual(self._req(port, "GET", query, headers={**headers, "Origin": "http://unknown.test"})[0], 403)
+            for state in ("active", "completed"):
+                status, raw, _ = self._req(port, "GET", query, headers=headers)
+                self.assertEqual((status, json.loads(raw)["state"]), (200, state))
+
     def test_rename_persists_display_title_without_changing_snapshot_or_scope(self):
         server, origin, call, _ = self._start_server()
         port = server.server_port

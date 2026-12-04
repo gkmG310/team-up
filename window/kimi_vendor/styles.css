@@ -453,6 +453,33 @@ main { padding: 16px 0 32px; }
 }
 #task-rename-status { margin: 0; color: var(--ink-secondary); font-size: 12px; }
 
+.chat-archived-badge { flex: none; }
+#draft-mode-help { margin-bottom: 6px; }
+.archive-task { min-width: 0; }
+.archive-task-title {
+  display: block; width: 100%; min-height: 32px; padding: 4px 0; text-align: left;
+  border: 0; background: transparent; color: var(--ink); font: inherit; font-weight: 600; cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.archive-task-title:hover { color: var(--accent); }
+.archive-task-title:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.host-mode-panel {
+  display: grid; gap: 6px; margin: 10px 0; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--surface);
+}
+.host-mode-panel h3 { margin: 0; color: var(--ink); font-size: 13px; }
+.host-mode-row { display: grid; gap: 4px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.host-mode-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+.host-mode-head strong { font-size: 12px; }
+.host-mode-toggle { display: inline-flex; gap: 4px; }
+.host-mode-toggle .button { min-height: 32px; padding: 4px 8px; }
+.host-mode-toggle .button[aria-pressed="true"] {
+  border-color: var(--accent); color: var(--accent); background: var(--accent-soft); font-weight: 600; opacity: 1;
+}
+.host-mode-warning { margin: 0; font-size: 11px; color: var(--warn); }
+.host-mode-row > button { justify-self: start; min-height: 32px; }
+.host-mode-row > p { margin: 0; }
+
 /* Hairline Draggable Splitter */
 .todos-splitter { position: relative; width: 5px; cursor: col-resize; background: transparent; }
 .todos-splitter::after { content: ""; position: absolute; inset: 0 2px; background: var(--line); transition: background-color var(--dur-micro) ease-out; }
@@ -1507,7 +1534,7 @@ button.quota-model-button:hover { border-color: var(--accent); }
 .quota-account-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .quota-backups summary:focus-visible,
 .quota-model-button:focus-visible,
-.composer-model-effort-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.composer-model-effort-tick:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .quota-select {
   min-height: 32px; padding: 4px 10px; border: 1px solid var(--line-strong); border-radius: 8px;
   background: var(--surface); color: var(--ink); font-size: 12px;
@@ -1645,15 +1672,28 @@ button.quota-model-button:hover { border-color: var(--accent); }
   color: var(--ink-secondary); font-size: 11px;
 }
 .composer-model-effort-title strong { color: var(--ink); }
-.composer-model-effort-options { display: flex; flex-wrap: wrap; gap: 4px; }
-.composer-model-effort-button {
-  min-height: 32px; padding: 3px 7px; border: 1px solid var(--line); border-radius: 7px;
-  background: var(--surface); color: var(--ink-secondary); font: inherit; font-size: 11px; cursor: pointer;
+.composer-model-effort-range {
+  appearance: auto; accent-color: var(--accent); margin: 0; width: 100%; min-width: 0; height: 23px;
 }
-.composer-model-effort-button:hover { color: var(--ink); border-color: var(--accent); }
-.composer-model-effort-button.is-active {
-  background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600;
+.composer-model-effort-range:disabled { opacity: 0.75; cursor: default; }
+.composer-model-effort-range:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.composer-model-effort-ticks { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: 2px; }
+.composer-model-effort-tick {
+  display: grid; justify-items: center; align-content: start; gap: 2px; min-width: 0;
+  padding: 0 1px 3px; border: 0; border-radius: 5px; background: transparent;
+  color: var(--ink-secondary); font: inherit; font-size: 10px; overflow-wrap: anywhere; text-align: center;
 }
+.composer-model-effort-tick::before { content: ""; height: 5px; width: 1px; background: var(--line-strong); }
+button.composer-model-effort-tick { cursor: pointer; }
+button.composer-model-effort-tick:hover { background: var(--surface); color: var(--ink); }
+.composer-model-effort-tick.is-active { color: var(--accent); font-weight: 600; }
+.composer-model-effort-tick.is-active::before { background: var(--accent); }
+.composer-model-effort-note { color: var(--ink-tertiary); font-size: 11px; }
+.composer-model-family { padding: 0 5px; }
+.composer-model-family summary {
+  min-height: 32px; padding: 6px 3px; color: var(--ink); font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.composer-model-family summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .composer-model-opt {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
   padding: 6px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--ink);

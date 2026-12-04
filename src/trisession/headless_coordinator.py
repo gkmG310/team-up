@@ -814,7 +814,7 @@ def handle(service, req, caller):
             catalog = None
             efforts = {}
             if "availableModels" in req:
-                from .model_probe import REASONING_EFFORTS, ROLE_CLI_FLAGS, validate_effort_override, validate_model_override
+                from .model_probe import REASONING_EFFORTS, ROLE_CLI_FLAGS, ROLE_EFFORT_OVERRIDES, validate_effort_override, validate_model_override
                 models = req["availableModels"]
                 if not isinstance(models, list) or len(models) > 128 or (models and not ROLE_CLI_FLAGS.get(role)):
                     return {"ok": False, "code": "bad_model_override"}
@@ -822,7 +822,7 @@ def handle(service, req, caller):
                     catalog = frozenset(validate_model_override(model) for model in models)
                     raw_efforts = req.get("availableEfforts", {})
                     if (not isinstance(raw_efforts, dict) or not raw_efforts.keys() <= catalog
-                            or (raw_efforts and role not in ("codex", "dsh", "opencode"))):
+                            or (raw_efforts and role not in ROLE_EFFORT_OVERRIDES)):
                         raise ValueError("bad_effort_override")
                     for mid, values in raw_efforts.items():
                         if not isinstance(values, list) or len(values) > len(REASONING_EFFORTS):

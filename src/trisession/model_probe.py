@@ -7,11 +7,17 @@ strictly read-only without exposing credentials or mutating host defaults.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from copy import deepcopy
 from datetime import datetime, timezone
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import tempfile
+import threading
+import time
 import tomllib
 from typing import Any
 
@@ -23,7 +29,20 @@ _OPENCODE_GO_URL = re.compile(r"https://opencode\.ai/(?:zen/go(?:/v1)?|inference
 UNKNOWN_DISPLAY_NAME = "未识别档位"
 REASONING_EFFORTS = frozenset({"disabled", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "on", "off"})
 _CODEX_EFFORTS = REASONING_EFFORTS - {"disabled", "on", "off"}
-ROLE_EFFORT_OVERRIDES = frozenset({"codex", "dsh", "opencode"})
+ROLE_EFFORT_OVERRIDES = frozenset({"codex", "dsh", "opencode", "antigravity"})
+ANTIGRAVITY_EXE = "AppData/Local/agy/bin/agy.exe"
+_AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_AGY_FAMILIES = {
+    "gemini-4-neon": "Gemini 4 Neon", "gemini-4-carbon": "Gemini 4 Carbon",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "claude-opus-5-5": "Claude Opus 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5",
+}
+_AGY_ORCHESTRATORS = {
+    "gemini-pro-orchestrator-neon": "Neon", "gemini-pro-orchestrator": "Carbon",
+    "gemini-pro-orchestrator-argon": "Argon",
+}
+_AGY_CATALOG_LOCK = threading.Lock()
+_AGY_CATALOG_CACHE: tuple[tuple[str, ...], float, dict[str, Any]] | None = None
 
 TRUSTED_MODEL_DISPLAY_NAMES: dict[str, str] = {
     "gpt-5.3-codex": "标准精编版",
@@ -59,7 +78,7 @@ ROLE_CLI_FLAGS: dict[str, str | None] = {
     "kimicode": "--model",
     "dsh": "--patch",
     "opencode": "-m",
-    "antigravity": None,
+    "antigravity": "--model",
     "kimiwork": None,
     "zcode": None,
 }
@@ -269,30 +288,116 @@ def _probe_cockpit_codex_models(cockpit_dir: Path | None) -> list[str]:
     return out
 
 
-def _probe_cockpit_agy_models(cockpit_dir: Path | None) -> list[str]:
-    if cockpit_dir is None:
-        return []
-    db_path = cockpit_dir / "platform-quota-history-v1.sqlite"
-    if not db_path.is_file():
-        return []
-    skip = frozenset({"3p-5h", "3p-weekly", "gemini-5h", "gemini-weekly"})
-    out: list[str] = []
-    try:
-        cc_switch_engine._assert_no_reparse_ancestors(db_path)
-        with cc_switch_engine._provider_database(db_path, readonly=True) as conn:
-            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if "quota_observations" not in tables:
-                return []
-            rows = conn.execute(
-                "SELECT DISTINCT metric FROM quota_observations WHERE platform = 'antigravity' ORDER BY metric"
-            ).fetchall()
-            for (raw_m,) in rows:
-                mid = _valid_model_id(raw_m)
-                if mid and mid.lower() not in skip and mid not in out:
-                    out.append(mid)
-    except (sqlite3.Error, OSError, PermissionError, ValueError):
-        return []
-    return out[:24]
+def _registered_desktop_pins(public_dir: Path | None) -> Mapping[str, Any]:
+    """Read only enrollment for this Medium desktop session."""
+    from .admin_auth import active_console_session_id, get_current_windows_token_identity, verify_protected_path
+
+    if os.name != "nt" or public_dir is None:
+        return {}
+    reg = public_dir / "headless-runner.json"
+    if not verify_protected_path(reg):
+        return {}
+    token = get_current_windows_token_identity()
+    if (not cc_switch_engine._medium_desktop_identity(token)
+            or token.session_id != active_console_session_id()):
+        return {}
+    data, error = _safe_read_json(reg)
+    cli = data.get("cli") if data and not error and token.user_sid == data.get("desktopSid") else None
+    return cli if isinstance(cli, Mapping) else {}
+
+
+def verify_antigravity_cli_pin(home: Path, pin: Mapping[str, Any]) -> Path:
+    """Use the same registered path and SHA for discovery and job execution."""
+    path, expected = pin.get("path"), pin.get("sha256")
+    cli = home / ANTIGRAVITY_EXE
+    if (not isinstance(path, str) or Path(path) != cli or not isinstance(expected, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", expected) or cli.resolve(strict=True) != cli):
+        raise ValueError("desktop CLI pin does not match")
+    cc_switch_engine._assert_no_reparse_ancestors(cli)
+    sha256 = hashlib.sha256()
+    with cli.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            sha256.update(block)
+    if sha256.hexdigest() != expected:
+        raise ValueError("desktop CLI pin does not match")
+    return cli
+
+
+def _parse_agy_catalog(output: bytes, help_output: bytes) -> dict[str, Any]:
+    help_text = help_output.decode("utf-8", "replace")
+    model_flag = bool(re.search(r"(?m)^[ \t]+--model(?:[ \t]|$)", help_text))
+    match = re.search(r"(?m)^[ \t]+--effort[ \t]+[^\r\n(]*\(([a-z|]+)\)", help_text)
+    enabled = match[1].split("|") if match else []
+    actual = set()
+    for line in output.decode("utf-8", "replace").splitlines():
+        mid, sep, _ = line.partition("\t")
+        if sep and _valid_model_id(mid) == mid:
+            actual.add(mid)
+    models = []
+    for prefix, family in _AGY_FAMILIES.items():
+        variants = {level: f"{prefix}-{level}" for level in _AGY_EFFORTS if f"{prefix}-{level}" in actual}
+        choices = {level: mid for level, mid in variants.items() if level in enabled}
+        for level, mid in variants.items():
+            models.append({"id": mid, "family": family, "displayName": family + f" ({level})",
+                           "defaultEffort": level, "supportedEfforts": [level] if level in choices else [],
+                           "effortVariants": choices, "effortLocked": not model_flag or level not in choices})
+    for mid, variant in _AGY_ORCHESTRATORS.items():
+        if mid in actual:
+            models.append({"id": mid, "family": "Orchestrator", "variantLabel": variant,
+                           "displayName": f"Orchestrator ({variant})", "effortLocked": True})
+    family_order = ("Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen",
+                    "Orchestrator", "Claude Opus 5.5", "Claude Sonnet 5.5")
+    models.sort(key=lambda model: family_order.index(model["family"]))
+    return {
+        "defaultModel": None, "defaultDisplayName": None, "availableModels": models,
+        "supportsCliOverride": bool(models and model_flag),
+        "supportsEffortOverride": bool(model_flag and any(entry.get("effortVariants") for entry in models)),
+        "cliFlag": "--model" if model_flag and models else None,
+        "source": "antigravity_cli_models" if models else "unavailable", "stale": not bool(models),
+    }
+
+
+def _query_agy_catalog(cli: Path) -> dict[str, Any]:
+    from .headless_job import run_headless_process
+
+    names = {
+        "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "PATHEXT", "COMSPEC",
+        "USERPROFILE", "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH",
+        "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+        "TEMP", "TMP", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    }
+    env = {key: val for key, val in os.environ.items() if key.upper() in names}
+    env.update(NO_COLOR="1", TERM="dumb")
+    with tempfile.TemporaryDirectory(prefix="teamup-agy-models-") as workspace:
+        help_result = run_headless_process(
+            [str(cli), "--help"], Path(workspace), timeout=4, output_limit=32 * 1024, env=env,
+        )
+        catalog = run_headless_process(
+            [str(cli), "models"], Path(workspace), timeout=9, output_limit=32 * 1024, env=env,
+        )
+    if catalog.status != "exited" or catalog.exit_code != 0:
+        return _parse_agy_catalog(b"", b"")
+    help_text = help_result.stdout + help_result.stderr if help_result.status == "exited" and help_result.exit_code == 0 else b""
+    return _parse_agy_catalog(catalog.stdout, help_text)
+
+
+def _probe_antigravity(home: Path, pin: object) -> dict[str, Any]:
+    global _AGY_CATALOG_CACHE
+    if not isinstance(pin, Mapping):
+        return _parse_agy_catalog(b"", b"")
+    identity = (str(home), str(pin.get("path")), str(pin.get("sha256")))
+    with _AGY_CATALOG_LOCK:
+        if _AGY_CATALOG_CACHE is not None:
+            cached_id, expires, previous = _AGY_CATALOG_CACHE
+            if cached_id == identity and expires > time.monotonic():
+                return deepcopy(previous)
+        try:
+            cli = verify_antigravity_cli_pin(home, pin)
+            result = _query_agy_catalog(cli)
+        except (OSError, ValueError, RuntimeError):
+            result = _parse_agy_catalog(b"", b"")
+        _AGY_CATALOG_CACHE = (identity, time.monotonic() + (15 if result["stale"] else 120), result)
+        return deepcopy(result)
 
 
 def _probe_codex(
@@ -531,10 +636,14 @@ def _probe_kimicode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
                 alias, detail = matches[0]
                 entry["cliModelAlias"] = alias
         caps = detail.get("capabilities") if isinstance(detail, Mapping) else None
-        if isinstance(caps, (list, dict)) and "always_thinking" in caps:
-            entry.update(defaultEffort="on", effortLocked=True, alwaysThinking=True)
-        elif isinstance(caps, (list, dict)) and "thinking" in caps and isinstance(thinking, bool):
-            entry.update(defaultEffort="on" if thinking else "off", effortLocked=True)
+        enabled = ({key for key, value in caps.items() if value is True} if isinstance(caps, Mapping)
+                   else set(item for item in caps if isinstance(item, str)) if isinstance(caps, list) else set())
+        if "always_thinking" in enabled:
+            entry.update(defaultEffort="on", supportedEfforts=["on"], effortLocked=True, alwaysThinking=True)
+        elif "thinking" in enabled:
+            entry.update(supportedEfforts=["off", "on"], effortLocked=True)
+            if isinstance(thinking, bool):
+                entry["defaultEffort"] = "on" if thinking else "off"
     return {
         "defaultModel": default_model,
         "defaultEffort": _model_entry(avail, default_model).get("defaultEffort"),
@@ -763,16 +872,103 @@ def read_verified_zcode_selection(profile: Path) -> tuple[str, str, str] | None:
     return None
 
 
-def _probe_zcode(profile: Path) -> dict[str, Any]:
+def _zcode_option_spec(rule: object) -> Mapping[str, Any]:
+    if not isinstance(rule, Mapping):
+        return {}
+    cfg = rule.get("config", rule)
+    specs = cfg.get("optionSpecs") if isinstance(cfg, Mapping) else None
+    level = specs.get("reasoningLevel") if isinstance(specs, Mapping) else None
+    return level if isinstance(level, Mapping) else {}
+
+
+def _zcode_pinned_builtin_rules(pin: object) -> Mapping[str, Any]:
+    if not isinstance(pin, dict):
+        return {}
+    try:
+        try:
+            from headless_desktop import _verify_pinned_cli_binary, _zcode_provider_file
+        except ImportError:
+            from scripts.headless_desktop import _verify_pinned_cli_binary, _zcode_provider_file
+
+        cli = _verify_pinned_cli_binary("zcode", pin, allow_opt_in=True)
+        path = _zcode_provider_file(cli)
+        raw = cc_switch_engine._pinned_read_bytes(path, expected_root=path.parent, max_bytes=2 * 1024 * 1024)
+        if hashlib.sha256(raw).hexdigest() != pin["providerSha256"]:
+            return {}
+        data = json.loads(raw.decode("utf-8-sig"))
+        rules = data["config"]["modelConfigRules"]
+        return rules if isinstance(rules, Mapping) else {}
+    except (ImportError, KeyError, OSError, TypeError, ValueError):
+        return {}
+
+
+def _zcode_reasoning_metadata(config: Mapping[str, Any], pid: str, mid: str,
+                              builtin: Mapping[str, Any]) -> dict[str, Any]:
+    local_rules = config.get("modelConfigRules")
+    local_rules = local_rules if isinstance(local_rules, Mapping) else {}
+    specs = []
+    for field in ("manualProviderModelRules", "providerModelRules"):
+        rows = local_rules.get(field)
+        if isinstance(rows, list):
+            specs = [spec for row in rows[:256] if isinstance(row, Mapping)
+                     and row.get("providerId") == pid and row.get("modelId") == mid
+                     and (spec := _zcode_option_spec(row))]
+        if specs:
+            break
+    if not specs:
+        rows = builtin.get("templateModelRules")
+        if isinstance(rows, list):
+            specs = [spec for row in rows[:2048] if isinstance(row, Mapping)
+                     and row.get("templateId") == pid and row.get("modelId") == mid
+                     and (spec := _zcode_option_spec(row))]
+    if not specs:
+        rows = builtin.get("modelRules")
+        if isinstance(rows, list):
+            generic = []
+            for row in rows[:512]:
+                pattern = row.get("modelMatch") if isinstance(row, Mapping) else None
+                spec = _zcode_option_spec(row)
+                if spec and isinstance(pattern, str) and len(pattern) <= 128:
+                    try:
+                        if re.fullmatch(pattern, mid):
+                            (generic if pattern in (".*", "^.*$") else specs).append(spec)
+                    except re.error:
+                        continue
+            specs = specs or generic
+    allowed = REASONING_EFFORTS | {"enabled"}
+    choices = {tuple(_supported_efforts(spec.get("values"), allowed)) for spec in specs}
+    choices.discard(())
+    if len(choices) != 1:
+        return {}
+    supported = list(choices.pop())
+    selection = config.get("defaultModelSelection")
+    options = selection.get("options") if isinstance(selection, Mapping) else None
+    value = None
+    if isinstance(selection, Mapping) and selection.get("modelId") == mid:
+        value = selection.get("reasoningLevel") or (options.get("reasoningLevel") if isinstance(options, Mapping) else None)
+    return {"supportedEfforts": supported, "defaultEffort": value if value in supported else None,
+            "effortLocked": True}
+
+
+def _probe_zcode(profile: Path, pin: object = None) -> dict[str, Any]:
     selection = read_zcode_provider_selection(profile)
     verified = read_verified_zcode_selection(profile)
     default_model = verified[1] if verified else None
     candidates = _dedup_models([default_model, *selection[3]]) if verified and selection and selection[:3] == verified else []
+    if candidates and verified is not None:
+        data, error = _safe_read_json(profile / ".zcode" / "v2" / "provider_config.json")
+        config = data.get("config") if data and not error else None
+        if isinstance(config, Mapping):
+            builtin = _zcode_pinned_builtin_rules(pin)
+            for entry in candidates:
+                entry.update(_zcode_reasoning_metadata(config, verified[0], entry["id"], builtin))
     return {
         "defaultModel": default_model,
+        "defaultEffort": _model_entry(candidates, default_model).get("defaultEffort"),
         "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
         "availableModels": candidates,
         "supportsCliOverride": False,
+        "supportsEffortOverride": False,
         "cliFlag": None,
         "source": "zcode_verified_profile" if verified else "zcode_unverified_profile" if selection else "unavailable",
         "stale": not verified,
@@ -785,6 +981,7 @@ def probe_host_models(
     *,
     cockpit_dir: Path | str | None = None,
     zcode_profile_dir: Path | str | None = None,
+    public_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Read-only probe of host CLI default/available models across all configured Team up roles."""
     home = Path(home_dir) if home_dir is not None else Path.home()
@@ -809,27 +1006,25 @@ def probe_host_models(
         active = [provider for provider in providers if provider["isCurrent"]]
         db_provs[role] = active if len(active) == 1 else []
 
-    agy_cockpit_models = _probe_cockpit_agy_models(eff_cockpit)
+    pins = _registered_desktop_pins(Path(public_dir) if public_dir is not None else None)
     roles: dict[str, dict[str, Any]] = {
         "codex": _probe_codex(home, db_provs.get("codex", []), db_err, cockpit_dir=eff_cockpit),
         "opencode": _probe_opencode(home, db_provs.get("opencode", []), db_err),
         "kimicode": _probe_kimicode(home, db_provs.get("kimicode", []), db_err),
         "dsh": _probe_dsh_headless(home) or _probe_db_backed_role(
             "dsh", db_provs.get("dsh", []), db_err, supports_cli_override=True),
-        "antigravity": _probe_db_backed_role(
-            "antigravity",
-            db_provs.get("antigravity", []),
-            db_err,
-            supports_cli_override=False,
-            extra_candidates=agy_cockpit_models,
-            extra_source="cockpit_sqlite",
-        ),
+        "antigravity": _probe_antigravity(home, pins.get("antigravity")),
         "kimiwork": _probe_db_backed_role(
             "kimiwork", db_provs.get("kimiwork", []), db_err, supports_cli_override=False
         ),
     }
     if zprof is not None and zprof.is_dir():
-        roles["zcode"] = _probe_zcode(zprof)
+        roles["zcode"] = _probe_zcode(zprof, pins.get("zcode"))
+    for role, item in roles.items():
+        item.setdefault("supportsEffortOverride", (
+            role in ROLE_EFFORT_OVERRIDES and bool(item.get("supportsCliOverride")) and not item.get("stale")
+            and any(entry.get("supportedEfforts") and not entry.get("effortLocked") for entry in item["availableModels"])
+        ))
     return {
         "schema": "teamup.model_probe.v1",
         "probedAt": _utc_now_iso(),

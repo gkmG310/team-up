@@ -258,6 +258,46 @@ class HeadlessDesktopTests(unittest.TestCase):
                     desktop.command(role, Path(role + ".exe"), Path.cwd(),
                                     {**calls, "requestedModel": mid, "requestedEffort": bad})
 
+    def test_antigravity_model_and_effort_follow_one_approved_native_variant(self):
+        neon = "gemini-4-neon-xhigh"
+        orchestrator = "gemini-pro-orchestrator-argon"
+        opts = {"roles": {"antigravity": {
+            "supportsCliOverride": True, "supportsEffortOverride": True,
+            "availableModels": [
+                {"id": neon, "supportedEfforts": ["xhigh"]},
+                {"id": orchestrator, "effortLocked": True},
+            ],
+        }}}
+        run = {"taskId": "task-agy", "goal": "Write a smoke marker"}
+        public = Path.cwd() / "public"
+        exe = Path("agy.exe")
+        with patch.object(desktop, "probe_host_models", return_value=opts) as probe:
+            pinned = desktop.command("antigravity", exe, Path.cwd(), {
+                **run, "requestedModel": neon, "requestedEffort": "xhigh",
+            }, public_dir=public)
+            self.assertEqual(pinned[pinned.index("--model") + 1], neon)
+            self.assertEqual(pinned[pinned.index("--effort") + 1], "xhigh")
+            probe.assert_called_once_with(public_dir=public)
+            only_model = desktop.command("antigravity", exe, Path.cwd(), {
+                **run, "requestedModel": orchestrator,
+            }, public_dir=public)
+            self.assertEqual(only_model[only_model.index("--model") + 1], orchestrator)
+            self.assertNotIn("--effort", only_model)
+            default = desktop.command("antigravity", exe, Path.cwd(), run, public_dir=public)
+            self.assertNotIn("--model", default)
+            self.assertNotIn("--effort", default)
+            for model, effort in ((neon, "medium"), (neon, "xhigh --model attacker"),
+                                  (orchestrator, "high"), ("gemini-4-carbon-high", "high")):
+                with self.subTest(model=model, effort=effort), self.assertRaisesRegex(ValueError, "bad_model_override"):
+                    desktop.command("antigravity", exe, Path.cwd(), {
+                        **run, "requestedModel": model, "requestedEffort": effort,
+                    }, public_dir=public)
+            opts["roles"]["antigravity"]["stale"] = True
+            with self.assertRaisesRegex(ValueError, "bad_model_override"):
+                desktop.command("antigravity", exe, Path.cwd(), {
+                    **run, "requestedModel": neon,
+                }, public_dir=public)
+
     def test_dsh_headless_command_env_pins_and_session_readback(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

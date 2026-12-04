@@ -259,6 +259,9 @@
     });
     const projectAgent = (agent, index, path) => {
       const result = pick(agent, ["sessionRef", "hostRef", "syntheticExtension"], path);
+      if (agent.executionMode === "cli" || agent.executionMode === "desktop") {
+        result.executionMode = agent.executionMode;
+      }
       result.id = agentRef(agent.id, `${path}.id`);
       result.sessionTitle = "原会话（标题不展示）";
       result.name = Object.prototype.hasOwnProperty.call(AGENT_NAMES, result.id) ? AGENT_NAMES[result.id] : "参与端";

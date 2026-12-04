@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 IMPL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(IMPL / "src"))
@@ -92,6 +93,45 @@ def _seed_host_env(home: Path) -> list[str]:
 
 
 class ModelProbeTest(unittest.TestCase):
+    def test_approved_agy_models_retain_six_families_and_exact_effort_variant_ids(self) -> None:
+        native_ids = [
+            "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-4-neon-low",
+            "gemini-4-carbon-medium", "gemini-4-carbon-high", "gemini-4-carbon-low",
+            "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low",
+            "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator", "gemini-pro-orchestrator-argon",
+            "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
+            "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
+        ]
+        output = "\n".join(f"{item}\tNative display" for item in [*native_ids, "-injected", "claude-opus-4-6-high",
+                                                                    "gemini-pro-orchestrator-max"]).encode()
+        help_text = b"  --model    Model for the session\n  --effort    Reasoning (low|medium|high|xhigh|max)"
+        result = model_probe._parse_agy_catalog(output, help_text)
+        models = {m["id"]: m for m in result["availableModels"]}
+        self.assertEqual(set(models), set(native_ids))
+        self.assertTrue(result["supportsCliOverride"])
+        self.assertTrue(result["supportsEffortOverride"])
+        self.assertEqual(list(dict.fromkeys(m["family"] for m in models.values())),
+                         ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Orchestrator",
+                          "Claude Opus 5.5", "Claude Sonnet 5.5"])
+        self.assertNotIn("xhigh", models["gemini-4-carbon-high"]["effortVariants"])
+        self.assertEqual(models["gemini-4-hydrogen-high"]["effortVariants"]["xhigh"], "gemini-4-hydrogen-xhigh")
+        self.assertEqual(models["gemini-4-hydrogen-high"]["supportedEfforts"], ["high"])
+        self.assertEqual(models["gemini-pro-orchestrator-argon"]["variantLabel"], "Argon")
+        self.assertTrue(models["gemini-pro-orchestrator-argon"]["effortLocked"])
+        self.assertFalse(model_probe._parse_agy_catalog(output, b"  --model    Model only")["supportsEffortOverride"])
+        self.assertFalse(model_probe._parse_agy_catalog(output, b"not CLI help")["supportsCliOverride"])
+
+        with (patch.object(model_probe, "_AGY_CATALOG_CACHE", None),
+              patch.object(model_probe, "verify_antigravity_cli_pin", return_value=Path("agy.exe")) as verify,
+              patch.object(model_probe, "_query_agy_catalog", return_value=result) as query):
+            pin = {"path": "agy.exe", "sha256": "a" * 64}
+            first = model_probe._probe_antigravity(Path.cwd(), pin)
+            first["availableModels"].clear()
+            self.assertEqual(len(model_probe._probe_antigravity(Path.cwd(), pin)["availableModels"]), len(native_ids))
+            verify.assert_called_once()
+            query.assert_called_once()
+            self.assertFalse(model_probe._probe_antigravity(Path.cwd(), None)["supportsCliOverride"])
+
     def test_probe_host_models_readonly_labels_and_cli_flags(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             home = Path(raw)
@@ -333,9 +373,11 @@ class ModelProbeTest(unittest.TestCase):
                 '[models."OpenCode Go/kimi-k3.1-pro"]\n'
                 'provider = "OpenCode Go"\n'
                 'model = "kimi-k3.1-pro"\n'
+                'capabilities = ["always_thinking"]\n'
                 '[models."OpenCode Go/deepseek-v4.1-flash"]\n'
                 'provider = "OpenCode Go"\n'
-                'model = "deepseek-v4.1-flash"\n',
+                'model = "deepseek-v4.1-flash"\n'
+                'capabilities = {always_thinking = false, thinking = true}\n',
                 encoding="utf-8",
             )
 
@@ -363,7 +405,8 @@ class ModelProbeTest(unittest.TestCase):
             (zprof / ".zcode" / "v2" / "provider_config.json").write_text(json.dumps({
                 "schemaVersion": 1,
                 "config": {
-                    "defaultModelSelection": {"providerId": "opencode-go-chat", "modelId": "glm-5.3-flash"},
+                    "defaultModelSelection": {"providerId": "opencode-go-chat", "modelId": "glm-5.3-flash",
+                                              "options": {"reasoningLevel": "high"}},
                     "providerConfigRules": {"providerRules": [{
                         "providerId": "opencode-go-chat",
                         "enabled": True,
@@ -376,6 +419,14 @@ class ModelProbeTest(unittest.TestCase):
                         "enabled": True,
                         "config": {"personalModelIds": ["other-model"]},
                     }]},
+                    "modelConfigRules": {
+                        "manualProviderModelRules": [
+                            {"providerId": "opencode-go-chat", "modelId": "glm-5.3-flash",
+                             "config": {"optionSpecs": {"reasoningLevel": {"values": ["low", "high", "max", "-cli-flag"]}}}},
+                            {"providerId": "other-provider", "modelId": "glm-5.3-flash",
+                             "config": {"optionSpecs": {"reasoningLevel": {"values": ["ultra"]}}}},
+                        ],
+                    },
                 },
             }), encoding="utf-8")
 
@@ -396,9 +447,34 @@ class ModelProbeTest(unittest.TestCase):
             self.assertEqual([m["id"] for m in probed["kimicode"]["availableModels"]], ["kimi-k3.1-pro", "deepseek-v4.1-flash"])
             self.assertEqual([m["id"] for m in probed["opencode"]["availableModels"]], ["opencode-go/glm-5.3-flash", "opencode-go/kimi-k3.1-pro"])
             self.assertEqual(probed["dsh"]["availableModels"], [])
-            self.assertEqual([m["id"] for m in probed["antigravity"]["availableModels"]], ["claude-opus-5-5-high", "gemini-4-neon-high"])
+            self.assertEqual(probed["antigravity"]["availableModels"], [])
+            self.assertTrue(probed["antigravity"]["stale"])
+            self.assertFalse(probed["kimicode"]["supportsEffortOverride"])
+            self.assertTrue(probed["kimicode"]["availableModels"][0]["alwaysThinking"])
+            self.assertEqual(probed["kimicode"]["availableModels"][0]["supportedEfforts"], ["on"])
+            self.assertEqual(probed["kimicode"]["availableModels"][1]["supportedEfforts"], ["off", "on"])
+            self.assertTrue(probed["kimicode"]["availableModels"][1]["effortLocked"])
+            self.assertNotIn("alwaysThinking", probed["kimicode"]["availableModels"][1])
             self.assertEqual(probed["zcode"]["defaultModel"], "glm-5.3-flash")
             self.assertEqual([m["id"] for m in probed["zcode"]["availableModels"]], ["glm-5.3-flash"])
+            self.assertEqual(probed["zcode"]["defaultEffort"], "high")
+            self.assertEqual(probed["zcode"]["availableModels"][0]["supportedEfforts"], ["low", "high", "max"])
+            self.assertTrue(probed["zcode"]["availableModels"][0]["effortLocked"])
+            self.assertFalse(probed["zcode"]["supportsEffortOverride"])
+
+    def test_zcode_builtin_reasoning_uses_model_specific_vendor_rule_without_inventing_default(self) -> None:
+        model = "deepseek-v4.1-flash"
+        builtin = {"modelRules": [
+            {"modelMatch": ".*", "config": {"optionSpecs": {"reasoningLevel": {"values": ["disabled", "enabled"]}}}},
+            {"modelMatch": r".*deepseek-v4[.-]1-flash.*",
+             "config": {"optionSpecs": {"reasoningLevel": {"values": ["disabled", "low", "high", "max"]}}}},
+        ]}
+        config = {"defaultModelSelection": {"providerId": "opencode-go-chat", "modelId": model},
+                  "modelConfigRules": {"manualProviderModelRules": [], "providerModelRules": []}}
+        self.assertEqual(model_probe._zcode_reasoning_metadata(config, "opencode-go-chat", model, builtin), {
+            "supportedEfforts": ["disabled", "low", "high", "max"],
+            "defaultEffort": None, "effortLocked": True,
+        })
 
 
 if __name__ == "__main__":

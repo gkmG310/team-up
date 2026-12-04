@@ -14,7 +14,8 @@ ROLES = ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
 MANUAL_ROLES = ("kimiwork", "kimicode", "antigravity")
 LEAD_CONTROLLERS = ("codex", "antigravity")
 BLUEPRINT_FIELDS = {"blueprintId", "blueprintDigest", "revision", "expectedRevision", "workflow"}
-DRAFT_OPTIONS = {"baseCommit", "taskKind", "exclusivePaths", "leadRole", "projectId", "modelOverrides", "effortOverrides", *BLUEPRINT_FIELDS}
+EXECUTION_MODE_ROLES = frozenset(("codex", "dsh", "opencode", "kimicode", "antigravity", "zcode"))
+DRAFT_OPTIONS = {"baseCommit", "taskKind", "exclusivePaths", "leadRole", "projectId", "modelOverrides", "effortOverrides", "executionModes", *BLUEPRINT_FIELDS}
 SCOPED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TOOLS = ("trisession_claim_task", "trisession_submit_result")
 DRAFT_ID = re.compile(r"start-[A-Fa-f0-9]{32}")
@@ -117,6 +118,52 @@ def execution_roles(plan, *, include_codex=False, lead_role="codex"):
     participants = {row["participant"] for row in plan if row["write_scope"] != "scope:readonly"}
     workers = tuple(role for role in (*ROLES, "zcode") if role != lead_role and role in participants)
     return (*workers, "codex") if include_codex and "codex" in participants else workers
+
+
+def execution_capabilities(service, role, policy):
+    from .headless_coordinator import runner_online
+
+    binding = service.binding(role) or {}
+    checked = _binding_fresh(binding)
+    until = parse_timestamp(str(binding.get("valid_until") or ""))
+    checked = checked and (until is None or until > datetime.now(timezone.utc))
+    try:
+        evidence = json.loads(binding.get("evidence_json") or "{}")
+    except (TypeError, ValueError):
+        evidence = None
+    method = evidence.get("method") if isinstance(evidence, dict) else None
+    native_method = {
+        "dsh": "tls13-pinned-dsh-health",
+        "opencode": "protected-opencode-health-callback",
+        "kimicode": "protected-original-session-hook",
+        "antigravity": "protected-original-session-hook",
+    }.get(role)
+    desktop = bool(checked and native_method and native_method == method and (
+        (role == "opencode" and service._opencode_matches(binding))
+        or (role == "dsh" and service._uses_mcp_dispatch(binding))
+        or (role in MANUAL_ROLES and service._manual_runtime_for(role) is not None)
+    ))
+    cli = bool(checked and policy != "strict" and role in getattr(service, "_headless_runner_roles", ())
+               and runner_online(service, role))
+    return {"cliReady": cli, "desktopReady": desktop}
+
+
+def frozen_execution_modes(card):
+    return card.get("draft", {}).get("executionModes", card.get("executionModes", {}))
+
+
+def _check_execution_modes(service, draft, workers, policy):
+    if "executionModes" not in draft:
+        return
+    modes = draft["executionModes"]
+    overrides = draft.get("modelOverrides") or {}
+    if (not isinstance(modes, dict) or modes.keys() != set(workers) & EXECUTION_MODE_ROLES
+            or any(mode not in ("cli", "desktop") for mode in modes.values())
+            or any(modes.get(role) != "cli" for role in overrides)):
+        raise _denied("bad_execution_mode")
+    for role, mode in modes.items():
+        if not execution_capabilities(service, role, policy)[mode + "Ready"]:
+            raise _denied(mode + "_execution_unavailable")
 
 
 def _blueprint_key(request, session):
@@ -345,6 +392,8 @@ def propose(service, deployment, request, session):
         if efforts:
             summary["effortOverrides"] = efforts
     summary.update({key: request[key] for key in ("projectId", "leadRole") if key in request})
+    if "executionModes" in request:
+        summary["executionModes"] = request["executionModes"]
     summary.update(_blueprint_fields(request, {p["participant"]: p["task_role"] for p in plan}, clean_ep))
     if task_kind == "bakeoff":
         summary["taskKind"] = "bakeoff"
@@ -374,6 +423,15 @@ def propose(service, deployment, request, session):
         # draft. A worker needs its own explicit path there (or a solo plan).
         if codex_headless and card["approvalPolicy"] != "strict" and (len(plan) == 1 or "codex" in clean_ep):
             card["codexWorker"] = True
+        workers = execution_roles(plan, include_codex=bool(card.get("codexWorker")), lead_role=lead)
+        if "executionModes" not in summary:
+            # Persist defaults inside the displayed digest while keeping the legacy
+            # request digest stable for replays of previously submitted draft IDs.
+            configured_cli = getattr(service, "_headless_runner_roles", ())
+            defaults = {role: ("cli" if role in configured_cli and card["approvalPolicy"] != "strict" else "desktop")
+                        for role in workers if role in EXECUTION_MODE_ROLES}
+            if defaults:
+                card["executionModes"] = defaults
         card["displayedDigest"] = digest(card)
         previous = conn.execute("SELECT args_sha,desktop_session,expires_at,state,task_id,card_json "
                                 "FROM shared_task_drafts WHERE request_id=?", (card["requestId"],)).fetchone()
@@ -386,9 +444,9 @@ def propose(service, deployment, request, session):
             return _reply(conn, card["requestId"], previous[2:5])
         if not card.get("codexWorker") and (len(plan) == 1 or "codex" in clean_ep):
             raise _denied("bad_task_draft")
-        workers = execution_roles(plan, include_codex=bool(card.get("codexWorker")), lead_role=lead)
         if not workers:
             raise _denied("bad_task_draft")
+        _check_execution_modes(service, summary, workers, card["approvalPolicy"])
         if summary.get("modelOverrides"):
             from .model_probe import ROLE_CLI_FLAGS, validate_effort_override, validate_model_override
             from .headless_coordinator import registered_model_efforts, registered_models
@@ -521,6 +579,9 @@ def _approval_pins(service, deployment, card, sid):
 
     draft = card["draft"]
     _require_zcode_card(service, card)
+    _check_execution_modes(service, draft, execution_roles(
+        draft["plan"], include_codex=card.get("codexWorker") is True, lead_role=lead,
+    ), card["approvalPolicy"])
     plan_digest = service._task_plan_digest({"scope": draft["scope"], "plan_json": canonical(draft["plan"])})
     identities = []
     seen_targets = set()
@@ -897,7 +958,9 @@ def advance(service, deployment):
                 task_id = current[0][0]
                 try:
                     roles, policy = _require_approved_plan(conn, service, deployment, task_id)
-                    draft = approved_card(conn, task_id)["draft"]
+                    card = approved_card(conn, task_id)
+                    draft = card["draft"]
+                    execution_modes = frozen_execution_modes(card)
                 except DomainError:
                     return
                 lead = draft.get("leadRole", "codex")
@@ -958,7 +1021,16 @@ def advance(service, deployment):
             payload = {"roles": [role]}
             if role in roles:
                 binding = service.binding(role) or {}
-                if int(branch["current_attempt"] or 0) == 0 and role in getattr(service, "_headless_runner_roles", ()):
+                requested = execution_modes.get(role)
+                use_cli = requested == "cli" if requested else (
+                    role in getattr(service, "_headless_runner_roles", ()) and policy != "strict"
+                )
+                if int(branch["current_attempt"] or 0) == 0 and requested and not execution_capabilities(
+                    service, role, policy,
+                )[requested + "Ready"]:
+                    note_wake_problem(role, f"{role}_{requested}_execution_unavailable")
+                    continue
+                if int(branch["current_attempt"] or 0) == 0 and not requested and role in getattr(service, "_headless_runner_roles", ()):
                     if policy != "strict" and (
                         not _binding_fresh(binding)
                         or not runner_online(service, role)
@@ -972,7 +1044,7 @@ def advance(service, deployment):
                     not _binding_fresh(binding)
                     or (policy == "strict" and json.loads(binding.get("evidence_json") or "{}").get("method") == "protected-desktop-cli-broker")
                 ) and not (
-                    role in getattr(service, "_headless_runner_roles", ()) and policy != "strict"
+                    use_cli
                 ):
                     epoch = digest([binding.get("generation"), binding.get("verified_at")])[:16]
                     if not step("verify_binding", role, {"role": role}, "-" + epoch).get("ok"):
@@ -983,7 +1055,7 @@ def advance(service, deployment):
                         note_wake_problem(role, "opencode_health_unverified")
                     continue
                 payload["isolated_retry"] = {"expected_attempt": 0, "base": deployment["attempt_worktree"]["pilot_base"]}
-                if role in MANUAL_ROLES or (role in getattr(service, "_headless_runner_roles", ()) and policy != "strict"):
+                if role in MANUAL_ROLES or use_cli:
                     payload["isolated_retry"]["manual_wake"] = True
             if int(branch["current_attempt"] or 0) == 0:
                 result = step("dispatch", role, payload)
@@ -995,7 +1067,7 @@ def advance(service, deployment):
                     else:
                         diagnostic = f"{role}_wake_preflight_failed"
                     note_wake_problem(role, diagnostic)
-                if role in getattr(service, "_headless_runner_roles", ()) and policy != "strict" and not result.get("ok"):
+                if role in roles and use_cli and not result.get("ok"):
                     note_wake_problem(role, f"{role}_headless_dispatch_unverified")
                 if result.get("state") in ("unknown", "rejected") or (result.get("ok") and policy != "turbo"):
                     return

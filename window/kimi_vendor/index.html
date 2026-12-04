@@ -111,6 +111,11 @@
               <svg class="icon" aria-hidden="true"><use href="#icon-bar-chart"></use></svg>
               <span>数据洞察</span>
             </button>
+            <button class="sidebar-nav-btn" id="nav-archived-btn" type="button" aria-controls="workbench-archive-drawer" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#icon-inbox"></use></svg>
+              <span>已归档任务</span>
+              <span class="sidebar-pill" id="sidebar-archive-count">0</span>
+            </button>
             <button class="sidebar-nav-btn" id="nav-approvals-btn" type="button" aria-controls="workbench-approvals-drawer" aria-expanded="false">
               <svg class="icon" aria-hidden="true"><use href="#icon-shield-check"></use></svg>
               <span>审批记录</span>
@@ -160,6 +165,7 @@
                 <span class="pane-project-tag" id="chat-project-tag"></span>
                 <h2 id="chat-task-title">新任务</h2>
                 <button class="button button-ghost" id="chat-rename-btn" type="button" aria-label="重命名任务" hidden>重命名</button>
+                <span class="conc-pill chat-archived-badge" id="chat-archived-badge" hidden>已归档</span>
               </div>
               <div class="pane-header-actions">
                 <span class="sse-status-pill" id="sse-status-pill" role="status" hidden></span>
@@ -199,6 +205,7 @@
                   <label class="sr-only" for="draft-message">说下想做什么，我来安排分工和进度</label>
                   <textarea id="draft-message" maxlength="2400" rows="2" placeholder="说下想做什么，我来安排分工和进度…"></textarea>
                   <p id="draft-status" role="status" aria-live="polite"></p>
+                  <button id="draft-mode-help" class="button button-secondary" type="button" hidden>检查成员执行方式</button>
                 </div>
                 <div class="composer-toolbar">
                   <div class="composer-meta">
@@ -328,6 +335,10 @@
               <button class="button button-secondary" id="sessions-drawer-close" type="button">关闭</button>
             </div>
             <div id="teamup-notification" class="workbench-notification" role="status" hidden></div>
+            <section class="host-mode-panel" aria-labelledby="sessions-host-modes-title">
+              <h3 id="sessions-host-modes-title">后续任务的执行方式</h3>
+              <div id="sessions-host-modes"></div>
+            </section>
             <ul id="teamup-sessions" class="workbench-sessions"></ul>
           </aside>
 
@@ -387,6 +398,10 @@
             </div>
             <p id="ops-status-msg" class="ops-status-msg" role="status"></p>
             <div id="ops-status-card" class="ops-status-card"></div>
+            <section class="host-mode-panel" aria-labelledby="ops-host-modes-title">
+              <h3 id="ops-host-modes-title">后续任务的执行方式</h3>
+              <div id="ops-host-modes"></div>
+            </section>
             <section class="ops-admin-box" id="ops-admin-enqueue-box" aria-label="受控管理发起">
               <h3>发起受控管理变更（需桌面确认窗批准）</h3>
               <div class="ops-admin-row">
@@ -484,6 +499,14 @@
             </div>
             <p id="approvals-status-msg" class="ops-status-msg" role="status"></p>
             <div id="approvals-history-list" class="approval-history-list"></div>
+          </aside>
+
+          <aside class="workbench-panel workbench-drawer" id="workbench-archive-drawer" aria-labelledby="archive-drawer-title" hidden>
+            <div class="drawer-head">
+              <h2 id="archive-drawer-title">已归档任务</h2>
+              <button class="button button-secondary" id="archive-drawer-close" type="button">关闭</button>
+            </div>
+            <div class="drawer-body" id="archive-drawer-body"></div>
           </aside>
 
           <dialog id="task-rename-dialog" class="task-rename-dialog" aria-labelledby="task-rename-label">

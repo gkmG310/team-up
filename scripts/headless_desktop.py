@@ -28,8 +28,8 @@ from trisession.headless_coordinator import (
 from trisession.headless_job import HeadlessProcessResult, run_headless_process
 from trisession import verify_hooks
 from trisession.model_probe import (
-    ROLE_CLI_FLAGS, ROLE_EFFORT_OVERRIDES, _model_entry, _probe_dsh_headless,
-    probe_host_models, validate_effort_override, validate_model_override,
+    ANTIGRAVITY_EXE, ROLE_CLI_FLAGS, ROLE_EFFORT_OVERRIDES, _model_entry, _probe_dsh_headless,
+    probe_host_models, validate_effort_override, validate_model_override, verify_antigravity_cli_pin,
 )
 from trisession.readable_diff import redact_secrets_only
 from trisession.ops_engine import cli_version_label
@@ -53,7 +53,7 @@ SESSION_REUSE_CONTEXT_CAP = 0.70
 
 
 CLI_PATHS = {
-    "antigravity": "AppData/Local/agy/bin/agy.exe",
+    "antigravity": ANTIGRAVITY_EXE,
     "kimicode": ".kimi-code/bin/kimi.exe",
 }
 OPT_IN_CLI_PATHS = {
@@ -294,7 +294,7 @@ def _dsh_model_patch(run):
     return [{"id": "agent-default-model", "config": config}]
 
 
-def command(role, executable, workspace, run, *, dsh_patch=None):
+def command(role, executable, workspace, run, *, dsh_patch=None, public_dir=None):
     run_obj = run if isinstance(run, dict) else {}
     resume_sid = _valid_resume_session_id(role, run_obj)
     model_args = []
@@ -309,7 +309,11 @@ def command(role, executable, workspace, run, *, dsh_patch=None):
         flag = ROLE_CLI_FLAGS.get(role)
         if not flag:
             raise ValueError("bad_model_override")
-        catalog = probe_host_models()["roles"].get(role, {})
+        catalog = (
+            probe_host_models(public_dir=public_dir) if role == "antigravity" else probe_host_models()
+        )["roles"].get(role, {})
+        if role == "antigravity" and (not catalog.get("supportsCliOverride") or catalog.get("stale")):
+            raise ValueError("bad_model_override")
         models = catalog.get("availableModels") or []
         model = validate_model_override(run_obj["requestedModel"], allowed_models=models)
         entry = _model_entry(models, model)
@@ -323,6 +327,10 @@ def command(role, executable, workspace, run, *, dsh_patch=None):
                 model_args += ["-c", f"model_reasoning_effort={effort}"]
             elif role == "opencode":
                 model_args[1] = f"{model}#{effort}"
+            elif role == "antigravity":
+                if not catalog.get("supportsEffortOverride") or entry.get("effortLocked"):
+                    raise ValueError("bad_model_override")
+                model_args += ["--effort", effort]
     if role == "opencode":
         prompt = _zero_context_handoff_prompt(run_obj)
         if run_obj.get("reworkFeedback"):
@@ -344,7 +352,7 @@ def command(role, executable, workspace, run, *, dsh_patch=None):
         return [str(executable), "exec", *model_args, "--json", "-s", "workspace-write", "--skip-git-repo-check",
                 "-C", str(workspace), prompt]
     if role == "antigravity":
-        argv = [str(executable), "--print", prompt, "--mode", "accept-edits", "--sandbox",
+        argv = [str(executable), *model_args, "--print", prompt, "--mode", "accept-edits", "--sandbox",
                 "--disable-slash-commands", "--output-format", "json"]
         if resume_sid:
             argv.extend(["--conversation", resume_sid])
@@ -559,6 +567,8 @@ def _verify_pinned_cli_binary(role: str, pin: dict, *, allow_opt_in: bool = Fals
     if not isinstance(pin, dict) or not isinstance(pin.get("path"), str) or not isinstance(pin.get("sha256"), str):
         raise ValueError("desktop CLI pin does not match")
     cli = Path(pin["path"])
+    if role == "antigravity":
+        return verify_antigravity_cli_pin(Path.home(), pin)
     if role == "dsh":
         cli_dir = directory_physical_identity(str(cli.parent))
         res_dir = cli.parent / "resources"
@@ -864,7 +874,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             elif _valid_resume_session_id(role, turn_run):
                 session_reused_count += 1
 
-            argv = command(role, cli, workspace, turn_run, dsh_patch=dsh_patch)
+            argv = command(role, cli, workspace, turn_run, dsh_patch=dsh_patch, public_dir=root / "public")
             reused = bool(_valid_resume_session_id(role, turn_run))
             session_turns = session_turns + 1 if reused else 1
             rework_turns = turn_idx
@@ -906,7 +916,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     # Retry fresh Turn 1 once ONLY on explicit stale-session nonzero exit with untouched worktree
                     turn_run_fresh = dict(effective_run)
                     cli = _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt_in)
-                    argv = command(role, cli, workspace, turn_run_fresh, dsh_patch=dsh_patch)
+                    argv = command(role, cli, workspace, turn_run_fresh, dsh_patch=dsh_patch, public_dir=root / "public")
                     result = launch(argv)
                     stdout, stderr, code = result.stdout, result.stderr, result.exit_code
                     cur_ctx_ratio = _measure_worker_context_ratio(stdout, sum(map(len, argv)) + len(stdout))
@@ -1052,7 +1062,7 @@ def main():
                 return {"ok": False, "code": "cli_pin"}
             if now >= catalog_deadline:
                 try:
-                    probed = probe_host_models()["roles"]
+                    probed = probe_host_models(public_dir=public)["roles"]
                     catalog = {
                         host: [entry["id"] for entry in item["availableModels"][:128]]
                         for host, item in probed.items() if ROLE_CLI_FLAGS.get(host) and not item.get("stale")

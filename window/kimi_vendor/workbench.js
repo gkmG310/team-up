@@ -12,15 +12,10 @@
   const optInRoles = {
     zcode: ["Z-Code", "Z"],
   };
-  const hostOrigins = {
-    codex: ["桌面", "icon-monitor", "desktop"],
-    dsh: ["桌面", "icon-monitor", "desktop"],
-    opencode: ["桌面", "icon-monitor", "desktop"],
-    kimiwork: ["桌面", "icon-monitor", "desktop"],
-    kimicode: ["CLI", "icon-terminal", "cli"],
-    antigravity: ["CLI", "icon-terminal", "cli"],
-    zcode: ["CLI", "icon-terminal", "cli"],
-  };
+  const modeRoles = ["codex", "dsh", "opencode", "kimicode", "antigravity", "zcode"];
+  let hostModes = null;
+  let hostModeRevision = 0;
+  let changingHostMode = "";
   const tierLabels = {
     auto: "常规自动 · 关键确认",
     strict: "每步都问我",
@@ -134,6 +129,7 @@
   const taskView = document.getElementById("teamup-task-view");
   const chatTaskTitle = document.getElementById("chat-task-title");
   const chatRenameBtn = document.getElementById("chat-rename-btn");
+  const chatArchivedBadge = document.getElementById("chat-archived-badge");
   const taskRenameDialog = document.getElementById("task-rename-dialog");
   const taskRenameForm = document.getElementById("task-rename-form");
   const taskRenameInput = document.getElementById("task-rename-input");
@@ -172,6 +168,11 @@
   const sidebarPendingWrap = document.getElementById("sidebar-pending-wrap");
   const navPendingDraftsBtn = document.getElementById("nav-pending-drafts-btn");
   const sidebarDraftsPill = document.getElementById("sidebar-drafts-pill");
+  const navArchivedBtn = document.getElementById("nav-archived-btn");
+  const sidebarArchiveCount = document.getElementById("sidebar-archive-count");
+  const archiveDrawer = document.getElementById("workbench-archive-drawer");
+  const archiveDrawerClose = document.getElementById("archive-drawer-close");
+  const archiveDrawerBody = document.getElementById("archive-drawer-body");
   const newProjectBtn = document.getElementById("new-project-btn");
   const newTaskBtn = document.getElementById("new-task-btn");
   const navQuotaBtn = document.getElementById("nav-quota-btn");
@@ -190,6 +191,7 @@
   const quotaBindingsList = document.getElementById("quota-bindings-list");
   const quotaSummaryGrid = document.getElementById("quota-summary-grid");
   const quotaCardsGrid = document.getElementById("quota-cards-grid");
+  const draftModeHelp = document.getElementById("draft-mode-help");
   const sidebarCollapseBtn = document.getElementById("sidebar-collapse-btn");
   const sidebarExpandBtn = document.getElementById("sidebar-expand-btn");
 
@@ -226,6 +228,8 @@
   const railThemeIcon = document.getElementById("rail-theme-icon");
 
   const sessionsDrawer = document.getElementById("workbench-sessions-drawer");
+  const sessionsHostModes = document.getElementById("sessions-host-modes");
+  const opsHostModes = document.getElementById("ops-host-modes");
   const sessionsDrawerClose = document.getElementById("sessions-drawer-close");
   const review = document.getElementById("workbench-review");
   const reviewClose = document.getElementById("workbench-review-close");
@@ -342,6 +346,7 @@
   let pendingProject = "";
   let pendingRequestSeq = 0;
   let modelsCatalog = null;
+  let modelCatalogReadFailed = false;
   let modelCatalogRevision = 0;
   let ccSwitchAvailable = false;
   let quotaSourceLabel = "";
@@ -1244,7 +1249,7 @@
 
   async function loadTaskConclusions(task) {
     const taskRef = resolveTaskRef(task);
-    if (!task || !taskRef || task.kind !== "live") return;
+    if (!task || !taskRef || (task.kind !== "live" && !(task.archived && taskRef.startsWith("TASK-")))) return;
     const seq = ++conclusionsLoadSeq;
     const projId = taskOwnerProjectId(task) || activeProjectId;
     const sentTaskId = task.id;
@@ -1280,7 +1285,7 @@
     const projId = taskOwnerProjectId(task) || activeProjectId;
     const sentTaskId = task.id;
     const projParam = projId ? `?project_id=${encodeURIComponent(projId)}` : "";
-    if (task.kind === "live") void loadTaskConclusions(task);
+    if (task.kind === "live" || (task.archived && taskRef.startsWith("TASK-"))) void loadTaskConclusions(task);
     const res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/messages${projParam}`);
     if (res.ok && res.data?.serverEpoch) syncServerEpoch(res.data.serverEpoch);
     if (seq !== messageLoadSeq || !res.ok || !res.data || resolveTaskRef(task) !== taskRef) return;
@@ -1359,7 +1364,7 @@
       const archived = archivedLiveTasks.get(liveKey);
       const wasViewingLive = activeTaskId === "live-task"
         || activeTaskId === liveId
-        || projects.some((p) => p.tasks.some((t) => t.kind === "live" && t.liveTaskId !== liveId && t.id === activeTaskId));
+        || projects.some((p) => p.tasks.some((t) => t.kind === "live" && !t.archived && t.liveTaskId !== liveId && t.id === activeTaskId));
       for (const p of projects) {
         p.tasks = p.tasks.filter((t) => !(t.id === liveId && t.taskRef === liveId && t.status === "done"));
         const prevLives = p.tasks.filter((t) => t.kind === "live" && t.liveTaskId !== liveId);
@@ -1367,7 +1372,7 @@
           archivedLiveTasks.set(prev.id, prev);
         }
         if (prevLives.length) {
-          p.tasks = p.tasks.filter((t) => !(t.kind === "live" && t.liveTaskId !== liveId));
+          p.tasks = p.tasks.filter((t) => !(t.kind === "live" && !t.archived && t.liveTaskId !== liveId));
         }
       }
       if (archived) {
@@ -1511,6 +1516,7 @@
           kind: "worker-report",
           roleId,
           roleName,
+          executionMode: agent.executionMode,
           tone: cls.statusKey,
           badgeText: cls.statusText + hookText,
           summaryText: summary,
@@ -1955,6 +1961,146 @@
       nodes.push(group);
     }
     projectTree.replaceChildren(...nodes);
+    renderArchiveDrawer();
+  }
+
+  const activeArchiveActions = new Set();
+
+  function renderArchiveDrawer() {
+    const listed = projects.flatMap((project) => project.tasks.filter((task) => task.archived)
+      .map((task) => ({ project, task })));
+    if (sidebarArchiveCount) sidebarArchiveCount.textContent = String(listed.length);
+    if (!archiveDrawerBody || activeDrawer !== "archive") return;
+    const cards = listed.map(({ project, task }) => {
+      const card = node("article", "", "drawer-row-card archive-task");
+      const read = node("button", displayTaskTitle(task), "archive-task-title");
+      read.type = "button";
+      read.addEventListener("click", () => {
+        setDrawer("");
+        selectTask(project.id, task.id);
+      });
+      const actions = node("div", "", "drawer-row-controls");
+      for (const [action, text] of [["unarchive", "取消归档"], ["delete", "删除"]]) {
+        const button = node("button", text, "button button-secondary");
+        button.type = "button";
+        button.disabled = activeArchiveActions.has(task.id) || (action === "delete" && isProtectedActiveLiveTask(task));
+        button.setAttribute("aria-label", text + "：" + displayTaskTitle(task));
+        button.addEventListener("click", async () => {
+          if (button.disabled || activeArchiveActions.has(task.id)) return;
+          if (action === "delete" && window.confirm?.(`删除「${displayTaskTitle(task)}」的工作台记录？`) !== true) return;
+          activeArchiveActions.add(task.id);
+          renderArchiveDrawer();
+          try { await manageTaskSession(project, task, action); }
+          finally {
+            activeArchiveActions.delete(task.id);
+            renderArchiveDrawer();
+          }
+        });
+        actions.append(button);
+      }
+      card.append(read, node("span", project.name, "chat-msg-meta"), actions);
+      return card;
+    });
+    archiveDrawerBody.replaceChildren(...(cards.length ? cards : [node("p", "暂无已归档任务", "chat-msg-meta")]));
+  }
+
+  function hostModeFor(role) {
+    return role === "kimiwork" ? "desktop" : hostModes?.[role]?.mode === "desktop" ? "desktop" : "cli";
+  }
+
+  function hostOrigin(role, actual = undefined) {
+    const mode = role === "kimiwork" ? "desktop" : actual === undefined ? hostModeFor(role) : actual;
+    if (mode === "cli") return ["CLI", "icon-terminal", "cli"];
+    if (mode === "desktop") return ["桌面", "icon-monitor", "desktop"];
+    return ["方式未记录", "icon-activity", "muted"];
+  }
+
+  function jumpToHostBinding(role) {
+    setDrawer("ops", { keepOpen: true });
+    opsRebindRoleSelect.value = role;
+    syncRebindRoleUi();
+    opsRebindRoleSelect.focus({ preventScroll: true });
+  }
+
+  function renderHostModeSettings() {
+    for (const container of [sessionsHostModes, opsHostModes]) {
+      if (!container) continue;
+      const rows = modeRoles.map((role) => {
+        const entry = hostModes?.[role];
+        const current = hostModeFor(role);
+        const row = node("div", "", "host-mode-row");
+        row.dataset.role = role;
+        const head = node("div", "", "host-mode-head");
+        head.append(node("strong", humanRoleName(role)));
+        const toggle = node("div", "", "host-mode-toggle");
+        toggle.setAttribute("role", "group");
+        toggle.setAttribute("aria-label", `${humanRoleName(role)} 执行方式`);
+        for (const [mode, label] of [["cli", "CLI"], ["desktop", "桌面端"]]) {
+          const button = node("button", label, "button button-secondary");
+          button.type = "button";
+          button.dataset.mode = mode;
+          button.disabled = !entry || Boolean(changingHostMode) || mode === current;
+          button.setAttribute("aria-pressed", String(mode === current));
+          button.addEventListener("click", () => void changeHostMode(role, mode));
+          toggle.append(button);
+        }
+        head.append(toggle);
+        row.append(head);
+        if (!entry) {
+          row.append(node("p", "执行方式暂无法读取", "chat-msg-meta"));
+        } else if (current === "desktop" && entry.desktopReady !== true) {
+          row.append(node("p", "桌面端未连接，请先换绑或切回 CLI", "host-mode-warning"));
+          if (opsRebindRoleSelect && Array.from(opsRebindRoleSelect.options).some((option) => option.value === role)) {
+            const bind = node("button", "去换绑", "button button-secondary");
+            bind.type = "button";
+            bind.addEventListener("click", () => jumpToHostBinding(role));
+            row.append(bind);
+          }
+        } else if (current === "cli" && entry.cliReady !== true) {
+          row.append(node("p", "CLI 未就绪，暂无法按此方式派工", "host-mode-warning"));
+        }
+        return row;
+      });
+      container.replaceChildren(...rows, node("p", "Kimi Work 由桌面端托管", "chat-msg-meta"));
+    }
+  }
+
+  async function loadHostModes() {
+    if (changingHostMode) return;
+    const revision = ++hostModeRevision;
+    const result = await apiJson("/api/hosts/mode");
+    if (revision !== hostModeRevision) return;
+    hostModes = result.ok && result.data?.roles && typeof result.data.roles === "object" ? result.data.roles : null;
+    renderHostModeSettings();
+    refreshHostOriginBadges();
+    updateComposerModelUi();
+    if (activeView === "task") renderKanban();
+  }
+
+  async function changeHostMode(role, mode) {
+    if (changingHostMode || !modeRoles.includes(role) || !["cli", "desktop"].includes(mode)
+        || !hostModes?.[role] || hostModeFor(role) === mode) return;
+    changingHostMode = role;
+    hostModeRevision += 1;
+    renderHostModeSettings();
+    let acknowledged = false;
+    try {
+      const result = await apiJson("/api/hosts/mode", { method: "POST", body: { role, mode } });
+      if (result.ok && result.data?.roles?.[role]?.mode === mode) {
+        hostModes = result.data.roles;
+        acknowledged = true;
+        showToast("已保存执行方式，适用于后续派工", "ok");
+      } else {
+        showToast(result.unavailable ? "保存结果待核对" : "执行方式未保存", "warn");
+      }
+    } finally {
+      changingHostMode = "";
+      if (!acknowledged) void loadHostModes();
+      renderHostModeSettings();
+      refreshHostOriginBadges();
+      updateComposerModelUi();
+      if (activeView === "task") renderActiveWorkspace();
+    }
   }
 
   function setActiveView(view) {
@@ -2194,11 +2340,11 @@
           const looksLikeTaskRef = isLivePrefixed || bareRef.startsWith("TASK-");
           const targetProj = projects.find((p) => p.id === st.project_id) || projects[0];
           targetProj.tasks.push({
-            id: tid,
+            id: looksLikeTaskRef ? "live:" + bareRef : tid,
             projectId: targetProj.id,
-            kind: isLivePrefixed ? "live" : "draft",
+            kind: looksLikeTaskRef ? "live" : "draft",
             taskRef: looksLikeTaskRef ? bareRef : tid,
-            liveTaskId: isLivePrefixed ? bareRef : undefined,
+            liveTaskId: looksLikeTaskRef ? bareRef : undefined,
             title: st.title || tid,
             status: looksLikeTaskRef ? "done" : "draft",
             archived: Boolean(st.archived),
@@ -2213,6 +2359,15 @@
           continue;
         }
         const curProj = projects.find((p) => p.tasks.includes(existingTask));
+        if (!curProj && st.archived && !st.deleted) {
+          const owner = projects.find((p) => p.id === st.project_id);
+          if (owner) {
+            existingTask.projectId = owner.id;
+            existingTask.archived = true;
+            owner.tasks.push(existingTask);
+          }
+          continue;
+        }
         if (st.deleted && !isProtectedActiveLiveTask(existingTask)) {
           if (curProj) curProj.tasks = curProj.tasks.filter((t) => t !== existingTask);
           continue;
@@ -2286,6 +2441,7 @@
     ["approvals", approvalsDrawer, navApprovalsBtn, approvalsDrawerClose],
     ["blueprint", blueprintDrawer, null, blueprintDrawerClose],
     ["drafts", draftsDrawer, navPendingDraftsBtn, draftsDrawerClose],
+    ["archive", archiveDrawer, navArchivedBtn, archiveDrawerClose],
   ];
 
   function setDrawerState(el, open) {
@@ -2329,8 +2485,12 @@
     const activeEntry = drawerRegistry.find(([name]) => name === activeDrawer);
     if (activeEntry) {
       activeEntry[3]?.focus({ preventScroll: true });
-      if (activeDrawer === "ops") void loadOpsStatus();
-      else if (activeDrawer === "analytics") void loadAnalyticsSummary();
+      if (activeDrawer === "ops") {
+        void loadOpsStatus();
+        void loadHostModes();
+      } else if (activeDrawer === "sessions") {
+        void loadHostModes();
+      } else if (activeDrawer === "analytics") void loadAnalyticsSummary();
       else if (activeDrawer === "approvals") void loadApprovalHistory();
       else if (activeDrawer === "blueprint") {
         if (!modelsCatalog) void loadModelsCatalog();
@@ -2338,6 +2498,9 @@
       } else if (activeDrawer === "drafts") {
         void loadPendingDrafts();
         renderDraftsDrawer();
+      } else if (activeDrawer === "archive") {
+        renderArchiveDrawer();
+        void loadProjects();
       }
     } else if (prev) {
       blueprintFocusRole = "";
@@ -2514,6 +2677,15 @@
       : [];
   }
 
+  function representedEfforts(model, catalog) {
+    const scoped = model?.effortVariants;
+    if (scoped && typeof scoped === "object" && !Array.isArray(scoped)) {
+      return Object.entries(scoped).filter(([effort, id]) => catalog.some((variant) =>
+        variant?.id === id && variant.family === model.family && availableEfforts(variant).includes(effort)));
+    }
+    return availableEfforts(model).map((effort) => [effort, model.id]);
+  }
+
   function modelEffortText(role, model) {
     if (model?.alwaysThinking === true) return "始终思考";
     const effort = role?.selectedEffort || (role?.workbenchOverride ? "" : role?.defaultEffort) || model?.defaultEffort;
@@ -2521,16 +2693,16 @@
   }
 
   async function applyRoleDefaultModel(roleId, modelId, effort = null) {
-    if (applyingDefaultModel) return;
+    if (applyingDefaultModel) return false;
     applyingDefaultModel = true;
     try {
       const res = await apiJson("/api/models/default", {
-        method: "POST",
+        method: "POST", timeoutMs: 25000,
         body: { role: roleId, model: modelId || null, effort },
       });
       if (!res.ok) {
-        showToast(`模型切换失败（${res.data?.code || "请求未受理"}）`, "warn");
-        return;
+        showToast(`模型偏好未保存（${res.data?.code || "请求未受理"}）`, "warn");
+        return false;
       }
       modelCatalogRevision += 1;
       if (res.data?.roles && typeof res.data.roles === "object") {
@@ -2546,6 +2718,7 @@
       const label = modelId ? shortModelLabel(roleId) : "端默认";
       const suffix = effort ? ` · ${effortLabel(effort)}` : "";
       showToast(`已保存 ${humanRoleName(roleId)} 的后续任务偏好：${label}${suffix}`, "ok");
+      return true;
     } finally {
       applyingDefaultModel = false;
     }
@@ -2558,9 +2731,14 @@
     const curId = roleEntry.selectedModel || roleEntry.defaultModel || "";
     const defId = roleEntry.defaultModel || "";
     const current = avail.find((m) => m?.id === curId);
-    const canExecOverride = Boolean(roleEntry.supportsCliOverride && !roleEntry.stale);
-    const canSelectEffort = canExecOverride && !current?.effortLocked && availableEfforts(current).length > 0;
-    const signature = JSON.stringify([roleId, avail, curId, defId, canExecOverride,
+    const isDesktop = hostModeFor(roleId) === "desktop";
+    const canExecOverride = Boolean(!isDesktop && roleEntry.supportsCliOverride && !roleEntry.stale);
+    const effortVariants = new Map(representedEfforts(current, avail));
+    const availableLevels = [...effortVariants.keys()];
+    const canSelectEffort = canExecOverride && roleEntry.supportsEffortOverride !== false
+      && !current?.effortLocked && availableLevels.length > 0;
+    const signature = JSON.stringify([roleId, avail, curId, defId, canExecOverride, canSelectEffort, isDesktop,
+      Boolean(modelsCatalog), modelCatalogReadFailed,
       Boolean(roleEntry.workbenchOverride), Boolean(roleEntry.workbenchEffortOverride),
       roleEntry.selectedEffort, roleEntry.defaultEffort]);
     if (composerModelFlyoutEl.dataset.signature === signature) return;
@@ -2570,7 +2748,7 @@
     head.append(
       node("strong", `${humanRoleName(roleId)} 模型`),
       node("span", canExecOverride ? "适用于后续无头任务"
-        : (roleId === "kimiwork" ? "由 Kimi Work 桌面端管理" : roleId === "antigravity" ? "由 Antigravity 桌面端决定" : "由本机配置决定")),
+        : isDesktop ? "模型由桌面端决定" : "由本机配置决定"),
     );
 
     const list = node("div", "", "composer-model-options");
@@ -2587,15 +2765,25 @@
       list.append(defBtn);
     }
 
-    for (const m of avail) {
+    const families = new Map();
+    const regularFamilies = new Set();
+    for (let m of avail) {
+      const familyName = roleId === "antigravity" && typeof m?.family === "string" ? m.family.trim() : "";
+      const isVariant = Boolean(familyName && m.variantLabel);
+      if (familyName && !isVariant) {
+        if (regularFamilies.has(familyName)) continue;
+        regularFamilies.add(familyName);
+        const peers = avail.filter((entry) => entry?.family === familyName && !entry.variantLabel);
+        m = peers.find((entry) => entry.id === curId) || peers.find((entry) => entry.defaultEffort === "high") || m;
+      }
       const mid = String(m?.id || "").trim();
       if (!mid) continue;
       const selected = curId === mid;
-      const disp = (m.displayName && m.displayName !== "未识别档位" && m.displayName !== mid)
-        ? `${m.displayName} · ${mid}`
-        : mid;
+      const modelName = m.displayName && m.displayName !== "未识别档位" ? m.displayName : mid;
+      const disp = isVariant ? m.variantLabel : familyName || (modelName === mid ? mid : `${modelName} · ${mid}`);
       const option = node(canExecOverride ? "button" : "div", "",
         "composer-model-opt" + (selected ? " is-selected" : ""));
+      option.title = mid;
       if (canExecOverride) {
         option.type = "button";
         option.setAttribute("aria-pressed", String(Boolean(roleEntry.workbenchOverride && selected)));
@@ -2606,9 +2794,28 @@
       }
       const rightTag = selected ? svgIcon("icon-check") : node("span", defId === mid ? "端默认" : "", "composer-model-opt-sub");
       option.append(node("span", disp), rightTag);
-      list.append(option);
+      if (!isVariant) {
+        list.append(option);
+        continue;
+      }
+      if (!families.has(familyName)) {
+        const family = node("details", "", "composer-model-family");
+        const summary = node("summary", familyName);
+        family.addEventListener("toggle", () => summary.setAttribute("aria-expanded", String(family.open)));
+        family.append(summary);
+        families.set(familyName, { family, summary });
+        list.append(family);
+      }
+      const { family, summary } = families.get(familyName);
+      if (selected) family.open = true;
+      summary.setAttribute("aria-expanded", String(Boolean(family.open)));
+      family.append(option);
     }
-    if (!avail.length) list.append(node("p", curId || (roleId === "kimiwork" ? "桌面端协作托管" : "暂无可用模型记录"), "composer-model-empty"));
+    if (!avail.length) {
+      const empty = roleId === "kimiwork" ? "桌面端协作托管"
+        : modelsCatalog ? "暂无可用模型记录" : modelCatalogReadFailed ? "暂无法读取本机模型" : "正在读取本机模型…";
+      list.append(node("p", curId || empty, "composer-model-empty"));
+    }
     if (roleId === "zcode") {
       const connect = node("button", "管理 Z-Code 连接", "composer-model-opt");
       connect.type = "button";
@@ -2622,26 +2829,80 @@
     const footer = node("div", "", "composer-model-effort");
     const effortTitle = node("div", "", "composer-model-effort-title");
     const effortText = modelEffortText(roleEntry, current);
-    effortTitle.append(node("span", "推理等级（Effort）"), node("strong", effortText
-      || (canSelectEffort ? "端默认" : "由本机配置决定")));
+    const chosenLabel = node("strong", effortText || (canSelectEffort ? "端默认" : "由本机配置决定"));
+    effortTitle.append(node("span", "推理等级（Effort）"), chosenLabel);
     footer.append(effortTitle);
-    if (canSelectEffort) {
-      const options = node("div", "", "composer-model-effort-options");
-      options.setAttribute("role", "group");
-      options.setAttribute("aria-label", "推理等级");
-      const override = roleEntry.workbenchEffortOverride ? roleEntry.selectedEffort : null;
-      for (const value of [null, ...availableEfforts(current)]) {
-        const chosen = override === value;
-        const button = node("button", value ? effortLabel(value) : "默认", "composer-model-effort-button");
-        button.type = "button";
-        button.classList.toggle("is-active", chosen);
-        button.setAttribute("aria-pressed", String(chosen));
-        button.addEventListener("click", () => {
-          if (!chosen) void applyRoleDefaultModel(roleId, curId, value);
-        });
-        options.append(button);
+    const lockedEffort = roleEntry.selectedEffort || current?.defaultEffort || roleEntry.defaultEffort;
+    const levels = canSelectEffort ? [null, ...availableLevels]
+      : availableLevels.length ? availableLevels : lockedEffort ? [lockedEffort] : [];
+    if (levels.length) {
+      const selected = canSelectEffort ? (roleEntry.workbenchEffortOverride ? roleEntry.selectedEffort : null) : lockedEffort;
+      const initial = levels.indexOf(selected);
+      const slider = node("input", "", "composer-model-effort-range");
+      slider.type = "range";
+      slider.min = "0";
+      slider.max = String(levels.length - 1);
+      slider.step = "1";
+      slider.value = String(Math.max(initial, 0));
+      slider.disabled = !canSelectEffort;
+      slider.setAttribute("aria-label", `${humanRoleName(roleId)} 推理等级`);
+      const tickLabels = node("div", "", "composer-model-effort-ticks");
+      const choiceName = (value) => value ? effortLabel(value) : "默认";
+      const renderValue = (index, preview) => {
+        const value = levels[index];
+        const text = preview ? choiceName(value) : (effortText || choiceName(value));
+        slider.setAttribute("aria-valuetext", text);
+        chosenLabel.textContent = text;
+        for (const [i, mark] of [...tickLabels.children].entries()) mark.classList.toggle("is-active", i === index);
+      };
+      let committing = false;
+      const choose = async () => {
+        const index = Number(slider.value);
+        if (!canSelectEffort || committing || !Number.isInteger(index) || index < 0 || index >= levels.length || index === initial) return;
+        committing = true;
+        const hadFocus = document.activeElement === slider;
+        slider.disabled = true;
+        const choice = levels[index];
+        const saved = await applyRoleDefaultModel(roleId, effortVariants.get(choice) || curId, choice);
+        committing = false;
+        if (slider.isConnected) {
+          slider.disabled = false;
+          if (!saved) {
+            slider.value = String(Math.max(initial, 0));
+            renderValue(Math.max(initial, 0), false);
+          }
+        }
+        if (hadFocus && activeModelHoverRole === roleId && !composerModelPopover?.hidden) {
+          composerModelFlyoutEl.querySelector?.(".composer-model-effort-range")?.focus({ preventScroll: true });
+        }
+      };
+      if (canSelectEffort) {
+        slider.addEventListener("input", () => renderValue(Number(slider.value), true));
+        slider.addEventListener("change", () => void choose());
       }
-      footer.append(options);
+      for (const [index, level] of levels.entries()) {
+        const tick = node(canSelectEffort ? "button" : "span", choiceName(level), "composer-model-effort-tick");
+        if (canSelectEffort) {
+          tick.type = "button";
+          tick.tabIndex = -1;
+          tick.addEventListener("click", () => {
+            if (committing) return;
+            slider.value = String(index);
+            slider.focus({ preventScroll: true });
+            renderValue(index, true);
+            void choose();
+          });
+        }
+        tickLabels.append(tick);
+      }
+      renderValue(Math.max(initial, 0), false);
+      footer.append(slider, tickLabels);
+    }
+    if (!canSelectEffort) {
+      const note = current?.alwaysThinking ? "模型内置"
+        : roleId === "zcode" && levels.length ? "由受保护配置决定"
+        : current?.effortLocked ? "由本机配置决定" : "";
+      if (note && (effortText || levels.length)) footer.append(node("span", note, "composer-model-effort-note"));
     }
     composerModelFlyoutEl.replaceChildren(head, list, footer);
   }
@@ -2751,13 +3012,17 @@
 
   async function loadModelsCatalog() {
     const revision = ++modelCatalogRevision;
-    const res = await apiJson("/api/models");
+    const res = await apiJson("/api/models", { timeoutMs: 25000 });
     if (revision !== modelCatalogRevision) return;
     if (res.ok && res.data?.roles && typeof res.data.roles === "object") {
       modelsCatalog = res.data.roles;
+      modelCatalogReadFailed = false;
       updateComposerModelUi();
       if (activeView === "quota") renderQuotaDashboard();
       if (activeDrawer === "blueprint") renderBlueprintDrawer();
+    } else if (!modelsCatalog) {
+      modelCatalogReadFailed = true;
+      if (!composerModelPopover?.hidden) renderComposerModelFlyout(activeModelHoverRole || "codex");
     }
   }
 
@@ -2821,7 +3086,7 @@
 
   async function reviseBlueprint(task, patch = {}) {
     const bp = task?.blueprint;
-    if (!task || !bp?.blueprintId) return false;
+    if (!task || task.archived || !bp?.blueprintId) return false;
     const body = {
       blueprintId: bp.blueprintId,
       expectedRevision: bp.revision,
@@ -3021,7 +3286,8 @@
       const roleCat = modelsCatalog?.[roleId];
       const avail = Array.isArray(roleCat?.availableModels) ? roleCat.availableModels : [];
       const curOverride = bp.modelOverrides?.[roleId] || "";
-      if (avail.length && roleCat?.supportsCliOverride && bp.exclusivePaths?.[roleId]?.length
+      if (avail.length && roleCat?.supportsCliOverride && (bp.executionModes?.[roleId] || hostModeFor(roleId)) === "cli"
+          && bp.exclusivePaths?.[roleId]?.length
           && approvalTier !== "strict") {
         const sel = node("select", "", "quota-select");
         sel.setAttribute("aria-label", `${humanRoleName(roleId)} 模型档位`);
@@ -3046,8 +3312,9 @@
         ctrlRow.append(sel);
         const modelId = curOverride || roleCat.selectedModel || roleCat.defaultModel;
         const model = avail.find((item) => item?.id === modelId);
-        const allowed = availableEfforts(model);
-        if (!model?.effortLocked && allowed.length) {
+        const variants = new Map(representedEfforts(model, avail));
+        const allowed = [...variants.keys()];
+        if (roleCat.supportsEffortOverride !== false && !model?.effortLocked && allowed.length) {
           const effortSelect = node("select", "", "quota-select");
           effortSelect.setAttribute("aria-label", `${humanRoleName(roleId)} 推理等级`);
           const defaultOption = node("option", "跟随默认推理等级");
@@ -3062,7 +3329,8 @@
           effortSelect.addEventListener("change", async () => {
             const value = effortSelect.value || null;
             const mutations = { effortOverrides: { [roleId]: value } };
-            if (value && !curOverride) mutations.modelOverrides = { [roleId]: modelId };
+            const exactModel = variants.get(value) || modelId;
+            if (value && (!curOverride || curOverride !== exactModel)) mutations.modelOverrides = { [roleId]: exactModel };
             const ok = await reviseBlueprint(task, { mutations });
             if (!ok && activeDrawer === "blueprint") renderBlueprintDrawer();
           });
@@ -3226,27 +3494,36 @@
   blueprintDrawerClose?.addEventListener("click", () => setDrawer(""));
   draftsDrawerClose?.addEventListener("click", () => setDrawer(""));
   navPendingDraftsBtn?.addEventListener("click", () => setDrawer("drafts"));
+  navArchivedBtn?.addEventListener("click", () => setDrawer("archive"));
+  archiveDrawerClose?.addEventListener("click", () => setDrawer(""));
   draftsRefreshBtn?.addEventListener("click", () => void loadPendingDrafts());
   chatCompareBtn?.addEventListener("click", () => openBlueprintDrawer("compare"));
   chatDiffBtn?.addEventListener("click", () => {
     const first = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean) || "dsh";
     openDiffForRole(first);
   });
-  quotaRefreshBtn?.addEventListener("click", async () => {
+  quotaRefreshBtn?.addEventListener("click", () => void refreshQuotaByRequest());
+  draftModeHelp?.addEventListener("click", () => setDrawer("sessions", { keepOpen: true }));
+
+  async function refreshQuotaByRequest() {
     if (quotaManualRefreshActive) return;
     quotaManualRefreshActive = true;
-    quotaRefreshBtn.disabled = true;
-    quotaRefreshBtn.setAttribute("aria-busy", "true");
+    if (quotaRefreshBtn) {
+      quotaRefreshBtn.disabled = true;
+      quotaRefreshBtn.setAttribute("aria-busy", "true");
+    }
     quotaRefreshIcon?.classList.add("is-spinning");
     try {
       await refreshQuotasApi(true);
     } finally {
       quotaManualRefreshActive = false;
-      quotaRefreshBtn.disabled = false;
-      quotaRefreshBtn.removeAttribute("aria-busy");
+      if (quotaRefreshBtn) {
+        quotaRefreshBtn.disabled = false;
+        quotaRefreshBtn.removeAttribute("aria-busy");
+      }
       quotaRefreshIcon?.classList.remove("is-spinning");
     }
-  });
+  }
 
   if (leadSelect) {
     leadSelect.value = currentLeadRole;
@@ -3517,7 +3794,7 @@
     const select = node("button", "", "workbench-session-select");
     select.type = "button";
     select.setAttribute("aria-pressed", "false");
-    const [originLabel, originIcon] = hostOrigins[role] || ["桌面", "icon-monitor"];
+    const [originLabel, originIcon] = hostOrigin(role);
     const originChip = node("span", "", "workbench-origin-chip");
     originChip.append(svgIcon(originIcon), document.createTextNode(originLabel));
     select.append(node("span", name, "workbench-session-name"), originChip);
@@ -3528,13 +3805,20 @@
     });
     row.append(select, details);
     sessionList.append(row);
-    const entry = { select, details };
+    const entry = { select, details, originChip };
     sessions.set(role, entry);
     return entry;
   }
 
   for (const [role, name] of roles) {
     ensureSessionRow(role, name);
+  }
+
+  function refreshHostOriginBadges() {
+    for (const [role, item] of sessions) {
+      const [label, icon] = hostOrigin(role);
+      item.originChip.replaceChildren(svgIcon(icon), document.createTextNode(label));
+    }
   }
 
   function applyFilter() {
@@ -3544,6 +3828,7 @@
     if (focusedRole && !active.some((a) => a.id === focusedRole) && !cards.some((c) => c.dataset.agent === focusedRole)) {
       focusedRole = "";
     }
+    refreshHostOriginBadges();
     for (const [role, item] of sessions) {
       item.select.setAttribute("aria-pressed", String(focusedRole === role));
       item.select.disabled = !active.some((a) => a.id === role);
@@ -3758,6 +4043,51 @@
     return button;
   }
 
+  const reauthRoles = new Set([...modeRoles, "kimiwork"]);
+  const poolLoginActivity = new Map();
+
+  async function requestPoolLogin(pool, region) {
+    const role = pool.reauthRole;
+    if (!reauthRoles.has(role) || poolLoginActivity.has(pool.id)) return;
+    const state = (label) => {
+      if (label) poolLoginActivity.set(pool.id, label);
+      else poolLoginActivity.delete(pool.id);
+      if (activeView === "quota") renderQuotaDashboard();
+    };
+    const body = { role, poolId: pool.id };
+    if (role === "kimicode" && ["mainland-cn", "global"].includes(region)) body.region = region;
+    state("正在打开宿主…");
+    try {
+      const result = await apiJson("/api/ops/credential-dialog", { method: "POST", body });
+      if (!result.ok) {
+        showToast(result.unavailable ? "打开结果待确认，请检查宿主窗口" : "暂时无法打开授权窗口", "warn");
+        return;
+      }
+      const receipt = result.data?.loginReceipt;
+      if (!/^login-[a-f0-9]{24}$/.test(receipt || "") || result.data?.state !== "active") {
+        showToast("请在宿主窗口核对账号，授权后刷新额度", "ok");
+        return;
+      }
+      state("等待宿主授权…");
+      for (let i = 0; i < 60; i += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 2000));
+        const observed = await apiJson("/api/ops/credential-dialog?receipt=" + encodeURIComponent(receipt));
+        if (!observed.ok || !observed.data?.ok) break;
+        if (observed.data.state === "active") continue;
+        if (observed.data.state === "completed") {
+          state("正在刷新额度…");
+          await refreshQuotaByRequest();
+        } else {
+          showToast(observed.data.state === "manual" ? "在宿主窗口完成授权后请刷新额度" : "宿主未确认授权完成", "warn");
+        }
+        return;
+      }
+      showToast("暂未收到授权结果，完成后请手动刷新", "warn");
+    } finally {
+      state("");
+    }
+  }
+
   function renderQuotaPoolView(poolsData) {
     const rememberDisclosure = (details) => {
       const key = details.dataset.quotaProvider;
@@ -3920,19 +4250,27 @@
       }
 
       const choices = node("div", "", "quota-account-actions");
-      if (["codex", "kimicode", "antigravity", "zcode"].includes(pool.reauthRole)) {
-        const reauth = node("button", "重新登录授权", "button button-secondary");
+      if (reauthRoles.has(pool.reauthRole)) {
+        const pending = poolLoginActivity.get(pool.id);
+        let region = null;
+        if (pool.reauthRole === "kimicode" && ["mainland-cn", "global"].includes(pool.reauthRegion)) {
+          region = node("select", "", "quota-select");
+          region.setAttribute("aria-label", "Kimi 账号授权地区");
+          region.disabled = Boolean(pending);
+          for (const [value, name] of [["mainland-cn", "中国大陆"], ["global", "国际"]]) {
+            const option = node("option", name);
+            option.value = value;
+            region.append(option);
+          }
+          region.value = pool.reauthRegion;
+          choices.append(region);
+        }
+        const label = pool.reauthRole === "kimiwork" ? "打开桌面客户端" : "重新登录授权";
+        const reauth = node("button", pending || label, "button button-secondary");
         reauth.type = "button";
-        reauth.setAttribute("aria-label", `重新登录授权 ${humanRoleName(pool.reauthRole)}`);
-        reauth.addEventListener("click", async () => {
-          reauth.disabled = true;
-          const result = await apiJson("/api/ops/credential-dialog", {
-            method: "POST", body: { role: pool.reauthRole, poolId: pool.id },
-          });
-          reauth.disabled = false;
-          showToast(result.ok ? "请在宿主窗口核对登录账号，授权后点击「刷新额度」" : "暂时无法打开授权窗口",
-            result.ok ? "ok" : "warn");
-        });
+        reauth.disabled = Boolean(pending);
+        reauth.setAttribute("aria-label", `${pending || label} ${humanRoleName(pool.reauthRole)}`);
+        reauth.addEventListener("click", () => void requestPoolLogin(pool, region?.value));
         choices.append(reauth);
       }
       if (Array.isArray(pool.switchTargets)) {
@@ -4109,7 +4447,7 @@
 
       const head = node("div", "", "quota-agent-head");
       const meta = node("div", "", "quota-agent-meta");
-      const originLabel = hostOrigins[roleId]?.[0] || "桌面";
+      const [originLabel] = hostOrigin(roleId);
       meta.append(node("strong", roleName), node("span", originLabel));
 
       const badges = node("div", "", "quota-agent-badges");
@@ -4340,7 +4678,7 @@
         li.append(body);
         history.append(li);
       } else if (ev.kind === "worker-report") {
-        const [originLabel] = hostOrigins[ev.roleId] || ["桌面"];
+        const [originLabel] = hostOrigin(ev.roleId, ev.executionMode || null);
         const li = node("li", "", "chat-msg is-worker");
         li.append(agentAvatar(ev.roleId, "is-md"));
         const body = node("div", "", "chat-msg-body");
@@ -4772,7 +5110,7 @@
       for (const agent of active) {
         const roleId = agent.id;
         if (focusedRole && focusedRole !== roleId) continue;
-        const [originLabel, originIcon, originType] = hostOrigins[roleId] || ["桌面", "icon-monitor", "desktop"];
+        const [originLabel, originIcon, originType] = hostOrigin(roleId, agent.executionMode || null);
         if (originFilter !== "all" && originFilter !== originType) continue;
 
         const roleName = humanRoleName(roleId, agent.name);
@@ -4787,7 +5125,7 @@
         const runtime = stardust?.sessions?.[roleId];
 
         const chips = [
-          [originLabel, originType === "cli" ? "cli" : "desktop", originIcon],
+          [originLabel, originType, originIcon],
           [stText, stTone === "executing" ? "info" : stTone === "blocked" || stTone === "needs-verification" ? "warn" : stTone === "returned" || stTone === "accepted" ? "ok" : "muted"],
         ];
         if (runtime?.hooks === "passed") chips.push(["检查通过", "ok"]);
@@ -4828,7 +5166,8 @@
       const planEntries = Object.entries(activeTask.draft.plan || {});
       for (const [roleId, taskText] of planEntries) {
         if (focusedRole && focusedRole !== roleId) continue;
-        const [originLabel, originIcon, originType] = hostOrigins[roleId] || ["桌面", "icon-monitor", "desktop"];
+        const planMode = activeTask.blueprint?.executionModes?.[roleId];
+        const [originLabel, originIcon, originType] = hostOrigin(roleId, planMode || (activeTask.archived ? null : undefined));
         if (originFilter !== "all" && originFilter !== originType) continue;
         const roleName = humanRoleName(roleId);
         const cardState = activeTask.cards?.[roleId];
@@ -4838,7 +5177,7 @@
         const chipTone = col === "executing" ? "info" : col === "review" ? (statusKey === "returned" ? "ok" : "warn") : "muted";
 
         const chips = [
-          [originLabel, originType === "cli" ? "cli" : "desktop", originIcon],
+          [originLabel, originType, originIcon],
           [statusText, chipTone],
         ];
         const draftLead = activeTask.draft?.leadRole || "codex";
@@ -4921,7 +5260,9 @@
     }
     chatTaskTitle.textContent = displayTaskTitle(task);
     if (chatRenameBtn) chatRenameBtn.hidden = !task;
-    status.textContent = task?.statusNote || "";
+    if (chatArchivedBadge) chatArchivedBadge.hidden = !task?.archived;
+    if (draftModeHelp) draftModeHelp.hidden = !task?.hostModeError || Boolean(task.archived);
+    status.textContent = task?.archived ? "已归档 · 取消归档后可继续对话" : task?.statusNote || "";
     const snapLead = getSnapshotLeadRole();
     const snapshotAgents = Array.isArray(window.SANYUAN_SAMPLE?.agents)
       ? window.SANYUAN_SAMPLE.agents.filter((a) => a?.id && a.id !== snapLead)
@@ -4929,16 +5270,17 @@
     const isBoundBakeoff = window.SANYUAN_SAMPLE?.task?.bakeoff?.enabled === true;
     const hasComparePlans = Boolean(task?.blueprint?.strategies?.length > 1) || (isActiveLiveSnapshotTask(task) && isBoundBakeoff);
     if (chatCompareBtn) {
-      chatCompareBtn.hidden = !hasComparePlans;
+      chatCompareBtn.hidden = Boolean(task?.archived) || !hasComparePlans;
     }
     if (chatBakeoffBtn) {
-      chatBakeoffBtn.hidden = !(isActiveLiveSnapshotTask(task) && isBoundBakeoff && (snapshotAgents.length >= 2 || (diffRole?.options.length || 0) >= 2));
+      chatBakeoffBtn.hidden = Boolean(task?.archived) || !(isActiveLiveSnapshotTask(task) && isBoundBakeoff && (snapshotAgents.length >= 2 || (diffRole?.options.length || 0) >= 2));
     }
     if (chatDiffBtn) chatDiffBtn.hidden = !(isActiveLiveSnapshotTask(task) && diffRole?.options.length);
     renderTaskChatHistory(task);
     renderKanban();
     updatePreview();
     syncNewCopyButton();
+    draftControls();
     syncApprovalAlert();
     syncPolicyUI();
   }
@@ -4952,8 +5294,8 @@
     const globalPendingSignal = pending > 0 || (live && snapshot.stardust?.notification === "pending_approval");
     const liveAccepted = task?.kind === "live" && (!snapshot.task?.id || task.liveTaskId === snapshot.task.id)
       && classifyTaskAcceptance(snapshot).historicalAccepted;
-    const waitingLive = task?.kind === "live" && globalPendingSignal;
-    const waitingDemoApproval = task?.status === "approval" && Boolean(task.draft);
+    const waitingLive = !task?.archived && task?.kind === "live" && globalPendingSignal;
+    const waitingDemoApproval = !task?.archived && task?.status === "approval" && Boolean(task.draft);
     approvalAlertBtn.hidden = !(waitingLive || waitingDemoApproval);
     if (approvalAlertLabel) {
       approvalAlertLabel.textContent = task?.pendingStrict
@@ -4976,14 +5318,14 @@
     else window.setTimeout(finish, 180);
   }
 
-  function renderModalPlanRows(planMap) {
+  function renderModalPlanRows(planMap, modes = undefined) {
     const entries = Object.entries(planMap || {}).filter(([, text]) => text);
     approvalModalPlan.replaceChildren();
     if (!entries.length) { approvalModalPlan.hidden = true; return; }
     approvalModalPlan.hidden = false;
     for (const [roleId, taskText] of entries) {
       const roleName = humanRoleName(roleId);
-      const [originLabel, originIcon, originType] = hostOrigins[roleId] || ["桌面", "icon-monitor", "desktop"];
+      const [originLabel, originIcon, originType] = hostOrigin(roleId, modes ? (modes[roleId] || null) : undefined);
       const row = node("div", "", "chat-routing-row");
       const chip = node("span", "", `kanban-chip is-${originType}`);
       chip.append(svgIcon(originIcon), document.createTextNode(`${roleName} · ${originLabel}`));
@@ -5013,7 +5355,7 @@
       strictPendingTask = targetTask || findActiveTask();
       approvalModalTitle.textContent = "核对分工";
       approvalModalSummary.textContent = `核对「${draftObj.title}」的分工。提交后由桌面确认窗批准起跑。`;
-      renderModalPlanRows(draftObj.plan);
+      renderModalPlanRows(draftObj.plan, targetTask?.blueprint?.executionModes);
       if (approvalModalBoundary) approvalModalBoundary.hidden = true;
       approvalModalDiff.hidden = true;
       approvalModalConfirm.textContent = "提交到确认窗";
@@ -5050,7 +5392,8 @@
         const planSummary = effectiveTarget?.draft?.plan
           ? { ...effectiveTarget.draft.plan }
           : Object.fromEntries(active.map((a) => [a.id, humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1])]));
-        renderModalPlanRows(planSummary);
+        const actualModes = targetIsLiveSnapshot ? Object.fromEntries(active.map((agent) => [agent.id, agent.executionMode])) : null;
+        renderModalPlanRows(planSummary, actualModes || effectiveTarget?.blueprint?.executionModes);
         if (approvalModalBoundary) approvalModalBoundary.hidden = false;
         approvalModalDiff.hidden = !diffRole?.options.length;
         approvalModalConfirm.textContent = "去系统确认窗批准";
@@ -5598,6 +5941,10 @@
   reviewRunBtn?.addEventListener("click", async () => {
     const task = findActiveTask();
     const taskRef = resolveTaskRef(task);
+    if (task?.archived) {
+      if (reviewStatus) reviewStatus.textContent = "归档任务只能查看已有审查记录。";
+      return;
+    }
     if (!task || task.kind !== "live" || !taskRef) {
       if (reviewStatus) reviewStatus.textContent = "当前为本地草案，尚无已落账任务可供审查。";
       return;
@@ -6122,7 +6469,7 @@
 
   function buildLeadReasoning(userText, plan) {
     const parts = Object.entries(plan || {}).map(([roleId, desc]) => {
-      const origin = hostOrigins[roleId]?.[0] || "桌面";
+      const [origin] = hostOrigin(roleId);
       return `${humanRoleName(roleId)}（${origin}）负责${desc}`;
     });
     const q = String(userText || "");
@@ -6408,6 +6755,7 @@
   }
 
   async function launchDraftFromDiscussion(sourceTask, draftObj, forceNew = false, sourceEv = null) {
+    if (sourceTask?.archived) return;
     if (submitting || suggesting || !draftObj) return;
     const cardDiscId = sourceEv?.discussionId || sourceEv?.discussionState?.discussionId || sourceTask?.discussionId || "_default";
     const discStateById = sourceTask?.discussionStates?.[cardDiscId] || null;
@@ -6563,6 +6911,7 @@
   }
 
   async function handleChatSend() {
+    if (findActiveTask()?.archived) return;
     if (submitting || suggesting) return;
     const rawText = message.value.trim();
     if (!rawText) { message.focus(); return; }
@@ -6995,16 +7344,18 @@
   });
 
   function draftControls() {
-    action.disabled = submitting || suggesting;
-    newCopy.disabled = submitting || suggesting;
-    if (composerModeSelect) composerModeSelect.disabled = submitting || suggesting;
+    const archived = Boolean(findActiveTask()?.archived);
+    message.readOnly = archived;
+    action.disabled = archived || submitting || suggesting;
+    newCopy.disabled = archived || submitting || suggesting;
+    if (composerModeSelect) composerModeSelect.disabled = archived || submitting || suggesting;
     if (chatBakeoffBtn) chatBakeoffBtn.disabled = submitting || suggesting;
   }
 
   function syncNewCopyButton() {
     const task = findActiveTask();
     const draft = cloneDraftSnapshot(task?.draft);
-    if (!draft?.title) { newCopy.hidden = true; return; }
+    if (task?.archived || !draft?.title) { newCopy.hidden = true; return; }
     const sourceProjId = task ? (taskOwnerProjectId(task) || activeProjectId) : activeProjectId;
     const dedupeKey = stableDraftKey(sourceProjId, task?.id || "", draft);
     const previous = [...requests.entries()].reverse().find(([, entry]) => entry.dedupeKey === dedupeKey);
@@ -7050,6 +7401,9 @@
   async function submitDraft(draftObj, forceNew, targetTask, routingEventArg) {
     if (submitting || suggesting) return;
     const task = targetTask || findActiveTask();
+    if (task?.archived) return;
+    if (task) task.hostModeError = false;
+    if (draftModeHelp) draftModeHelp.hidden = true;
     const rawDraft = draftObj || task?.draft;
     const frozenDraft = cloneDraftSnapshot(rawDraft);
     const sentProjectId = task ? (taskOwnerProjectId(task) || activeProjectId) : activeProjectId;
@@ -7139,11 +7493,22 @@
         if (response.status >= 400 && response.status < 500 && frozenDraft.blueprintId) {
           restoreBlueprintReview(requests.get(requestId));
         }
-        if (task) task.statusNote = value.code === "controller_binding_required"
-          ? "请在人工确认窗切换到草案所选主控。"
-          : value.code === "blueprint_revision_conflict" ? "蓝图已有更新，请重新核对后提交。"
-          : "暂时没能加入队列，请稍后重试。";
-        if (viewingAtReturn()) status.textContent = task?.statusNote || "";
+        const modeError = {
+          cli_execution_unavailable: "所选成员的 CLI 未就绪。请检查执行方式后更新方案。",
+          desktop_execution_unavailable: "所选成员的桌面端未连接。请先换绑或切回 CLI，再更新方案。",
+          bad_execution_mode: "方案的执行方式需要重新确认。",
+        };
+        if (task) {
+          task.hostModeError = Object.hasOwn(modeError, value.code);
+          task.statusNote = task.hostModeError ? modeError[value.code]
+            : value.code === "controller_binding_required" ? "请在人工确认窗切换到草案所选主控。"
+            : value.code === "blueprint_revision_conflict" ? "蓝图已有更新，请重新核对后提交。"
+            : "暂时没能加入队列，请稍后重试。";
+        }
+        if (viewingAtReturn()) {
+          status.textContent = task?.statusNote || "";
+          if (draftModeHelp) draftModeHelp.hidden = !task?.hostModeError;
+        }
       } else {
         report(requestId, value);
       }
@@ -7170,7 +7535,7 @@
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    void handleChatSend();
+    if (!findActiveTask()?.archived) void handleChatSend();
   });
   newCopy.addEventListener("click", () => {
     const task = findActiveTask();
@@ -7406,6 +7771,7 @@
   void loadProjects();
   void refreshQuotasApi();
   void loadModelsCatalog();
+  void loadHostModes();
   void loadPendingDrafts();
   void loadOpsStatus();
   connectEventStream();

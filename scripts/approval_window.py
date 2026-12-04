@@ -18,7 +18,7 @@ from uuid import uuid4
 INSTALL_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALL_ROOT / "src"))
 from trisession import cc_switch_engine, ops_engine, policy_bridge  # noqa: E402
-from trisession.shared_task_start import DRAFT_OPTIONS, LEAD_CONTROLLERS  # noqa: E402
+from trisession.shared_task_start import DRAFT_OPTIONS, LEAD_CONTROLLERS, frozen_execution_modes  # noqa: E402
 from trisession.admin_auth import (  # noqa: E402
     BUILTIN_ADMINS_SID, OWNER_SECURITY_INFORMATION, SE_FILE_OBJECT, call_admin_pipe, detach_console,
     get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
@@ -953,6 +953,9 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
             effort = draft.get("effortOverrides", {}).get(p)
             if model:
                 details.append((f"模型 · {p}", f"{model} / {effort}" if effort else str(model)))
+            mode = frozen_execution_modes(card).get(p)
+            if mode in ("cli", "desktop"):
+                details.append((f"方式 · {p}", "CLI" if mode == "cli" else "桌面端原会话"))
         details.extend([
             ("审批策略", policies.get(policy, str(policy))),
             ("参数摘要", str(card["argsSha"])[:32]),

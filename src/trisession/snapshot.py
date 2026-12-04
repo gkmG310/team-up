@@ -467,6 +467,10 @@ def _agents(service: Service, task_id: str, plan: list[dict[str, str]],
         session_key = branch.get("session_key") or entry["session"]
         binding = service.binding(session_key) or {}
         harness = branch.get("harness") or entry["harness"]
+        worktree = _parse_obj((attempt or {}).get("worktree_json"))
+        origin = worktree.get("execution_origin")
+        execution_mode = ("cli" if origin == "headless_cli" else "desktop"
+                          if origin == "native_desktop" or worktree.get("dispatch_mode") == "opencode_native" else "")
         agents.append({
             "id": role, "name": ROLE_NAMES.get(role, role), "hostRef": _host_ref(role),
             "shortName": ROLE_SHORT.get(role, role[:1].upper()),
@@ -475,6 +479,7 @@ def _agents(service: Service, task_id: str, plan: list[dict[str, str]],
             "sessionRef": _session_ref(role),
             "role": branch.get("task_role") or entry["task_role"] or "职责未记录",
             "syntheticExtension": harness == "synthetic-extension",
+            **({"executionMode": execution_mode} if execution_mode and service.source == "real" else {}),
             "activity": {"state": _activity_state(service, task_id, branch)},
             "assignment": {
                 "id": _assignment_id(task_id, role),
@@ -667,7 +672,7 @@ _DYNAMIC_MAPS = {"artifactRefs", "artifactVerifications", "evidenceVerifications
                  "sessions", "expectedSubtaskIds", "artifactHashes"}
 _PUBLIC_KEYS = {
     "approvalPolicy", "wakeDiagnostic", "reasonCode", "win32Error",
-    "bindingSessions", "generation", "verifiedUntil", "bindingMode",
+    "bindingSessions", "generation", "verifiedUntil", "bindingMode", "executionMode", "cliReady", "desktopReady",
     "contractVersion", "contractStatus", "synthetic", "scenarioId", "snapshotAt",
     "source", "pilot", "backendMissingForProduction", "task", "agents", "userActions",
     "messages", "contractCases", "exceptions", "extensionScenario", "publicProjection",
@@ -799,7 +804,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
     role_names = EXTENDED_SHARED_ROLE_NAMES if production and zcode_enrolled else SHARED_ROLE_NAMES
     if production:
         from .headless_coordinator import SUPPORTED_CLI_ROLES, public_diagnostic
-        from .shared_task_start import approval_policy
+        from .shared_task_start import EXECUTION_MODE_ROLES, approval_policy, execution_capabilities
 
         with service.store.connect() as conn:
             snapshot["approvalPolicy"] = approval_policy(conn)
@@ -823,7 +828,9 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
                              "bindingMode": "manual" if role in ("kimiwork", "kimicode", "antigravity") else "managed",
                              "sessionRef": _public_ref("SN", identity) if identity else "",
                              "generation": str(binding.get("generation") or ""),
-                             "verifiedUntil": expiry.isoformat(timespec="seconds") if expiry else ""})
+                             "verifiedUntil": expiry.isoformat(timespec="seconds") if expiry else "",
+                             **(execution_capabilities(service, role, snapshot["approvalPolicy"])
+                                if role in EXECUTION_MODE_ROLES else {})})
         snapshot["bindingSessions"] = sessions
     task = snapshot["task"]
     agents = snapshot["agents"]

@@ -2990,6 +2990,8 @@ def compute_blueprint_digest(blueprint: Mapping[str, Any]) -> str:
     }
     if blueprint.get("effortOverrides"):
         payload["effortOverrides"] = blueprint["effortOverrides"]
+    if blueprint.get("executionModes"):
+        payload["executionModes"] = blueprint["executionModes"]
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 

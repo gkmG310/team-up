@@ -1284,14 +1284,17 @@ def _collect_all_pools(
     if home is not None:
         native_kimi = _safe_read_json(home / ".kimi-code" / "credentials" / "kimi-code.json")
         dismissed = _mapping(kimi_data).get("dismissed")
+        is_dismissed = isinstance(dismissed, (Mapping, list)) and managed in dismissed
         if (native_kimi and ("access_token" in native_kimi or "refresh_token" in native_kimi)
-                and not (isinstance(dismissed, (Mapping, list)) and managed in dismissed)):
+                and not is_dismissed):
             cached = _mapping(kimi_accounts.get(managed))
             current_access = _literal_token(native_kimi.get("access_token"))
             cached_access = _literal_token(cached.get("access_token") or cached.get("token"))
             identity = ({k: cached[k] for k in ("email", "nickname", "user_id", "base_url", "baseUrl") if k in cached}
                         if current_access and current_access == cached_access else {})
             kimi_accounts[managed] = {**identity, **native_kimi}
+        if not kimi_accounts and not is_dismissed:
+            kimi_accounts[managed] = {}
     if kimi_accounts:
         _collect_secret_strings(kimi_data, known_secrets)
         for aid, acct in kimi_accounts.items():
@@ -1307,18 +1310,19 @@ def _collect_all_pools(
             tok = _literal_token(acct.get("access_token") or acct.get("token"))
             refresh = bool(_literal_token(acct.get("refresh_token")))
             expires = _epoch_time(acct.get("expires_at"))
+            base = acct.get("base_url") or acct.get("baseUrl") or (kimi_base if aid == managed else "")
+            try:
+                host = urlsplit(str(base)).hostname
+            except ValueError:
+                host = None
+            region = "global" if host in ("api.kimi.ai", "kimi.ai") else "mainland-cn"
             if refresh and (not tok or (expires is not None and expires <= time.time())):
                 status, st_text, subpools, note = "refresh_pending", "凭据待 Kimi CLI 续期", [], "credential_refresh_pending"
             elif not tok:
-                status, st_text, subpools, note = "auth_expired", "登录已过期，请重登", [], "missing_token"
+                status, st_text, subpools, note = "auth_expired", "登录已过期，请重登" if acct else "尚未登录", [], "missing_token"
             else:
                 headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
-                base = acct.get("base_url") or acct.get("baseUrl") or (kimi_base if aid == managed else "")
-                try:
-                    host = urlsplit(str(base)).hostname
-                except ValueError:
-                    host = None
-                endpoint = _ENDPOINT_KIMI_GLOBAL_USAGE if host in ("api.kimi.ai", "kimi.ai") else _ENDPOINT_KIMI_USAGE
+                endpoint = _ENDPOINT_KIMI_GLOBAL_USAGE if region == "global" else _ENDPOINT_KIMI_USAGE
                 status, st_text, payload, note = _fetch_json_status(
                     http_fetcher, endpoint, headers=headers, timeout=timeout
                 )
@@ -1340,6 +1344,7 @@ def _collect_all_pools(
                 "stale": status in ("network_error", "rate_limited"),
                 "source": "kimi_coding_usages",
                 "errorNote": note,
+                "reauthRegion": region,
                 **kimi_cost,
             }
             official_current = _mapping(kimi_data).get("current_id") or _mapping(kimi_data).get("default_account_id")
@@ -1449,6 +1454,20 @@ def _collect_all_pools(
     }
     bindings["kimiwork"] = "kimiwork-desktop"
 
+    if home is not None:
+        placeholders = {
+            "codex": ("chatgpt_pro", "ChatGPT · 官方订阅"),
+            "antigravity": ("antigravity", "Antigravity AI Pro"),
+        }
+        if zcode_profile is not None and zcode_profile.is_dir():
+            placeholders["zcode"] = ("zcode", "Z-Code · 授权连接")
+        for role, (provider, title) in placeholders.items():
+            if not bindings.get(role) and not any(p.get("provider") == provider for p in pools.values()):
+                pid = role + "-credentials"
+                pools[pid] = {"id": pid, "provider": provider, "title": title, "status": "auth_expired",
+                              "statusText": "尚未连接授权", "ok": False, "subPools": [],
+                              "sharedByRoles": [], "source": "local_readback", "errorNote": "missing_token"}
+
     # Local role usage is distinct from provider account balances and counted once.
     local_usage = {role: _role_cost_meta(snapshot, role) for role in bindings}
     cost_keys = ("todayCostUsd", "monthlyCostUsd", "totalCostUsd")
@@ -1466,16 +1485,21 @@ def _collect_all_pools(
                 pool["cacheHitRatio"] = local_usage[role]["cacheHitRatio"]
 
     if home is not None:
-        login_pools = {
-            "kimicode": f"kimi-official-{_short_id(managed)}",
-            "antigravity": bindings["antigravity"],
-            "zcode": bindings.get("zcode"),
+        login_providers = {
+            "chatgpt_pro": "codex", "kimi_official": "kimicode", "antigravity": "antigravity",
+            "deepseek_harness": "dsh", "deepseek_api": "dsh", "zcode": "zcode",
         }
-        for role, pool_id in login_pools.items():
-            pool = pools.get(pool_id)
-            if pool and any(pool.get(field) in ("auth_expired", "refresh_pending")
-                            for field in ("status", "refreshStatus")):
-                pool["reauthRole"] = role
+        eligible = ("auth_expired", "refresh_pending", "no_samples", "subscription_unavailable")
+        for pool in pools.values():
+            provider = pool.get("provider")
+            if provider == "kimiwork":
+                pool["reauthRole"] = "kimiwork"
+            elif any(pool.get(field) in eligible for field in ("status", "refreshStatus")):
+                role = login_providers.get(provider)
+                if provider == "opencode_go":
+                    role = "zcode" if "zcode" in pool["sharedByRoles"] else "opencode"
+                if role:
+                    pool["reauthRole"] = role
 
     raw_result = {
         "schema": "teamup.quota_pools.v1",

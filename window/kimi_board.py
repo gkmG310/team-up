@@ -63,7 +63,7 @@ from trisession.admin_auth import (
 from trisession.attempt_worktree import GitOutputLimitError
 from trisession.core import Service
 from trisession.kimi_contract import to_kimi_2_2
-from trisession.shared_task_start import DRAFT_ID
+from trisession.shared_task_start import DRAFT_ID, EXECUTION_MODE_ROLES
 from trisession.shared_diff import MAX_DIFF_BYTES, validate_diff_rows, validate_unified_diff
 from trisession.snapshot import EXTENDED_SHARED_ROLE_NAMES, SHARED_ROLE_NAMES, _public_ref, build_snapshot
 
@@ -109,7 +109,16 @@ OPS_REWIRE_STATUS_PATH = "/api/ops/rewire-status"
 OPS_UPGRADE_STATUS_PATH = "/api/ops/upgrade-status"
 OPS_TRAY_FOCUS_PATH = "/api/ops/tray-focus"
 OPS_CREDENTIAL_DIALOG_PATH = "/api/ops/credential-dialog"
-OFFICIAL_LOGIN_ARGS = {"codex": ("login",), "kimicode": ("login",), "antigravity": ()}
+HOST_MODES_PATH = "/api/hosts/mode"
+OFFICIAL_LOGIN_ARGS = {
+    "codex": ("login",),
+    "kimicode": ("login", "--region", "mainland-cn"),
+    "antigravity": ("acp", "--login"),
+    "opencode": ("auth", "login", "opencode-go"),
+    "dsh": (),
+    "kimiwork": (),
+}
+MANUAL_LOGIN_ROLES = frozenset(("dsh", "kimiwork"))
 REAUTH_ROLES = frozenset((*OFFICIAL_LOGIN_ARGS, "zcode"))
 TELEMETRY_EVENT_PATH = "/api/telemetry/event"
 TELEMETRY_SUMMARY_PATH = "/api/telemetry/summary"
@@ -137,6 +146,9 @@ DRAFT_ERRORS = {
     "controller_binding_required": 409,
     "stale": 409,
     "bad_model_override": 400,
+    "bad_execution_mode": 400,
+    "cli_execution_unavailable": 409,
+    "desktop_execution_unavailable": 409,
     "task_draft_changed": 409,
     "approval_queue_full": 409,
     "task_draft_not_found": 404,
@@ -220,7 +232,7 @@ def _launch_host_credential_dialog(role: str, shared_config_dir: Path | None) ->
         args.extend(["--profile-dir", str(profile_dir), "--status-file", str(status_path)])
     creation = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
-        subprocess.Popen(
+        child = subprocess.Popen(
             args,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -229,10 +241,10 @@ def _launch_host_credential_dialog(role: str, shared_config_dir: Path | None) ->
         )
     except OSError:
         return {"ok": False, "code": "credential_dialog_launch_failed"}
-    return {"ok": True}
+    return {"ok": True, "process": child}
 
 
-def _start_official_login(role: str, public_dir: Path | None) -> subprocess.Popen:
+def _start_official_login(role: str, public_dir: Path | None, region: str | None = None) -> subprocess.Popen:
     from headless_desktop import _verify_pinned_cli_binary
     from trisession.admin_auth import active_console_session_id
     from trisession.cc_switch_engine import _medium_desktop_identity
@@ -246,7 +258,14 @@ def _start_official_login(role: str, public_dir: Path | None) -> subprocess.Pope
     config = json.loads(runner.read_bytes())
     if token.user_sid != config["desktopSid"] or token.session_id != active_console_session_id():
         raise PermissionError("medium_desktop_required")
-    exe = _verify_pinned_cli_binary(role, config["cli"][role], allow_opt_in=True)
+    args = OFFICIAL_LOGIN_ARGS[role]
+    if role == "kimiwork":
+        exe = Path(os.environ["SystemRoot"]) / "explorer.exe"
+        args = (r"shell:AppsFolder\com.moonshot.kimichat",)
+    else:
+        exe = _verify_pinned_cli_binary(role, config["cli"][role], allow_opt_in=True)
+        if role == "kimicode" and region == "global":
+            args = ("login", "--region", "global")
     # The native login window gets the desktop profile and OS settings. Provider
     # overrides, injected Node options and secrets from the board's env stay local.
     names = {
@@ -258,8 +277,8 @@ def _start_official_login(role: str, public_dir: Path | None) -> subprocess.Pope
     env = {k: v for k, v in os.environ.items() if k.upper() in names}
     runtime_home = Path.home()
     return subprocess.Popen(
-        [str(exe), *OFFICIAL_LOGIN_ARGS[role]], cwd=runtime_home, env=env,
-        shell=False, creationflags=subprocess.CREATE_NEW_CONSOLE,
+        [str(exe), *args], cwd=runtime_home, env=env, shell=False,
+        creationflags=0 if role in MANUAL_LOGIN_ROLES else subprocess.CREATE_NEW_CONSOLE,
     )
 
 
@@ -657,6 +676,7 @@ _PENDING_DRAFT_FIELDS = (
     "exclusivePaths",
     "modelOverrides",
     "effortOverrides",
+    "executionModes",
     "blueprintDigest",
     "sourceOrigin",
     "expiresAt",
@@ -819,6 +839,9 @@ def _sanitize_pending_draft_item(
 
     src_raw = str(raw.get("sourceOrigin") or raw.get("source") or "workbench").strip()
     source_origin = _clean_text_bounded(src_raw, max_chars=64) or "workbench"
+    requested_modes = raw.get("executionModes", draft_inner.get("executionModes"))
+    modes = {role: mode for role, mode in requested_modes.items()
+             if role in EXECUTION_MODE_ROLES and mode in ("cli", "desktop")} if isinstance(requested_modes, Mapping) else {}
 
     return {
         "requestId": req_id,
@@ -829,6 +852,7 @@ def _sanitize_pending_draft_item(
         "exclusivePaths": ep_out,
         "modelOverrides": mo_out,
         "effortOverrides": eo_out,
+        **({"executionModes": modes} if modes else {}),
         "blueprintDigest": bp_digest,
         "sourceOrigin": source_origin,
         "expiresAt": expires_at,
@@ -875,7 +899,7 @@ def make_handler(
     reviews_lock = threading.Lock()
     policy_lock = threading.Lock()
     login_lock = threading.Lock()
-    login_children: dict[str, subprocess.Popen] = {}
+    login_children: dict[str, tuple[str, subprocess.Popen, bytes | None]] = {}
     blueprint_lock = threading.RLock()
     gate_lock = threading.RLock()
     lead_session_lock = threading.RLock()
@@ -957,6 +981,12 @@ def make_handler(
                 "revision INTEGER NOT NULL, "
                 "blueprint_json TEXT NOT NULL, "
                 "updated_at INTEGER NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS workbench_host_modes (role TEXT PRIMARY KEY, mode TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS workbench_draft_modes (request_id TEXT PRIMARY KEY, modes_json TEXT NOT NULL)"
             )
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS workbench_gate_states ("
@@ -3288,7 +3318,10 @@ def make_handler(
                 base = dict(data) if isinstance(data, Mapping) else {"schema": "teamup.model_probe.v1", "probedAt": "", "roles": {}}
             else:
                 try:
-                    base = model_probe.probe_host_models(cc_switch_dir=cc_switch_dir, zcode_profile_dir=zprof)
+                    base = model_probe.probe_host_models(
+                        cc_switch_dir=cc_switch_dir, zcode_profile_dir=zprof,
+                        public_dir=Path(shared_config_dir) if shared_config_dir else None,
+                    )
                 except (OSError, ValueError, sqlite3.Error):
                     base = {"schema": "teamup.model_probe.v1", "probedAt": "", "roles": {}}
             saved = self._load_saved_role_models()
@@ -3335,6 +3368,51 @@ def make_handler(
             return quota_pool.read_quota_pools(
                 cc_switch_dir=cc_switch_dir, zcode_profile_dir=zprof, force_refresh=force_refresh,
             )
+
+        def _execution_modes_for_draft(self, conn, draft):
+            plan = draft["plan"]
+            lead = draft.get("leadRole", "codex")
+            paths = draft.get("exclusivePaths") or {}
+            workers = set(plan) & EXECUTION_MODE_ROLES
+            if lead != "codex" or (len(plan) != 1 and "codex" not in paths):
+                workers.discard(lead)
+            if "codex" in workers and lead != "codex" and "codex" not in paths:
+                workers.discard("codex")
+            if draft.get("blueprintId"):
+                workers &= set(paths) | ({"codex"} if len(plan) == 1 else set())
+            saved = dict(conn.execute("SELECT role, mode FROM workbench_host_modes"))
+            return {role: saved.get(role, "cli") for role in sorted(workers)}
+
+        def _host_modes_body(self):
+            with db_lock, closing(self._open_db()) as conn:
+                saved = dict(conn.execute("SELECT role, mode FROM workbench_host_modes"))
+            snap, online, _ = self._snapshot()
+            sessions = {
+                row.get("id"): row for row in (snap.get("bindingSessions") or ()) if isinstance(row, dict)
+            } if online and isinstance(snap, dict) else {}
+            result = {}
+            for role in sorted(EXECUTION_MODE_ROLES):
+                live = sessions.get(role) or {}
+                mode = saved.get(role, "cli")
+                cli = live.get("cliReady") is True
+                desktop = live.get("desktopReady") is True
+                result[role] = {"mode": mode, "cliReady": cli, "desktopReady": desktop,
+                                "desktopReason": "" if desktop else "桌面端未连接，请完成换绑或切回 CLI"}
+            return {"ok": True, "roles": result}
+
+        def _host_modes_post(self):
+            data = self._read_json_post()
+            if data is None:
+                return
+            role, mode = data.get("role"), data.get("mode")
+            if set(data) != {"role", "mode"} or not isinstance(role, str) or role not in EXECUTION_MODE_ROLES or mode not in ("cli", "desktop"):
+                self._draft_error(400, "bad_execution_mode")
+                return
+            with db_lock, closing(self._open_db()) as conn:
+                conn.execute("INSERT INTO workbench_host_modes(role, mode) VALUES (?, ?) "
+                             "ON CONFLICT(role) DO UPDATE SET mode = excluded.mode", (role, mode))
+                conn.commit()
+            self._draft_json(200, self._host_modes_body())
 
         def _load_blueprint_record(self, blueprint_id: str) -> dict[str, Any] | None:
             with db_lock, closing(self._open_db()) as conn:
@@ -3452,6 +3530,9 @@ def make_handler(
                     allow_zcode=allow_zcode,
                 )
                 saved_models = self._load_saved_role_models()
+                if production_blueprints:
+                    with db_lock, closing(self._open_db()) as conn:
+                        bp["executionModes"] = self._execution_modes_for_draft(conn, bp)
                 roles_cat = models_snap.get("roles") if isinstance(models_snap, Mapping) else {}
                 bp_lead = bp.get("leadRole")
                 is_strict = isinstance(snap_val, Mapping) and snap_val.get("approvalPolicy") == "strict"
@@ -3464,7 +3545,8 @@ def make_handler(
                     for rk, (mid, effort) in saved_models.items():
                         if mid not in (registered.get(rk) or ()):
                             continue
-                        if rk == bp_lead or rk not in (bp.get("exclusivePaths") or {}):
+                        if (rk == bp_lead or rk not in (bp.get("exclusivePaths") or {})
+                                or (production_blueprints and bp["executionModes"].get(rk) != "cli")):
                             continue
                         if not model_probe.ROLE_CLI_FLAGS.get(rk):
                             continue
@@ -3488,7 +3570,7 @@ def make_handler(
                             bp.setdefault("effortOverrides", {})[rk] = effort
                         bp.setdefault("modelOverrides", {})[rk] = clean_mid
                         seeded = True
-                if seeded:
+                if seeded or production_blueprints:
                     bp["blueprintDigest"] = lead_router.compute_blueprint_digest(bp)
             except ValueError as exc:
                 self._draft_error(400, str(exc) or "bad_blueprint_request")
@@ -3584,6 +3666,14 @@ def make_handler(
                     return
 
                 now_ts = int(time.time())
+                if production_blueprints:
+                    with db_lock, closing(self._open_db()) as conn:
+                        updated["executionModes"] = self._execution_modes_for_draft(conn, updated)
+                    modes = updated["executionModes"]
+                    for field in ("modelOverrides", "effortOverrides"):
+                        if field in updated:
+                            updated[field] = {role: value for role, value in updated[field].items() if modes.get(role) == "cli"}
+                    updated["blueprintDigest"] = lead_router.compute_blueprint_digest(updated)
                 bp_wire = json.dumps(updated, ensure_ascii=False)
                 with db_lock, closing(self._open_db()) as conn:
                     cur = conn.execute(
@@ -5039,13 +5129,17 @@ def make_handler(
             data = self._read_json_post()
             if data is None:
                 return
-            if set(data) not in ({"role"}, {"role", "poolId"}):
+            if set(data) not in ({"role"}, {"role", "poolId"}, {"role", "poolId", "region"}):
                 self._draft_error(400, "bad_credential_dialog_request")
                 return
             role = str(data.get("role") or "").strip().lower()
             if role not in REAUTH_ROLES:
                 self._draft_error(400, "unsupported_credential_role")
                 return
+            if "region" in data and (role != "kimicode" or data["region"] not in ("mainland-cn", "global")):
+                self._draft_error(400, "bad_credential_dialog_request")
+                return
+            region = None
             if "poolId" in data or role != "zcode":
                 pid = data.get("poolId")
                 if not isinstance(pid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", pid):
@@ -5058,6 +5152,7 @@ def make_handler(
                 if not isinstance(pool, dict) or pool.get("reauthRole") != role:
                     self._draft_error(409, "credential_dialog_unavailable")
                     return
+                region = data.get("region", pool.get("reauthRegion"))
             pub_dir = Path(shared_config_dir) if shared_config_dir else None
             if callable(credential_dialog_launcher):
                 try:
@@ -5074,24 +5169,63 @@ def make_handler(
                     return
                 self._draft_json(202, {"ok": True, "launched": True, "role": role})
                 return
-            if role != "zcode":
-                try:
-                    with login_lock:
-                        pending = login_children.get(role)
-                        if pending is not None and pending.poll() is None:
-                            self._draft_json(202, {"ok": True, "launched": False, "alreadyOpen": True, "role": role})
+            try:
+                with login_lock:
+                    previous = login_children.get(role)
+                    if previous is not None and previous[1].poll() is None:
+                        self._draft_json(202, {"ok": True, "launched": False, "alreadyOpen": True,
+                                               "role": role, "state": "active", "loginReceipt": previous[0]})
+                        return
+                    if role == "zcode":
+                        _, status = _credential_profile_and_status(pub_dir)
+                        baseline = status.read_bytes() if status.is_file() else None
+                        opened = _launch_host_credential_dialog(role, pub_dir)
+                        if not opened.get("ok"):
+                            self._draft_error(409, str(opened.get("code") or "credential_dialog_unavailable"))
                             return
-                        login_children[role] = _start_official_login(role, pub_dir)
-                except (*_LOCAL_PROBE_ERRORS, KeyError):
-                    self._draft_error(409, "credential_dialog_unavailable")
+                        child = opened["process"]
+                    else:
+                        baseline = None
+                        child = _start_official_login(role, pub_dir, region)
+                    if role in MANUAL_LOGIN_ROLES:
+                        self._draft_json(202, {"ok": True, "launched": True, "role": role, "state": "manual"})
+                        return
+                    receipt = "login-" + secrets.token_hex(12)
+                    login_children[role] = (receipt, child, baseline)
+            except (*_LOCAL_PROBE_ERRORS, KeyError, ImportError):
+                self._draft_error(409, "credential_dialog_unavailable")
+                return
+            self._draft_json(202, {"ok": True, "launched": True, "role": role, "state": "active", "loginReceipt": receipt})
+
+        def _ops_credential_dialog_get(self, query: str) -> None:
+            if not self._draft_origin(browser_read=True):
+                self._draft_error(403, "origin_denied")
+                return
+            try:
+                fields = self._parse_query(query, max_fields=1)
+                receipt = fields.get("receipt", "")
+                if set(fields) != {"receipt"} or not re.fullmatch(r"login-[a-f0-9]{24}", receipt):
+                    raise ValueError("invalid login receipt")
+            except ValueError:
+                self._draft_error(400, "bad_credential_dialog_request")
+                return
+            with login_lock:
+                match = next(((role, info) for role, info in login_children.items() if info[0] == receipt), None)
+                if match is None:
+                    self._draft_error(404, "login_receipt_not_found")
                     return
-                self._draft_json(202, {"ok": True, "launched": True, "role": role})
-                return
-            launched = _launch_host_credential_dialog(role, pub_dir)
-            if not launched.get("ok"):
-                self._draft_json(409, {"ok": False, "code": str(launched.get("code") or "credential_dialog_unavailable")})
-                return
-            self._draft_json(202, {"ok": True, "launched": True, "role": role})
+                role, (_, child, baseline) = match
+                code = child.poll()
+            state = "active" if code is None else "completed" if code == 0 else "failed"
+            if state == "completed" and role == "zcode":
+                profile, status = _credential_profile_and_status(shared_config_dir)
+                try:
+                    current = status.read_bytes()
+                    if current == baseline or not profile or model_probe.read_verified_zcode_selection(profile) is None:
+                        state = "failed"
+                except (ValueError, OSError):
+                    state = "failed"
+            self._draft_json(200, {"ok": True, "state": state})
 
         def do_POST(self) -> None:  # noqa: N802
             if not shared or draft_call is None:
@@ -5152,6 +5286,9 @@ def make_handler(
             if path == OPS_CREDENTIAL_DIALOG_PATH:
                 self._ops_credential_dialog_post()
                 return
+            if path == HOST_MODES_PATH:
+                self._host_modes_post()
+                return
             if path == REVIEWS_RUN_PATH:
                 self._reviews_run_post()
                 return
@@ -5209,6 +5346,25 @@ def make_handler(
                                 conn, request_id=req_id.lower(), discussion_id=disc_hdr if known else "",
                                 state="submitting",
                             )
+                            if production_blueprints:
+                                frozen = conn.execute(
+                                    "SELECT modes_json FROM workbench_draft_modes WHERE request_id=?", (req_id.lower(),)
+                                ).fetchone()
+                                if frozen is not None:
+                                    modes = json.loads(frozen[0])
+                                elif draft.get("blueprintId"):
+                                    row = conn.execute(
+                                        "SELECT blueprint_json FROM workbench_blueprints WHERE blueprint_id=? AND revision=?",
+                                        (draft["blueprintId"], draft.get("revision")),
+                                    ).fetchone()
+                                    bp = json.loads(row[0]) if row else {}
+                                    modes = bp.get("executionModes") if bp.get("blueprintDigest") == draft.get("blueprintDigest") else None
+                                else:
+                                    modes = self._execution_modes_for_draft(conn, draft)
+                                if modes is not None:
+                                    draft["executionModes"] = modes
+                                    conn.execute("INSERT OR IGNORE INTO workbench_draft_modes VALUES (?, ?)",
+                                                 (req_id.lower(), json.dumps(modes, sort_keys=True)))
                             conn.commit()
                     return draft_call(op, **draft)
 
@@ -5424,6 +5580,15 @@ def make_handler(
                 return
             if path == OPS_STATUS_PATH and shared and draft_call is not None:
                 self._ops_status_get()
+                return
+            if path == OPS_CREDENTIAL_DIALOG_PATH and shared and draft_call is not None:
+                self._ops_credential_dialog_get(query)
+                return
+            if path == HOST_MODES_PATH and shared and draft_call is not None:
+                if self._draft_origin(browser_read=True):
+                    self._draft_json(200, self._host_modes_body())
+                else:
+                    self._draft_error(403, "origin_denied")
                 return
             if path == OPS_REWIRE_STATUS_PATH and shared and draft_call is not None:
                 self._ops_rewire_status_get()
