@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -94,6 +96,34 @@ class KimiRenewalTest(unittest.TestCase):
         self.assertFalse(self.profile.credential.exists())
         self.assertTrue(self.run_login("switch", launch_with(self.updated)))
         self.assertEqual(self.profile.credential.read_bytes(), self.updated)
+
+    def test_managed_login_keeps_the_temporary_profile_separate_from_working_directory(self):
+        from window import kimi_board as board
+
+        argv = [str(self.home / "kimi.exe"), "login", "--region", "mainland-cn"]
+        seen = []
+
+        def process(command, cwd, *, env, **kwargs):
+            self.assertEqual(cwd, self.home)
+            if command != argv:
+                return HeadlessProcessResult("exited", 0, b"", b"")
+            stage = Path(env["KIMI_CODE_HOME"])
+            self.assertNotEqual(cwd, stage)
+            self.assertEqual(env["PATH"], "")
+            staged_token = stage / "credentials" / "kimi-code.json"
+            staged_token.write_bytes(self.updated)
+            seen.append(stage)
+            return HeadlessProcessResult("exited", 0, b"", b"")
+
+        with (patch.object(Path, "home", return_value=self.home),
+              patch.object(board, "_official_login_command", return_value=nullcontext((argv, {"Path": "fixture"}))),
+              patch("trisession.headless_job.run_headless_process", side_effect=process)):
+            self.assertTrue(board._run_managed_kimi_login(
+                self.home, "mainland-cn", "renew", board._LoginCapture(), lambda: False,
+            ))
+        self.assertEqual(self.profile.credential.read_bytes(), self.updated)
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(seen[0].exists())
 
     def test_output_observation_drains_both_streams_with_bounded_job(self):
         stdout, stderr = bytearray(), bytearray()

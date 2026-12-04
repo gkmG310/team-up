@@ -454,11 +454,12 @@ def _run_managed_kimi_login(public_dir, region, mode, capture, cancelled):
                     except OSError:
                         pass  # The same verified URL remains available in the workbench.
 
-        def launch(stage, selected_region, timeout):
-            # The standalone CLI finds powershell.exe through PATH for its browser opener.
-            # Open only a validated official device URL after an explicit switch confirmation.
+        def launch(stage, _selected_region, timeout):
+            # Keep the disposable credential directory out of the child's current directory
+            # so immediate cleanup after Job cancellation does not contend with that handle.
+            # Only the validated challenge observer may open the official browser link.
             return run_headless_process(
-                argv, stage, env={**{k: v for k, v in env.items() if k.upper() != "PATH"},
+                argv, Path.home(), env={**{k: v for k, v in env.items() if k.upper() != "PATH"},
                                   "PATH": "", "KIMI_CODE_HOME": str(stage)}, timeout=timeout,
                 output_limit=64 * 1024, on_output=observe,
                 cancelled=lambda: cancelled() or (mode == "renew" and capture.saw_challenge()),
