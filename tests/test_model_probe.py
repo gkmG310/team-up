@@ -122,7 +122,8 @@ class ModelProbeTest(unittest.TestCase):
             self.assertEqual(kimi_map["kimi-k2-thinking"], "深度思考版")
 
             self.assertEqual(roles["opencode"]["defaultModel"], "opencode-go/deepseek-v4.1-flash")
-            self.assertEqual(roles["opencode"]["defaultDisplayName"], "轻快版")
+            self.assertEqual(roles["opencode"]["defaultDisplayName"], "DeepSeek V4.1 Flash")
+            self.assertEqual(model_probe.display_name_for_model("deepseek-v4.1-flash"), "DeepSeek V4.1 Flash")
             self.assertEqual(roles["opencode"]["cliFlag"], "-m")
             oc_map = {m["id"]: m["displayName"] for m in roles["opencode"]["availableModels"]}
             self.assertEqual(oc_map["opencode-go/glm-4.7"], "均衡版")

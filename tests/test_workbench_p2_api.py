@@ -4256,9 +4256,9 @@ class FakeNode {
   }
   prepend(...items) { for (const x of items.reverse()) if (x && typeof x === 'object') this.children.unshift(x); }
   replaceChildren(...items) { this.children = []; this.append(...items); }
-  setAttribute() {}
-  getAttribute() { return null; }
-  removeAttribute() {}
+  setAttribute(name, value) { (this.attributes ||= new Map()).set(name, String(value)); }
+  getAttribute(name) { return this.attributes?.get(name) ?? null; }
+  removeAttribute(name) { this.attributes?.delete(name); }
   focus() {}
   blur() {}
   remove() { this.removed = true; }
@@ -4266,7 +4266,10 @@ class FakeNode {
   getBoundingClientRect() { return { left: 10, top: 10, right: 120, bottom: 40, width: 110, height: 30 }; }
   click() { for (const fn of (this.listeners.click || [])) fn({ target: this, preventDefault() {}, stopPropagation() {} }); }
   dispatchEvent(type, ev = {}) { for (const fn of (this.listeners[type] || [])) fn({ target: this, preventDefault() {}, stopPropagation() {}, ...ev }); }
-  querySelectorAll() { return []; }
+  querySelectorAll(selector) {
+    if (selector === 'details[data-quota-provider]') return findAll(this, n => n.tagName === 'DETAILS' && n.dataset.quotaProvider);
+    return [];
+  }
   querySelector() { return null; }
 }
 
@@ -4514,8 +4517,22 @@ function findAll(el, pred, acc = []) {
   const backups = findAll(grid, n => n.tagName === 'DETAILS');
   assert.strictEqual(backups.length, 1);
   assert.strictEqual(backups[0].open, false);
-  assert(findAll(backups[0], n => n.textContent === '其余 2 个备用账号 · 最高可用 80%').length);
-  const exact = findAll(backups[0], n => n.textContent === '设为 Codex 当前账号');
+  const [backupSummary] = findAll(backups[0], n => n.tagName === 'SUMMARY');
+  assert.strictEqual(backupSummary.textContent, '其余 2 个备用账号 · 最高可用 80%');
+  assert.strictEqual(backupSummary.getAttribute('aria-expanded'), 'false');
+  backups[0].open = true;
+  backups[0].dispatchEvent('toggle');
+  assert.strictEqual(backupSummary.getAttribute('aria-expanded'), 'true');
+  backups[0].open = false;
+  backups[0].dispatchEvent('toggle');
+  assert.strictEqual(backupSummary.getAttribute('aria-expanded'), 'false');
+  backups[0].open = true;
+  getEl('quota-refresh-btn').click();
+  await new Promise((r) => setTimeout(r, 40));
+  const [refreshedDetails] = findAll(grid, n => n.tagName === 'DETAILS');
+  assert.strictEqual(refreshedDetails.open, true, 'An open disclosure survives a refresh before toggle dispatch');
+  assert.strictEqual(findAll(refreshedDetails, n => n.tagName === 'SUMMARY')[0].getAttribute('aria-expanded'), 'true');
+  const exact = findAll(refreshedDetails, n => n.textContent === '设为 Codex 当前账号');
   assert.strictEqual(exact.length, 1, 'Only explicitly linked and registered provider may switch');
   exact[0].click();
   await new Promise((r) => setTimeout(r, 20));

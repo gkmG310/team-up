@@ -3682,6 +3682,14 @@
   }
 
   function renderQuotaPoolView(poolsData) {
+    const rememberDisclosure = (details) => {
+      const key = details.dataset.quotaProvider;
+      if (details.open) openQuotaProviders.add(key);
+      else openQuotaProviders.delete(key);
+    };
+    for (const details of quotaCardsGrid?.querySelectorAll("details[data-quota-provider]") || []) {
+      rememberDisclosure(details);
+    }
     const poolsList = normalizeQuotaPoolsArray(poolsData.pools);
     const poolsById = new Map(poolsList.map((pool) => [pool.id, pool]));
     const bindings = poolsData.bindings && typeof poolsData.bindings === "object" ? poolsData.bindings : {};
@@ -3872,13 +3880,17 @@
         const best = backups.map(freshPct).filter((pct) => pct !== null);
         const suffix = best.length ? ` · 最高可用 ${Math.max(...best)}%` : "";
         const more = node("details", "", "quota-backups");
+        more.dataset.quotaProvider = key;
         more.open = openQuotaProviders.has(key);
-        more.addEventListener("toggle", () => {
-          if (more.open) openQuotaProviders.add(key);
-          else openQuotaProviders.delete(key);
-        });
         const label = active.length ? `其余 ${backups.length} 个备用账号` : `${backups.length} 个备用账号`;
-        more.append(node("summary", label + suffix), ...backups.map((pool) => renderPool(pool, [])));
+        const summary = node("summary", label + suffix);
+        summary.setAttribute("aria-expanded", String(more.open));
+        more.addEventListener("toggle", () => {
+          if (more.isConnected === false) return;
+          summary.setAttribute("aria-expanded", String(more.open));
+          rememberDisclosure(more);
+        });
+        more.append(summary, ...backups.map((pool) => renderPool(pool, [])));
         section.append(more);
       }
       return section;

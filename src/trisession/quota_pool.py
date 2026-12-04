@@ -53,6 +53,7 @@ _ENDPOINT_CHATGPT_USAGE = "https://chatgpt.com/backend-api/wham/usage"
 _ENDPOINT_KIMI_USAGE = "https://api.kimi.com/coding/v1/usages"
 _ENDPOINT_KIMI_GLOBAL_USAGE = "https://api.kimi.ai/coding/v1/usages"
 _ENDPOINT_OPENCODE_GO_USAGE = "https://opencode.ai/zen/go/v1/usage"
+_QUOTA_USER_AGENT = "teamup/2.0"
 _ENDPOINT_DSH_ACCOUNT = "https://platform.deepseek.com/api/v0/users/get_user_summary"
 _ENDPOINT_DEEPSEEK_BALANCE = "https://api.deepseek.com/user/balance"
 
@@ -249,6 +250,8 @@ def _default_http_fetcher(
         headers=dict(headers or {}),
         method=method.upper(),
     )
+    if not req.has_header("User-agent"):
+        req.add_header("User-Agent", _QUOTA_USER_AGENT)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafeRedirectHandler(), _PinnedHTTPSHandler(infos))
     with closing(opener.open(req, timeout=eff_timeout)) as resp:
         raw = resp.read(_MAX_READ_BYTES + 1)
@@ -646,7 +649,7 @@ def _merge_cockpit_accounts(pools, history, live_ids, history_ids, binding):
         if not live["ok"] or ((sample.get("observedAt") or 0) > (live.get("observedAt") or 0)
                               and live.get("source") != "chatgpt_wham_usage"):
             pools[live_id] = {**sample, "id": live_id}
-            if not live["ok"]:
+            if not live["ok"] and (live["status"] != "no_samples" or sample.get("stale")):
                 pools[live_id]["refreshStatusText"] = live["statusText"]
                 pools[live_id]["refreshStatus"] = live["status"]
         history.pop(history_id, None)
@@ -1091,10 +1094,11 @@ def _append_opencode_pools(
         if key:
             status, label, payload, note = _fetch_json_status(
                 fetcher, _ENDPOINT_OPENCODE_GO_USAGE,
-                headers={"Authorization": f"Bearer {key}", "Accept": "application/json"}, timeout=timeout,
+                headers={"Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": _QUOTA_USER_AGENT},
+                timeout=timeout,
             )
             if note == "http_403":
-                status, label = "subscription_unavailable", "当前 Key 无 OpenCode Go 订阅"
+                status, label = "subscription_unavailable", "当前凭据无法读取 OpenCode Go 额度"
             windows = _parse_opencode_usage(payload) if status == "ok" and payload is not None else []
             if status == "ok" and not windows:
                 status, label = "no_samples", "暂无额度样本"

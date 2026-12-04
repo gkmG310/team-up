@@ -274,7 +274,7 @@ class QuotaPoolTest(unittest.TestCase):
                 self.assertEqual(go["subPools"][0]["reset"], "")
                 self.assertTrue(go["subPools"][1]["reset"])
                 self.assertEqual(calls, [(quota_pool._ENDPOINT_OPENCODE_GO_USAGE, "GET", {
-                    "Authorization": "Bearer " + key, "Accept": "application/json",
+                    "Authorization": "Bearer " + key, "Accept": "application/json", "User-Agent": "teamup/2.0",
                 })])
                 calls.clear()
                 _write_zcode_go(zprofile, other, verified=True)
@@ -642,6 +642,34 @@ class QuotaPoolTest(unittest.TestCase):
             self.assertNotIn("Cookie", req.headers)
             self.assertNotIn("X-dsh-auth-token", req.headers)
             self.assertNotIn("Authorization", req.unredirected_hdrs)
+
+    def test_fetcher_sets_default_user_agent_without_overriding_caller(self) -> None:
+        with (patch.object(quota_pool, "_verify_dns_public", return_value=[]),
+              patch.object(quota_pool.urllib.request, "build_opener") as build):
+            opener = build.return_value
+            opener.open.return_value.read.return_value = b"{}"
+            opener.open.return_value.status = 200
+            opener.open.return_value.headers = {}
+            url = quota_pool._ENDPOINT_OPENCODE_GO_USAGE
+            for headers, expected in (({}, "teamup/2.0"), ({"user-agent": "codex-cli"}, "codex-cli")):
+                quota_pool._default_http_fetcher(url, headers=headers)
+                request = opener.open.call_args.args[0]
+                self.assertEqual(request.get_header("User-agent"), expected)
+                self.assertEqual(sum(name.casefold() == "user-agent" for name in request.headers), 1)
+
+    def test_fresh_cockpit_fallback_suppresses_only_missing_local_samples(self) -> None:
+        for live_status, stale, show_note in (
+            ("no_samples", False, False),
+            ("no_samples", True, True),
+            ("refresh_pending", False, True),
+        ):
+            with self.subTest(live_status=live_status, stale=stale):
+                pools = {"local": {"ok": False, "status": live_status, "statusText": "local-status"}}
+                history = {"known": {"ok": True, "stale": stale, "subPools": [{"pct": 51}]}}
+                quota_pool._merge_cockpit_accounts(pools, history, {"id:1": "local"}, {"id:1": "known"}, "local")
+                self.assertEqual(pools["local"]["subPools"], [{"pct": 51}])
+                self.assertEqual("refreshStatusText" in pools["local"], show_note)
+                self.assertEqual("refreshStatus" in pools["local"], show_note)
 
     def test_status_matrix_auth_rate_timeout_empty_and_ssrf(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

@@ -4837,6 +4837,7 @@ def make_handler(
                     if isinstance(provided.get("cli_health"), dict):
                         cli_health = ops_engine.sanitize_cli_health(provided["cli_health"])
             self_check = ops_engine.host_self_check(host_configs)
+            hosts_label = "七端宿主自检" if self_check["summary"]["total"] == 7 else "宿主自检"
             capabilities = self._runtime_capabilities(snapshot, online=online)
             if from_ops_provider:
                 coord_st = service_states.get("TeamUpCoordinator")
@@ -4854,7 +4855,7 @@ def make_handler(
                     "coordinatorService": {"status": coord_probe, "measured": services_verified, "label": "TeamUpCoordinator 服务", **({"note": coord_st} if coord_st else {})},
                     "signerService": {"status": signer_probe, "measured": services_verified, "label": "TeamUpSigner 服务", **({"note": signer_st} if signer_st else {})},
                     **({"verifierService": {"status": verifier_probe, "measured": bool(verifier_st and verifier_st != "Missing"), "label": "TeamUpVerifier 验证服务", **({"note": verifier_st} if verifier_st else {})}} if verifier_st else {}),
-                    "hosts": {"status": "verified" if self_check["summary"]["all_ready"] else "needs_attention", "measured": hosts_verified, "label": "六端宿主自检"},
+                    "hosts": {"status": "verified" if self_check["summary"]["all_ready"] else "needs_attention", "measured": hosts_verified, "label": hosts_label},
                     "residualWriteLocks": {
                         "status": ("locked" if lock_holders else "clear") if locks_verified else "unverified",
                         "measured": locks_verified,
@@ -4885,7 +4886,7 @@ def make_handler(
                     "hosts": {
                         "status": "unverified",
                         "measured": False,
-                        "label": "六端宿主自检",
+                        "label": hosts_label,
                         "note": "仅展示快照绑定视图，未检查本机宿主文件或进程",
                     },
                     "residualWriteLocks": {
