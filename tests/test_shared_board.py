@@ -114,6 +114,11 @@ class SharedBoardTests(unittest.TestCase):
                     " VALUES ('opencode','private-rebound','2','1',?,'opencode','opencode-desktop','fixture',?)",
                     (utcnow(), json.dumps({"method": "protected-opencode-health-callback"})),
                 )
+                conn.execute(
+                    "INSERT INTO bindings(role,session_id,generation,verified,verified_at,harness,transport,evidence_json)"
+                    " VALUES ('dsh','private-mismatched','2','1',?,'opencode','mcp-claim',?)",
+                    (utcnow(), json.dumps({"method": "tls13-pinned-dsh-health"})),
+                )
                 conn.execute("CREATE TABLE shared_session_rebinds(request_id, state, role, deployment_id, ledger_id,"
                              "installed_session_sha, target_id, generation)")
                 conn.execute("INSERT INTO shared_session_rebinds VALUES ('private-rebind','committed','opencode',"
@@ -131,6 +136,8 @@ class SharedBoardTests(unittest.TestCase):
                 self.assertFalse(ag["cliReady"])
                 opencode = next(row for row in bindings if row["id"] == "opencode")
                 self.assertTrue(opencode["desktopReady"])
+                dsh = next(row for row in bindings if row["id"] == "dsh")
+                self.assertFalse(dsh["desktopReady"])
                 self.assertRegex(ag["sessionRef"], r"^SN-[A-F0-9]{8}$")
                 self.assertNotIn("private-host-session", json.dumps(response))
                 self.assertNotIn("private-rebound", json.dumps(response))

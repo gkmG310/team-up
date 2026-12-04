@@ -141,7 +141,7 @@ def execution_capabilities(service, role, policy, *, binding=None, read_store=No
     }.get(role)
     desktop = bool(checked and native_method and native_method == method and (
         (role == "opencode" and service._opencode_matches(binding, read_store=read_store))
-        or (role == "dsh" and service._uses_mcp_dispatch(binding))
+        or (role == "dsh" and binding.get("harness") == "dsh" and service._uses_mcp_dispatch(binding))
         or (role in MANUAL_ROLES and service._manual_runtime_for(role) is not None)
     ))
     cli = bool(checked and policy != "strict" and role in getattr(service, "_headless_runner_roles", ())
