@@ -149,6 +149,7 @@
   const composerModelQuotaLink = document.getElementById("composer-model-quota-link");
   let activeModelHoverRole = "";
   let applyingDefaultModel = false;
+  let hoverRoleSwitchTimer = null;
   const sseStatusPill = document.getElementById("sse-status-pill");
   const pauseBanner = document.getElementById("v4-pause-banner");
   const connBanner = document.getElementById("v4-conn-banner");
@@ -2376,11 +2377,18 @@
       }
     }
     if (composerModelPopover && !composerModelPopover.hidden) {
-      if (composerModelPopover.contains(document.activeElement)) {
-        for (const el of composerModelRolesEl?.children || []) {
+      const renderedRoles = [...(composerModelRolesEl?.children || [])].map((el) => el.dataset?.role).filter(Boolean);
+      const nextRoleIds = displayRoles.map(([rid]) => rid);
+      const sameRoleList = renderedRoles.length === nextRoleIds.length
+        && renderedRoles.every((rid, idx) => rid === nextRoleIds[idx]);
+      if (sameRoleList) {
+        for (const el of composerModelRolesEl.children) {
           const rid = el.dataset?.role;
           const curSpan = el.querySelector?.(".composer-model-role-cur");
           if (rid && curSpan) curSpan.textContent = shortModelLabel(rid);
+        }
+        if (composerModelFlyoutEl && !composerModelFlyoutEl.contains(document.activeElement)) {
+          renderComposerModelFlyout(activeModelHoverRole || nextRoleIds[0] || "codex");
         }
       } else {
         renderComposerModelPopover();
@@ -2483,10 +2491,25 @@
 
   function renderComposerModelPopover() {
     if (!composerModelRolesEl || !composerModelFlyoutEl) return;
+    if (hoverRoleSwitchTimer) {
+      window.clearTimeout(hoverRoleSwitchTimer);
+      hoverRoleSwitchTimer = null;
+    }
     const displayRoles = activeDisplayRoles();
     if (!activeModelHoverRole || !displayRoles.some(([rid]) => rid === activeModelHoverRole)) {
       activeModelHoverRole = displayRoles[0]?.[0] || "codex";
     }
+    const activateRole = (targetRoleId) => {
+      if (hoverRoleSwitchTimer) {
+        window.clearTimeout(hoverRoleSwitchTimer);
+        hoverRoleSwitchTimer = null;
+      }
+      activeModelHoverRole = targetRoleId;
+      for (const el of composerModelRolesEl.children) {
+        el.classList.toggle("is-active", el.dataset.role === targetRoleId);
+      }
+      renderComposerModelFlyout(targetRoleId);
+    };
     const roleBtns = displayRoles.map(([roleId, roleName], idx) => {
       const btn = node("button", "", "composer-model-role-btn" + (activeModelHoverRole === roleId ? " is-active" : ""));
       btn.type = "button";
@@ -2495,16 +2518,28 @@
       const right = node("span", "", "composer-model-role-right");
       right.append(node("span", shortModelLabel(roleId), "composer-model-role-cur"), svgIcon("icon-chevron-right"));
       btn.append(meta, right);
-      const selectHoverRole = () => {
-        activeModelHoverRole = roleId;
-        for (const el of composerModelRolesEl.children) {
-          el.classList.toggle("is-active", el.dataset.role === roleId);
-        }
-        renderComposerModelFlyout(roleId);
-      };
       btn.dataset.role = roleId;
-      btn.addEventListener("mouseenter", selectHoverRole);
-      btn.addEventListener("click", selectHoverRole);
+      btn.addEventListener("mouseenter", () => {
+        if (hoverRoleSwitchTimer) window.clearTimeout(hoverRoleSwitchTimer);
+        if (activeModelHoverRole === roleId) return;
+        hoverRoleSwitchTimer = window.setTimeout(() => {
+          hoverRoleSwitchTimer = null;
+          activateRole(roleId);
+        }, 75);
+      });
+      btn.addEventListener("mouseleave", () => {
+        if (hoverRoleSwitchTimer) {
+          window.clearTimeout(hoverRoleSwitchTimer);
+          hoverRoleSwitchTimer = null;
+        }
+      });
+      btn.addEventListener("click", () => {
+        if (hoverRoleSwitchTimer) {
+          window.clearTimeout(hoverRoleSwitchTimer);
+          hoverRoleSwitchTimer = null;
+        }
+        activateRole(roleId);
+      });
       btn.addEventListener("keydown", (e) => {
         if (e.key === "ArrowDown") {
           e.preventDefault();
@@ -2518,7 +2553,7 @@
           prev?.click();
         } else if (e.key === "ArrowRight") {
           e.preventDefault();
-          selectHoverRole();
+          activateRole(roleId);
           composerModelFlyoutEl.querySelector("button")?.focus();
         }
       });
@@ -2530,6 +2565,10 @@
 
   function setComposerModelPopoverOpen(open) {
     if (!composerModelPopover || !composerModelBtn) return;
+    if (!open && hoverRoleSwitchTimer) {
+      window.clearTimeout(hoverRoleSwitchTimer);
+      hoverRoleSwitchTimer = null;
+    }
     composerModelPopover.hidden = !open;
     composerModelBtn.setAttribute("aria-expanded", String(open));
     if (open) {
@@ -2961,7 +3000,9 @@
   });
   leadSelect?.addEventListener("change", () => updateComposerModelUi());
   document.addEventListener("click", (e) => {
-    if (composerModelPopover && !composerModelPopover.hidden && composerModelWrap && !composerModelWrap.contains(e.target)) {
+    if (!composerModelPopover || composerModelPopover.hidden || !composerModelWrap) return;
+    const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    if (!composerModelWrap.contains(e.target) && !path.includes(composerModelWrap)) {
       setComposerModelPopoverOpen(false);
     }
   });
@@ -4877,6 +4918,9 @@
       applyFilter();
       updateComposerModelUi();
     }
+    if (activeDisplayRoles([saved, active, quotaMap]).some(([r]) => r === "zcode")) {
+      syncOpsRebindZcodeOption(true);
+    }
 
     updateDiff(snapshot, active);
     renderQuotaDashboard();
@@ -5032,7 +5076,7 @@
     const task = snapshot.task?.id || "";
     const snapLead = getSnapshotLeadRole(snapshot);
     const attempts = new Map(active.map((item) => [item.id, item.assignment?.currentAttemptId || ""]));
-    const participants = roles.filter(([role]) => role !== snapLead && attempts.has(role));
+    const participants = activeDisplayRoles([active]).filter(([role]) => role !== snapLead && attempts.has(role));
     const signature = participants.map(([role]) => role).join(",");
     const selected = diffRole.value;
     const reset = task !== shownTask || signature !== shownRoles || attempts.get(selected) !== shownAttempts.get(selected);
@@ -5342,6 +5386,7 @@
     }
     const hostList = node("div", "", "ops-host-list");
     const hostsMap = card.hosts && typeof card.hosts === "object" ? card.hosts : {};
+    syncOpsRebindZcodeOption(activeDisplayRoles([hostsMap]).some(([r]) => r === "zcode"));
     for (const [roleId, roleName] of activeDisplayRoles([hostsMap])) {
       const info = hostsMap[roleId];
       if (!info) continue;
@@ -5516,6 +5561,26 @@
       return;
     }
     opsAdminFeedback.textContent = `未受理：${res.data?.code || "请核对当前主控绑定与在途任务"}`;
+  }
+
+  function syncOpsRebindZcodeOption(hasZcode) {
+    if (!opsRebindRoleSelect) return;
+    const existing = opsRebindRoleSelect.querySelector('option[value="zcode"]');
+    if (hasZcode) {
+      if (!existing) {
+        const opt = document.createElement("option");
+        opt.value = "zcode";
+        opt.textContent = "Z-Code";
+        opsRebindRoleSelect.append(opt);
+      }
+    } else if (existing) {
+      const wasSelected = String(opsRebindRoleSelect.value || "").trim().toLowerCase() === "zcode";
+      existing.remove();
+      if (wasSelected && opsRebindRoleSelect.options.length) {
+        opsRebindRoleSelect.value = opsRebindRoleSelect.options[0].value;
+      }
+    }
+    syncRebindRoleUi();
   }
 
   function syncRebindRoleUi() {
