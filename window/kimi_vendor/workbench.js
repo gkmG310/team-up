@@ -2901,8 +2901,11 @@
     const levels = canSelectEffort ? [null, ...availableLevels]
       : availableLevels.length ? availableLevels : lockedEffort ? [lockedEffort] : [];
     const selected = canSelectEffort ? (roleEntry.workbenchEffortOverride ? roleEntry.selectedEffort : null) : lockedEffort;
+    const effortDisplay = canSelectEffort && !selected
+      ? (effortText ? `默认 · ${effortText}` : "默认")
+      : effortText;
     const footer = buildEffortSlider(
-      roleId, levels, selected, effortText || "",
+      roleId, levels, selected, effortDisplay || "",
       canSelectEffort ? (choice) => applyRoleDefaultModel(roleId, effortVariants.get(choice) || curId, choice) : null,
       () => {
         if (activeModelHoverRole === roleId && !composerModelPopover?.hidden) {

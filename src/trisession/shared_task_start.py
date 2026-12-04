@@ -120,10 +120,11 @@ def execution_roles(plan, *, include_codex=False, lead_role="codex"):
     return (*workers, "codex") if include_codex and "codex" in participants else workers
 
 
-def execution_capabilities(service, role, policy):
+def execution_capabilities(service, role, policy, *, binding=None, read_store=None):
     from .headless_coordinator import runner_online
 
-    binding = service.binding(role) or {}
+    if binding is None:
+        binding = service.binding(role) or {}
     checked = _binding_fresh(binding)
     until = parse_timestamp(str(binding.get("valid_until") or ""))
     checked = checked and (until is None or until > datetime.now(timezone.utc))
@@ -139,7 +140,7 @@ def execution_capabilities(service, role, policy):
         "antigravity": "protected-original-session-hook",
     }.get(role)
     desktop = bool(checked and native_method and native_method == method and (
-        (role == "opencode" and service._opencode_matches(binding))
+        (role == "opencode" and service._opencode_matches(binding, read_store=read_store))
         or (role == "dsh" and service._uses_mcp_dispatch(binding))
         or (role in MANUAL_ROLES and service._manual_runtime_for(role) is not None)
     ))

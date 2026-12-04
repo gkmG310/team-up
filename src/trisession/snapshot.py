@@ -797,7 +797,7 @@ def build_snapshot(service: Service, task_id: str | None = None) -> dict[str, An
 
 def build_shared_snapshot(service: Service, *, production: bool = False,
                           runner_states=None, awaiting_approval=False, quota=None,
-                          zcode_enrolled: bool = False) -> dict[str, Any]:
+                          zcode_enrolled: bool = False, runtime_service: Service | None = None) -> dict[str, Any]:
     """Project shared-ledger status without copying user-authored display text."""
     snapshot = _build_snapshot_inner(service, verify_files=False)
     snapshot["snapshotAt"] = utcnow()
@@ -808,6 +808,8 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
 
         with service.store.connect() as conn:
             snapshot["approvalPolicy"] = approval_policy(conn)
+        # The read-only ledger view has no in-process runner or adapter registrations.
+        runtime = service if runtime_service is None else runtime_service
         now = datetime.now(timezone.utc)
         sessions = []
         for role in role_names:
@@ -829,7 +831,8 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
                              "sessionRef": _public_ref("SN", identity) if identity else "",
                              "generation": str(binding.get("generation") or ""),
                              "verifiedUntil": expiry.isoformat(timespec="seconds") if expiry else "",
-                             **(execution_capabilities(service, role, snapshot["approvalPolicy"])
+                             **(execution_capabilities(runtime, role, snapshot["approvalPolicy"],
+                                                       binding=binding, read_store=service.store)
                                 if role in EXECUTION_MODE_ROLES else {})})
         snapshot["bindingSessions"] = sessions
     task = snapshot["task"]

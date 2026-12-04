@@ -3843,7 +3843,8 @@ class Service:
                         task_queue = queue_projection(conn, session)
                 snapshot = to_kimi_2_2(build_shared_snapshot(
                     view, production=self._production_mode, runner_states=runner_states,
-                    awaiting_approval=awaiting_approval, quota=quota, zcode_enrolled=self._zcode_registered()))
+                    awaiting_approval=awaiting_approval, quota=quota, zcode_enrolled=self._zcode_registered(),
+                    runtime_service=self))
                 if task_queue is not None:
                     snapshot["taskQueue"] = task_queue
         except (DomainError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
@@ -5830,7 +5831,7 @@ class Service:
                 self._approval_queue is not None and getattr(self, "_opencode_pilot", None) is not None
                 and os.environ.get("TRISESSION_ALLOW_REAL_DELIVERY") == "1")
 
-    def _opencode_matches(self, binding: dict[str, Any]) -> bool:
+    def _opencode_matches(self, binding: dict[str, Any], *, read_store=None) -> bool:
         if not self._opencode_enabled():
             return False
         actual = hashlib.sha256(str(binding.get("session_id") or "").encode()).hexdigest()
@@ -5839,7 +5840,7 @@ class Service:
             from .shared_rebind import effective_session_sha
 
             deployment, _ = self._load_deployment()
-            expected = effective_session_sha(self, deployment or {}, "opencode", binding)
+            expected = effective_session_sha(self, deployment or {}, "opencode", binding, read_store=read_store)
         return (binding.get("harness") == "opencode" and binding.get("host") == "opencode-desktop"
                 and binding.get("host_version") == self._opencode_pilot["host_version"]
                 and actual == expected)

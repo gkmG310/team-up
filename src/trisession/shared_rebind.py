@@ -53,7 +53,7 @@ def committed(conn, deployment, role, binding):
     return row[0] if row else None
 
 
-def effective_session_sha(service, deployment, role, binding):
+def effective_session_sha(service, deployment, role, binding, *, read_store=None):
     pin = _configured_sha(deployment, role)
     session = (binding or {}).get("session_id")
     if not session:
@@ -62,7 +62,7 @@ def effective_session_sha(service, deployment, role, binding):
     if session_sha == pin:
         return pin
     if deployment.get("production_mode") is True:
-        with service.store.connect() as conn:
+        with (service.store if read_store is None else read_store).connect() as conn:
             if committed(conn, deployment, role, binding):
                 return session_sha
     return None
