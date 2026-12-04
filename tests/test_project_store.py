@@ -20,6 +20,21 @@ class ProjectStoreTest(unittest.TestCase):
         self.conn.close()
         self._tmp.cleanup()
 
+    def test_rename_preserves_archive_and_rejects_deleted_or_other_project(self) -> None:
+        pid = project_store.DEFAULT_PROJECT_ID
+        project_store.create_project(self.conn, "Other", "D:/Other", project_id="proj-other")
+        project_store.set_task_archived(self.conn, "task-fixture", True, project_id=pid, title="Old")
+        self.assertEqual(project_store.rename_workbench_task(self.conn, "task-fixture", pid, "  New  ")["display_title"], "New")
+        with self.assertRaisesRegex(ValueError, "project_id_mismatch"):
+            project_store.rename_workbench_task(self.conn, "task-fixture", "proj-other", "Wrong")
+        unarchived = project_store.set_task_archived(self.conn, "task-fixture", False, project_id=pid, title="Old")
+        self.assertEqual((unarchived["title"], unarchived["display_title"]), ("Old", "New"))
+        moved = project_store.move_task_to_project(self.conn, "task-fixture", "proj-other", title="Old")
+        self.assertEqual((moved["title"], moved["display_title"]), ("Old", "New"))
+        project_store.delete_workbench_task(self.conn, "task-fixture", project_id="proj-other")
+        with self.assertRaisesRegex(ValueError, "task_deleted"):
+            project_store.rename_workbench_task(self.conn, "task-fixture", "proj-other", "No")
+
     def test_default_project_seeded_and_read_queries_do_not_commit(self) -> None:
         default = project_store.get_project(self.conn, project_store.DEFAULT_PROJECT_ID)
         self.assertIsNotNone(default)

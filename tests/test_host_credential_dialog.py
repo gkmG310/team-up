@@ -363,6 +363,24 @@ class HostCredentialDialogUnitTests(unittest.TestCase):
 
 
 class WorkbenchCredentialApiTests(TeamUp20WorkbenchApiTests):
+    def test_quota_login_accepts_only_same_origin_eligible_pool_and_role(self):
+        launched = []
+        server, origin, _, _ = self._start_server(
+            quota_pools_provider=lambda **_: {"pools": {"kimi-allowed": {"reauthRole": "kimicode"}}},
+            credential_dialog_launcher=lambda role, pub_dir: launched.append(role) or {"ok": True},
+        )
+        port = server.server_port
+        path = "/api/ops/credential-dialog"
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+        body = {"role": "kimicode", "poolId": "kimi-allowed"}
+        self.assertEqual(self._req(port, "POST", path, body=body, headers={**headers, "Origin": "https://unknown.test"})[0], 403)
+        self.assertEqual(self._req(port, "POST", path, body={**body, "role": "codex"}, headers=headers)[0], 409)
+        self.assertEqual(self._req(port, "POST", path, body={**body, "poolId": "kimi-no-login"}, headers=headers)[0], 409)
+        self.assertEqual(self._req(port, "POST", path, body={**body, "argv": ["--other"]}, headers=headers)[0], 400)
+        self.assertEqual(launched, [])
+        self.assertEqual(self._req(port, "POST", path, body=body, headers=headers)[0], 202)
+        self.assertEqual(launched, ["kimicode"])
+
     def test_ops_status_exposes_sanitized_credentials_and_launches_dialog(self):
         launched = []
         server, origin, _, _ = self._start_server(

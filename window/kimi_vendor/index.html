@@ -159,6 +159,7 @@
                 </button>
                 <span class="pane-project-tag" id="chat-project-tag"></span>
                 <h2 id="chat-task-title">新任务</h2>
+                <button class="button button-ghost" id="chat-rename-btn" type="button" aria-label="重命名任务" hidden>重命名</button>
               </div>
               <div class="pane-header-actions">
                 <span class="sse-status-pill" id="sse-status-pill" role="status" hidden></span>
@@ -485,6 +486,17 @@
             <div id="approvals-history-list" class="approval-history-list"></div>
           </aside>
 
+          <dialog id="task-rename-dialog" class="task-rename-dialog" aria-labelledby="task-rename-label">
+            <form id="task-rename-form">
+              <label id="task-rename-label" for="task-rename-input">重命名任务</label>
+              <input id="task-rename-input" type="text" maxlength="240" required autofocus>
+              <p id="task-rename-status" role="status" hidden></p>
+              <div class="approval-modal-actions">
+                <button class="button button-ghost" id="task-rename-cancel" type="button">取消</button>
+                <button class="button workbench-primary" id="task-rename-save" type="submit">保存</button>
+              </div>
+            </form>
+          </dialog>
           <div class="approval-modal-backdrop project-modal-backdrop" id="project-modal" role="dialog" aria-modal="true" aria-labelledby="project-modal-title" hidden>
             <div class="approval-modal-card project-modal-card">
               <div class="approval-modal-head">

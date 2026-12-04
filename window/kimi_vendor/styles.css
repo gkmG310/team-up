@@ -433,10 +433,25 @@ main { padding: 16px 0 32px; }
 }
 .pane-title-group { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .pane-project-tag {
-  font-size: 11px; color: var(--ink-tertiary); white-space: nowrap; flex: none;
+  font-size: 11px; color: var(--ink-tertiary); white-space: nowrap; flex: 0 1 auto;
+  max-width: min(140px, 20vw); min-width: 0; overflow: hidden; text-overflow: ellipsis;
 }
 .pane-project-tag:not(:empty)::after { content: "/"; margin-left: 8px; color: var(--line-strong); }
-.pane-title-group h2 { font-size: 13px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pane-title-group h2 { min-width: 0; font-size: 13px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#chat-rename-btn { flex: none; min-height: 32px; white-space: nowrap; }
+.task-rename-dialog {
+  width: min(384px, calc(100vw - 32px)); padding: 16px;
+  border: 1px solid var(--line-strong); border-radius: 12px;
+  color: var(--ink); background: var(--surface);
+}
+.task-rename-dialog::backdrop { background: rgb(15 23 42 / 35%); }
+.task-rename-dialog form { display: grid; gap: 12px; }
+.task-rename-dialog label { font-size: 14px; font-weight: 600; }
+.task-rename-dialog input {
+  min-width: 0; min-height: 36px; padding: 4px 8px; border: 1px solid var(--line-strong);
+  border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit;
+}
+#task-rename-status { margin: 0; color: var(--ink-secondary); font-size: 12px; }
 
 /* Hairline Draggable Splitter */
 .todos-splitter { position: relative; width: 5px; cursor: col-resize; background: transparent; }
@@ -1565,7 +1580,7 @@ button.quota-model-button:hover { border-color: var(--accent); }
 }
 .composer-model-popover {
   position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 60;
-  display: flex; align-items: stretch; width: 494px; max-width: calc(100vw - 32px);
+  display: flex; align-items: stretch; width: 520px; max-width: calc(100vw - 32px);
   height: min(352px, 52dvh); max-height: var(--model-popover-room, 100dvh);
   background: var(--surface); border: 1px solid var(--line-strong); border-radius: 12px;
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14); overflow: hidden;
@@ -1576,7 +1591,7 @@ button.quota-model-button:hover { border-color: var(--accent); }
   .composer-model-popover { height: min(300px, 40dvh); }
 }
 .composer-model-pane.is-roles {
-  width: 224px; height: 100%; display: flex; flex-direction: column; overflow: hidden;
+  width: 244px; flex: 0 0 244px; height: 100%; display: flex; flex-direction: column; overflow: hidden;
   border-right: 1px solid var(--line); background: var(--surface);
 }
 .composer-model-pane.is-flyout {
@@ -1599,13 +1614,14 @@ button.quota-model-button:hover { border-color: var(--accent); }
 .composer-model-role-btn:hover,
 .composer-model-role-btn.is-active { background: var(--accent-soft); }
 .composer-model-role-meta {
-  display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto;
+  display: flex; align-items: center; gap: 6px; min-width: 0; flex: 0 0 auto; overflow: hidden;
 }
+.composer-model-role-meta strong { white-space: nowrap; }
 .composer-model-role-right {
-  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  display: inline-flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; justify-content: flex-end;
 }
 .composer-model-role-cur {
-  font-size: 11px; color: var(--ink-secondary); max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11px; color: var(--ink-secondary); min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .composer-model-role-btn .icon { width: 13px; height: 13px; color: var(--ink-tertiary); flex: none; }
 .composer-model-foot { flex: none; margin-top: auto; border-top: 1px solid var(--line); padding: 4px 6px; }
@@ -1649,8 +1665,8 @@ button.quota-model-button:hover { border-color: var(--accent); }
 .composer-model-opt .icon { width: 13px; height: 13px; flex: none; color: var(--accent); }
 
 @media (max-width: 720px) {
-  .composer-model-popover { width: min(494px, calc(100vw - 24px)); }
-  .composer-model-pane.is-roles { width: min(36%, 160px); flex: none; }
+  .composer-model-popover { width: min(520px, calc(100vw - 24px)); }
+  .composer-model-pane.is-roles { width: clamp(122px, 39%, 164px); flex: none; }
   .composer-model-role-right { display: none; }
   .composer-model-role-meta strong { overflow-wrap: anywhere; }
   .composer-model-pane.is-flyout { padding: 4px; }

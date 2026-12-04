@@ -475,6 +475,52 @@ class QuotaPoolTest(unittest.TestCase):
             self.assertEqual(credentials.read_bytes(), changed)
             _assert_no_secrets(self, snap, [key, refresh])
 
+    def test_kimi_native_official_backup_does_not_follow_go_model_selection(self) -> None:
+        from trisession import model_probe
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cc = home / ".cc-switch"
+            cc.mkdir()
+            managed = "managed:kimi-code"
+            native_path = home / ".kimi-code/credentials/kimi-code.json"
+            native_key, old_key = "fixture-native-kimi-access", "fixture-expired-kimi-access"
+            cached = {"accounts": {managed: {"token": old_key, "expires_at": 1}}}
+            _write_json(cc / "kimi_accounts.json", cached)
+            native = {"access_token": native_key, "refresh_token": "fixture-no-rotation", "expires_at": time.time() + 900}
+            _write_json(native_path, native)
+            original = native_path.read_bytes()
+            observed = []
+
+            def fetch(url, **options):
+                observed.append((url, options["method"], options["headers"].get("Authorization")))
+                if url == quota_pool._ENDPOINT_OPENCODE_GO_USAGE:
+                    return 200, {}, {"weekly": {"usage": 1, "limit": 10}}
+                return 200, {}, {"usage": {"limit": 100, "remaining": 96}}
+
+            with (patch.object(Path, "home", return_value=home),
+                  patch.object(quota_pool, "_is_default_cc_switch_dir", return_value=True),
+                  patch.object(quota_pool, "_kimi_config", return_value=("https://opencode.ai/zen/go/v1", "fixture-go-key")),
+                  patch.object(model_probe, "_probe_kimicode", return_value={"quotaService": "opencode_go"})):
+                data = quota_pool.read_quota_pools(cc, http_fetcher=fetch, force_refresh=True)
+                pool = next(p for p in data["pools"].values() if p["provider"] == "kimi_official")
+                self.assertEqual(pool["status"], "ok")
+                self.assertNotIn("reauthRole", pool)
+                self.assertEqual(data["pools"][data["bindings"]["kimicode"]]["provider"], "opencode_go")
+                self.assertIn((quota_pool._ENDPOINT_KIMI_USAGE, "GET", f"Bearer {native_key}"), observed)
+                self.assertFalse(any(old_key in str(item) for item in observed))
+                self.assertEqual(native_path.read_bytes(), original)
+                _assert_no_secrets(self, data, [native_key, old_key, native["refresh_token"]])
+
+                _write_json(native_path, {**native, "expires_at": 1})
+                data = quota_pool.read_quota_pools(cc, http_fetcher=fetch, force_refresh=True)
+                pool = next(p for p in data["pools"].values() if p["provider"] == "kimi_official")
+                self.assertEqual((pool["status"], pool["reauthRole"]), ("refresh_pending", "kimicode"))
+                _write_json(cc / "kimi_accounts.json", {**cached, "dismissed": [managed]})
+                observed.clear()
+                quota_pool.read_quota_pools(cc, http_fetcher=fetch, force_refresh=True)
+                self.assertFalse(any(native_key in str(item) for item in observed))
+
     def test_dsh_uses_only_the_active_service_and_exact_issuer(self) -> None:
         key, official = "fixture-deepseek-api-key", "fixture-deepseek-platform-token"
         credentials = (

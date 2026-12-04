@@ -652,6 +652,8 @@ def _merge_cockpit_accounts(pools, history, live_ids, history_ids, binding):
             if not live["ok"] and (live["status"] != "no_samples" or sample.get("stale")):
                 pools[live_id]["refreshStatusText"] = live["statusText"]
                 pools[live_id]["refreshStatus"] = live["status"]
+                if live.get("reauthRole"):
+                    pools[live_id]["reauthRole"] = live["reauthRole"]
         history.pop(history_id, None)
         if binding == history_id:
             binding = live_id
@@ -1052,6 +1054,8 @@ def _append_codex_pools(
             "stale": status in ("network_error", "rate_limited"), "source": "chatgpt_wham_usage",
             "errorNote": note, **cost,
         }
+        if native and key == default and status in ("auth_expired", "refresh_pending"):
+            pools[pid]["reauthRole"] = "codex"
         if key == default:
             binding = pid
 
@@ -1277,11 +1281,17 @@ def _collect_all_pools(
     kimi_accounts = dict(_mapping(_mapping(kimi_data).get("accounts")))
     kimi_service = native.get("kimicode", {}).get("quotaService", "kimi_official")
     managed = "managed:kimi-code"
-    if home is not None and kimi_service == "kimi_official":
+    if home is not None:
         native_kimi = _safe_read_json(home / ".kimi-code" / "credentials" / "kimi-code.json")
         dismissed = _mapping(kimi_data).get("dismissed")
-        if native_kimi is not None and not (isinstance(dismissed, (Mapping, list)) and managed in dismissed):
-            kimi_accounts[managed] = {**_mapping(kimi_accounts.get(managed)), **native_kimi}
+        if (native_kimi and ("access_token" in native_kimi or "refresh_token" in native_kimi)
+                and not (isinstance(dismissed, (Mapping, list)) and managed in dismissed)):
+            cached = _mapping(kimi_accounts.get(managed))
+            current_access = _literal_token(native_kimi.get("access_token"))
+            cached_access = _literal_token(cached.get("access_token") or cached.get("token"))
+            identity = ({k: cached[k] for k in ("email", "nickname", "user_id", "base_url", "baseUrl") if k in cached}
+                        if current_access and current_access == cached_access else {})
+            kimi_accounts[managed] = {**identity, **native_kimi}
     if kimi_accounts:
         _collect_secret_strings(kimi_data, known_secrets)
         for aid, acct in kimi_accounts.items():
@@ -1454,6 +1464,18 @@ def _collect_all_pools(
                 pool[key] += local_usage[role][key]
             if sum(value == pid for value in bindings.values()) == 1:
                 pool["cacheHitRatio"] = local_usage[role]["cacheHitRatio"]
+
+    if home is not None:
+        login_pools = {
+            "kimicode": f"kimi-official-{_short_id(managed)}",
+            "antigravity": bindings["antigravity"],
+            "zcode": bindings.get("zcode"),
+        }
+        for role, pool_id in login_pools.items():
+            pool = pools.get(pool_id)
+            if pool and any(pool.get(field) in ("auth_expired", "refresh_pending")
+                            for field in ("status", "refreshStatus")):
+                pool["reauthRole"] = role
 
     raw_result = {
         "schema": "teamup.quota_pools.v1",

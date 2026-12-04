@@ -31,6 +31,29 @@ def _git(repo: Path, *args: str) -> str:
 
 
 class WorkbenchP2ApiTests(unittest.TestCase):
+    def test_rename_persists_display_title_without_changing_snapshot_or_scope(self):
+        server, origin, call, _ = self._start_server()
+        port = server.server_port
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+        self.assertEqual(self._req(port, "POST", "/api/projects", body={
+            "project_id": "proj-other", "name": "Other", "workspace_path": "D:/Other",
+        }, headers=headers)[0], 201)
+        route = "/api/tasks/live%3ATASK-AABB1234/manage"
+        body = {"action": "rename", "projectId": "proj-default", "title": "独立工作台标题"}
+        self.assertEqual(self._req(port, "POST", route, body={**body, "projectId": "proj-other"}, headers=headers)[0], 409)
+        self.assertEqual(self._req(port, "POST", "/api/tasks/TASK-UNKNOWN/manage", body=body, headers=headers)[0], 404)
+        self.assertEqual(self._req(port, "POST", route, body={**body, "title": " "}, headers=headers)[0], 400)
+        self.assertEqual(self._req(port, "POST", route, body={**body, "title": "测" * 121}, headers=headers)[0], 400)
+        status, raw, _ = self._req(port, "POST", route, body=body, headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["state"]["display_title"], body["title"])
+        _, raw, _ = self._req(port, "GET", "/api/projects", headers=headers)
+        self.assertEqual(json.loads(raw)["taskStates"]["TASK-AABB1234"]["display_title"], body["title"])
+        _, raw, _ = self._req(port, "GET", "/snapshot.js", headers=headers)
+        self.assertNotIn(body["title"].encode(), raw)
+        self.assertIn(b"P2 ", raw)
+        self.assertFalse(any(c.args and c.args[0] == "rename" for c in call.call_args_list))
+
     def _start_server(self, **handler_kwargs):
         window = load_window()
         tmpdir = tempfile.TemporaryDirectory()

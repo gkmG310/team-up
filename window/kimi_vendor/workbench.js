@@ -133,6 +133,13 @@
   const filterBar = document.getElementById("workbench-filter-bar");
   const taskView = document.getElementById("teamup-task-view");
   const chatTaskTitle = document.getElementById("chat-task-title");
+  const chatRenameBtn = document.getElementById("chat-rename-btn");
+  const taskRenameDialog = document.getElementById("task-rename-dialog");
+  const taskRenameForm = document.getElementById("task-rename-form");
+  const taskRenameInput = document.getElementById("task-rename-input");
+  const taskRenameStatus = document.getElementById("task-rename-status");
+  const taskRenameSave = document.getElementById("task-rename-save");
+  const taskRenameCancel = document.getElementById("task-rename-cancel");
   const chatProjectTag = document.getElementById("chat-project-tag");
   const chatCompareBtn = document.getElementById("chat-compare-btn");
   const chatBakeoffBtn = document.getElementById("chat-bakeoff-btn");
@@ -1351,8 +1358,10 @@
       if (savedState?.deleted && isTerminalLabel) return;
       const archived = archivedLiveTasks.get(liveKey);
       const wasViewingLive = activeTaskId === "live-task"
+        || activeTaskId === liveId
         || projects.some((p) => p.tasks.some((t) => t.kind === "live" && t.liveTaskId !== liveId && t.id === activeTaskId));
       for (const p of projects) {
+        p.tasks = p.tasks.filter((t) => !(t.id === liveId && t.taskRef === liveId && t.status === "done"));
         const prevLives = p.tasks.filter((t) => t.kind === "live" && t.liveTaskId !== liveId);
         for (const prev of prevLives) {
           archivedLiveTasks.set(prev.id, prev);
@@ -1600,6 +1609,66 @@
   }
   loadLocalTaskStates();
 
+  function displayTaskTitle(task) {
+    const saved = task && (serverTaskStates.get(resolveTaskRef(task)) || serverTaskStates.get(task.id));
+    return saved?.display_title || task?.title || "新任务";
+  }
+
+  let renameTarget = null;
+  function openTaskRename(proj, task) {
+    if (!proj || !task || !taskRenameDialog || taskRenameDialog.open) return;
+    renameTarget = { projectId: proj.id, ref: resolveTaskRef(task) || task.id };
+    taskRenameInput.value = displayTaskTitle(task);
+    taskRenameStatus.hidden = true;
+    taskRenameDialog.showModal();
+    taskRenameInput.select();
+  }
+
+  chatRenameBtn?.addEventListener("click", () => openTaskRename(findActiveProject(), findActiveTask()));
+  taskRenameCancel?.addEventListener("click", () => taskRenameDialog.close());
+  taskRenameDialog?.addEventListener("cancel", (event) => {
+    if (taskRenameSave.disabled) event.preventDefault();
+  });
+  taskRenameForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!renameTarget || taskRenameSave.disabled) return;
+    const { projectId, ref } = renameTarget;
+    const title = taskRenameInput.value.trim();
+    if (!title || Array.from(title).length > 120) {
+      taskRenameStatus.textContent = "请输入 1–120 个字符";
+      taskRenameStatus.hidden = false;
+      return;
+    }
+    const manageSeq = ++taskManageSeq;
+    taskRenameStatus.hidden = true;
+    taskRenameSave.disabled = taskRenameCancel.disabled = true;
+    try {
+      const result = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/manage`, {
+        method: "POST", body: { action: "rename", projectId, title },
+      });
+      let confirmed = false;
+      if (manageSeq === taskManageSeq && result.ok && result.data?.state) {
+        serverTaskStates.set(ref, result.data.state);
+        persistLocalTaskStates();
+        confirmed = true;
+      } else if (result.unavailable) {
+        const synced = await loadProjects();
+        const observed = serverTaskStates.get(ref);
+        confirmed = Boolean(synced && observed?.project_id === projectId && !observed.deleted && observed.display_title === title);
+      }
+      if (confirmed) {
+        renderSidebarTree();
+        if (activeView === "task") renderActiveWorkspace();
+        taskRenameDialog.close();
+      } else {
+        taskRenameStatus.textContent = result.unavailable ? "保存结果待确认，请刷新核对" : "任务名称未保存";
+        taskRenameStatus.hidden = false;
+      }
+    } finally {
+      taskRenameSave.disabled = taskRenameCancel.disabled = false;
+    }
+  });
+
   async function manageTaskSession(proj, task, action, targetProjectId) {
     if (!proj || !task) return;
     if ((action === "delete" || action === "archive") && isProtectedActiveLiveTask(task)) {
@@ -1676,7 +1745,7 @@
       task.archived = false;
       destProj.collapsed = false;
       destProj.tasks.unshift(task);
-      const nextSt = { task_id: manageRef, project_id: destProj.id, archived: false, deleted: false, title: task.title || "" };
+      const nextSt = res.data?.state || { task_id: manageRef, project_id: destProj.id, archived: false, deleted: false, title: task.title || "" };
       serverTaskStates.set(manageRef, nextSt);
       if (manageRef !== task.id) serverTaskStates.delete(task.id);
       persistLocalTaskStates();
@@ -1697,7 +1766,7 @@
         project_id: task.projectId || proj.id,
         archived: nextArchived,
         deleted: false,
-        title: task.title || "",
+        title: res.data?.state?.title || task.title || "",
       });
       if (manageRef !== task.id) serverTaskStates.delete(task.id);
       persistLocalTaskStates();
@@ -1735,6 +1804,14 @@
     menu.id = "task-context-menu";
     menu.setAttribute("role", "menu");
     const protectedActive = isProtectedActiveLiveTask(task);
+
+    const renameBtn = node("button", "重命名任务", "task-ctx-item");
+    renameBtn.type = "button";
+    renameBtn.addEventListener("click", () => {
+      closeTaskContextMenu();
+      openTaskRename(proj, task);
+    });
+    menu.append(renameBtn);
 
     const archBtn = node("button", task.archived ? "取消归档" : "归档会话", "task-ctx-item");
     archBtn.type = "button";
@@ -1805,7 +1882,7 @@
     item.type = "button";
     item.dataset.taskId = task.id;
     const dot = node("span", "", "task-nav-dot" + (task.status === "approval" ? " is-approval" : task.status === "executing" || task.status === "queued" ? " is-executing" : task.status === "done" ? " is-done" : ""));
-    item.append(dot, node("span", task.title || "新任务", "task-nav-label"));
+    item.append(dot, node("span", displayTaskTitle(task), "task-nav-label"));
     item.addEventListener("click", () => selectTask(proj.id, task.id));
     item.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
@@ -3842,8 +3919,23 @@
         card.append(breakdown);
       }
 
+      const choices = node("div", "", "quota-account-actions");
+      if (["codex", "kimicode", "antigravity", "zcode"].includes(pool.reauthRole)) {
+        const reauth = node("button", "重新登录授权", "button button-secondary");
+        reauth.type = "button";
+        reauth.setAttribute("aria-label", `重新登录授权 ${humanRoleName(pool.reauthRole)}`);
+        reauth.addEventListener("click", async () => {
+          reauth.disabled = true;
+          const result = await apiJson("/api/ops/credential-dialog", {
+            method: "POST", body: { role: pool.reauthRole, poolId: pool.id },
+          });
+          reauth.disabled = false;
+          showToast(result.ok ? "请在宿主窗口核对登录账号，授权后点击「刷新额度」" : "暂时无法打开授权窗口",
+            result.ok ? "ok" : "warn");
+        });
+        choices.append(reauth);
+      }
       if (Array.isArray(pool.switchTargets)) {
-        const choices = node("div", "", "quota-account-actions");
         const shownTargets = new Set();
         for (const target of pool.switchTargets) {
           const role = target?.role;
@@ -3855,8 +3947,8 @@
           shownTargets.add(role);
           choices.append(quotaSwitchButton(role, pv, `设为 ${humanRoleName(role)} 当前账号`));
         }
-        if (choices.children.length) card.append(choices);
       }
+      if (choices.children.length) card.append(choices);
       return card;
     };
 
@@ -4823,8 +4915,12 @@
   function renderActiveWorkspace() {
     const proj = findActiveProject();
     const task = findActiveTask();
-    if (chatProjectTag) chatProjectTag.textContent = proj?.name || "";
-    chatTaskTitle.textContent = task?.title || "新任务";
+    if (chatProjectTag) {
+      chatProjectTag.textContent = proj?.name || "";
+      chatProjectTag.title = chatProjectTag.textContent;
+    }
+    chatTaskTitle.textContent = displayTaskTitle(task);
+    if (chatRenameBtn) chatRenameBtn.hidden = !task;
     status.textContent = task?.statusNote || "";
     const snapLead = getSnapshotLeadRole();
     const snapshotAgents = Array.isArray(window.SANYUAN_SAMPLE?.agents)

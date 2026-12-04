@@ -279,10 +279,13 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
                 archived INTEGER NOT NULL DEFAULT 0,
                 deleted INTEGER NOT NULL DEFAULT 0,
                 title TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                display_title TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        if "display_title" not in {row[1] for row in conn.execute("PRAGMA table_info(workbench_task_state)")}:
+            conn.execute("ALTER TABLE workbench_task_state ADD COLUMN display_title TEXT NOT NULL DEFAULT ''")
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_task_messages_proj_id
@@ -593,17 +596,50 @@ def _row_to_task_state(row: sqlite3.Row | tuple) -> dict:
         "deleted": bool(row[3]),
         "title": row[4] or "",
         "updated_at": row[5],
+        "display_title": row[6] or "",
     }
 
 
 def list_workbench_task_states(conn: sqlite3.Connection) -> dict[str, dict]:
     rows = conn.execute(
         """
-        SELECT task_id, project_id, archived, deleted, title, updated_at
+        SELECT task_id, project_id, archived, deleted, title, updated_at, display_title
         FROM workbench_task_state
         """
     ).fetchall()
     return {row[0]: _row_to_task_state(row) for row in rows}
+
+
+def rename_workbench_task(
+    conn: sqlite3.Connection, task_id: str, project_id: str, title: str,
+) -> dict:
+    task_id = _validate_task_id(task_id)
+    project_id = _validate_project_id(project_id)
+    title = _non_empty_text(title, "title", MAX_NAME)
+    with _write_tx(conn):
+        project = get_project(conn, project_id)
+        if project is None:
+            raise ValueError("unknown_project")
+        if project["archived"]:
+            raise ValueError("target_project_archived")
+        owner = conn.execute("SELECT project_id FROM task_projects WHERE task_id = ?", (task_id,)).fetchone()
+        state = conn.execute(
+            "SELECT project_id, deleted FROM workbench_task_state WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        if state and state[1]:
+            raise ValueError("task_deleted")
+        if (state and state[0] != project_id) or (not state and owner and owner[0] != project_id):
+            raise ValueError("project_id_mismatch")
+        row = conn.execute(
+            """
+            INSERT INTO workbench_task_state (task_id, project_id, archived, deleted, display_title, updated_at)
+            VALUES (?, ?, 0, 0, ?, ?)
+            ON CONFLICT(task_id) DO UPDATE SET display_title = excluded.display_title, updated_at = excluded.updated_at
+            RETURNING task_id, project_id, archived, deleted, title, updated_at, display_title
+            """,
+            (task_id, project_id, title, _utc_now()),
+        ).fetchone()
+    return _row_to_task_state(row)
 
 
 def move_task_to_project(
@@ -654,7 +690,7 @@ def move_task_to_project(
         )
         row = conn.execute(
             """
-            SELECT task_id, project_id, archived, deleted, title, updated_at
+            SELECT task_id, project_id, archived, deleted, title, updated_at, display_title
             FROM workbench_task_state
             WHERE task_id = ?
             """,
@@ -706,7 +742,7 @@ def set_task_archived(
         )
         row = conn.execute(
             """
-            SELECT task_id, project_id, archived, deleted, title, updated_at
+            SELECT task_id, project_id, archived, deleted, title, updated_at, display_title
             FROM workbench_task_state
             WHERE task_id = ?
             """,
@@ -760,7 +796,7 @@ def delete_workbench_task(
         )
         row = conn.execute(
             """
-            SELECT task_id, project_id, archived, deleted, title, updated_at
+            SELECT task_id, project_id, archived, deleted, title, updated_at, display_title
             FROM workbench_task_state
             WHERE task_id = ?
             """,

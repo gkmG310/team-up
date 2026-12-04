@@ -109,6 +109,8 @@ OPS_REWIRE_STATUS_PATH = "/api/ops/rewire-status"
 OPS_UPGRADE_STATUS_PATH = "/api/ops/upgrade-status"
 OPS_TRAY_FOCUS_PATH = "/api/ops/tray-focus"
 OPS_CREDENTIAL_DIALOG_PATH = "/api/ops/credential-dialog"
+OFFICIAL_LOGIN_ARGS = {"codex": ("login",), "kimicode": ("login",), "antigravity": ()}
+REAUTH_ROLES = frozenset((*OFFICIAL_LOGIN_ARGS, "zcode"))
 TELEMETRY_EVENT_PATH = "/api/telemetry/event"
 TELEMETRY_SUMMARY_PATH = "/api/telemetry/summary"
 TELEMETRY_REPORT_PATH = "/api/telemetry/report"
@@ -228,6 +230,37 @@ def _launch_host_credential_dialog(role: str, shared_config_dir: Path | None) ->
     except OSError:
         return {"ok": False, "code": "credential_dialog_launch_failed"}
     return {"ok": True}
+
+
+def _start_official_login(role: str, public_dir: Path | None) -> subprocess.Popen:
+    from headless_desktop import _verify_pinned_cli_binary
+    from trisession.admin_auth import active_console_session_id
+    from trisession.cc_switch_engine import _medium_desktop_identity
+
+    token = get_current_windows_token_identity()
+    if os.name != "nt" or public_dir is None or not _medium_desktop_identity(token):
+        raise PermissionError("medium_desktop_required")
+    runner = public_dir / "headless-runner.json"
+    if not verify_protected_path(runner):
+        raise PermissionError("login_pin_unavailable")
+    config = json.loads(runner.read_bytes())
+    if token.user_sid != config["desktopSid"] or token.session_id != active_console_session_id():
+        raise PermissionError("medium_desktop_required")
+    exe = _verify_pinned_cli_binary(role, config["cli"][role], allow_opt_in=True)
+    # The native login window gets the desktop profile and OS settings. Provider
+    # overrides, injected Node options and secrets from the board's env stay local.
+    names = {
+        "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "PATHEXT", "COMSPEC",
+        "USERPROFILE", "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH",
+        "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+        "TEMP", "TMP", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    }
+    env = {k: v for k, v in os.environ.items() if k.upper() in names}
+    runtime_home = Path.home()
+    return subprocess.Popen(
+        [str(exe), *OFFICIAL_LOGIN_ARGS[role]], cwd=runtime_home, env=env,
+        shell=False, creationflags=subprocess.CREATE_NEW_CONSOLE,
+    )
 
 
 def _draft_messages(raw: bytes) -> list[str]:
@@ -841,6 +874,8 @@ def make_handler(
     db_lock = threading.Lock()
     reviews_lock = threading.Lock()
     policy_lock = threading.Lock()
+    login_lock = threading.Lock()
+    login_children: dict[str, subprocess.Popen] = {}
     blueprint_lock = threading.RLock()
     gate_lock = threading.RLock()
     lead_session_lock = threading.RLock()
@@ -2240,7 +2275,7 @@ def make_handler(
                 self._draft_error(400, "bad_task_manage_request")
                 return
             action = str(data.get("action") or "").strip().lower()
-            if action not in ("move", "archive", "unarchive", "delete"):
+            if action not in ("move", "archive", "unarchive", "delete", "rename"):
                 self._draft_error(400, "invalid_task_manage_action")
                 return
             try:
@@ -2302,6 +2337,15 @@ def make_handler(
             title = str(data.get("title") or "")
             proj_arg = data.get("projectId", data.get("project_id"))
             target_proj = data.get("targetProjectId", data.get("target_project_id"))
+            if action == "rename":
+                if not isinstance(data.get("title"), str) or not isinstance(proj_arg, str) or target_proj is not None:
+                    self._draft_error(400, "bad_task_manage_request")
+                    return
+                snap, online, _ = self._snapshot()
+                snap_task = snap.get("task") if online and isinstance(snap, dict) else None
+                current_ref = _canonical_task_ref(str(snap_task.get("id", ""))) if isinstance(snap_task, dict) else ""
+                manage_id = _canonical_task_ref(manage_id)
+
             def check_source_project(conn):
                 if proj_arg is not None:
                     if not isinstance(proj_arg, str) or not project_store._PROJECT_ID_RE.fullmatch(proj_arg):
@@ -2326,21 +2370,47 @@ def make_handler(
                         bus.reassign_task_project(_task_id_candidates(manage_id), clean_target)
                 else:
                     with db_lock, closing(self._open_db()) as conn:
-                        check_source_project(conn)
+                        if action == "rename":
+                            conn.execute("BEGIN IMMEDIATE")
+                            candidates = _task_id_candidates(raw_base_id)
+                            if current_ref == manage_id:
+                                candidates = tuple(dict.fromkeys((*candidates, *_task_id_candidates(str(snap_task["id"])))))
+                            places = ",".join("?" for _ in candidates)
+                            states = dict(conn.execute(
+                                f"SELECT task_id, project_id FROM workbench_task_state WHERE task_id IN ({places})",
+                                candidates,
+                            ))
+                            owners = dict(conn.execute(
+                                f"SELECT task_id, project_id FROM task_projects WHERE task_id IN ({places})",
+                                candidates,
+                            ))
+                            if manage_id.startswith("TASK-") and not (states or owners or manage_id == current_ref):
+                                raise ValueError("unknown_task")
+                            projected_project = (snap_task.get("projectId") or snap.get("projectId")) if manage_id == current_ref else None
+                            bound = set(states.values()) or set(owners.values())
+                            if not bound and manage_id.startswith("TASK-"):
+                                bound = {projected_project or project_store.DEFAULT_PROJECT_ID}
+                            if bound and bound != {proj_arg}:
+                                raise ValueError("project_id_mismatch")
+                            manage_id = next((key for key in candidates if key in states), manage_id)
+                            state_rec = project_store.rename_workbench_task(conn, manage_id, proj_arg, data["title"])
+                            conn.commit()
+                        else:
+                            check_source_project(conn)
                         if action in ("archive", "unarchive"):
                             state_rec = project_store.set_task_archived(
                                 conn, manage_id, action == "archive",
                                 project_id=proj_arg.strip() if isinstance(proj_arg, str) and proj_arg.strip() else None,
                                 title=title,
                             )
-                        else:
+                        elif action == "delete":
                             state_rec = project_store.delete_workbench_task(
                                 conn, manage_id,
                                 project_id=proj_arg.strip() if isinstance(proj_arg, str) and proj_arg.strip() else None,
                             )
             except ValueError as exc:
                 code = str(exc) or "bad_task_manage_request"
-                self._draft_error(409 if code == "project_id_mismatch" else 404 if code == "unknown_project" else 400, code)
+                self._draft_error(409 if code in ("project_id_mismatch", "task_deleted") else 404 if code in ("unknown_project", "unknown_task") else 400, code)
                 return
             except (OSError, sqlite3.Error):
                 self._draft_error(503, "task_management_unavailable")
@@ -4969,13 +5039,25 @@ def make_handler(
             data = self._read_json_post()
             if data is None:
                 return
-            if set(data) != {"role"}:
+            if set(data) not in ({"role"}, {"role", "poolId"}):
                 self._draft_error(400, "bad_credential_dialog_request")
                 return
             role = str(data.get("role") or "").strip().lower()
-            if role != "zcode":
+            if role not in REAUTH_ROLES:
                 self._draft_error(400, "unsupported_credential_role")
                 return
+            if "poolId" in data or role != "zcode":
+                pid = data.get("poolId")
+                if not isinstance(pid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", pid):
+                    self._draft_error(400, "bad_credential_dialog_request")
+                    return
+                try:
+                    pool = (self._get_quota_pools_snapshot().get("pools") or {}).get(pid)
+                except _LOCAL_PROBE_ERRORS:
+                    pool = None
+                if not isinstance(pool, dict) or pool.get("reauthRole") != role:
+                    self._draft_error(409, "credential_dialog_unavailable")
+                    return
             pub_dir = Path(shared_config_dir) if shared_config_dir else None
             if callable(credential_dialog_launcher):
                 try:
@@ -4989,6 +5071,19 @@ def make_handler(
                         "ok": False,
                         "code": str((outcome or {}).get("code") or "credential_dialog_unavailable"),
                     })
+                    return
+                self._draft_json(202, {"ok": True, "launched": True, "role": role})
+                return
+            if role != "zcode":
+                try:
+                    with login_lock:
+                        pending = login_children.get(role)
+                        if pending is not None and pending.poll() is None:
+                            self._draft_json(202, {"ok": True, "launched": False, "alreadyOpen": True, "role": role})
+                            return
+                        login_children[role] = _start_official_login(role, pub_dir)
+                except (*_LOCAL_PROBE_ERRORS, KeyError):
+                    self._draft_error(409, "credential_dialog_unavailable")
                     return
                 self._draft_json(202, {"ok": True, "launched": True, "role": role})
                 return
