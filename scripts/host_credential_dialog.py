@@ -509,6 +509,7 @@ def write_manual_zcode_provider(
 def _registered_zcode_pin(profile: Path) -> dict[str, Any]:
     from trisession.admin_auth import active_console_session_id, get_current_windows_token_identity, verify_protected_path
     from trisession.cc_switch_engine import _medium_desktop_identity
+    from trisession.cli_repin import desktop_pin
 
     if (profile.name != "zcode-profile" or profile.resolve(strict=True) != profile
             or not re.fullmatch(r"TeamUpR9SixProd-[a-f0-9]{8}", profile.parent.name)):
@@ -521,38 +522,39 @@ def _registered_zcode_pin(profile: Path) -> dict[str, Any]:
     if (not _medium_desktop_identity(token) or token.user_sid != config.get("desktopSid")
             or token.session_id != active_console_session_id()):
         raise PermissionError("credential_dialog_medium_identity_required")
-    pin = config["cli"]["zcode"]
-    if not isinstance(pin, dict):
-        raise PermissionError("zcode_pin_unverified")
+    pin, _ = desktop_pin(profile.parent / "public", "zcode", credential=config.get("credential"))
     return pin
 
 
 def run_default_zcode_probe(meta: Mapping[str, Any], profile_dir: Path | str) -> dict[str, Any]:
     """Verify one model turn using the registered desktop worker's pinned runtime."""
     from scripts.headless_desktop import (
-        _child_env, _verify_pinned_cli_binary, _zcode_cli_js, session_id,
+        _child_env, _zcode_cli_js, session_id,
     )
+    from trisession.cli_contract import verified_cli_version
+    from trisession.cli_trust import verified_cli
     from trisession.headless_job import run_headless_process
 
     if not DEFAULT_ZCODE_EXE.is_file():
         return {"ok": False, "verified": False, "exitCode": 1, "reason": "zcode_executable_missing"}
     profile = Path(os.path.abspath(str(profile_dir)))
     try:
-        exe = _verify_pinned_cli_binary("zcode", _registered_zcode_pin(profile), allow_opt_in=True)
-        env = _child_env("zcode", zcode_profile=profile)
+        with verified_cli("zcode", _registered_zcode_pin(profile), allow_opt_in=True) as runtime:
+            verified_cli_version("zcode", runtime)
+            exe = runtime["path"]
+            env = _child_env("zcode", zcode_profile=profile)
+            with tempfile.TemporaryDirectory(prefix="teamup-zcode-probe-") as probe_dir:
+                directory = Path(probe_dir)
+                try:
+                    result = run_headless_process(
+                        [str(exe), str(_zcode_cli_js(exe)), "-p", "Reply with OK only.",
+                         "--cwd", str(directory), "--mode", "guarded", "--output-format", "stream-json"],
+                        directory, timeout=90, output_limit=262144, env=env,
+                    )
+                except (OSError, ValueError):
+                    return {"ok": False, "verified": False, "exitCode": 1, "reason": "probe_exec_failed"}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {"ok": False, "verified": False, "exitCode": 1, "reason": "zcode_pin_unverified"}
-
-    with tempfile.TemporaryDirectory(prefix="teamup-zcode-probe-") as probe_dir:
-        directory = Path(probe_dir)
-        try:
-            result = run_headless_process(
-                [str(exe), str(_zcode_cli_js(exe)), "-p", "Reply with OK only.",
-                 "--cwd", str(directory), "--mode", "guarded", "--output-format", "stream-json"],
-                directory, timeout=90, output_limit=262144, env=env,
-            )
-        except (OSError, ValueError):
-            return {"ok": False, "verified": False, "exitCode": 1, "reason": "probe_exec_failed"}
     output = result.stdout.decode("utf-8", "replace")
     diagnostic = output + "\n" + result.stderr.decode("utf-8", "replace")
     match = _HTTP_STATUS_RE.search(diagnostic)

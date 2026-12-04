@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from scripts import headless_desktop as desktop
+from tests.test_headless_desktop import fixture_cli
 from tests import test_verify_hooks as hook_fixtures
 from trisession import headless_coordinator as broker
 from trisession.admin_auth import directory_physical_identity
@@ -103,7 +104,7 @@ class RunnerModelTests(unittest.TestCase):
                    "providerID": "beta", "modelID": "small"}}}
             done = {"type": "step_finish", "sessionID": sid}
             out = (json.dumps(obj) + "\n" + json.dumps(done)).encode()
-            with (patch.object(desktop, "_verify_pinned_cli_binary", return_value=binary),
+            with (patch.object(desktop, "verified_cli", return_value=fixture_cli(binary)),
                   patch.object(desktop, "probe_host_models", return_value={
                       "roles": {"opencode": {"availableModels": ["alpha/small"]}}}),
                   patch.object(desktop, "run_headless_process",

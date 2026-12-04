@@ -1437,7 +1437,7 @@ class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
             cli = root / desktop.CLI_PATHS["kimicode"]
             cli.parent.mkdir(parents=True)
             cli.write_bytes(b"pinned kimicode binary")
-            pin = {"path": str(cli), "sha256": hashlib.sha256(cli.read_bytes()).hexdigest()}
+            pin = {"path": str(cli), "sha256": hashlib.sha256(cli.read_bytes()).hexdigest(), "version": "2.8.1"}
             run = {
                 "id": "d" * 64,
                 "taskId": "T-20261130-120000-abcdef",
@@ -1598,7 +1598,7 @@ class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
             cli = root / desktop.OPT_IN_CLI_PATHS["opencode"]
             cli.parent.mkdir(parents=True)
             cli.write_bytes(b"pinned opencode cli")
-            pin = {"path": str(cli), "sha256": hashlib.sha256(cli.read_bytes()).hexdigest()}
+            pin = {"path": str(cli), "sha256": hashlib.sha256(cli.read_bytes()).hexdigest(), "version": "2.4.4"}
             run = {**payload["run"], "workspace": str(worktree),
                    "workspaceIdentity": [str(identity["dev"]), str(identity["ino"])]}
             denied = desktop.run_job("opencode", pin, root, run, threading.Event())

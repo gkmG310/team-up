@@ -150,6 +150,13 @@ def main() -> int:
             and os.name == "nt" and verify_protected_path(args.config_dir)):
         reg_path = args.config_dir / "approval-window.json"
     dep_id = str(descriptor.get("deployment_id") or "")
+    if args.same_desktop_high and dep_id.startswith("DEP-SIX-PROD-"):
+        from trisession.cli_trust import publish_windowsapps_proof
+
+        try:
+            publish_windowsapps_proof(args.config_dir, set_owner=_set_registration_owner)
+        except (OSError, TypeError, ValueError):
+            print("WindowsApps proof unavailable; other approvals remain available.", file=sys.stderr)
     cc_dir = args.cc_switch_dir
     home_dir = cc_dir.parent if cc_dir is not None else None
     switch_store = None
@@ -718,6 +725,7 @@ def details_required_for_card(card: dict | None) -> bool:
         card.get("branches")
         or card.get("draft")
         or card.get("rebind")
+        or card.get("cliRepin")
         or card.get("tool") in ("accept_task", "rebind_session")
         or (isinstance(admin_req, dict) and admin_req.get("kind") == "rebind_session")
     )
@@ -916,6 +924,22 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
     ]
     if card.get("deploymentId") and card.get("ledgerId"):
         details.extend([("部署标识", str(card["deploymentId"])), ("账本标识", str(card["ledgerId"]))])
+    if card.get("cliRepin"):
+        repin = card["cliRepin"]
+        candidate = repin["candidate"]
+        details.extend([
+            ("签名发布者", candidate["publisher"]),
+            ("登记代次", str(repin["generation"])),
+            ("旧主程序摘要", repin["oldPin"]["sha256"]),
+        ])
+        for label, item in candidate["files"].items():
+            details.extend([("待确认文件", item["path"]), ("旧 SHA-256", repin["oldPin"][label]),
+                            ("新 SHA-256", item["sha256"])])
+        return {
+            "kind": "cli_repin", "badge": "CLI 重新固定", "title": f"确认 {repin['role']} 的新版 CLI 文件",
+            "summary": "批准后将核对文件摘要和执行参数，再供后续任务使用。",
+            "roles": [{"name": repin["role"], "is_lead": False}], "details": details, "requires_details": True,
+        }
     if card.get("rebind"):
         ch = card["rebind"]
         details.extend([
@@ -959,6 +983,10 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
             mode = frozen_execution_modes(card).get(p)
             if mode in ("cli", "desktop"):
                 details.append((f"方式 · {p}", "CLI" if mode == "cli" else "桌面端原会话"))
+            cli_identity = card.get("cliExecutionIdentities", {}).get(p)
+            if mode == "cli" and cli_identity:
+                details.append((f"CLI 执行版本 · {p}", str(cli_identity["cliVersion"])))
+                details.append((f"CLI 二进制摘要 · {p}", str(cli_identity["cliSha256"])))
         details.extend([
             ("审批策略", policies.get(policy, str(policy))),
             ("参数摘要", str(card["argsSha"])[:32]),

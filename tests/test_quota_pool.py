@@ -438,6 +438,8 @@ class QuotaPoolTest(unittest.TestCase):
             ]})
 
     def test_kimi_expired_oauth_stays_pending_and_global_usage_is_fixed(self) -> None:
+        from trisession.kimi_renewal import credential_name
+
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             cc_dir = home / ".cc-switch"
@@ -446,10 +448,12 @@ class QuotaPoolTest(unittest.TestCase):
             selection.parent.mkdir()
             selection.write_text(
                 'default_model = "official"\n[models.official]\nprovider = "managed:kimi-code"\nmodel = "kimi-k2"\n'
-                '[providers."managed:kimi-code"]\nbase_url = "https://api.kimi.ai/coding/v1"\n',
+                '[providers."managed:kimi-code"]\nbase_url = "https://api.kimi.ai/coding/v1"\n'
+                '[providers."managed:kimi-code".oauth]\n'
+                f'key = "oauth/{Path(credential_name("global")).stem}"\n',
                 encoding="utf-8",
             )
-            credentials = home / ".kimi-code" / "credentials" / "kimi-code.json"
+            credentials = home / ".kimi-code" / "credentials" / credential_name("global")
             key, refresh = "fixture-eligible-kimi-access", "fixture-never-refresh"
             document = {"access_token": key, "refresh_token": refresh, "expires_at": time.time() - 600}
             _write_json(credentials, document)
@@ -509,7 +513,7 @@ class QuotaPoolTest(unittest.TestCase):
                 pool = next(p for p in data["pools"].values() if p["provider"] == "kimi_official")
                 self.assertEqual(pool["status"], "ok")
                 self.assertEqual([window["pct"] for window in pool["subPools"]], [50.0, 96.0])
-                self.assertNotIn("reauthRole", pool)
+                self.assertEqual(pool["reauthRole"], "kimicode")
                 self.assertEqual(data["pools"][data["bindings"]["kimicode"]]["provider"], "opencode_go")
                 self.assertIn((quota_pool._ENDPOINT_KIMI_USAGE, "GET", f"Bearer {native_key}"), observed)
                 self.assertFalse(any(old_key in str(item) for item in observed))
@@ -524,6 +528,25 @@ class QuotaPoolTest(unittest.TestCase):
                 observed.clear()
                 quota_pool.read_quota_pools(cc, http_fetcher=fetch, force_refresh=True)
                 self.assertFalse(any(native_key in str(item) for item in observed))
+
+    def test_kimi_pending_reads_never_extend_the_last_good_sample(self) -> None:
+        from trisession.kimi_renewal import POOL_ID
+
+        with tempfile.TemporaryDirectory() as td:
+            cc = Path(td)
+            def data(status, bars):
+                return {"pools": {POOL_ID: {"status": status, "subPools": bars}}}
+
+            resolved = [{"remainingRatio": 0.5}]
+            with patch.object(quota_pool, "_collect_all_pools", side_effect=[
+                data("ok", resolved), data("refresh_pending", []), data("refresh_pending", []),
+            ]):
+                quota_pool.read_quota_pools(cc, force_refresh=True, now=0)
+                recent = quota_pool.read_quota_pools(cc, force_refresh=True, now=quota_pool.STALE_TTL_SECONDS - 1)
+                expired = quota_pool.read_quota_pools(cc, force_refresh=True, now=quota_pool.STALE_TTL_SECONDS + 1)
+            self.assertEqual(recent["pools"][POOL_ID]["subPools"], resolved)
+            self.assertTrue(recent["pools"][POOL_ID]["stale"])
+            self.assertEqual(expired["pools"][POOL_ID]["subPools"], [])
 
     def test_kimi_quota_counts_reject_invalid_limits_and_allow_numeric_strings(self) -> None:
         parse = quota_pool._parse_kimi_usage

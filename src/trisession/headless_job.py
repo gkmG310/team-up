@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import ExitStack, contextmanager
 import ctypes
 from ctypes import wintypes as win
 from dataclasses import dataclass
@@ -163,13 +164,60 @@ def job_has_exited(name: str) -> bool:
     return False
 
 
+@contextmanager
+def _output_streams(observer):
+    """Use pipes only for callers that need live observations."""
+    with ExitStack() as stack:
+        if observer is None:
+            yield tuple(stack.enter_context(tempfile.TemporaryFile()) for _ in range(2)), ()
+            return
+        readers, writers = [], []
+        for _ in range(2):
+            read_fd, write_fd = os.pipe()
+            readers.append(stack.enter_context(os.fdopen(read_fd, "rb", buffering=0)))
+            writers.append(stack.enter_context(os.fdopen(write_fd, "wb", buffering=0)))
+        yield writers, readers
+
+
+def _drain_observed_output(readers, captured, limit, observer):
+    """Read only already-available bytes and never exceed the caller's cap."""
+    import msvcrt
+
+    peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+    peek.argtypes = (win.HANDLE, ctypes.c_void_p, win.DWORD, ctypes.c_void_p,
+                     ctypes.POINTER(win.DWORD), ctypes.c_void_p)
+    peek.restype = win.BOOL
+    remaining = limit - sum(map(len, captured))
+    for index, (label, reader) in enumerate(zip(("stdout", "stderr"), readers)):
+        handle = msvcrt.get_osfhandle(reader.fileno())
+        while True:
+            count = win.DWORD()
+            if not peek(handle, None, 0, None, ctypes.byref(count), None):
+                if ctypes.get_last_error() in (109, 233):  # Child closed its pipe.
+                    break
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not count.value:
+                break
+            if not remaining:
+                return False
+            chunk = reader.read(min(count.value, remaining, 4096))
+            if not chunk:
+                break
+            captured[index].extend(chunk)
+            remaining -= len(chunk)
+            observer(label, chunk)
+    return True
+
+
 def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                          output_limit: int = 8 * 1024 * 1024, cancelled=None,
-                         env: Mapping[str, str] | None = None, appcontainer=None, job_name: str | None = None) -> HeadlessProcessResult:
+                         env: Mapping[str, str] | None = None, appcontainer=None, job_name: str | None = None,
+                         on_output=None) -> HeadlessProcessResult:
     """Run an approved command after enrolling it in a non-breakaway job."""
     if (os.name != "nt" or not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
             or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024
-            or (env is not None and not isinstance(env, Mapping))):
+            or (env is not None and not isinstance(env, Mapping))
+            or (on_output is not None and not callable(on_output))):
         raise ValueError("invalid Windows headless process inputs")
     deadline = time.monotonic() + timeout
     if cancelled is not None and cancelled():
@@ -186,9 +234,13 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
         limits = _ExtendedLimits()
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         _checked(api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
-        with open(os.devnull, "rb") as stdin, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        with open(os.devnull, "rb") as stdin, _output_streams(on_output) as ((stdout, stderr), readers):
             _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process, env=env,
                               **({"appcontainer": appcontainer} if appcontainer is not None else {}))
+            if readers:
+                stdout.close()
+                stderr.close()
+            captured = (bytearray(), bytearray())
             if appcontainer is not None:
                 appcontainer.require_child_token(process.process)
             if cancelled is not None and cancelled():
@@ -200,7 +252,9 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             status = "exited"
             while True:
                 wait = api.WaitForSingleObject(process.process, 100)
-                if sum(os.fstat(stream.fileno()).st_size for stream in (stdout, stderr)) > output_limit:
+                within_limit = (_drain_observed_output(readers, captured, output_limit, on_output) if readers
+                                else sum(os.fstat(stream.fileno()).st_size for stream in (stdout, stderr)) <= output_limit)
+                if not within_limit:
                     status = "output_limit"
                     break
                 if cancelled is not None and cancelled():
@@ -222,6 +276,11 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                     time.sleep(0.02)
             code = win.DWORD()
             _checked(api.GetExitCodeProcess(process.process, ctypes.byref(code)))
+            if readers:
+                if (status == "exited"
+                        and not _drain_observed_output(readers, captured, output_limit, on_output)):
+                    status = "output_limit"
+                return HeadlessProcessResult(status, code.value, bytes(captured[0]), bytes(captured[1]))
             stdout.seek(0)
             stderr.seek(0)
             out = stdout.read(output_limit)

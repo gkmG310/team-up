@@ -138,6 +138,110 @@ class WorkbenchP2ApiTests(unittest.TestCase):
                 status, raw, _ = self._req(port, "GET", query, headers=headers)
                 self.assertEqual((status, json.loads(raw)["state"]), (200, state))
 
+    def test_kimi_managed_authorization_ignores_cached_status_and_binds_explicit_confirmation(self):
+        window = load_window()
+        profile = Mock(region="mainland-cn")
+        pool_id = window.kimi_renewal.POOL_ID
+        started, finish = threading.Event(), threading.Event()
+        self.addCleanup(finish.set)
+
+        def run(_public, _region, mode, capture, _cancelled):
+            self.assertEqual(mode, "switch")
+            capture.feed("stderr", b"Opening browser for Kimi device login: https://www.kimi.com/code/authorize_device?user_code=1234-ABCD\n")
+            capture.feed("stderr", b"If the browser did not open, paste the URL above and enter code: 1234-ABCD\n")
+            capture.feed("stdout", b"refresh_token: mock-secret-not-for-browser\n")
+            started.set()
+            finish.wait(timeout=4)
+            return True
+
+        with (tempfile.TemporaryDirectory() as folder,
+              patch(__name__ + ".load_window", return_value=window),
+              patch.object(window.quota_pool, "managed_kimi_available", return_value=True),
+              patch.object(window.kimi_renewal, "managed_profile", return_value=profile),
+              patch.object(window, "_run_managed_kimi_login", side_effect=run) as launch):
+            snap = {"pools": {pool_id: {"status": "ok", "subPools": [{"pct": 90}]}}}
+            server, origin, _, _ = self._start_server(
+                shared_config_dir=Path(folder), quota_pools_provider=lambda **_: snap,
+            )
+            headers = {"Origin": origin, "Content-Type": "application/json"}
+            path = "/api/ops/credential-dialog"
+
+            def post(data):
+                status, raw, _ = self._req(server.server_port, "POST", path, body=data, headers=headers)
+                return status, json.loads(raw)
+
+            body = {"role": "KIMICODE ", "poolId": pool_id, "mode": "switch"}
+            self.assertEqual(post({**body, "poolId": "different-account"})[0], 409)
+            status, challenge = post(body)
+            self.assertEqual((status, challenge["state"]), (200, "confirmation_required"))
+            launch.assert_not_called()
+            proof = {**body, "confirmation": challenge["confirmation"]}
+            self.assertEqual(post({**proof, "region": "global"})[0], 409)
+            status, state = post(proof)
+            self.assertTrue(started.wait(timeout=2))
+            self.assertEqual((status, state["state"]), (202, "active"))
+            self.assertEqual(post(proof)[0], 409)
+            uri = path + "?receipt=" + state["loginReceipt"]
+            _, raw, _ = self._req(server.server_port, "GET", uri, headers=headers)
+            state = json.loads(raw)
+            self.assertEqual(state["userCode"], "1234-ABCD")
+            self.assertEqual(state["verificationUrl"], "https://www.kimi.com/code/authorize_device")
+            self.assertNotIn("mock-secret-not-for-browser", json.dumps(state))
+            finish.set()
+            for _ in range(40):
+                _, raw, _ = self._req(server.server_port, "GET", uri, headers=headers)
+                state = json.loads(raw)
+                if state["state"] == "completed":
+                    break
+                time.sleep(0.02)
+            self.assertEqual((state["state"], state["renewed"], state["quotaRefreshed"]), ("completed", True, True))
+            self.assertNotIn("userCode", state)
+            self.assertEqual(post(proof)[0], 409)
+            launch.assert_called_once()
+
+    def test_kimi_refresh_starts_at_most_one_native_renewal_and_get_remains_read_only(self):
+        window = load_window()
+        pool_id = window.kimi_renewal.POOL_ID
+        started, finish = threading.Event(), threading.Event()
+        self.addCleanup(finish.set)
+
+        def run(_public, _region, mode, _capture, _cancelled):
+            self.assertEqual(mode, "renew")
+            started.set()
+            finish.wait(timeout=4)
+            return False
+
+        with (tempfile.TemporaryDirectory() as folder,
+              patch(__name__ + ".load_window", return_value=window),
+              patch.object(window.kimi_renewal, "managed_profile", return_value=Mock(region="mainland-cn")),
+              patch.object(window.kimi_renewal, "due_for_renewal", return_value=False) as due,
+              patch.object(window, "_run_managed_kimi_login", side_effect=run) as launch):
+            pool = {"status": "refresh_pending", "reauthRole": "kimicode"}
+            server, origin, _, _ = self._start_server(
+                shared_config_dir=Path(folder), quota_pools_provider=lambda **_: {"pools": {pool_id: pool}},
+            )
+            headers = {"Origin": origin, "Content-Type": "application/json"}
+            path = "/api/quota-pools/refresh"
+
+            def refresh(body):
+                status, raw, _ = self._req(server.server_port, "POST", path, body=body, headers=headers)
+                self.assertEqual(status, 200)
+                return json.loads(raw)
+
+            self.assertEqual(self._req(server.server_port, "GET", "/api/quota-pools", headers=headers)[0], 200)
+            due.assert_not_called()
+            self.assertNotIn("kimiRenewal", refresh({"roles": ["codex"]}))
+            self.assertEqual(refresh({})["kimiRenewal"], {"poolId": pool_id, "mode": "renew",
+                                                         "state": "failed", "errorCode": "kimi_renewal_required"})
+            launch.assert_not_called()
+            due.return_value = True
+            first = refresh({})["kimiRenewal"]
+            self.assertTrue(started.wait(timeout=2))
+            self.assertEqual(first["state"], "active")
+            self.assertEqual(refresh({})["kimiRenewal"]["loginReceipt"], first["loginReceipt"])
+            launch.assert_called_once()
+            finish.set()
+
     def test_rename_persists_display_title_without_changing_snapshot_or_scope(self):
         server, origin, call, _ = self._start_server()
         port = server.server_port

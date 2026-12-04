@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import importlib
 import inspect
@@ -32,7 +32,7 @@ import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 WINDOW_DIR = Path(__file__).resolve().parent
 sys.path[:0] = [str(WINDOW_DIR.parent / "src"), str(WINDOW_DIR), str(WINDOW_DIR.parent / "scripts")]
@@ -40,6 +40,7 @@ sys.path[:0] = [str(WINDOW_DIR.parent / "src"), str(WINDOW_DIR), str(WINDOW_DIR.
 from trisession import (
     cc_switch_engine,
     chat_events,
+    kimi_renewal,
     lead_router,
     model_probe,
     ops_engine,
@@ -105,6 +106,7 @@ APPROVAL_FOCUS_PATH = "/api/approval/focus"
 REVIEWS_PATH = "/api/reviews"
 REVIEWS_RUN_PATH = "/api/reviews/run"
 OPS_STATUS_PATH = "/api/ops/status"
+OPS_CLI_REPIN_PATH = "/api/ops/cli-repin"
 OPS_REWIRE_STATUS_PATH = "/api/ops/rewire-status"
 OPS_UPGRADE_STATUS_PATH = "/api/ops/upgrade-status"
 OPS_TRAY_FOCUS_PATH = "/api/ops/tray-focus"
@@ -252,15 +254,17 @@ class _LoginCapture:
     _CODE = re.compile(r"^\s*(?:If the browser did not open, paste the URL above and )?enter code:\s*([A-Z0-9-]{4,24})\s*$")
     _URL = re.compile(r"^\s*Opening browser for Kimi device login:\s*(\S+)\s*$")
 
-    def __init__(self, child):
+    def __init__(self, child=None):
         self._lock = threading.Lock()
         self._code = self._url = None
         self._url_code = None
         self._config_error = False
+        self._challenge = False
+        self._partial = {}
         self._threads = []
-        for stream in (child.stdout, child.stderr):
+        for label, stream in () if child is None else (("stdout", child.stdout), ("stderr", child.stderr)):
             if stream is not None:
-                thread = threading.Thread(target=self._drain, args=(stream,), daemon=True)
+                thread = threading.Thread(target=self._drain, args=(label, stream), daemon=True)
                 self._threads.append(thread)
                 thread.start()
 
@@ -305,6 +309,8 @@ class _LoginCapture:
         url = self._URL.fullmatch(text)
         lower = text.lower()
         with self._lock:
+            if code or url:
+                self._challenge = True
             if code and code.group(1) == code.group(1).upper():
                 self._code = code.group(1)
             if url:
@@ -313,28 +319,30 @@ class _LoginCapture:
                     any(word in lower for word in ("invalid", "error", "failed"))):
                 self._config_error = True
 
-    def _drain(self, stream):
-        line = bytearray()
-        overflow = False
+    def feed(self, label, chunk):
+        line = self._partial.get(label, b"")
+        parts = chunk.split(b"\n")
+        for index, part in enumerate(parts):
+            if line is not None:
+                line = line + part if len(line) + len(part) <= self._LINE_LIMIT else None
+            if index < len(parts) - 1:
+                if line:
+                    self._parse(line)
+                line = b""
+        self._partial[label] = line
+
+    def saw_challenge(self):
+        with self._lock:
+            return self._challenge
+
+    def _drain(self, label, stream):
         try:
             while True:
                 chunk = stream.read(4096)
                 if not chunk:
                     break
-                for b in chunk:
-                    if b == 10:
-                        if not overflow:
-                            self._parse(bytes(line))
-                        line.clear()
-                        overflow = False
-                    elif not overflow:
-                        if len(line) >= self._LINE_LIMIT:
-                            line.clear()
-                            overflow = True
-                        else:
-                            line.append(b)
-            if line and not overflow:
-                self._parse(bytes(line))
+                self.feed(label, chunk)
+            self.feed(label, b"\n")
         except (OSError, ValueError, TypeError):
             pass
         finally:
@@ -359,10 +367,13 @@ def _login_failure(role, config_error=False):
     return {"errorCode": "login_process_failed", "errorMessage": "授权程序未成功完成，请检查宿主登录状态后重试。"}
 
 
-def _start_official_login(role: str, public_dir: Path | None, region: str | None = None) -> subprocess.Popen:
-    from headless_desktop import _verify_pinned_cli_binary
+@contextmanager
+def _official_login_command(role: str, public_dir: Path | None, region: str | None):
+    from contextlib import nullcontext
     from trisession.admin_auth import active_console_session_id
     from trisession.cc_switch_engine import _medium_desktop_identity
+    from trisession.cli_contract import verified_cli_version
+    from trisession.cli_trust import verified_cli
 
     token = get_current_windows_token_identity()
     if os.name != "nt" or public_dir is None or not _medium_desktop_identity(token):
@@ -375,12 +386,17 @@ def _start_official_login(role: str, public_dir: Path | None, region: str | None
         raise PermissionError("medium_desktop_required")
     args = OFFICIAL_LOGIN_ARGS[role]
     if role == "kimiwork":
-        exe = Path(os.environ["SystemRoot"]) / "explorer.exe"
+        launch = nullcontext({"path": Path(os.environ["SystemRoot"]) / "explorer.exe"})
         args = (r"shell:AppsFolder\com.moonshot.kimichat",)
     else:
-        exe = _verify_pinned_cli_binary(role, config["cli"][role], allow_opt_in=True)
-        if role == "kimicode" and region == "global":
-            args = ("login", "--region", "global")
+        pin = config["cli"][role]
+        if role == "dsh":
+            from trisession.cli_repin import desktop_pin
+            pin, _ = desktop_pin(public_dir, role, credential=config.get("credential"))
+        launch = verified_cli(role, pin, allow_opt_in=True,
+                              **({"public_dir": public_dir} if role == "codex" else {}))
+        if role == "kimicode" and region in kimi_renewal.REGIONS:
+            args = ("login", "--region", region)
     # The native login window gets the desktop profile and OS settings. Provider
     # overrides, injected Node options and secrets from the board's env stay local.
     names = {
@@ -390,12 +406,74 @@ def _start_official_login(role: str, public_dir: Path | None, region: str | None
         "TEMP", "TMP", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
     }
     env = {k: v for k, v in os.environ.items() if k.upper() in names}
-    runtime_home = Path.home()
+    with launch as identity:
+        if role != "kimiwork":
+            verified_cli_version(role, identity)
+        yield [str(identity["path"]), *args], env
+
+
+def _start_official_login(role: str, public_dir: Path | None, region: str | None = None) -> subprocess.Popen:
     options = {"creationflags": 0 if role in MANUAL_LOGIN_ROLES else subprocess.CREATE_NEW_CONSOLE}
     if role == "kimicode":
         options.update(creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-    return subprocess.Popen([str(exe), *args], cwd=runtime_home, env=env, shell=False, **options)
+    with _official_login_command(role, public_dir, region) as (argv, env):
+        return subprocess.Popen(argv, cwd=Path.home(), env=env, shell=False, **options)
+
+
+_KIMI_LOGIN_ERRORS = {
+    "kimi_renewal_required": "当前凭据无法静默续期，请确认后换号或强制重登。",
+    "kimi_renewal_timeout": "授权程序已超时。请重新发起。",
+    "kimi_credential_unverified": "Kimi CLI 尚未写入可验证的新凭据。",
+    "kimi_credential_commit_unavailable": "系统未能安全更新 Kimi 凭据，请在官方 Kimi Code 完成操作。",
+    "kimi_region_mismatch": "地区与 Kimi Code 当前官方配置不一致，请先在官方客户端切换地区。",
+    "kimi_switch_conflict": "授权期间 Kimi Code 凭据或配置发生变化，请重新确认后重试。",
+}
+
+
+def _run_managed_kimi_login(public_dir, region, mode, capture, cancelled):
+    from trisession.headless_job import run_headless_process
+
+    with _official_login_command("kimicode", public_dir, region) as (argv, env):
+        doctor = run_headless_process([argv[0], "doctor", "config"], Path.home(), env=env,
+                                      timeout=15, output_limit=64 * 1024, cancelled=cancelled)
+        if doctor.status != "exited" or doctor.exit_code != 0:
+            raise kimi_renewal.KimiAuthError("kimi_config_invalid")
+
+        opened = False
+
+        def observe(label, chunk):
+            nonlocal opened
+            capture.feed(label, chunk)
+            if mode == "switch" and not opened:
+                code, url = _kimi_device_challenge(capture, region)
+                if code and url:
+                    opened = True
+                    try:
+                        os.startfile(url + "?" + urlencode({"user_code": code}))
+                    except OSError:
+                        pass  # The same verified URL remains available in the workbench.
+
+        def launch(stage, selected_region, timeout):
+            # The standalone CLI finds powershell.exe through PATH for its browser opener.
+            # Open only a validated official device URL after an explicit switch confirmation.
+            return run_headless_process(
+                argv, stage, env={**{k: v for k, v in env.items() if k.upper() != "PATH"},
+                                  "PATH": "", "KIMI_CODE_HOME": str(stage)}, timeout=timeout,
+                output_limit=64 * 1024, on_output=observe,
+                cancelled=lambda: cancelled() or (mode == "renew" and capture.saw_challenge()),
+            )
+
+        return kimi_renewal.run_login(Path.home(), region=region, mode=mode, launch=launch,
+                                      cancelled=cancelled, saw_challenge=capture.saw_challenge)
+
+
+def _kimi_device_challenge(capture, region):
+    code, url, _ = capture.snapshot()
+    domains = ("kimi.ai", "www.kimi.ai") if region == "global" else ("kimi.com", "www.kimi.com")
+    if code and url and urlsplit(url).netloc in domains:
+        return code, url
+    return None, None
 
 
 def _draft_messages(raw: bytes) -> list[str]:
@@ -1017,6 +1095,8 @@ def make_handler(
     login_lock = threading.Lock()
     login_children: dict[str, tuple[str, subprocess.Popen, bytes | None, _LoginCapture | None,
                                     tuple[str | None, str | None]]] = {}
+    kimi_login: dict[str, Any] = {}
+    kimi_confirmation: dict[str, Any] = {}
     blueprint_lock = threading.RLock()
     gate_lock = threading.RLock()
     lead_session_lock = threading.RLock()
@@ -2894,6 +2974,8 @@ def make_handler(
                     local_discusser=lead_discusser,
                     enable_local_cli=bool(enable_local_lead_cli),
                     cli_pins=resolved_pins,
+                    cli_public_dir=Path(shared_config_dir)
+                    if shared_config_dir is not None and lead_cli_pins is None else None,
                     require_pin=bool(enable_local_lead_cli and lead_discusser is None),
                     resume_session_id=cached_resume_sid,
                     resume_controller=cached_controller,
@@ -3334,6 +3416,8 @@ def make_handler(
                     local_synthesizer=lead_synthesizer,
                     enable_local_cli=bool(enable_local_lead_cli),
                     cli_pins=resolved_pins,
+                    cli_public_dir=Path(shared_config_dir)
+                    if shared_config_dir is not None and lead_cli_pins is None else None,
                     require_pin=bool(enable_local_lead_cli and lead_synthesizer is None),
                     deadline=req_deadline,
                     timeout_sec=min(lead_router.DEFAULT_DISCUSS_TIMEOUT_SEC, max(0.05, req_deadline - time.monotonic())),
@@ -4455,15 +4539,37 @@ def make_handler(
             if not set(data) <= {"roles", "force"}:
                 self._draft_error(400, "bad_quota_refresh_request")
                 return
+            roles = data.get("roles")
+            if roles is not None and (not isinstance(roles, list) or
+                                      any(not isinstance(role, str) for role in roles)):
+                self._draft_error(400, "bad_quota_refresh_request")
+                return
             try:
                 snap = self._get_quota_pools_snapshot(force_refresh=True)
             except (OSError, ValueError, RuntimeError):
                 self._draft_error(503, "quota_pools_unavailable")
                 return
+            sidecar = {}
+            pool = (snap.get("pools") or {}).get(kimi_renewal.POOL_ID, {})
+            if (shared_config_dir and pool.get("reauthRole") == "kimicode"
+                    and pool.get("status") == "refresh_pending"
+                    and (not roles or "kimicode" in roles)):
+                try:
+                    profile = kimi_renewal.managed_profile(Path.home())
+                    with login_lock:
+                        mode = kimi_login.get("mode") if kimi_login.get("state") in ("active", "refreshing") else None
+                    if mode or kimi_renewal.due_for_renewal(profile):
+                        outcome = self._start_managed_kimi_login(profile.region, "renew", auto=True)
+                    else:
+                        outcome = {"state": "failed", "errorCode": "kimi_renewal_required"}
+                except _LOCAL_PROBE_ERRORS:
+                    outcome = {"state": "failed", "errorCode": "credential_dialog_unavailable"}
+                sidecar["kimiRenewal"] = {"mode": "renew", "poolId": kimi_renewal.POOL_ID, **outcome}
             self._draft_json(200, {
                 "ok": True,
                 "updatedAt": snap.get("syncedAt", ""),
                 **snap,
+                **sidecar,
                 "serverEpoch": server_epoch,
             })
 
@@ -5245,14 +5351,111 @@ def make_handler(
                 return
             self._draft_json(200, {"ok": True, "action": action})
 
+        def _start_managed_kimi_login(self, region: str, mode: str, *, auto=False):
+            with login_lock:
+                if kimi_login.get("state") in ("active", "refreshing"):
+                    if (region, mode) != (kimi_login["region"], kimi_login["mode"]):
+                        return {"state": "failed", "errorCode": "credential_dialog_busy"}
+                    keys = ("loginReceipt", "role", "poolId", "mode", "region", "pollExpiresAt")
+                    return {"state": "active", **{key: kimi_login[key] for key in keys}}
+                if auto and kimi_login.get("state") == "failed" and time.monotonic() < kimi_login["ended"] + 60:
+                    return {"state": "failed", "errorCode": kimi_login["errorCode"]}
+                if not shared_config_dir:
+                    return {"state": "failed", "errorCode": "credential_dialog_unavailable"}
+                receipt = "login-" + secrets.token_hex(12)
+                capture = _LoginCapture()
+                initial = {"state": "active", "loginReceipt": receipt, "role": "kimicode",
+                           "poolId": kimi_renewal.POOL_ID, "mode": mode, "region": region,
+                           "pollExpiresAt": int((time.time() + (95 if mode == "renew" else 335)) * 1000)}
+                kimi_login.clear()
+                kimi_login.update(initial, capture=capture)
+
+                def run():
+                    try:
+                        renewed = _run_managed_kimi_login(Path(shared_config_dir), region, mode,
+                                                         capture, sse_stop.is_set)
+                    except (*_LOCAL_PROBE_ERRORS, KeyError, ImportError) as exc:
+                        code = str(exc) if type(exc) is kimi_renewal.KimiAuthError else ""
+                        config_error = code == "kimi_config_invalid" or capture.snapshot()[2]
+                        result = {"state": "failed", **_login_failure("kimicode", config_error)}
+                        if code in _KIMI_LOGIN_ERRORS:
+                            result.update(errorCode=code, errorMessage=_KIMI_LOGIN_ERRORS[code])
+                    else:
+                        with login_lock:
+                            kimi_login["state"] = "refreshing"
+                        refreshed = False
+                        try:
+                            snap = self._get_quota_pools_snapshot(force_refresh=True)
+                            pool = (snap.get("pools") or {}).get(kimi_renewal.POOL_ID, {})
+                            refreshed = (not (snap.get("cache") or {}).get("stale")
+                                         and pool.get("status") == "ok" and bool(pool.get("subPools")))
+                        except _LOCAL_PROBE_ERRORS:
+                            pass
+                        result = {"state": "completed", "renewed": renewed, "quotaRefreshed": refreshed}
+                    with login_lock:
+                        kimi_login.update(result, ended=time.monotonic())
+                        kimi_login.pop("capture", None)
+
+                threading.Thread(target=run, name="teamup-kimi-login", daemon=True).start()
+                return initial
+
+        def _managed_kimi_login_post(self, data) -> None:
+            if (not set(data) <= {"role", "poolId", "region", "mode", "confirmation"}
+                    or data.get("mode", "renew") not in ("renew", "switch")
+                    or ("confirmation" in data and data.get("mode") != "switch")
+                    or ("region" in data and data["region"] not in kimi_renewal.REGIONS)):
+                self._draft_error(400, "bad_credential_dialog_request")
+                return
+            try:
+                cc = Path(cc_switch_dir) if cc_switch_dir is not None else cc_switch_engine.default_cc_switch_dir()
+                if data.get("poolId") != kimi_renewal.POOL_ID or not quota_pool.managed_kimi_available(cc):
+                    self._draft_error(409, "credential_dialog_unavailable")
+                    return
+                region = kimi_renewal.managed_profile(Path.home()).region
+            except _LOCAL_PROBE_ERRORS as exc:
+                code = str(exc) if type(exc) is kimi_renewal.KimiAuthError else ""
+                self._draft_error(409, code if code in (*_KIMI_LOGIN_ERRORS, "kimi_config_invalid")
+                                  else "credential_dialog_unavailable")
+                return
+            if data.get("region", region) != region:
+                self._draft_error(409, "kimi_region_mismatch")
+                return
+            mode = data.get("mode", "renew")
+            if mode == "switch":
+                with login_lock:
+                    if kimi_login.get("state") in ("active", "refreshing"):
+                        self._draft_error(409, "credential_dialog_busy")
+                        return
+                    confirmation = data.get("confirmation")
+                    scope = (data["poolId"], region)
+                    now = time.monotonic()
+                    if confirmation is None:
+                        nonce = "confirm-" + secrets.token_hex(16)
+                        kimi_confirmation.update(nonce=nonce, scope=scope, expires=now + 60)
+                        self._draft_json(200, {"ok": True, "state": "confirmation_required", "confirmation": nonce})
+                        return
+                    if (not isinstance(confirmation, str) or not re.fullmatch(r"confirm-[0-9a-f]{32}", confirmation)
+                            or not secrets.compare_digest(confirmation, kimi_confirmation.get("nonce", ""))
+                            or scope != kimi_confirmation.get("scope")
+                            or now >= kimi_confirmation.get("expires", 0)):
+                        self._draft_error(409, "credential_confirmation_invalid")
+                        return
+                    kimi_confirmation.clear()
+            started = self._start_managed_kimi_login(region, mode)
+            self._draft_json(409 if started["state"] == "failed" else 202,
+                             {"ok": started["state"] != "failed", "code": started.get("errorCode"), **started})
+
         def _ops_credential_dialog_post(self) -> None:
             data = self._read_json_post()
             if data is None:
                 return
+            role = str(data.get("role") or "").strip().lower()
+            if role == "kimicode" and (shared_config_dir is not None or "mode" in data):
+                self._managed_kimi_login_post(data)
+                return
             if set(data) not in ({"role"}, {"role", "poolId"}, {"role", "poolId", "region"}):
                 self._draft_error(400, "bad_credential_dialog_request")
                 return
-            role = str(data.get("role") or "").strip().lower()
             if role not in REAUTH_ROLES:
                 self._draft_error(400, "unsupported_credential_role")
                 return
@@ -5335,6 +5538,17 @@ def make_handler(
                 self._draft_error(400, "bad_credential_dialog_request")
                 return
             with login_lock:
+                if receipt == kimi_login.get("loginReceipt"):
+                    result = {key: value for key, value in kimi_login.items() if key not in ("capture", "ended")}
+                    if result["state"] in ("active", "refreshing"):
+                        capture = kimi_login["capture"]
+                        result["state"] = "active"
+                        if result["mode"] == "switch" and kimi_login["state"] == "active":
+                            user_code, verification_url = _kimi_device_challenge(capture, result["region"])
+                            if user_code and verification_url:
+                                result.update(userCode=user_code, verificationUrl=verification_url)
+                    self._draft_json(200, {"ok": True, **result})
+                    return
                 match = next(((role, info) for role, info in login_children.items() if info[0] == receipt), None)
                 if match is None:
                     self._draft_error(404, "login_receipt_not_found")
@@ -5410,6 +5624,15 @@ def make_handler(
                 return
             if path == SESSIONS_REBIND_REQUEST_PATH:
                 self._sessions_rebind_request_post()
+                return
+            if path == OPS_CLI_REPIN_PATH:
+                data = self._read_json_post()
+                if data is None:
+                    return
+                if set(data) != {"role"} or data["role"] not in ("dsh", "zcode"):
+                    self._draft_error(400, "repin_invalid_request")
+                    return
+                self._enqueue_admin_post("enqueue_cli_repin", payload={"role": data["role"]})
                 return
             if path == APPROVAL_FOCUS_PATH:
                 self._approval_focus_post()

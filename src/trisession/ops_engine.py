@@ -600,19 +600,29 @@ def _win32_query_scm_service(name: str) -> str | None:
         advapi32.CloseServiceHandle(mgr)
 
 
-_ALLOWED_CLI_ERROR_CODES = frozenset({
-    "binary_missing",
-    "pin_mismatch",
-    "asar_pin_mismatch",
-    "cli_untrusted_path",
-    "cli_permission_denied",
-    "cli_probe_error",
-})
+_CLI_ERROR_LABELS = {
+    "binary_missing": "未找到 CLI 程序",
+    "pin_mismatch": "CLI SHA-256 校验未通过",
+    "asar_pin_mismatch": "CLI 伴随文件 SHA-256 校验未通过",
+    "cli_untrusted_path": "CLI 安装路径校验未通过",
+    "cli_permission_denied": "无法读取 CLI 以完成校验",
+    "cli_probe_error": "CLI 校验暂不可用",
+    "signature_invalid": "CLI 官方签名校验未通过",
+    "cli_incompatible_flags": "CLI 缺少 Team up 所需参数",
+    "repin_required": "CLI 伴随文件已变化，待确认信任",
+}
+_CLI_TRUST_MODES = frozenset({"pinned_sha256", "authenticode_publisher", "re_pinned_high_il"})
 
+
+def _cli_host_config(item: Mapping[str, Any], ready_reason: str) -> dict[str, Any]:
+    if item["status"] == "ready":
+        return {"present": True, "reason": ready_reason}
+    return {"present": True, "needs_attention": True,
+            "reason": _CLI_ERROR_LABELS[item["errorCode"]]}
 
 def cli_version_label(value: Any) -> str:
     if isinstance(value, str) and re.fullmatch(
-        r"v?[0-9]{1,5}(?:\.[0-9]{1,6}){1,3}(?:-(?:alpha|beta|rc)(?:\.[0-9]{1,4})?)?", value,
+        r"v?[0-9]{1,5}(?:\.[0-9]{1,6}){1,3}(?:-(?:alpha|beta|rc)(?:\.[0-9]{1,4}){0,2})?", value,
     ):
         return value
     return ""
@@ -632,21 +642,41 @@ def sanitize_cli_health(raw: Any) -> dict[str, Any]:
                 or item.get("configured", True) is not True or type(item.get("pinVerified")) is not bool):
             continue
         pin_verified = item["pinVerified"]
-        cache_strategy = str(item.get("cacheStrategy") or "")
-        if cache_strategy not in {"task_scoped_session_reuse", "static_prefix"}:
+        cache_strategy = item.get("cacheStrategy")
+        if cache_strategy not in ("task_scoped_session_reuse", "static_prefix"):
             cache_strategy = ""
-        err_code = str(item.get("errorCode") or "").strip()
-        if err_code not in _ALLOWED_CLI_ERROR_CODES:
-            err_code = "cli_probe_error" if item.get("error") else ""
-        ver = cli_version_label(item.get("version"))
+        code = item.get("errorCode")
+        reported_error = bool(code or item.get("error"))
+        err_code = code if isinstance(code, str) and code in _CLI_ERROR_LABELS else "cli_probe_error"
+        version = cli_version_label(item.get("version"))
+        pinned_version = cli_version_label(item.get("pinnedVersion"))
+
+        # Legacy reports used the pinned version even when the file failed its
+        # pin. Only the matching pin makes that version valid for the CLI row.
+        legacy = "status" not in item and "trustMode" not in item
+        trust_mode = "pinned_sha256" if legacy and pin_verified else item.get("trustMode")
+        raw_status = "ready" if legacy and pin_verified else item.get("status")
+        ready = (raw_status == "ready" and isinstance(trust_mode, str)
+                 and trust_mode in _CLI_TRUST_MODES and not reported_error
+                 and (trust_mode != "pinned_sha256" or pin_verified))
+        needs_review = raw_status == "needs_review" and err_code == "repin_required" and trust_mode is None
+        status = "ready" if ready else "needs_review" if needs_review else "unavailable"
+        if legacy and not pin_verified:
+            pinned_version, version = pinned_version or version, ""
+        availability = "pin_verified_on_demand" if ready and trust_mode == "pinned_sha256" else (
+            "trusted_on_demand" if ready else status
+        )
         roles_out[role] = {
-            "configured": bool(item.get("configured", True)),
+            "configured": True,
             "pinVerified": pin_verified,
-            "availability": "pin_verified_on_demand" if pin_verified else "unavailable",
+            "status": status,
+            "trustMode": trust_mode if ready else None,
+            "availability": availability,
             "mode": "headless_cli_on_demand",
             "cacheStrategy": cache_strategy,
-            "version": ver,
-            **({"errorCode": err_code} if err_code else {}),
+            "version": version,
+            **({"pinnedVersion": pinned_version} if pinned_version else {}),
+            **({"errorCode": err_code} if not ready else {}),
         }
     if not roles_out:
         return {}
@@ -660,7 +690,7 @@ def sanitize_cli_health(raw: Any) -> dict[str, Any]:
         "deploymentId": dep_id,
         "checkedAt": safe_checked,
         "cliCount": len(roles_out),
-        "verifiedCount": sum(1 for v in roles_out.values() if v.get("pinVerified")),
+        "verifiedCount": sum(v["status"] == "ready" for v in roles_out.values()),
         "roles": roles_out,
     }
 
@@ -743,10 +773,7 @@ def probe_local_ops_state(
             elif not present:
                 host_configs[host] = {"present": False, "reason": "未检测到 coordinator-client.json"}
             elif cli_info is not None:
-                if cli_info.get("pinVerified"):
-                    host_configs[host] = {"present": True, "reason": "本机 CLI 校验通过 · 无头+终验就绪"}
-                else:
-                    host_configs[host] = {"present": True, "needs_attention": True, "reason": "无头 CLI SHA-256 校验未通过"}
+                host_configs[host] = _cli_host_config(cli_info, "本机 CLI 校验通过 · 无头+终验就绪")
             else:
                 host_configs[host] = {"present": True, "unverified": True, "reason": "终验配置在位 · 无头 CLI 探活未就绪"}
         elif host == "kimiwork":
@@ -758,10 +785,7 @@ def probe_local_ops_state(
             if not present:
                 host_configs[host] = {"present": False, "reason": f"未检测到 {host} 部署配置"}
             elif cli_info is not None:
-                if cli_info.get("pinVerified"):
-                    host_configs[host] = {"present": True, "reason": "本机 CLI 校验通过（按需无头待命）"}
-                else:
-                    host_configs[host] = {"present": True, "needs_attention": True, "reason": "无头 CLI SHA-256 校验未通过"}
+                host_configs[host] = _cli_host_config(cli_info, "本机 CLI 校验通过（按需无头待命）")
             else:
                 host_configs[host] = {"present": True, "unverified": True, "reason": f"{host} 配置在位 · 无头 CLI 探活未就绪"}
 
@@ -781,8 +805,8 @@ def probe_local_ops_state(
         zcli = cli_roles.get("zcode") if isinstance(cli_roles.get("zcode"), dict) else None
         verified = model_probe.read_verified_zcode_selection(zprofile) if zprofile_exists else None
         zmodel = _redact_text(verified[1]) if verified else ""
-        if zcli is not None and not zcli.get("pinVerified"):
-            host_configs["zcode"] = {"present": True, "needs_attention": True, "reason": "无头 CLI SHA-256 校验未通过"}
+        if zcli is not None and zcli["status"] != "ready":
+            host_configs["zcode"] = _cli_host_config(zcli, "")
         elif not verified:
             host_configs["zcode"] = {"present": True, "needs_attention": True, "reason": "隔离凭据待验证或需处理"}
         elif zcli is None:

@@ -907,6 +907,53 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
                 path.write_bytes(b" " * 65537 + json.dumps(body).encode())
                 self.assertIsNone(ops_engine._read_cli_health_snapshot(dep, path))
 
+    def test_cli_health_trust_status_and_legacy_are_fail_closed_and_idempotent(self):
+        raw = {
+            "schema": "teamup.cli_health.v1",
+            "deploymentId": "DEP-SIX-PROD-12345678",
+            "checkedAt": 1000,
+            "roles": {
+                "codex": {"pinVerified": False, "status": "ready",
+                          "trustMode": "authenticode_publisher", "version": "2.3.4", "pinnedVersion": "1.2.3"},
+                "kimicode": {"pinVerified": True, "version": "3.4.5"},
+                "antigravity": {"pinVerified": True, "status": "ready", "version": "2.3.4"},
+                "dsh": {"pinVerified": False, "status": "needs_review", "trustMode": None,
+                        "errorCode": "repin_required", "version": "2.3.4", "pinnedVersion": "2.3.3"},
+                "opencode": {"pinVerified": True, "status": "ready", "trustMode": "pinned_sha256",
+                             "errorCode": "cli_incompatible_flags", "path": "secret-path"},
+                "zcode": {"pinVerified": False, "version": "1.0.0", "errorCode": "pin_mismatch"},
+                "kimiwork": {"pinVerified": True},
+            },
+        }
+        value = ops_engine.sanitize_cli_health(raw)
+        self.assertEqual(ops_engine.sanitize_cli_health(value), value)
+        self.assertEqual(value["verifiedCount"], 2)
+        roles = value["roles"]
+        self.assertNotIn("kimiwork", roles)
+        self.assertEqual(roles["codex"]["availability"], "trusted_on_demand")
+        self.assertFalse(roles["codex"]["pinVerified"])
+        self.assertEqual(roles["kimicode"]["trustMode"], "pinned_sha256")
+        self.assertEqual(roles["kimicode"]["availability"], "pin_verified_on_demand")
+        self.assertEqual(roles["antigravity"]["status"], "unavailable")
+        self.assertIsNone(roles["antigravity"]["trustMode"])
+        self.assertEqual(roles["dsh"]["status"], "needs_review")
+        self.assertEqual(roles["dsh"]["pinnedVersion"], "2.3.3")
+        self.assertEqual(roles["dsh"]["version"], "2.3.4")
+        self.assertEqual(roles["opencode"]["status"], "unavailable")
+        self.assertEqual(roles["opencode"]["errorCode"], "cli_incompatible_flags")
+        self.assertNotIn("secret-path", json.dumps(value))
+        self.assertEqual(roles["zcode"]["pinnedVersion"], "1.0.0")
+        self.assertEqual(roles["zcode"]["version"], "")
+
+        for extra in ({"trustMode": "unknown"}, {"status": "unknown"}, {"errorCode": "raw-secret"},
+                      {"trustMode": "pinned_sha256"}, {"status": "needs_review", "errorCode": "repin_required"}):
+            with self.subTest(extra=extra):
+                candidate = {**raw["roles"]["codex"], **extra}
+                sanitized = ops_engine.sanitize_cli_health({**raw, "roles": {"codex": candidate}})
+                self.assertEqual(sanitized["verifiedCount"], 0)
+                self.assertIsNone(sanitized["roles"]["codex"]["trustMode"])
+                self.assertNotIn("raw-secret", json.dumps(sanitized))
+
     def test_probe_local_ops_state_verifies_scm_and_cli_health_honestly(self):
         import time as _time
         with tempfile.TemporaryDirectory() as tmp:
@@ -953,6 +1000,21 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
             )
             self.assertEqual(card_ok["overallStatus"], "healthy")
             self.assertFalse(card_ok["locksVerified"])
+
+            health_data = json.loads(health.read_bytes())
+            health_data["roles"].update({
+                "codex": {"status": "ready", "trustMode": "authenticode_publisher", "pinVerified": False},
+                "dsh": {"status": "needs_review", "pinVerified": False, "errorCode": "repin_required"},
+                "kimicode": {"status": "unavailable", "pinVerified": False, "errorCode": "cli_incompatible_flags"},
+            })
+            health.write_text(json.dumps(health_data), encoding="utf-8")
+            probed_trust = ops_engine.probe_local_ops_state(
+                pub, deployment_id="DEP-SIX-PROD-62b3fb19", cli_health_path=health,
+                service_querier=lambda _name: "Running",
+            )
+            self.assertFalse(probed_trust["host_configs"]["codex"].get("needs_attention", False))
+            self.assertIn("待确认信任", probed_trust["host_configs"]["dsh"]["reason"])
+            self.assertIn("所需参数", probed_trust["host_configs"]["kimicode"]["reason"])
 
             probed_down = ops_engine.probe_local_ops_state(
                 pub,

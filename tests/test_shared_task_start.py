@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -289,6 +290,32 @@ class SharedTaskStartTests(unittest.TestCase):
             conn.execute("DROP TRIGGER veto_queue_start")
         start.advance(self.service, self.deployment)
         self.assertEqual(self._draft_status(valid)["state"], "committed")
+
+    def test_cli_identity_required_at_proposal_and_bound_at_start_and_queue_promotion(self):
+        active = self.decide(self._submit_draft("c"))["taskId"]
+        self.service._headless_runner_roles = ("kimicode",)
+        self.service._headless_require_cli_identity = True
+        self.draft.update(request_id="start-" + "d" * 32, plan={"codex": "Review", "kimicode": "Execute"})
+        self.assertEqual(self.propose()["code"], "headless_cli_identity_unverified")
+        original = {"cliSha256": "a" * 64, "cliVersion": "2.8.1", "trustMode": "pinned_sha256",
+                    "cliIdentityDigest": "b" * 64}
+        updated = {**original, "cliSha256": "c" * 64, "cliVersion": "2.9.0",
+                   "trustMode": "authenticode_publisher", "cliIdentityDigest": "d" * 64}
+        observations = {"kimicode": (time.monotonic(), original)}
+        self.service._headless_cli_identities = observations
+        self.assertEqual(self.propose()["state"], "pending")
+        card = self.card()
+        self.assertEqual(card["cliExecutionIdentities"], {"kimicode": original})
+        observations["kimicode"] = (time.monotonic(), updated)
+        self.assertEqual(self.decide(card)["code"], "stale")
+        observations["kimicode"] = (time.monotonic(), original)
+        self.assertEqual(self.decide(card)["state"], "queued")
+        observations["kimicode"] = (time.monotonic(), updated)
+        with self.service.store.connect() as conn:
+            conn.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(card)["state"], "stale")
+        self.assertEqual(len(self.service.store.rows("tasks")), 1)
 
     def test_legacy_draft_migration_preserves_existing_pending_and_committed_rows(self):
         active_card = self._submit_draft("c")

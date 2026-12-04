@@ -76,8 +76,9 @@ class SSRFBlockedError(ValueError):
 
 
 class _InflightFetch:
-    def __init__(self) -> None:
+    def __init__(self, credential_revision) -> None:
         self.event = threading.Event()
+        self.credential_revision = credential_revision
         self.result: dict[str, Any] | None = None
         self.error: BaseException | None = None
 
@@ -415,6 +416,34 @@ def _is_default_cc_switch_dir(cc_dir: Path) -> bool:
         return cc_dir.resolve() == cc_switch_engine.default_cc_switch_dir().resolve()
     except OSError:
         return False
+
+
+def managed_kimi_available(cc_dir: Path) -> bool:
+    from .kimi_renewal import MANAGED_ACCOUNT
+
+    if not _is_default_cc_switch_dir(cc_dir):
+        return False
+    dismissed = _mapping(_safe_read_json(cc_dir / "kimi_accounts.json")).get("dismissed")
+    return not (isinstance(dismissed, (Mapping, list)) and MANAGED_ACCOUNT in dismissed)
+
+
+def _kimi_credential_revision(base_dir: Path):
+    """A native credential replacement invalidates any already-running quota read."""
+    from .kimi_renewal import REGIONS, credential_name
+
+    if not _is_default_cc_switch_dir(base_dir):
+        return ()
+    profile = Path.home() / ".kimi-code"
+    paths = [profile / "region", profile / "config.toml",
+             *(profile / "credentials" / credential_name(region) for region in REGIONS)]
+    identities = []
+    for path in paths:
+        try:
+            stat = path.stat(follow_symlinks=False)
+            identities.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            identities.append(None)
+    return tuple(identities)
 
 
 def _read_cockpit_summaries(
@@ -918,16 +947,6 @@ def _kimi_config(home: Path) -> tuple[str, str]:
     return (url if isinstance(url, str) else ""), _literal_token(opts.get("api_key"))
 
 
-def _kimi_managed_region(home: Path) -> str | None:
-    try:
-        marker = cc_switch_engine._pinned_read_bytes(
-            home / ".kimi-code" / "region", expected_root=home, max_bytes=32
-        ).decode("ascii").strip()
-    except (OSError, ValueError):
-        return None
-    return marker if marker in ("mainland-cn", "global") else None
-
-
 def _yaml_literal(document: str, name: str, indent: int) -> str:
     """Accept a unique literal scalar from the vendor-generated DSH files."""
     values = re.findall(rf"(?m)^ {{{indent}}}{re.escape(name)}:[ \t]*(['\"]?)([A-Za-z0-9._~+:/=-]+)\1[ \t]*\r?$", document)
@@ -1267,7 +1286,7 @@ def _collect_all_pools(
     cockpit_dir: Path | None = None,
     zcode_profile_dir: Path | None = None,
 ) -> dict[str, Any]:
-    from . import model_probe
+    from . import kimi_renewal, model_probe
 
     known_secrets: set[str] = set()
     use_host_fallbacks = _is_default_cc_switch_dir(cc_dir)
@@ -1301,22 +1320,36 @@ def _collect_all_pools(
     kimi_cost = _role_cost_meta(snapshot, "kimicode")
     kimi_accounts = dict(_mapping(_mapping(kimi_data).get("accounts")))
     kimi_service = native.get("kimicode", {}).get("quotaService", "kimi_official")
-    managed = "managed:kimi-code"
+    managed = kimi_renewal.MANAGED_ACCOUNT
     native_region = None
+    managed_available = False
+    managed_credential_busy = False
     if home is not None:
-        native_kimi = _safe_read_json(home / ".kimi-code" / "credentials" / "kimi-code.json")
         dismissed = _mapping(kimi_data).get("dismissed")
         is_dismissed = isinstance(dismissed, (Mapping, list)) and managed in dismissed
+        managed_available = not is_dismissed
+        if managed_available:
+            try:
+                profile = kimi_renewal.managed_profile(home)
+                native_region = profile.region
+                native_kimi = kimi_renewal._token_fields(kimi_renewal._read_credential(profile))
+            except OSError as exc:
+                managed_credential_busy = getattr(exc, "winerror", None) in (32, 6800)
+                native_kimi = None
+            except (RuntimeError, ValueError):
+                native_kimi = None
+        else:
+            native_kimi = None
+            kimi_accounts.pop(managed, None)
         if (native_kimi and ("access_token" in native_kimi or "refresh_token" in native_kimi)
-                and not is_dismissed):
+                and managed_available):
             cached = _mapping(kimi_accounts.get(managed))
             current_access = _literal_token(native_kimi.get("access_token"))
             cached_access = _literal_token(cached.get("access_token") or cached.get("token"))
             identity = ({k: cached[k] for k in ("email", "nickname", "user_id", "base_url", "baseUrl") if k in cached}
                         if current_access and current_access == cached_access else {})
             kimi_accounts[managed] = {**identity, **native_kimi}
-            native_region = _kimi_managed_region(home)
-        if not kimi_accounts and not is_dismissed:
+        elif managed_available:
             kimi_accounts[managed] = {}
     if kimi_accounts:
         _collect_secret_strings(kimi_data, known_secrets)
@@ -1338,9 +1371,11 @@ def _collect_all_pools(
                 host = urlsplit(str(base)).hostname
             except ValueError:
                 host = None
-            region = ((native_region if aid == managed and not (acct.get("base_url") or acct.get("baseUrl")) else None)
+            region = ((native_region if aid == managed else None)
                       or ("global" if host in ("api.kimi.ai", "kimi.ai") else "mainland-cn"))
-            if refresh and (not tok or (expires is not None and expires <= time.time())):
+            if aid == managed and managed_credential_busy:
+                status, st_text, subpools, note = "refresh_pending", "Kimi 凭据正在更新", [], "credential_refresh_in_progress"
+            elif refresh and (not tok or (expires is not None and expires <= time.time())):
                 status, st_text, subpools, note = "refresh_pending", "凭据待 Kimi CLI 续期", [], "credential_refresh_pending"
             elif not tok:
                 status, st_text, subpools, note = "auth_expired", "登录已过期，请重登" if acct else "尚未登录", [], "missing_token"
@@ -1371,6 +1406,8 @@ def _collect_all_pools(
                 "reauthRegion": region,
                 **kimi_cost,
             }
+            if aid == managed and managed_available:
+                pools[pool_id]["reauthRole"] = "kimicode"
             official_current = _mapping(kimi_data).get("current_id") or _mapping(kimi_data).get("default_account_id")
             if kimi_service == "kimi_official" and (aid == official_current or (not official_current and aid == managed)):
                 bindings["kimicode"] = pool_id
@@ -1510,7 +1547,7 @@ def _collect_all_pools(
 
     if home is not None:
         login_providers = {
-            "chatgpt_pro": "codex", "kimi_official": "kimicode", "antigravity": "antigravity",
+            "chatgpt_pro": "codex", "antigravity": "antigravity",
             "deepseek_harness": "dsh", "deepseek_api": "dsh", "zcode": "zcode",
         }
         eligible = ("auth_expired", "refresh_pending", "no_samples", "subscription_unavailable")
@@ -1550,11 +1587,14 @@ def read_quota_pools(
     now: float | None = None,
 ) -> dict[str, Any]:
     """Read-only two-layer Role -> Binding -> QuotaPool snapshot with 60s TTL & single-flight."""
+    from .kimi_renewal import POOL_ID
+
     base_dir = Path(cc_switch_dir) if cc_switch_dir is not None else cc_switch_engine.default_cc_switch_dir()
     cp_key = str(Path(cockpit_dir).resolve()) if cockpit_dir is not None and Path(cockpit_dir).exists() else str(cockpit_dir or "")
     zc_key = str(Path(zcode_profile_dir).resolve()) if zcode_profile_dir is not None and Path(zcode_profile_dir).exists() else str(zcode_profile_dir or "")
     base_key = str(base_dir.resolve()) if base_dir.exists() else str(base_dir)
     cache_key = f"{base_key}|{cp_key}|{zc_key}"
+    revision = _kimi_credential_revision(base_dir)
     eff_now = float(now) if now is not None else time.monotonic()
     fetcher = http_fetcher if http_fetcher is not None else _default_http_fetcher
 
@@ -1563,6 +1603,8 @@ def read_quota_pools(
 
     with _CACHE_LOCK:
         entry = _CACHE.get(cache_key)
+        if entry is not None and entry["credential_revision"] != revision:
+            entry = None
         if not force_refresh and entry is not None:
             age = eff_now - float(entry["ts"])
             if 0.0 <= age < CACHE_TTL_SECONDS:
@@ -1571,7 +1613,7 @@ def read_quota_pools(
                 return cached
 
         existing = _INFLIGHT.get(cache_key)
-        if existing is not None:
+        if existing is not None and existing.credential_revision == revision:
             if not force_refresh and entry is not None:
                 age = eff_now - float(entry["ts"])
                 if 0.0 <= age < STALE_TTL_SECONDS:
@@ -1580,7 +1622,7 @@ def read_quota_pools(
                     return stale_copy
             inflight = existing
         else:
-            inflight = _InflightFetch()
+            inflight = _InflightFetch(revision)
             _INFLIGHT[cache_key] = inflight
             is_leader = True
 
@@ -1593,7 +1635,7 @@ def read_quota_pools(
             return shared_copy
         with _CACHE_LOCK:
             entry = _CACHE.get(cache_key)
-            if entry is not None:
+            if entry is not None and entry["credential_revision"] == revision:
                 fallback = copy.deepcopy(entry["data"])
                 fallback["cache"] = {"ttlSeconds": int(CACHE_TTL_SECONDS), "hit": True, "stale": True}
                 return fallback
@@ -1617,8 +1659,20 @@ def read_quota_pools(
     finally:
         with _CACHE_LOCK:
             if result is not None:
-                _CACHE[cache_key] = {"ts": eff_now, "data": copy.deepcopy(result)}
                 inflight.result = result
-            _INFLIGHT.pop(cache_key, None)
+            if _INFLIGHT.get(cache_key) is inflight:
+                if result is not None:
+                    old_pool = ((entry or {}).get("data") or {}).get("pools", {}).get(POOL_ID, {})
+                    pool = result.get("pools", {}).get(POOL_ID, {})
+                    previous_sample = (entry or {}).get("kimi_sample_ts")
+                    sample_ts = eff_now if pool.get("status") == "ok" and pool.get("subPools") else None
+                    if (pool.get("status") == "refresh_pending" and not pool.get("subPools")
+                            and previous_sample is not None and 0 <= eff_now - previous_sample < STALE_TTL_SECONDS
+                            and old_pool.get("subPools")):
+                        pool.update(subPools=copy.deepcopy(old_pool["subPools"]), stale=True)
+                        sample_ts = previous_sample
+                    _CACHE[cache_key] = {"ts": eff_now, "data": copy.deepcopy(result),
+                                         "credential_revision": revision, "kimi_sample_ts": sample_ts}
+                _INFLIGHT.pop(cache_key, None)
             inflight.event.set()
     return result

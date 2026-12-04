@@ -3948,9 +3948,10 @@
     return { pct: null, label: roleId === "dsh" ? "暂不可查" : "未上报" };
   }
 
-  async function refreshQuotasApi(forcePoolRefresh = false) {
-    if (!forcePoolRefresh && quotaManualRefreshActive) return;
+  async function refreshQuotasApi(forcePoolRefresh = false, afterLogin = false) {
+    if (!forcePoolRefresh && !afterLogin && quotaManualRefreshActive) return;
     const revision = ++quotaReadRevision;
+    const loginRevision = kimiLoginRevision;
     const poolReq = forcePoolRefresh
       ? apiJson("/api/quota-pools/refresh", { method: "POST", body: {}, timeoutMs: 20000 })
       : apiJson("/api/quota-pools");
@@ -3959,9 +3960,13 @@
       apiJson("/api/quotas"),
       apiJson("/api/providers"),
     ]);
-    if (revision !== quotaReadRevision) return;
-    let changed = false;
     const hasPools = qpRes.ok && normalizeQuotaPoolsArray(qpRes.data?.pools).length > 0;
+    const freshPools = hasPools && !qpRes.data.cache?.stale ? qpRes.data : null;
+    if (revision !== quotaReadRevision) {
+      if (forcePoolRefresh && loginRevision === kimiLoginRevision) observeKimiRenewal(qpRes.data, hasPools);
+      return freshPools;
+    }
+    let changed = false;
     if (hasPools) {
       liveQuotaPoolsData = qpRes.data;
       changed = true;
@@ -3986,7 +3991,7 @@
       pendingProviderSwitches = Array.isArray(pRes.data.pendingSwitches) ? pRes.data.pendingSwitches : [];
       if (typeof pRes.data.dbAvailable === "boolean") ccSwitchAvailable = pRes.data.dbAvailable;
     }
-    if (forcePoolRefresh) {
+    if (forcePoolRefresh && loginRevision === kimiLoginRevision && !observeKimiRenewal(qpRes.data, hasPools)) {
       if (hasPools && !qpRes.data.cache?.stale) showToast("额度数据已更新", "ok");
       else showToast(liveQuotaPoolsData ? "额度刷新未确认，显示上次数据" : "暂时无法刷新额度", "warn");
     }
@@ -3998,6 +4003,7 @@
         if (activeTask) renderTaskChatHistory(activeTask);
       }
     }
+    return freshPools;
   }
 
   const switchableApps = new Set(["codex", "kimi", "opencode"]);
@@ -4049,7 +4055,19 @@
   }
 
   const reauthRoles = new Set([...modeRoles, "kimiwork"]);
+  const kimiLoginRegions = new Set(["mainland-cn", "global"]);
+  let kimiLoginRevision = 0;
   const poolLoginActivity = new Map();
+  const lastKimiSamples = new Map();
+
+  function setPoolLoginStatus(pool, region, label, details = {}, tone = "info") {
+    const previous = poolLoginActivity.get(pool.id);
+    const next = { label, region, ...details };
+    if (previous && JSON.stringify(previous) === JSON.stringify(next)) return;
+    poolLoginActivity.set(pool.id, next);
+    if (activeView === "quota") renderQuotaDashboard();
+    if (pool.reauthRole === "kimicode") showToast(label, tone);
+  }
 
   function trustedKimiVerificationUrl(value, userCode) {
     if (typeof value !== "string" || /\s/.test(value)
@@ -4060,25 +4078,84 @@
     return url.href;
   }
 
-  async function requestPoolLogin(pool, region) {
+  const loginErrors = {
+    credential_dialog_busy: "该宿主已有授权正在进行，请先完成当前授权。",
+    credential_dialog_unavailable: "暂时无法打开授权，请刷新后重试。",
+    credential_confirmation_invalid: "换号确认已失效，请重新打开换号确认。",
+    kimi_config_invalid: "Kimi Code 配置校验失败，请在终端运行 kimi doctor config。",
+    kimi_region_mismatch: "Kimi 当前登录地区已变化，请刷新额度页后重试。",
+    kimi_renewal_required: "当前凭据无法续期，请选择换号或重新登录。",
+    kimi_renewal_timeout: "Kimi 凭据续期超时，请检查网络后重试。",
+    kimi_switch_conflict: "Kimi 凭据已被其他操作更新，请刷新后重新确认。",
+    kimi_credential_unverified: "Kimi CLI 未返回可验证的登录凭据，请检查宿主登录状态。",
+    kimi_credential_commit_unavailable: "暂时无法安全保存 Kimi 凭据，请稍后重试。",
+    kimi_quota_refresh_unverified: "授权已完成，额度读取待确认，请稍后刷新。",
+    login_process_failed: "授权程序未成功完成，请检查宿主登录状态后重试。",
+  };
+
+  function showPoolLoginFailure(pool, region, reply, fallback, receipt) {
+    const code = reply?.errorCode || reply?.code;
+    const errorCode = Object.hasOwn(loginErrors, code) ? code : "";
+    setPoolLoginStatus(pool, region, loginErrors[errorCode] || fallback, { error: true, errorCode, receipt }, "warn");
+  }
+
+  function kimiRenewalPending(pool) {
+    return pool?.provider === "kimi_official" && pool.reauthRole === "kimicode" && pool.status === "refresh_pending";
+  }
+
+  function observeKimiRenewal(reply, hasPools) {
+    const renewal = reply?.kimiRenewal;
+    if (!renewal || renewal.mode !== "renew") return false;
+    const pool = normalizeQuotaPoolsArray((hasPools ? reply : liveQuotaPoolsData)?.pools)
+      .find((item) => item.id === renewal.poolId && item.provider === "kimi_official" && item.reauthRole === "kimicode");
+    if (!pool) return false;
+    const current = poolLoginActivity.get(pool.id);
+    if (current?.busy || current?.confirmation || (renewal.loginReceipt && current?.receipt === renewal.loginReceipt)) return true;
+    if (renewal.state === "active" && /^login-[a-f0-9]{24}$/.test(renewal.loginReceipt || "")) {
+      void watchPoolLogin(pool, pool.reauthRegion, "renew", renewal.loginReceipt, renewal.pollExpiresAt);
+      return true;
+    }
+    if (renewal.state === "failed") {
+      showPoolLoginFailure(pool, pool.reauthRegion, renewal, "Kimi 续期未能启动，请稍后重试。");
+      return true;
+    }
+    return false;
+  }
+
+  async function requestPoolLogin(pool, region, mode = "", confirmation = "") {
     const role = pool.reauthRole;
-    if (!reauthRoles.has(role) || poolLoginActivity.get(pool.id)?.busy) return;
-    const state = (label, details = {}) => {
-      const current = poolLoginActivity.get(pool.id);
-      const next = { label, region, ...details };
-      if (current && JSON.stringify(current) === JSON.stringify(next)) return;
-      poolLoginActivity.set(pool.id, next);
-      if (activeView === "quota") renderQuotaDashboard();
-    };
+    const current = poolLoginActivity.get(pool.id);
+    if (!reauthRoles.has(role) || current?.busy) return;
+    if (role === "kimicode" && (!kimiLoginRegions.has(region) || region !== pool.reauthRegion)) {
+      showPoolLoginFailure(pool, region, { code: "kimi_region_mismatch" });
+      return;
+    }
+    if (confirmation && (mode !== "switch" || confirmation !== current?.confirmation || region !== current?.region)) {
+      showPoolLoginFailure(pool, region, null, "换号确认已变化，请重新确认。");
+      return;
+    }
     const body = { role, poolId: pool.id };
-    if (role === "kimicode" && ["mainland-cn", "global"].includes(region)) body.region = region;
-    state("正在打开宿主…", { busy: true });
-    const result = await apiJson("/api/ops/credential-dialog", { method: "POST", body });
+    if (mode) body.mode = mode;
+    if (role === "kimicode") {
+      kimiLoginRevision += 1;
+      body.region = region;
+    }
+    if (confirmation) body.confirmation = confirmation;
+    const state = (label, details = {}, tone = "info") => setPoolLoginStatus(pool, region, label, details, tone);
+    state(mode === "renew" ? "正在通过 Kimi CLI 续期凭据…"
+      : mode === "switch" && !confirmation ? "正在准备换号确认…" : "正在打开宿主…", { busy: true, mode });
+    const result = await apiJson("/api/ops/credential-dialog", { method: "POST", body, timeoutMs: 20000 });
     if (!result.ok) {
-      const message = result.data?.code === "credential_dialog_busy"
-        ? "这个宿主正在授权其他账号或地区，请先完成当前授权。"
-        : result.unavailable ? "打开结果待确认，请检查宿主窗口。" : "暂时无法打开授权窗口，请重试。";
-      state(message, { error: true });
+      showPoolLoginFailure(pool, region, result.data, result.networkError
+        ? "请求已中断，打开结果待确认。" : "授权请求未受理，请刷新后重试。");
+      return;
+    }
+    if (mode === "switch" && !confirmation) {
+      if (result.data?.state === "confirmation_required" && /^confirm-[a-f0-9]{32}$/.test(result.data.confirmation || "")) {
+        state("授权成功后将更换当前 Kimi Official 登录。", { mode, confirmation: result.data.confirmation });
+      } else {
+        showPoolLoginFailure(pool, region, result.data, "未取得换号确认，请稍后重试。");
+      }
       return;
     }
     const receipt = result.data?.loginReceipt;
@@ -4087,41 +4164,66 @@
       return;
     }
     if (!/^login-[a-f0-9]{24}$/.test(receipt || "") || result.data?.state !== "active") {
-      state("暂未收到授权结果，完成后请手动刷新。");
+      showPoolLoginFailure(pool, region, result.data, "未取得授权回执，请刷新后重试。");
       return;
     }
+    await watchPoolLogin(pool, region, mode, receipt, result.data.pollExpiresAt);
+  }
 
-    state("等待宿主授权…", { busy: true });
-    for (let i = 0; i < 60; i += 1) {
+  async function watchPoolLogin(pool, region, mode, receipt, pollExpiresAt) {
+    const state = (label, details = {}, tone = "info") => setPoolLoginStatus(pool, region, label, { mode, receipt, ...details }, tone);
+    const failed = (reply, fallback) => showPoolLoginFailure(pool, region, reply, fallback, receipt);
+    state(mode === "renew" ? "正在通过 Kimi CLI 续期凭据…" : "等待宿主授权…", { busy: true });
+    const watchBudget = mode === "switch" ? 345000 : mode === "renew" ? 105000 : 120000;
+    const localDeadline = Date.now() + watchBudget;
+    const deadline = Number.isFinite(pollExpiresAt) ? Math.min(pollExpiresAt, localDeadline) : localDeadline;
+    for (let i = 0; i <= watchBudget / 2000 && Date.now() < deadline; i += 1) {
       await new Promise((resolve) => window.setTimeout(resolve, 2000));
-      const observed = await apiJson("/api/ops/credential-dialog?receipt=" + encodeURIComponent(receipt));
-      if (!observed.ok || !observed.data?.ok) break;
+      if (poolLoginActivity.get(pool.id)?.receipt !== receipt) return;
+      const observed = await apiJson("/api/ops/credential-dialog?receipt=" + encodeURIComponent(receipt), { timeoutMs: 5000 });
+      if (poolLoginActivity.get(pool.id)?.receipt !== receipt) return;
+      if (!observed.ok || !observed.data?.ok) {
+        if (observed.networkError) continue;
+        failed(observed.data, "授权状态暂不可查，请检查宿主。");
+        return;
+      }
       const reply = observed.data;
       if (reply.state === "active") {
-        const url = role === "kimicode" ? trustedKimiVerificationUrl(reply.verificationUrl, reply.userCode) : "";
+        const url = pool.reauthRole === "kimicode" ? trustedKimiVerificationUrl(reply.verificationUrl, reply.userCode) : "";
         if (url) {
-          state("请在 Kimi 授权页输入设备码", { busy: true, userCode: reply.userCode, url });
+          state("设备码已就绪，请打开 Kimi 授权页。", { busy: true, userCode: reply.userCode, url });
         }
         continue;
       }
       if (reply.state === "completed") {
-        state("正在刷新额度…", { busy: true });
-        await refreshQuotaByRequest();
-        state("授权已完成。");
+        if (mode === "switch") lastKimiSamples.delete(pool.id);
+        state("授权已确认，正在读取额度…", { busy: true });
+        const fresh = await refreshQuotasApi(false, true);
+        if (poolLoginActivity.get(pool.id)?.receipt !== receipt) return;
+        const latestPool = normalizeQuotaPoolsArray(fresh?.pools).find((item) => item.id === pool.id);
+        const refreshed = reply.quotaRefreshed === true && latestPool?.status === "ok"
+          && !latestPool.stale && validPoolSubPools(latestPool).length > 0;
+        if (mode === "renew") {
+          if (!refreshed) {
+            failed(reply, "Kimi 授权已确认，额度读取待确认。");
+          } else {
+            state(reply.renewed === true ? "凭据已续期，额度已刷新" : "当前凭据仍有效，额度已刷新", {}, "ok");
+          }
+        } else if (mode === "switch" && !refreshed) {
+          failed(reply, "Kimi 授权已完成，额度读取待确认。");
+        } else {
+          state(mode === "switch" ? "Kimi 授权已完成，额度已刷新" : "授权已完成。", {}, "ok");
+        }
       } else if (reply.state === "manual") {
         state("请在宿主窗口完成授权，再手动刷新额度。");
       } else if (reply.state === "failed") {
-        const errorCode = typeof reply.errorCode === "string" && /^[a-z][a-z0-9_]{1,63}$/.test(reply.errorCode)
-          ? reply.errorCode : "";
-        const message = typeof reply.errorMessage === "string" && reply.errorMessage.length <= 240
-          && !/[\x00-\x1f\x7f]/.test(reply.errorMessage) ? reply.errorMessage.trim() : "";
-        state(message || "宿主授权失败，请检查登录状态后重试。", { error: true, errorCode });
+        failed(reply, "宿主授权失败，请检查登录状态后重试。");
       } else {
         break;
       }
       return;
     }
-    state("暂未收到授权结果，完成后请手动刷新。");
+    failed(null, "等待授权结果超时，请检查宿主或稍后刷新。");
   }
 
   function renderQuotaPoolView(poolsData) {
@@ -4239,7 +4341,22 @@
     if (!quotaCardsGrid) return;
     const renderPool = (pool, boundRoles) => {
       const card = node("article", "", "quota-agent-card");
-      const subs = validPoolSubPools(pool);
+      const login = poolLoginActivity.get(pool.id);
+      const kimiLogin = pool.provider === "kimi_official" && pool.reauthRole === "kimicode";
+      let subs = validPoolSubPools(pool);
+      let showingPrevious = kimiRenewalPending(pool) && pool.stale === true && subs.length > 0;
+      if (kimiLogin && login?.mode !== "switch") {
+        const account = pool.account;
+        const region = pool.reauthRegion;
+        if (subs.length && pool.status === "ok" && !pool.stale && !poolsData.cache?.stale) {
+          lastKimiSamples.set(pool.id, { account, region, subs });
+        }
+        const previous = lastKimiSamples.get(pool.id);
+        if (!subs.length && kimiRenewalPending(pool) && previous && previous.account === account && previous.region === region) {
+          subs = previous.subs;
+          showingPrevious = true;
+        }
+      }
       const head = node("div", "", "quota-agent-head");
       const meta = node("div", "", "quota-agent-meta");
       const accountName = pool.account || (pool.provider === "kimiwork" ? "桌面端协作托管" : "账号");
@@ -4256,6 +4373,7 @@
 
       if (subs.length) {
         const bars = node("div", "", "quota-bars quota-account-bars");
+        if (showingPrevious) bars.append(node("span", "上次额度", "quota-empty-note"));
         for (const sp of subs) {
           const row = node("div", "", "quota-bar-row");
           row.append(node("span", sp.name), node("span", sp.reset ? `${sp.pct}% · ${sp.reset}` : pctText(sp.pct), "quota-value"));
@@ -4287,30 +4405,43 @@
 
       const choices = node("div", "", "quota-account-actions");
       if (reauthRoles.has(pool.reauthRole)) {
-        const login = poolLoginActivity.get(pool.id);
-        let region = null;
-        if (pool.reauthRole === "kimicode" && ["mainland-cn", "global"].includes(pool.reauthRegion)) {
-          region = node("select", "", "quota-select");
-          region.setAttribute("aria-label", "Kimi 账号授权地区");
-          region.disabled = Boolean(login?.busy);
-          for (const [value, name] of [["mainland-cn", "中国大陆"], ["global", "国际"]]) {
-            const option = node("option", name);
-            option.value = value;
-            region.append(option);
+        if (kimiLogin) {
+          const region = pool.reauthRegion;
+          const renew = node("button", "立即续期", "button button-secondary");
+          renew.type = "button";
+          renew.disabled = Boolean(login?.busy || login?.confirmation);
+          renew.setAttribute("aria-label", "立即续期 Kimi Official");
+          renew.addEventListener("click", () => void requestPoolLogin(pool, region, "renew"));
+          choices.append(renew);
+          if (login?.confirmation) {
+            const confirm = node("button", "继续换号", "button button-secondary");
+            confirm.type = "button";
+            confirm.addEventListener("click", () => void requestPoolLogin(pool, login.region, "switch", login.confirmation));
+            const cancel = node("button", "取消", "button button-secondary");
+            cancel.type = "button";
+            cancel.addEventListener("click", () => setPoolLoginStatus(pool, login.region, "已取消换号。"));
+            choices.append(confirm, cancel);
+          } else {
+            const change = node("button", "换号 / 重新登录", "button button-secondary");
+            change.type = "button";
+            change.disabled = Boolean(login?.busy);
+            change.setAttribute("aria-label", "换号或重新登录 Kimi Official");
+            change.addEventListener("click", () => void requestPoolLogin(pool, region, "switch"));
+            choices.append(change);
           }
-          region.value = login?.region || pool.reauthRegion;
-          choices.append(region);
+        } else {
+          const label = pool.reauthRole === "kimiwork" ? "打开桌面客户端" : "重新登录授权";
+          const reauth = node("button", label, "button button-secondary");
+          reauth.type = "button";
+          reauth.disabled = Boolean(login?.busy);
+          reauth.setAttribute("aria-label", `${label} ${humanRoleName(pool.reauthRole)}`);
+          reauth.addEventListener("click", () => void requestPoolLogin(pool, undefined));
+          choices.append(reauth);
         }
-        const label = pool.reauthRole === "kimiwork" ? "打开桌面客户端" : "重新登录授权";
-        const reauth = node("button", label, "button button-secondary");
-        reauth.type = "button";
-        reauth.disabled = Boolean(login?.busy);
-        reauth.setAttribute("aria-label", `${label} ${humanRoleName(pool.reauthRole)}`);
-        reauth.addEventListener("click", () => void requestPoolLogin(pool, region?.value));
-        choices.append(reauth);
-        if (login) {
+        if (login?.label) {
           const feedback = node("div", "", "quota-login-status");
           feedback.setAttribute("role", login.error ? "alert" : "status");
+          feedback.setAttribute("aria-atomic", "true");
           if (login.errorCode) feedback.dataset.errorCode = login.errorCode;
           feedback.append(node("span", login.label));
           if (login.userCode) {
@@ -6058,6 +6189,70 @@
     if (reviewStatus) reviewStatus.textContent = "审查未能完成，请稍后重试。";
   });
 
+  const cliTrustLabels = {
+    pinned_sha256: "已固定 SHA-256",
+    authenticode_publisher: "官方签名兼容",
+    re_pinned_high_il: "已人工重新固定",
+  };
+  const cliHealthErrors = {
+    binary_missing: "未找到 CLI 程序",
+    pin_mismatch: "SHA-256 校验未通过",
+    asar_pin_mismatch: "伴随文件 SHA-256 校验未通过",
+    cli_untrusted_path: "安装路径校验未通过",
+    cli_permission_denied: "无法读取 CLI 以完成校验",
+    signature_invalid: "官方签名校验未通过",
+    cli_incompatible_flags: "缺少 Team up 所需参数",
+  };
+
+  function cliHealthLine(item) {
+    const versionLabel = (value) => typeof value === "string"
+      && /^v?[0-9]{1,5}(?:\.[0-9]{1,6}){1,3}(?:-(?:alpha|beta|rc)(?:\.[0-9]{1,4}){0,2})?$/.test(value)
+      ? value : "";
+    if (!item || typeof item !== "object") return "CLI · 待核验";
+    const legacy = !Object.hasOwn(item, "status") && !Object.hasOwn(item, "trustMode");
+    const trustedMode = legacy && item.pinVerified === true ? "pinned_sha256" : item.trustMode;
+    const state = legacy && item.pinVerified === true ? "ready" : item.status;
+    const approved = state === "ready" && !item.errorCode && Object.hasOwn(cliTrustLabels, trustedMode)
+      && (trustedMode !== "pinned_sha256" || item.pinVerified === true);
+    const review = state === "needs_review" && item.errorCode === "repin_required" && !trustedMode;
+    const version = legacy && item.pinVerified !== true ? "" : versionLabel(item.version);
+    const pinned = versionLabel(item.pinnedVersion) || (legacy && !version ? versionLabel(item.version) : "");
+    const label = approved ? cliTrustLabels[trustedMode] : review ? "待确认信任"
+      : Object.hasOwn(cliHealthErrors, item.errorCode) ? cliHealthErrors[item.errorCode] : "未通过核验";
+    const versionInfo = review
+      ? pinned && version && pinned !== version ? pinned + " → " + version
+        : version || (pinned ? "已固定 " + pinned + " · 新版本未核实" : "")
+      : version || (pinned ? "已固定 " + pinned : "");
+    return ["CLI", versionInfo, label].filter(Boolean).join(" · ");
+  }
+
+  const cliRepinSending = new Set();
+
+  async function requestCliRepin(role, button) {
+    if (cliRepinSending.has(role)) return;
+    cliRepinSending.add(role);
+    button.disabled = true;
+    try {
+      const out = await apiJson("/api/ops/cli-repin", { method: "POST", body: { role } });
+      const error = out.data?.code;
+      const messages = {
+        repin_runtime_unverified: "请先退出这个宿主的桌面端与 CLI，再申请确认。",
+        repin_active_task: "该端还有在途任务，请在结案后申请。",
+        repin_pending_task: "该端还有待审或排队任务，请先处理这些任务。",
+        repin_write_locked: "该端的写入权限仍待核验，请先完成收权。",
+        repin_unchanged: "伴随文件与已登记摘要一致。",
+      };
+      const message = out.ok && out.data?.requiresHighIl === true
+        ? "已提交新版文件，请在 High IL 审批窗核对摘要。"
+        : Object.hasOwn(messages, error) ? messages[error] : "暂未确认申请结果，请先查看审批队列。";
+      if (opsStatusMsg) opsStatusMsg.textContent = message;
+      showToast(message, out.ok ? "ok" : "warn");
+    } finally {
+      cliRepinSending.delete(role);
+      button.disabled = false;
+    }
+  }
+
   function renderOpsCard(card) {
     if (!opsStatusCard) return;
     if (!card || typeof card !== "object") {
@@ -6144,6 +6339,11 @@
     }
     const hostList = node("div", "", "ops-host-list");
     const hostsMap = card.hosts && typeof card.hosts === "object" ? card.hosts : {};
+    const cliHealth = card.cliHealth;
+    const cliAgeMs = Date.now() - 1000 * cliHealth?.checkedAt;
+    const cliRoles = cliHealth?.schema === "teamup.cli_health.v1" && cliHealth.deploymentId === card.deploymentId
+      && typeof cliHealth.checkedAt === "number"
+      && cliAgeMs >= 0 && cliAgeMs <= 180000 ? cliHealth.roles : null;
     syncOpsRebindZcodeOption(Object.hasOwn(hostsMap, "zcode"));
     for (const [roleId, roleName] of activeDisplayRoles([hostsMap])) {
       const info = hostsMap[roleId];
@@ -6154,6 +6354,17 @@
       hHead.append(node("strong", roleName), node("span", hLabel, "kanban-chip is-" + hTone));
       row.append(hHead);
       if (info.reason) row.append(node("span", info.reason, "ops-host-reason"));
+      if (roleId !== "kimiwork" && (info.status !== "missing" || cliRoles?.[roleId])) {
+        row.append(node("span", cliHealthLine(cliRoles?.[roleId]), "ops-host-reason"));
+      }
+      const cli = cliRoles?.[roleId];
+      if (["dsh", "zcode"].includes(roleId) && cli?.status === "needs_review" && cli.errorCode === "repin_required") {
+        const confirm = node("button", "申请确认新版", "button button-secondary");
+        confirm.type = "button";
+        confirm.disabled = cliRepinSending.has(roleId);
+        confirm.addEventListener("click", () => void requestCliRepin(roleId, confirm));
+        row.append(confirm);
+      }
       if (info.suggestedAction && info.suggestedAction !== "none") {
         row.append(node("span", info.suggestedAction, "ops-host-action"));
       }
@@ -6229,8 +6440,10 @@
 
   let latestRewireStatus = null;
   let latestUpgradeStatus = null;
+  let opsStatusRead = 0;
 
   async function loadOpsStatus() {
+    const seq = ++opsStatusRead;
     if (opsStatusMsg) opsStatusMsg.textContent = "正在读取七端只读自检状态…";
     if (opsRefreshBtn) opsRefreshBtn.disabled = true;
     const [res, rewireRes, upgRes] = await Promise.all([
@@ -6238,6 +6451,7 @@
       apiJson("/api/ops/rewire-status").catch(() => ({ ok: false })),
       apiJson("/api/ops/upgrade-status").catch(() => ({ ok: false })),
     ]);
+    if (seq !== opsStatusRead) return;
     if (opsRefreshBtn) opsRefreshBtn.disabled = false;
     latestRewireStatus = rewireRes?.ok ? rewireRes.data : null;
     latestUpgradeStatus = upgRes?.ok ? upgRes.data : null;
@@ -6254,6 +6468,10 @@
       return;
     }
 
+    if (latestOpsCard?.cliHealth) {
+      latestOpsCard = { ...latestOpsCard, cliHealth: null };
+      renderOpsCard(latestOpsCard);
+    }
     if (res.unavailable) {
       if (opsStatusMsg) opsStatusMsg.textContent = "当前模式未连接运维自检接口（仅在线联调/生产环境可用）。";
       return;

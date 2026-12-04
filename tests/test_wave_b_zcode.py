@@ -76,7 +76,8 @@ class WaveBZCodeTests(unittest.TestCase):
             legacy = {"path": str(exe), "sha256": exe_sha, "entrySha256": entry_sha, "version": "1.2.0"}
             pin = {**legacy, "providerSha256": hashlib.sha256(provider.read_bytes()).hexdigest()}
 
-            with patch.object(desktop, "_zcode_expected_exe", return_value=exe):
+            with patch("trisession.cli_trust._expected_path", return_value=exe), \
+                    patch.object(desktop, "_zcode_expected_exe", return_value=exe):
                 # Without allow_opt_in, reject
                 with self.assertRaises(ValueError):
                     desktop._verify_pinned_cli_binary("zcode", pin, allow_opt_in=False)

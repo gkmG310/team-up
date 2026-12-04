@@ -1,3 +1,4 @@
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -19,7 +20,104 @@ from trisession.headless_job import HeadlessProcessResult, run_headless_process
 from trisession.core import DomainError
 
 
+def fixture_cli(path, pin=None):
+    return nullcontext({"path": Path(path), "pin": pin or {}, "sha256": "a" * 64,
+                        "version": "1.0", "trust_mode": "pinned_sha256", "dependencies": {}})
+
+
 class HeadlessDesktopTests(unittest.TestCase):
+    def test_approved_cli_identity_held_during_version_probe_process_and_verify(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            workspace = root / "attempts" / ("a" * 32)
+            workspace.mkdir(parents=True)
+            location = directory_physical_identity(str(workspace))
+            run = {"id": "a" * 64, "workspace": str(workspace), "verifyMaterial": {},
+                   "workspaceIdentity": [str(location["dev"]), str(location["ino"])]}
+            held = {"path": root / "codex.exe", "sha256": "1" * 64, "version": "",
+                    "trust_mode": "authenticode_publisher", "dependencies": {}, "pin": {}}
+            events = []
+
+            @contextmanager
+            def hold(*_args, **_kwargs):
+                events.append("open")
+                try:
+                    yield held
+                finally:
+                    events.append("close")
+
+            def version(*_args):
+                events.append("version")
+                return "2.1"
+
+            def launch(argv, *_args, **_kwargs):
+                self.assertEqual(argv[0], str(held["path"]))
+                events.append("child")
+                return HeadlessProcessResult("exited", 0, b'{"type":"thread.started","thread_id":"sess-123"}\n'
+                                             b'{"type":"turn.completed"}', b"")
+
+            def verify(*_args, **_kwargs):
+                events.append("verify")
+                return {"configured": False}
+
+            approved = {"cliSha256": held["sha256"], "cliVersion": "2.1", "trustMode": held["trust_mode"],
+                        "cliIdentityDigest": desktop.digest({"role": "codex", "sha256": held["sha256"],
+                            "version": "2.1", "trustMode": held["trust_mode"], "dependencies": {}})}
+            with (patch.object(desktop, "verified_cli", side_effect=hold),
+                  patch.object(desktop, "verified_cli_version", side_effect=version),
+                  patch.object(desktop, "run_headless_process", side_effect=launch),
+                  patch.object(desktop.verify_hooks, "run_lease_verify_hooks", side_effect=verify)):
+                for change in ({}, {"cliIdentity": None}, {"cliIdentity": {**approved, "cliVersion": "1.0"}}):
+                    events.clear()
+                    receipt = desktop.run_job("codex", {}, root, {**run, **change}, threading.Event(), allow_opt_in=True)
+                    self.assertEqual(receipt["reasonCode"], "cli_pin")
+                    self.assertNotIn("cliIdentity", receipt)
+                    self.assertEqual(events, ["open", "version", "close"])
+                events.clear()
+                receipt = desktop.run_job("codex", {}, root, {**run, "cliIdentity": approved},
+                                          threading.Event(), allow_opt_in=True)
+                self.assertEqual(receipt["outcome"], "completed", receipt)
+                self.assertEqual(receipt["cliIdentity"], approved)
+                self.assertEqual(events, ["open", "version", "child", "verify", "close"])
+                held["dependencies"]["asarSha256"] = {"sha256": "3" * 64}
+                events.clear()
+                receipt = desktop.run_job("codex", {}, root, {**run, "cliIdentity": approved},
+                                          threading.Event(), allow_opt_in=True)
+                self.assertEqual(receipt["reasonCode"], "cli_pin")
+                self.assertNotIn("cliIdentity", receipt)
+                self.assertEqual(events, ["open", "version", "close"])
+
+    def test_cli_upgrade_health_is_redacted_and_failed_reprobe_forgets_identity(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            exe, dep = root / "host.exe", root / "app.asar"
+            exe.write_bytes(b"fixture")
+            dep.write_bytes(b"dependency")
+            held = {"path": exe, "sha256": "2" * 64, "version": "", "trust_mode": "authenticode_publisher",
+                    "dependencies": {"asarSha256": {"path": dep, "sha256": "3" * 64}}}
+            observations = {}
+            args = {"health_path": root / "health.json", "observations": observations}
+            config = {"cli": {"dsh": {"version": "1.0"}}}
+            with (patch.object(desktop, "verified_cli", return_value=nullcontext(held)),
+                  patch.object(desktop, "verified_cli_version", return_value="2.0")):
+                report = desktop.probe_configured_clis(config, **args)
+            role = report["roles"]["dsh"]
+            self.assertEqual((role["status"], role["version"], role["pinnedVersion"]), ("ready", "2.0", "1.0"))
+            self.assertFalse(role["pinVerified"])
+            self.assertEqual(role["trustMode"], "authenticode_publisher")
+            observed, paths, state = observations["dsh"]
+            self.assertNotIn(observed["cliSha256"], args["health_path"].read_text())
+            self.assertNotIn(str(root), args["health_path"].read_text())
+            dep.write_bytes(b"changed dependency")
+            self.assertNotEqual(desktop._cli_file_state(paths), state)
+            for failure, status, code in (("repin_required", "needs_review", "repin_required"),
+                                          ("publisher_mismatch", "unavailable", "signature_invalid"),
+                                          ("cli_incompatible_flags", "unavailable", "cli_incompatible_flags")):
+                with patch.object(desktop, "verified_cli", side_effect=ValueError(failure)):
+                    role = desktop.probe_configured_clis(config, **args)["roles"]["dsh"]
+                self.assertNotIn("dsh", observations)
+                self.assertEqual((role["status"], role["version"], role["errorCode"]), (status, "", code))
+
     def test_kimi_effort_is_scoped_to_the_approved_model_and_child(self):
         model = {"id": "kimi-pro", "cliModelAlias": "local-alias", "supportedEfforts": ["low", "max"]}
         catalog = {"roles": {"kimicode": {"supportsEffortOverride": True, "availableModels": [model]}}}
@@ -32,7 +130,7 @@ class HeadlessDesktopTests(unittest.TestCase):
                    "workspaceIdentity": [str(ident["dev"]), str(ident["ino"])], "requestedModel": model["id"]}
             with (patch.dict(os.environ, {"KIMI_MODEL_THINKING_EFFORT": "outside"}),
                   patch.object(desktop, "probe_host_models", return_value=catalog),
-                  patch.object(desktop, "_verify_pinned_cli_binary", return_value=Path("kimi.exe")),
+                  patch.object(desktop, "verified_cli", return_value=fixture_cli("kimi.exe")),
                   patch.object(desktop, "run_headless_process",
                                return_value=HeadlessProcessResult("exited", 1, b"", b"")) as spawn):
                 for fields, expected in (({}, None), ({"requestedEffort": "max"}, "max")):
@@ -105,7 +203,7 @@ class HeadlessDesktopTests(unittest.TestCase):
                     held.append(target.open("rb"))
                 return HeadlessProcessResult("exited", 0, b'{"type":"result","sessionId":"unit-session","projection":{"status":"idle"},"response":"done"}', b"")
 
-            with (patch.object(desktop, "_verify_pinned_cli_binary", return_value=Path("ZCode.exe")),
+            with (patch.object(desktop, "verified_cli", return_value=fixture_cli("ZCode.exe", pin)),
                   patch.object(desktop.model_probe, "_zcode_pinned_builtin_rules", return_value=builtin),
                   patch.object(desktop, "run_headless_process", side_effect=launch) as spawn):
                 for expected in ("completed", "launch_failed"):
@@ -315,7 +413,7 @@ class HeadlessDesktopTests(unittest.TestCase):
                     cli = root / desktop.CLI_PATHS[role]
                     cli.parent.mkdir(parents=True)
                     cli.write_bytes(b"pinned test command")
-                    pin = {"path": str(cli), "sha256": hashlib.sha256(cli.read_bytes()).hexdigest()}
+                    pin = {"path": str(cli), "sha256": hashlib.sha256(cli.read_bytes()).hexdigest(), "version": "1.0"}
                     data = readback if isinstance(readback, list) else [readback]
                     result = HeadlessProcessResult("exited", 0, "\n".join(map(json.dumps, data)).encode(), b"")
                     with patch.object(Path, "home", return_value=root), \
@@ -504,7 +602,7 @@ class HeadlessDesktopTests(unittest.TestCase):
             pin = {
                 "path": str(cli),
                 "sha256": hashlib.sha256(cli.read_bytes()).hexdigest(),
-                "asarSha256": hashlib.sha256(asar.read_bytes()).hexdigest(),
+                "asarSha256": hashlib.sha256(asar.read_bytes()).hexdigest(), "version": "1.0",
             }
 
             before_env = dict(os.environ)
@@ -835,8 +933,8 @@ class HeadlessDesktopTests(unittest.TestCase):
             kc_cli.parent.mkdir(parents=True, exist_ok=True)
             ag_cli.write_bytes(b"pinned agy")
             kc_cli.write_bytes(b"pinned kimi")
-            ag_pin = {"path": str(ag_cli), "sha256": hashlib.sha256(ag_cli.read_bytes()).hexdigest()}
-            kc_pin = {"path": str(kc_cli), "sha256": hashlib.sha256(kc_cli.read_bytes()).hexdigest()}
+            ag_pin = {"path": str(ag_cli), "sha256": hashlib.sha256(ag_cli.read_bytes()).hexdigest(), "version": "1.0"}
+            kc_pin = {"path": str(kc_cli), "sha256": hashlib.sha256(kc_cli.read_bytes()).hexdigest(), "version": "1.0"}
 
             # command() places --conversation / --session BEFORE --add-dir, preserving trailing [--add-dir, workspace]
             ag_cmd = desktop.command("antigravity", ag_cli, worktree, {**base_run, "resumeSessionId": "ag-s1", "resumeTaskId": "TASK-P12", "resumeWorkspace": str(worktree)})
@@ -1238,7 +1336,7 @@ class HeadlessDesktopTests(unittest.TestCase):
                     if mutate:
                         (workspace / "ignored.bin").write_bytes(b"output")
                     return HeadlessProcessResult("exited", code, out, err)
-                with self.subTest(label=label), patch.object(desktop, "_verify_pinned_cli_binary", return_value="agy"), \
+                with self.subTest(label=label), patch.object(desktop, "verified_cli", return_value=fixture_cli("agy")), \
                         patch.object(desktop, "run_headless_process", side_effect=launch) as process:
                     result = desktop.run_job("antigravity", {}, root, run, threading.Event(),
                                              session_cache={"antigravity": dict(record)})
@@ -1246,11 +1344,13 @@ class HeadlessDesktopTests(unittest.TestCase):
                     self.assertIn("--conversation", process.call_args.args[0])
                     self.assertEqual(process.call_count, 1)
             stopped = threading.Event()
-            def pin_for_retry(*args, **kwargs):
+            make_command = desktop.command
+            def command_for_retry(*args, **kwargs):
                 if process.call_count:
                     stopped.set()
-                return "agy"
-            with patch.object(desktop, "_verify_pinned_cli_binary", side_effect=pin_for_retry), \
+                return make_command(*args, **kwargs)
+            with patch.object(desktop, "verified_cli", return_value=fixture_cli("agy")), \
+                    patch.object(desktop, "command", side_effect=command_for_retry), \
                     patch.object(desktop, "run_headless_process",
                                  return_value=HeadlessProcessResult("exited", 1, b"", b"session expired")) as process:
                 receipt = desktop.run_job("antigravity", {}, root, run, stopped,
@@ -1264,7 +1364,7 @@ class HeadlessDesktopTests(unittest.TestCase):
                 ({}, {"workspaceIdentity": ["other", "directory"]}),
             ):
                 with self.subTest(change=change, cached=changed_record), \
-                        patch.object(desktop, "_verify_pinned_cli_binary", return_value="agy"), \
+                        patch.object(desktop, "verified_cli", return_value=fixture_cli("agy")), \
                         patch.object(desktop, "run_headless_process",
                                      return_value=HeadlessProcessResult("exited", 1, b"", b"session expired")) as process:
                     desktop.run_job("antigravity", {}, root, {**run, **change, "resumeSessionId": "foreign"},
@@ -1309,6 +1409,13 @@ class HeadlessDesktopTests(unittest.TestCase):
                     "codex": {"path": str(codex_exe), "sha256": hashlib.sha256(codex_exe.read_bytes()).hexdigest(), "version": "26.1120"},
                 }
             }
+            self.enterContext(patch("trisession.cli_trust._registered_codex", return_value=codex_exe))
+            from trisession.cli_trust import _hold_file
+
+            self.enterContext(patch("trisession.cli_trust._hold_registered_codex",
+                                    side_effect=lambda path, _public: _hold_file(path)))
+            self.enterContext(patch("trisession.cli_authenticode.verify_cli_publisher",
+                                    return_value="synthetic Codex publisher"))
             health_path = root / "cli-health.json"
             with patch.object(Path, "home", return_value=root), \
                  patch.dict(os.environ, {"ProgramFiles": str(prog_files)}):

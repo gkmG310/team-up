@@ -1566,6 +1566,7 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
         if 'zcode' in cli:
             private_record['zcodePin'] = cli['zcode']
             publication['private']['mcp/zcode.json'] = zcode_endpoint(assembled['shared'], cli['zcode'])
+        private_record["cliPins"] = {role: cli[role] for role in ("dsh", "zcode") if role in cli}
         publication['private']['headless-runner.json'] = private_record
         publication['public']['headless-runner.json'] = {
             'credential': credential, 'cli': cli, 'desktopSid': request['desktop_sid'],

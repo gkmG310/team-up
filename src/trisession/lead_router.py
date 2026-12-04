@@ -10,6 +10,7 @@ across multi-turn edits.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack
 import copy
 from datetime import date
 import hashlib
@@ -1385,9 +1386,14 @@ def _run_local_lead_cli(
     deadline: float | None = None,
     cli_pins: Mapping[str, Mapping[str, Any]] | None = None,
     require_pin: bool = False,
+    cli_public_dir: Path | None = None,
     resume_session_id: str = "",
 ) -> tuple[dict[str, Any] | None, str]:
-    if require_pin or cli_pins is not None:
+    if cli_public_dir is not None:
+        pin = cli_pins.get(controller) if isinstance(cli_pins, Mapping) else None
+        if not isinstance(pin, Mapping):
+            return None, f"{controller}_cli_pin_missing"
+    elif require_pin or cli_pins is not None:
         exe, pin_err = _verify_pinned_executable(controller, cli_pins)
         if exe is None:
             return None, pin_err
@@ -1416,7 +1422,24 @@ def _run_local_lead_cli(
     )
 
     try:
-        with tempfile.TemporaryDirectory(prefix="teamup-lead-ro-") as td:
+        with ExitStack() as stack:
+            if cli_public_dir is not None:
+                from .cli_contract import verified_cli_version
+                from .cli_trust import verified_cli
+
+                try:
+                    identity = stack.enter_context(verified_cli(
+                        controller, pin, allow_opt_in=True, public_dir=cli_public_dir,
+                    ))
+                    verified_cli_version(controller, identity)
+                    exe = identity["path"]
+                except (OSError, ValueError):
+                    return None, f"{controller}_cli_untrusted_or_incompatible"
+                if deadline is not None:
+                    effective_timeout = min(effective_timeout, deadline - time.monotonic())
+                    if effective_timeout <= 0:
+                        return None, f"{controller}_cli_deadline_exceeded"
+            td = stack.enter_context(tempfile.TemporaryDirectory(prefix="teamup-lead-ro-"))
             td_path = Path(td)
             if controller == "codex":
                 cmd = [
@@ -1779,6 +1802,7 @@ def discuss_with_lead(
     enable_local_cli: bool = False,
     cli_pins: Mapping[str, Mapping[str, Any]] | None = None,
     require_pin: bool = False,
+    cli_public_dir: Path | None = None,
     resume_session_id: str = "",
     resume_controller: str = "",
     discussion_state: Mapping[str, Any] | None = None,
@@ -1952,6 +1976,7 @@ def discuss_with_lead(
                 deadline=cli_deadline,
                 cli_pins=cli_pins,
                 require_pin=require_pin,
+                cli_public_dir=cli_public_dir,
                 resume_session_id=valid_resume_sid if (
                     name == "antigravity" and (not resume_ctrl_clean or resume_ctrl_clean == name)
                 ) else "",
@@ -2214,6 +2239,7 @@ def synthesize_bakeoff(
     enable_local_cli: bool = False,
     cli_pins: Mapping[str, Mapping[str, Any]] | None = None,
     require_pin: bool = False,
+    cli_public_dir: Path | None = None,
     deadline: float | None = None,
     timeout_sec: float = DEFAULT_DISCUSS_TIMEOUT_SEC,
     today: date | None = None,
@@ -2375,6 +2401,7 @@ def synthesize_bakeoff(
                 deadline=effective_deadline,
                 cli_pins=cli_pins,
                 require_pin=require_pin,
+                cli_public_dir=cli_public_dir,
             )
             if _valid_syn(cli_out):
                 raw_syn = cli_out

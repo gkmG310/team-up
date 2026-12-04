@@ -24,14 +24,16 @@ from trisession.admin_auth import (
     get_current_windows_token_identity, load_coordinator_client, verify_protected_path,
 )
 from trisession.core import digest
+from trisession.cli_trust import verified_cli
+from trisession.cli_contract import verified_cli_version
 from trisession.headless_coordinator import (
-    ALL_ROLES, HEX, IDLE_WAIT_SECONDS, OPTIONAL_ROLES, ROLES, RUN_TIMEOUT, SUPPORTED_CLI_ROLES,
+    ALL_ROLES, HEX, IDLE_WAIT_SECONDS, OPTIONAL_ROLES, ROLES, RUN_TIMEOUT, SUPPORTED_CLI_ROLES, cli_identity_is_valid,
 )
 from trisession.headless_job import HeadlessProcessResult, run_headless_process
 from trisession import cc_switch_engine, model_probe, verify_hooks
 from trisession.model_probe import (
     ANTIGRAVITY_EXE, ROLE_CLI_FLAGS, ROLE_EFFORT_OVERRIDES, _model_entry, _probe_dsh_headless,
-    probe_host_models, validate_effort_override, validate_model_override, verify_antigravity_cli_pin,
+    probe_host_models, validate_effort_override, validate_model_override,
 )
 from trisession.readable_diff import redact_secrets_only
 from trisession.ops_engine import cli_version_label
@@ -93,7 +95,7 @@ def _utf8_child_env() -> dict[str, str]:
 
 
 def _child_env(role: str, *, zcode_profile: Path | None = None, zcode_config: Path | None = None,
-               kimi_effort: str | None = None) -> dict[str, str]:
+               zcode_executable: Path | None = None, kimi_effort: str | None = None) -> dict[str, str]:
     env = _utf8_child_env()
     for key in (
         "ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
@@ -122,7 +124,7 @@ def _child_env(role: str, *, zcode_profile: Path | None = None, zcode_config: Pa
                     or not zcode_config.is_file() or zcode_config.stat().st_nlink != 1):
                 raise ValueError("bad_model_override")
         env.pop("ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE", None)
-        env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] = str(_zcode_provider_file(_zcode_expected_exe()))
+        env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] = str(_zcode_provider_file(zcode_executable or _zcode_expected_exe()))
         env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"] = str(zcode_config or personal)
         env["ZCODE_DATA_BASE_DIR"] = str(zcode_profile)
         env["ZCODE_STORAGE_DIR"] = str(zcode_profile / ".zcode")
@@ -711,8 +713,6 @@ def _verify_pinned_cli_binary(role: str, pin: dict, *, allow_opt_in: bool = Fals
     if not isinstance(pin, dict) or not isinstance(pin.get("path"), str) or not isinstance(pin.get("sha256"), str):
         raise ValueError("desktop CLI pin does not match")
     cli = Path(pin["path"])
-    if role == "antigravity":
-        return verify_antigravity_cli_pin(Path.home(), pin)
     if role == "dsh":
         cli_dir = directory_physical_identity(str(cli.parent))
         res_dir = cli.parent / "resources"
@@ -780,11 +780,12 @@ def _verify_pinned_cli_binary(role: str, pin: dict, *, allow_opt_in: bool = Fals
 
     if role not in CLI_PATHS:
         raise ValueError("unsupported headless role")
+    cc_switch_engine._assert_no_reparse_ancestors(cli)
     parent_id = directory_physical_identity(str(cli.parent))
     if (cli != Path.home() / CLI_PATHS[role] or cli.resolve(strict=True) != cli
             or not parent_id.get("ok") or parent_id.get("hasReparseAncestor")
             or not cli.is_file()
-            or hashlib.sha256(cli.read_bytes()).hexdigest() != pin["sha256"]):
+            or _file_sha256(cli) != pin["sha256"]):
         raise ValueError("desktop CLI pin does not match")
     return cli
 
@@ -801,12 +802,19 @@ _ALLOWED_CLI_ERROR_CODES = frozenset({
     "cli_untrusted_path",
     "cli_permission_denied",
     "cli_probe_error",
+    "signature_invalid",
+    "cli_incompatible_flags",
+    "repin_required",
 })
 
 
 def _classify_cli_probe_error(exc: BaseException) -> str:
     """Map binary verification failures to fixed error codes without leaking paths or secrets."""
     msg = (str(exc) or "").lower()
+    if msg == "publisher_mismatch":
+        return "signature_invalid"
+    if msg in _ALLOWED_CLI_ERROR_CODES:
+        return msg
     if isinstance(exc, FileNotFoundError) or any(tok in msg for tok in ("missing", "not found", "does not exist")):
         return "binary_missing"
     if "asar" in msg:
@@ -820,11 +828,41 @@ def _classify_cli_probe_error(exc: BaseException) -> str:
     return "cli_probe_error"
 
 
+def _execution_identity(role, held, repin_generation=0):
+    if repin_generation and held["trust_mode"] == "pinned_sha256":
+        held = {**held, "trust_mode": "re_pinned_high_il"}
+    version = cli_version_label(verified_cli_version(role, held))
+    dependencies = {key: value["sha256"] for key, value in held["dependencies"].items()}
+    identity = {
+        "cliVersion": version, "cliSha256": held["sha256"], "trustMode": held["trust_mode"],
+        "cliIdentityDigest": digest({"role": role, "sha256": held["sha256"], "version": version,
+                                     "trustMode": held["trust_mode"], "dependencies": dependencies}),
+    }
+    if not cli_identity_is_valid(identity):
+        raise ValueError("cli_incompatible_flags")
+    return identity
+
+
+def _cli_file_state(paths):
+    values = []
+    for path in paths:
+        try:
+            metadata = os.stat(path, follow_symlinks=False)
+            values.append((metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns,
+                           metadata.st_ctime_ns, metadata.st_nlink))
+        except OSError:
+            values.append(None)
+    return tuple(values)
+
+
 def probe_configured_clis(
     config: dict,
     *,
     deployment_id: str = "",
     health_path: Path | None = None,
+    observations: dict | None = None,
+    public_dir: Path | None = None,
+    repin_generations: dict | None = None,
 ) -> dict:
     """Zero-token read-only probe of all configured CLI pins, writing an atomic redacted health summary."""
     cli_map = config.get("cli") if isinstance(config, dict) and isinstance(config.get("cli"), dict) else {}
@@ -834,20 +872,31 @@ def probe_configured_clis(
         if not isinstance(pin, dict):
             continue
         allow_opt = role in ("opencode", "codex", "zcode")
-        ok = False
+        identity = None
         err_code = ""
         try:
-            _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt)
-            ok = True
+            proof = {"public_dir": public_dir} if role == "codex" and public_dir else {}
+            with verified_cli(role, pin, allow_opt_in=allow_opt, **proof) as held:
+                identity = _execution_identity(role, held, (repin_generations or {}).get(role, 0))
+                if observations is not None:
+                    paths = (held["path"], *(item["path"] for item in held["dependencies"].values()))
+                    observations[role] = (identity, paths, _cli_file_state(paths))
         except (OSError, ValueError, TypeError) as exc:
+            identity = None
             err_code = _classify_cli_probe_error(exc)
+            if observations is not None:
+                observations.pop(role, None)
+        pinned = bool(identity and identity["trustMode"] == "pinned_sha256")
         roles_out[role] = {
             "configured": True,
-            "pinVerified": ok,
-            "availability": "pin_verified_on_demand" if ok else "unavailable",
+            "pinVerified": pinned,
+            "status": "ready" if identity else ("needs_review" if err_code == "repin_required" else "unavailable"),
+            "availability": ("pin_verified_on_demand" if pinned else "trusted_on_demand") if identity else "unavailable",
+            **({"trustMode": identity["trustMode"]} if identity else {}),
             "mode": "headless_cli_on_demand",
             "cacheStrategy": "task_scoped_session_reuse" if role in _SESSION_REUSE_ROLES else "static_prefix",
-            "version": cli_version_label(pin.get("version")),
+            "version": identity["cliVersion"] if identity else "",
+            "pinnedVersion": cli_version_label(pin.get("version")),
             **({"errorCode": err_code} if err_code in _ALLOWED_CLI_ERROR_CODES else {}),
         }
     report = {
@@ -855,7 +904,7 @@ def probe_configured_clis(
         "deploymentId": str(deployment_id or ""),
         "checkedAt": time.time(),
         "cliCount": len(roles_out),
-        "verifiedCount": sum(1 for item in roles_out.values() if item.get("pinVerified")),
+        "verifiedCount": sum(1 for item in roles_out.values() if item["status"] == "ready"),
         "roles": roles_out,
     }
     target = health_path if health_path is not None else _cli_health_file_path(deployment_id)
@@ -873,12 +922,14 @@ def probe_configured_clis(
     return report
 
 
-def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = False, session_cache=None):
+def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = False, session_cache=None,
+            enrollment_pin=None, repin_generation=0):
     stdout, stderr, code, native_id = b"", b"", 0, None
     reason, win_error = "worktree_identity", None
     verify_extra: dict[str, object] = {}
     patch_dir = None
-    zcode_resources = ExitStack()
+    run_resources = ExitStack()
+    receipt_identity = {}
     zcode_config = None
     dsh_patch = None
     dsh_selection_digest = None
@@ -895,6 +946,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         if (task_id and isinstance(cached, dict) and cached.get("taskId") == task_id
                 and cached.get("requestedModel") == effective_run.get("requestedModel")
                 and cached.get("requestedEffort") == effective_run.get("requestedEffort")
+                and cached.get("cliIdentity") == effective_run.get("cliIdentity")
                 and (role != "zcode" or cached.get("zcodeSelectionDigest") == effective_run.get("zcodeSelectionDigest"))
                 and cached.get("workspaceIdentity") == effective_run.get("workspaceIdentity")
                 and type(cached.get("contextRatio")) in (int, float)
@@ -923,9 +975,18 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 or effective_run["workspaceIdentity"] != [str(identity["dev"]), str(identity["ino"])]):
             raise ValueError("worktree identity unavailable")
         reason = "cli_pin"
-        if role == "zcode" and effective_run.get("cliPinDigest") != digest(pin):
+        if role == "zcode" and effective_run.get("cliPinDigest") != digest(enrollment_pin or pin):
             raise ValueError("Z-Code CLI pin does not match the approved lease")
-        cli = _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt_in)
+        proof = {"public_dir": root / "public"} if role == "codex" else {}
+        held = run_resources.enter_context(verified_cli(role, pin, allow_opt_in=allow_opt_in, **proof))
+        observed = _execution_identity(role, held, repin_generation)
+        if "cliIdentity" in effective_run:
+            if observed != effective_run["cliIdentity"]:
+                raise ValueError("cli_identity_mismatch")
+            receipt_identity = {"cliIdentity": observed}
+        elif observed["trustMode"] != "pinned_sha256":
+            raise ValueError("cli_identity_required")
+        cli = held["path"]
         zcode_profile = None
         if role == "zcode":
             zcode_profile = root / "zcode-profile"
@@ -935,7 +996,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 raise ValueError("Z-Code CLI profile does not use the isolated deployment directory")
         reason = "prompt_invalid"
         if role == "zcode" and "requestedEffort" in effective_run:
-            zcode_config = zcode_resources.enter_context(_zcode_effort_config(zcode_profile, pin, effective_run))
+            zcode_config = run_resources.enter_context(_zcode_effort_config(zcode_profile, held["pin"], effective_run))
         if role == "dsh":
             patch = _dsh_model_patch(effective_run)
             dsh_selection_digest = digest(patch) if patch is not None else None
@@ -985,7 +1046,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 return HeadlessProcessResult("cancelled", 1, b"", b"")
             if remaining <= 0:
                 return HeadlessProcessResult("timeout", 1, b"", b"")
-            env = _child_env(role, zcode_profile=zcode_profile, zcode_config=zcode_config,
+            env = _child_env(role, zcode_profile=zcode_profile, zcode_config=zcode_config, zcode_executable=cli,
                              kimi_effort=effective_run.get("requestedEffort"))
             return run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), remaining),
                                         cancelled=stop.is_set, env=env)
@@ -999,7 +1060,6 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 outcome, reason, native_id = "timed_out", "timed_out", None
                 break
 
-            cli = _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt_in)
             turn_run = dict(effective_run)
             if turn_idx > 1:
                 turn_run["reworkFeedback"] = rework_feedback
@@ -1067,7 +1127,6 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                         session_cache.pop(role, None)
                     # Retry fresh Turn 1 once ONLY on explicit stale-session nonzero exit with untouched worktree
                     turn_run_fresh = dict(effective_run)
-                    cli = _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt_in)
                     argv = command(role, cli, workspace, turn_run_fresh, dsh_patch=dsh_patch,
                                    zcode_config=zcode_config, public_dir=root / "public")
                     result = launch(argv)
@@ -1136,7 +1195,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         win_error = getattr(exc, "winerror", None)
     finally:
         try:
-            zcode_resources.close()
+            run_resources.close()
         except (OSError, ValueError) as exc:
             outcome, reason, native_id = "launch_failed", "spawn_error", None
             win_error = getattr(exc, "winerror", None)
@@ -1152,6 +1211,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 clean_sid = native_id.strip()
                 session_cache[role] = {
                     "taskId": task_id,
+                    **receipt_identity,
                     **{field: effective_run[field] for field in ("requestedModel", "requestedEffort") if field in effective_run},
                     **({"dshSelectionDigest": dsh_selection_digest} if role == "dsh" else {}),
                     **({"zcodeSelectionDigest": effective_run["zcodeSelectionDigest"]}
@@ -1167,7 +1227,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
     receipt = {"outcome": outcome, "reasonCode": reason, "exitCode": code,
                "outputSha256": hashlib.sha256(len(stdout).to_bytes(8, "big") + stdout + stderr).hexdigest(),
                "sessionSha256": hashlib.sha256(native_id.encode()).hexdigest() if outcome == "completed" else "",
-               **verify_extra,
+               **verify_extra, **receipt_identity,
                **({"win32Error": win_error} if type(win_error) is int and 0 < win_error < 2**32 else {})}
     if outcome == "completed":
         actual = _actual_model(role, stdout, native_id)
@@ -1219,6 +1279,8 @@ def _completed_worker_result(future):
 
 
 def main():
+    from trisession.cli_repin import desktop_pin
+
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:
@@ -1254,21 +1316,27 @@ def main():
         nonlocal catalog, catalog_deadline, effort_catalog, zcode_selection_digest
         now = time.monotonic()
         if op in ("headless_take", "headless_status"):
-            if (role == "zcode" and op == "headless_take"
-                    and not health["roles"].get(role, {}).get("pinVerified")):
-                return {"ok": False, "code": "cli_pin"}
-            if now >= catalog_deadline:
+            observation = observations.get(role)
+            if observation is None and op == "headless_take":
+                values["cliIdentity"] = None
+            elif observation is not None:
+                values["cliIdentity"] = observation[0]
+            if values.get("cliIdentity") is None and op == "headless_take":
+                # An authenticated unavailable heartbeat retires the last observed identity.
+                values = {"runId": values["runId"], "cliIdentity": None}
+            elif now >= catalog_deadline:
                 try:
                     probed = probe_host_models(public_dir=public, zcode_profile_dir=public.parent / "zcode-profile")["roles"]
                     catalog, effort_catalog, zcode_selection_digest = _advertised_models(probed)
                 except (KeyError, OSError, TypeError, ValueError):
                     catalog, effort_catalog, zcode_selection_digest = {}, {}, None
                 catalog_deadline = now + 60
-            values["availableModels"] = catalog.get(role, [])
-            if effort_catalog.get(role):
-                values["availableEfforts"] = effort_catalog[role]
-            if role == "zcode" and zcode_selection_digest:
-                values["zcodeSelectionDigest"] = zcode_selection_digest
+            if op == "headless_status" or values.get("cliIdentity") is not None:
+                values["availableModels"] = catalog.get(role, [])
+                if effort_catalog.get(role):
+                    values["availableEfforts"] = effort_catalog[role]
+                if role == "zcode" and zcode_selection_digest:
+                    values["zcodeSelectionDigest"] = zcode_selection_digest
         try:
             return call_admin_pipe(
                 descriptor["coordinator_pipe"], {"op": op, "role": role, "runnerProof": config["credential"], **values},
@@ -1284,15 +1352,47 @@ def main():
     idle_until = {}
     session_cache = {}
     dep_id = str(descriptor.get("deployment_id") or "")
-    health = probe_configured_clis(config, deployment_id=dep_id)
+    observations = {}
+    enrollment_pins = config["cli"].copy()
+    repin_generations = {}
+
+    def refresh_pins():
+        changed = False
+        for role in ("dsh", "zcode"):
+            if role not in configured_roles or role in running:
+                continue
+            try:
+                pin, generation = desktop_pin(public, role, descriptor=descriptor, credential=config["credential"])
+            except (OSError, ValueError, RuntimeError, KeyError):
+                continue
+            if generation != repin_generations.get(role, 0) or config["cli"][role] != pin:
+                config["cli"][role] = pin
+                repin_generations[role] = generation
+                session_cache.pop(role, None)
+                changed = True
+        return changed
+
+    def probe():
+        probe_configured_clis(config, deployment_id=dep_id, observations=observations, public_dir=public,
+                              repin_generations=repin_generations)
+
+    refresh_pins()
+    probe()
     if "zcode" in configured_roles:
         _recover_zcode_attempts(public.parent / "zcode-profile")
     last_health_probe = time.monotonic()
+    next_pin_check = last_health_probe + 5
     with ThreadPoolExecutor(max_workers=len(configured_roles)) as workers:
         try:
             while caller.session_id == active_console_session_id():
-                if time.monotonic() - last_health_probe >= 60.0:
-                    health = probe_configured_clis(config, deployment_id=dep_id)
+                now = time.monotonic()
+                pins_changed = False
+                if now >= next_pin_check:
+                    pins_changed = refresh_pins()
+                    next_pin_check = now + 5
+                if (pins_changed or now - last_health_probe >= 60.0 or
+                        any(_cli_file_state(paths) != state for _, paths, state in observations.values())):
+                    probe()
                     if "zcode" in configured_roles:
                         _recover_zcode_attempts(public.parent / "zcode-profile")
                     last_health_probe = time.monotonic()
@@ -1320,6 +1420,7 @@ def main():
                         result = workers.submit(
                             run_job, role, config["cli"][role], public.parent, run, stop,
                             allow_opt_in=True, session_cache=session_cache,
+                            enrollment_pin=enrollment_pins[role], repin_generation=repin_generations.get(role, 0),
                         )
                         running[role] = (run["id"], result, stop)
                     elif response:

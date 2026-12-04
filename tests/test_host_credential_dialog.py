@@ -200,9 +200,10 @@ class HostCredentialDialogUnitTests(unittest.TestCase):
             self.assertTrue(out["title"] and out["message"])
 
     def test_probe_requires_registered_pins_and_native_result(self):
+        from contextlib import nullcontext
         from types import SimpleNamespace
         import scripts.headless_desktop as desktop
-        from trisession import headless_job
+        from trisession import cli_trust, headless_job
 
         exe = self.tmp / "ZCode.exe"
         exe.touch()
@@ -214,12 +215,14 @@ class HostCredentialDialogUnitTests(unittest.TestCase):
         with patch.object(hcd, "DEFAULT_ZCODE_EXE", exe), patch.object(
             hcd, "_registered_zcode_pin", return_value={"fixture": True}
         ), patch.object(desktop, "_child_env", return_value={}):
-            with patch.object(desktop, "_verify_pinned_cli_binary", side_effect=PermissionError), patch.object(
+            with patch.object(cli_trust, "verified_cli", side_effect=PermissionError), patch.object(
                 headless_job, "run_headless_process"
             ) as spawn:
                 self.assertEqual(hcd.run_default_zcode_probe({}, self.profile)["reason"], "zcode_pin_unverified")
                 spawn.assert_not_called()
-            with patch.object(desktop, "_verify_pinned_cli_binary", return_value=exe), patch.object(
+            with patch.object(cli_trust, "verified_cli", return_value=nullcontext({
+                "path": exe, "version": "0.18.3", "trust_mode": "pinned_sha256",
+            })), patch.object(
                 headless_job, "run_headless_process"
             ) as spawn:
                 for stdout, stderr, expected in (

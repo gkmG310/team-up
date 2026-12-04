@@ -97,17 +97,17 @@ def zcode_endpoint(deployment, pin):
     }
 
 
-def read_registration(deployment, config_dir):
+def read_registration(deployment, config_dir, *, include_cli_pins=False):
     from .admin_auth import verify_protected_path
 
     path = Path(config_dir) / "headless-runner.json"
     if not path.exists():
-        return None, (), None
+        return (None, (), None, {}, False) if include_cli_pins else (None, (), None)
     if (deployment.get("production_mode") is not True
             or not verify_protected_path(path, service_sid=deployment["service_sid"], private=True, exact_trust=True)):
         raise PermissionError("headless runner registration is unverified")
     record = json.loads(path.read_bytes())
-    if (not isinstance(record, dict) or not {"credentialSha256"} <= record.keys() <= {"credentialSha256", "roles", "zcodePin"}
+    if (not isinstance(record, dict) or not {"credentialSha256"} <= record.keys() <= {"credentialSha256", "roles", "zcodePin", "cliPins"}
             or not isinstance(record["credentialSha256"], str) or not HEX.fullmatch(record["credentialSha256"])):
         raise ValueError("headless runner registration is invalid")
     roles = ROLES
@@ -134,11 +134,21 @@ def read_registration(deployment, config_dir):
         if (not verify_protected_path(endpoint_path, service_sid=deployment["service_sid"], private=True, exact_trust=True)
                 or json.loads(endpoint_path.read_bytes()) != zcode_endpoint(deployment, pin)):
             raise PermissionError("Z-Code CLI endpoint differs from its protected enrollment")
+    if include_cli_pins:
+        from .cli_repin import _pin
+
+        raw_pins = record.get("cliPins", {"zcode": pin} if pin else {})
+        if not isinstance(raw_pins, dict) or not raw_pins.keys() <= ({"dsh", "zcode"} & set(roles)):
+            raise ValueError("headless repin enrollment is invalid")
+        pins = {role: _pin(role, value) for role, value in raw_pins.items()}
+        if "zcode" in pins and pins["zcode"] != pin:
+            raise ValueError("Z-Code enrollment and repin base differ")
+        return record["credentialSha256"], roles, pin, pins, "cliPins" in record
     return record["credentialSha256"], roles, pin
 
 
 def initialize(service, deployment, config_dir):
-    credential_sha, roles, pin = read_registration(deployment, config_dir)
+    credential_sha, roles, pin, pins, require_cli_identity = read_registration(deployment, config_dir, include_cli_pins=True)
     if credential_sha is None:
         return
     issuer = ((deployment or {}).get("trusted_issuers") or {}).get("shared-setup") or {}
@@ -152,8 +162,11 @@ def initialize(service, deployment, config_dir):
     service._headless_runner_credential_sha = credential_sha
     service._headless_runner_roles = roles
     service._headless_zcode_pin = pin
+    service._headless_installed_pins = pins
+    service._headless_require_cli_identity = require_cli_identity
     service._headless_runner_live = {}
     service._headless_model_catalogs = {}
+    service._headless_cli_identities = {}
 
 
 def runner_online(service, role):
@@ -179,6 +192,24 @@ def registered_model_efforts(service, role):
 def registered_zcode_selection_digest(service):
     item = getattr(service, "_headless_model_catalogs", {}).get("zcode")
     return item[3] if item and len(item) == 4 and time.monotonic() - item[0] < MODEL_CATALOG_TTL else None
+
+
+def cli_identity_is_valid(identity):
+    from .ops_engine import cli_version_label
+
+    return (isinstance(identity, dict)
+            and set(identity) == {"cliSha256", "cliVersion", "trustMode", "cliIdentityDigest"}
+            and all(isinstance(identity[key], str) and HEX.fullmatch(identity[key])
+                    for key in ("cliSha256", "cliIdentityDigest"))
+            and bool(cli_version_label(identity["cliVersion"]))
+            and identity["trustMode"] in ("pinned_sha256", "authenticode_publisher", "re_pinned_high_il"))
+
+
+def registered_cli_identity(service, role):
+    item = getattr(service, "_headless_cli_identities", {}).get(role)
+    if item and time.monotonic() - item[0] < MODEL_CATALOG_TTL:
+        return dict(item[1])
+    return None
 
 
 def _remember_models(service, role, catalog, efforts=None, selection_digest=None):
@@ -248,8 +279,10 @@ def _result_valid(result):
         "verifyRunId", "verifyWorktreeSha256",
     }
     telemetry_fields = {"reworkTurns", "sessionReusedCount", "sessionResetCount", "contextRatioMilli"}
-    optional = {"reasonCode", "win32Error", "actualModel"} | verify_fields | telemetry_fields
+    optional = {"reasonCode", "win32Error", "actualModel", "cliIdentity"} | verify_fields | telemetry_fields
     if not required <= result.keys() <= required | optional:
+        return False
+    if "cliIdentity" in result and not cli_identity_is_valid(result["cliIdentity"]):
         return False
     outcome, code = result["outcome"], result["exitCode"]
     if "actualModel" in result:
@@ -489,7 +522,7 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
                                     **({"base": base} if base else {})}}
     if isinstance(task, dict) and isinstance(branch, dict):
         payload["run"]["handoff"] = build_zero_context_handoff(task, branch, attempt, write_paths)
-    for field in ("requestedModel", "requestedEffort", "zcodeSelectionDigest"):
+    for field in ("requestedModel", "requestedEffort", "zcodeSelectionDigest", "cliIdentity"):
         if field in lease:
             payload["run"][field] = lease[field]
     if "cliPinDigest" in lease:
@@ -565,7 +598,7 @@ def _headless_runtime_for(service, role: str):
     return None
 
 
-def _take(service, deployment, role, runtime, caller, run_id):
+def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=None):
     binding = service.binding(role) or {}
     if role == "codex" and service._controller_binding_problem("codex")[0]:
         return {"ok": False, "code": "controller_binding_required"}
@@ -586,7 +619,9 @@ def _take(service, deployment, role, runtime, caller, run_id):
         if (_is_headless(attempt) and attempt["state"] == "claimed" and lease.get("state") == "issued"
                 and lease.get("desktopSession") == caller.session_id and lease["deadline"] > time.time()
                 and _active(service, deployment, attempt)):
-            return _payload(service, attempt, lease)
+            if lease.get("cliIdentity") == cli_identity:
+                return _payload(service, attempt, lease)
+            return {"ok": False, "code": "headless_cli_identity_changed"}
         return {"ok": False, "code": "headless_run_stale"}
     for attempt in attempts:
         if (attempt["state"] != "manual_awaiting_claim" or attempt["attempt_no"] != "1"
@@ -612,6 +647,13 @@ def _take(service, deployment, role, runtime, caller, run_id):
         from .shared_task_start import approved_card
         with service.store.connect() as conn:
             card = approved_card(conn, task_id)
+        frozen = (card or {}).get("cliExecutionIdentities", {}).get(role)
+        if ((not frozen and getattr(service, "_headless_require_cli_identity", False))
+                or (frozen and cli_identity != frozen)
+                or (not frozen and cli_identity and cli_identity["trustMode"] != "pinned_sha256")):
+            return {"ok": False, "code": "headless_cli_identity_changed"}
+        if cli_identity:
+            lease["cliIdentity"] = cli_identity
         overrides = card["draft"].get("modelOverrides", {}) if card else {}
         if role in overrides:
             lease["requestedModel"] = overrides[role]
@@ -795,6 +837,8 @@ def handle(service, req, caller):
     fields = {"op", "role", "runnerProof", "runId"}
     if op == "headless_finish":
         fields.add("result")
+    if op in ("headless_take", "headless_status") and "cliIdentity" in req:
+        fields.add("cliIdentity")
     if op in ("headless_take", "headless_status") and "availableModels" in req:
         fields.add("availableModels")
         if "availableEfforts" in req:
@@ -820,6 +864,34 @@ def handle(service, req, caller):
             run_id = req["runId"]
             if not isinstance(run_id, str) or not HEX.fullmatch(run_id):
                 return {"ok": False, "code": "headless_run_stale"}
+            if op == "headless_cli_pin":
+                from .cli_repin import enrolled_pin, runtime_pin
+
+                with service.store.connect() as conn:
+                    current = runtime_pin(conn, role, enrolled_pin(service, role))
+                return {"ok": True, "cliPin": current["pin"], "generation": current["generation"]}
+            cli_identity = req.get("cliIdentity")
+            if (op == "headless_take" and set(req) == {"op", "role", "runnerProof", "runId", "cliIdentity"}
+                    and cli_identity is None):
+                getattr(service, "_headless_cli_identities", {}).pop(role, None)
+                getattr(service, "_headless_model_catalogs", {}).pop(role, None)
+                service._headless_runner_live.pop(role, None)
+                return {"ok": True, "state": "unavailable", "waitSeconds": IDLE_WAIT_SECONDS}
+            if (("cliIdentity" in req or (
+                    op == "headless_take" and getattr(service, "_headless_require_cli_identity", False)
+                )) and not cli_identity_is_valid(cli_identity)):
+                return {"ok": False, "code": "headless_cli_identity_unverified"}
+            if cli_identity and op == "headless_take" and role in getattr(service, "_headless_installed_pins", {}):
+                from .cli_repin import enrolled_pin, runtime_pin
+
+                with service.store.connect() as conn:
+                    effective = runtime_pin(conn, role, enrolled_pin(service, role))
+                if (cli_identity["trustMode"] == "pinned_sha256" and
+                        (effective["generation"] or cli_identity["cliSha256"] != effective["pin"]["sha256"])):
+                    return {"ok": False, "code": "headless_cli_identity_changed"}
+                if (cli_identity["trustMode"] == "re_pinned_high_il" and
+                        (not effective["generation"] or cli_identity["cliSha256"] != effective["pin"]["sha256"])):
+                    return {"ok": False, "code": "headless_cli_identity_changed"}
             catalog = None
             efforts = {}
             selection_digest = req.get("zcodeSelectionDigest")
@@ -853,7 +925,13 @@ def handle(service, req, caller):
                 except ValueError:
                     return {"ok": False, "code": "bad_model_override"}
             if op == "headless_take":
-                response = _take(service, deployment, role, runtime, caller, run_id)
+                if cli_identity:
+                    if not hasattr(service, "_headless_cli_identities"):
+                        service._headless_cli_identities = {}
+                    service._headless_cli_identities[role] = time.monotonic(), dict(cli_identity)
+                    response = _take(service, deployment, role, runtime, caller, run_id, cli_identity=cli_identity)
+                else:
+                    response = _take(service, deployment, role, runtime, caller, run_id)
                 if response.get("ok") is True:
                     _remember_models(service, role, catalog, efforts, selection_digest)
                 return response
@@ -893,6 +971,11 @@ def handle(service, req, caller):
                     return {"ok": True, "active": active}
                 if not _result_valid(req["result"]):
                     return {"ok": False, "code": "headless_result_unverified"}
+                result_identity = req["result"].get("cliIdentity")
+                if (("cliIdentity" in lease and req["result"]["outcome"] == "completed"
+                     and result_identity != lease["cliIdentity"])
+                        or (result_identity is not None and result_identity != lease.get("cliIdentity"))):
+                    return {"ok": False, "code": "headless_cli_identity_unverified"}
                 if not active:
                     code = "headless_interrupted_hold"
                     held = _record(service, attempt, {**lease, "state": "failed", "result": req["result"],

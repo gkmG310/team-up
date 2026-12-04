@@ -122,14 +122,18 @@ class ModelProbeTest(unittest.TestCase):
         self.assertFalse(model_probe._parse_agy_catalog(output, b"  --model    Model only")["supportsEffortOverride"])
         self.assertFalse(model_probe._parse_agy_catalog(output, b"not CLI help")["supportsCliOverride"])
 
+        from contextlib import nullcontext
+
         with (patch.object(model_probe, "_AGY_CATALOG_CACHE", None),
-              patch.object(model_probe, "verify_antigravity_cli_pin", return_value=Path("agy.exe")) as verify,
+              patch.object(model_probe, "verify_antigravity_cli_pin", side_effect=lambda *_: nullcontext({
+                  "path": Path("agy.exe"), "pin_digest": "a" * 64,
+              })) as verify,
               patch.object(model_probe, "_query_agy_catalog", return_value=result) as query):
             pin = {"path": "agy.exe", "sha256": "a" * 64}
             first = model_probe._probe_antigravity(Path.cwd(), pin)
             first["availableModels"].clear()
             self.assertEqual(len(model_probe._probe_antigravity(Path.cwd(), pin)["availableModels"]), len(native_ids))
-            verify.assert_called_once()
+            self.assertEqual(verify.call_count, 2)
             query.assert_called_once()
             self.assertFalse(model_probe._probe_antigravity(Path.cwd(), None)["supportsCliOverride"])
 

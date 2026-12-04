@@ -1802,6 +1802,7 @@ class Service:
         "approval_history_summary": {"category": "readonly", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "enqueue_controller_switch": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "enqueue_rebind_request": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
+        "enqueue_cli_repin": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "enqueue_policy_request": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "approval_switch_controller": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
         "approval_set_policy": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
@@ -1822,7 +1823,7 @@ class Service:
         **{op: {"category": "native_rebind", "enabled": True, "auth": "windows_medium_dsh_sid", "task_scoped": False}
            for op in ("opencode_binding", "opencode_rebind", "dsh_binding")},
         **{op: {"category": "headless", "enabled": True, "auth": "registered_desktop_cli_broker", "task_scoped": True}
-           for op in ("headless_take", "headless_status", "headless_finish")},
+           for op in ("headless_take", "headless_status", "headless_finish", "headless_cli_pin")},
         # 主控写操作（15 类）：单次签名主控授权 + 主控代次/绑定代次/任务作用域
         "bind": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": False},
         "revoke_binding": {"category": "controller", "enabled": True, "auth": "single_use_controller_grant", "task_scoped": False},
@@ -3553,7 +3554,7 @@ class Service:
         from .admin_auth import AdminTokenContext
         from .approval import denied, register_connection, require_approver, require_medium_dsh
         from .mcp_server import EndpointError
-        from . import shared_rebind, shared_task_start
+        from . import cli_repin, shared_rebind, shared_task_start
 
         try:
             with self.op_lock:
@@ -3627,6 +3628,26 @@ class Service:
                     session = self._current_desktop_session()
                     require_medium_dsh(caller, self._medium_dsh_sid, session, no_ui_access=True)
                     return self._enqueue_admin_request(op, req, deployment, session)
+                if op == "enqueue_cli_repin":
+                    if not (starts_enabled and production) or set(req) != {"op", "role"}:
+                        raise denied("repin_invalid_request", "CLI 重新固定请求无效")
+                    session = self._current_desktop_session()
+                    require_medium_dsh(caller, self._medium_dsh_sid, session, no_ui_access=True)
+                    role = req["role"]
+                    if not isinstance(role, str):
+                        raise denied("repin_invalid_request", "CLI 角色无效")
+                    try:
+                        card = cli_repin.propose(
+                            self, deployment, role=role, initial_pin=cli_repin.enrolled_pin(self, role),
+                            desktop_session=session, observe=lambda target: cli_repin.observe_candidate(self, target),
+                            verify_idle=cli_repin.runtime_idle, reuse_pending=True,
+                        )
+                    except (OSError, ValueError) as exc:
+                        code = str(exc)
+                        if not re.fullmatch(r"repin_[a-z_]{1,40}", code):
+                            code = "repin_candidate_unverified"
+                        raise denied(code, "CLI 重新固定未提交") from None
+                    return {"ok": True, "state": "pending", "requestId": card["requestId"]}
                 if op == "rebind_session":
                     if not starts_enabled:
                         raise denied("rebind_endpoint_unavailable", "当前部署未启用会话换绑")
@@ -3674,6 +3695,8 @@ class Service:
                                 if starts_enabled:
                                     result['requests'].extend(shared_task_start.pending(conn, desktop_session))
                                     result['requests'].extend(shared_rebind.pending(conn, desktop_session))
+                                    if production:
+                                        result['requests'].extend(cli_repin.pending(conn, deployment, desktop_session))
                                     result['requests'].extend(self._pending_admin_requests(conn, desktop_session))
                                     result['rebindChallenges'] = shared_rebind.active_admin_challenges(
                                         conn, deployment, desktop_session,
@@ -3694,6 +3717,35 @@ class Service:
                         if not starts_enabled:
                             raise denied("rebind_endpoint_unavailable", "当前部署未启用会话换绑")
                         return shared_rebind.decide(self, deployment, req, caller)
+                    if req["request_id"].startswith("repin-"):
+                        if not (starts_enabled and production):
+                            raise denied("repin_role_unavailable", "CLI 重新固定不可用")
+                        try:
+                            with self.store.connect() as conn:
+                                conn.execute("PRAGMA query_only=ON")
+                                item = cli_repin.read_request(
+                                    conn, deployment, request_id=req["request_id"], desktop_session=desktop_session,
+                                )
+                            if item["card"]["displayedDigest"] != req["displayed_digest"]:
+                                raise ValueError("repin_request_mismatch")
+                            if req["decision"] == "status":
+                                return {"ok": True, "state": item["state"], "receipt": item["receipt"]}
+                            role = item["card"]["role"]
+                            result = cli_repin.decide(
+                                self, deployment, request_id=req["request_id"], displayed_digest=req["displayed_digest"],
+                                decision=req["decision"], desktop_session=desktop_session, approver_sid=caller.user_sid,
+                                initial_pin=cli_repin.enrolled_pin(self, role),
+                                observe=lambda target: cli_repin.observe_candidate(self, target),
+                                verify_idle=cli_repin.runtime_idle,
+                            )
+                        except (OSError, ValueError, sqlite3.Error) as exc:
+                            code = str(exc)
+                            if not re.fullmatch(r"repin_[a-z_]{1,40}", code):
+                                code = "repin_candidate_unverified"
+                            raise denied(code, "CLI 重新固定未生效") from None
+                        if result["state"] == "approved":
+                            getattr(self, "_headless_cli_identities", {}).pop(role, None)
+                        return {"ok": True, **result}
                     if req["request_id"].startswith("start-"):
                         if not starts_enabled:
                             raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
@@ -3927,7 +3979,7 @@ class Service:
                     allowed += ("propose_task", "task_draft_status", "pending_drafts_summary", "task_conclusions_summary",
                                 "blueprint_context", "register_blueprint_revision",
                                 "approval_history_summary", "enqueue_controller_switch",
-                                "enqueue_rebind_request", "enqueue_policy_request")
+                                "enqueue_rebind_request", "enqueue_policy_request", "enqueue_cli_repin")
                 high_decision_path = (
                     getattr(self, "_approval_desktop_mode", "separate_session") == "same_desktop_high"
                     and (op in ("approval_pending", "approval_decide", "approval_history",

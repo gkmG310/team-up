@@ -622,6 +622,37 @@ class LeadRouterTests(unittest.TestCase):
                     self.assertNotIn(conflicting_text, result[field])
                     self.assertIn(f"建议优先参考 {winner}", result[field])
 
+    @unittest.skipUnless(os.name == "nt", "Windows production CLI trust")
+    def test_production_lead_holds_verified_upgraded_cli_through_execution(self):
+        from contextlib import contextmanager
+
+        pin = {"path": r"C:\Old\codex.exe", "sha256": "f" * 64}
+        public = Path(r"C:\Deployment\public")
+        image = Path(r"C:\Updated\codex.exe")
+        holding = []
+
+        @contextmanager
+        def trust(role, supplied_pin, *, allow_opt_in, public_dir):
+            self.assertEqual((role, supplied_pin, allow_opt_in, public_dir), ("codex", pin, True, public))
+            holding.append(True)
+            try:
+                yield {"path": image, "trust_mode": "authenticode_publisher"}
+            finally:
+                holding.pop()
+
+        def run(argv, *_args, **_kwargs):
+            self.assertEqual(holding, [True])
+            self.assertEqual(argv[0], str(image))
+            return HeadlessProcessResult("exited", 0, b'{"reply":"verified"}', b"")
+
+        with patch("trisession.cli_trust.verified_cli", side_effect=trust), \
+             patch("trisession.cli_contract.verified_cli_version", return_value="0.174.0") as version, \
+             patch("trisession.headless_job.run_headless_process", side_effect=run):
+            result, error = _run_local_lead_cli("codex", "hi", cli_pins={"codex": pin},
+                                                require_pin=True, cli_public_dir=public)
+        self.assertEqual((result, error, holding), ({"reply": "verified"}, "", []))
+        version.assert_called_once()
+
     def test_adversarial_security_and_boundary_invariants(self) -> None:
         # 1. Deeply nested JSON never raises RecursionError
         self.assertIsNone(_extract_json_object('{"a":' * 5000))

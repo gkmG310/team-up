@@ -234,7 +234,7 @@ class SixProductionFlowTests(unittest.TestCase):
                 )
                 zcode_pin = {"path": str(zcode_exe), "sha256": hashlib.sha256(zcode_exe.read_bytes()).hexdigest(),
                              "entrySha256": hashlib.sha256(zcode_entry.read_bytes()).hexdigest(),
-                             "providerSha256": hashlib.sha256(provider.read_bytes()).hexdigest(), "version": "fixture-1"}
+                             "providerSha256": hashlib.sha256(provider.read_bytes()).hexdigest(), "version": "1.0"}
                 dep["dsh_medium_client_sid"] = fixture.sid
                 zcode_endpoint = headless_coordinator.zcode_endpoint(dep, zcode_pin)
                 (config / "mcp" / "zcode.json").write_text(json.dumps(zcode_endpoint), encoding="utf-8")
@@ -575,7 +575,8 @@ class SixProductionFlowTests(unittest.TestCase):
                             import threading
                             from scripts import headless_desktop
 
-                            with patch.object(headless_desktop, "_zcode_expected_exe", return_value=zcode_exe):
+                            with patch("trisession.cli_trust._expected_path", return_value=zcode_exe), \
+                                    patch.object(headless_desktop, "_zcode_expected_exe", return_value=zcode_exe):
                                 tampered = headless_desktop.run_job(
                                     role, {**zcode_pin, "entrySha256": "0" * 64}, repo_parent, take["run"],
                                     threading.Event(), allow_opt_in=True,

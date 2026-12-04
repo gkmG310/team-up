@@ -7,6 +7,7 @@ strictly read-only without exposing credentials or mutating host defaults.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
@@ -311,24 +312,28 @@ def _registered_desktop_pins(public_dir: Path | None) -> Mapping[str, Any]:
         return {}
     data, error = _safe_read_json(reg)
     cli = data.get("cli") if data and not error and token.user_sid == data.get("desktopSid") else None
-    return cli if isinstance(cli, Mapping) else {}
+    if not isinstance(cli, Mapping):
+        return {}
+    if "zcode" in cli:
+        from .cli_repin import desktop_pin
 
-
-def verify_antigravity_cli_pin(home: Path, pin: Mapping[str, Any]) -> Path:
-    """Use the same registered path and SHA for discovery and job execution."""
-    path, expected = pin.get("path"), pin.get("sha256")
-    cli = home / ANTIGRAVITY_EXE
-    if (not isinstance(path, str) or Path(path) != cli or not isinstance(expected, str)
-            or not re.fullmatch(r"[a-f0-9]{64}", expected) or cli.resolve(strict=True) != cli):
-        raise ValueError("desktop CLI pin does not match")
-    cc_switch_engine._assert_no_reparse_ancestors(cli)
-    sha256 = hashlib.sha256()
-    with cli.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            sha256.update(block)
-    if sha256.hexdigest() != expected:
-        raise ValueError("desktop CLI pin does not match")
+        cli = dict(cli)
+        try:
+            cli["zcode"], _ = desktop_pin(public_dir, "zcode")
+        except (OSError, ValueError, RuntimeError, KeyError):
+            cli.pop("zcode")
     return cli
+
+
+@contextmanager
+def verify_antigravity_cli_pin(home: Path, pin: Mapping[str, Any]):
+    """Keep the authenticated executable pinned until native discovery ends."""
+    from .cli_contract import verified_cli_version
+    from .cli_trust import verified_cli
+
+    with verified_cli("antigravity", dict(pin), home=home) as identity:
+        verified_cli_version("antigravity", identity)
+        yield identity
 
 
 def _parse_agy_catalog(output: bytes, help_output: bytes) -> dict[str, Any]:
@@ -393,17 +398,17 @@ def _probe_antigravity(home: Path, pin: object) -> dict[str, Any]:
     global _AGY_CATALOG_CACHE
     if not isinstance(pin, Mapping):
         return _parse_agy_catalog(b"", b"")
-    identity = (str(home), str(pin.get("path")), str(pin.get("sha256")))
     with _AGY_CATALOG_LOCK:
-        if _AGY_CATALOG_CACHE is not None:
-            cached_id, expires, previous = _AGY_CATALOG_CACHE
-            if cached_id == identity and expires > time.monotonic():
-                return deepcopy(previous)
         try:
-            cli = verify_antigravity_cli_pin(home, pin)
-            result = _query_agy_catalog(cli)
+            with verify_antigravity_cli_pin(home, pin) as cli:
+                identity = cli["pin_digest"]
+                if _AGY_CATALOG_CACHE is not None:
+                    cached_id, expires, previous = _AGY_CATALOG_CACHE
+                    if cached_id == identity and expires > time.monotonic():
+                        return deepcopy(previous)
+                result = _query_agy_catalog(cli["path"])
         except (OSError, ValueError, RuntimeError):
-            result = _parse_agy_catalog(b"", b"")
+            return _parse_agy_catalog(b"", b"")
         _AGY_CATALOG_CACHE = (identity, time.monotonic() + (15 if result["stale"] else 120), result)
         return deepcopy(result)
 
@@ -919,16 +924,14 @@ def _zcode_pinned_builtin_rules(pin: object) -> Mapping[str, Any]:
     if not isinstance(pin, dict):
         return {}
     try:
-        try:
-            from headless_desktop import _verify_pinned_cli_binary, _zcode_provider_file
-        except ImportError:
-            from scripts.headless_desktop import _verify_pinned_cli_binary, _zcode_provider_file
+        from .cli_trust import verified_cli
 
-        cli = _verify_pinned_cli_binary("zcode", pin, allow_opt_in=True)
-        path = _zcode_provider_file(cli)
-        raw = cc_switch_engine._pinned_read_bytes(path, expected_root=path.parent, max_bytes=2 * 1024 * 1024)
-        if hashlib.sha256(raw).hexdigest() != pin["providerSha256"]:
-            return {}
+        with verified_cli("zcode", pin, allow_opt_in=True) as runtime:
+            provider = runtime["dependencies"]["providerSha256"]
+            path = Path(provider["path"])
+            raw = cc_switch_engine._pinned_read_bytes(path, expected_root=path.parent, max_bytes=2 * 1024 * 1024)
+            if hashlib.sha256(raw).hexdigest() != provider["sha256"]:
+                return {}
         data = json.loads(raw.decode("utf-8-sig"))
         rules = data["config"]["modelConfigRules"]
         return rules if isinstance(rules, Mapping) else {}

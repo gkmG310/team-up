@@ -447,6 +447,18 @@ def propose(service, deployment, request, session):
         if not workers:
             raise _denied("bad_task_draft")
         _check_execution_modes(service, summary, workers, card["approvalPolicy"])
+        from .headless_coordinator import registered_cli_identity
+
+        cli_identities = {}
+        for role, mode in frozen_execution_modes(card).items():
+            if mode == "cli" and role in workers:
+                identity = registered_cli_identity(service, role)
+                if identity:
+                    cli_identities[role] = identity
+                elif getattr(service, "_headless_require_cli_identity", False):
+                    raise _denied("headless_cli_identity_unverified")
+        if cli_identities:
+            card["cliExecutionIdentities"] = cli_identities
         if summary.get("modelOverrides"):
             from .model_probe import ROLE_MODEL_CATALOG_ROLES, validate_effort_override, validate_model_override
             from .headless_coordinator import (
@@ -588,9 +600,16 @@ def _approval_pins(service, deployment, card, sid):
 
     draft = card["draft"]
     _require_zcode_card(service, card)
-    _check_execution_modes(service, draft, execution_roles(
-        draft["plan"], include_codex=card.get("codexWorker") is True, lead_role=lead,
-    ), card["approvalPolicy"])
+    workers = execution_roles(draft["plan"], include_codex=card.get("codexWorker") is True, lead_role=lead)
+    _check_execution_modes(service, draft, workers, card["approvalPolicy"])
+    from .headless_coordinator import registered_cli_identity
+
+    frozen = card.get("cliExecutionIdentities", {})
+    required = getattr(service, "_headless_require_cli_identity", False)
+    for role, mode in frozen_execution_modes(card).items():
+        if mode == "cli" and role in workers and (required or role in frozen):
+            if role not in frozen or registered_cli_identity(service, role) != frozen[role]:
+                raise _denied("stale")
     plan_digest = service._task_plan_digest({"scope": draft["scope"], "plan_json": canonical(draft["plan"])})
     identities = []
     seen_targets = set()
