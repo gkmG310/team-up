@@ -37,15 +37,15 @@ class LoginCaptureTests(unittest.TestCase):
 
     def test_url_user_code_must_match_and_is_removed(self):
         capture = self.window._LoginCapture(Mock(stdout=None, stderr=None))
-        capture._parse(b'Opening browser for Kimi device login: https://www.kimi.com/code?user_code=AB12-CD34')
+        capture._parse(b'Opening browser for Kimi device login: https://www.kimi.com/code/authorize_device?user_code=AB12-CD34')
         self.assertIsNone(capture.snapshot()[1])
         capture._parse(b'If the browser did not open, paste the URL above and enter code: AB12-CD34')
-        self.assertEqual(capture.snapshot()[:2], ('AB12-CD34', 'https://www.kimi.com/code'))
-        for url in ('https://www.kimi.com/code?user_code=ZZZZ',
-                    'https://www.kimi.com/code?user_code=AB12-CD34&user_code=AB12-CD34',
-                    'https://www.kimi.com/code?user_code=AB12-CD34&redirect=https://evil.test',
-                    'https://www.kimi.com/code?token=secret',
-                    'https://www.kimi.com/code?user_code=AB12-CD34#x',
+        self.assertEqual(capture.snapshot()[:2], ('AB12-CD34', 'https://www.kimi.com/code/authorize_device'))
+        for url in ('https://www.kimi.com/code/authorize_device?user_code=ZZZZ',
+                    'https://www.kimi.com/code/authorize_device?user_code=AB12-CD34&user_code=AB12-CD34',
+                    'https://www.kimi.com/code/authorize_device?user_code=AB12-CD34&redirect=https://evil.test',
+                    'https://www.kimi.com/code/authorize_device?token=secret',
+                    'https://www.kimi.com/code/authorize_device?user_code=AB12-CD34#x',
                     'https://www.evil.kimi.com/code?user_code=AB12-CD34'):
             with self.subTest(url=url):
                 capture._parse(('Opening browser for Kimi device login: ' + url).encode())

@@ -270,7 +270,7 @@ class _LoginCapture:
             parts = urlsplit(value)
             if (parts.scheme != "https" or parts.netloc not in
                     ("kimi.com", "kimi.ai", "www.kimi.com", "www.kimi.ai")
-                    or parts.path not in ("/code", "/device", "/oauth/device", "/code/device")
+                    or parts.path not in ("/code", "/device", "/oauth/device", "/code/device", "/code/authorize_device")
                     or parts.query or parts.fragment or parts.username is not None
                     or parts.password is not None or parts.port is not None):
                 return None

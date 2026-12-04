@@ -4051,10 +4051,13 @@
   const reauthRoles = new Set([...modeRoles, "kimiwork"]);
   const poolLoginActivity = new Map();
 
-  function trustedKimiVerificationUrl(value) {
-    return typeof value === "string" && !/\s/.test(value)
-      && /^https:\/\/(?:www\.)?kimi\.(?:com|ai)\/(?:code(?:\/device)?|(?:oauth\/)?device)$/.test(value)
-      ? value : "";
+  function trustedKimiVerificationUrl(value, userCode) {
+    if (typeof value !== "string" || /\s/.test(value)
+        || !/^https:\/\/(?:www\.)?kimi\.(?:com|ai)\/(?:code(?:\/(?:device|authorize_device))?|(?:oauth\/)?device)$/.test(value)
+        || typeof userCode !== "string" || !/^[A-Z0-9-]{4,24}$/.test(userCode)) return "";
+    const url = new URL(value);
+    if (url.pathname === "/code/authorize_device") url.searchParams.set("user_code", userCode);
+    return url.href;
   }
 
   async function requestPoolLogin(pool, region) {
@@ -4095,8 +4098,8 @@
       if (!observed.ok || !observed.data?.ok) break;
       const reply = observed.data;
       if (reply.state === "active") {
-        const url = role === "kimicode" ? trustedKimiVerificationUrl(reply.verificationUrl) : "";
-        if (url && typeof reply.userCode === "string" && /^[A-Z0-9-]{4,24}$/.test(reply.userCode)) {
+        const url = role === "kimicode" ? trustedKimiVerificationUrl(reply.verificationUrl, reply.userCode) : "";
+        if (url) {
           state("请在 Kimi 授权页输入设备码", { busy: true, userCode: reply.userCode, url });
         }
         continue;
