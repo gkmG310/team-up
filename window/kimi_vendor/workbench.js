@@ -299,6 +299,7 @@
   let strictPendingTask = null;
   let modalMode = "high-il-pending";
   let modalStartRequestId = "";
+  let modalFinalTaskRef = "";
   let modalGeneration = 0;
   let lastAutoModalFingerprint = "";
   let currentRequest = "";
@@ -4685,6 +4686,7 @@
     approvalModal.classList.remove("is-open");
     modalGeneration += 1;
     modalStartRequestId = "";
+    modalFinalTaskRef = "";
     approvalModalFeedback.hidden = true;
     approvalModalFeedback.textContent = "";
     approvalModalFeedback.className = "approval-modal-feedback";
@@ -4714,6 +4716,7 @@
     modalMode = mode;
     modalGeneration += 1;
     modalStartRequestId = "";
+    modalFinalTaskRef = "";
     approvalModalConfirm.disabled = false;
     approvalModalFeedback.hidden = true;
     approvalModalFeedback.textContent = "";
@@ -4757,6 +4760,7 @@
         const nonCodex = active.filter((a) => a.id !== "codex");
         const allReturned = nonCodex.length > 0 && nonCodex.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
           || ["returned", "accepted"].includes(a.activity?.state));
+        if (targetIsLiveSnapshot && allReturned) modalFinalTaskRef = snapshot.task?.id || "";
         approvalModalSummary.textContent = isPendingDraft
           ? "该草案已提交，请切换到桌面 Team up 确认窗批准后加入队列或开始执行："
           : allReturned
@@ -4943,6 +4947,9 @@
 
     const pending = queueCounts?.pending || 0;
     const taskAcceptance = classifyTaskAcceptance(snapshot);
+    if (live && modalFinalTaskRef && modalFinalTaskRef === snapshot.task?.id && taskAcceptance.isTerminal) {
+      closeApprovalModal();
+    }
     const waitingApproval = taskAcceptance.historicalAccepted
       ? false
       : (pending > 0 || stardust?.notification === "pending_approval");
