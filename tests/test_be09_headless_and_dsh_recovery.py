@@ -716,9 +716,9 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
             conn.execute("UPDATE bindings SET workspace=? WHERE role='codex'", (str(codex_ws),))
             conn.execute(
                 "INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
-                "transport,verified,verified_at,revoked_at,generation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "transport,verified,verified_at,revoked_at,generation,evidence_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 ("dsh", "dsh", "dsh-desktop", "dsh-sess", "acct", str(dsh_ws), "0.2.2-rc.5",
-                 "mcp-claim", "1", utcnow(), "", "1"),
+                 "mcp-claim", "1", utcnow(), "", "1", json.dumps({"method": "tls13-pinned-dsh-health"})),
             )
         self.assertEqual(fixture.propose()["state"], "pending")
         committed = fixture.decide(fixture.card())

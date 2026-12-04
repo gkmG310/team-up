@@ -2724,6 +2724,76 @@
     }
   }
 
+  function buildEffortSlider(roleId, levels, selected, displayLabel, onChange, restoreFocus) {
+    const footer = node("div", "", "composer-model-effort");
+    const title = node("div", "", "composer-model-effort-title");
+    const choiceName = (value) => value ? effortLabel(value) : "默认";
+    const initial = Math.max(0, levels.indexOf(selected));
+    const chosen = node("strong", displayLabel || (levels.length ? choiceName(levels[initial]) : "由本机配置决定"));
+    title.append(node("span", "推理等级（Effort）"), chosen);
+    footer.append(title);
+    if (!levels.length) return footer;
+    const slider = node("input", "", "composer-model-effort-range");
+    slider.type = "range";
+    slider.min = "0";
+    slider.max = String(levels.length - 1);
+    slider.step = "1";
+    slider.value = String(initial);
+    slider.disabled = !onChange;
+    slider.setAttribute("aria-label", `${humanRoleName(roleId)} 推理等级`);
+    const ticks = node("div", "", "composer-model-effort-ticks");
+    const renderValue = (index, preview) => {
+      const text = preview ? choiceName(levels[index]) : displayLabel || choiceName(levels[index]);
+      slider.setAttribute("aria-valuetext", text);
+      chosen.textContent = text;
+      for (const [i, mark] of [...ticks.children].entries()) mark.classList.toggle("is-active", i === index);
+    };
+    let committing = false;
+    const commit = async () => {
+      const index = Number(slider.value);
+      if (!onChange || committing || !Number.isInteger(index) || index < 0 || index >= levels.length || index === initial) return;
+      committing = true;
+      const hadFocus = document.activeElement === slider;
+      slider.disabled = true;
+      let saved = false;
+      try {
+        saved = await onChange(levels[index]);
+      } finally {
+        committing = false;
+        if (slider.isConnected) {
+          slider.disabled = false;
+          if (!saved) {
+            slider.value = String(initial);
+            renderValue(initial, false);
+          }
+        }
+        if (hadFocus) restoreFocus?.();
+      }
+    };
+    if (onChange) {
+      slider.addEventListener("input", () => renderValue(Number(slider.value), true));
+      slider.addEventListener("change", () => void commit());
+    }
+    for (const [index, level] of levels.entries()) {
+      const tick = node(onChange ? "button" : "span", choiceName(level), "composer-model-effort-tick");
+      if (onChange) {
+        tick.type = "button";
+        tick.tabIndex = -1;
+        tick.addEventListener("click", () => {
+          if (committing) return;
+          slider.value = String(index);
+          slider.focus({ preventScroll: true });
+          renderValue(index, true);
+          void commit();
+        });
+      }
+      ticks.append(tick);
+    }
+    renderValue(initial, false);
+    footer.append(slider, ticks);
+    return footer;
+  }
+
   function renderComposerModelFlyout(roleId) {
     if (!composerModelFlyoutEl) return;
     const roleEntry = modelsCatalog?.[roleId] || {};
@@ -2826,78 +2896,20 @@
       list.append(connect);
     }
 
-    const footer = node("div", "", "composer-model-effort");
-    const effortTitle = node("div", "", "composer-model-effort-title");
     const effortText = modelEffortText(roleEntry, current);
-    const chosenLabel = node("strong", effortText || (canSelectEffort ? "端默认" : "由本机配置决定"));
-    effortTitle.append(node("span", "推理等级（Effort）"), chosenLabel);
-    footer.append(effortTitle);
     const lockedEffort = roleEntry.selectedEffort || current?.defaultEffort || roleEntry.defaultEffort;
     const levels = canSelectEffort ? [null, ...availableLevels]
       : availableLevels.length ? availableLevels : lockedEffort ? [lockedEffort] : [];
-    if (levels.length) {
-      const selected = canSelectEffort ? (roleEntry.workbenchEffortOverride ? roleEntry.selectedEffort : null) : lockedEffort;
-      const initial = levels.indexOf(selected);
-      const slider = node("input", "", "composer-model-effort-range");
-      slider.type = "range";
-      slider.min = "0";
-      slider.max = String(levels.length - 1);
-      slider.step = "1";
-      slider.value = String(Math.max(initial, 0));
-      slider.disabled = !canSelectEffort;
-      slider.setAttribute("aria-label", `${humanRoleName(roleId)} 推理等级`);
-      const tickLabels = node("div", "", "composer-model-effort-ticks");
-      const choiceName = (value) => value ? effortLabel(value) : "默认";
-      const renderValue = (index, preview) => {
-        const value = levels[index];
-        const text = preview ? choiceName(value) : (effortText || choiceName(value));
-        slider.setAttribute("aria-valuetext", text);
-        chosenLabel.textContent = text;
-        for (const [i, mark] of [...tickLabels.children].entries()) mark.classList.toggle("is-active", i === index);
-      };
-      let committing = false;
-      const choose = async () => {
-        const index = Number(slider.value);
-        if (!canSelectEffort || committing || !Number.isInteger(index) || index < 0 || index >= levels.length || index === initial) return;
-        committing = true;
-        const hadFocus = document.activeElement === slider;
-        slider.disabled = true;
-        const choice = levels[index];
-        const saved = await applyRoleDefaultModel(roleId, effortVariants.get(choice) || curId, choice);
-        committing = false;
-        if (slider.isConnected) {
-          slider.disabled = false;
-          if (!saved) {
-            slider.value = String(Math.max(initial, 0));
-            renderValue(Math.max(initial, 0), false);
-          }
-        }
-        if (hadFocus && activeModelHoverRole === roleId && !composerModelPopover?.hidden) {
+    const selected = canSelectEffort ? (roleEntry.workbenchEffortOverride ? roleEntry.selectedEffort : null) : lockedEffort;
+    const footer = buildEffortSlider(
+      roleId, levels, selected, effortText || "",
+      canSelectEffort ? (choice) => applyRoleDefaultModel(roleId, effortVariants.get(choice) || curId, choice) : null,
+      () => {
+        if (activeModelHoverRole === roleId && !composerModelPopover?.hidden) {
           composerModelFlyoutEl.querySelector?.(".composer-model-effort-range")?.focus({ preventScroll: true });
         }
-      };
-      if (canSelectEffort) {
-        slider.addEventListener("input", () => renderValue(Number(slider.value), true));
-        slider.addEventListener("change", () => void choose());
-      }
-      for (const [index, level] of levels.entries()) {
-        const tick = node(canSelectEffort ? "button" : "span", choiceName(level), "composer-model-effort-tick");
-        if (canSelectEffort) {
-          tick.type = "button";
-          tick.tabIndex = -1;
-          tick.addEventListener("click", () => {
-            if (committing) return;
-            slider.value = String(index);
-            slider.focus({ preventScroll: true });
-            renderValue(index, true);
-            void choose();
-          });
-        }
-        tickLabels.append(tick);
-      }
-      renderValue(Math.max(initial, 0), false);
-      footer.append(slider, tickLabels);
-    }
+      },
+    );
     if (!canSelectEffort) {
       const note = current?.alwaysThinking ? "模型内置"
         : roleId === "zcode" && levels.length ? "由受保护配置决定"
@@ -3315,26 +3327,17 @@
         const variants = new Map(representedEfforts(model, avail));
         const allowed = [...variants.keys()];
         if (roleCat.supportsEffortOverride !== false && !model?.effortLocked && allowed.length) {
-          const effortSelect = node("select", "", "quota-select");
-          effortSelect.setAttribute("aria-label", `${humanRoleName(roleId)} 推理等级`);
-          const defaultOption = node("option", "跟随默认推理等级");
-          defaultOption.value = "";
-          effortSelect.append(defaultOption);
-          for (const value of allowed) {
-            const option = node("option", effortLabel(value));
-            option.value = value;
-            effortSelect.append(option);
-          }
-          effortSelect.value = bp.effortOverrides?.[roleId] || "";
-          effortSelect.addEventListener("change", async () => {
-            const value = effortSelect.value || null;
+          const effort = bp.effortOverrides?.[roleId] || null;
+          ctrlRow.append(buildEffortSlider(roleId, [null, ...allowed], effort, "", async (value) => {
             const mutations = { effortOverrides: { [roleId]: value } };
             const exactModel = variants.get(value) || modelId;
             if (value && (!curOverride || curOverride !== exactModel)) mutations.modelOverrides = { [roleId]: exactModel };
-            const ok = await reviseBlueprint(task, { mutations });
-            if (!ok && activeDrawer === "blueprint") renderBlueprintDrawer();
-          });
-          ctrlRow.append(effortSelect);
+            return reviseBlueprint(task, { mutations });
+          }, () => {
+            if (activeDrawer === "blueprint") {
+              blueprintDrawer?.querySelector(`.drawer-row-controls [aria-label="${humanRoleName(roleId)} 推理等级"]`)?.focus({ preventScroll: true });
+            }
+          }));
         } else if (model?.effortLocked) {
           const lockedLabel = modelEffortText({}, model);
           if (lockedLabel) ctrlRow.append(node("span", lockedLabel, "conc-pill"));

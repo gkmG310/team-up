@@ -1028,6 +1028,11 @@ def advance(service, deployment):
                 if int(branch["current_attempt"] or 0) == 0 and requested and not execution_capabilities(
                     service, role, policy,
                 )[requested + "Ready"]:
+                    if role == "dsh" and requested == "desktop" and policy == "strict":
+                        # Strict DSH may have last been verified by the CLI broker.
+                        # Renew the native binding proof without starting an attempt.
+                        epoch = digest([binding.get("generation"), binding.get("verified_at")])[:16]
+                        step("verify_binding", role, {"role": role}, "-" + epoch)
                     note_wake_problem(role, f"{role}_{requested}_execution_unavailable")
                     continue
                 if int(branch["current_attempt"] or 0) == 0 and not requested and role in getattr(service, "_headless_runner_roles", ()):

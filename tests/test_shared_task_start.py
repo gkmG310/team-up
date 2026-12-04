@@ -333,6 +333,7 @@ class SharedTaskStartTests(unittest.TestCase):
         self.deployment["attempt_worktree"] = {"pilot_base": "a" * 40}
         binding = {"verified": "1", "verified_at": start.utcnow()}
         with patch.object(self.service, "binding", return_value=binding), \
+             patch.object(start, "execution_capabilities", return_value={"desktopReady": True, "cliReady": False}), \
              patch.object(self.service, "_execute_shared_pilot_step",
                           side_effect=({"ok": False, "code": "worktree_session_busy"},
                                        OSError("host unavailable"), {"ok": True, "state": "committed"})) as step:
