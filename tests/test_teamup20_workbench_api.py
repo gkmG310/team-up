@@ -256,6 +256,30 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid_blueprint_workers"):
                 lead_router.revise_blueprint(multi, expected_revision=1, mutations={"workerRoles": bad})
 
+    def test_zcode_effort_revision_binds_the_current_model_and_clears_as_a_pair(self):
+        from trisession import lead_router
+
+        bp = lead_router.build_blueprint("Z-Code 写入测试标记，Codex 只读汇总。", allow_zcode=True)
+        catalog = {"roles": {"zcode": {
+            "defaultModel": "selected", "supportsCliOverride": False, "supportsEffortOverride": True,
+            "availableModels": [{"id": "selected", "supportedEfforts": ["low", "max"]},
+                                {"id": "alternate", "supportedEfforts": ["low", "max"]}],
+        }}}
+        for mutation in ({"modelOverrides": {"zcode": "selected"}},
+                         {"modelOverrides": {"zcode": "alternate"}, "effortOverrides": {"zcode": "max"}}):
+            with self.assertRaisesRegex(ValueError, "bad_model_override"):
+                lead_router.revise_blueprint(bp, expected_revision=1, mutations=mutation, models=catalog)
+        selected = lead_router.revise_blueprint(bp, expected_revision=1, models=catalog, mutations={
+            "modelOverrides": {"zcode": "selected"}, "effortOverrides": {"zcode": "max"},
+        })
+        self.assertEqual(selected["effortOverrides"], {"zcode": "max"})
+        self.assertNotEqual(selected["blueprintDigest"], bp["blueprintDigest"])
+        cleared = lead_router.revise_blueprint(selected, expected_revision=2, models=catalog, mutations={
+            "modelOverrides": {"zcode": None}, "effortOverrides": {"zcode": None},
+        })
+        self.assertFalse(cleared.get("modelOverrides"))
+        self.assertFalse(cleared.get("effortOverrides"))
+
     def test_readable_view_uses_protected_sealed_diff_when_no_local_reader_exists(self):
         def coordinator(op, **params):
             self.assertEqual(op, "board_diff")

@@ -953,6 +953,9 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
             effort = draft.get("effortOverrides", {}).get(p)
             if model:
                 details.append((f"模型 · {p}", f"{model} / {effort}" if effort else str(model)))
+            selection_digest = card.get("zcodeSelectionDigest")
+            if p == "zcode" and isinstance(selection_digest, str) and re.fullmatch(r"[a-f0-9]{64}", selection_digest):
+                details.append(("供应商配置摘要 · zcode", selection_digest))
             mode = frozen_execution_modes(card).get(p)
             if mode in ("cli", "desktop"):
                 details.append((f"方式 · {p}", "CLI" if mode == "cli" else "桌面端原会话"))

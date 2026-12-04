@@ -3602,12 +3602,12 @@ class Service:
                         with self.store.connect() as conn:
                             if shared_task_start.approval_policy(conn) != "strict":
                                 from .headless_coordinator import registered_model_efforts, registered_models
-                                from .model_probe import ROLE_CLI_FLAGS
+                                from .model_probe import ROLE_MODEL_CATALOG_ROLES
 
                                 context["modelOverrideCatalog"] = {
                                     role: sorted(registered_models(self, role))
                                     for role in getattr(self, "_headless_runner_roles", ())
-                                    if ROLE_CLI_FLAGS.get(role)
+                                    if role in ROLE_MODEL_CATALOG_ROLES
                                 }
                                 context["modelEffortCatalog"] = {
                                     role: {model: sorted(efforts) for model, efforts in registered_model_efforts(self, role).items()}

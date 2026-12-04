@@ -31,6 +31,37 @@ def _git(repo: Path, *args: str) -> str:
 
 
 class WorkbenchP2ApiTests(unittest.TestCase):
+    def test_zcode_effort_preference_can_only_target_the_verified_default_model(self):
+        role = {
+            "defaultModel": "pinned-model", "supportsCliOverride": False, "supportsEffortOverride": True,
+            "availableModels": [
+                {"id": "pinned-model", "supportedEfforts": ["low", "max"], "effortLocked": False},
+                {"id": "other-model", "supportedEfforts": ["low", "max"], "effortLocked": True},
+            ],
+        }
+        server, origin, _, _ = self._start_server(models_provider=lambda **_: {"roles": {"zcode": role}})
+        port = server.server_port
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+        path = "/api/models/default"
+        for model, effort, status in [
+            ("pinned-model", None, 409), ("other-model", "max", 409),
+            ("pinned-model", "ultra", 400), ("pinned-model", "max", 200),
+        ]:
+            with self.subTest(model=model, effort=effort):
+                self.assertEqual(self._req(port, "POST", path, body={
+                    "role": "zcode", "model": model, "effort": effort,
+                }, headers=headers)[0], status)
+        def catalog():
+            return json.loads(self._req(port, "GET", "/api/models", headers=headers)[1])["roles"]["zcode"]
+        self.assertEqual(catalog()["selectedEffort"], "max")
+        self.assertTrue(catalog()["workbenchEffortOverride"])
+        role["availableModels"][0]["supportedEfforts"] = ["low", "high"]
+        self.assertFalse(catalog()["workbenchEffortOverride"])
+        role["stale"] = True
+        self.assertEqual(self._req(port, "POST", path, body={
+            "role": "zcode", "model": None, "effort": None,
+        }, headers=headers)[0], 200)
+
     def test_runtime_mode_preference_is_per_host_and_frozen_on_first_dispatch_request(self):
         def draft_call(op, **payload):
             if op == "propose_task":

@@ -685,9 +685,15 @@ def classify_probe_error(
     }
 
 
-def _sanitize_status_record(payload: Mapping[str, Any]) -> dict[str, Any]:
+def _sanitize_status_record(payload: Mapping[str, Any], *, include_profile_digest: bool = False) -> dict[str, Any]:
     clean: dict[str, Any] = {"schema": "teamup.host_credential_status.v1"}
     for key, value in payload.items():
+        # The verified config binding is persisted for the local consumer only;
+        # public status, command output and UI must never expose it.
+        if key == "profileDigest":
+            if include_profile_digest and isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value):
+                clean[key] = value
+            continue
         if not isinstance(key, str) or key not in _STATUS_WHITELIST:
             if isinstance(key, str) and any(s in key.lower() for s in _SECRET_KEY_SUBSTRINGS):
                 raise ValueError(f"forbidden_secret_field:{key}")
@@ -727,7 +733,7 @@ def read_sanitized_host_status(status_path: Path | str) -> dict[str, Any]:
 
 def write_sanitized_host_status(status_path: Path | str, payload: Mapping[str, Any]) -> dict[str, Any]:
     path = Path(os.path.abspath(str(status_path)))
-    clean = _sanitize_status_record(payload)
+    clean = _sanitize_status_record(payload, include_profile_digest=True)
     _assert_no_reparse_chain(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True)
     if os.path.lexists(str(path)) and _is_reparse_point(path):
@@ -745,7 +751,7 @@ def write_sanitized_host_status(status_path: Path | str, payload: Mapping[str, A
         except OSError:
             pass
         raise
-    return clean
+    return _sanitize_status_record(clean)
 
 
 def _enable_dpi_v2() -> None:
@@ -794,12 +800,23 @@ def execute_credential_submission(
             profile_dir, api_key=raw_key, model_id=str(model_id or "").strip() or DEFAULT_MODEL_ID,
         )
 
+    # Bind the success to the exact file actually submitted to the verifier.
+    # A concurrent config change during verification invalidates the result.
+    from trisession.core import digest
+
+    _, before_config = _load_raw_provider_config(profile_dir)
+    before_digest = digest(before_config)
     if verifier is None:
         probe = {"ok": False, "verified": False, "exitCode": 1, "reason": "probe_unverified"}
         ok = False
     else:
         probe = verifier(meta, profile_dir)
-        ok = bool(probe.get("ok") and probe.get("verified", True))
+        ok = probe.get("ok") is True and probe.get("verified") is True
+    if ok:
+        _, after_config = _load_raw_provider_config(profile_dir)
+        if digest(after_config) != before_digest:
+            probe = {"ok": False, "verified": False, "exitCode": 1, "reason": "profile_changed"}
+            ok = False
 
     err_info = classify_probe_error(
         exit_code=0 if ok else int(probe.get("exitCode") or 1),
@@ -812,6 +829,7 @@ def execute_credential_submission(
             "label": "Z-Code",
             "configured": True,
             "verified": ok,
+            **({"profileDigest": before_digest} if ok else {}),
             "sourceMode": meta["sourceMode"],
             "providerId": meta["providerId"],
             "providerName": meta["providerName"],

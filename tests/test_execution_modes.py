@@ -46,6 +46,33 @@ class ExecutionModeTests(unittest.TestCase):
         self.assertEqual(replayed["displayedDigest"], card["displayedDigest"])
         self.assertEqual(start.frozen_execution_modes(replayed), {"dsh": "cli"})
 
+    def test_effort_only_zcode_approval_freezes_verified_runner_model(self):
+        self.service._headless_zcode_pin = {"fixture": True}
+        self.service._headless_runner_roles = ("zcode",)
+        self.service._headless_runner_live["zcode"] = time.monotonic()
+        self.service._headless_model_catalogs = {
+            "zcode": (time.monotonic(), frozenset({"pinned-model"}),
+                      {"pinned-model": frozenset({"low", "max"})}, "d" * 64),
+        }
+        with self.service.store.connect() as conn:
+            conn.execute(
+                "INSERT INTO bindings(role,generation,verified,verified_at,session_id) "
+                "VALUES ('zcode','1','1',?,'fixture-session')", (start.utcnow(),),
+            )
+        request = {**self.fixture.draft, "plan": {"codex": "Review", "zcode": "Write marker"},
+                   "baseCommit": "a" * 40, "exclusivePaths": {"zcode": ["marker.py"]},
+                   "executionModes": {"zcode": "cli"}, "modelOverrides": {"zcode": "pinned-model"}}
+        self.fixture.deployment["attempt_worktree"] = {"pilot_base": "a" * 40}
+        with patch.object(self.service, "_zcode_registered", return_value=True):
+            self.assertEqual(self.propose(request)["code"], "bad_model_override")
+            self.assertEqual(self.propose({**request, "effortOverrides": {"zcode": "ultra"}})["code"], "bad_model_override")
+            request["effortOverrides"] = {"zcode": "max"}
+            self.assertEqual(self.propose(request)["state"], "pending")
+            card = self.fixture.card(request["request_id"])
+        self.assertEqual(card["draft"]["modelOverrides"], {"zcode": "pinned-model"})
+        self.assertEqual(card["draft"]["effortOverrides"], {"zcode": "max"})
+        self.assertEqual(card["zcodeSelectionDigest"], "d" * 64)
+
     def test_native_evidence_cannot_be_replaced_by_cli_heartbeat(self):
         self.assertEqual(start.execution_capabilities(self.service, "dsh", "auto"),
                          {"desktopReady": True, "cliReady": True})

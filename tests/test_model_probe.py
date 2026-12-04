@@ -14,6 +14,7 @@ IMPL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(IMPL / "src"))
 
 from trisession import model_probe  # noqa: E402
+from trisession.core import digest  # noqa: E402
 
 
 def _seed_host_env(home: Path) -> list[str]:
@@ -437,6 +438,8 @@ class ModelProbeTest(unittest.TestCase):
                 "role": "zcode", "configured": True, "verified": True,
                 "providerId": "opencode-go-chat", "modelId": "glm-5.3-flash",
                 "baseUrl": "https://opencode.ai/zen/go/v1",
+                "profileDigest": digest(json.loads(
+                    (zprof / ".zcode" / "v2" / "provider_config.json").read_bytes())),
             }), encoding="utf-8")
             probed = model_probe.probe_host_models(
                 home_dir=home, cc_switch_dir=cc_dir, cockpit_dir=cockpit, zcode_profile_dir=zprof
@@ -459,8 +462,45 @@ class ModelProbeTest(unittest.TestCase):
             self.assertEqual([m["id"] for m in probed["zcode"]["availableModels"]], ["glm-5.3-flash"])
             self.assertEqual(probed["zcode"]["defaultEffort"], "high")
             self.assertEqual(probed["zcode"]["availableModels"][0]["supportedEfforts"], ["low", "high", "max"])
-            self.assertTrue(probed["zcode"]["availableModels"][0]["effortLocked"])
-            self.assertFalse(probed["zcode"]["supportsEffortOverride"])
+            self.assertFalse(probed["zcode"]["availableModels"][0]["effortLocked"])
+            self.assertTrue(probed["zcode"]["supportsEffortOverride"])
+            self.assertFalse(probed["zcode"]["supportsCliOverride"])
+            config_path = zprof / ".zcode" / "v2" / "provider_config.json"
+            changed = json.loads(config_path.read_bytes())
+            changed["config"]["providerConfigRules"]["providerRules"][0]["config"]["api"]["type"] = "responses"
+            config_path.write_text(json.dumps(changed), encoding="utf-8")
+            stale_profile = model_probe._probe_zcode(zprof)
+            self.assertEqual(stale_profile["defaultModel"], "glm-5.3-flash")
+            self.assertFalse(stale_profile["supportsEffortOverride"])
+
+    def test_kimi_declared_efforts_validate_and_preserve_native_order(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            path = home / ".kimi-code" / "config.toml"
+            path.parent.mkdir()
+            path.write_text(
+                'default_model="primary"\n'
+                '[thinking]\neffort="max"\n'
+                '[models.primary]\nprovider="test"\nmodel="primary"\n'
+                'capabilities=["always_thinking"]\nsupport_efforts=["high","low","high","max","--bad"]\n'
+                'default_effort="low"\n'
+                '[models.secondary]\nprovider="test"\nmodel="secondary"\n'
+                'support_efforts=["low","max"]\ndefault_effort="invalid"\n'
+                '[models.locked]\nprovider="test"\nmodel="locked"\n'
+                'capabilities=["always_thinking"]\nsupport_efforts=["max","max","--bad"]\n',
+                encoding="utf-8",
+            )
+            original = path.read_bytes()
+            role = model_probe._probe_kimicode(home, [], False)
+            models = {item["id"]: item for item in role["availableModels"]}
+            self.assertTrue(role["supportsEffortOverride"])
+            self.assertEqual(models["primary"]["supportedEfforts"], ["high", "low", "max"])
+            self.assertEqual(models["primary"]["defaultEffort"], "low")
+            self.assertTrue(models["primary"]["alwaysThinking"])
+            self.assertFalse(models["primary"]["effortLocked"])
+            self.assertEqual(models["secondary"]["defaultEffort"], "max")
+            self.assertTrue(models["locked"]["effortLocked"])
+            self.assertEqual(path.read_bytes(), original)
 
     def test_zcode_builtin_reasoning_uses_model_specific_vendor_rule_without_inventing_default(self) -> None:
         model = "deepseek-v4.1-flash"
@@ -473,7 +513,7 @@ class ModelProbeTest(unittest.TestCase):
                   "modelConfigRules": {"manualProviderModelRules": [], "providerModelRules": []}}
         self.assertEqual(model_probe._zcode_reasoning_metadata(config, "opencode-go-chat", model, builtin), {
             "supportedEfforts": ["disabled", "low", "high", "max"],
-            "defaultEffort": None, "effortLocked": True,
+            "defaultEffort": None, "effortLocked": False,
         })
 
 

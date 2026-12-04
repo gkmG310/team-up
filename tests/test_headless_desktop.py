@@ -20,6 +20,193 @@ from trisession.core import DomainError
 
 
 class HeadlessDesktopTests(unittest.TestCase):
+    def test_kimi_effort_is_scoped_to_the_approved_model_and_child(self):
+        model = {"id": "kimi-pro", "cliModelAlias": "local-alias", "supportedEfforts": ["low", "max"]}
+        catalog = {"roles": {"kimicode": {"supportsEffortOverride": True, "availableModels": [model]}}}
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            workspace = root / "attempts" / ("a" * 32)
+            workspace.mkdir(parents=True)
+            ident = directory_physical_identity(str(workspace))
+            run = {"id": "a" * 64, "workspace": str(workspace),
+                   "workspaceIdentity": [str(ident["dev"]), str(ident["ino"])], "requestedModel": model["id"]}
+            with (patch.dict(os.environ, {"KIMI_MODEL_THINKING_EFFORT": "outside"}),
+                  patch.object(desktop, "probe_host_models", return_value=catalog),
+                  patch.object(desktop, "_verify_pinned_cli_binary", return_value=Path("kimi.exe")),
+                  patch.object(desktop, "run_headless_process",
+                               return_value=HeadlessProcessResult("exited", 1, b"", b"")) as spawn):
+                for fields, expected in (({}, None), ({"requestedEffort": "max"}, "max")):
+                    desktop.run_job("kimicode", {}, root, {**run, **fields}, threading.Event())
+                    argv = spawn.call_args.args[0]
+                    self.assertIn("local-alias", argv)
+                    self.assertNotIn("--effort", argv)
+                    self.assertEqual(spawn.call_args.kwargs["env"].get("KIMI_MODEL_THINKING_EFFORT"), expected)
+                count = spawn.call_count
+                for fields in ({"requestedEffort": "high"}, {"requestedEffort": "low", "requestedModel": "other"}):
+                    failed = desktop.run_job("kimicode", {}, root, {**run, **fields}, threading.Event())
+                    self.assertEqual(failed["reasonCode"], "bad_model_override")
+                self.assertEqual(spawn.call_count, count)
+                self.assertEqual(os.environ["KIMI_MODEL_THINKING_EFFORT"], "outside")
+
+    def test_zcode_verified_default_effort_copy_and_cleanup(self):
+        provider, model = "fixture", "test-model"
+        selection = {"providerId": provider, "modelId": model, "reasoningLevel": "off",
+                     "options": {"reasoningLevel": "off", "keep": True}}
+        provider_rule = {"providerId": provider, "config": {"api": {"baseUrl": "https://example.invalid"},
+                         "access": {"apiKey": "fixture-private-key"}, "personalModelIds": [model, "other"]}}
+        data = {"config": {"defaultModelSelection": selection,
+                           "providerConfigRules": {"providerRules": [provider_rule]}}}
+        builtin = {"templateModelRules": [{"templateId": provider, "modelId": model,
+                   "config": {"optionSpecs": {"reasoningLevel": {"values": ["off", "high"]}}}}]}
+        status = {"configured": True, "verified": True, "role": "zcode", "modelId": model,
+                  "providerId": provider, "baseUrl": "https://example.invalid", "profileDigest": desktop.digest(data)}
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            profile = root / "zcode-profile"
+            source = profile / ".zcode" / "v2" / "provider_config.json"
+            source.parent.mkdir(parents=True)
+            original = json.dumps(data).encode()
+            source.write_bytes(original)
+            stamp = profile / "host-credentials-status.json"
+            stamp.write_text(json.dumps(status), encoding="utf-8")
+            workspace = root / "attempts" / ("a" * 32)
+            workspace.mkdir(parents=True)
+            ident = directory_physical_identity(str(workspace))
+            pin = {"fixture": "isolated"}
+            run = {"id": "b" * 64, "workspace": str(workspace), "cliPinDigest": desktop.digest(pin),
+                   "workspaceIdentity": [str(ident["dev"]), str(ident["ino"])],
+                   "requestedModel": model, "requestedEffort": "high",
+                   "zcodeSelectionDigest": desktop.digest(data)}
+            copies = []
+            held = []
+            def launch(argv, cwd, *, env, **_):
+                self.assertEqual(cwd, workspace)
+                self.assertNotIn("--effort", argv)
+                target = Path(env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"])
+                self.assertNotEqual(target, source)
+                self.assertTrue(target.is_relative_to(profile))
+                self.assertFalse(target.is_relative_to(workspace))
+                # Use the same Node file reader as the vendor (including Win32
+                # sharing semantics), without running any provider requests.
+                read = subprocess.run(["node", "-e", "const fs=require('fs');"
+                    "let v=JSON.parse(fs.readFileSync(process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE));"
+                    "console.log(JSON.stringify(v.config.defaultModelSelection))"],
+                    cwd=cwd, env=env, capture_output=True, check=True, timeout=10)
+                self.assertEqual(json.loads(read.stdout), {**selection, "reasoningLevel": "high",
+                                 "options": {"reasoningLevel": "high", "keep": True}})
+                self.assertEqual(source.read_bytes(), original)
+                copies.append(target)
+                (target.parent / "vendor.lock").touch()
+                desktop._recover_zcode_attempts(profile)
+                self.assertTrue(target.is_file(), "recovery must skip the active worker")
+                if len(copies) == 2:
+                    raise OSError("spawn failed")
+                if len(copies) == 3:
+                    held.append(target.open("rb"))
+                return HeadlessProcessResult("exited", 0, b'{"type":"result","sessionId":"unit-session","projection":{"status":"idle"},"response":"done"}', b"")
+
+            with (patch.object(desktop, "_verify_pinned_cli_binary", return_value=Path("ZCode.exe")),
+                  patch.object(desktop.model_probe, "_zcode_pinned_builtin_rules", return_value=builtin),
+                  patch.object(desktop, "run_headless_process", side_effect=launch) as spawn):
+                for expected in ("completed", "launch_failed"):
+                    receipt = desktop.run_job("zcode", pin, root, run, threading.Event(), allow_opt_in=True)
+                    self.assertEqual(receipt["outcome"], expected, receipt)
+                    self.assertNotIn("fixture-private-key", json.dumps(receipt))
+                    self.assertFalse(copies[-1].exists())
+                    self.assertFalse(copies[-1].parent.exists())
+                self.assertNotEqual(*copies)
+                expected_calls = 2
+                if os.name == "nt":
+                    try:
+                        receipt = desktop.run_job("zcode", pin, root, run, threading.Event(), allow_opt_in=True)
+                        self.assertEqual((receipt["outcome"], receipt.get("win32Error")), ("launch_failed", 32), receipt)
+                        desktop._recover_zcode_attempts(profile)
+                        self.assertTrue(copies[-1].exists())
+                    finally:
+                        for handle in held:
+                            handle.close()
+                    desktop._recover_zcode_attempts(profile)
+                    self.assertFalse(copies[-1].parent.exists())
+                    self.assertFalse(list(source.parent.glob("*.cleanup")))
+                    expected_calls += 1
+                with patch.object(desktop, "_zcode_attempt_directory", side_effect=AssertionError("unauthorized copy")):
+                    for fields in ({"requestedModel": "other"}, {"requestedEffort": "max"},
+                                   {"zcodeSelectionDigest": None},
+                                   {"zcodeSelectionDigest": desktop.digest(["previous-provider", model, status["baseUrl"]])},
+                                   {"zcodeSelectionDigest": desktop.digest([provider, model, "https://previous.invalid"])}):
+                        receipt = desktop.run_job("zcode", pin, root, {**run, **fields}, threading.Event(), allow_opt_in=True)
+                        self.assertEqual(receipt["reasonCode"], "bad_model_override")
+                    for key, value in (("api", {"baseUrl": status["baseUrl"], "type": "another-api"}),
+                                       ("access", {"apiKey": "rotated-fixture-key"})):
+                        changed = json.loads(original)
+                        changed["config"]["providerConfigRules"]["providerRules"][0]["config"][key] = value
+                        source.write_text(json.dumps(changed), encoding="utf-8")
+                        # Neither a stale verification nor a newly verified configuration can substitute for the lease.
+                        for proof in (status, {**status, "profileDigest": desktop.digest(changed)}):
+                            stamp.write_text(json.dumps(proof), encoding="utf-8")
+                            failed = desktop.run_job("zcode", pin, root, run, threading.Event(), allow_opt_in=True)
+                            self.assertEqual(failed["reasonCode"], "bad_model_override")
+                    source.write_bytes(original)
+                stamp.write_text(json.dumps({**status, "verified": False}), encoding="utf-8")
+                receipt = desktop.run_job("zcode", pin, root, run, threading.Event(), allow_opt_in=True)
+                self.assertEqual(receipt["reasonCode"], "bad_model_override")
+                stamp.write_text(json.dumps(status), encoding="utf-8")
+                os.link(source, root / "existing-hardlink")
+                receipt = desktop.run_job("zcode", pin, root, run, threading.Event(), allow_opt_in=True)
+                self.assertEqual(receipt["reasonCode"], "bad_model_override")
+                self.assertEqual(spawn.call_count, expected_calls)
+                self.assertEqual(source.read_bytes(), original)
+
+    def test_zcode_recovery_leaves_unregistered_and_replaced_directories_untouched(self):
+        with tempfile.TemporaryDirectory() as name:
+            profile = Path(name).resolve()
+            parent = profile / ".zcode" / "v2"
+            parent.mkdir(parents=True)
+            for suffix in ("a", "b"):
+                target = parent / ("teamup-effort-" + suffix * 32)
+                target.mkdir()
+                (target / "keep").write_text("fixture", encoding="utf-8")
+            target.with_suffix(".cleanup").write_bytes(b"0:1")
+            desktop._recover_zcode_attempts(profile)
+            self.assertEqual(len(list(parent.glob("*/keep"))), 2)
+            with self.assertRaises(OSError):
+                with desktop._zcode_attempt_directory(parent) as attempt:
+                    nested = attempt / "unexpected"
+                    nested.mkdir()
+                    (nested / "preserve").write_bytes(b"inspection")
+            desktop._recover_zcode_attempts(profile)
+            self.assertTrue((nested / "preserve").is_file())
+            self.assertTrue(attempt.with_suffix(".cleanup").exists())
+            self.assertTrue((target / "keep").is_file())
+
+    def test_worker_future_exception_is_scoped_to_its_lease(self):
+        from concurrent.futures import Future
+
+        failed, succeeding = Future(), Future()
+        failed.set_exception(OSError("private worker diagnostics"))
+        result = desktop._completed_worker_result(failed)
+        self.assertTrue(coordinator._result_valid(result), result)
+        self.assertEqual(result["outcome"], "cli_failed")
+        self.assertNotIn("private", json.dumps(result))
+        succeeding.set_result({"outcome": "completed"})
+        self.assertIs(desktop._completed_worker_result(succeeding), succeeding.result())
+
+    def test_zcode_advertises_only_unlocked_verified_default(self):
+        catalog = {"defaultModel": "current", "source": "zcode_verified_profile", "supportsEffortOverride": True,
+                   "effortSelectionDigest": "f" * 64,
+                   "availableModels": [{"id": model, "supportedEfforts": ["off", "high"]} for model in ("other", "current")]}
+        models, levels, selected = desktop._advertised_models({"zcode": catalog})
+        self.assertEqual(models, {"zcode": ["current"]})
+        self.assertEqual(levels, {"zcode": {"current": ["off", "high"]}})
+        self.assertEqual(selected, catalog["effortSelectionDigest"])
+        for overrides in ({"source": "zcode_unverified_profile"}, {"stale": True}, {"supportsEffortOverride": False},
+                          {"effortSelectionDigest": None},
+                          {"availableModels": [{"id": "current", "supportedEfforts": ["high"], "effortLocked": True}]}):
+            models, levels, selected = desktop._advertised_models({"zcode": {**catalog, **overrides}})
+            self.assertFalse(models.get("zcode"))
+            self.assertFalse(levels.get("zcode"))
+            self.assertIsNone(selected)
+
     def test_registered_manual_cli_cold_start_verifies_before_business_access(self):
         from tests.test_shared_task_start import SharedTaskStartTests
         from trisession.core import digest

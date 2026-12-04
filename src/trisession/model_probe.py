@@ -27,9 +27,9 @@ from .ops_engine import ALL_HOSTS, EXTENDED_HOSTS, _redact_text
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,96}$")
 _OPENCODE_GO_URL = re.compile(r"https://opencode\.ai/(?:zen/go(?:/v1)?|inference/go/openai/v1)/?", re.I)
 UNKNOWN_DISPLAY_NAME = "未识别档位"
-REASONING_EFFORTS = frozenset({"disabled", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "on", "off"})
-_CODEX_EFFORTS = REASONING_EFFORTS - {"disabled", "on", "off"}
-ROLE_EFFORT_OVERRIDES = frozenset({"codex", "dsh", "opencode", "antigravity"})
+REASONING_EFFORTS = frozenset({"disabled", "enabled", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "on", "off"})
+_CODEX_EFFORTS = REASONING_EFFORTS - {"disabled", "enabled", "on", "off"}
+ROLE_EFFORT_OVERRIDES = frozenset({"codex", "dsh", "opencode", "antigravity", "kimicode", "zcode"})
 ANTIGRAVITY_EXE = "AppData/Local/agy/bin/agy.exe"
 _AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _AGY_FAMILIES = {
@@ -82,6 +82,7 @@ ROLE_CLI_FLAGS: dict[str, str | None] = {
     "kimiwork": None,
     "zcode": None,
 }
+ROLE_MODEL_CATALOG_ROLES = frozenset(role for role, flag in ROLE_CLI_FLAGS.items() if flag) | {"zcode"}
 
 _CREDENTIAL_FIELDS = frozenset({
     "auth", "env", "apikey", "api_key", "token", "tokens", "secret", "password",
@@ -152,6 +153,13 @@ def _dedup_models(candidates: Iterable[str]) -> list[dict[str, str]]:
 
 def _model_entry(models: Iterable[Mapping[str, Any]], model: str | None) -> Mapping[str, Any]:
     return next((entry for entry in models if isinstance(entry, Mapping) and entry.get("id") == model), {})
+
+
+def supports_model_selection(role: str, catalog: Mapping[str, Any], model: str, effort: object) -> bool:
+    if role == "zcode":
+        return (catalog.get("supportsEffortOverride") is True and not catalog.get("stale")
+                and model == catalog.get("defaultModel") and effort is not None)
+    return bool(ROLE_CLI_FLAGS.get(role) and catalog.get("supportsCliOverride"))
 
 
 def _supported_efforts(values: object, allowed: frozenset[str] = REASONING_EFFORTS) -> list[str]:
@@ -620,6 +628,8 @@ def _probe_kimicode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
     avail = _dedup_models(candidates)
     configured_models = (data or {}).get("models")
     thinking = (data or {}).get("default_thinking")
+    thinking_config = (data or {}).get("thinking")
+    configured_effort = thinking_config.get("effort") if isinstance(thinking_config, Mapping) else None
     native_default = (data or {}).get("default_model") or (data or {}).get("model")
     active = configured_models.get(native_default) if isinstance(configured_models, Mapping) and isinstance(native_default, str) else None
     active_provider = active.get("provider") if isinstance(active, Mapping) else None
@@ -638,18 +648,29 @@ def _probe_kimicode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
         caps = detail.get("capabilities") if isinstance(detail, Mapping) else None
         enabled = ({key for key, value in caps.items() if value is True} if isinstance(caps, Mapping)
                    else set(item for item in caps if isinstance(item, str)) if isinstance(caps, list) else set())
-        if "always_thinking" in enabled:
+        declared = detail.get("support_efforts") if isinstance(detail, Mapping) else None
+        efforts = _supported_efforts(declared) if isinstance(declared, list) else []
+        if len(efforts) >= 2:
+            model_default = detail.get("default_effort")
+            effort = next((value for value in (model_default, configured_effort) if value in efforts), None)
+            entry.update(defaultEffort=effort, supportedEfforts=efforts, effortLocked=False)
+            if "always_thinking" in enabled:
+                entry["alwaysThinking"] = True
+        elif "always_thinking" in enabled:
             entry.update(defaultEffort="on", supportedEfforts=["on"], effortLocked=True, alwaysThinking=True)
         elif "thinking" in enabled:
             entry.update(supportedEfforts=["off", "on"], effortLocked=True)
             if isinstance(thinking, bool):
                 entry["defaultEffort"] = "on" if thinking else "off"
+        else:
+            entry["effortLocked"] = True
     return {
         "defaultModel": default_model,
         "defaultEffort": _model_entry(avail, default_model).get("defaultEffort"),
         "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
         "availableModels": avail,
         "supportsCliOverride": True,
+        "supportsEffortOverride": any(not model["effortLocked"] for model in avail),
         "cliFlag": ROLE_CLI_FLAGS["kimicode"],
         "source": "+".join(sources) if sources else "unavailable",
         "quotaService": quota_service,
@@ -828,7 +849,11 @@ def _probe_db_backed_role(
 def read_zcode_provider_selection(profile: Path) -> tuple[str, str, str, list[str]] | None:
     """Return the selected provider's identifiers and model catalog only."""
     data, error = _safe_read_json(profile / ".zcode" / "v2" / "provider_config.json")
-    if error or not isinstance(data, Mapping):
+    return None if error else _zcode_provider_selection(data)
+
+
+def _zcode_provider_selection(data: object) -> tuple[str, str, str, list[str]] | None:
+    if not isinstance(data, Mapping):
         return None
     cfg = data.get("config")
     if not isinstance(cfg, Mapping):
@@ -862,8 +887,17 @@ def read_zcode_provider_selection(profile: Path) -> tuple[str, str, str, list[st
 def read_verified_zcode_selection(profile: Path) -> tuple[str, str, str] | None:
     selected = read_zcode_provider_selection(profile)
     status, error = _safe_read_json(profile / "host-credentials-status.json")
-    if not selected or error or not isinstance(status, Mapping):
+    return None if error else _verified_zcode_selection(selected, status)
+
+
+def _verified_zcode_selection(selected, status: object, *, data=None) -> tuple[str, str, str] | None:
+    if not selected or not isinstance(status, Mapping):
         return None
+    if data is not None:
+        from .core import digest
+
+        if status.get("profileDigest") != digest(data):
+            return None
     pid, model, url, _ = selected
     if (status.get("role") == "zcode" and status.get("configured") is True
             and status.get("verified") is True and status.get("providerId") == pid
@@ -935,8 +969,7 @@ def _zcode_reasoning_metadata(config: Mapping[str, Any], pid: str, mid: str,
                     except re.error:
                         continue
             specs = specs or generic
-    allowed = REASONING_EFFORTS | {"enabled"}
-    choices = {tuple(_supported_efforts(spec.get("values"), allowed)) for spec in specs}
+    choices = {tuple(_supported_efforts(spec.get("values"))) for spec in specs}
     choices.discard(())
     if len(choices) != 1:
         return {}
@@ -944,31 +977,42 @@ def _zcode_reasoning_metadata(config: Mapping[str, Any], pid: str, mid: str,
     selection = config.get("defaultModelSelection")
     options = selection.get("options") if isinstance(selection, Mapping) else None
     value = None
-    if isinstance(selection, Mapping) and selection.get("modelId") == mid:
-        value = selection.get("reasoningLevel") or (options.get("reasoningLevel") if isinstance(options, Mapping) else None)
+    if isinstance(selection, Mapping) and selection.get("providerId", pid) == pid and selection.get("modelId") == mid:
+        value = options.get("reasoningLevel") if isinstance(options, Mapping) else None
+        if value is None:
+            value = selection.get("reasoningLevel")
     return {"supportedEfforts": supported, "defaultEffort": value if value in supported else None,
-            "effortLocked": True}
+            "effortLocked": len(supported) < 2}
 
 
 def _probe_zcode(profile: Path, pin: object = None) -> dict[str, Any]:
-    selection = read_zcode_provider_selection(profile)
-    verified = read_verified_zcode_selection(profile)
+    data, error = _safe_read_json(profile / ".zcode" / "v2" / "provider_config.json")
+    selection = None if error else _zcode_provider_selection(data)
+    status, status_error = _safe_read_json(profile / "host-credentials-status.json")
+    verified = None if status_error else _verified_zcode_selection(selection, status)
+    effort_verified = _verified_zcode_selection(selection, status, data=data) if verified else None
     default_model = verified[1] if verified else None
-    candidates = _dedup_models([default_model, *selection[3]]) if verified and selection and selection[:3] == verified else []
-    if candidates and verified is not None:
-        data, error = _safe_read_json(profile / ".zcode" / "v2" / "provider_config.json")
-        config = data.get("config") if data and not error else None
-        if isinstance(config, Mapping):
-            builtin = _zcode_pinned_builtin_rules(pin)
-            for entry in candidates:
-                entry.update(_zcode_reasoning_metadata(config, verified[0], entry["id"], builtin))
+    candidates = _dedup_models([default_model, *selection[3]]) if verified else []
+    if verified:
+        builtin = _zcode_pinned_builtin_rules(pin)
+        for entry in candidates:
+            entry.update(_zcode_reasoning_metadata(data["config"], verified[0], entry["id"], builtin))
+            if entry["id"] != default_model or not effort_verified:
+                entry["effortLocked"] = True
+    primary = _model_entry(candidates, default_model)
+    selection_binding = {}
+    if primary.get("effortLocked") is False:
+        from .core import digest
+
+        selection_binding["effortSelectionDigest"] = digest(data)
     return {
         "defaultModel": default_model,
-        "defaultEffort": _model_entry(candidates, default_model).get("defaultEffort"),
+        "defaultEffort": primary.get("defaultEffort"),
         "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
         "availableModels": candidates,
         "supportsCliOverride": False,
-        "supportsEffortOverride": False,
+        "supportsEffortOverride": primary.get("effortLocked") is False,
+        **selection_binding,
         "cliFlag": None,
         "source": "zcode_verified_profile" if verified else "zcode_unverified_profile" if selection else "unavailable",
         "stale": not verified,

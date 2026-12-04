@@ -433,7 +433,6 @@ def propose(service, deployment, request, session):
                         for role in workers if role in EXECUTION_MODE_ROLES}
             if defaults:
                 card["executionModes"] = defaults
-        card["displayedDigest"] = digest(card)
         previous = conn.execute("SELECT args_sha,desktop_session,expires_at,state,task_id,card_json "
                                 "FROM shared_task_drafts WHERE request_id=?", (card["requestId"],)).fetchone()
         if previous:
@@ -449,22 +448,31 @@ def propose(service, deployment, request, session):
             raise _denied("bad_task_draft")
         _check_execution_modes(service, summary, workers, card["approvalPolicy"])
         if summary.get("modelOverrides"):
-            from .model_probe import ROLE_CLI_FLAGS, validate_effort_override, validate_model_override
-            from .headless_coordinator import registered_model_efforts, registered_models
+            from .model_probe import ROLE_MODEL_CATALOG_ROLES, validate_effort_override, validate_model_override
+            from .headless_coordinator import (
+                registered_model_efforts, registered_models, registered_zcode_selection_digest,
+            )
 
+            efforts = summary.get("effortOverrides", {})
             for target, model in summary["modelOverrides"].items():
-                if (card["approvalPolicy"] == "strict" or target not in workers or not ROLE_CLI_FLAGS.get(target)
+                if (card["approvalPolicy"] == "strict" or target not in workers or target not in ROLE_MODEL_CATALOG_ROLES
+                        or (target == "zcode" and target not in efforts)
                         or target not in getattr(service, "_headless_runner_roles", ())):
                     raise _denied("bad_model_override")
                 try:
                     validate_model_override(model, allowed_models=registered_models(service, target))
-                    efforts = summary.get("effortOverrides", {})
                     if target in efforts:
                         validate_effort_override(
                             efforts[target], supported_efforts=registered_model_efforts(service, target).get(model, ()),
                         )
+                    if target == "zcode":
+                        selection_digest = registered_zcode_selection_digest(service)
+                        if not isinstance(selection_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", selection_digest):
+                            raise ValueError("bad_model_override")
+                        card["zcodeSelectionDigest"] = selection_digest
                 except ValueError:
                     raise _denied("bad_model_override") from None
+        card["displayedDigest"] = digest(card)
         count = conn.execute("SELECT count(*) FROM shared_task_drafts WHERE state='pending' AND expires_at>?",
                              (now,)).fetchone()[0]
         if count >= 8:

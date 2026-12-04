@@ -32,7 +32,7 @@ import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, unquote
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 WINDOW_DIR = Path(__file__).resolve().parent
 sys.path[:0] = [str(WINDOW_DIR.parent / "src"), str(WINDOW_DIR), str(WINDOW_DIR.parent / "scripts")]
@@ -244,6 +244,121 @@ def _launch_host_credential_dialog(role: str, shared_config_dir: Path | None) ->
     return {"ok": True, "process": child}
 
 
+# Parse only known device-flow labels. Never keep the CLI's raw output: it may
+# contain credentials, usernames or full URLs. Continue draining both pipes even
+# after a long line, so a noisy child cannot block on a full pipe.
+class _LoginCapture:
+    _LINE_LIMIT = 16384
+    _CODE = re.compile(r"^\s*(?:If the browser did not open, paste the URL above and )?enter code:\s*([A-Z0-9-]{4,24})\s*$")
+    _URL = re.compile(r"^\s*Opening browser for Kimi device login:\s*(\S+)\s*$")
+
+    def __init__(self, child):
+        self._lock = threading.Lock()
+        self._code = self._url = None
+        self._url_code = None
+        self._config_error = False
+        self._threads = []
+        for stream in (child.stdout, child.stderr):
+            if stream is not None:
+                thread = threading.Thread(target=self._drain, args=(stream,), daemon=True)
+                self._threads.append(thread)
+                thread.start()
+
+    @staticmethod
+    def _safe_url(value):
+        try:
+            parts = urlsplit(value)
+            if (parts.scheme != "https" or parts.netloc not in
+                    ("kimi.com", "kimi.ai", "www.kimi.com", "www.kimi.ai")
+                    or parts.path not in ("/code", "/device", "/oauth/device", "/code/device")
+                    or parts.query or parts.fragment or parts.username is not None
+                    or parts.password is not None or parts.port is not None):
+                return None
+            return value
+        except ValueError:
+            return None
+
+    @classmethod
+    def _parse_url(cls, value):
+        try:
+            parts = urlsplit(value)
+            if parts.fragment:
+                return None, None
+            clean = parts._replace(query="").geturl()
+            if not cls._safe_url(clean):
+                return None, None
+            if not parts.query:
+                return clean, None
+            fields = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=True,
+                               max_num_fields=2)
+            if (len(fields) != 1 or fields[0][0] != "user_code"
+                    or not re.fullmatch(r"[A-Z0-9-]{4,24}", fields[0][1])):
+                return None, None
+            # Do not include even the approved short code in the returned URL.
+            return clean, fields[0][1]
+        except ValueError:
+            return None, None
+
+    def _parse(self, raw):
+        text = raw.decode("utf-8", "replace").rstrip("\r")
+        code = self._CODE.fullmatch(text)
+        url = self._URL.fullmatch(text)
+        lower = text.lower()
+        with self._lock:
+            if code and code.group(1) == code.group(1).upper():
+                self._code = code.group(1)
+            if url:
+                self._url, self._url_code = self._parse_url(url.group(1))
+            if "invalid configuration" in lower or ("config.toml" in lower and
+                    any(word in lower for word in ("invalid", "error", "failed"))):
+                self._config_error = True
+
+    def _drain(self, stream):
+        line = bytearray()
+        overflow = False
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                for b in chunk:
+                    if b == 10:
+                        if not overflow:
+                            self._parse(bytes(line))
+                        line.clear()
+                        overflow = False
+                    elif not overflow:
+                        if len(line) >= self._LINE_LIMIT:
+                            line.clear()
+                            overflow = True
+                        else:
+                            line.append(b)
+            if line and not overflow:
+                self._parse(bytes(line))
+        except (OSError, ValueError, TypeError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def snapshot(self, *, finished=False):
+        if finished:
+            for thread in self._threads:
+                thread.join(timeout=0.2)
+        with self._lock:
+            url = self._url if self._url_code is None or self._url_code == self._code else None
+            return self._code, url, self._config_error
+
+
+def _login_failure(role, config_error=False):
+    if role == "kimicode" and config_error:
+        return {"errorCode": "kimi_config_invalid", "errorMessage":
+                "Kimi Code 本机配置校验失败，请运行 kimi doctor config 检查配置后重试。"}
+    return {"errorCode": "login_process_failed", "errorMessage": "授权程序未成功完成，请检查宿主登录状态后重试。"}
+
+
 def _start_official_login(role: str, public_dir: Path | None, region: str | None = None) -> subprocess.Popen:
     from headless_desktop import _verify_pinned_cli_binary
     from trisession.admin_auth import active_console_session_id
@@ -276,10 +391,11 @@ def _start_official_login(role: str, public_dir: Path | None, region: str | None
     }
     env = {k: v for k, v in os.environ.items() if k.upper() in names}
     runtime_home = Path.home()
-    return subprocess.Popen(
-        [str(exe), *args], cwd=runtime_home, env=env, shell=False,
-        creationflags=0 if role in MANUAL_LOGIN_ROLES else subprocess.CREATE_NEW_CONSOLE,
-    )
+    options = {"creationflags": 0 if role in MANUAL_LOGIN_ROLES else subprocess.CREATE_NEW_CONSOLE}
+    if role == "kimicode":
+        options.update(creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    return subprocess.Popen([str(exe), *args], cwd=runtime_home, env=env, shell=False, **options)
 
 
 def _draft_messages(raw: bytes) -> list[str]:
@@ -899,7 +1015,8 @@ def make_handler(
     reviews_lock = threading.Lock()
     policy_lock = threading.Lock()
     login_lock = threading.Lock()
-    login_children: dict[str, tuple[str, subprocess.Popen, bytes | None]] = {}
+    login_children: dict[str, tuple[str, subprocess.Popen, bytes | None, _LoginCapture | None,
+                                    tuple[str | None, str | None]]] = {}
     blueprint_lock = threading.RLock()
     gate_lock = threading.RLock()
     lead_session_lock = threading.RLock()
@@ -3334,9 +3451,11 @@ def make_handler(
                     entry = dict(info)
                     ov, eff = saved.get(rk, (None, None))
                     entry.pop("quotaKeyRef", None)
+                    entry.pop("effortSelectionDigest", None)
                     if ov:
                         try:
-                            if not entry.get("supportsCliOverride") or entry.get("stale") or not entry.get("availableModels"):
+                            if (not model_probe.supports_model_selection(rk, entry, ov, eff)
+                                    or entry.get("stale") or not entry.get("availableModels")):
                                 raise ValueError("role_has_no_current_model_override")
                             model_probe.validate_model_override(ov, allowed_models=entry["availableModels"])
                         except ValueError:
@@ -3344,8 +3463,10 @@ def make_handler(
                     entry["workbenchOverride"] = bool(ov)
                     entry["selectedModel"] = ov or entry.get("defaultModel")
                     model = model_probe._model_entry(entry.get("availableModels") or (), entry["selectedModel"])
-                    if not ov or eff not in (model.get("supportedEfforts") or ()):
+                    if not ov or model.get("effortLocked") or eff not in (model.get("supportedEfforts") or ()):
                         eff = None
+                    if rk == "zcode" and eff is None:
+                        entry["workbenchOverride"] = False
                     entry["selectedEffort"] = eff or model.get("defaultEffort") or (
                         entry.get("defaultEffort") if not ov else None
                     )
@@ -3548,10 +3669,8 @@ def make_handler(
                         if (rk == bp_lead or rk not in (bp.get("exclusivePaths") or {})
                                 or (production_blueprints and bp["executionModes"].get(rk) != "cli")):
                             continue
-                        if not model_probe.ROLE_CLI_FLAGS.get(rk):
-                            continue
                         rcat = roles_cat.get(rk) if isinstance(roles_cat, Mapping) else None
-                        if not isinstance(rcat, Mapping) or not rcat.get("supportsCliOverride"):
+                        if not isinstance(rcat, Mapping) or not model_probe.supports_model_selection(rk, rcat, mid, effort):
                             continue
                         avail = rcat.get("availableModels") or []
                         if not avail:
@@ -3563,7 +3682,7 @@ def make_handler(
                         if effort is not None:
                             model = model_probe._model_entry(avail, clean_mid)
                             worker_efforts = registered_efforts.get(rk)
-                            if (effort not in model.get("supportedEfforts", ())
+                            if (model.get("effortLocked") or effort not in model.get("supportedEfforts", ())
                                     or not isinstance(worker_efforts, Mapping)
                                     or effort not in worker_efforts.get(clean_mid, ())):
                                 continue
@@ -4269,7 +4388,8 @@ def make_handler(
                 return
             models_snap = self._get_models_snapshot()
             role_entry = (models_snap.get("roles") or {}).get(role) or {}
-            if not model_probe.ROLE_CLI_FLAGS.get(role) or not role_entry.get("supportsCliOverride"):
+            if (not (role == "zcode" and not model_id)
+                    and not model_probe.supports_model_selection(role, role_entry, model_id, effort)):
                 self._draft_error(409, "model_override_not_supported")
                 return
             avail = role_entry.get("availableModels") or []
@@ -5169,10 +5289,14 @@ def make_handler(
                     return
                 self._draft_json(202, {"ok": True, "launched": True, "role": role})
                 return
+            pool_scope = (data.get("poolId"), region)
             try:
                 with login_lock:
                     previous = login_children.get(role)
                     if previous is not None and previous[1].poll() is None:
+                        if previous[4] != pool_scope:
+                            self._draft_error(409, "credential_dialog_busy")
+                            return
                         self._draft_json(202, {"ok": True, "launched": False, "alreadyOpen": True,
                                                "role": role, "state": "active", "loginReceipt": previous[0]})
                         return
@@ -5191,7 +5315,8 @@ def make_handler(
                         self._draft_json(202, {"ok": True, "launched": True, "role": role, "state": "manual"})
                         return
                     receipt = "login-" + secrets.token_hex(12)
-                    login_children[role] = (receipt, child, baseline)
+                    login_children[role] = (receipt, child, baseline,
+                                            _LoginCapture(child) if role == "kimicode" else None, pool_scope)
             except (*_LOCAL_PROBE_ERRORS, KeyError, ImportError):
                 self._draft_error(409, "credential_dialog_unavailable")
                 return
@@ -5214,7 +5339,7 @@ def make_handler(
                 if match is None:
                     self._draft_error(404, "login_receipt_not_found")
                     return
-                role, (_, child, baseline) = match
+                role, (_, child, baseline, capture, _) = match
                 code = child.poll()
             state = "active" if code is None else "completed" if code == 0 else "failed"
             if state == "completed" and role == "zcode":
@@ -5225,7 +5350,16 @@ def make_handler(
                         state = "failed"
                 except (ValueError, OSError):
                     state = "failed"
-            self._draft_json(200, {"ok": True, "state": state})
+            result = {"ok": True, "state": state}
+            if capture is not None:
+                user_code, verification_url, config_error = capture.snapshot(finished=state != "active")
+                if state == "active" and user_code and verification_url:
+                    result.update(userCode=user_code, verificationUrl=verification_url)
+            else:
+                config_error = False
+            if state == "failed":
+                result.update(_login_failure(role, config_error))
+            self._draft_json(200, result)
 
         def do_POST(self) -> None:  # noqa: N802
             if not shared or draft_call is None:

@@ -2779,6 +2779,9 @@ def _extract_host_model_ids(models_catalog: Any, role: str) -> list[str] | None:
     if raw_entry is None:
         return [] if has_catalog else None
     if isinstance(raw_entry, Mapping) and raw_entry.get("supportsCliOverride") is False:
+        if role == "zcode" and raw_entry.get("supportsEffortOverride") is True and not raw_entry.get("stale"):
+            default = raw_entry.get("defaultModel")
+            return [default] if isinstance(default, str) else []
         return []
     raw_list: list[Any] = []
     if isinstance(raw_entry, Mapping):
@@ -3212,7 +3215,7 @@ def revise_blueprint(
             if not isinstance(raw_role, str):
                 raise ValueError("bad_model_override")
             role_name = raw_role.strip().lower()
-            if role_name not in ROLES or (active_plan_roles and role_name not in active_plan_roles):
+            if (role_name not in ROLES and role_name != "zcode") or (active_plan_roles and role_name not in active_plan_roles):
                 raise ValueError("bad_model_override")
             if raw_model is None or (isinstance(raw_model, str) and not raw_model.strip()):
                 if role_name in new_mo:
@@ -3258,7 +3261,11 @@ def revise_blueprint(
             if role not in enabled_models:
                 raise ValueError("bad_effort_override")
             model = _model_entry(role_catalog.get(role, {}).get("availableModels") or (), enabled_models[role])
+            if model.get("effortLocked"):
+                raise ValueError("bad_effort_override")
             new_efforts[role] = validate_effort_override(effort, supported_efforts=model.get("supportedEfforts", ()))
+    if "zcode" in enabled_models and "zcode" not in new_efforts:
+        raise ValueError("bad_model_override")
     if new_efforts != previous_efforts:
         changed_fields.append("effortOverrides")
     if new_efforts:

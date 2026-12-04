@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import math
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import sys
 import tempfile
 import threading
@@ -26,7 +28,7 @@ from trisession.headless_coordinator import (
     ALL_ROLES, HEX, IDLE_WAIT_SECONDS, OPTIONAL_ROLES, ROLES, RUN_TIMEOUT, SUPPORTED_CLI_ROLES,
 )
 from trisession.headless_job import HeadlessProcessResult, run_headless_process
-from trisession import verify_hooks
+from trisession import cc_switch_engine, model_probe, verify_hooks
 from trisession.model_probe import (
     ANTIGRAVITY_EXE, ROLE_CLI_FLAGS, ROLE_EFFORT_OVERRIDES, _model_entry, _probe_dsh_headless,
     probe_host_models, validate_effort_override, validate_model_override, verify_antigravity_cli_pin,
@@ -90,7 +92,8 @@ def _utf8_child_env() -> dict[str, str]:
     return env
 
 
-def _child_env(role: str, *, zcode_profile: Path | None = None) -> dict[str, str]:
+def _child_env(role: str, *, zcode_profile: Path | None = None, zcode_config: Path | None = None,
+               kimi_effort: str | None = None) -> dict[str, str]:
     env = _utf8_child_env()
     for key in (
         "ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
@@ -99,6 +102,10 @@ def _child_env(role: str, *, zcode_profile: Path | None = None) -> dict[str, str
         env.pop(key, None)
     if role in ("dsh", "zcode"):
         env["ELECTRON_RUN_AS_NODE"] = "1"
+    if role == "kimicode":
+        env.pop("KIMI_MODEL_THINKING_EFFORT", None)
+        if kimi_effort is not None:
+            env["KIMI_MODEL_THINKING_EFFORT"] = kimi_effort
     if role == "zcode":
         if zcode_profile is None or not zcode_profile.is_dir():
             raise ValueError("Z-Code CLI requires an isolated deployment profile")
@@ -107,9 +114,16 @@ def _child_env(role: str, *, zcode_profile: Path | None = None) -> dict[str, str
         if (identity.get("hasReparseAncestor") or Path(identity.get("realPath", "")) != personal
                 or (personal.exists() and (not personal.is_file() or personal.stat().st_nlink != 1))):
             raise ValueError("Z-Code personal provider config is outside the isolated profile")
+        if zcode_config is not None:
+            copy_identity = directory_physical_identity(str(zcode_config))
+            if (zcode_config.parent.parent != personal.parent or zcode_config.name != personal.name
+                    or not zcode_config.parent.name.startswith("teamup-effort-")
+                    or copy_identity.get("hasReparseAncestor") or Path(copy_identity.get("realPath", "")) != zcode_config
+                    or not zcode_config.is_file() or zcode_config.stat().st_nlink != 1):
+                raise ValueError("bad_model_override")
         env.pop("ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE", None)
         env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] = str(_zcode_provider_file(_zcode_expected_exe()))
-        env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"] = str(personal)
+        env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"] = str(zcode_config or personal)
         env["ZCODE_DATA_BASE_DIR"] = str(zcode_profile)
         env["ZCODE_STORAGE_DIR"] = str(zcode_profile / ".zcode")
     return env
@@ -294,7 +308,133 @@ def _dsh_model_patch(run):
     return [{"id": "agent-default-model", "config": config}]
 
 
-def command(role, executable, workspace, run, *, dsh_patch=None, public_dir=None):
+@contextmanager
+def _zcode_attempt_directory(parent):
+    directory = parent / ("teamup-effort-" + secrets.token_hex(16))
+    marker = directory.with_suffix(".cleanup")
+    directory.mkdir(mode=0o700)
+    registered = False
+    created_marker = False
+    try:
+        if os.name == "nt":
+            cc_switch_engine._set_owner_only_dacl(directory, is_dir=True)
+        with cc_switch_engine._pinned_open_dir(directory, expected_root=parent), marker.open("xb") as lock:
+            created_marker = True
+            if os.name == "nt":
+                cc_switch_engine._set_owner_only_dacl(marker, is_dir=False)
+            else:
+                import fcntl
+                os.chmod(marker, 0o600)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            ident = directory.stat()
+            if not ident.st_ino:
+                raise ValueError("unverified attempt directory")
+            lock.write(f"{ident.st_dev}:{ident.st_ino}".encode("ascii"))
+            lock.flush()
+            os.fsync(lock.fileno())
+            registered = True
+            yield directory
+    finally:
+        if registered:
+            _reclaim_zcode_attempt(marker)
+        else:
+            directory.rmdir()  # No credentials are written before the registration is durable.
+            if created_marker:
+                marker.unlink()
+
+
+def _remove_zcode_directory(directory, identity):
+    with cc_switch_engine._pinned_open_dir(directory, expected_root=directory.parent):
+        info = directory.stat()
+        if identity != f"{info.st_dev}:{info.st_ino}".encode("ascii"):
+            raise ValueError("unverified cleanup directory")
+        for child in directory.iterdir():
+            info = child.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                child.unlink()
+            else:
+                # Remove only empty directories or junction entries. A populated
+                # directory remains registered for inspection; never descend.
+                child.rmdir()
+    directory.rmdir()
+
+
+def _reclaim_zcode_attempt(marker):
+    """Remove only the registered physical directory. Keep the marker on sharing violations."""
+    if not re.fullmatch(r"teamup-effort-[a-f0-9]{32}\.cleanup", marker.name):
+        return
+    directory = marker.with_suffix("")
+    with cc_switch_engine._pinned_open_dir(marker.parent):
+        if marker.stat().st_nlink != 1:
+            raise ValueError("unverified cleanup registration")
+        if os.name != "nt":
+            import fcntl
+            with marker.open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        # The pinned Win32 read shares read access only. An active attempt's
+        # marker remains open for writing, so it cannot be reclaimed.
+        identity = cc_switch_engine._pinned_read_bytes(marker, expected_root=marker.parent, max_bytes=120)
+        if not re.fullmatch(rb"[0-9]+:[1-9][0-9]*", identity):
+            raise ValueError("unverified cleanup registration")
+        if os.path.lexists(directory):
+            _remove_zcode_directory(directory, identity)
+        marker.unlink()
+
+
+def _recover_zcode_attempts(profile):
+    parent = profile / ".zcode" / "v2"
+    try:
+        with cc_switch_engine._pinned_open_dir(parent, expected_root=profile):
+            for marker in parent.glob("teamup-effort-*.cleanup"):
+                try:
+                    _reclaim_zcode_attempt(marker)
+                except (OSError, ValueError):
+                    continue  # Active, still locked, or no longer the registered physical directory.
+    except (OSError, ValueError):
+        return
+
+
+@contextmanager
+def _zcode_effort_config(profile, pin, run):
+    source = profile / ".zcode" / "v2" / "provider_config.json"
+    status = profile / "host-credentials-status.json"
+    with cc_switch_engine._pinned_open_dir(source.parent, expected_root=profile):
+        def read(path):
+            if path.stat().st_nlink != 1:
+                raise ValueError("bad_model_override")
+            return json.loads(cc_switch_engine._pinned_read_bytes(path, expected_root=profile, max_bytes=2 * 1024 * 1024))
+
+        data = read(source)
+        selected = model_probe._verified_zcode_selection(model_probe._zcode_provider_selection(data), read(status), data=data)
+        builtin = model_probe._zcode_pinned_builtin_rules(pin)
+        if (not selected or selected[1] != run.get("requestedModel") or not builtin
+                or run.get("zcodeSelectionDigest") != digest(data)):
+            raise ValueError("bad_model_override")
+        config = data["config"]
+        entry = model_probe._zcode_reasoning_metadata(config, selected[0], selected[1], builtin)
+        if entry.get("effortLocked", True):
+            raise ValueError("bad_model_override")
+        try:
+            level = validate_effort_override(run.get("requestedEffort"), supported_efforts=entry["supportedEfforts"])
+        except ValueError:
+            raise ValueError("bad_model_override") from None
+        default = config["defaultModelSelection"]
+        options = default.setdefault("options", {})
+        if not isinstance(options, dict):
+            raise ValueError("bad_model_override")
+        options["reasoningLevel"] = level
+        if "reasoningLevel" in default:
+            default["reasoningLevel"] = level
+        # The vendor may normalize its JSON with atomic replacement and use
+        # sibling lock files. Keep all of those writes local to this attempt.
+        with _zcode_attempt_directory(source.parent) as attempt_dir:
+            target = attempt_dir / source.name
+            contents = json.dumps(data, ensure_ascii=True, allow_nan=False).encode("utf-8")
+            cc_switch_engine._atomic_write_bytes(target, contents, expected_root=attempt_dir, owner_only_dacl=True)
+            yield target
+
+
+def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=None, public_dir=None):
     run_obj = run if isinstance(run, dict) else {}
     resume_sid = _valid_resume_session_id(role, run_obj)
     model_args = []
@@ -305,6 +445,9 @@ def command(role, executable, workspace, run, *, dsh_patch=None, public_dir=None
             raise ValueError("bad_model_override")
         if dsh_patch is not None:
             model_args = ["--patch", str(dsh_patch)]
+    elif role == "zcode":
+        if "requestedModel" in run_obj and ("requestedEffort" not in run_obj or zcode_config is None):
+            raise ValueError("bad_model_override")
     elif "requestedModel" in run_obj:
         flag = ROLE_CLI_FLAGS.get(role)
         if not flag:
@@ -327,10 +470,11 @@ def command(role, executable, workspace, run, *, dsh_patch=None, public_dir=None
                 model_args += ["-c", f"model_reasoning_effort={effort}"]
             elif role == "opencode":
                 model_args[1] = f"{model}#{effort}"
-            elif role == "antigravity":
-                if not catalog.get("supportsEffortOverride") or entry.get("effortLocked"):
+            elif role in ("antigravity", "kimicode"):
+                if catalog.get("stale") or not catalog.get("supportsEffortOverride") or entry.get("effortLocked"):
                     raise ValueError("bad_model_override")
-                model_args += ["--effort", effort]
+                if role == "antigravity":
+                    model_args += ["--effort", effort]
     if role == "opencode":
         prompt = _zero_context_handoff_prompt(run_obj)
         if run_obj.get("reworkFeedback"):
@@ -734,6 +878,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
     reason, win_error = "worktree_identity", None
     verify_extra: dict[str, object] = {}
     patch_dir = None
+    zcode_resources = ExitStack()
+    zcode_config = None
     dsh_patch = None
     dsh_selection_digest = None
     task_id = str((run or {}).get("taskId") or "") if isinstance(run, dict) else ""
@@ -749,6 +895,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         if (task_id and isinstance(cached, dict) and cached.get("taskId") == task_id
                 and cached.get("requestedModel") == effective_run.get("requestedModel")
                 and cached.get("requestedEffort") == effective_run.get("requestedEffort")
+                and (role != "zcode" or cached.get("zcodeSelectionDigest") == effective_run.get("zcodeSelectionDigest"))
                 and cached.get("workspaceIdentity") == effective_run.get("workspaceIdentity")
                 and type(cached.get("contextRatio")) in (int, float)
                 and 0 <= cached["contextRatio"] < SESSION_REUSE_CONTEXT_CAP):
@@ -787,6 +934,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     or (zcode_profile / ".zcode").resolve() != zcode_profile / ".zcode"):
                 raise ValueError("Z-Code CLI profile does not use the isolated deployment directory")
         reason = "prompt_invalid"
+        if role == "zcode" and "requestedEffort" in effective_run:
+            zcode_config = zcode_resources.enter_context(_zcode_effort_config(zcode_profile, pin, effective_run))
         if role == "dsh":
             patch = _dsh_model_patch(effective_run)
             dsh_selection_digest = digest(patch) if patch is not None else None
@@ -798,7 +947,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 patch_dir = tempfile.TemporaryDirectory(prefix="teamup-dsh-model-", ignore_cleanup_errors=True)
                 dsh_patch = Path(patch_dir.name) / "selected-model.json"
                 dsh_patch.write_text(json.dumps(patch, ensure_ascii=True), encoding="utf-8")
-        _ = command(role, cli, workspace, effective_run, dsh_patch=dsh_patch)
+        _ = command(role, cli, workspace, effective_run, dsh_patch=dsh_patch, zcode_config=zcode_config)
         reason = "spawn_error"
         verify_material = effective_run.get("verifyMaterial") if isinstance(effective_run, dict) else None
         raw_deadline = effective_run.get("deadline") if isinstance(effective_run, dict) else None
@@ -836,8 +985,10 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 return HeadlessProcessResult("cancelled", 1, b"", b"")
             if remaining <= 0:
                 return HeadlessProcessResult("timeout", 1, b"", b"")
+            env = _child_env(role, zcode_profile=zcode_profile, zcode_config=zcode_config,
+                             kimi_effort=effective_run.get("requestedEffort"))
             return run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), remaining),
-                                        cancelled=stop.is_set, env=_child_env(role, zcode_profile=zcode_profile))
+                                        cancelled=stop.is_set, env=env)
 
         for turn_idx in range(1, max_turns + 1):
             if stop.is_set():
@@ -874,7 +1025,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             elif _valid_resume_session_id(role, turn_run):
                 session_reused_count += 1
 
-            argv = command(role, cli, workspace, turn_run, dsh_patch=dsh_patch, public_dir=root / "public")
+            argv = command(role, cli, workspace, turn_run, dsh_patch=dsh_patch,
+                           zcode_config=zcode_config, public_dir=root / "public")
             reused = bool(_valid_resume_session_id(role, turn_run))
             session_turns = session_turns + 1 if reused else 1
             rework_turns = turn_idx
@@ -916,7 +1068,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     # Retry fresh Turn 1 once ONLY on explicit stale-session nonzero exit with untouched worktree
                     turn_run_fresh = dict(effective_run)
                     cli = _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt_in)
-                    argv = command(role, cli, workspace, turn_run_fresh, dsh_patch=dsh_patch, public_dir=root / "public")
+                    argv = command(role, cli, workspace, turn_run_fresh, dsh_patch=dsh_patch,
+                                   zcode_config=zcode_config, public_dir=root / "public")
                     result = launch(argv)
                     stdout, stderr, code = result.stdout, result.stderr, result.exit_code
                     cur_ctx_ratio = _measure_worker_context_ratio(stdout, sum(map(len, argv)) + len(stdout))
@@ -982,6 +1135,12 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             reason = "bad_model_override"
         win_error = getattr(exc, "winerror", None)
     finally:
+        try:
+            zcode_resources.close()
+        except (OSError, ValueError) as exc:
+            outcome, reason, native_id = "launch_failed", "spawn_error", None
+            win_error = getattr(exc, "winerror", None)
+            verify_extra.clear()
         if patch_dir is not None:
             patch_dir.cleanup()
     if isinstance(session_cache, dict):
@@ -995,6 +1154,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     "taskId": task_id,
                     **{field: effective_run[field] for field in ("requestedModel", "requestedEffort") if field in effective_run},
                     **({"dshSelectionDigest": dsh_selection_digest} if role == "dsh" else {}),
+                    **({"zcodeSelectionDigest": effective_run["zcodeSelectionDigest"]}
+                       if role == "zcode" and "requestedEffort" in effective_run else {}),
                     "sessionId": clean_sid,
                     "workspace": str(workspace),
                     "workspaceIdentity": list(effective_run["workspaceIdentity"]),
@@ -1020,6 +1181,41 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                             text=f"{role} headless CLI failed ({reason})",
                             meta={"outcome": outcome, "reasonCode": reason, "exitCode": code})
     return receipt
+
+
+def _advertised_models(probed):
+    models, efforts = {}, {}
+    selection_digest = None
+    for host, item in probed.items():
+        if item.get("stale"):
+            continue
+        entries = item["availableModels"][:128]
+        if host == "zcode":
+            pin = item.get("effortSelectionDigest")
+            if (item.get("source") != "zcode_verified_profile" or not item.get("supportsEffortOverride")
+                    or not isinstance(pin, str) or not HEX.fullmatch(pin)):
+                continue
+            entries = [entry for entry in entries if entry["id"] == item.get("defaultModel")
+                       and not entry.get("effortLocked") and len(entry.get("supportedEfforts", ())) >= 2]
+            if entries:
+                selection_digest = pin
+        elif not ROLE_CLI_FLAGS.get(host):
+            continue
+        models[host] = [entry["id"] for entry in entries]
+        if host in ROLE_EFFORT_OVERRIDES:
+            efforts[host] = {entry["id"]: entry["supportedEfforts"] for entry in entries
+                             if entry.get("supportedEfforts") and not entry.get("effortLocked")}
+    return models, efforts, selection_digest
+
+
+def _completed_worker_result(future):
+    try:
+        return future.result()
+    except Exception:
+        # An unexpected worker exception can occur after the vendor started.
+        # Return a failed lease without exposing the exception or retrying work.
+        return {"outcome": "cli_failed", "exitCode": 1, "sessionSha256": "",
+                "outputSha256": hashlib.sha256(bytes(8)).hexdigest()}
 
 
 def main():
@@ -1052,9 +1248,10 @@ def main():
     catalog_deadline = 0.0
 
     effort_catalog = {}
+    zcode_selection_digest = None
 
     def call(role, op, **values):
-        nonlocal catalog, catalog_deadline, effort_catalog
+        nonlocal catalog, catalog_deadline, effort_catalog, zcode_selection_digest
         now = time.monotonic()
         if op in ("headless_take", "headless_status"):
             if (role == "zcode" and op == "headless_take"
@@ -1062,22 +1259,16 @@ def main():
                 return {"ok": False, "code": "cli_pin"}
             if now >= catalog_deadline:
                 try:
-                    probed = probe_host_models(public_dir=public)["roles"]
-                    catalog = {
-                        host: [entry["id"] for entry in item["availableModels"][:128]]
-                        for host, item in probed.items() if ROLE_CLI_FLAGS.get(host) and not item.get("stale")
-                    }
-                    effort_catalog = {
-                        host: {entry["id"]: entry["supportedEfforts"] for entry in probed[host]["availableModels"][:128]
-                               if entry.get("supportedEfforts") and not entry.get("effortLocked")}
-                        for host in catalog if host in ROLE_EFFORT_OVERRIDES
-                    }
+                    probed = probe_host_models(public_dir=public, zcode_profile_dir=public.parent / "zcode-profile")["roles"]
+                    catalog, effort_catalog, zcode_selection_digest = _advertised_models(probed)
                 except (KeyError, OSError, TypeError, ValueError):
-                    catalog, effort_catalog = {}, {}
+                    catalog, effort_catalog, zcode_selection_digest = {}, {}, None
                 catalog_deadline = now + 60
             values["availableModels"] = catalog.get(role, [])
             if effort_catalog.get(role):
                 values["availableEfforts"] = effort_catalog[role]
+            if role == "zcode" and zcode_selection_digest:
+                values["zcodeSelectionDigest"] = zcode_selection_digest
         try:
             return call_admin_pipe(
                 descriptor["coordinator_pipe"], {"op": op, "role": role, "runnerProof": config["credential"], **values},
@@ -1094,18 +1285,22 @@ def main():
     session_cache = {}
     dep_id = str(descriptor.get("deployment_id") or "")
     health = probe_configured_clis(config, deployment_id=dep_id)
+    if "zcode" in configured_roles:
+        _recover_zcode_attempts(public.parent / "zcode-profile")
     last_health_probe = time.monotonic()
     with ThreadPoolExecutor(max_workers=len(configured_roles)) as workers:
         try:
             while caller.session_id == active_console_session_id():
                 if time.monotonic() - last_health_probe >= 60.0:
                     health = probe_configured_clis(config, deployment_id=dep_id)
+                    if "zcode" in configured_roles:
+                        _recover_zcode_attempts(public.parent / "zcode-profile")
                     last_health_probe = time.monotonic()
                 for role in configured_roles:
                     if role in running:
                         run_id, result, stop = running[role]
                         if result.done():
-                            response = call(role, "headless_finish", runId=run_id, result=result.result())
+                            response = call(role, "headless_finish", runId=run_id, result=_completed_worker_result(result))
                             if response:
                                 del running[role]
                                 del requests[role]

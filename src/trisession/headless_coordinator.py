@@ -171,16 +171,21 @@ def registered_models(service, role):
 
 def registered_model_efforts(service, role):
     item = getattr(service, "_headless_model_catalogs", {}).get(role)
-    if item and len(item) == 3 and time.monotonic() - item[0] < MODEL_CATALOG_TTL:
+    if item and len(item) >= 3 and time.monotonic() - item[0] < MODEL_CATALOG_TTL:
         return item[2]
     return {}
 
 
-def _remember_models(service, role, catalog, efforts=None):
+def registered_zcode_selection_digest(service):
+    item = getattr(service, "_headless_model_catalogs", {}).get("zcode")
+    return item[3] if item and len(item) == 4 and time.monotonic() - item[0] < MODEL_CATALOG_TTL else None
+
+
+def _remember_models(service, role, catalog, efforts=None, selection_digest=None):
     if catalog is not None:
         if not hasattr(service, "_headless_model_catalogs"):
             service._headless_model_catalogs = {}
-        service._headless_model_catalogs[role] = time.monotonic(), catalog, efforts or {}
+        service._headless_model_catalogs[role] = time.monotonic(), catalog, efforts or {}, selection_digest
 
 
 def public_runner_states(service):
@@ -484,7 +489,7 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
                                     **({"base": base} if base else {})}}
     if isinstance(task, dict) and isinstance(branch, dict):
         payload["run"]["handoff"] = build_zero_context_handoff(task, branch, attempt, write_paths)
-    for field in ("requestedModel", "requestedEffort"):
+    for field in ("requestedModel", "requestedEffort", "zcodeSelectionDigest"):
         if field in lease:
             payload["run"][field] = lease[field]
     if "cliPinDigest" in lease:
@@ -615,6 +620,8 @@ def _take(service, deployment, role, runtime, caller, run_id):
                 lease["requestedEffort"] = effort
         if role == "zcode":
             lease["cliPinDigest"] = card["zcodePinDigest"]
+            if "requestedEffort" in lease:
+                lease["zcodeSelectionDigest"] = card.get("zcodeSelectionDigest")
         attempt = _record(service, attempt, lease, "headless.job_reserved")
         try:
             claim = _run_tool(service, runtime, server, attempt, lease, "trisession_claim_task", {"taskId": task_id})
@@ -792,6 +799,8 @@ def handle(service, req, caller):
         fields.add("availableModels")
         if "availableEfforts" in req:
             fields.add("availableEfforts")
+        if req.get("role") == "zcode" and "zcodeSelectionDigest" in req:
+            fields.add("zcodeSelectionDigest")
     role, proof = req.get("role"), req.get("runnerProof")
     if (set(req) != fields or not isinstance(role, str) or role not in getattr(service, "_headless_runner_roles", ())
             or (role == "zcode" and not zcode_registered(service))
@@ -813,10 +822,15 @@ def handle(service, req, caller):
                 return {"ok": False, "code": "headless_run_stale"}
             catalog = None
             efforts = {}
+            selection_digest = req.get("zcodeSelectionDigest")
             if "availableModels" in req:
-                from .model_probe import REASONING_EFFORTS, ROLE_CLI_FLAGS, ROLE_EFFORT_OVERRIDES, validate_effort_override, validate_model_override
+                from .model_probe import (
+                    REASONING_EFFORTS, ROLE_EFFORT_OVERRIDES, ROLE_MODEL_CATALOG_ROLES,
+                    validate_effort_override, validate_model_override,
+                )
                 models = req["availableModels"]
-                if not isinstance(models, list) or len(models) > 128 or (models and not ROLE_CLI_FLAGS.get(role)):
+                if (not isinstance(models, list) or len(models) > (1 if role == "zcode" else 128)
+                        or (models and role not in ROLE_MODEL_CATALOG_ROLES)):
                     return {"ok": False, "code": "bad_model_override"}
                 try:
                     catalog = frozenset(validate_model_override(model) for model in models)
@@ -830,12 +844,18 @@ def handle(service, req, caller):
                         efforts[mid] = frozenset(
                             validate_effort_override(value, supported_efforts=REASONING_EFFORTS) for value in values
                         )
+                    if role == "zcode" and (catalog != efforts.keys()
+                            or any(len(values) < 2 for values in efforts.values())
+                            or (bool(catalog) != (isinstance(selection_digest, str)
+                                                 and HEX.fullmatch(selection_digest) is not None))
+                            or (not catalog and selection_digest is not None)):
+                        raise ValueError("bad_effort_override")
                 except ValueError:
                     return {"ok": False, "code": "bad_model_override"}
             if op == "headless_take":
                 response = _take(service, deployment, role, runtime, caller, run_id)
                 if response.get("ok") is True:
-                    _remember_models(service, role, catalog, efforts)
+                    _remember_models(service, role, catalog, efforts, selection_digest)
                 return response
             for attempt in service.store.rows("attempts", role=role):
                 lease = _lease(attempt)
@@ -869,7 +889,7 @@ def handle(service, req, caller):
                 if op == "headless_status":
                     if active:
                         service._headless_runner_live[role] = time.monotonic()
-                        _remember_models(service, role, catalog, efforts)
+                        _remember_models(service, role, catalog, efforts, selection_digest)
                     return {"ok": True, "active": active}
                 if not _result_valid(req["result"]):
                     return {"ok": False, "code": "headless_result_unverified"}

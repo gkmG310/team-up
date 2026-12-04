@@ -157,8 +157,7 @@
   const pauseBanner = document.getElementById("v4-pause-banner");
   const connBanner = document.getElementById("v4-conn-banner");
   const toastEl = document.getElementById("v4-toast");
-  const chatIntro = document.getElementById("todos-chat-intro");
-  const introChips = document.getElementById("intro-chips");
+  const taskEmptyHalo = document.getElementById("task-empty-halo");
   const splitter = document.getElementById("todos-splitter");
   const boardUnfoldChat = document.getElementById("board-unfold-chat");
   const boardFullscreenBtn = document.getElementById("board-fullscreen-btn");
@@ -522,7 +521,7 @@
       return wrap;
     }
     const wrap = node("span", "", `agent-avatar ${sizeClass} is-agent-lead`);
-    wrap.append(svgIcon("icon-teamup-logo"));
+    wrap.append(svgIcon("icon-host-fallback"));
     return wrap;
   }
 
@@ -2662,7 +2661,7 @@
   }
 
   const effortLabels = {
-    disabled: "关闭", minimal: "极低", low: "低", medium: "中", high: "高",
+    disabled: "关闭", enabled: "开启", minimal: "极低", low: "低", medium: "中", high: "高",
     xhigh: "很高", max: "最高", ultra: "Ultra", thinking: "开启思考",
     no_thinking: "关闭思考", on: "开启思考", off: "关闭思考",
   };
@@ -2687,7 +2686,7 @@
   }
 
   function modelEffortText(role, model) {
-    if (model?.alwaysThinking === true) return "始终思考";
+    if (model?.effortLocked === true && model.alwaysThinking === true) return "始终思考";
     const effort = role?.selectedEffort || (role?.workbenchOverride ? "" : role?.defaultEffort) || model?.defaultEffort;
     return effort ? effortLabel(effort) : "";
   }
@@ -2805,8 +2804,9 @@
     const canExecOverride = Boolean(!isDesktop && roleEntry.supportsCliOverride && !roleEntry.stale);
     const effortVariants = new Map(representedEfforts(current, avail));
     const availableLevels = [...effortVariants.keys()];
-    const canSelectEffort = canExecOverride && roleEntry.supportsEffortOverride !== false
-      && !current?.effortLocked && availableLevels.length > 0;
+    const canSelectEffort = !isDesktop && !roleEntry.stale && !current?.effortLocked
+      && (roleEntry.supportsEffortOverride === true || (canExecOverride && roleEntry.supportsEffortOverride !== false))
+      && availableLevels.length > 0;
     const signature = JSON.stringify([roleId, avail, curId, defId, canExecOverride, canSelectEffort, isDesktop,
       Boolean(modelsCatalog), modelCatalogReadFailed,
       Boolean(roleEntry.workbenchOverride), Boolean(roleEntry.workbenchEffortOverride),
@@ -2818,7 +2818,7 @@
     head.append(
       node("strong", `${humanRoleName(roleId)} 模型`),
       node("span", canExecOverride ? "适用于后续无头任务"
-        : isDesktop ? "模型由桌面端决定" : "由本机配置决定"),
+        : isDesktop ? "模型由桌面端决定" : canSelectEffort ? "后续无头任务可调整推理等级" : "由本机配置决定"),
     );
 
     const list = node("div", "", "composer-model-options");
@@ -2906,7 +2906,9 @@
       : effortText;
     const footer = buildEffortSlider(
       roleId, levels, selected, effortDisplay || "",
-      canSelectEffort ? (choice) => applyRoleDefaultModel(roleId, effortVariants.get(choice) || curId, choice) : null,
+      canSelectEffort ? (choice) => applyRoleDefaultModel(
+        roleId, choice === null && !canExecOverride ? null : (effortVariants.get(choice) || curId), choice,
+      ) : null,
       () => {
         if (activeModelHoverRole === roleId && !composerModelPopover?.hidden) {
           composerModelFlyoutEl.querySelector?.(".composer-model-effort-range")?.focus({ preventScroll: true });
@@ -2914,7 +2916,7 @@
       },
     );
     if (!canSelectEffort) {
-      const note = current?.alwaysThinking ? "模型内置"
+      const note = current?.effortLocked && current.alwaysThinking ? "模型内置"
         : roleId === "zcode" && levels.length ? "由受保护配置决定"
         : current?.effortLocked ? "由本机配置决定" : "";
       if (note && (effortText || levels.length)) footer.append(node("span", note, "composer-model-effort-note"));
@@ -3301,9 +3303,11 @@
       const roleCat = modelsCatalog?.[roleId];
       const avail = Array.isArray(roleCat?.availableModels) ? roleCat.availableModels : [];
       const curOverride = bp.modelOverrides?.[roleId] || "";
-      if (avail.length && roleCat?.supportsCliOverride && (bp.executionModes?.[roleId] || hostModeFor(roleId)) === "cli"
-          && bp.exclusivePaths?.[roleId]?.length
-          && approvalTier !== "strict") {
+      const canReviseExecution = avail.length > 0 && !roleCat.stale && !task.archived
+        && (bp.executionModes?.[roleId] || hostModeFor(roleId)) === "cli"
+        && bp.exclusivePaths?.[roleId]?.length && approvalTier !== "strict";
+      const canReviseModel = Boolean(canReviseExecution && roleCat.supportsCliOverride);
+      if (canReviseModel) {
         const sel = node("select", "", "quota-select");
         sel.setAttribute("aria-label", `${humanRoleName(roleId)} 模型档位`);
         const defOpt = node("option", `跟随默认（${modelTierText(roleId, "")}）`);
@@ -3325,31 +3329,36 @@
           if (!ok && activeDrawer === "blueprint") renderBlueprintDrawer();
         });
         ctrlRow.append(sel);
-        const modelId = curOverride || roleCat.selectedModel || roleCat.defaultModel;
-        const model = avail.find((item) => item?.id === modelId);
-        const variants = new Map(representedEfforts(model, avail));
-        const allowed = [...variants.keys()];
-        if (roleCat.supportsEffortOverride !== false && !model?.effortLocked && allowed.length) {
-          const effort = bp.effortOverrides?.[roleId] || null;
-          ctrlRow.append(buildEffortSlider(roleId, [null, ...allowed], effort, "", async (value) => {
-            const mutations = { effortOverrides: { [roleId]: value } };
-            const exactModel = variants.get(value) || modelId;
-            if (value && (!curOverride || curOverride !== exactModel)) mutations.modelOverrides = { [roleId]: exactModel };
-            return reviseBlueprint(task, { mutations });
-          }, () => {
-            if (activeDrawer === "blueprint") {
-              blueprintDrawer?.querySelector(`.drawer-row-controls [aria-label="${humanRoleName(roleId)} 推理等级"]`)?.focus({ preventScroll: true });
-            }
-          }));
-        } else if (model?.effortLocked) {
-          const lockedLabel = modelEffortText({}, model);
-          if (lockedLabel) ctrlRow.append(node("span", lockedLabel, "conc-pill"));
-        }
       } else {
         ctrlRow.append(node("span", `模型：${modelTierText(roleId, curOverride)}`, "conc-pill"));
-        if (bp.effortOverrides?.[roleId]) {
-          ctrlRow.append(node("span", effortLabel(bp.effortOverrides[roleId]), "conc-pill"));
-        }
+      }
+
+      const modelId = curOverride || roleCat?.selectedModel || roleCat?.defaultModel;
+      const model = avail.find((item) => item?.id === modelId);
+      const variants = new Map(representedEfforts(model, avail));
+      const allowed = [...variants.keys()];
+      const canReviseEffort = canReviseExecution && !model?.effortLocked && allowed.length
+        && (roleCat.supportsEffortOverride === true || (canReviseModel && roleCat.supportsEffortOverride !== false));
+      const effort = bp.effortOverrides?.[roleId] || null;
+      if (canReviseEffort) {
+        const effortDisplay = !effort && model?.defaultEffort ? `默认 · ${effortLabel(model.defaultEffort)}` : "";
+        ctrlRow.append(buildEffortSlider(roleId, [null, ...allowed], effort, effortDisplay, async (value) => {
+          const mutations = { effortOverrides: { [roleId]: value } };
+          const exactModel = variants.get(value) || modelId;
+          if (!canReviseModel) {
+            mutations.modelOverrides = { [roleId]: value ? modelId : null };
+          } else if (value && curOverride !== exactModel) {
+            mutations.modelOverrides = { [roleId]: exactModel };
+          }
+          return reviseBlueprint(task, { mutations });
+        }, () => {
+          if (activeDrawer === "blueprint") {
+            blueprintDrawer?.querySelector(`.drawer-row-controls [aria-label="${humanRoleName(roleId)} 推理等级"]`)?.focus({ preventScroll: true });
+          }
+        }));
+      } else {
+        const label = effort ? effortLabel(effort) : model?.effortLocked ? modelEffortText({}, model) : "";
+        if (label) ctrlRow.append(node("span", label, "conc-pill"));
       }
       if (task.kind === "draft" && task.pendingStrict && bp.exclusivePaths?.[roleId]?.length
           && Object.keys(bp.exclusivePaths).length > 1) {
@@ -3778,16 +3787,6 @@
     });
   }
 
-  if (introChips) {
-    introChips.addEventListener("click", (event) => {
-      const chip = event.target.closest(".chip-btn");
-      if (!chip?.dataset.prompt) return;
-      message.value = chip.dataset.prompt;
-      message.focus();
-      form.requestSubmit();
-    });
-  }
-
   function stateBadge(states, value) {
     if (typeof value !== "string" || !Object.hasOwn(states, value)) return null;
     const [label, tone] = states[value];
@@ -4052,46 +4051,74 @@
   const reauthRoles = new Set([...modeRoles, "kimiwork"]);
   const poolLoginActivity = new Map();
 
+  function trustedKimiVerificationUrl(value) {
+    return typeof value === "string" && !/\s/.test(value)
+      && /^https:\/\/(?:www\.)?kimi\.(?:com|ai)\/(?:code(?:\/device)?|(?:oauth\/)?device)$/.test(value)
+      ? value : "";
+  }
+
   async function requestPoolLogin(pool, region) {
     const role = pool.reauthRole;
-    if (!reauthRoles.has(role) || poolLoginActivity.has(pool.id)) return;
-    const state = (label) => {
-      if (label) poolLoginActivity.set(pool.id, label);
-      else poolLoginActivity.delete(pool.id);
+    if (!reauthRoles.has(role) || poolLoginActivity.get(pool.id)?.busy) return;
+    const state = (label, details = {}) => {
+      const current = poolLoginActivity.get(pool.id);
+      const next = { label, region, ...details };
+      if (current && JSON.stringify(current) === JSON.stringify(next)) return;
+      poolLoginActivity.set(pool.id, next);
       if (activeView === "quota") renderQuotaDashboard();
     };
     const body = { role, poolId: pool.id };
     if (role === "kimicode" && ["mainland-cn", "global"].includes(region)) body.region = region;
-    state("正在打开宿主…");
-    try {
-      const result = await apiJson("/api/ops/credential-dialog", { method: "POST", body });
-      if (!result.ok) {
-        showToast(result.unavailable ? "打开结果待确认，请检查宿主窗口" : "暂时无法打开授权窗口", "warn");
-        return;
-      }
-      const receipt = result.data?.loginReceipt;
-      if (!/^login-[a-f0-9]{24}$/.test(receipt || "") || result.data?.state !== "active") {
-        showToast("请在宿主窗口核对账号，授权后刷新额度", "ok");
-        return;
-      }
-      state("等待宿主授权…");
-      for (let i = 0; i < 60; i += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 2000));
-        const observed = await apiJson("/api/ops/credential-dialog?receipt=" + encodeURIComponent(receipt));
-        if (!observed.ok || !observed.data?.ok) break;
-        if (observed.data.state === "active") continue;
-        if (observed.data.state === "completed") {
-          state("正在刷新额度…");
-          await refreshQuotaByRequest();
-        } else {
-          showToast(observed.data.state === "manual" ? "在宿主窗口完成授权后请刷新额度" : "宿主未确认授权完成", "warn");
-        }
-        return;
-      }
-      showToast("暂未收到授权结果，完成后请手动刷新", "warn");
-    } finally {
-      state("");
+    state("正在打开宿主…", { busy: true });
+    const result = await apiJson("/api/ops/credential-dialog", { method: "POST", body });
+    if (!result.ok) {
+      const message = result.data?.code === "credential_dialog_busy"
+        ? "这个宿主正在授权其他账号或地区，请先完成当前授权。"
+        : result.unavailable ? "打开结果待确认，请检查宿主窗口。" : "暂时无法打开授权窗口，请重试。";
+      state(message, { error: true });
+      return;
     }
+    const receipt = result.data?.loginReceipt;
+    if (result.data?.state === "manual") {
+      state("请在宿主窗口完成授权，再手动刷新额度。");
+      return;
+    }
+    if (!/^login-[a-f0-9]{24}$/.test(receipt || "") || result.data?.state !== "active") {
+      state("暂未收到授权结果，完成后请手动刷新。");
+      return;
+    }
+
+    state("等待宿主授权…", { busy: true });
+    for (let i = 0; i < 60; i += 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, 2000));
+      const observed = await apiJson("/api/ops/credential-dialog?receipt=" + encodeURIComponent(receipt));
+      if (!observed.ok || !observed.data?.ok) break;
+      const reply = observed.data;
+      if (reply.state === "active") {
+        const url = role === "kimicode" ? trustedKimiVerificationUrl(reply.verificationUrl) : "";
+        if (url && typeof reply.userCode === "string" && /^[A-Z0-9-]{4,24}$/.test(reply.userCode)) {
+          state("请在 Kimi 授权页输入设备码", { busy: true, userCode: reply.userCode, url });
+        }
+        continue;
+      }
+      if (reply.state === "completed") {
+        state("正在刷新额度…", { busy: true });
+        await refreshQuotaByRequest();
+        state("授权已完成。");
+      } else if (reply.state === "manual") {
+        state("请在宿主窗口完成授权，再手动刷新额度。");
+      } else if (reply.state === "failed") {
+        const errorCode = typeof reply.errorCode === "string" && /^[a-z][a-z0-9_]{1,63}$/.test(reply.errorCode)
+          ? reply.errorCode : "";
+        const message = typeof reply.errorMessage === "string" && reply.errorMessage.length <= 240
+          && !/[\x00-\x1f\x7f]/.test(reply.errorMessage) ? reply.errorMessage.trim() : "";
+        state(message || "宿主授权失败，请检查登录状态后重试。", { error: true, errorCode });
+      } else {
+        break;
+      }
+      return;
+    }
+    state("暂未收到授权结果，完成后请手动刷新。");
   }
 
   function renderQuotaPoolView(poolsData) {
@@ -4257,27 +4284,42 @@
 
       const choices = node("div", "", "quota-account-actions");
       if (reauthRoles.has(pool.reauthRole)) {
-        const pending = poolLoginActivity.get(pool.id);
+        const login = poolLoginActivity.get(pool.id);
         let region = null;
         if (pool.reauthRole === "kimicode" && ["mainland-cn", "global"].includes(pool.reauthRegion)) {
           region = node("select", "", "quota-select");
           region.setAttribute("aria-label", "Kimi 账号授权地区");
-          region.disabled = Boolean(pending);
+          region.disabled = Boolean(login?.busy);
           for (const [value, name] of [["mainland-cn", "中国大陆"], ["global", "国际"]]) {
             const option = node("option", name);
             option.value = value;
             region.append(option);
           }
-          region.value = pool.reauthRegion;
+          region.value = login?.region || pool.reauthRegion;
           choices.append(region);
         }
         const label = pool.reauthRole === "kimiwork" ? "打开桌面客户端" : "重新登录授权";
-        const reauth = node("button", pending || label, "button button-secondary");
+        const reauth = node("button", label, "button button-secondary");
         reauth.type = "button";
-        reauth.disabled = Boolean(pending);
-        reauth.setAttribute("aria-label", `${pending || label} ${humanRoleName(pool.reauthRole)}`);
+        reauth.disabled = Boolean(login?.busy);
+        reauth.setAttribute("aria-label", `${label} ${humanRoleName(pool.reauthRole)}`);
         reauth.addEventListener("click", () => void requestPoolLogin(pool, region?.value));
         choices.append(reauth);
+        if (login) {
+          const feedback = node("div", "", "quota-login-status");
+          feedback.setAttribute("role", login.error ? "alert" : "status");
+          if (login.errorCode) feedback.dataset.errorCode = login.errorCode;
+          feedback.append(node("span", login.label));
+          if (login.userCode) {
+            feedback.append(node("code", login.userCode));
+            const link = node("a", "打开 Kimi 授权页");
+            link.href = login.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            feedback.append(link);
+          }
+          card.append(feedback);
+        }
       }
       if (Array.isArray(pool.switchTargets)) {
         const shownTargets = new Set();
@@ -4623,12 +4665,14 @@
 
   function renderTaskChatHistory(task) {
     history.replaceChildren();
+    if (taskEmptyHalo) {
+      taskEmptyHalo.hidden = !(task?.kind === "draft" && task.status === "draft" && !task.archived
+        && !task.events.length && !task.draftTurns?.length);
+    }
     if (!task || !task.events.length) {
       history.hidden = true;
-      if (chatIntro) chatIntro.hidden = false;
       return;
     }
-    if (chatIntro) chatIntro.hidden = true;
     history.hidden = false;
 
     for (let idx = 0; idx < task.events.length; idx += 1) {
