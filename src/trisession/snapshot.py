@@ -751,6 +751,8 @@ def _publicize(value: Any, aliases: dict[str, str], key: str = "") -> Any:
     if not isinstance(value, str):
         return value
     text = _DIGEST_PATTERN.sub("SHA256-REDACTED", value)
+    if key in ("id", "scenarioId") and text == "no-task":
+        return text
     if key == "snapshotId" and text:
         return _public_ref("SNAPSHOT", text)
     if key in _ID_FIELDS and text and not _is_public_ref(text):

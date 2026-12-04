@@ -12,8 +12,8 @@ from typing import Any
 
 CATEGORIES = frozenset({"ui", "lead", "draft", "bakeoff", "review", "ops", "verify", "session"})
 OUTCOMES = frozenset({"ok", "blocked", "error", "timeout", "abandoned", "reused", "reset", "skipped"})
-ROLES = frozenset({"", "codex", "antigravity", "dsh", "kimicode", "opencode", "kimiwork", "rules", "custom"})
-MONITORED_HOSTS: tuple[str, ...] = ("codex", "antigravity", "dsh", "kimicode", "opencode", "kimiwork")
+MONITORED_HOSTS: tuple[str, ...] = ("codex", "antigravity", "dsh", "kimicode", "opencode", "kimiwork", "zcode")
+ROLES = frozenset((*MONITORED_HOSTS, "", "rules", "custom"))
 SOURCES = frozenset({"protected_backend", "browser_ui", "legacy_unknown"})
 
 # Finite allowlist for browser_ui telemetry: (category, action) -> allowed meta key -> allowed set or ("int", lo, hi)
@@ -683,7 +683,8 @@ def analyze_breakpoints(
                 raw_disc_ref = str(meta.get("discussionId") or "").strip()
                 draft_propose_links.append((p_ent, task_id, raw_disc_ref))
         elif category == "draft" and action == "committed":
-            if outcome == "ok":
+            # Old snapshots projected the idle sentinel as a generic REF.
+            if outcome == "ok" and not task_id.startswith("REF-"):
                 c_ent = ent_tok or f"task:{row_idx}"
                 approval_committed_entities.add(c_ent)
                 raw_disc_ref = str(meta.get("discussionId") or "").strip()

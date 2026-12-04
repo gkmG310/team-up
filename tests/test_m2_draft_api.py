@@ -70,7 +70,7 @@ class DraftApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(payload), {
             "ok": True, "requestId": self.request_id, "state": "committed",
-            "taskId": "T-20261129-211117-aac055",
+            "taskId": "T-20261129-211117-aac055", "taskRef": "TASK-D3C643D2",
         })
         self.call.assert_called_once_with("task_draft_status", request_id=self.request_id)
 

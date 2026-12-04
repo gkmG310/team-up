@@ -41,7 +41,7 @@
     executing: ["正在处理", "executing"],
     working: ["正在处理", "executing"],
     returned: ["已完成改动", "returned"],
-    "needs-verification": ["待你确认", "needs-verification"],
+    "needs-verification": ["待核验", "needs-verification"],
     blocked: ["需要协助", "blocked"],
     accepted: ["已完成", "accepted"],
     pending: ["待开始", "pending"],
@@ -679,7 +679,9 @@
         statusText: stText,
         chipTone: stTone,
         col: mapAgentColumn(agent, receipts),
-        planState: ["returned", "accepted"].includes(st) ? "review" : ["executing", "working"].includes(st) ? "executing" : "backlog",
+        planState: ["returned", "accepted"].includes(st) ? "review"
+          : ["blocked", "needs-verification"].includes(st) ? "warn"
+          : ["executing", "working"].includes(st) ? "executing" : "backlog",
       };
     }
     if (actState === "blocked") {
@@ -744,6 +746,7 @@
       if (roleId === "codex") return cleanText(raw, "已完成统筹汇总与最终验收");
       return cleanText(raw, "已完成改动并已终验");
     }
+    if (agent?.activity?.state === "needs-verification") return "本次执行待核验";
     if (roleId === "codex") return cleanText(raw, "负责统筹各端结果与最终把关");
     if (agent?.activity?.state === "returned" || latestReceipt?.kind === "returned") {
       return cleanText(raw, "已完成改动，待你核对结果");
@@ -1362,7 +1365,6 @@
         liveTask.statusNote = taskAcceptance?.statusNote || "";
         liveTask.archived = Boolean(savedState?.archived ?? liveTask.archived);
       } else {
-        const matchedDraft = destProj.tasks.find((t) => t.kind === "draft" && (t.liveTaskId === liveId || (t._hasSubmittedDraft && t.blueprint)));
         liveTask = {
           id: liveKey,
           projectId: destProj.id,
@@ -1377,9 +1379,9 @@
           events: [],
           draftTurns: [],
           discussionState: null,
-          draft: matchedDraft?.draft || null,
-          blueprint: matchedDraft?.blueprint || null,
-          gateStates: matchedDraft?.gateStates ? { ...matchedDraft.gateStates } : {},
+          draft: null,
+          blueprint: null,
+          gateStates: {},
           leadPlan: null,
           pinnedRoles: new Set(),
           reviewResult: null,
@@ -1411,6 +1413,17 @@
         destProj.tasks.unshift(liveTask);
         if (activeTaskId === liveTask.id) activeProjectId = destProj.id;
       }
+    }
+
+    const viewedDraft = findActiveTask();
+    const submitted = viewedDraft?.kind === "draft" ? requests.get(viewedDraft.requestId) : null;
+    if (!isSnapshotStale() && submitted?.task === viewedDraft && submitted.taskRef === liveId
+        && viewedDraft.followedLiveRef !== liveId) {
+      viewedDraft.followedLiveRef = liveId;
+      liveTask.draft ||= JSON.parse(submitted.body);
+      if (submitted.blueprintJson) liveTask.blueprint ||= JSON.parse(submitted.blueprintJson);
+      activeProjectId = taskOwnerProjectId(liveTask) || destProj.id;
+      activeTaskId = liveTask.id;
     }
 
     const stardust = !isSnapshotStale() ? snapshot.stardust : null;
@@ -5740,7 +5753,7 @@
     blocks.push(bpSec);
 
     const hostSec = node("div", "", "analytics-section");
-    hostSec.append(node("div", "六端宿主稳定性", "analytics-section-title"));
+    hostSec.append(node("div", "各端宿主稳定性", "analytics-section-title"));
     const hosts = Array.isArray(summary.hostReliability) ? summary.hostReliability : [];
     for (const hr of hosts) {
       const row = node("div", "", "analytics-host-row");
@@ -6702,7 +6715,19 @@
     }
     request.observedAt = Date.now();
     const task = request.task;
+    if (!task || task.requestId !== id) return;
     syncDraftTaskState(request, value.state, request.position, value.taskId);
+    if (value.state === "committed") {
+      if (value.taskAccepted === true || value.taskCancelled === true) {
+        task.status = value.taskAccepted === true ? "done" : "cancelled";
+        task.statusNote = value.taskAccepted === true ? "任务已验收，可查看实时记录" : "任务已取消";
+        task.cards = {};
+      }
+      if (typeof value.taskRef === "string" && /^TASK-[0-9A-F]{8}$/.test(value.taskRef)) {
+        request.taskRef = value.taskRef;
+        if (findActiveTask() === task && window.SANYUAN_SAMPLE?.task?.id === value.taskRef) updateSessions();
+      }
+    }
     if (value.state === "pending" && approvalModal?.hidden) {
       openApprovalModal("high-il-pending", null, task || findActiveTask());
     }
@@ -6742,6 +6767,8 @@
       state: previous?.[1]?.state || "",
       task,
       draft: frozenDraft,
+      blueprintJson: task?.blueprint?.blueprintDigest === frozenDraft.blueprintDigest
+        && frozenDraft.blueprintDigest ? JSON.stringify(task.blueprint) : "",
       routingEvent,
       sourceProjectId: sentProjectId,
       sourceTaskId: sentTaskId,

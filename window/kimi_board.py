@@ -1375,7 +1375,7 @@ def make_handler(
             if not isinstance(agent, dict):
                 continue
             agent_id = str(agent.get("id") or "").strip().lower()
-            if agent_id not in SHARED_ROLE_NAMES:
+            if agent_id not in EXTENDED_SHARED_ROLE_NAMES:
                 continue
             assign = agent.get("assignment") if isinstance(agent.get("assignment"), dict) else {}
             cur_att = str(assign.get("currentAttemptId") or "att-unknown").strip() or "att-unknown"
@@ -1468,7 +1468,7 @@ def make_handler(
                     conn, request_id=request_id, task_id=task_id, discussion_id=discussion_id,
                 )
             for role in result.get("returnedRoles") or ():
-                if role in ("dsh", "opencode", "antigravity", "kimicode", "kimiwork"):
+                if role in EXTENDED_SHARED_ROLE_NAMES:
                     usage_telemetry.record_event(
                         conn, strict=False, category="ops", action="worker_handback",
                         task_id=task_id, role=role, outcome="ok", source="protected_backend",
@@ -1823,6 +1823,11 @@ def make_handler(
                     self._draft_error(503, "draft_unavailable")
                     return
                 body["taskId"] = task_id
+                body["taskRef"] = _canonical_task_ref(task_id)
+                if result.get("taskAccepted") is True:
+                    body["taskAccepted"] = True
+                elif result.get("taskCancelled") is True:
+                    body["taskCancelled"] = True
             if shared or db_state["path"] is not None:
                 try:
                     _observe_draft(result, submit=submit)

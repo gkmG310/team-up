@@ -71,6 +71,27 @@ class UsageTelemetryUnitTests(unittest.TestCase):
         self.assertEqual(stored_role, "")
         self.assertEqual(json.loads(stored_meta), {"fromMode": "dispatch", "toMode": "discuss"})
 
+    def test_idle_projection_does_not_count_as_an_approval_and_zcode_is_monitored(self) -> None:
+        from trisession.snapshot import _public_ref, publicize_snapshot
+
+        idle = publicize_snapshot({"scenarioId": "no-task", "task": {"id": "no-task"}})
+        self.assertEqual(idle["scenarioId"], "no-task")
+        self.assertEqual(idle["task"]["id"], "no-task")
+
+        with closing(self._mem_conn()) as conn:
+            legacy_idle_ref = _public_ref("REF", "no-task")
+            for ref in (legacy_idle_ref, "TASK-CF964989"):
+                usage_telemetry.record_event(conn, category="draft", action="committed", task_id=ref)
+            usage_telemetry.record_event(
+                conn, category="ops", action="worker_blocked", role="zcode",
+                task_id="TASK-CF964989", outcome="blocked", reason_code="headless_cli_exit_1",
+            )
+            report = usage_telemetry.analyze_breakpoints(conn)
+        self.assertEqual(report["kpis"]["approvalCommittedCount"], 1)
+        zcode = next(host for host in report["hostReliability"] if host["role"] == "zcode")
+        self.assertEqual(zcode["blockedCount"], 1)
+        self.assertEqual(zcode["topReason"], "headless_cli_exit_1")
+
     def test_retention_pruning_caps_events_and_snapshots(self) -> None:
         conn = self._mem_conn()
         self.addCleanup(conn.close)
