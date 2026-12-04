@@ -61,12 +61,46 @@ def inspect_hosts(
     home = Path(home_dir).absolute() if home_dir is not None else Path.home()
     pub = Path(public_dir).absolute() if public_dir is not None else None
     extras = set(extra_hosts)
+    zcode_enrolled = False
+    runner = pub / "headless-runner.json" if pub is not None else None
+    if runner is not None and verify_protected_path(runner):
+        try:
+            pins = json.loads(_pinned_read_bytes(runner, expected_root=pub))
+            zpin = pins.get("cli", {}).get("zcode")
+            if isinstance(zpin, dict) and all(
+                    isinstance(zpin.get(field), str) and _SHA256_RE.fullmatch(zpin[field])
+                    for field in ("sha256", "entrySha256", "providerSha256")):
+                zcode_enrolled = True
+                extras.add("zcode")
+        except (AttributeError, OSError, ValueError):
+            pass
     host_list = list(ALL_HOSTS) + [host for host in OPTIONAL_HOSTS if host in extras]
     results: dict[str, Any] = {}
     counts = {"synced": 0, "drifted": 0, "missing": 0, "unverified": 0}
 
     with desktop_profile_io():
         for host in host_list:
+            if host == "zcode" and pub is not None:
+                from .model_probe import read_verified_zcode_selection
+
+                profile = pub.parent / "zcode-profile"
+                config = profile / ".zcode" / "v2" / "provider_config.json"
+                configured = os.path.lexists(config)
+                try:
+                    _assert_no_reparse_ancestors(config)
+                    verified = zcode_enrolled and configured and read_verified_zcode_selection(profile) is not None
+                    safe_path = True if configured else None
+                except (OSError, ValueError):
+                    verified, safe_path = False, False
+                status = "drifted" if safe_path is False else ("unverified" if configured else "missing")
+                counts[status] += 1
+                results[host] = {
+                    "host": host, "status": status, "configExists": configured,
+                    "reparseSafe": safe_path, "preloadReady": zcode_enrolled, "bindingVerified": False,
+                    "credentialsVerified": verified,
+                    "driftedFields": [] if verified else ["isolated_credential_unverified"],
+                }
+                continue
             target = _resolve_config_path(home, host)
             preload = pub is not None and any(
                 path.is_file() and verify_protected_path(path)

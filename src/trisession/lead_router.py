@@ -2866,6 +2866,23 @@ def _validate_model_override_value(
     return cleaned
 
 
+def _blueprint_worker_mentions(prompt: str) -> tuple[set[str], set[str]]:
+    role_prompt = re.sub(r"(?<![A-Za-z0-9_])open[\s_-]?code[\s_-]+go(?![A-Za-z0-9_])",
+                         "", prompt, flags=re.IGNORECASE)
+    included: set[str] = set()
+    excluded: set[str] = set()
+    for clause in re.split(r"[；;。！？!?，,\n]", role_prompt):
+        if clause.strip().startswith(("上次", "此前", "之前", "上一单", "上一轮", "历史")):
+            continue
+        pieces = re.split(r"(?:不要|无需|禁止|排除|跳过|不(?:调用|安排|派给|用|启用|使用))"
+                          r"|\b(?:do not|don't|exclude|without)\b", clause, maxsplit=1, flags=re.I)
+        for part, roles in zip(pieces, (included, excluded)):
+            roles.update(_detect_mentioned_roles(part))
+            if re.search(r"(?<![A-Za-z0-9_])z[ -]?code(?![A-Za-z0-9_])", part, re.I):
+                roles.add("zcode")
+    return included - excluded, excluded
+
+
 def _build_blueprint_strategies(
     prompt: str,
     *,
@@ -2874,18 +2891,26 @@ def _build_blueprint_strategies(
     quotas: Mapping[str, Any] | None = None,
     ops_state: Mapping[str, Any] | None = None,
     allow_zcode: bool = False,
+    excluded_workers: Iterable[str] = (),
 ) -> list[dict[str, Any]]:
     del ops_state
     title = _derive_title(prompt)
     scope = _infer_scope(prompt)
     projected = _project_quotas(quotas)
-    rule_res = _rule_plan(prompt, {"mentioned_roles": _detect_mentioned_roles(prompt) - {lead_role}})
-    requested_zcode = allow_zcode and bool(re.search(r"\bz[ -]?code\b", prompt, re.IGNORECASE))
-    worker_candidates: list[str] = ["zcode"] if requested_zcode else []
-    for sub in rule_res.get("subtasks") or ():
-        r = str(sub.get("role") or "").strip().lower()
-        if r in ROLES and r != lead_role and r not in worker_candidates:
-            worker_candidates.append(r)
+    mentioned, excluded = _blueprint_worker_mentions(prompt)
+    excluded.update(excluded_workers)
+    mentioned.difference_update(excluded)
+    mentioned.discard(lead_role)
+    requested_zcode = "zcode" in mentioned
+    if requested_zcode and not allow_zcode:
+        raise ValueError("zcode_not_enrolled")
+    explicit_workers = [r for r in ROLES if r in mentioned]
+    if requested_zcode:
+        explicit_workers.insert(0, "zcode")
+    worker_candidates = list(explicit_workers)
+    if not worker_candidates:
+        rule_res = _rule_plan(prompt, {})
+        worker_candidates = [sub["role"] for sub in rule_res["subtasks"] if sub["role"] not in excluded | {lead_role}]
 
     other_ctrl = "antigravity" if lead_role == "codex" else "codex"
     fallback_pool = (
@@ -2893,23 +2918,19 @@ def _build_blueprint_strategies(
         if lead_role == "antigravity"
         else ("dsh", "opencode", "kimicode", "antigravity")
     )
-    for cand in fallback_pool:
-        if cand not in worker_candidates and cand != lead_role:
-            healthy, _ = _assess_role_quota(cand, projected)
-            if healthy or len(worker_candidates) < 2:
-                worker_candidates.append(cand)
-        if len(worker_candidates) >= 3:
-            break
-
-    multi_workers = worker_candidates[:4]
-    if len(multi_workers) < 2:
+    if not explicit_workers:
         for cand in fallback_pool:
-            if cand != lead_role and cand not in multi_workers:
-                multi_workers.append(cand)
-            if len(multi_workers) >= 2:
+            if cand not in worker_candidates and cand not in excluded and cand != lead_role:
+                healthy, _ = _assess_role_quota(cand, projected)
+                if healthy or len(worker_candidates) < 2:
+                    worker_candidates.append(cand)
+            if len(worker_candidates) >= 3:
                 break
 
-    dual_worker = other_ctrl if not requested_zcode and other_ctrl in worker_candidates else multi_workers[0]
+    multi_workers = worker_candidates if explicit_workers else worker_candidates[:4]
+    if not multi_workers:
+        raise ValueError("blueprint_no_workers")
+    dual_worker = other_ctrl if not explicit_workers and other_ctrl in multi_workers else multi_workers[0]
 
     def _strategy_entry(sid: str, label: str, desc: str, workers: list[str]) -> dict[str, Any]:
         plan_map: dict[str, str] = {
@@ -3007,7 +3028,8 @@ def build_blueprint(
             raise ValueError("invalid_strategy_id")
         active_sid = strategy_id.strip().lower()
     else:
-        active_sid = "dual" if tier == "L0" else "multi"
+        named, _excluded = _blueprint_worker_mentions(clean_prompt)
+        active_sid = "dual" if tier == "L0" and len(named - {effective_lead}) < 2 else "multi"
 
     bp_id = str(blueprint_id or "").strip() or f"bp-{uuid.uuid4().hex[:16]}"
     strategies = _build_blueprint_strategies(
@@ -3080,6 +3102,7 @@ def revise_blueprint(
         "gates",
         "inlineComments", "inline_comments",
         "modelOverrides", "model_overrides",
+        "workerRoles",
     }
     unknown_keys = set(mut) - allowed_mut_keys
     if unknown_keys:
@@ -3099,6 +3122,7 @@ def revise_blueprint(
                 complexity_tier=str(updated.get("complexityTier") or "L1"),
                 allow_zcode=any("zcode" in (strategy.get("plan") or {})
                                 for strategy in updated.get("strategies") or []),
+                excluded_workers=updated.get("excludedWorkers") or (),
             )
             cur_sid = str(updated.get("strategyId") or "multi")
             active_s = next(
@@ -3120,10 +3144,38 @@ def revise_blueprint(
                 (s for s in (updated.get("strategies") or []) if s.get("id") == new_sid),
                 None,
             )
-            if active_s is not None:
-                updated["plan"] = copy.deepcopy(active_s["plan"])
-                updated["exclusivePaths"] = copy.deepcopy(active_s["exclusivePaths"])
+            if active_s is None:
+                raise ValueError("invalid_strategy_id")
+            updated["plan"] = copy.deepcopy(active_s["plan"])
+            updated["exclusivePaths"] = copy.deepcopy(active_s["exclusivePaths"])
             changed_fields.append("strategyId")
+
+    if "workerRoles" in mut:
+        requested = mut["workerRoles"]
+        plan = updated.get("plan") or {}
+        writers = updated.get("exclusivePaths") or {}
+        if (not isinstance(requested, list) or not requested
+                or any(not isinstance(role, str) or role == updated["leadRole"] or role not in writers
+                       or role not in plan for role in requested)
+                or len(set(requested)) != len(requested)):
+            raise ValueError("invalid_blueprint_workers")
+        keep = set(requested)
+        if keep != set(writers):
+            lead = updated["leadRole"]
+            updated["plan"] = {role: desc for role, desc in plan.items() if role == lead or role in keep}
+            updated["exclusivePaths"] = {role: paths for role, paths in writers.items() if role in keep}
+            removed = set(writers) - keep
+            updated["excludedWorkers"] = sorted(set(updated.get("excludedWorkers") or ()) | removed)
+            strategies = []
+            for variant in updated.get("strategies") or ():
+                paths = {role: paths for role, paths in variant["exclusivePaths"].items() if role not in removed}
+                if paths:
+                    strategies.append({
+                        **variant, "exclusivePaths": paths,
+                        "plan": {role: desc for role, desc in variant["plan"].items() if role == lead or role in paths},
+                    })
+            updated["strategies"] = strategies
+            changed_fields.extend(("plan", "exclusivePaths"))
 
     if "gates" in mut:
         gates_mut = mut["gates"]

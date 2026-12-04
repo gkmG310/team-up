@@ -482,17 +482,25 @@ def _ensure_dir_pinned(dir_path: Path, *, expected_root: Path | None = None, own
             pass
 
 
-def _pinned_read_bytes(file_path: Path, *, expected_root: Path | None = None) -> bytes:
+def _pinned_read_bytes(file_path: Path, *, expected_root: Path | None = None, max_bytes: int | None = None) -> bytes:
     _assert_no_reparse_ancestors(file_path)
+
+    def read(stream):
+        data = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ValueError("profile_file_too_large")
+        return data
+
     if os.name != "nt":
-        return file_path.read_bytes()
+        with file_path.open("rb") as stream:
+            return read(stream)
     handle = _win32_open_handle(file_path, access=0x80000000, share=0x1, flags=0x02200000)
     fd = -1
     try:
         _win32_verify_open_handle(handle, expected_root, is_dir=False)
         fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
         with os.fdopen(fd, "rb") as stream:
-            return stream.read()
+            return read(stream)
     except Exception:
         if fd == -1:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)

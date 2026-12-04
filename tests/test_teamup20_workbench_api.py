@@ -184,6 +184,43 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
             second = post("/api/lead/blueprint", request)["blueprint"]
             self.assertEqual(second["modelOverrides"], {"dsh": "deepseek-reasoner"})
 
+    def test_explicit_zcode_blueprint_does_not_dispatch_its_provider_and_can_trim(self):
+        from trisession import lead_router
+
+        prompt = "请只让Z-Code使用 opencode-go 的 DeepSeek 写一行测试标记。Codex 只读汇总；不要调用 OpenCode 或 DSH。"
+        with self.assertRaisesRegex(ValueError, "zcode_not_enrolled"):
+            lead_router.build_blueprint(prompt)
+        for strategy in ("multi", "dual"):
+            bp = lead_router.build_blueprint(prompt, strategy_id=strategy, allow_zcode=True)
+            self.assertEqual(set(bp["plan"]), {"codex", "zcode"})
+            self.assertEqual(set(bp["exclusivePaths"]), {"zcode"})
+        multi = lead_router.build_blueprint("Z-Code 和 DSH 执行测试，Codex 汇总。", strategy_id="multi", allow_zcode=True)
+        self.assertEqual(set(multi["exclusivePaths"]), {"zcode", "dsh"})
+        trimmed = lead_router.revise_blueprint(multi, expected_revision=1, mutations={"workerRoles": ["zcode"]})
+        self.assertEqual(set(trimmed["plan"]), {"codex", "zcode"})
+        self.assertEqual(trimmed["exclusivePaths"]["zcode"], multi["exclusivePaths"]["zcode"])
+        self.assertNotEqual(multi["blueprintDigest"], trimmed["blueprintDigest"])
+        self.assertTrue(trimmed["diffSummary"]["requiresHighIlReapproval"])
+        dsh_only = lead_router.revise_blueprint(multi, expected_revision=1, mutations={"workerRoles": ["dsh"]})
+        with self.assertRaisesRegex(ValueError, "invalid_strategy_id"):
+            lead_router.revise_blueprint(dsh_only, expected_revision=2, strategy_id="dual")
+        for bad in ([], ["opencode"], ["codex"], ["zcode", "zcode"]):
+            with self.assertRaisesRegex(ValueError, "invalid_blueprint_workers"):
+                lead_router.revise_blueprint(multi, expected_revision=1, mutations={"workerRoles": bad})
+
+    def test_readable_view_uses_protected_sealed_diff_when_no_local_reader_exists(self):
+        def coordinator(op, **params):
+            self.assertEqual(op, "board_diff")
+            self.assertEqual(params["task_ref"], "TASK-AABB1234")
+            self.assertEqual(params["role"], "dsh")
+            return {"ok": True, "taskRef": params["task_ref"], "role": params["role"], "files": [], "truncated": False}
+
+        server, origin, _, _ = self._start_server(draft_call=coordinator)
+        path = "/api/diff?task_ref=TASK-AABB1234&role=dsh&mode=readable"
+        status, data, _ = self._req(server.server_port, "GET", path, headers=self._get_headers(origin))
+        self.assertEqual(status, 200, data)
+        self.assertEqual(json.loads(data)["mode"], "readable")
+
     def test_origin_host_and_fetch_metadata_enforced_across_all_new_endpoints(self):
         fake_models = lambda: {
             "schema": "teamup.model_probe.v1",

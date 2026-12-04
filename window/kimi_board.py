@@ -3912,8 +3912,8 @@ def make_handler(
                             if active_project != project_id:
                                 self._draft_error(404, "conclusions_not_found")
                                 return
-                            response = draft_call("task_conclusions_summary", project_id=project_id,
-                                                  task_ref=task_ref, since_seq=since_seq)
+                        response = draft_call("task_conclusions_summary", project_id=project_id,
+                                              task_ref=task_ref, since_seq=since_seq)
                         if not isinstance(response, Mapping) or response.get("ok") is not True:
                             missing = isinstance(response, Mapping) and response.get("code") == "conclusions_not_found"
                             self._draft_error(404 if missing else 503,
@@ -5198,12 +5198,14 @@ def make_handler(
                 if (len(pairs) != len(values)
                         or set(values) not in ({"task_ref", "role"}, {"task_ref", "role", "mode"})
                         or not re.fullmatch(r"TASK-[0-9A-F]{8}", values["task_ref"])
-                        or values["role"] not in roles):
+                        or values["role"] not in roles
+                        or values.get("mode", "readable") != "readable"):
                     raise ValueError("invalid diff query")
             except ValueError:
                 self._draft_error(400, "bad_diff_query")
                 return
-            if values.get("mode") == "readable":
+            readable = values.get("mode") == "readable"
+            if readable and (readable_diff_fn is not None or diff_repo_resolver is not None or draft_call is None):
                 self._readable_diff(values["task_ref"], values["role"])
                 return
             try:
@@ -5216,6 +5218,7 @@ def make_handler(
                 return
             body = {
                 "ok": True,
+                **({"mode": "readable"} if readable else {}),
                 "taskRef": values["task_ref"],
                 "role": values["role"],
                 "truncated": validated["truncated"],

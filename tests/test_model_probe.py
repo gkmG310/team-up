@@ -236,6 +236,37 @@ class ModelProbeTest(unittest.TestCase):
             {"downgraded": False, "status": "unknown"},
         )
 
+    def test_dsh_reads_headless_active_catalog_without_nonactive_model_or_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw)
+            cfg = home / ".dsh" / "profiles" / "headless" / "cordis.patch.yml"
+            cfg.parent.mkdir(parents=True)
+            yaml = """- id: agent-default-model
+  config:
+    provider: kimi-for-coding
+    model: k3.1-pro
+- id: llm-pi-ai
+  config:
+    providers:
+      kimi-for-coding:
+        models:
+        - id: k3.1-pro
+        - id: k3.1-pro-highspeed
+        - id: sk-proj-fixture-secret-never-serve
+      opencode-go:
+        models:
+        - id: deepseek-v4.1-flash
+"""
+            cfg.write_text(yaml, encoding="utf-8")
+            spec = model_probe._probe_dsh_headless(home)
+            self.assertEqual(spec["defaultModel"], "k3.1-pro")
+            self.assertEqual(spec["quotaService"], "kimi_for_coding")
+            self.assertEqual([r["id"] for r in spec["availableModels"]], ["k3.1-pro", "k3.1-pro-highspeed"])
+            cfg.write_text(yaml.replace("model: k3.1-pro", 'model: "k3.1-pro\''), encoding="utf-8")
+            self.assertIsNone(model_probe._probe_dsh_headless(home))
+            cfg.write_text(yaml + "#" * (256 * 1024), encoding="utf-8")
+            self.assertIsNone(model_probe._probe_dsh_headless(home))
+
     def test_cockpit_kimi_space_aliases_opencode_alias_dsh_noncurrent_and_zcode_profile(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             home = Path(raw)

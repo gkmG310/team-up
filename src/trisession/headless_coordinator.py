@@ -71,7 +71,8 @@ def build_zero_context_handoff(task: dict, branch: dict, attempt: dict, write_pa
         {"key": "constraints", "title": "真实约束",
          "items": ["只修改当前工作树内文件，禁止 git commit/push 或修改主仓。",
                    "非交互直接执行，不向用户提问澄清。",
-                   *([f"本分支只能修改已批准的相对路径：{'、'.join(write_paths)}"] if write_paths else [])]},
+                   *([f"只允许修改以下已批准相对路径，整单标题、目标和背景不能扩大本分支写域：{'、'.join(write_paths)}"]
+                     if write_paths else [])]},
         {"key": "decisions", "title": "已定决策",
          "items": ["交回由协调器托管封装并封存工作树。", f"任务范围：{scope}" if scope else "按派工单范围执行"]},
     ]

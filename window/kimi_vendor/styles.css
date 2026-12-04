@@ -1117,7 +1117,6 @@ main { padding: 16px 0 32px; }
   .todos-chat-pane { border-bottom: 1px solid var(--line); }
   .todos-columns { grid-template-columns: repeat(3, minmax(180px, 1fr)); }
   .quota-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .composer-model-popover { height: min(300px, 40dvh); max-height: min(300px, 40dvh); }
 }
 
 @media (max-width: 720px) {
@@ -1503,12 +1502,15 @@ main { padding: 16px 0 32px; }
 .composer-model-popover {
   position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 60;
   display: flex; align-items: stretch; max-width: calc(100vw - 32px);
-  height: min(352px, 52dvh); max-height: min(352px, 52dvh);
+  height: min(352px, 52dvh); max-height: var(--model-popover-room, 100dvh);
   background: var(--surface); border: 1px solid var(--line-strong); border-radius: 12px;
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14); overflow: hidden;
 }
 .composer-model-popover.is-align-right { left: auto; right: 0; }
 .composer-model-popover[hidden] { display: none; }
+@media (max-width: 1024px) {
+  .composer-model-popover { height: min(300px, 40dvh); }
+}
 .composer-model-pane.is-roles {
   width: 224px; height: 100%; display: flex; flex-direction: column; overflow: hidden;
   border-right: 1px solid var(--line); background: var(--surface);
@@ -1566,7 +1568,7 @@ main { padding: 16px 0 32px; }
 @media (max-width: 720px) {
   .composer-model-popover {
     flex-direction: column; width: min(320px, calc(100vw - 24px));
-    height: min(300px, 40dvh); max-height: min(300px, 40dvh); overflow: hidden;
+    overflow: hidden;
   }
   .composer-model-pane.is-roles {
     width: 100%; flex: 1 1 54%; min-height: 0; height: auto; border-right: 0; overflow: hidden;

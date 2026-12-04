@@ -81,6 +81,20 @@ class HostRewireTests(unittest.TestCase):
         self.assertEqual(Path(dsh["targetPath"]).read_bytes(), b"before-dsh")
         self.assertEqual(host_rewire.rollback_rewire(self.backup, home_dir=self.home)["restoredCount"], 0)
 
+    def test_rewire_reports_optional_zcode_only_with_protected_runner(self):
+        pin = self.public / "headless-runner.json"
+        pin.write_text(json.dumps({"cli": {"zcode": {
+            "sha256": "a" * 64, "entrySha256": "b" * 64, "providerSha256": "c" * 64,
+        }}}), encoding="utf-8")
+        with patch.object(host_rewire, "verify_protected_path", return_value=False):
+            absent = host_rewire.inspect_hosts(self.home, public_dir=self.public)
+        self.assertEqual(absent["summary"]["total"], 6)
+        with patch.object(host_rewire, "verify_protected_path", return_value=True):
+            state = host_rewire.inspect_hosts(self.home, public_dir=self.public)
+        self.assertEqual(state["summary"]["total"], 7)
+        self.assertEqual(state["hosts"]["zcode"]["status"], "missing")
+        self.assertFalse(state["hosts"]["zcode"]["bindingVerified"])
+
     def test_recovery_keeps_unproven_or_later_user_changes(self):
         entry = self._entry("dsh", b"before", b"after")
         target = Path(entry["targetPath"])

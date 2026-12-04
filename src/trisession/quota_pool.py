@@ -28,8 +28,6 @@ import urllib.request
 from . import cc_switch_engine
 from .ops_engine import ALL_HOSTS, _redact_text
 
-_SITE_OPENCODE_GO_RE = re.compile(r"^https://opencode\.ai/zen/go(?:/v1)?/?$", re.IGNORECASE)
-
 CACHE_TTL_SECONDS = 60.0
 STALE_TTL_SECONDS = 300.0
 DEFAULT_TIMEOUT_SEC = 5.0
@@ -407,6 +405,7 @@ def _read_cockpit_summaries(db_path: Path, known_secrets: set[str]) -> dict[str,
                 masked = mask_email(email) or mask_email(name)
                 out[aid_s] = {
                     "account": masked or "",
+                    "email": email.strip().casefold() if isinstance(email, str) and mask_email(email) else "",
                     "planType": str(plan_type or "").lower() if str(plan_type or "").lower() in {"free", "plus", "pro", "team", "enterprise"} else "",
                 }
     except (sqlite3.Error, OSError, PermissionError, ValueError):
@@ -418,12 +417,14 @@ def _read_cockpit_antigravity_pools(
     cockpit_dir: Path,
     agy_cost: Mapping[str, Any],
     known_secrets: set[str],
+    pool_ids_by_account: dict[str, str] | None = None,
+    email_pools: list[tuple[str, str]] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     obs_db = cockpit_dir / "platform-quota-history-v1.sqlite"
     if not obs_db.is_file():
         return {}, None
     summaries = _read_cockpit_summaries(cockpit_dir / "antigravity_accounts.sqlite", known_secrets)
-    by_acct: dict[str, dict[str, tuple[float, Any]]] = {}
+    by_acct: dict[str, dict[str, tuple[float, Any, Any]]] = {}
     try:
         cc_switch_engine._assert_no_reparse_ancestors(obs_db)
         with cc_switch_engine._provider_database(obs_db, readonly=True) as conn:
@@ -438,7 +439,7 @@ def _read_cockpit_antigravity_pools(
                 GROUP BY account_id, metric
                 """
             ).fetchall()
-            for aid, metric, _label, remaining, reset_at, _observed_at in rows:
+            for aid, metric, _label, remaining, reset_at, observed_at in rows:
                 aid_s = str(aid or "").strip()
                 met_s = str(metric or "").strip()
                 pct = _clamp_pct(remaining)
@@ -446,7 +447,7 @@ def _read_cockpit_antigravity_pools(
                     continue
                 if isinstance(aid, str) and "@" in aid:
                     known_secrets.add(aid)
-                by_acct.setdefault(aid_s, {})[met_s] = (pct, reset_at)
+                by_acct.setdefault(aid_s, {})[met_s] = (pct, reset_at, observed_at)
     except (sqlite3.Error, OSError, PermissionError, ValueError):
         return {}, None
 
@@ -466,7 +467,7 @@ def _read_cockpit_antigravity_pools(
         subpools: list[dict[str, Any]] = []
         for m_key, zh_label in primary_metrics:
             if m_key in metrics:
-                rem, rst = metrics[m_key]
+                rem, rst, _observed = metrics[m_key]
                 subpools.append(_subpool(zh_label, float(rem), _fmt_reset_epoch(rst)))
         if not subpools:
             preferred = ("claude-opus-5-5-high", "claude-sonnet-5-5-high", "gemini-4-neon-high", "gemini-4-carbon-high")
@@ -474,13 +475,18 @@ def _read_cockpit_antigravity_pools(
             if not picked_keys:
                 picked_keys = [k for k in sorted(metrics) if k not in skip_metrics][:4]
             for m_key in picked_keys:
-                rem, rst = metrics[m_key]
+                rem, rst, _observed = metrics[m_key]
                 subpools.append(_subpool(m_key, rem, _fmt_reset_epoch(rst)))
         if not subpools:
             continue
         meta = summaries.get(aid) or {}
         acct_label = meta.get("account") or mask_email(aid) or f"agy-{_short_id(aid)}"
         pid = f"agy-cockpit-{_short_id(aid)}"
+        if pool_ids_by_account is not None:
+            pool_ids_by_account["id:" + aid] = pid
+        if email_pools is not None and meta.get("email"):
+            email_pools.append((meta["email"], pid))
+        recent = bool(metrics) and all(_recent_cockpit_sample(observed) for _, _, observed in metrics.values())
         pools[pid] = {
             "id": pid,
             "provider": "antigravity",
@@ -488,7 +494,7 @@ def _read_cockpit_antigravity_pools(
             "account": acct_label,
             "status": "ok",
             "ok": True,
-            "statusText": "Cockpit 历史样本",
+            "statusText": "Cockpit 近期本机样本" if recent else "Cockpit 历史样本",
             "subPools": subpools,
             "sharedByRoles": [],
             "stale": True,
@@ -503,6 +509,7 @@ def _read_cockpit_codex_pools(
     cockpit_dir: Path,
     codex_cost: Mapping[str, Any],
     known_secrets: set[str],
+    pool_ids_by_account: dict[str, str] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     samples_db = cockpit_dir / "codex-quota-history-v1.sqlite"
     if not samples_db.is_file():
@@ -538,6 +545,8 @@ def _read_cockpit_codex_pools(
                 plan = f" ({meta['planType']})" if meta.get("planType") else ""
                 acct_label = (meta.get("account") or mask_email(aid_s) or f"codex-{_short_id(aid_s)}") + plan
                 pid = f"chatgpt-cockpit-{_short_id(aid_s)}"
+                if pool_ids_by_account is not None:
+                    pool_ids_by_account["id:" + aid_s] = pid
                 pools[pid] = {
                     "id": pid,
                     "provider": "chatgpt_pro",
@@ -545,7 +554,7 @@ def _read_cockpit_codex_pools(
                     "account": acct_label,
                     "status": "ok",
                     "ok": True,
-                    "statusText": "Cockpit 历史样本",
+                    "statusText": "Cockpit 近期本机样本" if _recent_cockpit_sample(_obs) else "Cockpit 历史样本",
                     "subPools": subpools,
                     "sharedByRoles": [],
                     "stale": True,
@@ -565,7 +574,37 @@ def _zcode_uses_opencode_go(zcode_profile_dir: Path | None) -> bool:
     from . import model_probe
 
     selection = model_probe.read_verified_zcode_selection(zcode_profile_dir)
-    return bool(selection and _SITE_OPENCODE_GO_RE.fullmatch(selection[2]))
+    return bool(selection and model_probe._OPENCODE_GO_URL.fullmatch(selection[2]))
+
+
+def _merge_cockpit_accounts(pools, history, live_ids, history_ids, binding):
+    """Retain only one pool when provider account identities match exactly."""
+    for account, history_id in history_ids.items():
+        live_id = live_ids.get(account)
+        if live_id is None or history_id not in history:
+            continue
+        if not pools[live_id]["ok"]:
+            live = pools[live_id]
+            pools[live_id] = {**history[history_id], "id": live_id, "refreshStatusText": live["statusText"]}
+        history.pop(history_id, None)
+        if binding == history_id:
+            binding = live_id
+    pools.update(history)
+    return binding
+
+
+def _recent_cockpit_sample(raw: object) -> bool:
+    if not isinstance(raw, (float, int)) or isinstance(raw, bool) or not math.isfinite(raw):
+        return False
+    seconds = raw / 1000 if raw > 10_000_000_000 else raw
+    return 0 <= time.time() - seconds <= 30 * 60
+
+
+def _unique_email_pool_ids(entries: list[tuple[str, str]]) -> dict[str, str]:
+    pools: dict[str, set[str]] = {}
+    for email, pid in entries:
+        pools.setdefault(email, set()).add(pid)
+    return {"email:" + email: next(iter(ids)) for email, ids in pools.items() if len(ids) == 1}
 
 
 def _classify_fetch_exception(exc: Exception) -> tuple[str, str, str]:
@@ -785,6 +824,8 @@ def _collect_all_pools(
     cockpit_dir: Path | None = None,
     zcode_profile_dir: Path | None = None,
 ) -> dict[str, Any]:
+    from . import model_probe
+
     known_secrets: set[str] = set()
     use_host_fallbacks = _is_default_cc_switch_dir(cc_dir)
     eff_cockpit_dir = (
@@ -795,10 +836,20 @@ def _collect_all_pools(
     snapshot, oc_roles = _read_db_hints(cc_dir)
     pools: dict[str, dict[str, Any]] = {}
     bindings: dict[str, str | None] = {role: None for role in ALL_HOSTS}
+    native = {}
+    if use_host_fallbacks:
+        home = Path.home()
+        native = {
+            "opencode": model_probe._probe_opencode(home, [], False),
+            "kimicode": model_probe._probe_kimicode(home, [], False),
+            "dsh": model_probe._probe_dsh_headless(home) or {},
+        }
+        oc_roles = [role for role in oc_roles if not native.get(role, {}).get("source", "").startswith(("host_config", "dsh_headless_profile"))]
 
     # 1. Managed ChatGPT OAuth, with Cockpit observations as local history.
     codex_data = _safe_read_json(cc_dir / "codex_oauth_auth.json")
     codex_cost = _role_cost_meta(snapshot, "codex")
+    codex_ids: dict[str, str] = {}
     if codex_data is not None:
         _collect_secret_strings(codex_data, known_secrets)
         accounts = codex_data.get("accounts") if isinstance(codex_data.get("accounts"), Mapping) else {}
@@ -807,10 +858,11 @@ def _collect_all_pools(
             if not isinstance(acct, Mapping):
                 continue
             pool_id = f"chatgpt-pro-{_short_id(aid)}"
+            codex_ids["id:" + str(aid).strip()] = pool_id
             email_masked = mask_email(acct.get("email")) or f"codex-{_short_id(aid)}"
             tok = acct.get("access_token")
             if not isinstance(tok, str) or not tok.strip():
-                status, st_text, subpools, note = "auth_expired", "登录已过期，请重登", [], "missing_token"
+                status, st_text, subpools, note = "no_samples", "未登记额度查询凭据", [], "missing_token"
             else:
                 headers = {"Authorization": f"Bearer {tok.strip()}", "Accept": "application/json"}
                 acct_id = acct.get("chatgpt_account_id") or acct.get("account_id")
@@ -840,12 +892,12 @@ def _collect_all_pools(
             if bindings["codex"] is None or str(aid) == default_aid:
                 bindings["codex"] = pool_id
 
-    if (bindings["codex"] is None or not pools[bindings["codex"]]["ok"]) and eff_cockpit_dir is not None:
-        cp_codex, cp_codex_best = _read_cockpit_codex_pools(eff_cockpit_dir, codex_cost, known_secrets)
-        if cp_codex:
-            pools.update(cp_codex)
-            if bindings["codex"] is None:
-                bindings["codex"] = cp_codex_best
+    if eff_cockpit_dir is not None:
+        history_ids: dict[str, str] = {}
+        cp_codex, cp_codex_best = _read_cockpit_codex_pools(eff_cockpit_dir, codex_cost, known_secrets, history_ids)
+        bindings["codex"] = _merge_cockpit_accounts(
+            pools, cp_codex, codex_ids, history_ids, bindings["codex"] or cp_codex_best,
+        )
 
     # 2. Managed Kimi Official subscription.
     kimi_data = _safe_read_json(cc_dir / "kimi_accounts.json")
@@ -888,12 +940,14 @@ def _collect_all_pools(
                 "errorNote": note,
                 **kimi_cost,
             }
-            if bindings["kimicode"] is None:
+            if bindings["kimicode"] is None and native.get("kimicode", {}).get("quotaService", "kimi_official") == "kimi_official":
                 bindings["kimicode"] = pool_id
 
     # 3. Antigravity (ALL accounts in agy_accounts.json -> Cockpit SQLite fallback)
     agy_data = _safe_read_json(cc_dir / "agy_accounts.json")
     agy_cost = _role_cost_meta(snapshot, "antigravity")
+    agy_ids: dict[str, str] = {}
+    agy_email_ids: list[tuple[str, str]] = []
     if agy_data is not None:
         _collect_secret_strings(agy_data, known_secrets)
         accounts = agy_data.get("accounts") if isinstance(agy_data.get("accounts"), Mapping) else {}
@@ -901,7 +955,11 @@ def _collect_all_pools(
             if not isinstance(acct, Mapping):
                 continue
             pool_id = f"agy-{_short_id(aid)}"
+            agy_ids["id:" + str(aid).strip()] = pool_id
             cred = acct.get("credential") if isinstance(acct.get("credential"), Mapping) else {}
+            account_email = acct.get("email") or cred.get("id_token_email")
+            if isinstance(account_email, str) and mask_email(account_email):
+                agy_email_ids.append((account_email.strip().casefold(), pool_id))
             raw_name = str(acct.get("name") or "").strip()
             masked_name = mask_email(raw_name) if "@" in raw_name else raw_name
             email_masked = (
@@ -947,17 +1005,24 @@ def _collect_all_pools(
             if bindings["antigravity"] is None or (status == "ok" and not pools[bindings["antigravity"]]["ok"]):
                 bindings["antigravity"] = pool_id
 
-    if (bindings["antigravity"] is None or not pools[bindings["antigravity"]]["ok"]) and eff_cockpit_dir is not None:
-        cp_agy, cp_agy_best = _read_cockpit_antigravity_pools(eff_cockpit_dir, agy_cost, known_secrets)
-        if cp_agy:
-            pools.update(cp_agy)
-            if bindings["antigravity"] is None:
-                bindings["antigravity"] = cp_agy_best
+    if eff_cockpit_dir is not None:
+        agy_history_ids: dict[str, str] = {}
+        agy_history_emails: list[tuple[str, str]] = []
+        cp_agy, cp_agy_best = _read_cockpit_antigravity_pools(
+            eff_cockpit_dir, agy_cost, known_secrets, agy_history_ids, agy_history_emails,
+        )
+        bindings["antigravity"] = _merge_cockpit_accounts(
+            pools, cp_agy, {**agy_ids, **_unique_email_pool_ids(agy_email_ids)},
+            {**agy_history_ids, **_unique_email_pool_ids(agy_history_emails)},
+            bindings["antigravity"] or cp_agy_best,
+        )
 
     # 4. A model connection does not authorize a balance lookup with its key.
     zcode_profile = Path(zcode_profile_dir) if zcode_profile_dir else None
+    native_go = [role for role, info in native.items() if info.get("quotaService") == "opencode_go"]
     for pool_id, roles in (
         ("opencode-go-shared", oc_roles),
+        *((f"opencode-go-{role}", [role]) for role in native_go),
         ("opencode-go-zcode", ["zcode"] if _zcode_uses_opencode_go(zcode_profile) else []),
     ):
         if not roles:
@@ -965,8 +1030,8 @@ def _collect_all_pools(
         pools[pool_id] = {
             "id": pool_id,
             "provider": "opencode_go",
-            "title": "OpenCode Go · Z-Code" if pool_id == "opencode-go-zcode" else "OpenCode Go · Token Plan",
-            "account": "Token Plan",
+            "title": "OpenCode Go",
+            "account": "账号余额未核对",
             "status": "unsupported",
             "ok": False,
             "statusText": "暂无可验证的余额数据",
@@ -986,8 +1051,8 @@ def _collect_all_pools(
     pools["dsh-untracked"] = {
         "id": "dsh-untracked",
         "provider": "deepseek_harness",
-        "title": "DeepSeek 账号",
-        "account": "桌面与网页共用",
+        "title": "Kimi Coding · DSH 无头" if native.get("dsh", {}).get("quotaService") == "kimi_for_coding" else "DSH 本机用量",
+        "account": "按无头配置",
         "status": "unsupported",
         "ok": False,
         "statusText": "官方未开放查询",
@@ -998,14 +1063,31 @@ def _collect_all_pools(
         "errorNote": "",
         **dsh_cost,
     }
-    bindings["dsh"] = "dsh-untracked"
+    if bindings["dsh"] is None:
+        bindings["dsh"] = "dsh-untracked"
 
-    # Annotate sharedByRoles with currently bound roles as well.
+    pools["kimiwork-desktop"] = {
+        "id": "kimiwork-desktop", "provider": "kimiwork", "title": "Kimi Work",
+        "status": "unsupported", "statusText": "额度由桌面端管理", "ok": False,
+        "subPools": [], "sharedByRoles": [], "stale": False, "source": "desktop_managed",
+    }
+    bindings["kimiwork"] = "kimiwork-desktop"
+
+    # Local role usage is distinct from provider account balances and counted once.
+    local_usage = {role: _role_cost_meta(snapshot, role) for role in bindings}
+    cost_keys = ("todayCostUsd", "monthlyCostUsd", "totalCostUsd")
+    for pool in pools.values():
+        pool.update({**dict.fromkeys(cost_keys, 0.0), "cacheHitRatio": None})
     for role, pid in bindings.items():
         if pid and pid in pools:
-            shared = pools[pid]["sharedByRoles"]
+            pool = pools[pid]
+            shared = pool["sharedByRoles"]
             if role not in shared:
                 shared.append(role)
+            for key in cost_keys:
+                pool[key] += local_usage[role][key]
+            if sum(value == pid for value in bindings.values()) == 1:
+                pool["cacheHitRatio"] = local_usage[role]["cacheHitRatio"]
 
     raw_result = {
         "schema": "teamup.quota_pools.v1",
@@ -1017,6 +1099,7 @@ def _collect_all_pools(
         },
         "bindings": bindings,
         "pools": pools,
+        "localUsage": local_usage,
     }
     return _scrub_structure(raw_result, known_secrets)
 

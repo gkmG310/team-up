@@ -16,9 +16,10 @@ import tomllib
 from typing import Any
 
 from . import cc_switch_engine
-from .ops_engine import ALL_HOSTS, EXTENDED_HOSTS
+from .ops_engine import ALL_HOSTS, EXTENDED_HOSTS, _redact_text
 
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,96}$")
+_OPENCODE_GO_URL = re.compile(r"https://opencode\.ai/(?:zen/go(?:/v1)?|inference/go/openai/v1)/?", re.I)
 UNKNOWN_DISPLAY_NAME = "未识别档位"
 
 TRUSTED_MODEL_DISPLAY_NAMES: dict[str, str] = {
@@ -82,7 +83,7 @@ def _valid_model_id(raw: object) -> str | None:
     if not isinstance(raw, str):
         return None
     val = raw.strip()
-    if not val or val.startswith("-") or not MODEL_ID_RE.fullmatch(val):
+    if not val or val.startswith("-") or not MODEL_ID_RE.fullmatch(val) or _redact_text(val) != val:
         return None
     return val
 
@@ -323,6 +324,7 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
     default_model: str | None = None
     candidates: list[str] = []
     sources: list[str] = []
+    quota_service = ""
 
     if data is not None:
         sources.append("host_config")
@@ -346,8 +348,14 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
                 if active_settings is None and prefix == "opencode-go":
                     active_settings = providers.get("opencode")
             if isinstance(active_settings, Mapping):
+                opts = active_settings.get("options")
+                base = opts.get("baseURL") if isinstance(opts, Mapping) else None
+                if isinstance(base, str) and _OPENCODE_GO_URL.fullmatch(base):
+                    quota_service = "opencode_go"
                 candidates.extend(model for model in _extract_model_ids(active_settings.get("models"), prefix=prefix)
                                   if model.startswith(prefix + "/"))
+            if prefix == "opencode-go" and active_settings is None:
+                quota_service = "opencode_go"
 
     if db_provs and not err and data is None:
         sources.append("cc_switch_db")
@@ -372,18 +380,20 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
         "supportsCliOverride": True,
         "cliFlag": ROLE_CLI_FLAGS["opencode"],
         "source": "+".join(sources) if sources else "unavailable",
+        "quotaService": quota_service,
         "stale": err or (not sources and db_err) or not sources,
     }
 
 
 def _probe_kimicode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) -> dict[str, Any]:
-    primary = home / ".kimi" / "config.toml"
-    alt = home / ".kimi-code" / "config.toml"
+    primary = home / ".kimi-code" / "config.toml"
+    alt = home / ".kimi" / "config.toml"
     target = primary if primary.exists() else (alt if alt.exists() else primary)
     data, err = _safe_read_toml(target)
     default_model: str | None = None
     candidates: list[str] = []
     sources: list[str] = []
+    quota_service = ""
 
     if data is not None:
         sources.append("host_config")
@@ -399,6 +409,13 @@ def _probe_kimicode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
         if isinstance(models, Mapping):
             selected = models.get(raw_def.strip()) if isinstance(raw_def, str) else models.get(default_model)
             provider = selected.get("provider") if isinstance(selected, Mapping) else None
+            providers = data.get("providers")
+            config = providers.get(provider) if isinstance(providers, Mapping) and isinstance(provider, str) else None
+            base = config.get("base_url") if isinstance(config, Mapping) else None
+            if isinstance(base, str) and _OPENCODE_GO_URL.fullmatch(base):
+                quota_service = "opencode_go"
+            elif provider == "managed:kimi-code":
+                quota_service = "kimi_official"
             if provider:
                 for alias, info in models.items():
                     if not isinstance(info, Mapping) or info.get("provider") != provider:
@@ -434,7 +451,51 @@ def _probe_kimicode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
         "supportsCliOverride": True,
         "cliFlag": ROLE_CLI_FLAGS["kimicode"],
         "source": "+".join(sources) if sources else "unavailable",
+        "quotaService": quota_service,
         "stale": err or (not sources and db_err) or not sources,
+    }
+
+
+def _probe_dsh_headless(home: Path) -> dict[str, Any] | None:
+    path = home / ".dsh" / "profiles" / "headless" / "cordis.patch.yml"
+    try:
+        raw = cc_switch_engine._pinned_read_bytes(path, expected_root=home, max_bytes=256 * 1024)
+        # Read the generated patch's literal IDs only; do not resolve imports or YAML tags.
+        sections = re.split(r"(?m)^- id: ", raw.decode("utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    defaults = [part for part in sections if part.startswith("agent-default-model\n") or part.startswith("agent-default-model\r\n")]
+    providers = [part for part in sections if part.startswith("llm-pi-ai\n") or part.startswith("llm-pi-ai\r\n")]
+    if len(defaults) != 1 or len(providers) != 1:
+        return None
+    fields = {}
+    for key in ("provider", "model"):
+        values = re.findall(rf"(?m)^    {key}: (['\"]?)([A-Za-z0-9._:/-]{{1,96}})\1[ \t]*\r?$", defaults[0])
+        if len(values) != 1 or not _valid_model_id(values[0][1]):
+            return None
+        fields[key] = values[0][1]
+    provider, model = fields["provider"], fields["model"]
+    config = re.search(r"(?m)^  config:[ \t]*\r?\n    providers:[ \t]*\r?\n((?:^      [^\n]*\n?)+)", providers[0])
+    if config is None:
+        return None
+    blocks = re.split(r"(?m)^      ([A-Za-z0-9._:-]+):[ \t]*\r?$", config[1])
+    matches = [body for name, body in zip(blocks[1::2], blocks[2::2]) if name == provider]
+    if len(matches) != 1 or not re.search(r"(?m)^        models:[ \t]*\r?$", matches[0]):
+        return None
+    ids = [mid for _quote, mid in re.findall(r"(?m)^        - id: (['\"]?)([A-Za-z0-9._:/-]{1,96})\1[ \t]*\r?$", matches[0])]
+    if model not in ids:
+        return None
+    urls = [url for _quote, url in re.findall(r"(?m)^        baseURL: (['\"]?)(https://[^'\"\s]+)\1[ \t]*\r?$", matches[0])]
+    return {
+        "defaultModel": model,
+        "defaultDisplayName": display_name_for_model(model),
+        "availableModels": _dedup_models([model, *ids]),
+        "supportsCliOverride": True,
+        "cliFlag": ROLE_CLI_FLAGS["dsh"],
+        "source": "dsh_headless_profile",
+        "quotaService": "opencode_go" if len(urls) == 1 and _OPENCODE_GO_URL.fullmatch(urls[0]) else (
+            "kimi_for_coding" if provider == "kimi-for-coding" else ""),
+        "stale": False,
     }
 
 
@@ -573,7 +634,8 @@ def probe_host_models(
         "codex": _probe_codex(home, db_provs.get("codex", []), db_err, cockpit_dir=eff_cockpit),
         "opencode": _probe_opencode(home, db_provs.get("opencode", []), db_err),
         "kimicode": _probe_kimicode(home, db_provs.get("kimicode", []), db_err),
-        "dsh": _probe_db_backed_role("dsh", db_provs.get("dsh", []), db_err, supports_cli_override=True),
+        "dsh": _probe_dsh_headless(home) or _probe_db_backed_role(
+            "dsh", db_provs.get("dsh", []), db_err, supports_cli_override=True),
         "antigravity": _probe_db_backed_role(
             "antigravity",
             db_provs.get("antigravity", []),
