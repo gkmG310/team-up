@@ -63,15 +63,30 @@ class NativeVerifyTests(unittest.TestCase):
 class RunnerModelTests(unittest.TestCase):
     def test_role_model_flag_injection_uses_current_profile_and_separate_argv(self):
         models = {"availableModels": [{"id": "provider/fast"}]}
-        roles = {role: models for role in ("dsh", "codex", "opencode", "kimicode")}
+        roles = {role: models for role in ("codex", "opencode", "kimicode")}
         with patch.object(desktop, "probe_host_models", return_value={"roles": roles}):
-            for role, flag in {"dsh": "--model", "codex": "-m", "opencode": "-m", "kimicode": "--model"}.items():
+            for role, flag in {"codex": "-m", "opencode": "-m", "kimicode": "--model"}.items():
                 with self.subTest(role=role):
                     argv = desktop.command(role, Path("runner.exe"), Path("work"), {"requestedModel": "provider/fast"})
                     self.assertEqual(argv[argv.index(flag) + 1], "provider/fast")
             for role, bad in (("codex", "-oops"), ("kimicode", "provider/stale"), ("antigravity", "provider/fast")):
                 with self.subTest(role=role, bad=bad), self.assertRaisesRegex(ValueError, "bad_model_override"):
                     desktop.command(role, Path("runner.exe"), Path("work"), {"requestedModel": bad})
+
+        current_dsh = {"defaultModel": "provider/fast", "availableModels": [
+            {"id": "provider/fast", "supportedEfforts": ["max"], "defaultEffort": "max"},
+        ]}
+        with patch.object(desktop, "_probe_dsh_headless", return_value=current_dsh):
+            self.assertEqual(desktop._dsh_model_patch({"requestedModel": "provider/fast", "requestedEffort": "max"}), [
+                {"id": "agent-default-model", "config": {"provider": "provider", "model": "fast", "reasoningEffort": "max"}},
+            ])
+            with self.assertRaisesRegex(ValueError, "bad_model_override"):
+                desktop._dsh_model_patch({"requestedModel": "provider/fast", "requestedEffort": "low"})
+        cli_patch = Path("isolated-model.json")
+        dsh = desktop.command("dsh", Path("runner.exe"), Path("work"), {"requestedModel": "provider/fast"}, dsh_patch=cli_patch)
+        self.assertEqual(dsh[dsh.index("--patch") + 1], str(cli_patch))
+        self.assertLess(dsh.index("--patch"), dsh.index("--json"))
+        self.assertNotIn("--model", dsh)
 
     def test_completed_cli_receipt_uses_structured_model_and_preserves_provider(self):
         with tempfile.TemporaryDirectory() as tmp:

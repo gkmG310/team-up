@@ -184,6 +184,46 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
             second = post("/api/lead/blueprint", request)["blueprint"]
             self.assertEqual(second["modelOverrides"], {"dsh": "deepseek-reasoner"})
 
+    def test_workbench_effort_persists_and_binds_to_worker_blueprint(self):
+        model = "opencode-go/deepseek-v4.1-flash"
+        catalog = {"dsh": [model]}
+        effort_catalog = {"dsh": {model: ["max"]}}
+        def coordinator(op, **args):
+            if op == "blueprint_context":
+                return {"ok": True, "baseCommit": "f" * 40, "modelOverrideCatalog": catalog,
+                        "modelEffortCatalog": effort_catalog}
+            if op == "register_blueprint_revision":
+                return {"ok": True, "revision": args["revision"], "blueprintDigest": args["blueprintDigest"]}
+            return {"ok": False}
+        models = {"roles": {"dsh": {"supportsCliOverride": True, "availableModels": [
+            {"id": model, "supportedEfforts": ["low", "max"], "defaultEffort": "low"},
+        ], "defaultModel": model}}}
+        with tempfile.TemporaryDirectory() as temp:
+            server, origin, _, _ = self._start_server(
+                draft_call=coordinator, shared_config_dir=Path(temp), models_provider=lambda: models,
+            )
+            def post(path, body):
+                status, raw, _ = self._req(server.server_port, "POST", path, body=body, headers=self._post_headers(origin))
+                return status, json.loads(raw)
+
+            path = "/api/models/default"
+            args = {"role": "dsh", "model": model}
+            self.assertEqual(post(path, {**args, "effort": "max\\n-c unsafe=true"})[0], 400)
+            self.assertEqual(post(path, {**args, "effort": "high"})[0], 400)
+            status, saved = post(path, {**args, "effort": "max"})
+            self.assertEqual((status, saved["selectedEffort"]), (200, "max"))
+            status, raw, _ = self._req(server.server_port, "GET", "/api/models", headers=self._get_headers(origin))
+            self.assertEqual((status, json.loads(raw)["roles"]["dsh"]["selectedEffort"]), (200, "max"))
+            request = {"prompt": "DSH 核对日志，Codex 汇总。", "leadRole": "codex", "strategyId": "multi"}
+            status, result = post("/api/lead/blueprint", request)
+            self.assertEqual(status, 200, result)
+            bp = result["blueprint"]
+            self.assertEqual(bp["modelOverrides"], {"dsh": model})
+            self.assertEqual(bp["effortOverrides"], {"dsh": "max"})
+            from trisession.lead_router import compute_blueprint_digest
+            self.assertNotEqual(bp["blueprintDigest"], compute_blueprint_digest({**bp, "effortOverrides": {}}))
+            self.assertEqual(post(path, {"role": "dsh", "model": None, "effort": None})[1]["selectedEffort"], "low")
+
     def test_explicit_zcode_blueprint_does_not_dispatch_its_provider_and_can_trim(self):
         from trisession import lead_router
 

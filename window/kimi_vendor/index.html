@@ -215,7 +215,6 @@
                         <option value="antigravity" selected>Antigravity</option>
                         <option value="codex">Codex</option>
                       </select>
-                      <svg class="icon is-caret" aria-hidden="true"><use href="#icon-chevron-down"></use></svg>
                     </label>
                     <div class="approval-tier-control">
                       <svg class="icon" aria-hidden="true"><use href="#icon-shield-alert"></use></svg>
@@ -225,7 +224,6 @@
                         <option value="strict">每步都问我</option>
                         <option value="turbo">尽量自动</option>
                       </select>
-                      <svg class="icon is-caret" aria-hidden="true"><use href="#icon-chevron-down"></use></svg>
                     </div>
                     <div class="composer-model-wrap" id="composer-model-wrap">
                       <button class="composer-model-btn" id="composer-model-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="composer-model-popover" title="查看与切换各端默认模型">
@@ -501,7 +499,7 @@
               <form id="project-create-form" class="project-create-form" novalidate>
                 <label class="project-field">
                   <span>项目名称</span>
-                  <input id="project-name-input" type="text" maxlength="120" required placeholder="例如：六端工作台联调">
+                  <input id="project-name-input" type="text" maxlength="120" required placeholder="例如：七端工作台联调">
                 </label>
                 <label class="project-field">
                   <span>工作区路径</span>
@@ -568,11 +566,11 @@
             </div>
           </div>
           <div class="quota-scroll">
-            <div class="quota-binding-card" id="quota-bindings-card" hidden>
-              <strong class="quota-binding-title">成员当前账号与额度池</strong>
-              <div id="quota-bindings-list"></div>
-            </div>
             <div class="quota-summary-grid" id="quota-summary-grid"></div>
+            <section class="quota-binding-card" id="quota-bindings-card" hidden>
+              <h3 class="quota-binding-title" id="quota-binding-title">7 端当前绑定映射</h3>
+              <div id="quota-bindings-list" role="table" aria-labelledby="quota-binding-title"></div>
+            </section>
             <div class="quota-cards-grid" id="quota-cards-grid"></div>
           </div>
         </section>

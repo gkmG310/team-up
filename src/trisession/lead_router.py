@@ -2959,7 +2959,7 @@ def _build_blueprint_strategies(
 
 
 def compute_blueprint_digest(blueprint: Mapping[str, Any]) -> str:
-    """Compute the canonical 64-hex SHA-256 blueprintDigest over the 12 contract fields."""
+    """Bind a blueprint and any worker effort overrides to the signed approval."""
     gates_raw = blueprint.get("gates") if isinstance(blueprint.get("gates"), Mapping) else {}
     ep_raw = blueprint.get("exclusivePaths") if isinstance(blueprint.get("exclusivePaths"), Mapping) else {}
     ep_norm = {
@@ -2988,6 +2988,8 @@ def compute_blueprint_digest(blueprint: Mapping[str, Any]) -> str:
         },
         "maxReviewRounds": int(blueprint.get("maxReviewRounds") or 2),
     }
+    if blueprint.get("effortOverrides"):
+        payload["effortOverrides"] = blueprint["effortOverrides"]
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -3099,7 +3101,7 @@ def revise_blueprint(
         "leadRole", "lead_role",
         "gates",
         "inlineComments", "inline_comments",
-        "modelOverrides", "model_overrides",
+        "modelOverrides", "model_overrides", "effortOverrides",
         "workerRoles",
     }
     unknown_keys = set(mut) - allowed_mut_keys
@@ -3232,6 +3234,36 @@ def revise_blueprint(
             if "modelOverrides" not in changed_fields:
                 changed_fields.append("modelOverrides")
 
+    previous_efforts = dict(updated.get("effortOverrides") or {})
+    enabled_models = updated.get("modelOverrides") or {}
+    old_models = blueprint.get("modelOverrides") or {}
+    new_efforts = {
+        role: value for role, value in previous_efforts.items()
+        if role in active_roles and role in enabled_models and enabled_models[role] == old_models.get(role)
+    }
+    if "effortOverrides" in mut:
+        from .model_probe import _model_entry, validate_effort_override
+        raw_efforts = mut["effortOverrides"]
+        if not isinstance(raw_efforts, Mapping):
+            raise ValueError("bad_effort_override")
+        role_catalog = ((models or {}).get("roles") or {}) if isinstance(models, Mapping) else {}
+        for role, effort in raw_efforts.items():
+            if role not in active_roles:
+                raise ValueError("bad_effort_override")
+            if effort is None or effort == "":
+                new_efforts.pop(role, None)
+                continue
+            if role not in enabled_models:
+                raise ValueError("bad_effort_override")
+            model = _model_entry(role_catalog.get(role, {}).get("availableModels") or (), enabled_models[role])
+            new_efforts[role] = validate_effort_override(effort, supported_efforts=model.get("supportedEfforts", ()))
+    if new_efforts != previous_efforts:
+        changed_fields.append("effortOverrides")
+    if new_efforts:
+        updated["effortOverrides"] = new_efforts
+    else:
+        updated.pop("effortOverrides", None)
+
     raw_comments = inline_comments if inline_comments is not None else mut.get("inlineComments", mut.get("inline_comments"))
     if raw_comments is not None:
         if isinstance(raw_comments, (str, Mapping)) or not isinstance(raw_comments, Iterable):
@@ -3267,7 +3299,7 @@ def revise_blueprint(
     updated["revision"] = current_rev + 1
     updated["blueprintDigest"] = compute_blueprint_digest(updated)
     requires_reapproval = bool(
-        set(changed_fields) & {"leadRole", "strategyId", "plan", "exclusivePaths", "modelOverrides"}
+        set(changed_fields) & {"leadRole", "strategyId", "plan", "exclusivePaths", "modelOverrides", "effortOverrides"}
     )
     updated["diffSummary"] = {
         "fromRevision": current_rev,

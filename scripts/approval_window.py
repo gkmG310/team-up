@@ -949,6 +949,10 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
             ep = step.get("exclusive_paths") or []
             desc = f"{step['task_role']} [白名单: {', '.join(ep)}]" if ep else str(step["task_role"])
             details.append((f"分工 · {p}", desc))
+            model = draft.get("modelOverrides", {}).get(p)
+            effort = draft.get("effortOverrides", {}).get(p)
+            if model:
+                details.append((f"模型 · {p}", f"{model} / {effort}" if effort else str(model)))
         details.extend([
             ("审批策略", policies.get(policy, str(policy))),
             ("参数摘要", str(card["argsSha"])[:32]),

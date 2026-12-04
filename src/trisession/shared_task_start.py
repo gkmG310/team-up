@@ -14,7 +14,7 @@ ROLES = ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
 MANUAL_ROLES = ("kimiwork", "kimicode", "antigravity")
 LEAD_CONTROLLERS = ("codex", "antigravity")
 BLUEPRINT_FIELDS = {"blueprintId", "blueprintDigest", "revision", "expectedRevision", "workflow"}
-DRAFT_OPTIONS = {"baseCommit", "taskKind", "exclusivePaths", "leadRole", "projectId", "modelOverrides", *BLUEPRINT_FIELDS}
+DRAFT_OPTIONS = {"baseCommit", "taskKind", "exclusivePaths", "leadRole", "projectId", "modelOverrides", "effortOverrides", *BLUEPRINT_FIELDS}
 SCOPED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TOOLS = ("trisession_claim_task", "trisession_submit_result")
 DRAFT_ID = re.compile(r"start-[A-Fa-f0-9]{32}")
@@ -338,6 +338,12 @@ def propose(service, deployment, request, session):
         if not isinstance(overrides, dict) or not overrides.keys() <= request["plan"].keys():
             raise _denied("bad_model_override")
         summary["modelOverrides"] = overrides
+    if "effortOverrides" in request:
+        efforts = request["effortOverrides"]
+        if not isinstance(efforts, dict) or not efforts.keys() <= summary.get("modelOverrides", {}).keys():
+            raise _denied("bad_model_override")
+        if efforts:
+            summary["effortOverrides"] = efforts
     summary.update({key: request[key] for key in ("projectId", "leadRole") if key in request})
     summary.update(_blueprint_fields(request, {p["participant"]: p["task_role"] for p in plan}, clean_ep))
     if task_kind == "bakeoff":
@@ -384,8 +390,8 @@ def propose(service, deployment, request, session):
         if not workers:
             raise _denied("bad_task_draft")
         if summary.get("modelOverrides"):
-            from .model_probe import ROLE_CLI_FLAGS, validate_model_override
-            from .headless_coordinator import registered_models
+            from .model_probe import ROLE_CLI_FLAGS, validate_effort_override, validate_model_override
+            from .headless_coordinator import registered_model_efforts, registered_models
 
             for target, model in summary["modelOverrides"].items():
                 if (card["approvalPolicy"] == "strict" or target not in workers or not ROLE_CLI_FLAGS.get(target)
@@ -393,6 +399,11 @@ def propose(service, deployment, request, session):
                     raise _denied("bad_model_override")
                 try:
                     validate_model_override(model, allowed_models=registered_models(service, target))
+                    efforts = summary.get("effortOverrides", {})
+                    if target in efforts:
+                        validate_effort_override(
+                            efforts[target], supported_efforts=registered_model_efforts(service, target).get(model, ()),
+                        )
                 except ValueError:
                     raise _denied("bad_model_override") from None
         count = conn.execute("SELECT count(*) FROM shared_task_drafts WHERE state='pending' AND expires_at>?",

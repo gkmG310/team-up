@@ -232,6 +232,32 @@ class HeadlessDesktopTests(unittest.TestCase):
             self.assertNotIn("TRISESSION_TEST_UNICODE", os.environ)
             self.assertEqual(dict(os.environ), before)
 
+    def test_requested_effort_uses_only_native_whitelisted_model_options(self):
+        opencode = "opencode-go/deepseek-v4.1-flash"
+        availability = {"roles": {
+            "codex": {"availableModels": [{"id": "gpt-6.2-sol", "supportedEfforts": ["high", "xhigh"]}]},
+            "opencode": {"availableModels": [{"id": opencode, "supportedEfforts": ["max"]}]},
+            "kimicode": {"availableModels": [{"id": "kimi-k3.1-pro", "effortLocked": True}]},
+        }}
+        calls = {"taskId": "task", "goal": "Write smoke marker"}
+        dsh = desktop.command("dsh", Path("DeepSeek Harness.exe"), Path.cwd(), calls,
+                              dsh_patch=Path("isolated-model.json"))
+        self.assertLess(dsh.index("--patch"), dsh.index("--json"))
+        self.assertNotIn("--model", dsh)
+        with patch.object(desktop, "probe_host_models", return_value=availability):
+            codex = desktop.command("codex", Path("codex.exe"), Path.cwd(),
+                                    {**calls, "requestedModel": "gpt-6.2-sol", "requestedEffort": "xhigh"})
+            self.assertEqual(codex[codex.index("-c") + 1], "model_reasoning_effort=xhigh")
+            oc = desktop.command("opencode", Path("opencode.exe"), Path.cwd(),
+                                 {**calls, "requestedModel": opencode, "requestedEffort": "max"})
+            self.assertEqual(oc[oc.index("-m") + 1], f"{opencode}#max")
+            for role, mid, bad in (("opencode", opencode, "max#other"),
+                                   ("codex", "gpt-6.2-sol", "low"),
+                                   ("kimicode", "kimi-k3.1-pro", "off")):
+                with self.subTest(role=role), self.assertRaisesRegex(ValueError, "bad_model_override"):
+                    desktop.command(role, Path(role + ".exe"), Path.cwd(),
+                                    {**calls, "requestedModel": mid, "requestedEffort": bad})
+
     def test_dsh_headless_command_env_pins_and_session_readback(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

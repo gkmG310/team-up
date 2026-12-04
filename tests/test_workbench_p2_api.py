@@ -1132,6 +1132,7 @@ const getEl = (id) => {
 let esInstance = null;
 let snapshotPollFn = null;
 const fetchCalls = [];
+let readableDiffWired = true;
 const sampleSnap = {
   contractVersion: '2.2.0',
   projectId: 'proj-default',
@@ -1202,7 +1203,13 @@ async function fakeFetch(url, opts = {}) {
   }
   if (full === '/api/ops/status') {
     const r = await fetch(BASE_ORIGIN + full, { headers: { Origin: BASE_ORIGIN } });
-    return r;
+    const data = await r.json();
+    const card = data.statusCard || data.card || data;
+    card.capabilities = { ...card.capabilities, readableDiff: {
+      wired: readableDiffWired,
+      source: readableDiffWired ? 'authorized_medium_il_readonly' : 'unwired_medium_il_readonly',
+    } };
+    return new Response(JSON.stringify(data), { status: r.status, headers: { 'Content-Type': 'application/json' } });
   }
   if (full === '/api/tasks/TASK-AABB1234/messages' && opts.method === 'POST') {
     const r = await fetch(BASE_ORIGIN + full, { method: 'POST', headers: { Origin: BASE_ORIGIN, 'Content-Type': 'application/json' }, body: opts.body });
@@ -1260,6 +1267,15 @@ function dumpText(el) {
   assert(diffUrls.some((u) => u.includes('mode=readable')), 'Expected readable diff probe');
   assert(diffUrls.some((u) => !u.includes('mode=readable')), 'Expected fallback to legacy diff on 404');
   assert.strictEqual(getEl('diff-status').textContent, '已加载改动预览');
+  readableDiffWired = false;
+  getEl('ops-refresh-btn').click();
+  await waitUntil(() => dumpText(getEl('ops-status-card')).includes('unwired_medium_il_readonly'));
+  const beforeUnwired = fetchCalls.length;
+  getEl('diff-load').click();
+  await new Promise((r) => setTimeout(r, 80));
+  const unwiredDiff = fetchCalls.slice(beforeUnwired).filter((c) => c.url.startsWith('/api/diff?'));
+  assert.strictEqual(unwiredDiff.length, 1, 'Unwired deployments request only the sealed diff');
+  assert(!unwiredDiff[0].url.includes('mode=readable'));
 
   // 3) Follow-up note is labeled truthfully as local note, never "已发送"
   getEl('draft-message').value = 'check local note label';
@@ -3280,6 +3296,7 @@ function dumpText(n) {
         }
         srv_http, orig_http, _c_http, _db_http = self._start_server(
             draft_call=_draft_bridge, snapshot=snap_http,
+            quota_pools_provider=lambda: {"pools": {}, "bindings": {}},
         )
 
         http_vm_script = r"""
@@ -4274,6 +4291,7 @@ let managementFailure = "";
 let taskStates = {};
 let projectReads = 0;
 const switchCalls = [];
+let useGroupedQuota = false;
 const sandbox = {
   console, setTimeout, clearTimeout, URLSearchParams, Map, Set, Math, Object, Array, JSON, Date, Number, String, Boolean, Promise,
   AbortSignal: { timeout: () => undefined },
@@ -4314,10 +4332,31 @@ const sandbox = {
         codex: { source: 'cc_switch_sqlite', remainingRatio: 0.75, cacheHitRatio: 0.8667, todayCostUsd: 2.5, totalCostUsd: 10.0, requestCount: 10, providerCount: 2, activeProvider: { id: 'codex-official', name: 'OpenAI Official' } },
       } }; } };
     }
+    if (useGroupedQuota && p.startsWith('/api/quota-pools')) {
+      const pool = (id, provider, pct, account) => ({
+        id, provider, account, title: provider, ok: true,
+        subPools: [{name: '5 小时', pct}], todayCostUsd: 999,
+      });
+      const pools = {
+        current: pool('current', 'ChatGPT', 75, '当前账号'),
+        exact: {...pool('exact', 'ChatGPT', 80, '备用甲'), switchTargets: [{role: 'codex', providerId: 'codex-alt'}]},
+        denied: {...pool('denied', 'ChatGPT', 98, '历史账号'), stale: true,
+                 switchTargets: [{role: 'codex', providerId: 'codex-denied'}]},
+        shared: pool('shared', 'opencode_go', 45, '共享池'),
+      };
+      const localUsage = Object.fromEntries(['codex', 'dsh', 'opencode', 'kimicode', 'zcode'].map(role =>
+        [role, {todayCostUsd: 2, cacheHitRatio: 0.5}]));
+      return { ok: true, status: 200, async json() { return { ok: true, pools, localUsage,
+        bindings: {codex: 'current', dsh: 'shared', opencode: 'shared', kimicode: 'shared', zcode: 'shared'} }; } };
+    }
     if (p === '/api/providers') {
       return { ok: true, status: 200, async json() { return { ok: true, dbAvailable: true, pendingSwitches: [], roles: {
         dsh: [{id: 'dsh-readonly', name: 'DSH local', isCurrent: true, switchSupported: false}],
-        codex: [{ id: 'codex-official', name: 'OpenAI Official', isCurrent: true }, { id: 'codex-alt', name: 'Codex Relay', isCurrent: false }],
+        codex: [
+          {id: 'codex-official', name: 'OpenAI Official', isCurrent: true, switchSupported: true},
+          {id: 'codex-alt', name: 'Codex Relay', isCurrent: false, switchSupported: true},
+          {id: 'codex-denied', name: 'Other', isCurrent: false, switchSupported: false},
+        ],
       } }; } };
     }
     if (p === '/api/providers/switch') {
@@ -4459,6 +4498,30 @@ function findAll(el, pred, acc = []) {
     getEl('nav-quota-btn').click();
     assert.strictEqual(getEl(panel).classList.contains('is-open'), false, panel);
   }
+  // 4) Grouped production view uses confirmed bindings and charges each member once.
+  useGroupedQuota = true;
+  getEl('quota-refresh-btn').click();
+  await new Promise((r) => setTimeout(r, 40));
+  const bindings = getEl('quota-bindings-list');
+  assert.strictEqual(findAll(bindings, n => n.dataset?.role).length, 7);
+  assert(findAll(bindings, n => n.textContent === '当前账号').length);
+  assert(!findAll(bindings, n => n.textContent === '备用甲').length);
+  const overview = getEl('quota-summary-grid');
+  assert(findAll(overview, n => n.textContent === '$10.00').length);
+  assert(findAll(overview, n => n.textContent === '60%').length);
+  const grid = getEl('quota-cards-grid');
+  assert.strictEqual(findAll(grid, n => n.className === 'quota-shared-role').length, 4);
+  const backups = findAll(grid, n => n.tagName === 'DETAILS');
+  assert.strictEqual(backups.length, 1);
+  assert.strictEqual(backups[0].open, false);
+  assert(findAll(backups[0], n => n.textContent === '其余 2 个备用账号 · 最高可用 80%').length);
+  const exact = findAll(backups[0], n => n.textContent === '设为 Codex 当前账号');
+  assert.strictEqual(exact.length, 1, 'Only explicitly linked and registered provider may switch');
+  exact[0].click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(switchCalls.length, 2);
+  assert.deepStrictEqual(switchCalls[1], { role: 'codex', providerId: 'codex-alt', requestedBy: 'workbench' });
+  assert(findAll(bindings, n => n.textContent === '当前账号').length, 'Pending switch cannot relabel current account');
   console.log('PHASE13_WORKBENCH_VM_OK');
   process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

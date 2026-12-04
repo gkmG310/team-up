@@ -3046,6 +3046,7 @@ class Service:
                                    for p in plan if p.get("exclusive_paths")},
                 "modelOverrides": {role: redact_secrets_only(model) for role, model in
                                    draft.get("modelOverrides", {}).items()},
+                "effortOverrides": draft.get("effortOverrides", {}),
                 "blueprintDigest": draft.get("blueprintDigest", ""), "sourceOrigin": "desktop",
             })
         return {"ok": True, "drafts": drafts}
@@ -3112,6 +3113,9 @@ class Service:
                     item["actualModel"] = model
                 if requested and requested == lease.get("requestedModel") and redact_secrets_only(requested) == requested:
                     item["requestedModel"] = requested
+                    effort = card["draft"].get("effortOverrides", {}).get(role)
+                    if effort is not None and effort == lease.get("requestedEffort"):
+                        item["requestedEffort"] = effort
                 files = lease.get("changedPaths", [])
             else:
                 root = Path(attempt["target_workspace"])
@@ -3595,13 +3599,17 @@ class Service:
                         context = {"ok": True, "baseCommit": base}
                         with self.store.connect() as conn:
                             if shared_task_start.approval_policy(conn) != "strict":
-                                from .headless_coordinator import registered_models
+                                from .headless_coordinator import registered_model_efforts, registered_models
                                 from .model_probe import ROLE_CLI_FLAGS
 
                                 context["modelOverrideCatalog"] = {
                                     role: sorted(registered_models(self, role))
                                     for role in getattr(self, "_headless_runner_roles", ())
                                     if ROLE_CLI_FLAGS.get(role)
+                                }
+                                context["modelEffortCatalog"] = {
+                                    role: {model: sorted(efforts) for model, efforts in registered_model_efforts(self, role).items()}
+                                    for role in context["modelOverrideCatalog"]
                                 }
                                 if self._zcode_registered():
                                     context["zcodeCliEnrolled"] = True

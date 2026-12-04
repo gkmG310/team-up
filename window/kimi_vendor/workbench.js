@@ -327,12 +327,15 @@
   let seenLiveTerminalSig = "";
   let liveQuotasOverride = null;
   let liveQuotaPoolsData = null;
+  let quotaReadRevision = 0;
+  let quotaManualRefreshActive = false;
   let liveProvidersByRole = null;
   let pendingProviderSwitches = [];
   let pendingExternalDrafts = [];
   let pendingProject = "";
   let pendingRequestSeq = 0;
   let modelsCatalog = null;
+  let modelCatalogRevision = 0;
   let ccSwitchAvailable = false;
   let quotaSourceLabel = "";
   const serverTaskStates = new Map();
@@ -2418,18 +2421,41 @@
     }
   }
 
-  async function applyRoleDefaultModel(roleId, modelId) {
+  const effortLabels = {
+    disabled: "关闭", minimal: "极低", low: "低", medium: "中", high: "高",
+    xhigh: "很高", max: "最高", ultra: "Ultra", thinking: "开启思考",
+    no_thinking: "关闭思考", on: "开启思考", off: "关闭思考",
+  };
+
+  function effortLabel(effort) {
+    return Object.hasOwn(effortLabels, effort) ? effortLabels[effort] : effort;
+  }
+
+  function availableEfforts(model) {
+    return Array.isArray(model?.supportedEfforts)
+      ? [...new Set(model.supportedEfforts.filter((v) => typeof v === "string" && v.trim()))]
+      : [];
+  }
+
+  function modelEffortText(role, model) {
+    if (model?.alwaysThinking === true) return "始终思考";
+    const effort = role?.selectedEffort || (role?.workbenchOverride ? "" : role?.defaultEffort) || model?.defaultEffort;
+    return effort ? effortLabel(effort) : "";
+  }
+
+  async function applyRoleDefaultModel(roleId, modelId, effort = null) {
     if (applyingDefaultModel) return;
     applyingDefaultModel = true;
     try {
       const res = await apiJson("/api/models/default", {
         method: "POST",
-        body: { role: roleId, modelId: modelId || "" },
+        body: { role: roleId, model: modelId || null, effort },
       });
       if (!res.ok) {
         showToast(`模型切换失败（${res.data?.code || "请求未受理"}）`, "warn");
         return;
       }
+      modelCatalogRevision += 1;
       if (res.data?.roles && typeof res.data.roles === "object") {
         modelsCatalog = res.data.roles;
       } else {
@@ -2437,10 +2463,12 @@
       }
       updateComposerModelUi();
       renderComposerModelPopover();
+      if (activeView === "quota") renderQuotaDashboard();
       if (activeDrawer === "blueprint") renderBlueprintDrawer();
       if (opsDrawer && !opsDrawer.hidden) void loadOpsStatus();
       const label = modelId ? shortModelLabel(roleId) : "端默认";
-      showToast(`已保存 ${humanRoleName(roleId)} 的后续任务偏好：${label}`, "ok");
+      const suffix = effort ? ` · ${effortLabel(effort)}` : "";
+      showToast(`已保存 ${humanRoleName(roleId)} 的后续任务偏好：${label}${suffix}`, "ok");
     } finally {
       applyingDefaultModel = false;
     }
@@ -2452,67 +2480,93 @@
     const avail = Array.isArray(roleEntry.availableModels) ? roleEntry.availableModels : [];
     const curId = roleEntry.selectedModel || roleEntry.defaultModel || "";
     const defId = roleEntry.defaultModel || "";
+    const current = avail.find((m) => m?.id === curId);
     const canExecOverride = Boolean(roleEntry.supportsCliOverride && !roleEntry.stale);
-    const signature = JSON.stringify([roleId, avail, curId, defId, canExecOverride, Boolean(roleEntry.workbenchOverride)]);
+    const canSelectEffort = canExecOverride && !current?.effortLocked && availableEfforts(current).length > 0;
+    const signature = JSON.stringify([roleId, avail, curId, defId, canExecOverride,
+      Boolean(roleEntry.workbenchOverride), Boolean(roleEntry.workbenchEffortOverride),
+      roleEntry.selectedEffort, roleEntry.defaultEffort]);
     if (composerModelFlyoutEl.dataset.signature === signature) return;
     composerModelFlyoutEl.dataset.signature = signature;
 
     const head = node("div", "", "composer-model-flyout-head");
     head.append(
       node("strong", `${humanRoleName(roleId)} 模型`),
-      node("span", canExecOverride ? "适用于后续支持覆盖的无头任务"
-        : (roleId === "kimiwork" ? "模型由 Kimi Work 桌面端管理" : "当前模型由本机配置决定")),
+      node("span", canExecOverride ? "适用于后续无头任务"
+        : (roleId === "kimiwork" ? "由 Kimi Work 桌面端管理" : roleId === "antigravity" ? "由 Antigravity 桌面端决定" : "由本机配置决定")),
     );
 
-    const items = [head];
-    if (!canExecOverride) {
-      if (curId) items.push(node("div", curId, "composer-model-opt"));
-      if (roleId === "zcode") {
-        const connect = node("button", "管理 Z-Code 连接", "composer-model-opt");
-        connect.type = "button";
-        connect.addEventListener("click", () => {
-          setComposerModelPopoverOpen(false);
-          setDrawer("ops");
-        });
-        items.push(connect);
-      }
-      composerModelFlyoutEl.replaceChildren(...items);
-      return;
+    const list = node("div", "", "composer-model-options");
+    if (canExecOverride && avail.length) {
+      const followSelected = !roleEntry.workbenchOverride;
+      const defBtn = node("button", "", "composer-model-opt" + (followSelected ? " is-selected" : ""));
+      defBtn.type = "button";
+      defBtn.setAttribute("aria-pressed", String(followSelected));
+      defBtn.append(
+        node("span", defId ? `跟随端默认 (${defId})` : "跟随端默认"),
+        followSelected ? svgIcon("icon-check") : node("span", ""),
+      );
+      defBtn.addEventListener("click", () => void applyRoleDefaultModel(roleId, null));
+      list.append(defBtn);
     }
-    if (!avail.length) {
-      items.push(node("div", "当前未探出可用模型清单", "composer-model-opt-sub"));
-      composerModelFlyoutEl.replaceChildren(...items);
-      return;
-    }
-
-    const followSelected = !roleEntry.workbenchOverride;
-    const defBtn = node("button", "", "composer-model-opt" + (followSelected ? " is-selected" : ""));
-    defBtn.type = "button";
-    defBtn.append(
-      node("span", defId ? `跟随端默认 (${defId})` : "跟随端默认"),
-      followSelected ? svgIcon("icon-check") : node("span", ""),
-    );
-    defBtn.addEventListener("click", () => void applyRoleDefaultModel(roleId, ""));
-    items.push(defBtn);
 
     for (const m of avail) {
       const mid = String(m?.id || "").trim();
       if (!mid) continue;
-      const selected = Boolean(roleEntry.workbenchOverride && curId === mid);
+      const selected = curId === mid;
       const disp = (m.displayName && m.displayName !== "未识别档位" && m.displayName !== mid)
         ? `${m.displayName} · ${mid}`
         : mid;
-      const optBtn = node("button", "", "composer-model-opt" + (selected ? " is-selected" : ""));
-      optBtn.type = "button";
-      const txtSpan = node("span", disp);
-      const rightTag = selected
-        ? svgIcon("icon-check")
-        : node("span", defId === mid ? "端默认" : "", "composer-model-opt-sub");
-      optBtn.append(txtSpan, rightTag);
-      optBtn.addEventListener("click", () => void applyRoleDefaultModel(roleId, mid));
-      items.push(optBtn);
+      const option = node(canExecOverride ? "button" : "div", "",
+        "composer-model-opt" + (selected ? " is-selected" : ""));
+      if (canExecOverride) {
+        option.type = "button";
+        option.setAttribute("aria-pressed", String(Boolean(roleEntry.workbenchOverride && selected)));
+        option.addEventListener("click", () => {
+          if (selected && roleEntry.workbenchOverride) return;
+          void applyRoleDefaultModel(roleId, mid);
+        });
+      }
+      const rightTag = selected ? svgIcon("icon-check") : node("span", defId === mid ? "端默认" : "", "composer-model-opt-sub");
+      option.append(node("span", disp), rightTag);
+      list.append(option);
     }
-    composerModelFlyoutEl.replaceChildren(...items);
+    if (!avail.length) list.append(node("p", curId || (roleId === "kimiwork" ? "桌面端协作托管" : "暂无可用模型记录"), "composer-model-empty"));
+    if (roleId === "zcode") {
+      const connect = node("button", "管理 Z-Code 连接", "composer-model-opt");
+      connect.type = "button";
+      connect.addEventListener("click", () => {
+        setComposerModelPopoverOpen(false);
+        setDrawer("ops");
+      });
+      list.append(connect);
+    }
+
+    const footer = node("div", "", "composer-model-effort");
+    const effortTitle = node("div", "", "composer-model-effort-title");
+    const effortText = modelEffortText(roleEntry, current);
+    effortTitle.append(node("span", "推理等级（Effort）"), node("strong", effortText
+      || (canSelectEffort ? "端默认" : "由本机配置决定")));
+    footer.append(effortTitle);
+    if (canSelectEffort) {
+      const options = node("div", "", "composer-model-effort-options");
+      options.setAttribute("role", "group");
+      options.setAttribute("aria-label", "推理等级");
+      const override = roleEntry.workbenchEffortOverride ? roleEntry.selectedEffort : null;
+      for (const value of [null, ...availableEfforts(current)]) {
+        const chosen = override === value;
+        const button = node("button", value ? effortLabel(value) : "默认", "composer-model-effort-button");
+        button.type = "button";
+        button.classList.toggle("is-active", chosen);
+        button.setAttribute("aria-pressed", String(chosen));
+        button.addEventListener("click", () => {
+          if (!chosen) void applyRoleDefaultModel(roleId, curId, value);
+        });
+        options.append(button);
+      }
+      footer.append(options);
+    }
+    composerModelFlyoutEl.replaceChildren(head, list, footer);
   }
 
   function renderComposerModelPopover() {
@@ -2619,10 +2673,13 @@
   window.addEventListener("resize", fitComposerModelPopover);
 
   async function loadModelsCatalog() {
+    const revision = ++modelCatalogRevision;
     const res = await apiJson("/api/models");
+    if (revision !== modelCatalogRevision) return;
     if (res.ok && res.data?.roles && typeof res.data.roles === "object") {
       modelsCatalog = res.data.roles;
       updateComposerModelUi();
+      if (activeView === "quota") renderQuotaDashboard();
       if (activeDrawer === "blueprint") renderBlueprintDrawer();
     }
   }
@@ -2723,6 +2780,7 @@
         task.draft.revision = task.draft.expectedRevision = nextBp.revision;
         task.draft.blueprintDigest = nextBp.blueprintDigest;
         task.draft.modelOverrides = { ...(nextBp.modelOverrides || {}) };
+        task.draft.effortOverrides = { ...(nextBp.effortOverrides || {}) };
         task.draft.workflow = {
           complexityTier: nextBp.complexityTier,
           strategyId: nextBp.strategyId,
@@ -2909,8 +2967,38 @@
           if (!ok && activeDrawer === "blueprint") renderBlueprintDrawer();
         });
         ctrlRow.append(sel);
+        const modelId = curOverride || roleCat.selectedModel || roleCat.defaultModel;
+        const model = avail.find((item) => item?.id === modelId);
+        const allowed = availableEfforts(model);
+        if (!model?.effortLocked && allowed.length) {
+          const effortSelect = node("select", "", "quota-select");
+          effortSelect.setAttribute("aria-label", `${humanRoleName(roleId)} 推理等级`);
+          const defaultOption = node("option", "跟随默认推理等级");
+          defaultOption.value = "";
+          effortSelect.append(defaultOption);
+          for (const value of allowed) {
+            const option = node("option", effortLabel(value));
+            option.value = value;
+            effortSelect.append(option);
+          }
+          effortSelect.value = bp.effortOverrides?.[roleId] || "";
+          effortSelect.addEventListener("change", async () => {
+            const value = effortSelect.value || null;
+            const mutations = { effortOverrides: { [roleId]: value } };
+            if (value && !curOverride) mutations.modelOverrides = { [roleId]: modelId };
+            const ok = await reviseBlueprint(task, { mutations });
+            if (!ok && activeDrawer === "blueprint") renderBlueprintDrawer();
+          });
+          ctrlRow.append(effortSelect);
+        } else if (model?.effortLocked) {
+          const lockedLabel = modelEffortText({}, model);
+          if (lockedLabel) ctrlRow.append(node("span", lockedLabel, "conc-pill"));
+        }
       } else {
         ctrlRow.append(node("span", `模型：${modelTierText(roleId, curOverride)}`, "conc-pill"));
+        if (bp.effortOverrides?.[roleId]) {
+          ctrlRow.append(node("span", effortLabel(bp.effortOverrides[roleId]), "conc-pill"));
+        }
       }
       if (task.kind === "draft" && task.pendingStrict && bp.exclusivePaths?.[roleId]?.length
           && Object.keys(bp.exclusivePaths).length > 1) {
@@ -3067,13 +3155,20 @@
     const first = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean) || "dsh";
     openDiffForRole(first);
   });
-  quotaRefreshBtn?.addEventListener("click", () => {
-    if (quotaRefreshIcon) {
-      quotaRefreshIcon.classList.remove("is-spinning");
-      void quotaRefreshIcon.offsetWidth;
-      quotaRefreshIcon.classList.add("is-spinning");
+  quotaRefreshBtn?.addEventListener("click", async () => {
+    if (quotaManualRefreshActive) return;
+    quotaManualRefreshActive = true;
+    quotaRefreshBtn.disabled = true;
+    quotaRefreshBtn.setAttribute("aria-busy", "true");
+    quotaRefreshIcon?.classList.add("is-spinning");
+    try {
+      await refreshQuotasApi(true);
+    } finally {
+      quotaManualRefreshActive = false;
+      quotaRefreshBtn.disabled = false;
+      quotaRefreshBtn.removeAttribute("aria-busy");
+      quotaRefreshIcon?.classList.remove("is-spinning");
     }
-    void refreshQuotasApi(true);
   });
 
   if (leadSelect) {
@@ -3487,23 +3582,25 @@
   }
 
   async function refreshQuotasApi(forcePoolRefresh = false) {
+    if (!forcePoolRefresh && quotaManualRefreshActive) return;
+    const revision = ++quotaReadRevision;
     const poolReq = forcePoolRefresh
-      ? apiJson("/api/quota-pools/refresh", { method: "POST", body: {} }).then((r) => (
-        r.ok && r.data && normalizeQuotaPoolsArray(r.data.pools).length ? r : apiJson("/api/quota-pools")
-      ))
+      ? apiJson("/api/quota-pools/refresh", { method: "POST", body: {}, timeoutMs: 20000 })
       : apiJson("/api/quota-pools");
     const [qpRes, qRes, pRes] = await Promise.all([
       poolReq,
       apiJson("/api/quotas"),
       apiJson("/api/providers"),
     ]);
+    if (revision !== quotaReadRevision) return;
     let changed = false;
-    const poolItems = normalizeQuotaPoolsArray(qpRes.data?.pools);
-    if (qpRes.ok && qpRes.data && poolItems.length > 0) {
+    const hasPools = qpRes.ok && normalizeQuotaPoolsArray(qpRes.data?.pools).length > 0;
+    if (hasPools) {
       liveQuotaPoolsData = qpRes.data;
       changed = true;
-    } else if (forcePoolRefresh) {
-      showToast("已刷新本地额度视图", "ok");
+    } else if (forcePoolRefresh && liveQuotaPoolsData) {
+      liveQuotaPoolsData = { ...liveQuotaPoolsData, cache: { ...liveQuotaPoolsData.cache, stale: true } };
+      changed = true;
     }
     if (qRes.ok && qRes.data) {
       const raw = qRes.data.quotas || qRes.data.projected || qRes.data;
@@ -3522,8 +3619,9 @@
       pendingProviderSwitches = Array.isArray(pRes.data.pendingSwitches) ? pRes.data.pendingSwitches : [];
       if (typeof pRes.data.dbAvailable === "boolean") ccSwitchAvailable = pRes.data.dbAvailable;
     }
-    if (forcePoolRefresh && qpRes.ok && qpRes.data && poolItems.length > 0) {
-      showToast("已刷新官方订阅与本地额度池", "ok");
+    if (forcePoolRefresh) {
+      if (hasPools && !qpRes.data.cache?.stale) showToast("额度数据已更新", "ok");
+      else showToast(liveQuotaPoolsData ? "额度刷新未确认，显示上次数据" : "暂时无法刷新额度", "warn");
     }
     if (changed) {
       updateComposerModelUi();
@@ -3545,206 +3643,280 @@
     return switchableRoles.has(String(roleId || "").trim().toLowerCase());
   }
 
+  const openQuotaProviders = new Set();
+
+  function minPoolPct(pool) {
+    const subs = validPoolSubPools(pool);
+    return pool?.ok !== false && pool?.supported !== false && !pool?.stale && subs.length
+      ? Math.min(...subs.map((item) => item.pct))
+      : null;
+  }
+
+  function quotaTrack(pct) {
+    const track = node("div", "", "quota-bar-track");
+    const fill = node("div", "", "quota-bar-fill " + (pct < 20 ? "is-low" : pct < 30 ? "is-warn" : "is-ok"));
+    fill.style.width = `${pct}%`;
+    track.append(fill);
+    return track;
+  }
+
+  function quotaSwitchButton(roleId, provider, label) {
+    const button = node("button", label, "button button-secondary quota-switch-btn");
+    button.type = "button";
+    button.addEventListener("click", async () => {
+      if (button.disabled || provider.switchSupported !== true || provider.isCurrent) return;
+      button.disabled = true;
+      const res = await apiJson("/api/providers/switch", {
+        method: "POST",
+        body: { role: roleId, providerId: provider.id, requestedBy: "workbench" },
+      });
+      button.disabled = false;
+      if (res.ok && res.data?.status === "pending_approval") {
+        showToast(`已提交 ${humanRoleName(roleId)} 账号切换，待系统确认窗批准`, "ok");
+        void refreshQuotasApi();
+      } else {
+        showToast("切换账号请求待确认或未受理", "warn");
+      }
+    });
+    return button;
+  }
+
   function renderQuotaPoolView(poolsData) {
     const poolsList = normalizeQuotaPoolsArray(poolsData.pools);
+    const poolsById = new Map(poolsList.map((pool) => [pool.id, pool]));
     const bindings = poolsData.bindings && typeof poolsData.bindings === "object" ? poolsData.bindings : {};
-    const roleOptionsMap = poolsData.roleOptions && typeof poolsData.roleOptions === "object" ? poolsData.roleOptions : {};
-
-    const roleUsage = poolsData.localUsage && typeof poolsData.localUsage === "object"
-      ? Object.values(poolsData.localUsage) : poolsList;
-    let totalTodayUsd = 0;
-    const cacheRatios = [];
-    const remainRatios = [];
-    for (const usage of roleUsage) {
-      if (Number.isFinite(Number(usage?.todayCostUsd))) totalTodayUsd += Number(usage.todayCostUsd);
-      const ch = validQuotaRatio(usage?.cacheHitRatio);
-      if (ch !== null) cacheRatios.push(ch);
-    }
+    const localUsage = poolsData.localUsage && typeof poolsData.localUsage === "object" ? poolsData.localUsage : null;
+    const viewRoles = ["codex", "dsh", "opencode", "kimicode", "antigravity", "zcode", "kimiwork"]
+      .map((role) => [role, humanRoleName(role)]);
+    const boundPools = new Set(viewRoles.map(([role]) => bindings[role]).filter((id) => poolsById.has(id)));
+    const pricedUsage = localUsage ? viewRoles.map(([role]) => localUsage[role]) : poolsList;
+    const price = (value) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null);
+    const costText = (value) => price(value) === null ? "—" : `$${value.toFixed(2)}`;
+    const costs = pricedUsage.map((usage) => price(usage?.todayCostUsd)).filter((value) => value !== null);
+    const totalTodayUsd = costs.length ? costs.reduce((sum, n) => sum + n, 0) : null;
+    const freshPct = (pool) => poolsData.cache?.stale ? null : minPoolPct(pool);
+    const remainPcts = [...boundPools].map((id) => freshPct(poolsById.get(id))).filter((pct) => pct !== null);
+    const avgRemain = remainPcts.length ? Math.round(remainPcts.reduce((sum, n) => sum + n, 0) / remainPcts.length) : null;
+    const pctText = (pct) => pct === null ? "—" : `${pct}%`;
+    const providerGroups = new Map();
     for (const pool of poolsList) {
-      const subs = validPoolSubPools(pool);
-      if (!pool?.stale && pool?.supported !== false && pool?.status !== "unsupported" && pool?.ok !== false && subs.length) {
-        remainRatios.push(Math.min(...subs.map((s) => s.pct)) / 100);
-      }
+      const key = pool.provider || pool.id;
+      if (!providerGroups.has(key)) providerGroups.set(key, []);
+      providerGroups.get(key).push(pool);
     }
-    const avgCache = cacheRatios.length ? cacheRatios.reduce((a, b) => a + b, 0) / cacheRatios.length : null;
-    const avgRemain = remainRatios.length ? remainRatios.reduce((a, b) => a + b, 0) / remainRatios.length : null;
-
     if (quotaSyncNote) {
-      const stampSource = poolsData.syncedAt || poolsData.updatedAt;
-      const stamp = stampSource ? ` · ${formatShortTime(stampSource) || "刚刚"}` : "";
-      quotaSyncNote.textContent = `只读额度池${stamp} · 今日 $${totalTodayUsd.toFixed(2)}`;
+      const stamp = formatShortTime(poolsData.syncedAt || poolsData.updatedAt || "");
+      quotaSyncNote.textContent = poolsData.cache?.stale ? "使用上次额度快照"
+        : stamp ? `更新于 ${stamp}` : "本地额度";
     }
     if (sidebarQuotaPill) {
-      if (avgRemain !== null) {
-        sidebarQuotaPill.textContent = Math.round(avgRemain * 100) + "%";
-        sidebarQuotaPill.classList.toggle("is-low", remainRatios.some((r) => r < 0.25));
-        sidebarQuotaPill.hidden = false;
-      } else {
-        sidebarQuotaPill.textContent = `${poolsList.length} 池`;
-        sidebarQuotaPill.classList.remove("is-low");
-        sidebarQuotaPill.hidden = false;
-      }
+      sidebarQuotaPill.textContent = avgRemain === null ? `${poolsList.length} 池` : pctText(avgRemain);
+      sidebarQuotaPill.classList.toggle("is-low", remainPcts.some((p) => p < 25));
+      sidebarQuotaPill.hidden = false;
+    }
+
+    if (quotaSummaryGrid) {
+      const cards = [
+        ["可查池平均剩余", pctText(avgRemain), avgRemain !== null && avgRemain < 20 ? "is-low" : ""],
+        ["活跃绑定端", `${viewRoles.filter(([role]) => boundPools.has(bindings[role])).length} / ${viewRoles.length}`, ""],
+        ["供应商池 / 账号", `${providerGroups.size} / ${poolsList.length}`, ""],
+        ["今日本地花费", costText(totalTodayUsd), ""],
+      ];
+      quotaSummaryGrid.replaceChildren(...cards.map(([label, value, tone]) => {
+        const card = node("div", "", "quota-kpi-card");
+        card.append(node("span", label, "quota-kpi-label"), node("strong", value, "quota-kpi-value " + tone));
+        return card;
+      }));
     }
 
     if (quotaBindingsCard && quotaBindingsList) {
-      const bindingRows = [];
-      for (const [roleId, roleName] of activeDisplayRoles([bindings])) {
-        const boundPoolId = bindings[roleId] || "";
-        const boundPool = poolsList.find((p) => p.id === boundPoolId)
-          || poolsList.find((p) => Array.isArray(p.sharedByRoles) && p.sharedByRoles.includes(roleId))
-          || poolsList.find((p) => Array.isArray(p.roles) && p.roles.includes(roleId));
-        const options = Array.isArray(roleOptionsMap[roleId]) ? roleOptionsMap[roleId]
-          : poolsList.filter((p) => (
-            p.role === roleId
-            || (Array.isArray(p.sharedByRoles) && p.sharedByRoles.includes(roleId))
-            || (Array.isArray(p.roles) && p.roles.includes(roleId))
-            || p.id === boundPoolId
-          ));
-        if (!boundPool && !options.length) continue;
-
-        const row = node("div", "", "quota-binding-row");
-        row.append(node("strong", roleName));
-        const provList = Array.isArray(liveProvidersByRole?.[roleId]) ? liveProvidersByRole[roleId] : [];
-        const switchableProvs = provList.filter((pv) => isProviderSwitchSupported(pv, roleId));
-        if (switchableProvs.length > 1) {
-          const sel = node("select", "", "quota-select quota-provider-select");
-          sel.setAttribute("aria-label", `${roleName} 当前账号切换`);
-          const defaultPv = switchableProvs.find((pv) => pv.isCurrent) || switchableProvs[0];
-          for (const pv of switchableProvs) {
-            const opt = node("option", pv.name + (pv.isCurrent ? "（当前）" : ""));
-            opt.value = pv.id;
-            if (pv.id === defaultPv.id) opt.selected = true;
-            sel.append(opt);
-          }
-          sel.addEventListener("change", async () => {
-            const res = await apiJson("/api/providers/switch", {
-              method: "POST",
-              body: { role: roleId, providerId: sel.value, requestedBy: "workbench" },
-            });
-            if (res.ok && res.data?.status === "pending_approval") {
-              showToast(`已提交 ${roleName} 账号切换，待系统确认窗批准生效`, "ok");
-              void refreshQuotasApi();
-            } else {
-              showToast("切换账号请求待确认或未受理", "warn");
-            }
-          });
-          row.append(sel);
-        } else {
-          const sel = node("select", "", "quota-select");
-          sel.setAttribute("aria-label", `${roleName} 当前关联额度池`);
-          const optsToRender = options.length ? options : (boundPool ? [boundPool] : []);
-          for (const optPool of optsToRender) {
-            const label = optPool.label || `${optPool.title || optPool.id}${optPool.account ? " · " + optPool.account : ""}`;
-            const opt = node("option", label);
-            opt.value = optPool.id;
-            if (optPool.id === (boundPool?.id || boundPoolId)) opt.selected = true;
-            sel.append(opt);
-          }
-          if (optsToRender.length <= 1) sel.disabled = true;
-          row.append(sel);
-        }
-
-        const subs = boundPool ? validPoolSubPools(boundPool) : [];
-        const isUnsupported = boundPool && (boundPool.supported === false || boundPool.ok === false || !subs.length);
-        const briefText = !boundPool ? "未关联"
-          : isUnsupported ? (boundPool.statusText || "暂不支持查余额")
-          : subs.map((s) => `${s.name} ${s.pct}%`).join(" · ");
-        row.append(node("span", briefText, "conc-pill" + (!isUnsupported && boundPool ? " is-ok" : "")));
-        bindingRows.push(row);
+      const heading = node("div", "", "quota-binding-row quota-binding-heading");
+      heading.setAttribute("role", "row");
+      for (const text of ["端", "当前绑定账号 / 池", "模型与 Effort", "实时剩余", "今日耗费"]) {
+        const cell = node("span", text);
+        cell.setAttribute("role", "columnheader");
+        heading.append(cell);
       }
-      quotaBindingsCard.hidden = bindingRows.length === 0;
-      quotaBindingsList.replaceChildren(...bindingRows);
+      const bindingRows = viewRoles.map(([role, name]) => {
+        const pool = poolsById.get(bindings[role]);
+        const row = node("div", "", "quota-binding-row");
+        row.setAttribute("role", "row");
+        row.dataset.role = role;
+        const host = node("div", "", "quota-binding-host");
+        host.append(agentAvatar(role, "is-sm"), node("strong", name));
+        const account = node("div", "", "quota-binding-account");
+        account.append(node("strong", pool ? (pool.title || pool.provider || "额度池") : "未绑定"));
+        if (pool?.account) account.append(node("span", pool.account));
+        const roleModel = modelsCatalog?.[role] || {};
+        const modelId = roleModel.selectedModel || roleModel.defaultModel;
+        const model = roleModel.availableModels?.find((item) => item?.id === modelId);
+        const label = modelId ? shortModelLabel(role) : role === "kimiwork" ? "桌面端协作托管" : "查看模型";
+        const modelCell = node("div", "", "quota-binding-model");
+        const canOpen = role !== "zcode" || Boolean(pool || modelsCatalog?.zcode);
+        const modelButton = node(canOpen ? "button" : "span", "", "quota-model-button");
+        modelButton.append(node("span", canOpen ? label : "未接入"));
+        const effort = modelEffortText(roleModel, model);
+        if (effort) modelButton.append(node("span", effort, "quota-effort-badge"));
+        if (canOpen) {
+          modelButton.type = "button";
+          modelButton.setAttribute("aria-label", `查看 ${name} 模型与推理等级`);
+          modelButton.addEventListener("click", (event) => {
+            event.stopPropagation();
+            activeModelHoverRole = role;
+            setActiveView("task");
+            setComposerModelPopoverOpen(true);
+            composerModelBtn?.focus({ preventScroll: true });
+          });
+        }
+        modelCell.append(modelButton);
+        const pct = freshPct(pool);
+        const balance = node("div", "", "quota-binding-balance");
+        if (pct === null) {
+          balance.append(node("span", pool?.statusText || "—", "quota-empty-note"));
+        } else {
+          balance.append(quotaTrack(pct), node("span", pctText(pct), "quota-value"));
+        }
+        const cost = node("div", costText(localUsage?.[role]?.todayCostUsd), "quota-binding-cost");
+        for (const cell of [host, account, modelCell, balance, cost]) cell.setAttribute("role", "cell");
+        row.append(host, account, modelCell, balance, cost);
+        return row;
+      });
+      quotaBindingsCard.hidden = false;
+      quotaBindingsList.replaceChildren(heading, ...bindingRows);
     }
 
-    if (!quotaSummaryGrid || !quotaCardsGrid) return;
-    const activeCount = poolsList.filter((p) => p && p.supported !== false && p.ok !== false).length;
-    const kpis = [
-      {
-        label: "平均剩余额度",
-        value: avgRemain !== null ? Math.round(avgRemain * 100) + "%" : "—",
-        tone: avgRemain !== null && avgRemain < 0.2 ? "is-low" : avgRemain !== null && avgRemain < 0.45 ? "is-warn" : "",
-      },
-      { label: "可查额度池", value: `${activeCount} / ${poolsList.length}`, tone: "" },
-      { label: "今日累计花费", value: `$${totalTodayUsd.toFixed(2)}`, tone: "" },
-      { label: "平均缓存命中", value: avgCache !== null ? Math.round(avgCache * 100) + "%" : "—", tone: "" },
-    ];
-    quotaSummaryGrid.replaceChildren(...kpis.map((kpi) => {
-      const card = node("div", "", "quota-kpi-card");
-      card.append(node("span", kpi.label, "quota-kpi-label"), node("strong", kpi.value, "quota-kpi-value " + kpi.tone));
-      return card;
-    }));
-
-    quotaCardsGrid.replaceChildren(...poolsList.map((pool) => {
-      const subs = validPoolSubPools(pool);
-      const st = String(pool.status || "").toLowerCase();
-      const unsupported = pool.supported === false || st === "unsupported" || (st && st !== "ok") || !subs.length;
-      const boundRoles = Object.entries(bindings)
-        .filter(([, pid]) => pid === pool.id)
-        .map(([rid]) => humanRoleName(rid));
-      const sharedRolesList = Array.isArray(pool.sharedByRoles) ? pool.sharedByRoles : (Array.isArray(pool.roles) ? pool.roles : []);
-      if (!boundRoles.length && sharedRolesList.length) {
-        for (const rid of sharedRolesList) boundRoles.push(humanRoleName(rid));
-      }
-      const uniqueUsers = [...new Set(boundRoles)];
+    if (!quotaCardsGrid) return;
+    const renderPool = (pool, boundRoles) => {
       const card = node("article", "", "quota-agent-card");
-
+      const subs = validPoolSubPools(pool);
       const head = node("div", "", "quota-agent-head");
       const meta = node("div", "", "quota-agent-meta");
-      meta.append(
-        node("strong", String(pool.title || pool.provider || pool.id || "额度池")),
-        node("span", `${pool.account || pool.accountLabel || ""}${uniqueUsers.length ? " · 当前在用" : ""}`),
-      );
-      const statusFallback = {
-        auth_expired: "登录失效 · 需重登",
-        no_samples: "暂无消费样本",
-        rate_limited: "查询限流",
-        network_error: "网络暂不可达",
-        ssrf_blocked: "地址受限",
-        unsupported: "官方未开放查询",
-      };
-      const statusLabel = unsupported
-        ? (pool.statusText || statusFallback[st] || "暂不支持查余额")
-        : (pool.statusText || "正常");
-      const badgeTone = st === "auth_expired" || st === "ssrf_blocked"
-        ? " is-danger"
-        : unsupported
-          ? (st === "rate_limited" || st === "network_error" ? " is-warn" : "")
-          : (subs.some((s) => s.pct < 25) ? " is-warn" : " is-ok");
-      head.append(meta, node("span", statusLabel, "conc-pill" + badgeTone));
+      const accountName = pool.account || (pool.provider === "kimiwork" ? "桌面端协作托管" : "账号");
+      meta.append(node("strong", accountName), node("span", boundRoles.length
+        ? `正用于：${boundRoles.map((role) => humanRoleName(role)).join(" · ")}`
+        : "备用账号"));
+      const st = pool.status || "";
+      const status = pool.statusText || (subs.length ? "正常" : "暂无额度");
+      const tone = pool.stale ? "" : st === "auth_expired" || st === "ssrf_blocked" ? " is-danger"
+        : pool.ok === true ? " is-ok" : st === "refresh_pending" || st === "rate_limited" || st === "network_error" ? " is-warn" : "";
+      head.append(meta, node("span", status, "conc-pill" + tone));
       card.append(head);
-      if (pool.refreshStatusText) card.append(node("p", String(pool.refreshStatusText), "chat-msg-meta"));
+      if (pool.refreshStatusText) card.append(node("p", pool.refreshStatusText, "chat-msg-meta"));
 
-      if (!unsupported && subs.length) {
-        const bars = node("div", "", "quota-bars");
+      if (subs.length) {
+        const bars = node("div", "", "quota-bars quota-account-bars");
         for (const sp of subs) {
           const row = node("div", "", "quota-bar-row");
-          const right = sp.reset ? `${sp.pct}% · ${sp.reset}` : `${sp.pct}%`;
-          row.append(node("span", sp.name), node("span", right, "quota-value"));
-          const track = node("div", "", "quota-bar-track");
-          const fill = node("div", "", "quota-bar-fill " + (sp.pct < 20 ? "is-low" : sp.pct < 30 ? "is-warn" : "is-ok"));
-          fill.style.width = `${sp.pct}%`;
-          track.append(fill);
-          row.append(track);
+          row.append(node("span", sp.name), node("span", sp.reset ? `${sp.pct}% · ${sp.reset}` : pctText(sp.pct), "quota-value"));
+          row.append(quotaTrack(sp.pct));
           bars.append(row);
         }
         card.append(bars);
-      } else {
-        card.append(node("p", pool.errorNote || pool.unsupportedNote || "保留本地花费统计。", "chat-msg-meta"));
       }
 
-      const costParts = [];
-      if (Number.isFinite(Number(pool.todayCostUsd))) costParts.push(`今日花费 $${Number(pool.todayCostUsd).toFixed(2)}`);
-      const ch = validQuotaRatio(pool.cacheHitRatio);
-      if (ch !== null) costParts.push(`缓存命中 ${Math.round(ch * 100)}%`);
-      if (pool.metaText && !costParts.length) costParts.push(String(pool.metaText));
-      const foot = node("div", "", "quota-pool-foot");
-      foot.append(
-        node("span", costParts.join(" · ") || "本地只读统计"),
-        node("span", uniqueUsers.length ? `正用于：${uniqueUsers.join(" + ")}` : "备用账号"),
-      );
-      card.append(foot);
+      if (boundRoles.length > 1) {
+        const breakdown = node("div", "", "quota-shared-details");
+        for (const role of boundRoles) {
+          const item = node("div", "", "quota-shared-role");
+          const usage = localUsage?.[role];
+          const hit = validQuotaRatio(usage?.cacheHitRatio);
+          const identity = node("div", "", "quota-shared-model");
+          identity.append(node("strong", humanRoleName(role)));
+          const model = shortModelLabel(role);
+          if (model !== "默认") identity.append(node("span", model));
+          item.append(
+            identity,
+            node("span", costText(usage?.todayCostUsd)),
+            node("span", `缓存 ${hit === null ? "—" : pctText(Math.round(hit * 100))}`),
+          );
+          breakdown.append(item);
+        }
+        card.append(breakdown);
+      }
+
+      if (Array.isArray(pool.switchTargets)) {
+        const choices = node("div", "", "quota-account-actions");
+        const shownTargets = new Set();
+        for (const target of pool.switchTargets) {
+          const role = target?.role;
+          const available = liveProvidersByRole?.[role];
+          const pv = Array.isArray(available) && typeof target?.providerId === "string" && target.providerId
+            ? available.find((item) => item.id === target.providerId && item.switchSupported === true && !item.isCurrent)
+            : null;
+          if (!pv || bindings[role] === pool.id || !viewRoles.some(([rid]) => rid === role) || shownTargets.has(role)) continue;
+          shownTargets.add(role);
+          choices.append(quotaSwitchButton(role, pv, `设为 ${humanRoleName(role)} 当前账号`));
+        }
+        if (choices.children.length) card.append(choices);
+      }
       return card;
-    }));
+    };
+
+    const providerSections = [...providerGroups.entries()].sort((a, b) => (
+      Number(b[1].some((pool) => boundPools.has(pool.id))) - Number(a[1].some((pool) => boundPools.has(pool.id)))
+    )).map(([key, accounts]) => {
+      const section = node("section", "", "quota-provider-group");
+      const active = accounts.filter((pool) => boundPools.has(pool.id));
+      const backups = accounts.filter((pool) => !boundPools.has(pool.id));
+      const sharedSubscription = active.some((pool) => viewRoles.filter(([role]) => bindings[role] === pool.id).length > 1);
+      const groupTitle = key === "opencode_go"
+        ? (sharedSubscription ? "OpenCode Go · 共享订阅池" : "OpenCode Go · 订阅池")
+        : (accounts[0]?.title || "账号池");
+      const head = node("div", "", "quota-provider-heading");
+      head.append(node("h4", groupTitle), node("span", `${accounts.length} 个账号`, "quota-empty-note"));
+      section.append(head);
+      for (const pool of active) {
+        section.append(renderPool(pool, viewRoles.filter(([role]) => bindings[role] === pool.id).map(([role]) => role)));
+      }
+      if (backups.length) {
+        const best = backups.map(freshPct).filter((pct) => pct !== null);
+        const suffix = best.length ? ` · 最高可用 ${Math.max(...best)}%` : "";
+        const more = node("details", "", "quota-backups");
+        more.open = openQuotaProviders.has(key);
+        more.addEventListener("toggle", () => {
+          if (more.open) openQuotaProviders.add(key);
+          else openQuotaProviders.delete(key);
+        });
+        const label = active.length ? `其余 ${backups.length} 个备用账号` : `${backups.length} 个备用账号`;
+        more.append(node("summary", label + suffix), ...backups.map((pool) => renderPool(pool, [])));
+        section.append(more);
+      }
+      return section;
+    });
+
+    const switches = node("section", "", "quota-provider-group");
+    for (const [role, name] of viewRoles) {
+      const available = liveProvidersByRole?.[role];
+      const options = Array.isArray(available)
+        ? available.filter((pv) => pv.switchSupported === true && !pv.isCurrent) : [];
+      if (!options.length) continue;
+      const sel = node("select", "", "quota-select quota-provider-select");
+      sel.setAttribute("aria-label", `${name} 供应商配置`);
+      const placeholder = node("option", `选择 ${name} 配置`);
+      placeholder.value = "";
+      sel.append(placeholder);
+      for (const pv of options) {
+        const opt = node("option", pv.name);
+        opt.value = pv.id;
+        sel.append(opt);
+      }
+      const row = node("div", "", "quota-account-actions");
+      const action = node("div");
+      sel.addEventListener("change", () => {
+        const selection = options.find((pv) => pv.id === sel.value);
+        action.replaceChildren(...(selection ? [quotaSwitchButton(role, selection, "申请切换配置")] : []));
+      });
+      row.append(sel, action);
+      const pending = pendingProviderSwitches.find((item) => item.role === role);
+      if (pending) row.append(node("span", `待确认：${pending.providerName}`, "quota-switch-pending"));
+      switches.append(row);
+    }
+    if (switches.children.length) {
+      switches.prepend(node("h4", "供应商配置切换"));
+      providerSections.push(switches);
+    }
+    quotaCardsGrid.classList.add("is-grouped");
+    quotaCardsGrid.replaceChildren(node("h3", "供应商账号池", "quota-section-title"), ...providerSections);
   }
 
   function renderQuotaDashboard() {
@@ -3753,6 +3925,7 @@
       return;
     }
     if (quotaBindingsCard) quotaBindingsCard.hidden = true;
+    quotaCardsGrid?.classList.remove("is-grouped");
     const snapshot = window.SANYUAN_SAMPLE || {};
     const live = !isSnapshotStale();
     const quotaMap = liveQuotasOverride || (live ? (snapshot.stardust?.quota || {}) : {});
@@ -4457,7 +4630,7 @@
 
     const foot = node("div", "", "kanban-card-foot");
     const author = node("div", "", "kanban-card-agent");
-    const avatar = agentAvatar(roleId === "codex" && statusKey === "needs-verification" ? "lead" : roleId, "is-sm");
+    const avatar = agentAvatar(roleId, "is-sm");
     avatar.classList.add("kanban-avatar");
     avatar.dataset.state = statusKey;
     const dot = node("i", "", "kanban-avatar-dot");
@@ -5207,12 +5380,15 @@
     diffLoad.disabled = true;
     diffStatus.textContent = "正在读取改动…";
     try {
-      const readableQuery = new URLSearchParams({ task_ref: taskRef, role, mode: "readable" });
-      let response = await fetch("/api/diff?" + readableQuery, { cache: "no-store", signal: AbortSignal.timeout(8000) });
+      const readable = latestOpsCard?.capabilities?.readableDiff;
+      const canReadSource = readable?.wired === true && readable.source !== "unwired_medium_il_readonly";
+      const query = new URLSearchParams({ task_ref: taskRef, role });
+      if (canReadSource) query.set("mode", "readable");
+      let response = await fetch("/api/diff?" + query, { cache: "no-store", signal: AbortSignal.timeout(8000) });
       if (sequence !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
-      if (response.status === 400 || response.status === 404) {
-        const legacyQuery = new URLSearchParams({ task_ref: taskRef, role });
-        response = await fetch("/api/diff?" + legacyQuery, { cache: "no-store", signal: AbortSignal.timeout(8000) });
+      if (canReadSource && (response.status === 400 || response.status === 404)) {
+        query.delete("mode");
+        response = await fetch("/api/diff?" + query, { cache: "no-store", signal: AbortSignal.timeout(8000) });
         if (sequence !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
       }
       if (response.status === 404) { diffStatus.textContent = "暂无已保存改动。"; return; }
@@ -5547,7 +5723,7 @@
   let latestUpgradeStatus = null;
 
   async function loadOpsStatus() {
-    if (opsStatusMsg) opsStatusMsg.textContent = "正在读取六端只读自检状态…";
+    if (opsStatusMsg) opsStatusMsg.textContent = "正在读取七端只读自检状态…";
     if (opsRefreshBtn) opsRefreshBtn.disabled = true;
     const [res, rewireRes, upgRes] = await Promise.all([
       apiJson("/api/ops/status"),
@@ -5942,14 +6118,16 @@
     for (const field of ["baseCommit", "projectId", "blueprintId", "revision", "expectedRevision"]) {
       if (draftObj[field] !== undefined) snap[field] = draftObj[field];
     }
-    if (draftObj.modelOverrides && typeof draftObj.modelOverrides === "object" && !Array.isArray(draftObj.modelOverrides)) {
-      const mo = {};
-      for (const roleId of Object.keys(draftObj.modelOverrides).sort()) {
-        if (typeof draftObj.modelOverrides[roleId] === "string" && draftObj.modelOverrides[roleId].trim()) {
-          mo[roleId] = draftObj.modelOverrides[roleId].trim();
+    for (const field of ["modelOverrides", "effortOverrides"]) {
+      const source = draftObj[field];
+      if (!source || typeof source !== "object" || Array.isArray(source)) continue;
+      const cleaned = {};
+      for (const roleId of Object.keys(source).sort()) {
+        if (typeof source[roleId] === "string" && source[roleId].trim()) {
+          cleaned[roleId] = source[roleId].trim();
         }
       }
-      if (draftObj.blueprintId || Object.keys(mo).length) snap.modelOverrides = mo;
+      if (Object.keys(cleaned).length || (field === "modelOverrides" && draftObj.blueprintId)) snap[field] = cleaned;
     }
     if (draftObj.workflow && typeof draftObj.workflow === "object" && !Array.isArray(draftObj.workflow)) {
       snap.workflow = draftObj.workflow;
@@ -6549,6 +6727,7 @@
         expectedRevision: bp.revision,
         blueprintDigest: bp.blueprintDigest,
         modelOverrides: { ...(bp.modelOverrides || {}) },
+        effortOverrides: { ...(bp.effortOverrides || {}) },
         workflow: {
           complexityTier: bp.complexityTier || "L1",
           strategyId: bp.strategyId || "multi",
@@ -6838,8 +7017,8 @@
       }
       if (frozenDraft.blueprintId) {
         for (const field of ["projectId", "blueprintId", "revision", "expectedRevision", "blueprintDigest",
-                             "leadRole", "modelOverrides", "workflow"]) {
-          wireDraft[field] = frozenDraft[field];
+                             "leadRole", "modelOverrides", "effortOverrides", "workflow"]) {
+          if (frozenDraft[field] !== undefined) wireDraft[field] = frozenDraft[field];
         }
       }
       const response = await fetch("/api/drafts/propose", {

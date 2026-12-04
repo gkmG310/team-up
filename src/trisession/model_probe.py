@@ -21,6 +21,9 @@ from .ops_engine import ALL_HOSTS, EXTENDED_HOSTS, _redact_text
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,96}$")
 _OPENCODE_GO_URL = re.compile(r"https://opencode\.ai/(?:zen/go(?:/v1)?|inference/go/openai/v1)/?", re.I)
 UNKNOWN_DISPLAY_NAME = "未识别档位"
+REASONING_EFFORTS = frozenset({"disabled", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "on", "off"})
+_CODEX_EFFORTS = REASONING_EFFORTS - {"disabled", "on", "off"}
+ROLE_EFFORT_OVERRIDES = frozenset({"codex", "dsh", "opencode"})
 
 TRUSTED_MODEL_DISPLAY_NAMES: dict[str, str] = {
     "gpt-5.3-codex": "标准精编版",
@@ -54,7 +57,7 @@ TRUSTED_MODEL_DISPLAY_NAMES: dict[str, str] = {
 ROLE_CLI_FLAGS: dict[str, str | None] = {
     "codex": "-m",
     "kimicode": "--model",
-    "dsh": "--model",
+    "dsh": "--patch",
     "opencode": "-m",
     "antigravity": None,
     "kimiwork": None,
@@ -126,6 +129,29 @@ def _dedup_models(candidates: Iterable[str]) -> list[dict[str, str]]:
         seen.add(mid)
         entries.append({"id": mid, "displayName": display_name_for_model(mid)})
     return entries
+
+
+def _model_entry(models: Iterable[Mapping[str, Any]], model: str | None) -> Mapping[str, Any]:
+    return next((entry for entry in models if isinstance(entry, Mapping) and entry.get("id") == model), {})
+
+
+def _supported_efforts(values: object, allowed: frozenset[str] = REASONING_EFFORTS) -> list[str]:
+    if not isinstance(values, (list, dict)):
+        return []
+    result = []
+    for item in values:
+        effort = item.get("effort") if isinstance(item, Mapping) else item
+        if isinstance(effort, str) and effort in allowed and effort not in result:
+            result.append(effort)
+    return result
+
+
+def validate_effort_override(
+    effort: object, *, supported_efforts: Iterable[str],
+) -> str:
+    if not isinstance(effort, str) or effort not in REASONING_EFFORTS or effort not in supported_efforts:
+        raise ValueError("bad_effort_override")
+    return effort
 
 
 def _safe_read_toml(path: Path) -> tuple[dict[str, Any] | None, bool]:
@@ -302,11 +328,36 @@ def _probe_codex(
             sources.append("cockpit_cache")
             candidates.extend(cockpit_models)
 
-    if default_model:
-        candidates = [default_model] + candidates
-    avail = _dedup_models(candidates)
+    cache, _ = _safe_read_json(home / ".codex" / "models_cache.json")
+    metadata = {}
+    entries = cache.get("models") if cache else None
+    if isinstance(entries, list):
+        sources.append("models_cache")
+        for item in entries[:512]:
+            if not isinstance(item, Mapping) or item.get("supported_in_api") is False or item.get("visibility") == "hide":
+                continue
+            slug = _valid_model_id(item.get("slug"))
+            if slug:
+                candidates.append(slug)
+                metadata[slug] = item
+    avail = _dedup_models(([default_model] if default_model else []) + candidates)
+    configured_effort = (data or {}).get("model_reasoning_effort")
+    default_effort = None
+    for entry in avail:
+        item = metadata.get(entry["id"], {})
+        efforts = _supported_efforts(item.get("supported_reasoning_levels"), _CODEX_EFFORTS)
+        if efforts:
+            entry["supportedEfforts"] = efforts
+            value = item.get("default_reasoning_level")
+            if entry["id"] == default_model and isinstance(configured_effort, str) and configured_effort in efforts:
+                value = configured_effort
+            if isinstance(value, str) and value in efforts:
+                entry["defaultEffort"] = value
+                if entry["id"] == default_model:
+                    default_effort = value
     return {
         "defaultModel": default_model,
+        "defaultEffort": default_effort,
         "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
         "availableModels": avail,
         "supportsCliOverride": True,
@@ -325,6 +376,7 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
     candidates: list[str] = []
     sources: list[str] = []
     quota_service = ""
+    metadata: dict[str, Mapping[str, Any]] = {}
 
     if data is not None:
         sources.append("host_config")
@@ -352,8 +404,15 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
                 base = opts.get("baseURL") if isinstance(opts, Mapping) else None
                 if isinstance(base, str) and _OPENCODE_GO_URL.fullmatch(base):
                     quota_service = "opencode_go"
-                candidates.extend(model for model in _extract_model_ids(active_settings.get("models"), prefix=prefix)
+                raw_models = active_settings.get("models")
+                candidates.extend(model for model in _extract_model_ids(raw_models, prefix=prefix)
                                   if model.startswith(prefix + "/"))
+                if isinstance(raw_models, Mapping):
+                    for key, detail in raw_models.items():
+                        if isinstance(detail, Mapping):
+                            ids = _extract_model_ids({key: detail}, prefix=prefix)
+                            if len(ids) == 1 and ids[0].startswith(prefix + "/"):
+                                metadata[ids[0]] = detail
             if prefix == "opencode-go" and active_settings is None:
                 quota_service = "opencode_go"
 
@@ -373,6 +432,16 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
     if default_model:
         candidates = [default_model] + candidates
     avail = _dedup_models(candidates)
+    for entry in avail:
+        detail = metadata.get(entry["id"], {})
+        variants = detail.get("variants")
+        if isinstance(variants, Mapping):
+            efforts = _supported_efforts({
+                name: value for name, value in variants.items()
+                if isinstance(value, Mapping) and value.get("disabled") is not True
+            })
+            if efforts:
+                entry["supportedEfforts"] = efforts
     return {
         "defaultModel": default_model,
         "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
@@ -444,8 +513,31 @@ def _probe_kimicode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
     if default_model:
         candidates = [default_model] + candidates
     avail = _dedup_models(candidates)
+    configured_models = (data or {}).get("models")
+    thinking = (data or {}).get("default_thinking")
+    native_default = (data or {}).get("default_model") or (data or {}).get("model")
+    active = configured_models.get(native_default) if isinstance(configured_models, Mapping) and isinstance(native_default, str) else None
+    active_provider = active.get("provider") if isinstance(active, Mapping) else None
+    for entry in avail:
+        detail = configured_models.get(entry["id"]) if isinstance(configured_models, Mapping) else None
+        if detail is None and isinstance(configured_models, Mapping) and active_provider:
+            matches = [
+                (alias, item) for alias, item in configured_models.items()
+                if isinstance(alias, str) and isinstance(item, Mapping) and item.get("provider") == active_provider
+                and item.get("model") == entry["id"]
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,95}", alias) and _redact_text(alias) == alias
+            ]
+            if len(matches) == 1:
+                alias, detail = matches[0]
+                entry["cliModelAlias"] = alias
+        caps = detail.get("capabilities") if isinstance(detail, Mapping) else None
+        if isinstance(caps, (list, dict)) and "always_thinking" in caps:
+            entry.update(defaultEffort="on", effortLocked=True, alwaysThinking=True)
+        elif isinstance(caps, (list, dict)) and "thinking" in caps and isinstance(thinking, bool):
+            entry.update(defaultEffort="on" if thinking else "off", effortLocked=True)
     return {
         "defaultModel": default_model,
+        "defaultEffort": _model_entry(avail, default_model).get("defaultEffort"),
         "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
         "availableModels": avail,
         "supportsCliOverride": True,
@@ -456,45 +548,132 @@ def _probe_kimicode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
     }
 
 
-def _probe_dsh_headless(home: Path) -> dict[str, Any] | None:
-    path = home / ".dsh" / "profiles" / "headless" / "cordis.patch.yml"
+def _read_dsh_profile(home: Path, profile: str) -> tuple[dict[str, str], dict[str, dict[str, Any]]] | None:
+    path = home / ".dsh" / "profiles" / profile / "cordis.patch.yml"
     try:
         raw = cc_switch_engine._pinned_read_bytes(path, expected_root=home, max_bytes=256 * 1024)
-        # Read the generated patch's literal IDs only; do not resolve imports or YAML tags.
+        # Only read literals in the generated patch, without resolving imports or tags.
         sections = re.split(r"(?m)^- id: ", raw.decode("utf-8-sig"))
     except (OSError, ValueError):
         return None
-    defaults = [part for part in sections if part.startswith("agent-default-model\n") or part.startswith("agent-default-model\r\n")]
-    providers = [part for part in sections if part.startswith("llm-pi-ai\n") or part.startswith("llm-pi-ai\r\n")]
-    if len(defaults) != 1 or len(providers) != 1:
+    defaults = [part for part in sections if part.splitlines()[0:1] == ["agent-default-model"]]
+    llm = [part for part in sections if part.splitlines()[0:1] == ["llm-pi-ai"]]
+    if len(defaults) != 1 or len(llm) != 1:
         return None
-    fields = {}
-    for key in ("provider", "model"):
-        values = re.findall(rf"(?m)^    {key}: (['\"]?)([A-Za-z0-9._:/-]{{1,96}})\1[ \t]*\r?$", defaults[0])
-        if len(values) != 1 or not _valid_model_id(values[0][1]):
-            return None
-        fields[key] = values[0][1]
-    provider, model = fields["provider"], fields["model"]
-    config = re.search(r"(?m)^  config:[ \t]*\r?\n    providers:[ \t]*\r?\n((?:^      [^\n]*\n?)+)", providers[0])
-    if config is None:
+
+    def literal(body: str, field: str, indent: str) -> str:
+        values = re.findall(rf"(?m)^{indent}{field}: (['\"]?)([^\s'\"]+)\1[ \t]*\r?$", body)
+        return values[0][1] if len(values) == 1 else ""
+
+    fields = {key: literal(defaults[0], key, "    ") for key in ("provider", "model", "reasoningEffort")}
+    provider_block = re.search(r"(?m)^  config:[ \t]*\r?\n    providers:[ \t]*\r?\n((?:^      [^\n]*\n?)+)", llm[0])
+    if not provider_block or not _valid_model_id(fields["provider"]) or not _valid_model_id(fields["model"]):
         return None
-    blocks = re.split(r"(?m)^      ([A-Za-z0-9._:-]+):[ \t]*\r?$", config[1])
-    matches = [body for name, body in zip(blocks[1::2], blocks[2::2]) if name == provider]
-    if len(matches) != 1 or not re.search(r"(?m)^        models:[ \t]*\r?$", matches[0]):
+    blocks = re.split(r"(?m)^      ([A-Za-z0-9._:-]+):[ \t]*\r?$", provider_block[1])
+    catalog: dict[str, dict[str, Any]] = {}
+    for provider, body in zip(blocks[1::2], blocks[2::2], strict=True):
+        if not _valid_model_id(provider):
+            continue
+        models = re.search(r"(?m)^        models:[ \t]*\r?\n( {8}| {10})- id: ", body)
+        if not models:
+            continue
+        model_indent = models[1]
+        begin = models.end() - len(model_indent + "- id: ")
+        model_list = re.split(r"(?m)^        [^ \r\n-]", body[begin:], maxsplit=1)[0]
+        items = re.split(rf"(?m)^({model_indent})- id: (['\"]?)([A-Za-z0-9._:-]+)\2[ \t]*\r?$", model_list)
+        base = literal(body, "baseURL", "        ")
+        for indent, _, model, detail in zip(items[1::4], items[2::4], items[3::4], items[4::4], strict=True):
+            key = _valid_model_id(provider + "/" + model)
+            if not key:
+                continue
+            if key in catalog:
+                return None
+            efforts = []
+            lines = detail.splitlines()
+            effort_field = indent + "  reasoningEfforts:"
+            for i, line in enumerate(lines):
+                if not line.startswith(effort_field):
+                    continue
+                tail = line.removeprefix(effort_field).strip()
+                if tail.startswith("[") and tail.endswith("]"):
+                    efforts = _supported_efforts([x.strip(" \'\"") for x in tail[1:-1].split(",")])
+                elif not tail:
+                    for raw in lines[i + 1:]:
+                        if not raw.startswith(indent + "   "):
+                            break
+                        match = re.fullmatch(
+                            rf"{indent}    (?:- (?:id: |effort: )?)?(['\"]?)([a-z]+)\1(?:\s*:\s*.*)?[ \t]*", raw,
+                        )
+                        if not match:
+                            continue
+                        value = match[2]
+                        if value in REASONING_EFFORTS and value not in efforts:
+                            efforts.append(value)
+                break
+            default = literal(detail, "defaultEffort", indent + "  ")
+            key_ref = literal(body, "apiKeyEnv", "        ")
+            catalog[key] = {"id": key, "provider": provider, "model": model, "base": base,
+                            "keyRef": key_ref if key_ref in ("OPENCODE_GO_API_KEY", "KIMI_FOR_CODING_API_KEY", "DEEPSEEK_API_KEY") else "",
+                            "supportedEfforts": efforts, "defaultEffort": default if default in efforts else None}
+    return fields, catalog
+
+
+def _probe_dsh_headless(home: Path) -> dict[str, Any] | None:
+    headless = _read_dsh_profile(home, "headless")
+    if not headless:
         return None
-    ids = [mid for _quote, mid in re.findall(r"(?m)^        - id: (['\"]?)([A-Za-z0-9._:/-]{1,96})\1[ \t]*\r?$", matches[0])]
-    if model not in ids:
+    settings, catalog = headless
+    desktop = _read_dsh_profile(home, "desktop")
+    if desktop:
+        requested, desktop_catalog = desktop
+        key = f"{requested['provider']}/{requested['model']}"
+        if key in catalog and key in desktop_catalog and catalog[key]["keyRef"] and all(
+            catalog[key][field] == desktop_catalog[key][field] for field in ("base", "keyRef")
+        ):
+            declared = catalog[key]["supportedEfforts"]
+            if not declared or not requested["reasoningEffort"] or requested["reasoningEffort"] in declared:
+                settings = requested
+    provider, model = settings["provider"], settings["model"]
+    key = f"{provider}/{model}"
+    active = catalog.get(key)
+    if not active:
         return None
-    urls = [url for _quote, url in re.findall(r"(?m)^        baseURL: (['\"]?)(https://[^'\"\s]+)\1[ \t]*\r?$", matches[0])]
+    default_effort = settings.get("reasoningEffort")
+    if default_effort in REASONING_EFFORTS:
+        # A configured current effort can establish the single observed value if the
+        # provider omits a capability table. An explicit table takes precedence.
+        supported = active["supportedEfforts"]
+        if not supported:
+            supported.append(default_effort)
+        if default_effort in supported:
+            active["defaultEffort"] = default_effort
+    models = []
+    for row in [active, *(v for k, v in catalog.items() if k != key)]:
+        mid = row["id"]
+        display = display_name_for_model(mid)
+        models.append({
+            "id": mid, "displayName": display_name_for_model(row["model"]) if display == UNKNOWN_DISPLAY_NAME else display,
+            "defaultEffort": row["defaultEffort"], "supportedEfforts": row["supportedEfforts"],
+        })
+    base = active["base"].rstrip("/")
+    quota = "opencode_go" if _OPENCODE_GO_URL.fullmatch(base) else {
+        "kimi-for-coding": "kimi_for_coding",
+    }.get(provider, "")
+    if base == "https://api.deepseek.com" or base == "https://api.deepseek.com/v1":
+        quota = "deepseek_api"
+    elif provider == "deepseek-account-platform":
+        quota = "deepseek_official"
     return {
-        "defaultModel": model,
-        "defaultDisplayName": display_name_for_model(model),
-        "availableModels": _dedup_models([model, *ids]),
+        "defaultModel": key,
+        "defaultEffort": active["defaultEffort"],
+        "defaultDisplayName": models[0]["displayName"],
+        "availableModels": models,
         "supportsCliOverride": True,
         "cliFlag": ROLE_CLI_FLAGS["dsh"],
         "source": "dsh_headless_profile",
-        "quotaService": "opencode_go" if len(urls) == 1 and _OPENCODE_GO_URL.fullmatch(urls[0]) else (
-            "kimi_for_coding" if provider == "kimi-for-coding" else ""),
+        "quotaProvider": provider,
+        "quotaKeyRef": active["keyRef"],
+        "quotaService": quota,
         "stale": False,
     }
 
@@ -586,16 +765,17 @@ def read_verified_zcode_selection(profile: Path) -> tuple[str, str, str] | None:
 
 def _probe_zcode(profile: Path) -> dict[str, Any]:
     selection = read_zcode_provider_selection(profile)
-    default_model = selection[1] if selection else None
-    candidates = _dedup_models([default_model, *selection[3]]) if selection else []
+    verified = read_verified_zcode_selection(profile)
+    default_model = verified[1] if verified else None
+    candidates = _dedup_models([default_model, *selection[3]]) if verified and selection and selection[:3] == verified else []
     return {
         "defaultModel": default_model,
         "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
         "availableModels": candidates,
         "supportsCliOverride": False,
         "cliFlag": None,
-        "source": "zcode_profile" if selection else "unavailable",
-        "stale": not selection,
+        "source": "zcode_verified_profile" if verified else "zcode_unverified_profile" if selection else "unavailable",
+        "stale": not verified,
     }
 
 

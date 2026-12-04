@@ -27,7 +27,10 @@ from trisession.headless_coordinator import (
 )
 from trisession.headless_job import HeadlessProcessResult, run_headless_process
 from trisession import verify_hooks
-from trisession.model_probe import ROLE_CLI_FLAGS, probe_host_models, validate_model_override
+from trisession.model_probe import (
+    ROLE_CLI_FLAGS, ROLE_EFFORT_OVERRIDES, _model_entry, _probe_dsh_headless,
+    probe_host_models, validate_effort_override, validate_model_override,
+)
 from trisession.readable_diff import redact_secrets_only
 from trisession.ops_engine import cli_version_label
 
@@ -271,17 +274,55 @@ def _measure_worker_context_ratio(stdout_bytes: bytes, cumulative_chars: int, in
     return round(max(ratio, est), 4)
 
 
-def command(role, executable, workspace, run):
+def _dsh_model_patch(run):
+    catalog = _probe_dsh_headless(Path.home())
+    if not catalog:
+        if "requestedModel" in run or "requestedEffort" in run:
+            raise ValueError("bad_model_override")
+        return None
+    mid = run.get("requestedModel", catalog["defaultModel"])
+    avail = catalog["availableModels"]
+    model = _model_entry(avail, validate_model_override(mid, allowed_models=avail))
+    provider, bare = model["id"].split("/", 1)
+    config = {"provider": provider, "model": bare}
+    effort = run.get("requestedEffort", model.get("defaultEffort"))
+    if effort is not None:
+        try:
+            config["reasoningEffort"] = validate_effort_override(effort, supported_efforts=model["supportedEfforts"])
+        except ValueError:
+            raise ValueError("bad_model_override") from None
+    return [{"id": "agent-default-model", "config": config}]
+
+
+def command(role, executable, workspace, run, *, dsh_patch=None):
     run_obj = run if isinstance(run, dict) else {}
     resume_sid = _valid_resume_session_id(role, run_obj)
     model_args = []
-    if "requestedModel" in run_obj:
+    if "requestedEffort" in run_obj and ("requestedModel" not in run_obj or role not in ROLE_EFFORT_OVERRIDES):
+        raise ValueError("bad_model_override")
+    if role == "dsh":
+        if dsh_patch is None and "requestedModel" in run_obj:
+            raise ValueError("bad_model_override")
+        if dsh_patch is not None:
+            model_args = ["--patch", str(dsh_patch)]
+    elif "requestedModel" in run_obj:
         flag = ROLE_CLI_FLAGS.get(role)
         if not flag:
             raise ValueError("bad_model_override")
-        model = validate_model_override(run_obj["requestedModel"])
         catalog = probe_host_models()["roles"].get(role, {})
-        model_args = [flag, validate_model_override(model, allowed_models=catalog.get("availableModels") or [])]
+        models = catalog.get("availableModels") or []
+        model = validate_model_override(run_obj["requestedModel"], allowed_models=models)
+        entry = _model_entry(models, model)
+        model_args = [flag, entry.get("cliModelAlias", model) if role == "kimicode" else model]
+        if "requestedEffort" in run_obj:
+            try:
+                effort = validate_effort_override(run_obj["requestedEffort"], supported_efforts=entry.get("supportedEfforts", ()))
+            except ValueError:
+                raise ValueError("bad_model_override") from None
+            if role == "codex":
+                model_args += ["-c", f"model_reasoning_effort={effort}"]
+            elif role == "opencode":
+                model_args[1] = f"{model}#{effort}"
     if role == "opencode":
         prompt = _zero_context_handoff_prompt(run_obj)
         if run_obj.get("reworkFeedback"):
@@ -311,7 +352,7 @@ def command(role, executable, workspace, run):
         return argv
     if role == "dsh":
         argv = [str(executable), "--expose-internals", str(_dsh_cli_js(Path(executable))),
-                "--profile", "headless", "--json", *model_args, "--permission-mode", "workspace-write",
+                "--profile", "headless", *model_args, "--json", "--permission-mode", "workspace-write",
                 "--approval-policy", "never", "--add-dir", str(workspace)]
         if resume_sid:
             argv.extend(["--session-id", resume_sid])
@@ -682,6 +723,9 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
     stdout, stderr, code, native_id = b"", b"", 0, None
     reason, win_error = "worktree_identity", None
     verify_extra: dict[str, object] = {}
+    patch_dir = None
+    dsh_patch = None
+    dsh_selection_digest = None
     task_id = str((run or {}).get("taskId") or "") if isinstance(run, dict) else ""
     active_paths = {**CLI_PATHS, **OPT_IN_CLI_PATHS} if allow_opt_in else CLI_PATHS
     active_roles = set(SUPPORTED_CLI_ROLES) if allow_opt_in else (set(ROLES) | set(OPTIONAL_ROLES) - {"opencode", "codex"})
@@ -694,6 +738,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         cached = session_cache.pop(role, None) if isinstance(session_cache, dict) else None
         if (task_id and isinstance(cached, dict) and cached.get("taskId") == task_id
                 and cached.get("requestedModel") == effective_run.get("requestedModel")
+                and cached.get("requestedEffort") == effective_run.get("requestedEffort")
                 and cached.get("workspaceIdentity") == effective_run.get("workspaceIdentity")
                 and type(cached.get("contextRatio")) in (int, float)
                 and 0 <= cached["contextRatio"] < SESSION_REUSE_CONTEXT_CAP):
@@ -732,7 +777,18 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     or (zcode_profile / ".zcode").resolve() != zcode_profile / ".zcode"):
                 raise ValueError("Z-Code CLI profile does not use the isolated deployment directory")
         reason = "prompt_invalid"
-        _ = command(role, cli, workspace, effective_run)
+        if role == "dsh":
+            patch = _dsh_model_patch(effective_run)
+            dsh_selection_digest = digest(patch) if patch is not None else None
+            if used_cached_session and cached.get("dshSelectionDigest") != dsh_selection_digest:
+                for field in ("resumeSessionId", "resumeTaskId", "resumeWorkspace", "resumeTurns"):
+                    effective_run.pop(field, None)
+                used_cached_session, cached_ratio = False, 0.0
+            if patch is not None:
+                patch_dir = tempfile.TemporaryDirectory(prefix="teamup-dsh-model-", ignore_cleanup_errors=True)
+                dsh_patch = Path(patch_dir.name) / "selected-model.json"
+                dsh_patch.write_text(json.dumps(patch, ensure_ascii=True), encoding="utf-8")
+        _ = command(role, cli, workspace, effective_run, dsh_patch=dsh_patch)
         reason = "spawn_error"
         verify_material = effective_run.get("verifyMaterial") if isinstance(effective_run, dict) else None
         raw_deadline = effective_run.get("deadline") if isinstance(effective_run, dict) else None
@@ -808,7 +864,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             elif _valid_resume_session_id(role, turn_run):
                 session_reused_count += 1
 
-            argv = command(role, cli, workspace, turn_run)
+            argv = command(role, cli, workspace, turn_run, dsh_patch=dsh_patch)
             reused = bool(_valid_resume_session_id(role, turn_run))
             session_turns = session_turns + 1 if reused else 1
             rework_turns = turn_idx
@@ -850,7 +906,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     # Retry fresh Turn 1 once ONLY on explicit stale-session nonzero exit with untouched worktree
                     turn_run_fresh = dict(effective_run)
                     cli = _verify_pinned_cli_binary(role, pin, allow_opt_in=allow_opt_in)
-                    argv = command(role, cli, workspace, turn_run_fresh)
+                    argv = command(role, cli, workspace, turn_run_fresh, dsh_patch=dsh_patch)
                     result = launch(argv)
                     stdout, stderr, code = result.stdout, result.stderr, result.exit_code
                     cur_ctx_ratio = _measure_worker_context_ratio(stdout, sum(map(len, argv)) + len(stdout))
@@ -915,6 +971,9 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         if isinstance(exc, ValueError) and str(exc) == "bad_model_override":
             reason = "bad_model_override"
         win_error = getattr(exc, "winerror", None)
+    finally:
+        if patch_dir is not None:
+            patch_dir.cleanup()
     if isinstance(session_cache, dict):
         if (outcome == "completed" and role in _SESSION_REUSE_ROLES
                 and isinstance(native_id, str) and _SAFE_SESSION_ID_RE.fullmatch(native_id.strip())):
@@ -924,7 +983,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 clean_sid = native_id.strip()
                 session_cache[role] = {
                     "taskId": task_id,
-                    **({"requestedModel": effective_run["requestedModel"]} if "requestedModel" in effective_run else {}),
+                    **{field: effective_run[field] for field in ("requestedModel", "requestedEffort") if field in effective_run},
+                    **({"dshSelectionDigest": dsh_selection_digest} if role == "dsh" else {}),
                     "sessionId": clean_sid,
                     "workspace": str(workspace),
                     "workspaceIdentity": list(effective_run["workspaceIdentity"]),
@@ -981,8 +1041,10 @@ def main():
     catalog = {}
     catalog_deadline = 0.0
 
+    effort_catalog = {}
+
     def call(role, op, **values):
-        nonlocal catalog, catalog_deadline
+        nonlocal catalog, catalog_deadline, effort_catalog
         now = time.monotonic()
         if op in ("headless_take", "headless_status"):
             if (role == "zcode" and op == "headless_take"
@@ -992,13 +1054,20 @@ def main():
                 try:
                     probed = probe_host_models()["roles"]
                     catalog = {
-                        host: [entry["id"] for entry in item["availableModels"]][:128]
-                        for host, item in probed.items() if ROLE_CLI_FLAGS.get(host)
+                        host: [entry["id"] for entry in item["availableModels"][:128]]
+                        for host, item in probed.items() if ROLE_CLI_FLAGS.get(host) and not item.get("stale")
+                    }
+                    effort_catalog = {
+                        host: {entry["id"]: entry["supportedEfforts"] for entry in probed[host]["availableModels"][:128]
+                               if entry.get("supportedEfforts") and not entry.get("effortLocked")}
+                        for host in catalog if host in ROLE_EFFORT_OVERRIDES
                     }
                 except (KeyError, OSError, TypeError, ValueError):
-                    catalog = {}
+                    catalog, effort_catalog = {}, {}
                 catalog_deadline = now + 60
             values["availableModels"] = catalog.get(role, [])
+            if effort_catalog.get(role):
+                values["availableEfforts"] = effort_catalog[role]
         try:
             return call_admin_pipe(
                 descriptor["coordinator_pipe"], {"op": op, "role": role, "runnerProof": config["credential"], **values},

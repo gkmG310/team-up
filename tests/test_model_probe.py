@@ -129,7 +129,7 @@ class ModelProbeTest(unittest.TestCase):
 
             self.assertEqual(roles["dsh"]["defaultModel"], "deepseek-chat")
             self.assertEqual(roles["dsh"]["defaultDisplayName"], "快速对话版")
-            self.assertEqual(roles["dsh"]["cliFlag"], "--model")
+            self.assertEqual(roles["dsh"]["cliFlag"], "--patch")
             self.assertTrue(roles["dsh"]["supportsCliOverride"])
             dsh_map = {m["id"]: m["displayName"] for m in roles["dsh"]["availableModels"]}
             self.assertEqual(dsh_map["deepseek-reasoner"], "深度推理版")
@@ -150,6 +150,24 @@ class ModelProbeTest(unittest.TestCase):
             self.assertTrue(probed["roles"]["codex"]["stale"])
             self.assertIsNone(probed["roles"]["codex"]["defaultModel"])
             self.assertTrue(probed["roles"]["opencode"]["stale"])
+
+    def test_only_model_specific_reasoning_levels_are_advertised(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            conf = home / ".codex"
+            conf.mkdir()
+            (conf / "config.toml").write_text('model="fast"\nmodel_reasoning_effort="max"\n', encoding="utf-8")
+            (conf / "models_cache.json").write_text(json.dumps({"models": [
+                {"slug": "fast", "default_reasoning_level": "low", "supported_reasoning_levels": [
+                    {"effort": "low"}, {"effort": "max"}, {"effort": "max"}, {"effort": "high\\nkey=x"},
+                ]},
+                {"slug": "slow", "default_reasoning_level": "high", "supported_reasoning_levels": [{"effort": "high"}]},
+            ]}), encoding="utf-8")
+            spec = model_probe._probe_codex(home, [], False)
+            self.assertEqual(spec["defaultEffort"], "max")
+            self.assertEqual(spec["availableModels"][0]["supportedEfforts"], ["low", "max"])
+            with self.assertRaisesRegex(ValueError, "bad_effort_override"):
+                model_probe.validate_effort_override("max", supported_efforts=spec["availableModels"][1]["supportedEfforts"])
 
     def test_validate_model_override_rejects_injection_and_unlisted_models(self) -> None:
         allowed = [{"id": "gpt-5.3-codex", "displayName": "标准精编版"}, {"id": "gpt-5.2-codex"}]
@@ -236,7 +254,7 @@ class ModelProbeTest(unittest.TestCase):
             {"downgraded": False, "status": "unknown"},
         )
 
-    def test_dsh_reads_headless_active_catalog_without_nonactive_model_or_secret(self) -> None:
+    def test_dsh_reads_all_registered_headless_providers_without_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             home = Path(raw)
             cfg = home / ".dsh" / "profiles" / "headless" / "cordis.patch.yml"
@@ -254,14 +272,36 @@ class ModelProbeTest(unittest.TestCase):
         - id: k3.1-pro-highspeed
         - id: sk-proj-fixture-secret-never-serve
       opencode-go:
+        baseURL: https://opencode.ai/zen/go/v1
+        apiKeyEnv: OPENCODE_GO_API_KEY
         models:
         - id: deepseek-v4.1-flash
 """
             cfg.write_text(yaml, encoding="utf-8")
             spec = model_probe._probe_dsh_headless(home)
-            self.assertEqual(spec["defaultModel"], "k3.1-pro")
+            self.assertEqual(spec["defaultModel"], "kimi-for-coding/k3.1-pro")
             self.assertEqual(spec["quotaService"], "kimi_for_coding")
-            self.assertEqual([r["id"] for r in spec["availableModels"]], ["k3.1-pro", "k3.1-pro-highspeed"])
+            self.assertEqual([r["id"] for r in spec["availableModels"]], [
+                "kimi-for-coding/k3.1-pro", "kimi-for-coding/k3.1-pro-highspeed", "opencode-go/deepseek-v4.1-flash",
+            ])
+            desktop = home / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
+            desktop.parent.mkdir()
+            desktop.write_text(yaml.replace(
+                "provider: kimi-for-coding\n    model: k3.1-pro",
+                "provider: opencode-go\n    model: deepseek-v4.1-flash\n    reasoningEffort: max",
+            ), encoding="utf-8")
+            aligned = model_probe._probe_dsh_headless(home)
+            self.assertEqual((aligned["defaultModel"], aligned["defaultEffort"]), ("opencode-go/deepseek-v4.1-flash", "max"))
+            self.assertEqual(aligned["availableModels"][0]["supportedEfforts"], ["max"])
+            cfg.write_text(yaml.replace(
+                "- id: deepseek-v4.1-flash",
+                "- id: deepseek-v4.1-flash\n          reasoningEfforts:\n            - id: low\n            - id: high",
+            ), encoding="utf-8")
+            incompatible = model_probe._probe_dsh_headless(home)
+            self.assertEqual(incompatible["defaultModel"], "kimi-for-coding/k3.1-pro")
+            catalog = {m["id"]: m["supportedEfforts"] for m in incompatible["availableModels"]}
+            self.assertEqual(catalog["opencode-go/deepseek-v4.1-flash"], ["low", "high"])
+            self.assertNotIn("opencode-go/low", catalog)
             cfg.write_text(yaml.replace("model: k3.1-pro", 'model: "k3.1-pro\''), encoding="utf-8")
             self.assertIsNone(model_probe._probe_dsh_headless(home))
             cfg.write_text(yaml + "#" * (256 * 1024), encoding="utf-8")
@@ -326,7 +366,10 @@ class ModelProbeTest(unittest.TestCase):
                     "providerConfigRules": {"providerRules": [{
                         "providerId": "opencode-go-chat",
                         "enabled": True,
-                        "config": {"personalModelIds": ["glm-5.3-flash"]},
+                        "config": {
+                            "personalModelIds": ["glm-5.3-flash"],
+                            "api": {"baseUrl": "https://opencode.ai/zen/go/v1"},
+                        },
                     }, {
                         "providerId": "other-provider",
                         "enabled": True,
@@ -335,6 +378,14 @@ class ModelProbeTest(unittest.TestCase):
                 },
             }), encoding="utf-8")
 
+            unverified = model_probe._probe_zcode(zprof)
+            self.assertTrue(unverified["stale"])
+            self.assertIsNone(unverified["defaultModel"])
+            (zprof / "host-credentials-status.json").write_text(json.dumps({
+                "role": "zcode", "configured": True, "verified": True,
+                "providerId": "opencode-go-chat", "modelId": "glm-5.3-flash",
+                "baseUrl": "https://opencode.ai/zen/go/v1",
+            }), encoding="utf-8")
             probed = model_probe.probe_host_models(
                 home_dir=home, cc_switch_dir=cc_dir, cockpit_dir=cockpit, zcode_profile_dir=zprof
             )["roles"]

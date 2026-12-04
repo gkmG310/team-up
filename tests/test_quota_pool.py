@@ -1,6 +1,7 @@
 """Murphy's Law unit tests for decoupled Role -> Binding -> QuotaPool reader."""
 from __future__ import annotations
 
+import base64
 from contextlib import closing
 import json
 from pathlib import Path
@@ -18,6 +19,31 @@ IMPL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(IMPL / "src"))
 
 from trisession import quota_pool  # noqa: E402
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _write_zcode_go(profile: Path, key: str, *, verified: bool) -> None:
+    url = "https://opencode.ai/zen/go/v1"
+    _write_json(profile / ".zcode" / "v2" / "provider_config.json", {
+        "schemaVersion": 1,
+        "config": {
+            "defaultModelSelection": {"providerId": "opencode-go-chat", "modelId": "deepseek-flash"},
+            "providerConfigRules": {"providerRules": [{
+                "providerId": "opencode-go-chat",
+                "enabled": True,
+                "config": {"api": {"baseUrl": url}, "access": {"type": "api-key", "apiKey": key},
+                           "personalModelIds": ["deepseek-flash"]},
+            }]},
+        },
+    })
+    _write_json(profile / "host-credentials-status.json", {
+        "role": "zcode", "configured": True, "verified": verified, "providerId": "opencode-go-chat",
+        "modelId": "deepseek-flash", "baseUrl": url,
+    })
 
 
 def _seed_cc_switch_dir(cc_dir: Path, *, with_malicious_script: bool = False) -> dict[str, str]:
@@ -58,6 +84,18 @@ def _seed_cc_switch_dir(cc_dir: Path, *, with_malicious_script: bool = False) ->
         },
     }), encoding="utf-8")
 
+    def observed_agy(pct):
+        return {
+            "success": True,
+            "queriedAt": int((time.time() - 60) * 1000),
+            "tiers": [
+                {"name": "agy_gemini_five_hour", "utilization": pct},
+                {"name": "agy_gemini_weekly", "utilization": pct + 10},
+                {"name": "agy_third_party_five_hour", "utilization": 0},
+                {"name": "agy_third_party_weekly", "utilization": 12},
+            ],
+        }
+
     (cc_dir / "agy_accounts.json").write_text(json.dumps({
         "version": 1,
         "accounts": {
@@ -66,12 +104,14 @@ def _seed_cc_switch_dir(cc_dir: Path, *, with_malicious_script: bool = False) ->
                 "email": "gkumar@gmail.com",
                 "requires_reauth": False,
                 "credential": {"token": secrets_used["agy_tok_1"], "id_token_email": "gkumar@gmail.com"},
+                "last_quota": observed_agy(37),
             },
             "agy-2": {
                 "sub": "1002",
                 "email": "anh@gmail.com",
                 "requires_reauth": False,
                 "credential": {"token": secrets_used["agy_tok_2"], "id_token_email": "anh@gmail.com"},
+                "last_quota": observed_agy(44),
             },
             "agy-3": {
                 "sub": "1003",
@@ -189,16 +229,295 @@ class QuotaPoolTest(unittest.TestCase):
     def tearDown(self) -> None:
         quota_pool.clear_quota_pool_cache()
 
+    def test_one_go_request_for_same_key_and_distinct_key_never_merges(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cc_dir, zprofile = home / ".cc-switch", home / "zcode-profile"
+            cc_dir.mkdir()
+            key, other = "fixture-go-shared-credential", "fixture-go-other-credential"
+            _write_json(home / ".config" / "opencode" / "opencode.json", {
+                "model": "opencode-go/deepseek-flash",
+                "provider": {"opencode": {"options": {"baseURL": "https://opencode.ai/zen/go/v1", "apiKey": key}}},
+            })
+            kimi = home / ".kimi-code" / "config.toml"
+            kimi.parent.mkdir()
+            kimi.write_text(
+                'default_model = "go/flash"\n[models."go/flash"]\nprovider = "OpenCode Go"\nmodel = "flash"\n'
+                f'[providers."OpenCode Go"]\nbase_url = "https://opencode.ai/zen/go/v1"\napi_key = "{key}"\n',
+                encoding="utf-8",
+            )
+            dsh = home / ".dsh" / ".credentials.yaml"
+            dsh.parent.mkdir()
+            dsh.write_text(f'version: 1\nrefs:\n  OPENCODE_GO_API_KEY: "{key}"\n', encoding="utf-8")
+            _write_zcode_go(zprofile, key, verified=True)
+            calls = []
+
+            def fetch(url, **options):
+                calls.append((url, options["method"], options["headers"]))
+                if options["headers"].get("Authorization") == "Bearer " + other:
+                    raise urllib.error.HTTPError(url, 403, "no plan", {}, None)
+                return 200, {}, {"usage": {
+                    "rolling": {"percent": 0, "resetsAt": "2099-01-01T00:00:00Z"},
+                    "weekly": {"percent": 32, "resetsAt": "2099-01-01T00:00:00Z"},
+                    "monthly": {"percent": 102},
+                }}
+
+            with (patch.object(quota_pool, "_is_default_cc_switch_dir", return_value=True),
+                  patch.object(Path, "home", return_value=home),
+                  patch("trisession.model_probe._probe_dsh_headless", return_value={
+                      "source": "dsh_headless_profile", "quotaService": "opencode_go", "quotaKeyRef": "OPENCODE_GO_API_KEY",
+                  })):
+                result = quota_pool.read_quota_pools(cc_dir, zcode_profile_dir=zprofile, http_fetcher=fetch)
+                go = result["pools"]["opencode-go-shared"]
+                self.assertEqual(set(go["sharedByRoles"]), {"dsh", "opencode", "kimicode", "zcode"})
+                self.assertEqual([window["pct"] for window in go["subPools"]], [100, 68, 0])
+                self.assertEqual(go["subPools"][0]["reset"], "")
+                self.assertTrue(go["subPools"][1]["reset"])
+                self.assertEqual(calls, [(quota_pool._ENDPOINT_OPENCODE_GO_USAGE, "GET", {
+                    "Authorization": "Bearer " + key, "Accept": "application/json",
+                })])
+                calls.clear()
+                _write_zcode_go(zprofile, other, verified=True)
+                result = quota_pool.read_quota_pools(cc_dir, zcode_profile_dir=zprofile, http_fetcher=fetch, force_refresh=True)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(result["pools"][result["bindings"]["zcode"]]["status"], "subscription_unavailable")
+                self.assertNotIn("zcode", result["pools"]["opencode-go-shared"]["sharedByRoles"])
+                _assert_no_secrets(self, result, [key, other])
+                calls.clear()
+                _write_zcode_go(zprofile, other, verified=False)
+                result = quota_pool.read_quota_pools(cc_dir, zcode_profile_dir=zprofile, http_fetcher=fetch, force_refresh=True)
+                self.assertIsNone(result["bindings"]["zcode"])
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][2]["Authorization"], "Bearer " + key)
+
+    def test_native_codex_merges_managed_and_cockpit_and_never_refreshes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cc_dir, cockpit = home / ".cc-switch", home / ".cockpit_tools"
+            cc_dir.mkdir()
+            cockpit.mkdir()
+            email, access, refresh = "codex-user@example.com", "fixture-access-live", "fixture-rotate-never"
+            _write_json(cc_dir / "codex_oauth_auth.json", {
+                "default_account_id": "other-managed",
+                "accounts": {
+                    "local-managed": {"chatgpt_account_id": "workspace-1", "email": email, "refresh_token": refresh},
+                    "other-managed": {"chatgpt_account_id": "workspace-2", "email": "other@example.com",
+                                      "refresh_token": "fixture-other-refresh"},
+                },
+            })
+            claims = base64.urlsafe_b64encode(json.dumps({"email": email}).encode()).decode().rstrip("=")
+            auth = home / ".codex" / "auth.json"
+            _write_json(auth, {"auth_mode": "chatgpt", "tokens": {
+                "account_id": "workspace-1", "access_token": access, "refresh_token": refresh,
+                "id_token": "header." + claims + ".signature",
+            }})
+            before = auth.read_bytes()
+            with closing(sqlite3.connect(cockpit / "codex_accounts.sqlite")) as conn:
+                conn.execute("CREATE TABLE summaries (position INTEGER, account_id TEXT, email TEXT)")
+                conn.execute("INSERT INTO summaries VALUES (0, 'cockpit-local-id', ?)", (email,))
+                conn.commit()
+            with closing(sqlite3.connect(cockpit / "codex-quota-history-v1.sqlite")) as conn:
+                conn.execute("CREATE TABLE quota_samples (account_id TEXT, observed_at INTEGER, short_remaining INTEGER, weekly_remaining INTEGER)")
+                conn.execute("INSERT INTO quota_samples VALUES ('cockpit-local-id', ?, 70, 90)", (int(time.time() * 1000 - 30_000),))
+                conn.commit()
+            requests = []
+
+            def fetch(url, **options):
+                requests.append((url, options))
+                return 401, {}, {}
+
+            with (patch.object(quota_pool, "_is_default_cc_switch_dir", return_value=True),
+                  patch.object(Path, "home", return_value=home)):
+                snap = quota_pool.read_quota_pools(cc_dir, cockpit_dir=cockpit, http_fetcher=fetch)
+            codex = [p for p in snap["pools"].values() if p["provider"] == "chatgpt_pro"]
+            self.assertEqual(len(codex), 2)
+            current = snap["pools"][snap["bindings"]["codex"]]
+            self.assertEqual(current["account"], "cod***@example.com")
+            self.assertEqual(current["refreshStatus"], "refresh_pending")
+            self.assertEqual(current["source"], "cockpit_tools_sqlite")
+            self.assertFalse(current["stale"])
+            self.assertEqual([w["pct"] for w in current["subPools"]], [70, 90])
+            self.assertEqual(len(requests), 1)
+            endpoint, request = requests[0]
+            self.assertEqual(endpoint, quota_pool._ENDPOINT_CHATGPT_USAGE)
+            self.assertEqual(request["method"], "GET")
+            self.assertEqual(request["headers"], {
+                "Authorization": "Bearer " + access, "ChatGPT-Account-Id": "workspace-1",
+                "Accept": "application/json", "User-Agent": "codex-cli",
+            })
+            self.assertEqual(auth.read_bytes(), before)
+            _assert_no_secrets(self, snap, [access, refresh, email])
+
+    def test_agy_threshold_and_newer_cockpit_matches_unique_email(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cc_dir, cockpit = Path(td) / "cc", Path(td) / "cockpit"
+            cc_dir.mkdir()
+            cockpit.mkdir()
+            now, email = 1_800_000_000, "agy-user@example.com"
+            _write_json(cc_dir / "agy_accounts.json", {"accounts": {"live": {
+                "email": email, "credential": {"token": "fixture-unused-agy-token"},
+                "last_quota": {"queriedAt": (now - 1800) * 1000,
+                               "tiers": [{"name": "agy_gemini_five_hour", "utilization": 22}]},
+            }}})
+            with closing(sqlite3.connect(cockpit / "antigravity_accounts.sqlite")) as conn:
+                conn.execute("CREATE TABLE summaries (position INTEGER, account_id TEXT, email TEXT)")
+                conn.execute("INSERT INTO summaries VALUES (0, 'cockpit-id', ?)", (email,))
+                conn.execute("INSERT INTO summaries VALUES (1, 'reserve-id', 'backup@example.com')")
+                conn.execute("CREATE TABLE account_index_state (singleton INTEGER PRIMARY KEY, state TEXT)")
+                conn.commit()
+            with closing(sqlite3.connect(cockpit / "platform-quota-history-v1.sqlite")) as conn:
+                conn.execute("CREATE TABLE quota_observations (platform TEXT, account_id TEXT, metric TEXT, label TEXT, remaining INTEGER, reset_at INTEGER, observed_at INTEGER)")
+                conn.execute("INSERT INTO quota_observations VALUES ('antigravity', 'cockpit-id', 'gemini-5h', 'Gemini', 51, 0, ?)", ((now - 1799) * 1000,))
+                conn.execute("INSERT INTO quota_observations VALUES ('antigravity', 'reserve-id', 'gemini-5h', 'Gemini', 99, 0, ?)", ((now - 10) * 1000,))
+                conn.commit()
+            requests = []
+
+            def fetch(url, **options):
+                requests.append(url)
+                return 401, {}, {}
+
+            with patch.object(quota_pool.time, "time", return_value=now):
+                self.assertFalse(quota_pool._recent_cockpit_sample((now - 1800) * 1000))
+                self.assertTrue(quota_pool._recent_cockpit_sample((now - 1799) * 1000))
+                snap = quota_pool.read_quota_pools(cc_dir, cockpit_dir=cockpit, http_fetcher=fetch)
+                self.assertIsNone(snap["bindings"]["antigravity"])
+                with closing(sqlite3.connect(cockpit / "antigravity_accounts.sqlite")) as conn:
+                    conn.execute("INSERT INTO account_index_state VALUES (1, ?)", (json.dumps({
+                        "complete": True, "current_id": "cockpit-id", "saw_current_id": False,
+                    }),))
+                    conn.commit()
+                snap = quota_pool.read_quota_pools(cc_dir, cockpit_dir=cockpit, http_fetcher=fetch, force_refresh=True)
+            current = snap["pools"][snap["bindings"]["antigravity"]]
+            self.assertEqual(current["source"], "cockpit_tools_sqlite")
+            self.assertFalse(current["stale"])
+            self.assertEqual(current["subPools"][0]["pct"], 51)
+            self.assertEqual(sum(p["provider"] == "antigravity" for p in snap["pools"].values()), 2)
+            self.assertEqual(requests, [])
+
+    def test_codex_windows_use_authoritative_duration_and_reset_when_available(self) -> None:
+        now = 1_800_000_000
+        with patch.object(quota_pool.time, "time", return_value=now):
+            windows = quota_pool._parse_chatgpt_usage({"rate_limit": {
+                "primary_window": {
+                    "used_percent": 45, "limit_window_seconds": 604800, "reset_at": now + 7200,
+                    "reset_after_seconds": 3,
+                },
+                "secondary_window": {"used_percent": 6, "reset_after_seconds": 3600},
+            }})
+        self.assertEqual(windows, [
+            {"name": "每周额度", "pct": 55.0, "remainingRatio": 0.55, "reset": "2 小时 0 分钟后重置"},
+            {"name": "每周额度", "pct": 94.0, "remainingRatio": 0.94, "reset": "1 小时 0 分钟后重置"},
+        ])
+
+    def test_go_switch_targets_require_supported_schema_exact_url_and_key(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cc_dir = Path(td) / ".cc-switch"
+            cc_dir.mkdir()
+            key, other = "fixture-eligible-shared-key", "fixture-different-account-key"
+            good_url = "https://opencode.ai/zen/go/v1"
+            opencode = {"options": {"baseURL": good_url, "apiKey": key}, "models": {"flash": {}}}
+            kimi = {"provider": {"base_url": good_url, "api_key": key}, "models": {"alt/flash": {"provider": "kimi-backup"}}}
+            with closing(sqlite3.connect(cc_dir / "cc-switch.db")) as conn:
+                conn.execute("CREATE TABLE providers (id TEXT, app_type TEXT, settings_config TEXT, is_current INTEGER)")
+                conn.executemany("INSERT INTO providers VALUES (?, ?, ?, ?)", [
+                    (pid, app, json.dumps(cfg), active) for pid, app, cfg, active in [
+                        ("go-backup", "opencode", opencode, 0),
+                        ("kimi-backup", "kimi", kimi, 0),
+                        ("opencode-bad-url", "opencode", {"options": {"baseURL": good_url + "/elsewhere", "apiKey": key}, "models": {"flash": {}}}, 0),
+                        ("opencode-bad-key", "opencode", {"options": {"baseURL": good_url, "apiKey": other}, "models": {"flash": {}}}, 0),
+                        ("opencode-current", "opencode", opencode, 1),
+                        ("no-supported-schema", "opencode", {"options": opencode["options"]}, 0),
+                        ("dsh-backup", "dsh", opencode, 0),
+                    ]
+                ])
+                conn.commit()
+            targets = quota_pool._go_switch_targets(cc_dir, {"dsh": key}, lambda url: url == good_url)
+            self.assertEqual(targets, {key: [
+                {"role": "kimicode", "providerId": "kimi-backup"},
+                {"role": "opencode", "providerId": "go-backup"},
+            ]})
+
+    def test_kimi_expired_oauth_stays_pending_and_global_usage_is_fixed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cc_dir = home / ".cc-switch"
+            cc_dir.mkdir()
+            selection = home / ".kimi-code" / "config.toml"
+            selection.parent.mkdir()
+            selection.write_text(
+                'default_model = "official"\n[models.official]\nprovider = "managed:kimi-code"\nmodel = "kimi-k2"\n'
+                '[providers."managed:kimi-code"]\nbase_url = "https://api.kimi.ai/coding/v1"\n',
+                encoding="utf-8",
+            )
+            credentials = home / ".kimi-code" / "credentials" / "kimi-code.json"
+            key, refresh = "fixture-eligible-kimi-access", "fixture-never-refresh"
+            document = {"access_token": key, "refresh_token": refresh, "expires_at": time.time() - 600}
+            _write_json(credentials, document)
+            old = credentials.read_bytes()
+            calls = []
+
+            def fetch(url, **options):
+                calls.append((url, options["method"], options["headers"].get("Authorization")))
+                return 403, {}, {}
+
+            with (patch.object(quota_pool, "_is_default_cc_switch_dir", return_value=True),
+                  patch.object(Path, "home", return_value=home)):
+                snap = quota_pool.read_quota_pools(cc_dir, http_fetcher=fetch)
+                pool = snap["pools"][snap["bindings"]["kimicode"]]
+                self.assertEqual(pool["status"], "refresh_pending")
+                self.assertEqual(calls, [])
+                self.assertEqual(credentials.read_bytes(), old)
+                _write_json(credentials, {**document, "expires_at": time.time() + 600})
+                changed = credentials.read_bytes()
+                snap = quota_pool.read_quota_pools(cc_dir, http_fetcher=fetch, force_refresh=True)
+            self.assertEqual(calls, [(quota_pool._ENDPOINT_KIMI_GLOBAL_USAGE, "GET", "Bearer " + key)])
+            self.assertEqual(snap["pools"][snap["bindings"]["kimicode"]]["status"], "refresh_pending")
+            self.assertEqual(credentials.read_bytes(), changed)
+            _assert_no_secrets(self, snap, [key, refresh])
+
+    def test_dsh_uses_only_the_active_service_and_exact_issuer(self) -> None:
+        key, official = "fixture-deepseek-api-key", "fixture-deepseek-platform-token"
+        credentials = (
+            "version: 1\nrecords:\n  deepseek-account-platform/default:\n    kind: grant\n    payload:\n"
+            f"      token: {official}\n      issuer: https://platform.deepseek.com\n"
+            f"refs:\n  DEEPSEEK_API_KEY: {key}\n"
+        )
+        calls = []
+
+        def fetch(url, **options):
+            calls.append((url, options["method"], options["headers"]))
+            if url == quota_pool._ENDPOINT_DSH_ACCOUNT:
+                return 200, {}, {"code": 0, "data": {"biz_data": {"normal_wallets": [{"currency": "CNY", "balance": "4.50"}]}}}
+            return 200, {}, {"balance_infos": [{"currency": "USD", "total_balance": "2.50"}]}
+
+        secrets = set()
+        platform = quota_pool._dsh_pool("deepseek_official", {}, credentials, secrets, fetch, 5)
+        balance = quota_pool._dsh_pool("deepseek_api", {"quotaKeyRef": "DEEPSEEK_API_KEY"}, credentials, secrets, fetch, 5)
+        blocked = quota_pool._dsh_pool("deepseek_official", {},
+                                       credentials.replace("platform.deepseek.com", "example.com"), secrets, fetch, 5)
+        self.assertEqual(calls, [
+            (quota_pool._ENDPOINT_DSH_ACCOUNT, "GET", {"Accept": "application/json", "x-dsh-auth-token": official}),
+            (quota_pool._ENDPOINT_DEEPSEEK_BALANCE, "GET", {"Accept": "application/json", "Authorization": "Bearer " + key}),
+        ])
+        self.assertEqual(platform["wallets"], [{"currency": "CNY", "amount": "4.50", "kind": "充值"}])
+        self.assertEqual(balance["wallets"], [{"currency": "USD", "amount": "2.50", "kind": "余额"}])
+        self.assertEqual(blocked["status"], "no_samples")
+        _assert_no_secrets(self, [platform, balance, blocked], [key, official])
+
     def test_decoupled_pools_all_accounts_and_readonly_files(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             cc_dir = Path(raw) / ".cc-switch"
             secrets_used = _seed_cc_switch_dir(cc_dir, with_malicious_script=True)
             before_bytes = {p.name: p.read_bytes() for p in cc_dir.iterdir() if p.is_file()}
+            urls_called = []
 
             def fake_fetcher(url: str, *, method: str, headers: dict, body: bytes | None, timeout: float):
+                urls_called.append(url)
                 self.assertLessEqual(timeout, 5.0)
                 if "chatgpt.com" in url:
                     self.assertEqual(headers.get("Authorization"), f"Bearer {secrets_used['codex_access']}")
+                    self.assertEqual(headers.get("User-Agent"), "codex-cli")
+                    self.assertEqual(headers.get("ChatGPT-Account-Id"), "acct_cgpt_1")
                     return 200, {}, json.dumps({
                         "rate_limit": {
                             "primary_window": {"used_percent": 10, "reset_after_seconds": 7200},
@@ -213,17 +532,6 @@ class QuotaPoolTest(unittest.TestCase):
                             "detail": {"limit": 100, "remaining": 99, "resetTime": "2099-01-01T00:00:00Z"},
                         }],
                     }).encode("utf-8")
-                if "cloudcode-pa.googleapis.com" in url:
-                    is_first = secrets_used["agy_tok_1"] in headers.get("Authorization", "")
-                    gem_frac = 0.63 if is_first else 0.56
-                    return 200, {}, json.dumps({
-                        "models": {
-                            "gemini-2.5-pro": {"quotaInfo": {"remainingFraction": gem_frac, "resetTime": "2099-01-01T00:00:00Z"}},
-                            "claude-4-sonnet": {"quotaInfo": {"remainingFraction": 1.0, "resetTime": "2099-01-01T00:00:00Z"}},
-                        }
-                    }).encode("utf-8")
-                if "opencode.ai" in url:
-                    self.fail("A model credential must not be used for a balance query")
                 raise AssertionError(f"unexpected url: {url}")
 
             with (
@@ -233,6 +541,7 @@ class QuotaPoolTest(unittest.TestCase):
             ):
                 res = quota_pool.read_quota_pools(cc_dir, http_fetcher=fake_fetcher, now=100.0)
 
+            self.assertEqual(urls_called, [quota_pool._ENDPOINT_CHATGPT_USAGE, quota_pool._ENDPOINT_KIMI_USAGE])
             self.assertEqual(res["schema"], "teamup.quota_pools.v1")
             bindings = res["bindings"]
             pools = res["pools"]
@@ -251,6 +560,8 @@ class QuotaPoolTest(unittest.TestCase):
             self.assertEqual(len(ok_agy), 2)
             self.assertEqual(len(expired_agy), 1)
             for p in ok_agy:
+                self.assertFalse(p["stale"])
+                self.assertEqual(p["source"], "cc_switch_agy_cache")
                 self.assertEqual(
                     [s["name"] for s in p["subPools"]],
                     ["Gemini 5 小时", "Gemini 每周", "Claude/GPT 5 小时", "Claude/GPT 每周"],
@@ -273,7 +584,8 @@ class QuotaPoolTest(unittest.TestCase):
 
     def test_ssrf_url_validation_and_redirect_header_stripping(self) -> None:
         bad_urls = [
-            "https://opencode.ai/zen/go/v1/usage",
+            "https://opencode.ai:444/zen/go/v1/usage",
+            "https://opencode.ai/zen/go/v1/usage?key=untrusted",
             "http://chatgpt.com/backend-api/wham/usage",
             "https://127.0.0.1/backend-api/wham/usage",
             "https://10.0.0.1/usage",
@@ -289,10 +601,26 @@ class QuotaPoolTest(unittest.TestCase):
             with self.subTest(url=url):
                 with self.assertRaises(quota_pool.SSRFBlockedError):
                     quota_pool.validate_quota_url(url)
+        self.assertEqual(
+            quota_pool.validate_quota_url("https://opencode.ai/zen/go/v1/usage"),
+            "https://opencode.ai/zen/go/v1/usage",
+        )
 
         with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("169.254.169.254", 443))]):
             with self.assertRaises(quota_pool.SSRFBlockedError):
                 quota_pool._verify_dns_public("https://chatgpt.com/backend-api/wham/usage")
+
+        addresses = [(2, 1, 6, "", ("8.8.8.8", 443))]
+        tls = quota_pool._PinnedHTTPSHandler(addresses)
+        request = urllib.request.Request("https://opencode.ai/zen/go/v1/usage")
+        with patch.object(tls, "do_open") as opener, patch.object(quota_pool.socket, "socket") as transport:
+            tls.https_open(request)
+            connect = opener.call_args.args[0]
+            conn = connect("opencode.ai", timeout=1)
+            sock = conn._create_connection(("opencode.ai", 443), 1, None)
+            self.assertEqual(conn.host, "opencode.ai")
+            self.assertIs(sock, transport.return_value)
+            sock.connect.assert_called_once_with(("8.8.8.8", 443))
 
         handler = quota_pool._SafeRedirectHandler()
         for target in (
@@ -300,25 +628,20 @@ class QuotaPoolTest(unittest.TestCase):
             "https://api.openai.com/cross-origin",
             "http://chatgpt.com/downgrade",
             "https://127.0.0.1/ssrf",
+            "/same-origin",
         ):
             req = urllib.request.Request(
                 "https://chatgpt.com/backend-api/wham/usage",
-                headers={"Authorization": "Bearer secret-tok", "Cookie": "sid=secret-cookie"},
+                headers={"Authorization": "Bearer secret-tok", "Cookie": "sid=secret-cookie",
+                         "X-Dsh-Auth-Token": "other-secret"},
             )
             req.add_unredirected_header("Authorization", "Bearer secret-tok")
             with self.assertRaises(quota_pool.SSRFBlockedError):
                 handler.redirect_request(req, None, 302, "Found", {}, target)
             self.assertNotIn("Authorization", req.headers)
             self.assertNotIn("Cookie", req.headers)
+            self.assertNotIn("X-dsh-auth-token", req.headers)
             self.assertNotIn("Authorization", req.unredirected_hdrs)
-
-        same_origin_req = urllib.request.Request(
-            "https://chatgpt.com/a",
-            headers={"Authorization": "Bearer ok-tok"},
-        )
-        redirected = handler.redirect_request(same_origin_req, None, 302, "Found", {}, "/b")
-        self.assertIsNotNone(redirected)
-        self.assertEqual(redirected.full_url, "https://chatgpt.com/b")
 
     def test_status_matrix_auth_rate_timeout_empty_and_ssrf(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -341,7 +664,7 @@ class QuotaPoolTest(unittest.TestCase):
                 return _fn
 
             expected = {
-                "401": "auth_expired",
+                "401": "refresh_pending",
                 "429": "rate_limited",
                 "timeout": "network_error",
                 "empty": "no_samples",
@@ -519,9 +842,11 @@ class QuotaPoolTest(unittest.TestCase):
                 "baseUrl": "https://opencode.ai/zen/go", "configured": True, "verified": True,
             }), encoding="utf-8")
 
+            zcode_probes = []
+
             def expired_http(url: str, *, method: str, headers: dict, body: bytes | None, timeout: float):
                 if "opencode.ai" in url:
-                    self.fail("Quota polling must not send Z-Code or CC-Switch keys to OpenCode Go")
+                    zcode_probes.append((url, method, headers.get("Authorization")))
                 return 401, {}, b"{}"
 
             quota_pool.clear_quota_pool_cache()
@@ -542,7 +867,8 @@ class QuotaPoolTest(unittest.TestCase):
             self.assertNotEqual(snap["pools"][snap["bindings"]["codex"]]["source"], "cockpit_tools_sqlite")
             self.assertNotIn("sk-fixture-unrelated-go-key", serialized)
             self.assertEqual(snap["bindings"].get("zcode"), "opencode-go-zcode")
-            self.assertEqual(snap["pools"]["opencode-go-shared"]["status"], "unsupported")
+            self.assertEqual(snap["pools"][snap["bindings"]["opencode"]]["status"], "unsupported")
+            self.assertEqual(zcode_probes, [(quota_pool._ENDPOINT_OPENCODE_GO_USAGE, "GET", "Bearer sk-fixture-unrelated-go-key")])
             self.assertEqual(snap["pools"]["opencode-go-zcode"]["sharedByRoles"], ["zcode"])
 
 

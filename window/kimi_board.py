@@ -623,6 +623,7 @@ _PENDING_DRAFT_FIELDS = (
     "planSummary",
     "exclusivePaths",
     "modelOverrides",
+    "effortOverrides",
     "blueprintDigest",
     "sourceOrigin",
     "expiresAt",
@@ -775,6 +776,11 @@ def _sanitize_pending_draft_item(
                 if ms and not ms.startswith("-") and _SAFE_MODEL_ID_RE.fullmatch(ms):
                     mo_out[rk] = ms
 
+    efforts = raw.get("effortOverrides", draft_inner.get("effortOverrides"))
+    eo_out = {
+        role: value for role, value in efforts.items()
+        if role in mo_out and isinstance(value, str) and value in model_probe.REASONING_EFFORTS
+    } if isinstance(efforts, Mapping) else {}
     bp_digest_raw = str(raw.get("blueprintDigest") or draft_inner.get("blueprintDigest") or "").strip().lower()
     bp_digest = bp_digest_raw if re.fullmatch(r"[0-9a-f]{64}", bp_digest_raw) else ""
 
@@ -789,6 +795,7 @@ def _sanitize_pending_draft_item(
         "planSummary": plan_summary,
         "exclusivePaths": ep_out,
         "modelOverrides": mo_out,
+        "effortOverrides": eo_out,
         "blueprintDigest": bp_digest,
         "sourceOrigin": source_origin,
         "expiresAt": expires_at,
@@ -941,8 +948,11 @@ def make_handler(
                 "CREATE TABLE IF NOT EXISTS workbench_role_models ("
                 "role TEXT PRIMARY KEY, "
                 "model_id TEXT NOT NULL, "
+                "effort TEXT, "
                 "updated_at INTEGER NOT NULL)"
             )
+            if "effort" not in {row[1] for row in conn.execute("PRAGMA table_info(workbench_role_models)")}:
+                conn.execute("ALTER TABLE workbench_role_models ADD COLUMN effort TEXT")
             conn.commit()
             db_state["ready"] = True
         return conn
@@ -3192,13 +3202,11 @@ def make_handler(
             prof = Path(shared_config_dir).parent / "zcode-profile"
             return prof if prof.is_dir() else None
 
-        def _load_saved_role_models(self) -> dict[str, str]:
-            out: dict[str, str] = {}
+        def _load_saved_role_models(self) -> dict[str, tuple[str, str | None]]:
             with db_lock, closing(self._open_db()) as conn:
-                for rk, mid in conn.execute("SELECT role, model_id FROM workbench_role_models").fetchall():
-                    if isinstance(rk, str) and isinstance(mid, str) and rk in ops_engine.EXTENDED_HOSTS and mid.strip():
-                        out[rk] = mid.strip()
-            return out
+                return {role: (model, effort) for role, model, effort in conn.execute(
+                    "SELECT role, model_id, effort FROM workbench_role_models"
+                ) if role in ops_engine.EXTENDED_HOSTS and isinstance(model, str) and model}
 
         def _get_models_snapshot(self) -> dict[str, Any]:
             zprof = self._zcode_profile_dir()
@@ -3221,7 +3229,8 @@ def make_handler(
                     if not isinstance(info, Mapping):
                         continue
                     entry = dict(info)
-                    ov = saved.get(rk)
+                    ov, eff = saved.get(rk, (None, None))
+                    entry.pop("quotaKeyRef", None)
                     if ov:
                         try:
                             if not entry.get("supportsCliOverride") or entry.get("stale") or not entry.get("availableModels"):
@@ -3231,6 +3240,13 @@ def make_handler(
                             ov = None
                     entry["workbenchOverride"] = bool(ov)
                     entry["selectedModel"] = ov or entry.get("defaultModel")
+                    model = model_probe._model_entry(entry.get("availableModels") or (), entry["selectedModel"])
+                    if not ov or eff not in (model.get("supportedEfforts") or ()):
+                        eff = None
+                    entry["selectedEffort"] = eff or model.get("defaultEffort") or (
+                        entry.get("defaultEffort") if not ov else None
+                    )
+                    entry["workbenchEffortOverride"] = eff is not None
                     merged_roles[rk] = entry
                 base["roles"] = merged_roles
             return base
@@ -3372,7 +3388,10 @@ def make_handler(
                 seeded = False
                 registered = context.get("modelOverrideCatalog", {}) if isinstance(context, Mapping) else {}
                 if not is_strict and isinstance(registered, Mapping):
-                    for rk, mid in saved_models.items():
+                    registered_efforts = context.get("modelEffortCatalog", {}) if isinstance(context, Mapping) else {}
+                    if not isinstance(registered_efforts, Mapping):
+                        registered_efforts = {}
+                    for rk, (mid, effort) in saved_models.items():
                         if mid not in (registered.get(rk) or ()):
                             continue
                         if rk == bp_lead or rk not in (bp.get("exclusivePaths") or {}):
@@ -3389,6 +3408,14 @@ def make_handler(
                             clean_mid = model_probe.validate_model_override(mid, allowed_models=avail)
                         except ValueError:
                             continue
+                        if effort is not None:
+                            model = model_probe._model_entry(avail, clean_mid)
+                            worker_efforts = registered_efforts.get(rk)
+                            if (effort not in model.get("supportedEfforts", ())
+                                    or not isinstance(worker_efforts, Mapping)
+                                    or effort not in worker_efforts.get(clean_mid, ())):
+                                continue
+                            bp.setdefault("effortOverrides", {})[rk] = effort
                         bp.setdefault("modelOverrides", {})[rk] = clean_mid
                         seeded = True
                 if seeded:
@@ -4061,19 +4088,25 @@ def make_handler(
             data = self._read_json_post()
             if data is None:
                 return
-            if set(data) != {"role", "modelId"}:
+            if set(data) == {"role", "modelId"} and isinstance(data["modelId"], str):
+                raw_mid, effort = data["modelId"], None
+            elif set(data) == {"role", "model", "effort"} and (data["model"] is None or isinstance(data["model"], str)):
+                raw_mid, effort = data["model"], data["effort"]
+            else:
                 self._draft_error(400, "bad_model_override")
                 return
             raw_role = data.get("role")
-            raw_mid = data["modelId"]
-            if not isinstance(raw_role, str) or not isinstance(raw_mid, str):
+            if not isinstance(raw_role, str):
                 self._draft_error(400, "bad_model_override")
                 return
             role = raw_role.strip().lower()
             if role not in ops_engine.EXTENDED_HOSTS:
                 self._draft_error(400, "bad_role")
                 return
-            model_id = raw_mid.strip()
+            model_id = (raw_mid or "").strip()
+            if not model_id and effort is not None:
+                self._draft_error(400, "bad_effort_override")
+                return
             models_snap = self._get_models_snapshot()
             role_entry = (models_snap.get("roles") or {}).get(role) or {}
             if not model_probe.ROLE_CLI_FLAGS.get(role) or not role_entry.get("supportsCliOverride"):
@@ -4089,13 +4122,22 @@ def make_handler(
                 except ValueError:
                     self._draft_error(400, "bad_model_override")
                     return
+            if effort is not None:
+                entry = model_probe._model_entry(avail, model_id)
+                try:
+                    if role not in model_probe.ROLE_EFFORT_OVERRIDES or entry.get("effortLocked"):
+                        raise ValueError("bad_effort_override")
+                    effort = model_probe.validate_effort_override(effort, supported_efforts=entry.get("supportedEfforts", ()))
+                except ValueError:
+                    self._draft_error(400, "bad_effort_override")
+                    return
             now_ts = int(time.time())
             with db_lock, closing(self._open_db()) as conn:
                 if model_id:
                     conn.execute(
-                        "INSERT INTO workbench_role_models (role, model_id, updated_at) VALUES (?, ?, ?) "
-                        "ON CONFLICT(role) DO UPDATE SET model_id=excluded.model_id, updated_at=excluded.updated_at",
-                        (role, model_id, now_ts),
+                        "INSERT INTO workbench_role_models (role, model_id, effort, updated_at) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(role) DO UPDATE SET model_id=excluded.model_id, effort=excluded.effort, updated_at=excluded.updated_at",
+                        (role, model_id, effort, now_ts),
                     )
                 else:
                     conn.execute("DELETE FROM workbench_role_models WHERE role = ?", (role,))
@@ -4105,6 +4147,7 @@ def make_handler(
                 "ok": True,
                 "role": role,
                 "modelId": model_id,
+                "selectedEffort": (updated.get("roles") or {}).get(role, {}).get("selectedEffort"),
                 "roles": updated.get("roles") or {},
                 "serverEpoch": server_epoch,
             })

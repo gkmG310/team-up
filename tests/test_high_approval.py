@@ -164,11 +164,18 @@ class HighApprovalTests(unittest.TestCase):
         fx = self.teamup_fixture()
         fx.draft.update(leadRole="codex", plan={"codex": "汇总", "dsh": "执行"})
         fx.service._headless_runner_roles = ("codex", "dsh")
-        with patch.object(headless_coordinator, "registered_models", return_value={"p/model"}):
+        with (
+            patch.object(headless_coordinator, "registered_models", return_value={"p/model"}),
+            patch.object(headless_coordinator, "registered_model_efforts", return_value={"p/model": {"max", "low"}}),
+        ):
             for target, model in (("dsh", "-m"), ("dsh", "other/model"), ("codex", "p/model")):
                 fx.draft["modelOverrides"] = {target: model}
                 self.assertEqual(fx.propose()["code"], "bad_model_override")
             fx.draft["modelOverrides"] = {"dsh": "p/model"}
+            for bad in ("high", "max\n-c unsafe=true", 1):
+                fx.draft["effortOverrides"] = {"dsh": bad}
+                self.assertEqual(fx.propose()["code"], "bad_model_override")
+            fx.draft["effortOverrides"] = {"dsh": "max"}
             with fx.service.store.connect() as conn:
                 set_approval_policy(conn, "strict")
             self.assertEqual(fx.propose()["code"], "bad_model_override")
@@ -177,6 +184,7 @@ class HighApprovalTests(unittest.TestCase):
             self.assertTrue(fx.propose()["ok"])
             card = fx.card()
             self.assertEqual(card["draft"]["modelOverrides"], {"dsh": "p/model"})
+            self.assertEqual(card["draft"]["effortOverrides"], {"dsh": "max"})
             committed = fx.decide(card)
             self.assertEqual(committed["state"], "committed")
             from trisession.shared_task_start import approved_card
@@ -184,7 +192,7 @@ class HighApprovalTests(unittest.TestCase):
 
             # Rehashing modified display material cannot replace the High-approved digest.
             with fx.service.store.connect() as conn:
-                card["draft"]["modelOverrides"] = {"dsh": "other/model"}
+                card["draft"]["effortOverrides"] = {"dsh": "low"}
                 card["displayedDigest"] = digest({k: v for k, v in card.items() if k != "displayedDigest"})
                 conn.execute("UPDATE shared_task_drafts SET card_json=? WHERE task_id=?",
                              (json.dumps(card), committed["taskId"]))

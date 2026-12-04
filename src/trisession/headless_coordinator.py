@@ -169,11 +169,18 @@ def registered_models(service, role):
     return frozenset()
 
 
-def _remember_models(service, role, catalog):
+def registered_model_efforts(service, role):
+    item = getattr(service, "_headless_model_catalogs", {}).get(role)
+    if item and len(item) == 3 and time.monotonic() - item[0] < MODEL_CATALOG_TTL:
+        return item[2]
+    return {}
+
+
+def _remember_models(service, role, catalog, efforts=None):
     if catalog is not None:
         if not hasattr(service, "_headless_model_catalogs"):
             service._headless_model_catalogs = {}
-        service._headless_model_catalogs[role] = time.monotonic(), catalog
+        service._headless_model_catalogs[role] = time.monotonic(), catalog, efforts or {}
 
 
 def public_runner_states(service):
@@ -477,8 +484,9 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
                                     **({"base": base} if base else {})}}
     if isinstance(task, dict) and isinstance(branch, dict):
         payload["run"]["handoff"] = build_zero_context_handoff(task, branch, attempt, write_paths)
-    if "requestedModel" in lease:
-        payload["run"]["requestedModel"] = lease["requestedModel"]
+    for field in ("requestedModel", "requestedEffort"):
+        if field in lease:
+            payload["run"][field] = lease[field]
     if "cliPinDigest" in lease:
         payload["run"]["cliPinDigest"] = lease["cliPinDigest"]
     return payload
@@ -602,6 +610,9 @@ def _take(service, deployment, role, runtime, caller, run_id):
         overrides = card["draft"].get("modelOverrides", {}) if card else {}
         if role in overrides:
             lease["requestedModel"] = overrides[role]
+            effort = card["draft"].get("effortOverrides", {}).get(role)
+            if effort is not None:
+                lease["requestedEffort"] = effort
         if role == "zcode":
             lease["cliPinDigest"] = card["zcodePinDigest"]
         attempt = _record(service, attempt, lease, "headless.job_reserved")
@@ -779,6 +790,8 @@ def handle(service, req, caller):
         fields.add("result")
     if op in ("headless_take", "headless_status") and "availableModels" in req:
         fields.add("availableModels")
+        if "availableEfforts" in req:
+            fields.add("availableEfforts")
     role, proof = req.get("role"), req.get("runnerProof")
     if (set(req) != fields or not isinstance(role, str) or role not in getattr(service, "_headless_runner_roles", ())
             or (role == "zcode" and not zcode_registered(service))
@@ -799,19 +812,30 @@ def handle(service, req, caller):
             if not isinstance(run_id, str) or not HEX.fullmatch(run_id):
                 return {"ok": False, "code": "headless_run_stale"}
             catalog = None
+            efforts = {}
             if "availableModels" in req:
-                from .model_probe import ROLE_CLI_FLAGS, validate_model_override
+                from .model_probe import REASONING_EFFORTS, ROLE_CLI_FLAGS, validate_effort_override, validate_model_override
                 models = req["availableModels"]
                 if not isinstance(models, list) or len(models) > 128 or (models and not ROLE_CLI_FLAGS.get(role)):
                     return {"ok": False, "code": "bad_model_override"}
                 try:
                     catalog = frozenset(validate_model_override(model) for model in models)
+                    raw_efforts = req.get("availableEfforts", {})
+                    if (not isinstance(raw_efforts, dict) or not raw_efforts.keys() <= catalog
+                            or (raw_efforts and role not in ("codex", "dsh", "opencode"))):
+                        raise ValueError("bad_effort_override")
+                    for mid, values in raw_efforts.items():
+                        if not isinstance(values, list) or len(values) > len(REASONING_EFFORTS):
+                            raise ValueError("bad_effort_override")
+                        efforts[mid] = frozenset(
+                            validate_effort_override(value, supported_efforts=REASONING_EFFORTS) for value in values
+                        )
                 except ValueError:
                     return {"ok": False, "code": "bad_model_override"}
             if op == "headless_take":
                 response = _take(service, deployment, role, runtime, caller, run_id)
                 if response.get("ok") is True:
-                    _remember_models(service, role, catalog)
+                    _remember_models(service, role, catalog, efforts)
                 return response
             for attempt in service.store.rows("attempts", role=role):
                 lease = _lease(attempt)
@@ -845,7 +869,7 @@ def handle(service, req, caller):
                 if op == "headless_status":
                     if active:
                         service._headless_runner_live[role] = time.monotonic()
-                        _remember_models(service, role, catalog)
+                        _remember_models(service, role, catalog, efforts)
                     return {"ok": True, "active": active}
                 if not _result_valid(req["result"]):
                     return {"ok": False, "code": "headless_result_unverified"}
