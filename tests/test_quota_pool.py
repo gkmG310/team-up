@@ -496,7 +496,10 @@ class QuotaPoolTest(unittest.TestCase):
                 observed.append((url, options["method"], options["headers"].get("Authorization")))
                 if url == quota_pool._ENDPOINT_OPENCODE_GO_USAGE:
                     return 200, {}, {"weekly": {"usage": 1, "limit": 10}}
-                return 200, {}, {"usage": {"limit": 100, "remaining": 96}}
+                return 200, {}, {
+                    "usage": {"limit": "100", "remaining": "96"},
+                    "limits": [{"detail": {"limit": "200", "remaining": "100"}, "window": {"duration": 300}}],
+                }
 
             with (patch.object(Path, "home", return_value=home),
                   patch.object(quota_pool, "_is_default_cc_switch_dir", return_value=True),
@@ -505,6 +508,7 @@ class QuotaPoolTest(unittest.TestCase):
                 data = quota_pool.read_quota_pools(cc, http_fetcher=fetch, force_refresh=True)
                 pool = next(p for p in data["pools"].values() if p["provider"] == "kimi_official")
                 self.assertEqual(pool["status"], "ok")
+                self.assertEqual([window["pct"] for window in pool["subPools"]], [50.0, 96.0])
                 self.assertNotIn("reauthRole", pool)
                 self.assertEqual(data["pools"][data["bindings"]["kimicode"]]["provider"], "opencode_go")
                 self.assertIn((quota_pool._ENDPOINT_KIMI_USAGE, "GET", f"Bearer {native_key}"), observed)
@@ -520,6 +524,13 @@ class QuotaPoolTest(unittest.TestCase):
                 observed.clear()
                 quota_pool.read_quota_pools(cc, http_fetcher=fetch, force_refresh=True)
                 self.assertFalse(any(native_key in str(item) for item in observed))
+
+    def test_kimi_quota_counts_reject_invalid_limits_and_allow_numeric_strings(self) -> None:
+        parse = quota_pool._parse_kimi_usage
+        self.assertEqual(parse({"usage": {"limit": "4", "used": "1"}})[0]["pct"], 75.0)
+        self.assertEqual(parse({"usage": {"limit": "4", "remaining": "-1"}})[0]["pct"], 0.0)
+        for invalid in ("NaN", "1e999", "9" * 100, "0", True, None):
+            self.assertEqual(parse({"usage": {"limit": invalid, "remaining": "1"}}), [])
 
     def test_dsh_uses_only_the_active_service_and_exact_issuer(self) -> None:
         key, official = "fixture-deepseek-api-key", "fixture-deepseek-platform-token"

@@ -766,6 +766,33 @@ def _parse_opencode_usage(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
+def _kimi_remaining_percent(detail: Mapping[str, Any]) -> float | None:
+    def number(value: object) -> float | None:
+        # The official API encodes quota counts as decimal strings as well
+        # as JSON numbers. Pathological strings and non-finite values are
+        # invalid quota data and must not produce a percentage.
+        if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,24}(?:\.[0-9]{1,8})?", value):
+            value = float(value)
+        if type(value) not in (int, float):
+            return None
+        try:
+            result = float(value)
+        except OverflowError:
+            return None
+        return result if math.isfinite(result) else None
+
+    limit = number(detail.get("limit"))
+    if limit is None or limit <= 0:
+        return None
+    remaining = number(detail.get("remaining"))
+    if remaining is None:
+        used = number(detail.get("used"))
+        if used is None:
+            return None
+        remaining = limit - used
+    return min(1.0, max(0.0, remaining / limit)) * 100
+
+
 def _parse_kimi_usage(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
     subpools: list[dict[str, Any]] = []
     limits = payload.get("limits")
@@ -775,15 +802,7 @@ def _parse_kimi_usage(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
                 continue
             detail = lim.get("detail") if isinstance(lim.get("detail"), Mapping) else lim
             window = lim.get("window") if isinstance(lim.get("window"), Mapping) else {}
-            limit_v = detail.get("limit")
-            rem_v = detail.get("remaining")
-            used_v = detail.get("used")
-            pct = None
-            if isinstance(limit_v, (int, float)) and not isinstance(limit_v, bool) and limit_v > 0:
-                if isinstance(rem_v, (int, float)) and not isinstance(rem_v, bool):
-                    pct = (float(rem_v) / float(limit_v)) * 100.0
-                elif isinstance(used_v, (int, float)) and not isinstance(used_v, bool):
-                    pct = (1.0 - float(used_v) / float(limit_v)) * 100.0
+            pct = _kimi_remaining_percent(detail)
             if pct is None:
                 continue
             dur = window.get("duration")
@@ -792,15 +811,7 @@ def _parse_kimi_usage(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
 
     usage = payload.get("usage")
     if isinstance(usage, Mapping):
-        limit_v = usage.get("limit")
-        rem_v = usage.get("remaining")
-        used_v = usage.get("used")
-        pct = None
-        if isinstance(limit_v, (int, float)) and not isinstance(limit_v, bool) and limit_v > 0:
-            if isinstance(rem_v, (int, float)) and not isinstance(rem_v, bool):
-                pct = (float(rem_v) / float(limit_v)) * 100.0
-            elif isinstance(used_v, (int, float)) and not isinstance(used_v, bool):
-                pct = (1.0 - float(used_v) / float(limit_v)) * 100.0
+        pct = _kimi_remaining_percent(usage)
         if pct is not None:
             subpools.append(_subpool("每周额度", pct, _fmt_reset_iso(usage.get("resetTime"))))
     return subpools
@@ -905,6 +916,16 @@ def _kimi_config(home: Path) -> tuple[str, str]:
     opts = _mapping(providers.get(provider)) if isinstance(provider, str) else {}
     url = opts.get("base_url")
     return (url if isinstance(url, str) else ""), _literal_token(opts.get("api_key"))
+
+
+def _kimi_managed_region(home: Path) -> str | None:
+    try:
+        marker = cc_switch_engine._pinned_read_bytes(
+            home / ".kimi-code" / "region", expected_root=home, max_bytes=32
+        ).decode("ascii").strip()
+    except (OSError, ValueError):
+        return None
+    return marker if marker in ("mainland-cn", "global") else None
 
 
 def _yaml_literal(document: str, name: str, indent: int) -> str:
@@ -1281,6 +1302,7 @@ def _collect_all_pools(
     kimi_accounts = dict(_mapping(_mapping(kimi_data).get("accounts")))
     kimi_service = native.get("kimicode", {}).get("quotaService", "kimi_official")
     managed = "managed:kimi-code"
+    native_region = None
     if home is not None:
         native_kimi = _safe_read_json(home / ".kimi-code" / "credentials" / "kimi-code.json")
         dismissed = _mapping(kimi_data).get("dismissed")
@@ -1293,6 +1315,7 @@ def _collect_all_pools(
             identity = ({k: cached[k] for k in ("email", "nickname", "user_id", "base_url", "baseUrl") if k in cached}
                         if current_access and current_access == cached_access else {})
             kimi_accounts[managed] = {**identity, **native_kimi}
+            native_region = _kimi_managed_region(home)
         if not kimi_accounts and not is_dismissed:
             kimi_accounts[managed] = {}
     if kimi_accounts:
@@ -1315,7 +1338,8 @@ def _collect_all_pools(
                 host = urlsplit(str(base)).hostname
             except ValueError:
                 host = None
-            region = "global" if host in ("api.kimi.ai", "kimi.ai") else "mainland-cn"
+            region = ((native_region if aid == managed and not (acct.get("base_url") or acct.get("baseUrl")) else None)
+                      or ("global" if host in ("api.kimi.ai", "kimi.ai") else "mainland-cn"))
             if refresh and (not tok or (expires is not None and expires <= time.time())):
                 status, st_text, subpools, note = "refresh_pending", "凭据待 Kimi CLI 续期", [], "credential_refresh_pending"
             elif not tok:
