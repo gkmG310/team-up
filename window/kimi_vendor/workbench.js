@@ -3804,7 +3804,7 @@
     const [originLabel, originIcon] = hostOrigin(role);
     const originChip = node("span", "", "workbench-origin-chip");
     originChip.append(svgIcon(originIcon), document.createTextNode(originLabel));
-    select.append(node("span", name, "workbench-session-name"), originChip);
+    select.append(agentAvatar(role, "is-sm"), node("span", name, "workbench-session-name"), originChip);
     const details = node("div", "", "workbench-session-details");
     select.addEventListener("click", () => {
       focusedRole = focusedRole === role ? "" : role;
