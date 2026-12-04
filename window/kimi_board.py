@@ -110,6 +110,8 @@ OPS_CLI_REPIN_PATH = "/api/ops/cli-repin"
 OPS_REWIRE_STATUS_PATH = "/api/ops/rewire-status"
 OPS_UPGRADE_STATUS_PATH = "/api/ops/upgrade-status"
 OPS_TRAY_FOCUS_PATH = "/api/ops/tray-focus"
+KIMI_SUBSCRIPTION_OPEN_PATH = "/api/ops/kimi-subscription"
+_KIMI_SUBSCRIPTION_URL = "https://www.kimi.com/settings/subscription"
 OPS_CREDENTIAL_DIALOG_PATH = "/api/ops/credential-dialog"
 HOST_MODES_PATH = "/api/hosts/mode"
 OFFICIAL_LOGIN_ARGS = {
@@ -5576,6 +5578,28 @@ def make_handler(
                 result.update(_login_failure(role, config_error))
             self._draft_json(200, result)
 
+        def _kimi_subscription_open_post(self) -> None:
+            from trisession.admin_auth import active_console_session_id
+            from trisession.cc_switch_engine import _medium_desktop_identity
+
+            data = self._read_json_post(max_bytes=32)
+            if data is None:
+                return
+            if data:
+                self._draft_error(400, "bad_request")
+                return
+            token = get_current_windows_token_identity()
+            if (os.name != "nt" or not _medium_desktop_identity(token)
+                    or not token.session_id or token.session_id != active_console_session_id()):
+                self._draft_error(403, "medium_desktop_required")
+                return
+            try:
+                os.startfile(_KIMI_SUBSCRIPTION_URL, "open")
+            except OSError:
+                self._draft_error(503, "subscription_open_unavailable")
+                return
+            self._draft_json(200, {"ok": True})
+
         def do_POST(self) -> None:  # noqa: N802
             if not shared or draft_call is None:
                 self.send_error(501)
@@ -5637,6 +5661,9 @@ def make_handler(
                 return
             if path == APPROVAL_FOCUS_PATH:
                 self._approval_focus_post()
+                return
+            if path == KIMI_SUBSCRIPTION_OPEN_PATH:
+                self._kimi_subscription_open_post()
                 return
             if path == OPS_TRAY_FOCUS_PATH:
                 self._ops_tray_focus_post()

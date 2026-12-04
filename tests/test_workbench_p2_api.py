@@ -31,6 +31,32 @@ def _git(repo: Path, *args: str) -> str:
 
 
 class WorkbenchP2ApiTests(unittest.TestCase):
+    def test_kimi_subscription_action_opens_only_the_fixed_url_on_the_active_desktop(self):
+        window = load_window()
+        with patch(__name__ + ".load_window", return_value=window):
+            server, origin, _, _ = self._start_server()
+        port = server.server_port
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+        path = "/api/ops/kimi-subscription"
+        if window.os.name != "nt":
+            self.assertEqual(self._req(port,"POST",path,body={},headers=headers)[0],403)
+            return
+        with (patch.object(window.os,"startfile") as start,
+              patch.object(window,"get_current_windows_token_identity",return_value=Mock(session_id=3)),
+              patch("trisession.cc_switch_engine._medium_desktop_identity",return_value=True) as medium,
+              patch("trisession.admin_auth.active_console_session_id",return_value=3) as active):
+            self.assertEqual(self._req(port,"POST",path,body={},headers={**headers,"Origin":"https://example.org"})[0],403)
+            self.assertEqual(self._req(port,"POST",path,body={"url":"https://example.org"},headers=headers)[0],400)
+            active.return_value=9
+            self.assertEqual(self._req(port,"POST",path,body={},headers=headers)[0],403)
+            active.return_value=3
+            medium.return_value=False
+            self.assertEqual(self._req(port,"POST",path,body={},headers=headers)[0],403)
+            start.assert_not_called()
+            medium.return_value=True
+            self.assertEqual(self._req(port,"POST",path,body={},headers=headers)[0],200)
+            start.assert_called_once_with("https://www.kimi.com/settings/subscription","open")
+
     def test_zcode_effort_preference_can_only_target_the_verified_default_model(self):
         role = {
             "defaultModel": "pinned-model", "supportsCliOverride": False, "supportsEffortOverride": True,

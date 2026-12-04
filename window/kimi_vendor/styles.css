@@ -547,7 +547,7 @@ main { padding: 16px 0 32px; }
 [data-theme="dark"] .agent-icon-img.is-codex { filter: invert(1); }
 
 .agent-avatar.is-agent-lead {
-  background: linear-gradient(135deg, #4f46e5, #6366f1); color: #fff;
+  background: var(--surface); border: 1px solid var(--line-strong);
 }
 .agent-avatar.is-lg.is-agent-lead .icon { width: 18px; height: 18px; }
 .agent-avatar.is-md.is-agent-lead .icon { width: 16px; height: 16px; }

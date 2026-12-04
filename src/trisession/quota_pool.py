@@ -795,27 +795,28 @@ def _parse_opencode_usage(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
-def _kimi_remaining_percent(detail: Mapping[str, Any]) -> float | None:
-    def number(value: object) -> float | None:
-        # The official API encodes quota counts as decimal strings as well
-        # as JSON numbers. Pathological strings and non-finite values are
-        # invalid quota data and must not produce a percentage.
-        if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,24}(?:\.[0-9]{1,8})?", value):
-            value = float(value)
-        if type(value) not in (int, float):
-            return None
-        try:
-            result = float(value)
-        except OverflowError:
-            return None
-        return result if math.isfinite(result) else None
+def _kimi_usage_number(value: object) -> float | None:
+    # The official API encodes quota counts as decimal strings as well
+    # as JSON numbers. Pathological strings and non-finite values are
+    # invalid quota data and must not produce a percentage.
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,24}(?:\.[0-9]{1,8})?", value):
+        value = float(value)
+    if type(value) not in (int, float):
+        return None
+    try:
+        result = float(value)
+    except OverflowError:
+        return None
+    return result if math.isfinite(result) else None
 
-    limit = number(detail.get("limit"))
+
+def _kimi_remaining_percent(detail: Mapping[str, Any]) -> float | None:
+    limit = _kimi_usage_number(detail.get("limit"))
     if limit is None or limit <= 0:
         return None
-    remaining = number(detail.get("remaining"))
+    remaining = _kimi_usage_number(detail.get("remaining"))
     if remaining is None:
-        used = number(detail.get("used"))
+        used = _kimi_usage_number(detail.get("used"))
         if used is None:
             return None
         remaining = limit - used
@@ -843,7 +844,23 @@ def _parse_kimi_usage(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
         pct = _kimi_remaining_percent(usage)
         if pct is not None:
             subpools.append(_subpool("每周额度", pct, _fmt_reset_iso(usage.get("resetTime"))))
-    return subpools
+    usages = payload.get("usages")
+    if not isinstance(usages, Mapping):
+        return subpools
+    for key, label in (("limit_5h", "5 小时额度"), ("limit_7d", "每周额度")):
+        detail = usages.get(key)
+        if not isinstance(detail, Mapping):
+            continue
+        ratio = _kimi_usage_number(detail.get("used_ratio"))
+        if ratio is None or not 0 <= ratio <= 1:
+            continue
+        previous_reset = next((item["reset"] for item in subpools
+                               if item["name"] == label and item["reset"]), "")
+        reset = _fmt_reset_iso(detail.get("reset_time") or detail.get("reset_at") or detail.get("resetTime"))
+        subpools = [item for item in subpools if item["name"] != label]
+        subpools.append(_subpool(label, (1 - ratio) * 100, reset or previous_reset))
+    order = {"5 小时额度": 0, "每周额度": 2}
+    return sorted(subpools, key=lambda item: order.get(item["name"], 1))
 
 
 def _cached_agy_quota(payload: object) -> tuple[list[dict[str, Any]], float | None]:

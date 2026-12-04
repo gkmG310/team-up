@@ -548,6 +548,27 @@ class QuotaPoolTest(unittest.TestCase):
             self.assertTrue(recent["pools"][POOL_ID]["stale"])
             self.assertEqual(expired["pools"][POOL_ID]["subPools"], [])
 
+    def test_kimi_usage_ratios_keep_two_decimals_and_replace_matching_windows(self):
+        reset = "2099-12-01T00:00:00Z"
+        payload = {
+            "limits": [
+                {"window": {"duration": 300}, "detail": {"limit": 4, "remaining": 1, "resetTime": reset}},
+                {"window": {"duration": 300}, "detail": {"limit": 4, "remaining": 2}},
+            ],
+            "usage": {"limit":10,"remaining":1},
+            "usages": {"limit_5h":{"used_ratio":0},"limit_7d":{"used_ratio":"0.0507"}},
+        }
+        windows = quota_pool._parse_kimi_usage(payload)
+        self.assertEqual([(x["name"],x["pct"]) for x in windows], [("5 小时额度",100.0),("每周额度",94.93)])
+        self.assertEqual(windows[1]["remainingRatio"], 0.9493)
+        self.assertTrue(windows[0]["reset"])
+        for invalid in (True, -0.1, 1.1, float("nan"), {"value":0}):
+            payload["usages"]["limit_5h"]["used_ratio"] = invalid
+            self.assertEqual(quota_pool._parse_kimi_usage(payload)[0]["pct"],25.0)
+        del payload["limits"]
+        payload["usages"]["limit_5h"]["used_ratio"] = 1
+        self.assertEqual(quota_pool._parse_kimi_usage(payload)[0]["pct"],0.0)
+
     def test_kimi_quota_counts_reject_invalid_limits_and_allow_numeric_strings(self) -> None:
         parse = quota_pool._parse_kimi_usage
         self.assertEqual(parse({"usage": {"limit": "4", "used": "1"}})[0]["pct"], 75.0)

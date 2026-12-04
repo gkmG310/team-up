@@ -94,6 +94,67 @@ def _seed_host_env(home: Path) -> list[str]:
 
 
 class ModelProbeTest(unittest.TestCase):
+    def test_opencode_reads_model_catalog_for_configured_models_without_variants(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp).resolve()
+            config = home / ".config/opencode/opencode.json"
+            config.parent.mkdir(parents=True)
+            models = {"custom": {"variants": {"high": {}}}, "disabled": {"variants": {}},
+                      "glm-5.3": {}, "kimi-k3.1-pro": {}, "mimo-v2.6-pro": {},
+                      "nonreasoning": {"reasoning": False}, "array": {"variants": [{"id": "max"}]},
+                      "console-only": {}}
+            config.write_text(json.dumps({
+                "model": "opencode-go/glm-5.3", "providers": {
+                    "opencode-go": {"models": [{"id": name, **detail} for name, detail in models.items()]},
+                },
+            }),encoding="utf-8")
+            path = home / ".local/share/opencode/opencode.db"
+            path.parent.mkdir(parents=True)
+            reasoning = {"effort": ["low", "high", "max", "invalid", "low"],
+                         "default": {"type": "effort", "value": "max"}}
+            catalog = {"opencode": {"models": {
+                name: {"capabilities":{"reasoning": reasoning}}
+                for name in ("not-configured", "console-only")
+            }}, "opencode-go": {"models": {
+                **{name: {"capabilities": {"reasoning": reasoning}}
+                   for name in ("glm-5.3", "custom", "disabled", "nonreasoning")},
+                "kimi-k3.1-pro": {"capabilities":{"reasoning": reasoning}},
+                "mimo-v2.6-pro": {"capabilities":{"reasoning": {"supported": True}}},
+            }}}
+            def probe():
+                data = model_probe._probe_opencode(home, [], False)
+                self.assertFalse(data["stale"])
+                return {m["id"].split("/",1)[1]:m for m in data["availableModels"]}
+
+            self.assertNotIn("supportedEfforts", probe()["glm-5.3"])
+            path.write_bytes(b"corrupt fixture")
+            self.assertNotIn("supportedEfforts", probe()["glm-5.3"])
+            path.unlink()
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute("CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT)")
+                conn.execute("INSERT INTO kv VALUES (?,?)",
+                             ("models-dev:v4:catalog", json.dumps({"body":json.dumps(catalog)})))
+                conn.commit()
+            before = path.read_bytes()
+            result = probe()
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(result["glm-5.3"]["supportedEfforts"], ["low","high","max"])
+            self.assertEqual(result["kimi-k3.1-pro"]["defaultEffort"], "max")
+            self.assertEqual(result["custom"]["supportedEfforts"], ["high"])
+            self.assertEqual(result["array"]["supportedEfforts"], ["max"])
+            for name in ("disabled", "mimo-v2.6-pro", "nonreasoning", "console-only"):
+                self.assertNotIn("supportedEfforts", result[name])
+            self.assertNotIn("not-configured", result)
+            from scripts import headless_desktop as desktop
+            with patch.object(desktop, "probe_host_models", return_value={
+                "roles": {"opencode": model_probe._probe_opencode(home, [], False)},
+            }):
+                argv = desktop.command("opencode", Path("opencode.exe"), home, {
+                    "requestedModel": "opencode-go/glm-5.3", "requestedEffort": "high",
+                    "prompt": "fixture", "id":"fixture",
+                })
+                self.assertEqual(argv[argv.index("-m")+1],"opencode-go/glm-5.3#high")
+
     def test_approved_agy_models_retain_six_families_and_exact_effort_variant_ids(self) -> None:
         native_ids = [
             "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-4-neon-low",

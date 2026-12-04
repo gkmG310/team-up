@@ -485,6 +485,37 @@ def _probe_codex(
     }
 
 
+def _opencode_catalog_reasoning(home: Path, provider_ids: set[str]) -> dict[str, Mapping[str, Any]]:
+    path = home / ".local" / "share" / "opencode" / "opencode.db"
+    if not provider_ids:
+        return {}
+    try:
+        for suffix in ("-wal", "-shm", "-journal"):
+            cc_switch_engine._assert_no_reparse_ancestors(path.with_name(path.name + suffix))
+        with cc_switch_engine._provider_database(path, readonly=True) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            row = conn.execute(
+                "SELECT value FROM kv WHERE key=? AND length(CAST(value AS BLOB)) <= ?",
+                ("models-dev:v4:catalog", 24 * 1024 * 1024),
+            ).fetchone()
+        if row is None or not isinstance(row[0], (str, bytes)):
+            return {}
+        catalog = json.loads(row[0])
+        body = catalog.get("body") if isinstance(catalog, Mapping) else None
+        catalog = json.loads(body) if isinstance(body, str) else body
+    except (OSError, sqlite3.Error, ValueError, RecursionError):
+        return {}
+    if not isinstance(catalog, Mapping):
+        return {}
+    result = {}
+    for provider_id in provider_ids:
+        provider = catalog.get(provider_id)
+        models = provider.get("models") if isinstance(provider, Mapping) else None
+        if isinstance(models, Mapping):
+            result[provider_id] = models
+    return result
+
+
 def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) -> dict[str, Any]:
     primary = home / ".config" / "opencode" / "opencode.json"
     fallback = home / ".opencode" / "config.json"
@@ -511,7 +542,7 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
                 or (enabled is not None and (not isinstance(enabled, list) or prefix not in enabled))):
             candidates, default_model = [], None
         else:
-            providers = data.get("provider")
+            providers = data.get("provider", data.get("providers"))
             active_settings = None
             if isinstance(providers, Mapping):
                 active_settings = providers.get(prefix)
@@ -529,6 +560,12 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
                     for key, detail in raw_models.items():
                         if isinstance(detail, Mapping):
                             ids = _extract_model_ids({key: detail}, prefix=prefix)
+                            if len(ids) == 1 and ids[0].startswith(prefix + "/"):
+                                metadata[ids[0]] = detail
+                elif isinstance(raw_models, list):
+                    for detail in raw_models:
+                        if isinstance(detail, Mapping):
+                            ids = _extract_model_ids([detail], prefix=prefix)
                             if len(ids) == 1 and ids[0].startswith(prefix + "/"):
                                 metadata[ids[0]] = detail
             if prefix == "opencode-go" and active_settings is None:
@@ -550,16 +587,52 @@ def _probe_opencode(home: Path, db_provs: list[dict[str, Any]], db_err: bool) ->
     if default_model:
         candidates = [default_model] + candidates
     avail = _dedup_models(candidates)
+    fallback_ids = set()
     for entry in avail:
         detail = metadata.get(entry["id"], {})
-        variants = detail.get("variants")
-        if isinstance(variants, Mapping):
-            efforts = _supported_efforts({
-                name: value for name, value in variants.items()
-                if isinstance(value, Mapping) and value.get("disabled") is not True
-            })
-            if efforts:
-                entry["supportedEfforts"] = efforts
+        caps = detail.get("capabilities")
+        reasoning = caps.get("reasoning") if isinstance(caps, Mapping) else None
+        if ("variants" not in detail and detail.get("reasoning") is not False
+                and not (isinstance(reasoning, Mapping) and reasoning.get("supported") is False)):
+            fallback_ids.add(entry["id"])
+    providers = {model.split("/", 1)[0] for model in fallback_ids if "/" in model}
+    catalog = _opencode_catalog_reasoning(home, providers)
+    catalog_used = False
+    for entry in avail:
+        model = entry["id"]
+        detail = metadata.get(model, {})
+        efforts = []
+        default = None
+        if "variants" in detail:
+            variants = detail["variants"]
+            if isinstance(variants, Mapping):
+                efforts = _supported_efforts({
+                    name: value for name, value in variants.items()
+                    if isinstance(value, Mapping) and value.get("disabled") is not True
+                })
+            elif isinstance(variants, list):
+                efforts = _supported_efforts([
+                    item.get("id") for item in variants
+                    if isinstance(item, Mapping) and item.get("disabled") is not True
+                ])
+        elif model in fallback_ids:
+            provider_id, slash, bare_id = model.partition("/")
+            model_info = catalog.get(provider_id, {}).get(bare_id) if slash else None
+            caps = model_info.get("capabilities") if isinstance(model_info, Mapping) else None
+            reasoning = caps.get("reasoning") if isinstance(caps, Mapping) else None
+            if isinstance(reasoning, Mapping) and reasoning.get("supported") is not False:
+                raw_efforts = reasoning.get("effort")
+                if isinstance(raw_efforts, list):
+                    efforts = _supported_efforts([level for level in raw_efforts if isinstance(level, str)])
+                default = reasoning.get("default")
+                catalog_used |= bool(efforts)
+        if efforts:
+            entry["supportedEfforts"] = efforts
+            if (isinstance(default, Mapping) and default.get("type") == "effort"
+                    and default.get("value") in efforts):
+                entry["defaultEffort"] = default["value"]
+    if catalog_used:
+        sources.append("opencode_catalog")
     return {
         "defaultModel": default_model,
         "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
