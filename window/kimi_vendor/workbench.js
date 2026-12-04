@@ -298,6 +298,8 @@
   let strictPendingDraft = null;
   let strictPendingTask = null;
   let modalMode = "high-il-pending";
+  let modalStartRequestId = "";
+  let modalGeneration = 0;
   let lastAutoModalFingerprint = "";
   let currentRequest = "";
   let pollOffset = 0;
@@ -4681,6 +4683,8 @@
   function closeApprovalModal() {
     if (!approvalModal || approvalModal.hidden) return;
     approvalModal.classList.remove("is-open");
+    modalGeneration += 1;
+    modalStartRequestId = "";
     approvalModalFeedback.hidden = true;
     approvalModalFeedback.textContent = "";
     approvalModalFeedback.className = "approval-modal-feedback";
@@ -4708,6 +4712,9 @@
   function openApprovalModal(mode, draftObj, targetTask) {
     if (!approvalModal) return;
     modalMode = mode;
+    modalGeneration += 1;
+    modalStartRequestId = "";
+    approvalModalConfirm.disabled = false;
     approvalModalFeedback.hidden = true;
     approvalModalFeedback.textContent = "";
     approvalModalFeedback.className = "approval-modal-feedback";
@@ -4743,7 +4750,10 @@
       } else {
         approvalModalTitle.textContent = "需要你确认";
         const taskLabel = cleanText(effectiveTarget?.title || snapshot.task?.title, "当前协作任务");
-        const isPendingDraft = effectiveTarget?.kind !== "live" && effectiveTarget?.status === "approval" && Boolean(effectiveTarget?.draft);
+        const startRequest = requests.get(effectiveTarget?.requestId);
+        const isPendingDraft = effectiveTarget?.kind !== "live" && startRequest?.state === "pending"
+          && startRequest.task === effectiveTarget;
+        if (isPendingDraft) modalStartRequestId = effectiveTarget.requestId;
         const nonCodex = active.filter((a) => a.id !== "codex");
         const allReturned = nonCodex.length > 0 && nonCodex.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
           || ["returned", "accepted"].includes(a.activity?.state));
@@ -4804,12 +4814,14 @@
       return;
     }
 
+    const focusGeneration = modalGeneration;
     approvalModalConfirm.disabled = true;
     const res = await apiJson("/api/approval/focus", {
       method: "POST",
       body: { title: "Team up · 人工确认" },
       timeoutMs: 5000,
     });
+    if (focusGeneration !== modalGeneration) return;
     approvalModalConfirm.disabled = false;
 
     if (res.ok && res.data?.ok === true) {
@@ -4983,9 +4995,9 @@
     if (activeView === "task") renderActiveWorkspace();
 
     const fp = waitingApproval ? `${snapshot.task?.id || ""}:${pending}:${stardust?.notification || ""}` : "";
-    if (live && waitingApproval && fp && lastAutoModalFingerprint !== fp) {
+    if (live && waitingApproval && fp && lastAutoModalFingerprint !== fp && approvalModal?.hidden) {
       lastAutoModalFingerprint = fp;
-      if (approvalModal?.hidden) openApprovalModal("high-il-pending", null, findActiveTask());
+      openApprovalModal("high-il-pending", null, findActiveTask());
     }
   }
 
@@ -6714,6 +6726,9 @@
       request.taskId = value.taskId;
     }
     request.observedAt = Date.now();
+    if (modalStartRequestId === id && ["queued", "committed", "rejected", "expired", "stale"].includes(value.state)) {
+      closeApprovalModal();
+    }
     const task = request.task;
     if (!task || task.requestId !== id) return;
     syncDraftTaskState(request, value.state, request.position, value.taskId);

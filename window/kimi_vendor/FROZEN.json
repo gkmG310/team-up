@@ -9,7 +9,7 @@
     "public-projection.js": "FD23B9F258F3885766E7144657BF9507C96DFB34C105F8C71359A312EA7466A5",
     "styles.css": "EC239A558840215E451BECA5BE7D88F3F14286D0BB1DC3F272FD907645F7A0A1",
     "window-status.js": "EDFDC2143C7033AD219C4116ED17F0D98B37682C17C60B7626ED038F7AAD1B95",
-    "workbench.js": "BCD0330187467C8EB99580F841E6922801AABF7FD133FBBE33F9F41338EC3DB7"
+    "workbench.js": "9C83A90257E28791541D85528605851E96EE81AC0643C974C1B66515BBBD856A"
   },
   "note": "Kimi R2 read-only window integrated through trisession.kimi_contract; backend DSH 2.1 projection adapted at window boundary.",
   "integration": "Team up v3 local cockpit, FIFO status and sealed redacted review"

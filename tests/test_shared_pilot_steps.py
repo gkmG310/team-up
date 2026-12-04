@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from contextlib import closing
 
 from trisession import shared_pilot_steps as steps
-from trisession.core import Service
+from trisession.core import DomainError, Service
 from trisession.admin_auth import AdminTokenContext
 
 
@@ -320,6 +320,25 @@ class SharedPilotStepTests(unittest.TestCase):
                                            {'state_root': directory, 'service_sid': 'synthetic'})
             self.assertEqual(len(list(summary_dir.iterdir())), 1)
             self.assertEqual(svc.handback.call_count, 1)
+
+            svc.participants.return_value = ['codex', 'zcode']
+            svc._latest_receipt.side_effect = receipt
+            with patch('trisession.admin_auth.verify_protected_path', return_value=True):
+                svc._shared_codex_handback('T-20261128-123456-abcdef', 1, 'summary-zcode',
+                                           {'state_root': directory, 'service_sid': 'synthetic'})
+            path = Path(svc.handback.call_args.kwargs['artifacts'][0]['path'])
+            self.assertEqual(json.loads(path.read_bytes())['branches'], [
+                {'role': 'zcode', 'attempt': 1, 'handback': 'R-zcode', 'review': 'V-zcode',
+                 'commit': 'a' * 40, 'artifact_sha256': 'b' * 64},
+            ])
+            svc._latest_receipt.return_value = None
+            svc._latest_receipt.side_effect = None
+            with patch('trisession.admin_auth.verify_protected_path', return_value=True), \
+                    self.assertRaises(DomainError) as missing:
+                svc._shared_codex_handback('T-20261128-123456-abcdef', 1, 'summary-zcode-incomplete',
+                                           {'state_root': directory, 'service_sid': 'synthetic'})
+            self.assertEqual(missing.exception.code, 'branches_not_accepted')
+            self.assertEqual(svc.handback.call_count, 2)
 
 
 if __name__ == '__main__':

@@ -2493,9 +2493,8 @@ class Service:
                 or self._controller_binding_problem(lead)[0] or not self._same_attempt_target(own_attempt, binding)):
             raise DomainError('stale_attempt', '主控当前尝试或绑定不可交回', exit_code=EXIT_BLOCKED)
         parts = []
-        participants = set(self.participants(task_id))
-        for role in ('dsh', 'kimiwork', 'opencode', 'kimicode', 'antigravity', 'codex'):
-            if role == lead or role not in participants:
+        for role in self.participants(task_id):
+            if role == lead:
                 continue
             branch = self.branch(task_id, role)
             if branch.get('write_scope') == 'scope:readonly':
