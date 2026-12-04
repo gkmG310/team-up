@@ -2901,9 +2901,7 @@ def _build_blueprint_strategies(
     excluded.update(excluded_workers)
     mentioned.difference_update(excluded)
     mentioned.discard(lead_role)
-    requested_zcode = "zcode" in mentioned
-    if requested_zcode and not allow_zcode:
-        raise ValueError("zcode_not_enrolled")
+    requested_zcode = allow_zcode and "zcode" in mentioned
     explicit_workers = [r for r in ROLES if r in mentioned]
     if requested_zcode:
         explicit_workers.insert(0, "zcode")

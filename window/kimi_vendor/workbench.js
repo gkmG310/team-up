@@ -2393,7 +2393,7 @@
           const curSpan = el.querySelector?.(".composer-model-role-cur");
           if (rid && curSpan) curSpan.textContent = shortModelLabel(rid);
         }
-        if (composerModelFlyoutEl && !composerModelFlyoutEl.contains(document.activeElement)) {
+        if (composerModelFlyoutEl && !composerModelFlyoutEl.contains?.(document.activeElement)) {
           renderComposerModelFlyout(activeModelHoverRole || nextRoleIds[0] || "codex");
         }
       } else {

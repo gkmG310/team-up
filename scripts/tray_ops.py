@@ -801,7 +801,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         except (OSError, ValueError):
             result = {"ok": False, "code": "tray_action_unavailable"}
-        print(json.dumps(result, ensure_ascii=False))
+        print(json.dumps(result))
         return 0 if result.get("ok") else 1
 
     if args.gui:
@@ -813,7 +813,7 @@ def main(argv: list[str] | None = None) -> int:
     rewire = host_rewire.inspect_hosts(Path.home())
     upg = upgrade_engine.read_upgrade_status()
     if args.status_json:
-        print(json.dumps({"ok": True, "rewire": rewire, "upgrade": upg}, ensure_ascii=False))
+        print(json.dumps({"ok": True, "rewire": rewire, "upgrade": upg}))
         return 0
     helper = None
     if args.service_control_sha256:
@@ -829,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
         pending_count=max(0, int(args.pending_count)),
         service_controls_available=helper is not None,
     )
-    print(json.dumps(menu, ensure_ascii=False))
+    print(json.dumps(menu))
     return 0
 
 

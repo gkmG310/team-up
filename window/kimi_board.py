@@ -3347,6 +3347,9 @@ def make_handler(
             quotas = self._live_quotas(snap_val) if isinstance(snap_val, dict) else {}
             models_snap = self._get_models_snapshot()
             try:
+                allow_zcode = bool(context and context.get("zcodeCliEnrolled") is True)
+                if production_blueprints and not allow_zcode and "zcode" in lead_router._blueprint_worker_mentions(prompt)[0]:
+                    raise ValueError("zcode_not_enrolled")
                 bp = lead_router.build_blueprint(
                     prompt,
                     lead_role=lead_role,
@@ -3355,7 +3358,7 @@ def make_handler(
                     project_id=project_id,
                     quotas=quotas,
                     models=models_snap,
-                    allow_zcode=bool(context and context.get('zcodeCliEnrolled') is True),
+                    allow_zcode=allow_zcode,
                 )
                 saved_models = self._load_saved_role_models()
                 roles_cat = models_snap.get("roles") if isinstance(models_snap, Mapping) else {}
@@ -5211,7 +5214,10 @@ def make_handler(
             try:
                 validated = self._validated_sealed_diff(values["task_ref"], values["role"])
             except RuntimeError as exc:
-                self._draft_error(404 if str(exc) == "board_diff_not_ready" else 503, "diff_unavailable")
+                if readable:
+                    self._draft_error(404, "readable_diff_unavailable")
+                else:
+                    self._draft_error(404 if str(exc) == "board_diff_not_ready" else 503, "diff_unavailable")
                 return
             except (OSError, ValueError):
                 self._draft_error(503, "diff_unavailable")

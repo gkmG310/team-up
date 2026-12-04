@@ -188,8 +188,16 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
         from trisession import lead_router
 
         prompt = "请只让Z-Code使用 opencode-go 的 DeepSeek 写一行测试标记。Codex 只读汇总；不要调用 OpenCode 或 DSH。"
-        with self.assertRaisesRegex(ValueError, "zcode_not_enrolled"):
-            lead_router.build_blueprint(prompt)
+        self.assertNotIn("zcode", lead_router.build_blueprint(prompt)["plan"])
+        with tempfile.TemporaryDirectory() as tmp:
+            server, origin, _, _ = self._start_server(
+                draft_call=lambda op, **_kw: {"ok": op == "blueprint_context", "baseCommit": "f" * 40},
+                shared_config_dir=Path(tmp), models_provider=lambda: {"roles": {}},
+            )
+            status, raw, _ = self._req(server.server_port, "POST", "/api/lead/blueprint",
+                                       body={"prompt": prompt}, headers=self._post_headers(origin))
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(raw)["code"], "zcode_not_enrolled")
         for strategy in ("multi", "dual"):
             bp = lead_router.build_blueprint(prompt, strategy_id=strategy, allow_zcode=True)
             self.assertEqual(set(bp["plan"]), {"codex", "zcode"})
