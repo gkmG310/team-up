@@ -5700,8 +5700,9 @@ def make_handler(
             }
             if self._cli_request:
                 reg = self._resolve_registered_window()
-                registered, pid, _ = policy_bridge._validate_registered_window(reg)
-                card["approvalReady"] = policy_bridge._verify_high_il_process(pid, reg)[0] if registered else False
+                source = policy_bridge.approval_readiness(reg, shared_config_dir)
+                card["approvalReady"] = source != "unverified"
+                card["approvalReadinessSource"] = source
             self._draft_json(200, {
                 "ok": True,
                 "statusCard": card,
