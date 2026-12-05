@@ -295,6 +295,28 @@ class HeadlessDesktopTests(unittest.TestCase):
         self.assertEqual(desktop._worker_outcome("antigravity", child), ("cli_failed", "tool_permission_denied", None))
         self.assertNotEqual(desktop._worker_outcome("dsh", child)[1], "tool_permission_denied")
 
+    @unittest.skipUnless(os.name == "nt", "requires a real Windows Job Object")
+    def test_pre_resume_timeout_drains_windows_job_before_returning(self):
+        from trisession import headless_job
+
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder) / "work"
+            workspace.mkdir()
+            create = headless_job._create_suspended
+
+            def delayed_create(*args, **kwargs):
+                create(*args, **kwargs)
+                time.sleep(0.08)
+
+            with patch.object(headless_job, "_create_suspended", side_effect=delayed_create), \
+                    patch.object(headless_job, "_stop_and_wait", wraps=headless_job._stop_and_wait) as drain:
+                result = run_headless_process(
+                    [sys.executable, "-c", "raise SystemExit(99)"], workspace, timeout=0.01,
+                )
+            self.assertEqual((result.status, result.exit_code), ("timeout", 1))
+            drain.assert_called_once()
+            workspace.rmdir()
+
     def test_zcode_advertises_only_unlocked_verified_default(self):
         catalog = {"defaultModel": "current", "source": "zcode_verified_profile", "supportsEffortOverride": True,
                    "effortSelectionDigest": "f" * 64,

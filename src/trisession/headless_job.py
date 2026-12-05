@@ -209,6 +209,21 @@ def _drain_observed_output(readers, captured, limit, observer):
     return True
 
 
+def _stop_and_wait(api, job, process):
+    deadline = time.monotonic() + 5
+    if _active_processes(api, job):
+        _checked(api.TerminateJobObject(job, 1))
+        while _active_processes(api, job):
+            if time.monotonic() >= deadline:
+                raise OSError("headless process tree did not stop")
+            time.sleep(0.02)
+    wait = api.WaitForSingleObject(process, max(0, int((deadline - time.monotonic()) * 1000)))
+    if wait == 258:
+        raise OSError("headless process did not finish exiting")
+    if wait != 0:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                          output_limit: int = 8 * 1024 * 1024, cancelled=None,
                          env: Mapping[str, str] | None = None, appcontainer=None, job_name: str | None = None,
@@ -230,6 +245,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
         api.CloseHandle(job)
         raise PermissionError("verifier_job_already_exists")
     process = _ProcessInfo()
+    stop_attempted = False
     try:
         limits = _ExtendedLimits()
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -267,13 +283,8 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                 if time.monotonic() >= deadline:
                     status = "timeout"
                     break
-            if _active_processes(api, job):
-                _checked(api.TerminateJobObject(job, 1))
-                stopped = time.monotonic() + 5
-                while _active_processes(api, job):
-                    if time.monotonic() >= stopped:
-                        raise OSError("headless process tree did not stop")
-                    time.sleep(0.02)
+            stop_attempted = True
+            _stop_and_wait(api, job, process.process)
             code = win.DWORD()
             _checked(api.GetExitCodeProcess(process.process, ctypes.byref(code)))
             if readers:
@@ -286,6 +297,12 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             out = stdout.read(output_limit)
             return HeadlessProcessResult(status, code.value, out, stderr.read(output_limit - len(out)))
     finally:
-        for handle in (process.thread, process.process, job):
-            if handle:
-                api.CloseHandle(handle)
+        try:
+            if process.process and not stop_attempted:
+                # The deadline or cancellation can fire while the initial
+                # process is suspended. Job close alone only requests exit.
+                _stop_and_wait(api, job, process.process)
+        finally:
+            for handle in (process.thread, process.process, job):
+                if handle:
+                    api.CloseHandle(handle)
