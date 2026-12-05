@@ -439,6 +439,33 @@ class TeamUpCliTests(unittest.TestCase):
                          (409, "pool_cli_role_unavailable", ["antigravity"]))
         self.assertTrue(all(args["includePool"] for op, args in self.requests if op == "blueprint_context"))
 
+    def test_dispatch_keeps_saved_agy_variant_effort_without_worker_effort_catalog(self):
+        variants = {"claude-sonnet-5-5-xhigh": "xhigh", "claude-opus-5-5-max": "max"}
+        self.pool_context = {"controlRole": "codex", "approvalPolicy": "auto",
+                             "cliReadyRoles": ["antigravity"],
+                             "modelOverrideCatalog": {"antigravity": list(variants)}}
+        self.model_roles["antigravity"] = {
+            "supportsCliOverride": True,
+            "availableModels": [{"id": model, "effortLocked": True, "supportedEfforts": []}
+                                for model in variants],
+        }
+        data = self.spec(self.project())
+        del data["spec"]["participants"]
+        data["spec"].update(cards=[{"cardId": "fixture-card", "title": "Fixture", "summary": "Fixture",
+                                    "eligibleRoles": ["antigravity"], "paths": ["one.py"]}], rescueByLead=False)
+        for i, (model, effort) in enumerate(variants.items()):
+            with self.subTest(model=model):
+                self.assertEqual(self.request("POST", "/api/models/default",
+                                              {"role": "antigravity", "model": model, "effort": effort})[0], 200)
+                draft = {**data, "requestId": "start-" + f"{i + 1:032x}"}
+                status, preview = self.request("POST", "/api/cli/dispatch", {**draft, "dryRun": True})
+                self.assertEqual(status, 200, preview)
+                status, result = self.request("POST", "/api/cli/dispatch", draft)
+                self.assertEqual(status, 202, result)
+                wire = next(payload for op, payload in reversed(self.requests) if op == "propose_task")
+                self.assertEqual(wire["modelOverrides"], {"antigravity": model})
+                self.assertEqual(wire["effortOverrides"], {"antigravity": effort})
+
     def test_preview_reports_correct_model_family_and_preserves_runtime_blockers(self):
         self.pool_context = {"controlRole": "antigravity", "approvalPolicy": "auto",
                              "cliReadyRoles": ["dsh", "antigravity"], "modelOverrideCatalog": {"antigravity": ["gemini-3"]}}

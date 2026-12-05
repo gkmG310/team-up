@@ -213,7 +213,7 @@ def _legacy(current_path):
 
 def inspect_legacy(source, *, legacy_root, current_db):
     """Read only an inert, bounded copy from the explicitly selected legacy workbench."""
-    if source:
+    if source is not None:
         origin = Path(project_store._workspace_path(source))
         candidates = [origin]
     else:

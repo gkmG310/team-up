@@ -88,6 +88,40 @@ class WorkbenchP2ApiTests(unittest.TestCase):
             "role": "zcode", "model": None, "effort": None,
         }, headers=headers)[0], 200)
 
+    def test_browser_blueprint_keeps_saved_agy_effort_when_registered_levels_are_missing(self):
+        role = "antigravity"
+        model = "claude-opus-5-5-max"
+        context = {"ok": True, "baseCommit": "1" * 40, "modelOverrideCatalog": {role: [model]}}
+
+        def draft_call(op, **args):
+            if op == "blueprint_context":
+                return context
+            if op == "register_blueprint_revision":
+                return {"ok": True, "revision": args["revision"], "blueprintDigest": args["blueprintDigest"]}
+            return {"ok": False}
+
+        catalog = {"roles": {role: {"supportsCliOverride": True,
+                                    "availableModels": [{"id": model, "effortLocked": True, "supportedEfforts": []}]}}}
+        with tempfile.TemporaryDirectory() as config:
+            server, origin, _, _ = self._start_server(shared_config_dir=Path(config), draft_call=draft_call,
+                                                       models_provider=lambda **_: catalog)
+            headers = {"Origin": origin, "Content-Type": "application/json"}
+            status, raw, _ = self._req(server.server_port, "POST", "/api/models/default", headers=headers,
+                                       body={"role": role, "model": model, "effort": "max"})
+            self.assertEqual(status, 200, raw)
+            payload = {"prompt": "Use Antigravity to implement src/worktrees/antigravity_slice_1.py",
+                       "leadRole": "codex", "strategyId": "dual"}
+            status, raw, _ = self._req(server.server_port, "POST", "/api/lead/blueprint", headers=headers, body=payload)
+            self.assertEqual(status, 200, raw)
+            blueprint = json.loads(raw)["blueprint"]
+            self.assertEqual(blueprint["executionModes"][role], "cli")
+            self.assertEqual(blueprint["modelOverrides"].get(role), model)
+            self.assertEqual(blueprint["effortOverrides"].get(role), "max")
+            context["modelOverrideCatalog"] = {}
+            status, raw, _ = self._req(server.server_port, "POST", "/api/lead/blueprint", headers=headers, body=payload)
+            self.assertEqual(status, 200, raw)
+            self.assertNotIn(role, json.loads(raw)["blueprint"].get("modelOverrides", {}))
+
     def test_runtime_mode_preference_is_per_host_and_frozen_on_first_dispatch_request(self):
         def draft_call(op, **payload):
             if op == "propose_task":

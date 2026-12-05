@@ -99,6 +99,14 @@ class CrossVersionProfileTests(unittest.TestCase):
             return status, json.loads(body)
 
         self.assertEqual(post({"source": str(source)}, Origin=origin)[0], 403)
+        with closing(sqlite3.connect(source)) as source_conn, \
+                closing(sqlite3.connect(auto_source / source.name)) as default_conn:
+            source_conn.backup(default_conn)
+        default_status, default_preview = post({})
+        self.assertEqual(default_status, 200, default_preview)
+        self.assertFalse(default_preview["applied"])
+        rejected_status, rejected = post({"source": "", "confirmation": default_preview["sha256"]})
+        self.assertEqual((rejected_status, rejected["code"]), (409, "bad_profile_import"))
         status, preview = post({"source": str(source)})
         self.assertEqual(status, 200, preview)
         self.assertFalse(preview["applied"])

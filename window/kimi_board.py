@@ -2902,8 +2902,11 @@ def make_handler(
             registered_models = context.get("modelOverrideCatalog") or {}
             registered_efforts = context.get("modelEffortCatalog") or {}
             for role, (model, effort) in self._load_saved_role_models().items():
-                if (modes.get(role) == "cli" and role not in overrides and model in registered_models.get(role, ())
-                        and (effort in registered_efforts.get(role, {}).get(model, ()) or effort is None and role != "zcode")):
+                if modes.get(role) != "cli" or role in overrides or model not in registered_models.get(role, ()):
+                    continue
+                role_efforts = registered_efforts.get(role) or {}
+                supported = model_probe.selection_efforts(role, model, role_efforts.get(model, ()))
+                if effort in supported or effort is None and role != "zcode":
                     overrides[role] = model
                     if effort is not None:
                         efforts[role] = effort
@@ -4770,11 +4773,11 @@ def make_handler(
                         if effort is not None:
                             model = model_probe._model_entry(avail, clean_mid)
                             worker_efforts = registered_efforts.get(rk)
+                            registered_levels = worker_efforts.get(clean_mid, ()) if isinstance(worker_efforts, Mapping) else ()
                             supported = model_probe.selection_efforts(rk, clean_mid, model.get("supportedEfforts", ()),
                                                                        locked=model.get("effortLocked"))
-                            if (effort not in supported or not isinstance(worker_efforts, Mapping)
-                                    or effort not in model_probe.selection_efforts(
-                                        rk, clean_mid, worker_efforts.get(clean_mid, ()))):
+                            if (effort not in supported
+                                    or effort not in model_probe.selection_efforts(rk, clean_mid, registered_levels)):
                                 continue
                             bp.setdefault("effortOverrides", {})[rk] = effort
                         bp.setdefault("modelOverrides", {})[rk] = clean_mid
