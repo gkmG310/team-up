@@ -30,6 +30,41 @@ def load_window():
 
 
 class SharedBoardTests(unittest.TestCase):
+    def test_production_collect_ready_requires_reviewed_handbacks_and_knows_writers(self):
+        from trisession.snapshot import build_shared_snapshot
+
+        with tempfile.TemporaryDirectory() as name:
+            service = Service(Path(name))
+            plan = [entry for entry in make_test_plan() if entry["participant"] in ("codex", "dsh", "opencode")]
+            plan[2]["write_scope"] = "scope:readonly"
+            task = service.create_task(title="Fixture", scope="Fixture", plan=plan)["task"]["task_id"]
+            card = {"draft": {"plan": service.plan(task), "leadRole": "codex"}}
+            with patch("trisession.shared_task_start.approved_card", return_value=card):
+                service.store.record("fixture.blocked", rows={"branches": [service._branch_put(
+                    task, "dsh", status="blocked", blocker="headless_timed_out")]})
+                pending = build_shared_snapshot(service, production=True)
+                self.assertFalse(pending["task"]["historyVerification"]["collectReady"])
+                self.assertEqual({a["id"]: a["writeRequired"] for a in pending["agents"]},
+                                 {"codex": False, "dsh": True, "opencode": False})
+                reviewed = [service._branch_put(task, role, status="reviewed", review_state="accepted",
+                                               handback_state="final", current_attempt="1") for role in ("codex", "dsh")]
+                attempts = [{"task_id": task, "role": role, "attempt_no": "1", "state": "handed_back"}
+                            for role in ("codex", "dsh")]
+                service.store.record("fixture.reviewed", rows={"branches": reviewed, "attempts": attempts})
+                self.assertFalse(build_shared_snapshot(service, production=True)["task"]["historyVerification"]["collectReady"])
+                receipts = []
+                for role in ("codex", "dsh"):
+                    base = {"task_id": task, "role": role, "attempt_no": "1", "state": "accepted",
+                            "created_at": "2026-12-05T00:00:00Z"}
+                    receipts.append({**base, "receipt_id": role + "-returned", "kind": "handback"})
+                    receipts.append({**base, "receipt_id": role + "-review", "kind": "review",
+                                     "handback_id": role + "-returned"})
+                service.store.record("fixture.returned", rows={"receipts": receipts})
+                ready = build_shared_snapshot(service, production=True)
+                self.assertTrue(ready["task"]["historyVerification"]["collectReady"])
+                self.assertEqual({a["id"]: a["handedBack"] for a in ready["agents"]},
+                                 {"codex": True, "dsh": True, "opencode": False})
+
     def test_production_board_projects_optional_headless_roles_and_native_blockers(self):
         from trisession.snapshot import build_shared_snapshot
 

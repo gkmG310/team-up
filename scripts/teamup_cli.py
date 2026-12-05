@@ -334,6 +334,12 @@ def wait_task(args, wb):
                 return output(True, "accepted")
             if args.until == "collect_ready" and (collect_ready or terminal == "accepted"):
                 return output(True, "collect_ready")
+            if args.until == "collect_ready":
+                branches = last["branches"]
+                workers = [branch for branch in branches if branch.get("writeRequired") is True]
+                if (workers and all(type(branch.get("writeRequired")) is bool for branch in branches)
+                        and all(worker["state"] in ("blocked", "needs-verification") for worker in workers)):
+                    return output(False, "blocked", code="all_workers_blocked", lastState="blocked")
             hint = state.get("eventCursor")
             if type(hint) is int and 0 <= hint < 10**10:
                 cursor = max(cursor, hint)

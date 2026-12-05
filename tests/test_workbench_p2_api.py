@@ -1556,7 +1556,50 @@ function dumpText(el) {
   const opsDump = dumpText(getEl('ops-status-card'));
   assert(opsDump.includes('待核验'), 'Expected unverified probe badge in ops card: ' + opsDump);
 
-  // 6) Switching live snapshot task ID clears old task chat messages, cards, and review output
+  // 6) Public Wave-1 reasons are visible in snapshot cards, stream, review, and reminders.
+  const diagnoses = [
+    ['headless_write_scope_mismatch', '改动超出独占写域（含未忽略的临时/缓存文件）'],
+    ['headless_bad_model_override', '模型或档位校验未通过'],
+    ['headless_timed_out', '单次执行超时（达到 30 分钟上限，建议拆分任务）'],
+    ['provider_custom_failure', '本次执行待核验'],
+  ];
+  const privateText = 'C:\\Users\\Private\\access.secret';
+  windowObj.SANYUAN_SAMPLE = {
+    ...sampleSnap,
+    agents: [
+      sampleSnap.agents[0],
+      { id: 'dsh', activity: { state: 'needs-verification', reasonCode: diagnoses[0][0] } },
+      { id: 'antigravity', activity: { state: 'needs-verification', wakeDiagnostic: diagnoses[1][0] } },
+      { id: 'opencode', activity: { state: 'blocked' } },
+      { id: 'kimicode', activity: { state: 'blocked' } },
+      { id: 'zcode', activity: { state: 'blocked', reasonCode: privateText } },
+    ],
+    userActions: [{ agentId: 'kimicode', type: 'blocked', reasonCode: diagnoses[3][0], instruction: privateText }],
+    exceptions: [{ agentId: 'opencode', reasonCode: diagnoses[2][0], summary: privateText }],
+  };
+  assert(typeof snapshotPollFn === 'function', 'snapshot poll timer not scheduled');
+  snapshotPollFn();
+  await waitUntil(() => dumpText(getEl('kanban-col-review')).includes(diagnoses[0][0]));
+  const diagnosticSurfaces = ['kanban-col-review', 'draft-history', 'workbench-notice-audit'];
+  for (const surface of diagnosticSurfaces) {
+    const rendered = dumpText(getEl(surface));
+    for (const [code, label] of diagnoses) {
+      assert(rendered.includes(label + '（' + code + '）'), surface + ' is missing ' + code);
+    }
+    assert(!rendered.includes(privateText), surface + ' exposed diagnostic details');
+  }
+  getEl('diff-load').click();
+  await waitUntil(() => getEl('diff-status').textContent.includes('已加载改动预览'));
+  assert(getEl('diff-status').textContent.includes(diagnoses[0][0]), 'Diff dropped the blocked reason');
+  esInstance.onmessage({ data: JSON.stringify({
+    id: 'test-public-blocker', seq: 206, kind: 'worker_blocked', senderRole: 'antigravity', taskId: sampleSnap.task.id,
+    projectId: sampleSnap.projectId, text: privateText, meta: { reasonCode: 'headless_cli_exit_1' },
+  }) });
+  const historyWithEvent = dumpText(getEl('draft-history'));
+  assert(historyWithEvent.includes('无头 CLI 执行异常退出（headless_cli_exit_1）'), 'SSE reason did not render');
+  assert(!historyWithEvent.includes(privateText), 'SSE exposed diagnostic details');
+
+  // 7) Switching tasks clears old task messages, cards, reminders, and review output.
   windowObj.SANYUAN_SAMPLE = {
     contractVersion: '2.2.0',
     projectId: 'proj-default',
@@ -1570,6 +1613,8 @@ function dumpText(el) {
   const chatDump2 = dumpText(getEl('draft-history'));
   assert(!chatDump2.includes('progress-item-205'), 'Old task event leaked across live task switch');
   assert(!chatDump2.includes('check local note label'), 'Old task local note leaked across live task switch');
+  assert(!chatDump2.includes(diagnoses[0][0]), 'Old blocker leaked across live task switch');
+  assert(!dumpText(getEl('workbench-notice-audit')).includes(diagnoses[0][0]), 'Old reminder leaked across live task switch');
   assert.strictEqual(dumpText(getEl('review-results')).trim(), '', 'Old task review leaked across live task switch');
   console.log('NODE_WORKBENCH_OK');
 })().catch((err) => { console.error(err); process.exit(1); });

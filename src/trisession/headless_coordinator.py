@@ -522,7 +522,7 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
                                     **({"base": base} if base else {})}}
     if isinstance(task, dict) and isinstance(branch, dict):
         payload["run"]["handoff"] = build_zero_context_handoff(task, branch, attempt, write_paths)
-    for field in ("requestedModel", "requestedEffort", "zcodeSelectionDigest", "cliIdentity"):
+    for field in ("requestedModel", "requestedEffort", "approvedModelOverride", "zcodeSelectionDigest", "cliIdentity"):
         if field in lease:
             payload["run"][field] = lease[field]
     if "cliPinDigest" in lease:
@@ -660,6 +660,16 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
             effort = card["draft"].get("effortOverrides", {}).get(role)
             if effort is not None:
                 lease["requestedEffort"] = effort
+            if role == "antigravity":
+                # The durable start card validated this selection against the
+                # registered catalog. Bind the same selection to its CLI pin.
+                if not frozen:
+                    return {"ok": False, "code": "headless_cli_identity_unverified"}
+                lease["approvedModelOverride"] = {
+                    "model": overrides[role],
+                    "effort": effort,
+                    "cliIdentityDigest": frozen["cliIdentityDigest"],
+                }
         if role == "zcode":
             lease["cliPinDigest"] = card["zcodePinDigest"]
             if "requestedEffort" in lease:
@@ -685,7 +695,7 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
 
 
 def _finish(service, runtime, caller, attempt, lease, result):
-    from .attempt_worktree import _git, _verify_tree_paths, _worktree_metadata
+    from .attempt_worktree import _git, _headless_untracked_files, _verify_tree_paths, _worktree_metadata
     from .verify_hooks import (
         VerifyHookError,
         compute_worktree_content_sha256,
@@ -752,8 +762,8 @@ def _finish(service, runtime, caller, attempt, lease, result):
                 raise DomainError("verify_hook_failed", "项目验证声明证据缺失或与封存工作树不一致", exit_code=EXIT_BLOCKED)
         directory = _worktree_metadata(repo, root, meta["branch"], meta["base"], meta["base"])
         modified = _git(repo, "diff", "--no-renames", "--name-only", "-z", meta["base"], "--", ".", worktree=root, metadata=directory)
-        new = _git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", ".", worktree=root, metadata=directory)
-        changed = sorted({item.decode("utf-8") for item in (modified + new).split(b"\0") if item})
+        new = _headless_untracked_files(repo, root, directory)
+        changed = sorted({item.decode("utf-8") for item in (*modified.split(b"\0"), *new) if item})
         if not changed:
             stage = "headless_no_project_changes"
             raise DomainError(

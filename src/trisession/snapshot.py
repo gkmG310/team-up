@@ -15,7 +15,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .core import ROLE_TITLES, Service, digest_file, parse_timestamp, utcnow, valid_sha256
+from .core import DomainError, ROLE_TITLES, Service, digest_file, parse_timestamp, utcnow, valid_sha256
 
 CONTRACT_VERSION = "2.1.0"
 CONTRACT_STATUS = "frozen-for-codex-review"
@@ -671,7 +671,7 @@ _ID_FIELDS = {"id", "taskId", "attemptId", "receiptId", "messageId", "currentAtt
 _DYNAMIC_MAPS = {"artifactRefs", "artifactVerifications", "evidenceVerifications",
                  "sessions", "expectedSubtaskIds", "artifactHashes"}
 _PUBLIC_KEYS = {
-    "approvalPolicy", "wakeDiagnostic", "reasonCode", "win32Error",
+    "approvalPolicy", "wakeDiagnostic", "reasonCode", "win32Error", "writeRequired", "handedBack",
     "bindingSessions", "generation", "verifiedUntil", "bindingMode", "executionMode", "cliReady", "desktopReady",
     "contractVersion", "contractStatus", "synthetic", "scenarioId", "snapshotAt",
     "source", "pilot", "backendMissingForProduction", "task", "agents", "userActions",
@@ -683,7 +683,7 @@ _PUBLIC_KEYS = {
     "syntheticExtension", "activity", "assignment", "receipts", "acceptances", "subagents",
     "state", "currentAttemptId", "summary", "next", "writeScope", "sessionKey",
     "historyVerification", "historicalAccepted", "current", "gaps", "receiptRequired",
-    "collectReady",
+    "collectReady", "summaryReady",
     "attemptId", "publicRef", "time", "artifacts", "evidence", "evidenceOnly",
     "receiptHash", "messageBinding", "verification", "registeredStatus", "currentStatus",
     "comparisonStatus", "artifactRefs", "evidenceRefs", "evidenceVerifications",
@@ -843,9 +843,16 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
             _add_production_status(public, {}, runner_states, awaiting_approval, quota)
         return public
     from .bakeoff_projection import detect_bound_bakeoff
+    from .shared_task_start import approved_card, execution_roles
 
+    card = None
     with service.store.connect() as conn:
         bound_bakeoff = detect_bound_bakeoff(service, conn, snapshot["scenarioId"])
+        if production:
+            try:
+                card = approved_card(conn, snapshot["scenarioId"])
+            except DomainError:
+                pass
     if bound_bakeoff is not None:
         task["bakeoff"] = bound_bakeoff
     roles = {agent["id"] for agent in agents}
@@ -853,6 +860,8 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
             or ("codex" not in roles and not {"antigravity", "zcode"} <= roles)
             or (not production and roles != SHARED_ROLE_NAMES.keys())):
         raise ValueError("shared board roles differ from the registered plan")
+    if card and {entry["participant"] for entry in card["draft"]["plan"]} != roles:
+        card = None
 
     task.update(title="协作任务" if production else "六端协作任务", goal="")
     pause = task["pause"]
@@ -860,6 +869,14 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
         pause["pauseReason"] = "暂停保锁，详情请到受控工作台查看"
         pause["pauseRoleName"] = role_names.get(pause["pauseRole"], "执行端")
     attempts = {}
+    write_roles = None
+    review_roles = set()
+    reviewed_roles = set()
+    if card:
+        draft = card["draft"]
+        lead = draft.get("leadRole", "codex")
+        write_roles = set(execution_roles(draft["plan"], lead_role=lead, include_codex=card.get("codexWorker") is True))
+        review_roles = write_roles | {lead}
     for agent in agents:
         role = agent["id"]
         name = role_names[role]
@@ -872,6 +889,23 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
         branch = service.branch(snapshot["scenarioId"], role)
         number = int(branch.get("current_attempt") or 0)
         attempt = service.attempt(snapshot["scenarioId"], role, number) if number else None
+        if write_roles is not None:
+            agent["writeRequired"] = role in write_roles
+            current_id = agent["assignment"]["currentAttemptId"]
+            returned = {
+                receipt["publicRef"] for receipt in agent.get("receipts", ())
+                if receipt.get("kind") == "returned" and receipt.get("attemptId") == current_id
+            }
+            agent["handedBack"] = bool(
+                returned and (attempt or {}).get("state") == "handed_back"
+                and branch.get("handback_state") == "final" and branch.get("status") in ("handed_back", "reviewed")
+            )
+            if agent["handedBack"]:
+                agent["activity"]["state"] = "returned"
+                if (branch.get("status"), branch.get("review_state")) == ("reviewed", "accepted") and any(
+                        entry.get("attemptId") == current_id and entry.get("receiptId") in returned
+                        for entry in agent.get("acceptances", ())):
+                    reviewed_roles.add(role)
         headless_attempt = _parse_obj((attempt or {}).get("worktree_json")).get("execution_origin") == "headless_cli"
         if role != "codex" or headless_attempt:
             attempts[role] = (branch, attempt)
@@ -904,6 +938,13 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
                 for item in snapshot["exceptions"]:
                     if item.get("agentId") == role and item.get("type") == "delivery-unknown":
                         item.update(title="无头执行待核", summary=code, **diagnostic)
+    history = task["historyVerification"]
+    if card:
+        history["summaryReady"] = lead in reviewed_roles
+    if production and not history["historicalAccepted"]:
+        # The historical fingerprint check is true for unfinished tasks when
+        # there are no previously accepted artifacts. Require real handbacks.
+        history["collectReady"] = bool(review_roles) and review_roles <= reviewed_roles
     snapshot["pilot"]["sessions"] = {role: name for role, name in role_names.items() if role in roles}
     # The vendor panel cannot display a confirmed stop without its private evidence.
     snapshot["exceptions"] = [item for item in snapshot["exceptions"]

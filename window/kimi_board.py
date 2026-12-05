@@ -66,6 +66,7 @@ from trisession.admin_auth import (
 from trisession.attempt_worktree import GitOutputLimitError
 from trisession.core import Service
 from trisession.dispatch_spec import MAX_DISPATCH_TEXT, normalize_exclusive_path
+from trisession.headless_coordinator import public_reason
 from trisession.kimi_contract import to_kimi_2_2
 from trisession.shared_task_start import APPROVAL_POLICIES, DRAFT_ID, EXECUTION_MODE_ROLES
 from trisession.shared_diff import MAX_DIFF_BYTES, validate_diff_rows, validate_unified_diff
@@ -1644,6 +1645,30 @@ def make_handler(
             bus_cond.notify_all()
         return ev
 
+    def _branch_diagnostic(activity):
+        for code in (activity.get("reasonCode"), activity.get("wakeDiagnostic")):
+            if public_reason(code) or (isinstance(code, str) and re.fullmatch(
+                    r"(?:dsh|opencode)_(?:health_unverified|idle_unverified|wake_(?:preflight_failed|unknown|blocked|failed|receipt_overdue))",
+                    code)):
+                return {"reasonCode": code}
+        return {}
+
+    def _task_collect_ready(task, agents):
+        history = task.get("historyVerification") or {}
+        if not isinstance(agents, list) or history.get("collectReady") is not True:
+            return False
+        phase = (task.get("stage") or {}).get("label")
+        if history.get("summaryReady") is not True and phase not in ("待确认验收", "待验收", "已验收"):
+            return False
+        if not all(isinstance(agent, dict) and type(agent.get("writeRequired")) is bool for agent in agents):
+            return False
+        writers = [agent for agent in agents if agent.get("writeRequired") is True]
+        return bool(writers) and all(
+            agent.get("handedBack") is True
+            and (agent.get("activity") or {}).get("state") in ("returned", "accepted")
+            for agent in writers
+        )
+
     def _collect_snapshot_events(snapshot: dict[str, Any] | None) -> list[dict[str, Any]]:
         """Extract deterministic worker claim/handback/block events from a protected snapshot."""
         if not isinstance(snapshot, dict):
@@ -1672,7 +1697,7 @@ def make_handler(
         items: list[dict[str, Any]] = []
         phase = (task_obj.get("stage") or {}).get("label")
         wake_state = {"已验收": "accepted", "已取消": "cancelled"}.get(phase)
-        if wake_state is None and (task_obj.get("historyVerification") or {}).get("collectReady") is True:
+        if wake_state is None and _task_collect_ready(task_obj, agents):
             wake_state = "collect_ready"
         if wake_state:
             items.append({
@@ -1718,6 +1743,9 @@ def make_handler(
             act_state = str(act.get("state") or "").strip()
             if act_state in ("blocked", "needs-verification"):
                 ev_id = f"coord:{raw_task_id}:{agent_id}:{cur_att}:worker_blocked:{act_state}"
+                diagnostic = _branch_diagnostic(act)
+                if diagnostic:
+                    ev_id += ":" + diagnostic["reasonCode"]
                 items.append({
                     "project_id": project_id,
                     "task_id": raw_task_id,
@@ -1729,6 +1757,7 @@ def make_handler(
                         "source": "protected_coordinator_snapshot",
                         "attemptId": cur_att,
                         "state": act_state,
+                        **diagnostic,
                     },
                 })
         return items
@@ -2351,10 +2380,13 @@ def make_handler(
                 "phase": (live.get("stage") or {}).get("label") if is_live else None,
                 "status": (live.get("status") or live.get("lifecycle")) if is_live else (state_rec or {}).get("start_state") or "local_session",
                 "branches": [{"role": a.get("id"), "state": (a.get("activity") or {}).get("state"),
+                              **_branch_diagnostic(a.get("activity") or {}),
+                              **({"writeRequired": a["writeRequired"]} if type(a.get("writeRequired")) is bool else {}),
+                              "handedBack": a.get("handedBack") is True,
                               "receipts": [r["publicRef"] for r in a.get("receipts") or []
                                            if isinstance(r, dict) and re.fullmatch(r"RCP-[0-9A-F]{8}", str(r.get("publicRef") or ""))]}
                              for a in (snap.get("agents") or []) if isinstance(a, dict)] if is_live else [],
-                "collectReady": (live.get("historyVerification") or {}).get("collectReady") if is_live else None,
+                "collectReady": bool(is_live and _task_collect_ready(live, snap.get("agents"))),
             }
 
         def _cli_task_wait_get(self, params):
@@ -2411,7 +2443,7 @@ def make_handler(
             if task_ref != (task or {}).get("taskRef"):
                 with db_lock, closing(self._open_db()) as conn:
                     task = self._cli_task_lookup(conn, task_ref)
-            task = task or {"phase": None, "collectReady": None, "branches": []}
+            task = task or {"phase": None, "collectReady": False, "branches": []}
             terminal = ("accepted" if result.get("taskAccepted") is True else
                         "cancelled" if result.get("taskCancelled") is True else
                         {"已验收": "accepted", "已取消": "cancelled"}.get(task.get("phase")))

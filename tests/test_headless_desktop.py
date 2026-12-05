@@ -495,6 +495,7 @@ class HeadlessDesktopTests(unittest.TestCase):
         for key, expected in (
             ("PYTHONUTF8", "1"),
             ("PYTHONIOENCODING", "utf-8"),
+            ("PYTHONDONTWRITEBYTECODE", "1"),
             ("LANG", "C.UTF-8"),
             ("LC_ALL", "C.UTF-8"),
             ("NO_COLOR", "1"),
@@ -505,8 +506,9 @@ class HeadlessDesktopTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             custom_env = {**child_env, "TRISESSION_TEST_UNICODE": "中文环境_UTF8"}
             result = run_headless_process(
-                [sys.executable, "-I", "-B", "-c",
-                 "import os, sys; sys.stdout.buffer.write((os.environ['PYTHONUTF8'] + '|' + os.environ['TRISESSION_TEST_UNICODE']).encode('utf-8'))"],
+                [sys.executable, "-S", "-c",
+                 "import os, sys; assert sys.dont_write_bytecode; "
+                 "sys.stdout.buffer.write((os.environ['PYTHONUTF8'] + '|' + os.environ['TRISESSION_TEST_UNICODE']).encode('utf-8'))"],
                 Path(temp),
                 timeout=10,
                 env=custom_env,
@@ -544,44 +546,97 @@ class HeadlessDesktopTests(unittest.TestCase):
                                     {**calls, "requestedModel": mid, "requestedEffort": bad})
 
     def test_antigravity_model_and_effort_follow_one_approved_native_variant(self):
-        neon = "gemini-4-neon-xhigh"
-        orchestrator = "gemini-pro-orchestrator-argon"
-        opts = {"roles": {"antigravity": {
-            "supportsCliOverride": True, "supportsEffortOverride": True,
-            "availableModels": [
-                {"id": neon, "supportedEfforts": ["xhigh"]},
-                {"id": orchestrator, "effortLocked": True},
-            ],
-        }}}
-        run = {"taskId": "task-agy", "goal": "Write a smoke marker"}
-        public = Path.cwd() / "public"
         exe = Path("agy.exe")
-        with patch.object(desktop, "probe_host_models", return_value=opts) as probe:
-            pinned = desktop.command("antigravity", exe, Path.cwd(), {
-                **run, "requestedModel": neon, "requestedEffort": "xhigh",
-            }, public_dir=public)
-            self.assertEqual(pinned[pinned.index("--model") + 1], neon)
-            self.assertEqual(pinned[pinned.index("--effort") + 1], "xhigh")
-            probe.assert_called_once_with(public_dir=public)
-            only_model = desktop.command("antigravity", exe, Path.cwd(), {
-                **run, "requestedModel": orchestrator,
-            }, public_dir=public)
-            self.assertEqual(only_model[only_model.index("--model") + 1], orchestrator)
-            self.assertNotIn("--effort", only_model)
-            default = desktop.command("antigravity", exe, Path.cwd(), run, public_dir=public)
-            self.assertNotIn("--model", default)
-            self.assertNotIn("--effort", default)
-            for model, effort in ((neon, "medium"), (neon, "xhigh --model attacker"),
-                                  (orchestrator, "high"), ("gemini-4-carbon-high", "high")):
-                with self.subTest(model=model, effort=effort), self.assertRaisesRegex(ValueError, "bad_model_override"):
-                    desktop.command("antigravity", exe, Path.cwd(), {
-                        **run, "requestedModel": model, "requestedEffort": effort,
-                    }, public_dir=public)
-            opts["roles"]["antigravity"]["stale"] = True
-            with self.assertRaisesRegex(ValueError, "bad_model_override"):
-                desktop.command("antigravity", exe, Path.cwd(), {
-                    **run, "requestedModel": neon,
-                }, public_dir=public)
+        model = "claude-sonnet-5-5-high"
+        with fixture_cli(exe) as held:
+            cli_identity = desktop._execution_identity("antigravity", held)
+        approval = {"model": model, "effort": "high", "cliIdentityDigest": cli_identity["cliIdentityDigest"]}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            workspace = root / "attempts" / ("4" * 32)
+            workspace.mkdir(parents=True)
+            physical = directory_physical_identity(str(workspace))
+            run = {"id": "5" * 64, "taskId": "task-agy", "workspace": str(workspace),
+                   "workspaceIdentity": [str(physical["dev"]), str(physical["ino"])],
+                   "requestedModel": model, "requestedEffort": "high", "cliIdentity": cli_identity,
+                   "approvedModelOverride": approval}
+            with (patch.object(desktop, "probe_host_models", side_effect=TimeoutError) as probe,
+                  patch.object(desktop, "verified_cli", side_effect=lambda *_a, **_kw: fixture_cli(exe)),
+                  patch.object(desktop, "run_headless_process", return_value=HeadlessProcessResult(
+                      "exited", 0, b'{"status":"SUCCESS","conversation_id":"session-agy"}', b"")) as launch):
+                receipt = desktop.run_job("antigravity", {}, root, run, threading.Event())
+                self.assertEqual(receipt["outcome"], "completed", receipt)
+                self.assertEqual(launch.call_args.args[0][1:5], ["--model", model, "--effort", "high"])
+                for change in ({"requestedModel": "unknown-model"}, {"requestedEffort": "medium"},
+                               {"approvedModelOverride": None}, {"cliIdentity": None},
+                               {"approvedModelOverride": {**approval, "cliIdentityDigest": "0" * 64}},
+                               {"requestedModel": "--help", "approvedModelOverride": {**approval, "model": "--help"}},
+                               {"requestedEffort": "invalid", "approvedModelOverride": {**approval, "effort": "invalid"}}):
+                    with self.subTest(change=change):
+                        failure = desktop.run_job("antigravity", {}, root, {**run, **change}, threading.Event())
+                        self.assertEqual(failure["outcome"], "launch_failed", failure)
+                        self.assertIn(failure["reasonCode"], ("cli_pin", "bad_model_override"))
+                launch.assert_called_once()
+                probe.assert_not_called()
+        model_only = {**run, "approvedModelOverride": {**approval, "effort": None}}
+        del model_only["requestedEffort"]
+        argv = desktop.command("antigravity", exe, workspace, model_only)
+        self.assertEqual(argv[1:3], ["--model", model])
+        self.assertNotIn("--effort", argv)
+
+    def test_antigravity_lease_carries_only_the_frozen_pin_and_model_pair(self):
+        role = "antigravity"
+        model = "claude-sonnet-5-5-high"
+        with fixture_cli(Path("agy.exe")) as held:
+            cli_identity = desktop._execution_identity(role, held)
+        attempt = {"task_id": "task-agy", "role": role, "attempt_no": "1",
+                   "state": "manual_awaiting_claim", "target_workspace": "fixture",
+                   "target_workspace_dev": "1", "target_workspace_ino": "2",
+                   "worktree_json": '{"execution_origin":"headless_cli"}'}
+        service = Mock()
+        service._headless_require_cli_identity = False
+        service._headless_runner_live = {}
+        service.store.rows.return_value = [attempt]
+        service.store.connect.return_value = nullcontext(Mock())
+        service.task.return_value = {"title": "Fixture", "scope": "Fixture"}
+        service.branch.return_value = {"task_role": "Edit"}
+        service.plan.return_value = []
+        card = {"draft": {"modelOverrides": {role: model}, "effortOverrides": {role: "high"}},
+                "cliExecutionIdentities": {role: cli_identity}}
+        runtime, caller = Mock(), Mock(session_id=5)
+        with (patch("trisession.shared_task_start.approved_card", return_value=card) as approved,
+              patch.object(coordinator, "_binding_fresh", return_value=True),
+              patch.object(coordinator, "_active", return_value=True),
+              patch.object(coordinator, "_record", return_value=attempt) as record,
+              patch.object(coordinator, "_run_tool", return_value={"state": "claimed", "workspace": "fixture"})):
+            approved.return_value = {**card, "cliExecutionIdentities": {}}
+            denied = coordinator._take(service, {}, role, runtime, caller, "f" * 64, cli_identity=cli_identity)
+            self.assertEqual(denied["code"], "headless_cli_identity_unverified")
+            record.assert_not_called()
+            approved.return_value = card
+            denied = coordinator._take(service, {}, role, runtime, caller, "f" * 64,
+                                       cli_identity={**cli_identity, "cliVersion": "2.0"})
+            self.assertEqual(denied["code"], "headless_cli_identity_changed")
+            record.assert_not_called()
+            returned = coordinator._take(service, {}, role, runtime, caller, "f" * 64, cli_identity=cli_identity)
+            self.assertEqual(returned["run"]["approvedModelOverride"], {
+                "model": model, "effort": "high", "cliIdentityDigest": cli_identity["cliIdentityDigest"],
+            })
+            self.assertEqual(returned["run"]["requestedModel"], model)
+            self.assertEqual(returned["run"]["requestedEffort"], "high")
+            record.assert_called_once()
+
+    def test_antigravity_advertisement_requires_native_model_flag(self):
+        probe = desktop.model_probe._parse_agy_catalog
+        output = b"claude-sonnet-5-5-high\tClaude Sonnet\n"
+        without_help = probe(output, b"")
+        self.assertFalse(without_help["stale"])
+        self.assertEqual(desktop._advertised_models({"antigravity": without_help}), ({}, {}, None))
+        supported = probe(output, b"  --model  Model name\n  --effort  Reasoning (low|medium|high|xhigh|max)\n")
+        self.assertEqual(desktop._advertised_models({"antigravity": supported}), (
+            {"antigravity": ["claude-sonnet-5-5-high"]},
+            {"antigravity": {"claude-sonnet-5-5-high": ["high"]}}, None,
+        ))
 
     def test_dsh_headless_command_env_pins_and_session_readback(self):
         with tempfile.TemporaryDirectory() as temp:

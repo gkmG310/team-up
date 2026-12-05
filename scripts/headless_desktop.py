@@ -32,7 +32,7 @@ from trisession.headless_coordinator import (
 from trisession.headless_job import HeadlessProcessResult, run_headless_process
 from trisession import cc_switch_engine, model_probe, verify_hooks
 from trisession.model_probe import (
-    ANTIGRAVITY_EXE, ROLE_CLI_FLAGS, ROLE_EFFORT_OVERRIDES, _model_entry, _probe_dsh_headless,
+    ANTIGRAVITY_EXE, REASONING_EFFORTS, ROLE_CLI_FLAGS, ROLE_EFFORT_OVERRIDES, _model_entry, _probe_dsh_headless,
     probe_host_models, validate_effort_override, validate_model_override,
 )
 from trisession.readable_diff import redact_secrets_only
@@ -74,6 +74,7 @@ _SESSION_REUSE_ROLES = ("antigravity", "kimicode", "codex", "opencode", "dsh", "
 _UTF8_CHILD_ENV = {
     "PYTHONUTF8": "1",
     "PYTHONIOENCODING": "utf-8",
+    "PYTHONDONTWRITEBYTECODE": "1",
     "LANG": "C.UTF-8",
     "LC_ALL": "C.UTF-8",
     "NO_COLOR": "1",
@@ -436,7 +437,26 @@ def _zcode_effort_config(profile, pin, run):
             yield target
 
 
-def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=None, public_dir=None):
+def _approved_antigravity_model_args(run):
+    # run_job has already matched the held executable to the authenticated
+    # lease identity. Validate the frozen pairing without probing again.
+    model = validate_model_override(run["requestedModel"])
+    effort = run.get("requestedEffort")
+    identity = run.get("cliIdentity")
+    if (not cli_identity_is_valid(identity) or run.get("approvedModelOverride") != {
+            "model": model, "effort": effort, "cliIdentityDigest": identity["cliIdentityDigest"],
+    }):
+        raise ValueError("bad_model_override")
+    args = ["--model", model]
+    if "requestedEffort" in run:
+        try:
+            args += ["--effort", validate_effort_override(effort, supported_efforts=REASONING_EFFORTS)]
+        except ValueError:
+            raise ValueError("bad_model_override") from None
+    return args
+
+
+def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=None):
     run_obj = run if isinstance(run, dict) else {}
     resume_sid = _valid_resume_session_id(role, run_obj)
     model_args = []
@@ -450,15 +470,13 @@ def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=No
     elif role == "zcode":
         if "requestedModel" in run_obj and ("requestedEffort" not in run_obj or zcode_config is None):
             raise ValueError("bad_model_override")
+    elif role == "antigravity" and "requestedModel" in run_obj:
+        model_args = _approved_antigravity_model_args(run_obj)
     elif "requestedModel" in run_obj:
         flag = ROLE_CLI_FLAGS.get(role)
         if not flag:
             raise ValueError("bad_model_override")
-        catalog = (
-            probe_host_models(public_dir=public_dir) if role == "antigravity" else probe_host_models()
-        )["roles"].get(role, {})
-        if role == "antigravity" and (not catalog.get("supportsCliOverride") or catalog.get("stale")):
-            raise ValueError("bad_model_override")
+        catalog = probe_host_models()["roles"].get(role, {})
         models = catalog.get("availableModels") or []
         model = validate_model_override(run_obj["requestedModel"], allowed_models=models)
         entry = _model_entry(models, model)
@@ -472,11 +490,9 @@ def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=No
                 model_args += ["-c", f"model_reasoning_effort={effort}"]
             elif role == "opencode":
                 model_args[1] = f"{model}#{effort}"
-            elif role in ("antigravity", "kimicode"):
+            elif role == "kimicode":
                 if catalog.get("stale") or not catalog.get("supportsEffortOverride") or entry.get("effortLocked"):
                     raise ValueError("bad_model_override")
-                if role == "antigravity":
-                    model_args += ["--effort", effort]
     if role == "opencode":
         prompt = _zero_context_handoff_prompt(run_obj)
         if run_obj.get("reworkFeedback"):
@@ -1085,8 +1101,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             elif _valid_resume_session_id(role, turn_run):
                 session_reused_count += 1
 
-            argv = command(role, cli, workspace, turn_run, dsh_patch=dsh_patch,
-                           zcode_config=zcode_config, public_dir=root / "public")
+            argv = command(role, cli, workspace, turn_run, dsh_patch=dsh_patch, zcode_config=zcode_config)
             reused = bool(_valid_resume_session_id(role, turn_run))
             session_turns = session_turns + 1 if reused else 1
             rework_turns = turn_idx
@@ -1127,8 +1142,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                         session_cache.pop(role, None)
                     # Retry fresh Turn 1 once ONLY on explicit stale-session nonzero exit with untouched worktree
                     turn_run_fresh = dict(effective_run)
-                    argv = command(role, cli, workspace, turn_run_fresh, dsh_patch=dsh_patch,
-                                   zcode_config=zcode_config, public_dir=root / "public")
+                    argv = command(role, cli, workspace, turn_run_fresh, dsh_patch=dsh_patch, zcode_config=zcode_config)
                     result = launch(argv)
                     stdout, stderr, code = result.stdout, result.stderr, result.exit_code
                     cur_ctx_ratio = _measure_worker_context_ratio(stdout, sum(map(len, argv)) + len(stdout))
@@ -1260,6 +1274,8 @@ def _advertised_models(probed):
             if entries:
                 selection_digest = pin
         elif not ROLE_CLI_FLAGS.get(host):
+            continue
+        elif host == "antigravity" and not item.get("supportsCliOverride"):
             continue
         models[host] = [entry["id"] for entry in entries]
         if host in ROLE_EFFORT_OVERRIDES:

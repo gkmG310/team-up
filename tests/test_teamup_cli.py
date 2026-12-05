@@ -210,9 +210,11 @@ class TeamUpCliTests(unittest.TestCase):
                 self.assertEqual(failure["code"], "task_cancelled")
 
     def test_wait_collect_ready_reads_live_snapshot_before_completion(self):
-        snapshot = {"projectId": "proj-default", "task": {
+        snapshot = {"projectId": "proj-default", "agents": [
+            {"id": "dsh", "writeRequired": True, "handedBack": True, "activity": {"state": "returned"}}
+        ], "task": {
             "id": "TASK-AABB1234", "stage": {"label": "交回复核"},
-            "historyVerification": {"collectReady": True},
+            "historyVerification": {"collectReady": True, "summaryReady": True},
         }}
         server, _, _, _ = self.fixture._start_server(
             snapshot=snapshot, draft_call=Mock(return_value={"ok": False}), cli_token=self.token,
@@ -222,6 +224,48 @@ class TeamUpCliTests(unittest.TestCase):
         self.assertEqual(result["event"], "collect_ready")
         self.assertIs(result["collectReady"], True)
         self.assertEqual(result["phase"], "交回复核")
+
+    def test_wait_collect_ready_fails_when_all_approved_writers_are_blocked(self):
+        task = "TASK-AABB1234"
+        snapshot = {
+            "projectId": "proj-default",
+            "task": {"id": task, "stage": {"label": "多端并行执行"},
+                     "historyVerification": {"collectReady": True}},
+            "agents": [
+                {"id": "codex", "writeRequired": False, "activity": {"state": "executing"}},
+                {"id": "dsh", "writeRequired": True, "activity": {
+                    "state": "needs-verification", "reasonCode": "headless_write_scope_mismatch"}},
+                {"id": "antigravity", "writeRequired": True, "activity": {
+                    "state": "blocked", "wakeDiagnostic": "headless_bad_model_override"}},
+            ],
+        }
+        agents = snapshot.pop("agents")
+        server, _, _, _ = self.fixture._start_server(
+            snapshot=snapshot, draft_call=Mock(return_value={"ok": False}), cli_token=self.token,
+        )
+        snapshot["agents"] = agents
+        result = self.invoke_wait("--task", task, "--until", "collect_ready", "--timeout", "5",
+                                  port=server.server_port, expected=1)
+        self.assertEqual(result["code"], "all_workers_blocked")
+        self.assertLess(result["elapsedSeconds"], 2)
+        self.assertFalse(result["collectReady"])
+        self.assertTrue(all(not row["handedBack"] for row in result["branches"]))
+        reasons = {item["role"]: item.get("reasonCode") for item in result["branches"]}
+        self.assertEqual(reasons, {"codex": None, "dsh": "headless_write_scope_mismatch",
+                                   "antigravity": "headless_bad_model_override"})
+        with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=3)) as conn:
+            conn.request("GET", "/api/events?since=0",
+                         headers={"Origin": f"http://127.0.0.1:{server.server_port}"})
+            events = json.loads(conn.getresponse().read())["events"]
+        self.assertEqual({event["meta"]["reasonCode"] for event in events if event["kind"] == "worker_blocked"},
+                         {"headless_write_scope_mismatch", "headless_bad_model_override"})
+        snapshot["agents"][2]["activity"] = {"state": "executing"}
+        snapshot["agents"][2]["receipts"] = [{"kind": "claimed", "publicRef": "RCP-12345678"}]
+        timeout = self.invoke_wait("--task", task, "--until", "collect_ready", "--timeout", "1",
+                                   port=server.server_port, expected=1)
+        self.assertEqual(timeout["code"], "wait_timeout")
+        self.assertFalse(timeout["collectReady"])
+        self.assertFalse(timeout["branches"][2]["handedBack"])
 
     def test_wait_timeout_and_argument_bounds(self):
         request = self.seed_wait_draft(self.project())

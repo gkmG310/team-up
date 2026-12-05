@@ -16,6 +16,16 @@ import unicodedata
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _BRANCH = re.compile(r"teamup/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/a[1-9][0-9]*\Z")
 
+_HEADLESS_CACHE_FILES = {
+    b"__pycache__": re.compile(rb"[^/]+\.py[co]"),
+    b".pytest_cache": re.compile(rb"\.gitignore|cachedir\.tag|readme\.md|v/cache/(?:lastfailed|nodeids|stepwise)"),
+    b".mypy_cache": re.compile(
+        rb"\.gitignore|cachedir\.tag|[0-9]+\.[0-9]+/(?:cache(?:\.[0-9]+)?\.db(?:-(?:wal|shm|journal))?|"
+        rb"@plugins_snapshot\.json|(?:[^/]+/)*[^/]+(?:\.(?:data|meta)\.(?:json|ff)|\.deps\.json))"
+    ),
+    b".ruff_cache": re.compile(rb"\.gitignore|cachedir\.tag|[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-z0-9.-]+)?/[0-9]+"),
+}
+
 
 class GitOutputLimitError(ValueError):
     """A bounded read produced more bytes than requested."""
@@ -232,6 +242,27 @@ def _verify_tree_paths(root: Path) -> None:
             _plain(parent / name, directory=name in dirs)
 
 
+def _headless_cache_file(path: bytes) -> bool:
+    normalized = path.lower()
+    if normalized.endswith((b".pyc", b".pyo")):
+        return True
+    parts = normalized.split(b"/")
+    return any(rule.fullmatch(b"/".join(parts[index + 1:]))
+               for index, name in enumerate(parts[:-1])
+               if (rule := _HEADLESS_CACHE_FILES.get(name)) is not None)
+
+
+def _headless_untracked_files(repo: Path, root: Path, metadata: Path) -> list[bytes]:
+    options = {"worktree": root, "metadata": metadata}
+    ordinary = _git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", ".", **options)
+    # Tools may write an ignore-everything file in a cache directory. Check
+    # those directories without ignore rules to keep source and other files visible.
+    cache_paths = [f":(glob,icase)**/{name.decode('ascii')}/**" for name in _HEADLESS_CACHE_FILES]
+    under_caches = _git(repo, "ls-files", "--others", "-z", "--", *cache_paths, **options)
+    paths = ordinary.split(b"\0") + under_caches.split(b"\0")
+    return sorted({path for path in paths if path and not _headless_cache_file(path)})
+
+
 def pin_worktree(
     repo: Path,
     root: Path,
@@ -245,11 +276,18 @@ def pin_worktree(
     metadata = _worktree_metadata(repo, root, branch, base)
     _verify_tree_paths(root)
     ref = _ref(branch)
-    _git(repo, "add", "-A", "--", ".", worktree=root, metadata=metadata)
     if broker_receipt:
         if not re.fullmatch(r"teamup-headless-[a-f0-9]{20}\.json", broker_receipt):
             raise ValueError("invalid broker receipt filename")
+        receipt = broker_receipt.encode("ascii")
+        new = [path for path in _headless_untracked_files(repo, root, metadata) if path != receipt]
+        _git(repo, "add", "-u", "--", ".", worktree=root, metadata=metadata)
+        if new:
+            _git(repo, "--literal-pathspecs", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul",
+                 worktree=root, metadata=metadata, data=b"\0".join(new) + b"\0")
         _git(repo, "add", "-f", "--", broker_receipt, worktree=root, metadata=metadata)
+    else:
+        _git(repo, "add", "-A", "--", ".", worktree=root, metadata=metadata)
     tree = _git(repo, "write-tree", worktree=root, metadata=metadata).decode("ascii").strip()
     pinned = _git(repo, "commit-tree", tree, "-p", base,
                   data=f"Team up handback {branch}\n".encode("ascii")).decode("ascii").strip()

@@ -326,6 +326,7 @@
   let diffFiles = [];
   let diffTruncated = false;
   let diffMode = "split";
+  let diffMessage = "";
   let focusedRole = "";
   let originFilter = "all";
   let activeDrawer = "";
@@ -542,6 +543,48 @@
     if (roleId === "user") return "你";
     if (roleId === "lead" || roleId === "coordinator") return "主控";
     return roles.find(([id]) => id === roleId)?.[1] || optInRoles[roleId]?.[0] || rawName || roleId;
+  }
+
+  const BLOCKED_REASON_LABELS = {
+    headless_bad_model_override: "模型或档位校验未通过",
+    headless_write_scope_mismatch: "改动超出独占写域（含未忽略的临时/缓存文件）",
+    headless_timed_out: "单次执行超时（达到 30 分钟上限，建议拆分任务）",
+    headless_no_project_changes: "未产生有效工作树改动",
+    headless_cli_failed: "无头 CLI 执行异常退出",
+    headless_launch_failed: "无头 CLI 启动失败",
+    headless_result_overdue: "执行租约已过期",
+    verify_hook_failed: "验证钩子执行失败",
+    verify_hook_timeout: "验证钩子执行超时",
+    verify_hook_config_invalid: "验证钩子配置无效",
+  };
+
+  function publicBlockReason(...records) {
+    for (const record of records) {
+      for (const code of [record?.reasonCode, record?.wakeDiagnostic, record?.reason_code]) {
+        if (typeof code === "string" && code.length <= 80
+            && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(code) && !/[a-f0-9]{24,}/.test(code)) {
+          return code;
+        }
+      }
+    }
+    return "";
+  }
+
+  function blockReasonText(code) {
+    if (!code) return "";
+    const label = BLOCKED_REASON_LABELS[code]
+      || (/^headless_cli_exit_[1-9][0-9]{0,9}$/.test(code) ? "无头 CLI 执行异常退出" : "本次执行待核验");
+    return `${label}（${code}）`;
+  }
+
+  function snapshotBlockRecords(snapshot) {
+    return ["userActions", "exceptions"].flatMap((field) => Array.isArray(snapshot?.[field]) ? snapshot[field] : []);
+  }
+
+  function branchBlockReason(snapshot, agent) {
+    if (!["blocked", "needs-verification"].includes(agent?.activity?.state)) return "";
+    const matching = snapshotBlockRecords(snapshot).filter((record) => record?.agentId === agent.id);
+    return publicBlockReason(agent.activity, ...matching);
   }
 
   const SAFE_PUBLIC_GAPS = new Set([
@@ -1074,6 +1117,7 @@
       status: ["状态更新", "executing", "executing"],
     };
     const [badgeText, tone, col] = toneMap[kind] || ["进展", "executing", "executing"];
+    const reasonCode = kind === "worker_blocked" ? publicBlockReason(meta, rec) : "";
     const taskAccepted = ["accepted_verified", "accepted_historical", "accepted_drift", "accepted_unchecked"].includes(task.acceptanceState);
     if (!taskAccepted) {
       task.cards = task.cards || {};
@@ -1082,6 +1126,7 @@
         statusKey: tone,
         statusText: badgeText,
         canDiff: roleId !== snapLead && Boolean(shownTask || task.liveTaskId),
+        ...(reasonCode ? { reasonCode } : {}),
       };
       if (task._routingEvent?.subtaskStates) {
         task._routingEvent.subtaskStates[roleId] = col === "review" ? "review" : "executing";
@@ -1107,7 +1152,7 @@
       roleName,
       tone,
       badgeText,
-      summaryText: text || title || badgeText,
+      summaryText: kind === "worker_blocked" ? (blockReasonText(reasonCode) || badgeText) : text || title || badgeText,
       timeText,
       canDiff: roleId !== snapLead && Boolean(shownTask || task.liveTaskId),
     });
@@ -1498,11 +1543,13 @@
       const cls = classifyLiveAgentState(agent, taskAcceptance);
       const latestReceipt = receipts[receipts.length - 1];
       const runtime = stardust?.sessions?.[roleId];
+      const reasonCode = branchBlockReason(snapshot, agent);
       const sig = [
         snapshot.task.id,
         taskAcceptance?.kind || "none",
         cls.statusKey,
         cls.statusText,
+        reasonCode,
         runtime?.hooks || "",
         latestReceipt?.receiptId || latestReceipt?.id || latestReceipt?.summary || "",
       ].join("|");
@@ -1510,9 +1557,9 @@
       seenLiveEventSigs.set(roleId, sig);
 
       const hookText = runtime?.hooks === "passed" ? " · 检查通过" : runtime?.hooks === "failed" ? " · 检查未通过" : "";
-      const summary = humanDeliverable(roleId, agent, latestReceipt, taskAcceptance);
+      const summary = blockReasonText(reasonCode) || humanDeliverable(roleId, agent, latestReceipt, taskAcceptance);
       const rcpId = String(latestReceipt?.publicRef || latestReceipt?.receiptId || latestReceipt?.id || "").trim();
-      if (latestReceipt?.kind === "returned" || cls.statusKey === "returned") {
+      if (!reasonCode && (latestReceipt?.kind === "returned" || cls.statusKey === "returned")) {
         const hookPassed = runtime?.hooks === "failed" ? false : true;
         ingestConclusionRecord(liveTask, {
           receiptId: rcpId,
@@ -5301,13 +5348,14 @@
     container.append(empty);
   }
 
-  function buildKanbanCard({ cardId, title: cardTitle, roleId, statusKey, chips, meta, actionLabel, onAction }) {
+  function buildKanbanCard({ cardId, title: cardTitle, roleId, statusKey, chips, meta, reasonCode, actionLabel, onAction }) {
     const card = node("article", "", "kanban-card");
     card.dataset.cardId = cardId;
     card.dataset.role = roleId;
     card.dataset.state = statusKey;
 
-    card.append(node("h4", cardTitle, "kanban-card-title"));
+    const diagnosis = blockReasonText(reasonCode);
+    card.append(node("h4", diagnosis || cardTitle, diagnosis ? "chat-text" : "kanban-card-title"));
 
     if (chips?.length) {
       const chipRow = node("div", "", "kanban-card-chips");
@@ -5365,7 +5413,8 @@
 
         const roleName = humanRoleName(roleId, agent.name);
         const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
-        const liveOverride = taskAcceptance.historicalAccepted ? null : activeTask.cards?.[roleId];
+        const snapshotReason = branchBlockReason(snapshot, agent);
+        const liveOverride = taskAcceptance.historicalAccepted || snapshotReason ? null : activeTask.cards?.[roleId];
         const cls = classifyLiveAgentState(agent, taskAcceptance);
         const col = liveOverride?.col || cls.col;
         const st = liveOverride?.statusKey || cls.statusKey;
@@ -5391,6 +5440,7 @@
           statusKey: st,
           chips,
           meta: roleName,
+          reasonCode: snapshotReason,
           actionLabel: canDiff ? "看改动" : null,
           onAction: canDiff ? () => openDiffForRole(roleId) : null,
         });
@@ -5440,6 +5490,7 @@
           statusKey,
           chips,
           meta: roleName,
+          reasonCode: cardState?.reasonCode,
           actionLabel: canDiff ? "看改动" : activeTask.draft && activeTask.status === "approval" ? "去确认" : null,
           onAction: canDiff ? () => openDiffForRole(roleId)
             : activeTask.draft && activeTask.status === "approval"
@@ -5517,6 +5568,35 @@
     return startState === "queued" ? "queued" : (startState === "pending" ? "approval" : "draft");
   }
 
+  function renderNoticeAudit(task) {
+    const snapshot = window.SANYUAN_SAMPLE;
+    const lines = new Set();
+    const general = !isSnapshotStale() && notificationStates[snapshot?.stardust?.notification]?.[0];
+    if (general) lines.add(general);
+    if (snapshot?.task?.id && task?.kind === "live" && task.liveTaskId === snapshot.task.id) {
+      const diagnostics = new Map();
+      for (const agent of Array.isArray(snapshot.agents) ? snapshot.agents : []) {
+        const code = branchBlockReason(snapshot, agent);
+        if (code) diagnostics.set(agent.id, code);
+      }
+      for (const record of snapshotBlockRecords(snapshot)) {
+        const code = publicBlockReason(record);
+        if (code && record?.agentId && !diagnostics.has(record.agentId)) {
+          diagnostics.set(record.agentId, code);
+        }
+      }
+      for (const [roleId, code] of diagnostics) {
+        const role = roles.find(([id]) => id === roleId)?.[1]
+          || (Object.hasOwn(optInRoles, roleId) ? optInRoles[roleId][0] : "执行端");
+        lines.add(`${role} · ${blockReasonText(code)}`);
+      }
+    }
+    const content = [...lines].flatMap((line, index) => [
+      ...(index ? [node("br", "")] : []), node("span", line, "chat-text"),
+    ]);
+    noticeAudit?.replaceChildren(...(content.length ? content : [node("span", "暂无提醒")]));
+  }
+
   function renderActiveWorkspace() {
     const proj = findActiveProject();
     const task = findActiveTask();
@@ -5543,6 +5623,7 @@
       chatBakeoffBtn.hidden = Boolean(task?.archived) || !(isActiveLiveSnapshotTask(task) && isBoundBakeoff && (snapshotAgents.length >= 2 || (diffRole?.options.length || 0) >= 2));
     }
     if (chatDiffBtn) chatDiffBtn.hidden = !(isActiveLiveSnapshotTask(task) && diffRole?.options.length);
+    renderNoticeAudit(task);
     renderTaskChatHistory(task);
     renderKanban();
     updatePreview();
@@ -5811,7 +5892,6 @@
       notification.replaceChildren(...(notice ? [notice] : []));
     }
     notification.hidden = !notice;
-    noticeAudit.textContent = notice?.textContent || "暂无提醒";
 
     const snapPolicy = normalizePolicyKey(snapshot.approvalPolicy);
     if (snapPolicy) {
@@ -5917,12 +5997,23 @@
     }
   }
 
+  function setDiffStatus(message = diffMessage) {
+    diffMessage = message;
+    const snapshot = window.SANYUAN_SAMPLE;
+    const role = diffRole.value;
+    const agent = Array.isArray(snapshot?.agents) ? snapshot.agents.find((item) => item?.id === role) : null;
+    const diagnosis = isActiveLiveSnapshotTask() && snapshot?.task?.id === shownTask
+      ? blockReasonText(branchBlockReason(snapshot, agent))
+      : "";
+    diffStatus.textContent = [message, diagnosis].filter(Boolean).join(" · ");
+  }
+
   function clearDiff() {
     diffSequence += 1;
     diffFiles = [];
     diffTruncated = false;
     diffResults.replaceChildren();
-    diffStatus.textContent = "";
+    setDiffStatus("");
     diffLoad.disabled = !isActiveLiveSnapshotTask() || !diffRole.value;
     split.disabled = true;
     unified.disabled = true;
@@ -6046,7 +6137,10 @@
     const selected = diffRole.value;
     const reset = task !== shownTask || signature !== shownRoles || attempts.get(selected) !== shownAttempts.get(selected);
     shownAttempts = attempts;
-    if (!reset) return;
+    if (!reset) {
+      setDiffStatus();
+      return;
+    }
     shownTask = task;
     shownRoles = signature;
     diffRole.replaceChildren(...participants.map(([role, name]) => {
@@ -6065,14 +6159,14 @@
     if (!isActiveLiveSnapshotTask()) {
       clearDiff();
       if (activeDrawer !== "review") setDrawer("review");
-      diffStatus.textContent = "当前为本地草案，暂无已保存改动。";
+      setDiffStatus("当前为本地草案，暂无已保存改动。");
       return;
     }
     if (activeDrawer !== "review") setDrawer("review");
     if (![...diffRole.options].some((opt) => opt.value === safeRole)) {
       diffRole.selectedIndex = -1;
       clearDiff();
-      diffStatus.textContent = "该成员暂无已保存改动。";
+      setDiffStatus("该成员暂无已保存改动。");
       return;
     }
     diffRole.value = safeRole;
@@ -6085,7 +6179,7 @@
     const activeTask = findActiveTask();
     if (!isActiveLiveSnapshotTask(activeTask)) {
       clearDiff();
-      diffStatus.textContent = "当前为本地草案，暂无已保存改动。";
+      setDiffStatus("当前为本地草案，暂无已保存改动。");
       return;
     }
     const sentTaskId = activeTask.id;
@@ -6096,7 +6190,7 @@
     clearDiff();
     const sequence = diffSequence;
     diffLoad.disabled = true;
-    diffStatus.textContent = "正在读取改动…";
+    setDiffStatus("正在读取改动…");
     try {
       const readable = latestOpsCard?.capabilities?.readableDiff;
       const canReadSource = readable?.wired === true && readable.source !== "unwired_medium_il_readonly";
@@ -6109,23 +6203,23 @@
         response = await fetch("/api/diff?" + query, { cache: "no-store", signal: AbortSignal.timeout(8000) });
         if (sequence !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
       }
-      if (response.status === 404) { diffStatus.textContent = "暂无已保存改动。"; return; }
+      if (response.status === 404) { setDiffStatus("暂无已保存改动。"); return; }
       const value = await response.json();
       if (sequence !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
       if (!response.ok || value.ok !== true || value.taskRef !== taskRef || value.role !== role || !Array.isArray(value.files)) {
         throw new Error("diff unavailable");
       }
       diffTruncated = Boolean(value.truncated);
-      diffStatus.textContent = !value.files.length
+      setDiffStatus(!value.files.length
         ? "暂无改动文件。"
         : diffTruncated
           ? "已加载安全预览（部分大文件或敏感结构已截断）"
-          : "已加载改动预览";
+          : "已加载改动预览");
       diffFiles = value.files.filter((file) => typeof file?.path === "string");
       renderDiff();
     } catch (_) {
       if (sequence === diffSequence && isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) {
-        diffStatus.textContent = "暂时无法读取改动。";
+        setDiffStatus("暂时无法读取改动。");
       }
     } finally {
       if (sequence === diffSequence && isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) {
