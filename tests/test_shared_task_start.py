@@ -2,6 +2,7 @@
 from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -311,6 +312,61 @@ class SharedTaskStartTests(unittest.TestCase):
         self.assertEqual(len(self.service.store.rows("tasks")), 2)
         self.assertEqual(subprocess.run(["git", "-C", str(staging), "show-ref", "--hash", "refs/heads/pilot-base"],
                                         capture_output=True, check=True, text=True).stdout.strip(), base)
+
+    @unittest.skipUnless(os.name == "nt", "requires real Windows NTFS ACLs")
+    def test_external_approval_imports_into_real_protected_ntfs(self):
+        from trisession.admin_auth import get_current_windows_token_identity, verify_protected_path
+        from trisession.attempt_worktree import _git
+        from trisession.core import digest, project_staging_path
+        from trisession.worktree_acl import _open, _set_acl
+
+        sid = get_current_windows_token_identity().user_sid
+        temp = tempfile.TemporaryDirectory(prefix="TeamUp-test-", dir=os.environ["ProgramData"])
+        self.addCleanup(temp.cleanup)
+        owned = Path(temp.name)
+        # Reproduce the installed DACL topology and create the repo as its
+        # registered owner. Named-pipe token envelopes remain fixture inputs.
+        trusted = {"S-1-5-18", "S-1-5-32-544", sid}
+        with _open(owned, access=0x00060000) as (handle, _):
+            _set_acl(handle, [(value, 0x1F01FF, 3) for value in sorted(trusted)])
+        for name in ("projects", "worktree-main", "attempts"):
+            (owned / name).mkdir()
+        project_acl = [(value, 0x1301BF if value == sid else 0x1F01FF, 3)
+                       for value in sorted(trusted)]
+        with _open(owned / "projects", access=0x00060000) as (handle, _):
+            _set_acl(handle, project_acl)
+        config = owned / "deployment.json"
+        config.write_text("{}", encoding="utf-8")
+        self.assertTrue(verify_protected_path(config, service_sid=sid, private=True))
+        self.deployment.update(
+            config_path=str(config), service_sid=sid, dsh_medium_client_sid=self.sid,
+            attempt_worktree={"staging_repo": str(owned / "staging.git"),
+                              "main_repo": str(owned / "worktree-main"),
+                              "worktree_parent": str(owned / "attempts"), "pilot_base": "a" * 40},
+        )
+        self.draft["plan"] = {"codex": "Review", "dsh": "Implement"}
+        workspace, base = self.bind_project("proj-666f4a53ce85")
+        self.assertEqual(self.propose()["state"], "pending")
+        card = self.card()
+        refused = self.decide(card, token=self.medium)
+        self.assertFalse(refused["ok"])
+        repo = project_staging_path(self.deployment, "proj-666f4a53ce85")
+        self.assertFalse(repo.exists())
+        with _open(repo.parent.parent, access=0x00060000) as (handle, _):
+            _set_acl(handle, [*project_acl, ("S-1-5-32-545", 0x1F01FF, 3)])
+            try:
+                blocked = self.decide(card)
+                self.assertEqual(blocked["code"], "project_staging_acl_unverified", blocked)
+                self.assertFalse(self.service.store.rows("tasks"))
+                self.assertFalse(repo.exists())
+            finally:
+                _set_acl(handle, project_acl)
+        result = self.decide(card)
+        self.assertEqual(result.get("state"), "committed", result)
+        self.assertEqual(self.decide(card), result)
+        self.assertEqual(len(self.service.store.rows("tasks")), 1)
+        expected = "refs/bases/" + digest([workspace, base])
+        self.assertEqual(_git(repo, "rev-parse", "--verify", expected).decode().strip(), base)
 
     def test_queue_follows_high_approval_order_and_stays_blocked_until_physical_stop(self):
         active = self.decide(self._submit_draft("c"))["taskId"]

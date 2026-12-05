@@ -1,6 +1,7 @@
 """Read an approved external worktree without executing Git in the user's repository."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import shutil
 import stat
 import tempfile
 from time import monotonic
+import uuid
 import zlib
 
 from .attempt_worktree import _commit, _directory, _git, _repo, _safe_tree
@@ -295,6 +297,19 @@ def _init_bare(path: Path, oid: str) -> None:
          "--object-format=" + ("sha256" if len(oid) == 64 else "sha1"))
 
 
+@contextmanager
+def _import_workspace(parent: Path):
+    # A newly published staging.git keeps its DACL across the same-volume move.
+    # On Windows tempfile's mode 0700 installs OWNER RIGHTS on its descendants.
+    # Create inside the checked projects root using ordinary NTFS inheritance.
+    path = parent / (".project-import-" + uuid.uuid4().hex[:8])
+    path.mkdir(mode=0o777 if os.name == "nt" else 0o700)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
+
+
 def import_project_repository(workspace: str, base_commit: str, staging_repo: Path,
                               *, scratch_parent: Path | None = None) -> None:
     """Import the approved commit into a caller-owned, ACL-protected project parent.
@@ -317,8 +332,7 @@ def import_project_repository(workspace: str, base_commit: str, staging_repo: Pa
         scratch = _directory(scratch_parent) if scratch_parent is not None else parent
         if scratch not in (parent, parent.parent) or scratch.is_relative_to(root) or scratch.is_relative_to(source):
             raise ProjectRepositoryError("project_repo_invalid")
-        with tempfile.TemporaryDirectory(prefix=".project-import-", dir=scratch) as temp:
-            tmp = Path(temp)
+        with _import_workspace(scratch) as tmp:
             view = tmp / "view.git"
             _init_bare(view, base_commit)
             _snapshot_objects(source, view, len(base_commit))

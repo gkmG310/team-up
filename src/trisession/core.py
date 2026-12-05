@@ -3860,8 +3860,15 @@ class Service:
             return exc.as_dict()
         except EndpointError as exc:
             return {"ok": False, "code": exc.code, "error": exc.message}
-        except (sqlite3.Error, OSError, ValueError, TypeError):
-            return {"ok": False, "code": "approval_storage_unavailable", "error": "审批材料或受保护存储不可用"}
+        except sqlite3.Error as exc:
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return {"ok": False, "code": "approval_ledger_busy", "error": "审批账本正忙，请先查询本次审批状态"}
+            return {"ok": False, "code": "approval_ledger_unavailable", "error": "审批账本不可用"}
+        except OSError:
+            return {"ok": False, "code": "approval_storage_unavailable", "error": "受保护的审批存储不可用"}
+        except (ValueError, TypeError):
+            return {"ok": False, "code": "approval_material_invalid", "error": "审批材料或部署配置无效"}
 
     def _shared_board_snapshot(self, req: dict[str, Any], caller_token: Any) -> dict[str, Any]:
         from .admin_auth import active_console_session_id
@@ -7294,9 +7301,16 @@ class Service:
                 project_id = spec.get("project_id")
             if project_id is not None:
                 repo = project_staging_path(deployment, project_id)
-                acl.require_protected(repo.parent.parent)
-                if approved:
-                    self._prepare_project_staging(acl, repo, approved, spec["base"], import_approved=import_approved)
+                try:
+                    acl.require_protected(repo.parent.parent)
+                    if approved:
+                        self._prepare_project_staging(acl, repo, approved, spec["base"], import_approved=import_approved)
+                    else:
+                        acl.require_protected(repo, tree=True)
+                except PermissionError as exc:
+                    raise DomainError("project_staging_acl_unverified", "受保护的项目暂存目录权限未通过校验") from exc
+                except OSError as exc:
+                    raise DomainError("project_staging_unavailable", "受保护的项目暂存目录不可用") from exc
                 policy = {**policy, "staging_repo": str(repo)}
         else:
             policy = spec
@@ -7317,7 +7331,8 @@ class Service:
                     raise DomainError("worktree_path_overlap", f"{name} 与 {other} 重叠", exit_code=EXIT_BLOCKED)
         if acl:
             acl.require_protected(Path(result["main_repo"]), tree=True)
-            acl.require_protected(Path(result["staging_repo"]), tree=True)
+            if project_id is None:
+                acl.require_protected(Path(result["staging_repo"]), tree=True)
             acl.require_protected(Path(result["worktree_parent"]))
         if project_id is not None:
             result["project_id"] = project_id
@@ -7338,7 +7353,10 @@ class Service:
         ref = "refs/bases/" + digest([workspace, expected_base])
         if os.path.lexists(repo):
             acl.require_protected(repo, tree=True)
-            existing = _git(repo, "for-each-ref", "--format=%(objectname)", ref, output_limit=128).strip()
+            try:
+                existing = _git(repo, "for-each-ref", "--format=%(objectname)", ref, output_limit=128).strip()
+            except (OSError, ValueError) as exc:
+                raise DomainError("project_base_pin_unreadable", "无法读取受保护的项目基线引用") from exc
             if existing:
                 if existing != expected_base.encode("ascii"):
                     raise DomainError("worktree_base_mismatch", "受保护的项目基线已变化")
@@ -7350,7 +7368,10 @@ class Service:
         except ProjectRepositoryError as exc:
             raise DomainError(str(exc), "无法只读导入已批准的项目基线") from None
         acl.require_protected(repo, tree=True)
-        _git(repo, "update-ref", ref, expected_base)
+        try:
+            _git(repo, "update-ref", ref, expected_base)
+        except (OSError, ValueError) as exc:
+            raise DomainError("project_base_pin_failed", "无法固定已批准的项目基线") from exc
 
     def _worktree_validate(self, attempt: dict[str, Any], *, pinned: bool = False,
                            at_base: bool = False) -> dict[str, Any]:
