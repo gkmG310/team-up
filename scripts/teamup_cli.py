@@ -13,6 +13,7 @@ import secrets
 import stat
 import sys
 import tempfile
+import time
 from urllib.parse import quote, urlencode
 import uuid
 
@@ -105,6 +106,17 @@ def parser():
             task.add_argument("--title", required=True)
         elif action == "say":
             task.add_argument("--message", required=True)
+    wait = cmd.add_parser(
+        "wait", description="只读等待任务状态变化，适合在后台运行。命中即输出一行 JSON 并退出。",
+        epilog=("在 Agent 的后台命令工具中运行，或在 PowerShell 使用："
+                'Start-Job { & "$env:LOCALAPPDATA\\TeamUp\\teamup.cmd" wait '
+                "--task start-0123456789abcdef0123456789abcdef --until approved --timeout 600 }"),
+    )
+    wait.add_argument("--task", required=True, help="起跑申请 start-* 或看板任务 TASK-*")
+    wait.add_argument("--until", required=True, choices=["approved", "collect_ready", "accepted", "terminal"],
+                      help="approved 含已批准排队，collect_ready 为可进入验收或已验收，"
+                           "accepted 为已验收，terminal 含验收、取消、拒绝、过期和失效")
+    wait.add_argument("--timeout", type=int, default=600, help="等待秒数，1 至 3600，默认 600")
     diff = cmd.add_parser("diff")
     diff.add_argument("--task", required=True)
     diff.add_argument("--role", required=True)
@@ -165,37 +177,56 @@ class Workbench:
         self.port = port
         self.token = token
 
-    def call(self, path, *, data=None, query=None):
+    @staticmethod
+    def _limit_socket(sock, deadline):
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            sock.settimeout(left)
+
+    def _prove_connection(self, conn, deadline=None):
+        conn.connect()
+        identity = conn.sock
+        conn.auto_open = False
+        challenge = secrets.token_hex(32)
+        conn.request("GET", "/api/cli/proof?challenge=" + challenge)
+        self._limit_socket(identity, deadline)
+        verification = conn.getresponse()
+        expected = hmac.new(self.token.encode("ascii"), ("teamup.cli_session.v1:" + challenge).encode("ascii"),
+                            hashlib.sha256).hexdigest()
+        if verification.status != 200:
+            raise CliError("cli_session_stale")
+        try:
+            self._limit_socket(identity, deadline)
+            proof = json_object(verification.read(513).decode("utf-8")).get("proof")
+        except (CliError, UnicodeError):
+            raise CliError("cli_session_stale") from None
+        if (conn.sock is not identity or not isinstance(proof, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", proof) or not hmac.compare_digest(proof, expected)):
+            raise CliError("cli_session_stale")
+        return identity
+
+    def call(self, path, *, data=None, query=None, timeout=None):
         method = "GET" if data is None else "POST"
         uri = path + ("?" + urlencode(query) if query else "")
+        deadline = None if timeout is None else time.monotonic() + timeout
         # A protected export can spend up to 120 seconds verifying sealed worktrees.
-        timeout = 135 if path == "/api/cli/export" and method == "GET" else 35
+        if timeout is None:
+            timeout = 135 if path == "/api/cli/export" and method == "GET" else 35
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         sent = False
         try:
             body = None if data is None else json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            conn.connect()
-            socket = conn.sock
-            conn.auto_open = False
-            challenge = secrets.token_hex(32)
-            conn.request("GET", "/api/cli/proof?challenge=" + challenge)
-            verification = conn.getresponse()
-            expected = hmac.new(self.token.encode("ascii"), ("teamup.cli_session.v1:" + challenge).encode("ascii"),
-                                hashlib.sha256).hexdigest()
-            if verification.status != 200:
-                raise CliError("cli_session_stale")
-            try:
-                proof = json_object(verification.read(513).decode("utf-8")).get("proof")
-            except (CliError, UnicodeError):
-                raise CliError("cli_session_stale") from None
-            if (conn.sock is not socket or not isinstance(proof, str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", proof) or not hmac.compare_digest(proof, expected)):
-                raise CliError("cli_session_stale")
+            identity = self._prove_connection(conn, deadline)
+            self._limit_socket(identity, deadline)
             sent = True
             conn.request(method, uri, body, headers={"X-TeamUp-CLI-Token": self.token,
                                                     "Content-Type": "application/json"})
-            res = conn.getresponse()
-            raw = res.read(4 * 1024 * 1024 + 1)
+            self._limit_socket(identity, deadline)
+            with conn.getresponse() as res:
+                self._limit_socket(identity, deadline)
+                raw = res.read(4 * 1024 * 1024 + 1)
             if len(raw) > 4 * 1024 * 1024:
                 raise CliError("write_result_unknown" if method == "POST" else "response_too_large")
             try:
@@ -221,6 +252,100 @@ class Workbench:
         finally:
             conn.close()
 
+    def wait_for_event(self, project_id, cursor, deadline):
+        # SSE is an advisory wake-up only. Ignore data and confirm via /api/cli/tasks.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=max(0.001, deadline - time.monotonic()))
+        response = None
+        try:
+            identity = self._prove_connection(conn, deadline)
+            self._limit_socket(identity, deadline)
+            query = {"stream": "1", "since": cursor, "project_id": project_id}
+            conn.request("GET", "/api/events?" + urlencode(query),
+                         headers={"X-TeamUp-CLI-Token": self.token, "Accept": "text/event-stream"})
+            self._limit_socket(identity, deadline)
+            response = conn.getresponse()
+            if response.status != 200 or response.headers.get_content_type() != "text/event-stream":
+                return
+            sequence = None
+            while (left := deadline - time.monotonic()) > 0:
+                identity.settimeout(left)
+                line = response.readline(128 * 1024)
+                if not line or not line.endswith(b"\n"):
+                    return
+                if re.fullmatch(rb"id: [0-9]{1,10}\r?\n", line):
+                    sequence = int(line[4:].strip())
+                elif line in (b"\n", b"\r\n") and sequence is not None:
+                    return sequence
+        except (OSError, http.client.HTTPException):
+            return
+        finally:
+            if response is not None:
+                response.close()
+            conn.close()
+
+
+WAIT_RECHECK_SECONDS = 4.0
+_DRAFT_FAILURES = {"rejected", "expired", "stale"}
+
+
+def wait_task(args, wb):
+    if not 1 <= args.timeout <= 3600:
+        raise CliError("invalid_wait_timeout", "timeout 须为 1 至 3600 秒")
+    if not re.fullmatch(r"start-[0-9a-fA-F]{32}|TASK-[0-9A-F]{8}", args.task):
+        raise CliError("invalid_wait_task")
+    started = time.monotonic()
+    deadline = started + args.timeout
+    fields = ("taskRef", "projectId", "startRequestId", "startState", "phase", "collectReady", "branches")
+    last = {**dict.fromkeys(fields), "taskRef": args.task, "branches": []}
+    last_state, cursor = "unknown", 0
+
+    def output(ok, event, **extra):
+        return {"ok": ok, "event": event, **last, "elapsedSeconds": round(time.monotonic() - started, 3), **extra}
+
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            state = wb.call("/api/cli/tasks", query={"task": args.task, "wait": "1"},
+                            timeout=min(WAIT_RECHECK_SECONDS, left))
+        except CliError as exc:
+            if exc.code not in ("workbench_unavailable", "draft_unavailable", "draft_status_unavailable"):
+                raise
+        else:
+            task = state["task"]
+            last.update({key: task[key] for key in fields if key in task})
+            start = task.get("startState")
+            pref = task.get("taskRef") or ""
+            phase = task.get("phase")
+            terminal = (start if start in _DRAFT_FAILURES else
+                        task.get("terminalState") or {"已验收": "accepted", "已取消": "cancelled"}.get(phase))
+            if terminal not in _DRAFT_FAILURES | {"accepted", "cancelled"}:
+                terminal = None
+            approved = bool(re.fullmatch(r"TASK-[0-9A-F]{8}", pref)) and (start == "committed" or args.task.startswith("TASK-"))
+            collect_ready = task.get("collectReady") is True
+            last_state = terminal or ("collect_ready" if collect_ready else start or ("committed" if approved else "unknown"))
+            if args.until == "terminal" and terminal:
+                return output(True, terminal)
+            if terminal in _DRAFT_FAILURES:
+                return output(False, terminal, code="draft_" + terminal)
+            if args.until == "approved" and (approved or start == "queued"):
+                return output(True, "queued" if start == "queued" else "approved")
+            if terminal == "cancelled":
+                return output(False, terminal, code="task_cancelled")
+            if args.until == "accepted" and terminal == "accepted":
+                return output(True, "accepted")
+            if args.until == "collect_ready" and (collect_ready or terminal == "accepted"):
+                return output(True, "collect_ready")
+            hint = state.get("eventCursor")
+            if type(hint) is int and 0 <= hint < 10**10:
+                cursor = max(cursor, hint)
+        tick = min(deadline, time.monotonic() + WAIT_RECHECK_SECONDS)
+        if last["projectId"] and tick > time.monotonic():
+            sequence = wb.wait_for_event(last["projectId"], cursor, tick)
+            if type(sequence) is int and sequence > cursor:
+                cursor = sequence
+                continue
+        time.sleep(max(0, tick - time.monotonic()))
+    return output(False, "timeout", code="wait_timeout", lastState=last_state)
+
 
 def quota_summary(pools):
     return {
@@ -235,6 +360,8 @@ def quota_summary(pools):
 
 
 def run(args, wb):
+    if args.command == "wait":
+        return wait_task(args, wb)
     if args.command == "status":
         card = wb.call("/api/ops/status").get("statusCard", {})
         pending = wb.call("/api/drafts/pending")

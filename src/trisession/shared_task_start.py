@@ -546,17 +546,26 @@ def propose(service, deployment, request, session):
 
 
 def draft_status(service, request, session):
-    if (set(request) != {"op", "request_id"} or not isinstance(request["request_id"], str)
+    include_project = request.get("include_project", False)
+    expected = {"op", "request_id", "include_project"} if include_project is True else {"op", "request_id"}
+    if (set(request) != expected or not isinstance(request["request_id"], str)
             or not DRAFT_ID.fullmatch(request["request_id"])):
         raise _denied("bad_task_draft")
     ref = request["request_id"].lower()
     with service.store.connect() as conn:
         exists = _has_table(conn, "shared_task_drafts")
-        row = (conn.execute("SELECT expires_at,state,task_id FROM shared_task_drafts "
+        row = (conn.execute("SELECT expires_at,state,task_id,card_json,args_sha FROM shared_task_drafts "
                             "WHERE request_id=? AND desktop_session=?", (ref, session)).fetchone() if exists else None)
         if row is None:
             raise _denied("task_draft_not_found")
-        result = _reply(conn, ref, row)
+        result = _reply(conn, ref, row[:3])
+        if include_project:
+            frozen = _verified_card(row[3], row[4])
+            draft = frozen.get("draft")
+            project_id = draft.get("projectId", "proj-default") if isinstance(draft, dict) else None
+            if not isinstance(project_id, str) or not SCOPED_ID.fullmatch(project_id):
+                raise _denied("task_draft_changed")
+            result["projectId"] = project_id
         if result["state"] == "committed" and row[2]:
             card = approved_card(conn, row[2])
             if not card:

@@ -1670,6 +1670,19 @@ def make_handler(
             return []
         receipt_kind_map = {"claimed": "worker_claimed", "returned": "worker_handback"}
         items: list[dict[str, Any]] = []
+        phase = (task_obj.get("stage") or {}).get("label")
+        wake_state = {"已验收": "accepted", "已取消": "cancelled"}.get(phase)
+        if wake_state is None and (task_obj.get("historyVerification") or {}).get("collectReady") is True:
+            wake_state = "collect_ready"
+        if wake_state:
+            items.append({
+                "project_id": project_id,
+                "task_id": raw_task_id,
+                "sender_role": "workbench",
+                "kind": "workbench_sync",
+                "text": "",
+                "event_id": f"coord:{raw_task_id}:wait:{wake_state}",
+            })
         for agent in agents:
             if not isinstance(agent, dict):
                 continue
@@ -1781,8 +1794,11 @@ def make_handler(
             usage_telemetry.upsert_draft_link(conn, request_id=request_id, task_id=task_id, state=stored_state)
             updated = project_store.observe_cli_dispatch(conn, request_id, state, task_id)
             conn.commit()
-        if updated:
-            _publish_event(project_id=updated[0], task_id=updated[1], sender_role="workbench",
+        project = result.get("projectId")
+        moved = linked and linked[1] != stored_state
+        if updated or (moved and isinstance(project, str) and project_store._PROJECT_ID_RE.fullmatch(project)):
+            project_id, event_task = updated or (project, task_id or request_id)
+            _publish_event(project_id=project_id, task_id=event_task, sender_role="workbench",
                            kind="workbench_sync", text="")
 
     def _reconcile_pending_draft_links(*, force: bool = False) -> None:
@@ -1800,7 +1816,7 @@ def make_handler(
                                  (int(time.time() * 1000), req_id))
                     conn.commit()
                 try:
-                    result = draft_call("task_draft_status", request_id=req_id)
+                    result = draft_call("task_draft_status", request_id=req_id, include_project=True)
                     if isinstance(result, dict) and result.get("ok") is True and result.get("requestId") == req_id:
                         _observe_draft(result)
                     elif isinstance(result, dict) and result.get("code") == "task_draft_not_found":
@@ -2115,6 +2131,7 @@ def make_handler(
 
         _cli_request = False
         _cli_token = cli_token
+        _cli_proof_seen = False
 
         def _check_cli_header(self, path):
             self._cli_request = False
@@ -2124,6 +2141,7 @@ def make_handler(
             read = self.command == "GET" and (
                 path in (OPS_STATUS_PATH, QUOTA_POOLS_PATH, DRAFT_PENDING_PATH, PROJECTS_PATH,
                          MODELS_PATH, HOST_MODES_PATH, DIFF_PATH, APPROVALS_HISTORY_PATH, CLI_TASKS_PATH, CLI_EXPORT_PATH)
+                or (path == EVENTS_PATH and self._cli_proof_seen)
                 or TASK_MESSAGES_RE.fullmatch(path) or TASK_CONCLUSIONS_RE.fullmatch(path)
             )
             write = self.command == "POST" and (
@@ -2162,6 +2180,7 @@ def make_handler(
                              hashlib.sha256).hexdigest()
             self.protocol_version = "HTTP/1.1"
             self.close_connection = False
+            self._cli_proof_seen = True
             self.connection.settimeout(5)
             self._draft_json(200, {"ok": True, "proof": proof})
 
@@ -2338,9 +2357,77 @@ def make_handler(
                 "collectReady": (live.get("historyVerification") or {}).get("collectReady") if is_live else None,
             }
 
+        def _cli_task_wait_get(self, params):
+            ref = params.get("task", "")
+            by_request = bool(DRAFT_ID.fullmatch(ref))
+            if (set(params) != {"wait", "task"} or params["wait"] != "1"
+                    or not (by_request or re.fullmatch(r"TASK-[0-9A-F]{8}", ref))):
+                raise ValueError("bad_task_query")
+            cursor = bus.replay_info(limit=1)["latest_seq"]
+            if by_request:
+                ref = ref.lower()
+            with db_lock, closing(self._open_db()) as conn:
+                task = self._cli_task_lookup(conn, ref)
+                request_id = ref if by_request else (task or {}).get("startRequestId")
+                if not request_id:
+                    links = conn.execute("SELECT request_id FROM telemetry_draft_links WHERE task_id=? LIMIT 2",
+                                         (ref,)).fetchall()
+                    if len(links) == 1:
+                        request_id = links[0][0]
+            if not request_id:
+                if not task or task["phase"] is None:
+                    self._draft_error(404, "unknown_task")
+                    return
+                terminal = {"已验收": "accepted", "已取消": "cancelled"}.get(task["phase"])
+                self._draft_json(200, {"ok": True, "eventCursor": cursor,
+                                      "task": {**task, "startState": "committed", "terminalState": terminal}})
+                return
+            if not isinstance(request_id, str) or not DRAFT_ID.fullmatch(request_id):
+                self._draft_error(503, "draft_unavailable")
+                return
+            try:
+                result = draft_call("task_draft_status", request_id=request_id, include_project=True)
+            except (OSError, ValueError, RuntimeError):
+                self._draft_error(503, "draft_unavailable")
+                return
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                missing = isinstance(result, dict) and result.get("code") == "task_draft_not_found"
+                self._draft_error(404 if missing else 503, "unknown_task" if missing else "draft_unavailable")
+                return
+            start = result.get("state")
+            native = result.get("taskId")
+            project = result.get("projectId") or (task or {}).get("projectId") or project_store.DEFAULT_PROJECT_ID
+            if (result.get("requestId") != request_id or not isinstance(start, str) or start not in DRAFT_STATES
+                    or not isinstance(project, str) or not project_store._PROJECT_ID_RE.fullmatch(project)
+                    or (start == "committed" and (not isinstance(native, str)
+                        or not re.fullmatch(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", native)))
+                    or (start != "committed" and (native or not by_request))
+                    or (not by_request and _canonical_task_ref(native) != ref)
+                    or (result.get("taskAccepted") is True and result.get("taskCancelled") is True)):
+                self._draft_error(503, "draft_unavailable")
+                return
+            task_ref = _canonical_task_ref(native) if start == "committed" else request_id
+            _observe_draft(result)
+            if task_ref != (task or {}).get("taskRef"):
+                with db_lock, closing(self._open_db()) as conn:
+                    task = self._cli_task_lookup(conn, task_ref)
+            task = task or {"phase": None, "collectReady": None, "branches": []}
+            terminal = ("accepted" if result.get("taskAccepted") is True else
+                        "cancelled" if result.get("taskCancelled") is True else
+                        {"已验收": "accepted", "已取消": "cancelled"}.get(task.get("phase")))
+            phase = {"accepted": "已验收", "cancelled": "已取消"}.get(terminal) or task.get("phase")
+            self._draft_json(200, {
+                "ok": True, "eventCursor": cursor,
+                "task": {**task, "taskRef": task_ref, "projectId": project, "startRequestId": request_id,
+                         "startState": start, "terminalState": terminal, "phase": phase},
+            })
+
         def _cli_tasks_get(self, query):
             try:
                 params = self._parse_query(query, max_fields=3)
+                if "wait" in params:
+                    self._cli_task_wait_get(params)
+                    return
                 if not set(params) <= {"list", "archived", "project_id", "task"}:
                     raise ValueError("bad_task_query")
                 _reconcile_pending_draft_links()
@@ -5082,6 +5169,9 @@ def make_handler(
                 stream_param = params.get("stream", "").strip().lower()
                 if stream_param not in ("", "0", "1", "true", "false"):
                     raise ValueError("invalid_stream_param")
+                if self._cli_request and (stream_param != "1" or not project_id or task_id):
+                    self._draft_error(403, "cli_access_denied")
+                    return
                 accept = (self.headers.get("Accept") or "").lower()
                 sse_mode = ("text/event-stream" in accept) or (stream_param in ("1", "true"))
                 snap_val, _, _ = self._snapshot()

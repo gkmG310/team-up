@@ -1,5 +1,6 @@
 from contextlib import closing
 import base64
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -71,6 +73,40 @@ class TeamUpCliTests(unittest.TestCase):
                          "participants": [{"role": "codex", "paths": [], "summary": "只读汇总"},
                                           {"role": "dsh", "paths": ["docs/mark.txt"], "summary": "写测试标记"}]}}
 
+    def wait_cli(self, *args, port=None):
+        local = tempfile.TemporaryDirectory()
+        self.addCleanup(local.cleanup)
+        session = Path(local.name) / "TeamUp" / "cli-session.json"
+        session.parent.mkdir()
+        session.write_text(json.dumps({
+            "schema": "teamup.cli_session.v1", "port": port or self.server.server_port, "token": self.token,
+        }), encoding="utf-8")
+        command = [sys.executable, "-I", "-S", "-B", str(Path(teamup_cli.__file__).absolute()), "wait", *args]
+        return command, {**os.environ, "LOCALAPPDATA": local.name}
+
+    def wait_cli_result(self, returncode, stdout, stderr, *, expected=0):
+        self.assertNotIn(self.token.encode(), stdout + stderr)
+        self.assertEqual(stderr, b"")
+        self.assertEqual(len(stdout.splitlines()), 1, stdout)
+        result = json.loads(stdout.decode("utf-8"))
+        self.assertEqual(returncode, expected, result)
+        return result
+
+    def invoke_wait(self, *args, expected=0, port=None):
+        command, env = self.wait_cli(*args, port=port)
+        proc = subprocess.run(command, capture_output=True, env=env, timeout=10)
+        return self.wait_cli_result(proc.returncode, proc.stdout, proc.stderr, expected=expected)
+
+    def seed_wait_draft(self, project, digit="f"):
+        data = self.spec(project)
+        request = data["requestId"] = "start-" + digit * 32
+        status, result = self.request("POST", "/api/cli/dispatch", data)
+        self.assertEqual(status, 202, result)
+        return request
+
+    def set_wait_start(self, request, state, **extra):
+        self.start[request] = {"ok": True, "requestId": request, "state": state, **extra}
+
     def test_browser_and_cli_origin_guards_remain_independent(self):
         for extra in ({"Origin": self.origin}, {"Origin": ""}, {"Sec-Fetch-Site": "same-origin"},
                       {"Sec-Fetch-Site": ""}, {"Host": "localhost"}):
@@ -86,6 +122,214 @@ class TeamUpCliTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/ops/cli-repin", {})[0], 403)
         self.assertEqual(self.request("GET", "/api/projects", headers=self.browser)[0], 200)
         self.assertEqual(self.requests, [])
+
+    def test_wait_sse_keeps_browser_origin_gate_and_cli_token_boundary(self):
+        path = "/api/events?stream=1&project_id=proj-default"
+        for headers in ({}, self.headers, {"X-TeamUp-CLI-Token": "b" * 64}, {"Origin": "https://foreign.invalid"}):
+            with self.subTest(headers=list(headers)):
+                self.assertEqual(self.request("GET", path, headers=headers)[0], 403)
+        for target, extra, status in (
+            (path, {"Origin": self.origin}, 403),
+            (path, {"Origin": ""}, 403),
+            (path, {"Sec-Fetch-Site": "same-origin"}, 403),
+            (path, {"X-TeamUp-CLI-Token": "b" * 64}, 403),
+            ("/api/events?since=0&project_id=proj-default", {}, 403),
+            ("/api/events?stream=1", {}, 403),
+        ):
+            with self.subTest(target=target, headers=list(extra)), closing(
+                HTTPConnection("127.0.0.1", self.server.server_port, timeout=3),
+            ) as conn:
+                conn.request("GET", "/api/cli/proof?challenge=" + "1" * 64)
+                proof = conn.getresponse()
+                self.assertEqual(proof.status, 200)
+                proof.read()
+                conn.request("GET", target, headers={**self.headers, **extra})
+                response = conn.getresponse()
+                self.assertEqual(response.status, status)
+                self.assertNotIn(self.token.encode(), response.read())
+        with closing(HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)) as conn:
+            conn.request("GET", path, headers=self.browser)
+            response = conn.getresponse()
+            self.addCleanup(response.close)
+            self.assertEqual(response.status, 200)
+            self.assertTrue(response.getheader("Content-Type").startswith("text/event-stream"))
+            self.assertEqual(response.readline(), b"event: server_epoch\n")
+        self.assertEqual(self.request("GET", "/api/events?since=0", headers=self.browser)[0], 200)
+
+    def test_wait_first_read_covers_queued_committed_and_historical_terminal(self):
+        project = self.project()
+        request = self.seed_wait_draft(project)
+        self.set_wait_start(request, "queued")
+        result = self.invoke_wait("--task", request, "--until", "approved", "--timeout", "1")
+        self.assertEqual((result["event"], result["taskRef"], result["startState"], result["projectId"]),
+                         ("queued", request, "queued", project))
+        tid = "T-20261205-090000-abc123"
+        ref = _public_ref("TASK", tid)
+        self.set_wait_start(request, "committed", taskId=tid)
+        result = self.invoke_wait("--task", request, "--until", "approved", "--timeout", "1")
+        self.assertEqual((result["event"], result["taskRef"], result["startRequestId"], result["startState"]),
+                         ("approved", ref, request, "committed"))
+        self.assertEqual(self.invoke_wait("--task", ref, "--until", "approved", "--timeout", "1")["event"],
+                         "approved")
+
+        self.set_wait_start(request, "committed", taskId=tid, taskAccepted=True)
+        for until in ("accepted", "terminal", "collect_ready"):
+            with self.subTest(until=until):
+                result = self.invoke_wait("--task", ref, "--until", until, "--timeout", "1")
+                self.assertEqual(result["taskRef"], ref)
+                if until != "collect_ready":
+                    self.assertEqual(result["event"], "accepted")
+                self.assertIn("collectReady", result)
+                self.assertIn("branches", result)
+
+    def test_wait_rejection_expiry_staleness_and_cancel_fail_or_terminate(self):
+        project = self.project()
+        for digit, state in zip("abd", ("rejected", "expired", "stale")):
+            with self.subTest(state=state):
+                request = self.seed_wait_draft(project, digit)
+                self.set_wait_start(request, state)
+                result = self.invoke_wait("--task", request, "--until", "approved", "--timeout", "1", expected=1)
+                self.assertEqual(result["code"], f"draft_{state}")
+                terminal = self.invoke_wait("--task", request, "--until", "terminal", "--timeout", "1")
+                self.assertEqual(terminal["event"], state)
+        for digit, until, state in (("e", "collect_ready", "rejected"), ("c", "accepted", "expired")):
+            request = self.seed_wait_draft(project, digit)
+            self.set_wait_start(request, state)
+            result = self.invoke_wait("--task", request, "--until", until, "--timeout", "1", expected=1)
+            self.assertEqual(result["code"], f"draft_{state}")
+
+        request = self.seed_wait_draft(project)
+        tid = "T-20261205-090000-535353"
+        ref = _public_ref("TASK", tid)
+        self.set_wait_start(request, "committed", taskId=tid, taskCancelled=True)
+        result = self.invoke_wait("--task", request, "--until", "terminal", "--timeout", "1")
+        self.assertEqual((result["event"], result["taskRef"]), ("cancelled", ref))
+        for until in ("collect_ready", "accepted"):
+            with self.subTest(until=until):
+                failure = self.invoke_wait("--task", ref, "--until", until, "--timeout", "1", expected=1)
+                self.assertEqual(failure["code"], "task_cancelled")
+
+    def test_wait_collect_ready_reads_live_snapshot_before_completion(self):
+        snapshot = {"projectId": "proj-default", "task": {
+            "id": "TASK-AABB1234", "stage": {"label": "交回复核"},
+            "historyVerification": {"collectReady": True},
+        }}
+        server, _, _, _ = self.fixture._start_server(
+            snapshot=snapshot, draft_call=Mock(return_value={"ok": False}), cli_token=self.token,
+        )
+        result = self.invoke_wait("--task", "TASK-AABB1234", "--until", "collect_ready", "--timeout", "1",
+                                  port=server.server_port)
+        self.assertEqual(result["event"], "collect_ready")
+        self.assertIs(result["collectReady"], True)
+        self.assertEqual(result["phase"], "交回复核")
+
+    def test_wait_timeout_and_argument_bounds(self):
+        request = self.seed_wait_draft(self.project())
+        result = self.invoke_wait("--task", request, "--until", "accepted", "--timeout", "1", expected=1)
+        self.assertEqual(result["code"], "wait_timeout")
+        self.assertEqual(result["lastState"], "pending")
+        self.assertGreaterEqual(result["elapsedSeconds"], 0.9)
+        self.assertLess(result["elapsedSeconds"], 2.5)
+        for timeout in ("0", "3601", "ten"):
+            with self.subTest(timeout=timeout):
+                result = self.invoke_wait("--task", request, "--until", "accepted", "--timeout", timeout, expected=1)
+                self.assertFalse(result["ok"])
+                self.assertNotEqual(result.get("code"), "wait_timeout")
+        help_text = self.invoke_wait("--help")["help"]
+        for part in ("approved", "collect_ready", "accepted", "terminal", "600", "3600"):
+            self.assertIn(part, help_text)
+
+    def test_wait_timeout_limits_a_stalled_initial_status_request(self):
+        handler = self.server.RequestHandlerClass
+        contacted = threading.Event()
+        release = threading.Event()
+
+        def stall(_request, _params):
+            contacted.set()
+            release.wait(4)
+
+        with patch.object(handler, "_cli_task_wait_get", stall):
+            start = time.monotonic()
+            try:
+                result = self.invoke_wait("--task", "TASK-AABB1234", "--until", "approved", "--timeout", "1",
+                                          expected=1)
+                self.assertTrue(contacted.is_set())
+                self.assertEqual(result["code"], "wait_timeout")
+                self.assertLess(time.monotonic() - start, 2.5)
+            finally:
+                release.set()
+
+    def test_wait_approval_event_wakes_same_proof_connection_before_fallback(self):
+        project = self.project()
+        request = self.seed_wait_draft(project)
+        command, env = self.wait_cli("--task", request, "--until", "approved", "--timeout", "3")
+        handler = self.server.RequestHandlerClass
+        handshake = {}
+        subscribed = threading.Event()
+        end_headers = handler.end_headers
+
+        def record_stream(server_request):
+            end_headers(server_request)
+            if server_request.path.startswith("/api/cli/proof?"):
+                handshake[server_request] = "proof"
+            elif (server_request.path.startswith("/api/events?")
+                  and server_request.headers.get("X-TeamUp-CLI-Token") == self.token):
+                handshake["sameConnection"] = handshake.get(server_request) == "proof"
+                subscribed.set()
+
+        with patch.object(handler, "end_headers", record_stream):
+            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            try:
+                self.assertTrue(subscribed.wait(2), "wait did not subscribe before approval")
+                self.assertTrue(handshake["sameConnection"])
+                tid = "T-20261205-090000-123456"
+                then = time.monotonic()
+                self.set_wait_start(request, "committed", taskId=tid)
+                _, body = self.request("GET", f"/api/events?project_id={project}", headers=self.browser)
+                self.assertIn("workbench_sync", [item["kind"] for item in body["events"]])
+                stdout, stderr = proc.communicate(timeout=2.5)
+                self.assertLess(time.monotonic() - then, 2.5)
+                result = self.wait_cli_result(proc.returncode, stdout, stderr)
+                self.assertEqual((result["event"], result["taskRef"], result["startRequestId"], result["projectId"]),
+                                 ("approved", _public_ref("TASK", tid), request, project))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+
+    def test_wait_reconnects_and_reads_state_after_stream_disconnect(self):
+        request = self.seed_wait_draft(self.project())
+        command, env = self.wait_cli("--task", request, "--until", "accepted", "--timeout", "15")
+        handler = self.server.RequestHandlerClass
+        original = handler._events_get
+        connections = []
+        reconnected = threading.Event()
+
+        def interrupted_stream(server_request, query):
+            if not server_request._cli_request:
+                return original(server_request, query)
+            connections.append(server_request)
+            server_request.close_connection = True
+            server_request.send_response(200)
+            server_request.send_header("Content-Type", "text/event-stream")
+            server_request.send_header("Content-Length", "0")
+            server_request.end_headers()
+            if len(connections) >= 2:
+                reconnected.set()
+
+        with patch.object(handler, "_events_get", interrupted_stream):
+            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            try:
+                self.assertTrue(reconnected.wait(9), "wait did not reconnect to SSE")
+                tid = "T-20261205-090000-111111"
+                self.set_wait_start(request, "committed", taskId=tid, taskAccepted=True)
+                stdout, stderr = proc.communicate(timeout=7)
+                result = self.wait_cli_result(proc.returncode, stdout, stderr)
+                self.assertEqual((result["event"], result["taskRef"]), ("accepted", _public_ref("TASK", tid)))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
 
     def test_cli_draft_preview_submission_replay_and_web_projection(self):
         project = self.project()
