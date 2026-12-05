@@ -99,14 +99,20 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
         'AND a.attempt_no=b.current_attempt WHERE b.task_id=? ORDER BY b.role', (task_id,),
     ).fetchall()
     from .shared_task_start import TOOLS, approved_card, has_policy
+    from .pool_runtime import linked_run
+    from .dispatch_pool import final_material
+
+    if linked_run(conn, task_id):
+        raise ValueError("internal pool execution has no independent final approval")
     policy = deployment_id.startswith('DEP-SIX-PROD-') and has_policy(conn, task_id)
     authorized = conn.execute("SELECT roles_json FROM task_preauthorizations WHERE task_id=?", (task_id,)).fetchone() if policy else None
     lead, read_only, blueprint_digest = task_routing(conn, task_id)
     authorized_roles = set(json.loads(authorized[0])) if authorized else set()
-    codex_worker = "codex" in authorized_roles
+    card = approved_card(conn, task_id)
+    pool_final = final_material(conn, task_id, card["draft"]) if card and "cards" in card["draft"] else None
+    codex_worker = "codex" in authorized_roles and pool_final is None
     zcode_pin = ""
     if "zcode" in authorized_roles:
-        card = approved_card(conn, task_id)
         zcode_pin = card.get("zcodePinDigest", "") if card else ""
         if not isinstance(zcode_pin, str) or not HEX.fullmatch(zcode_pin):
             raise ValueError("Z-Code final evidence lacks its approved pin")
@@ -114,7 +120,7 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
         Service._require_six_host_plan(
             plan_entries,
             allow_subset=deployment_id.startswith('DEP-SIX-PROD-'),
-            allow_codex_solo=codex_worker, lead_role=lead, allow_zcode=bool(zcode_pin),
+            allow_codex_solo=codex_worker or pool_final is not None, lead_role=lead, allow_zcode=bool(zcode_pin),
         )
     except (TypeError, ValueError, KeyError, DomainError) as exc:
         raise ValueError('shared final plan is invalid') from exc
@@ -164,6 +170,10 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
             summary_only = role == lead and not (role == 'codex' and codex_worker)
             if summary_only and worktree:
                 raise ValueError('summary has worker evidence')
+            if summary_only and pool_final is not None and {
+                    "name": "pool_digest_" + digest(pool_final), "passed": True,
+            } not in assertions:
+                raise ValueError("pool summary is not bound to the card manifest")
             if not summary_only:
                 if not isinstance(worktree, dict) or not isinstance(artifacts, list) or len(artifacts) != 1:
                     raise ValueError('invalid artifact set')
@@ -196,6 +206,8 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
         summary['blueprintDigest'] = blueprint_digest
     if zcode_pin:
         summary['zcodePinDigest'] = zcode_pin
+    if pool_final is not None:
+        summary["poolFinal"] = pool_final
     build_shared_final_card(summary, now=now)
     return summary
 
@@ -211,7 +223,7 @@ def build_shared_final_card(summary, *, now=None):
     now = time.time() if now is None else now
     keys = {'deployment_id', 'ledger_id', 'task_id', 'binding_generation', 'control_generation', 'material_sha256',
             'session_digest', 'evidence_sha256', 'expires_at', 'branches'}
-    if not isinstance(summary, dict) or set(summary) - {'leadRole', 'blueprintDigest', 'readOnlyRoles', 'zcodePinDigest'} != keys:
+    if not isinstance(summary, dict) or set(summary) - {'leadRole', 'blueprintDigest', 'readOnlyRoles', 'zcodePinDigest', 'poolFinal'} != keys:
         raise ValueError('shared final summary is incomplete')
     match = SIX_DEPLOYMENT_RE.fullmatch(str(summary['deployment_id']))
     codex_headless_card = any(
@@ -227,7 +239,14 @@ def build_shared_final_card(summary, *, now=None):
                                                   or not HEX.fullmatch(summary['blueprintDigest'])))
             or (set(summary) != keys and (not match or match[1] != 'PROD'))):
         raise ValueError('invalid approved task routing')
-    min_prod_branches = 1 if codex_headless_card else 2
+    pool_final = summary.get("poolFinal")
+    if "poolFinal" in summary:
+        from .dispatch_pool import validate_final_material
+
+        validate_final_material(pool_final, summary["task_id"])
+        if not summary.get("blueprintDigest") or lead != "codex" or not match or match[1] != "PROD":
+            raise ValueError("invalid final pool routing")
+    min_prod_branches = 1 if codex_headless_card or pool_final is not None else 2
     zcode_pin = summary.get("zcodePinDigest", "")
     if "zcodePinDigest" in summary and (not isinstance(zcode_pin, str) or not HEX.fullmatch(zcode_pin)):
         raise ValueError("Z-Code final evidence lacks its approved pin")
@@ -278,7 +297,8 @@ def build_shared_final_card(summary, *, now=None):
         items.append(dict(branch))
     actual_roles = {item['role'] for item in items}
     if (lead not in actual_roles or len(actual_roles) != len(items) or not set(read_only) <= roles - actual_roles
-            or ("zcode" in actual_roles) != bool(zcode_pin)
+            or (pool_final is None and ("zcode" in actual_roles) != bool(zcode_pin))
+            or (pool_final is not None and (actual_roles != {"codex"} or codex_headless_card))
             or (match[1] != 'PROD' and actual_roles != roles)):
         raise ValueError('shared final branch roles are incomplete')
     items.sort(key=lambda item: item['role'])
@@ -298,6 +318,13 @@ def build_shared_final_card(summary, *, now=None):
     for key in ('leadRole', 'blueprintDigest', 'readOnlyRoles', 'zcodePinDigest'):
         if key in summary:
             card[key] = summary[key]
+    if pool_final is not None:
+        card["poolFinal"] = pool_final
+        card["artifacts"].extend({"name": item["cardId"], "attempt": item["attempt"],
+                                  "source": "real", "approvalMode": "policy_preauthorized",
+                                  "sha256": item["artifactSha256"], "commit": item["commit"],
+                                  "handback": item["handbackId"], "review": item["reviewId"]}
+                                 for item in pool_final["cards"] if item["state"] in ("passed", "rescued_passed"))
     card['displayedDigest'] = sha(canonical_json(card).encode())
     return card
 

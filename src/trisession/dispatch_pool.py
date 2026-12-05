@@ -4,8 +4,8 @@ from __future__ import annotations
 import json
 import re
 
-from .core import digest
-from .dispatch_spec import POOL_ROLES, normalize_dispatch_pool, paths_overlap
+from .core import digest, utcnow
+from .dispatch_spec import CARD_ID, POOL_ROLES, normalize_dispatch_pool, normalize_exclusive_path, paths_overlap
 
 
 PASS_STATES = frozenset(("passed", "rescued_passed"))
@@ -18,6 +18,14 @@ _RUN = re.compile(r"[a-f0-9]{64}")
 _CLI_EXIT = re.compile(r"headless_cli_exit_[1-9][0-9]{0,9}")
 _EXECUTION_TASK = re.compile(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}")
 _ACTIVE = ("executing", "rescuing")
+_RED = frozenset(("failed_exhausted", "rescue_failed", "blocked_non_retryable"))
+_REASON_ZH = {
+    "verify_hook_failed": "验证未通过", "verify_hook_timeout": "验证超时",
+    "verify_hook_config_invalid": "验证配置无效", "headless_write_scope_mismatch": "改动超出独占写域",
+    "headless_no_project_changes": "未产生有效改动", "headless_timed_out": "执行超时",
+    "headless_launch_failed": "执行启动失败", "headless_bad_model_override": "模型或档位未通过校验",
+    "headless_result_overdue": "执行租约已过期", "headless_interrupted_hold": "执行中断，仍待核",
+}
 
 
 def _require_transaction(conn):
@@ -59,7 +67,7 @@ def initialize(conn, task_id, approved):
             rescue INTEGER NOT NULL CHECK(rescue IN (0,1)), reason TEXT, commit_sha TEXT, receipt_id TEXT UNIQUE,
             outcome_state TEXT CHECK(outcome_state IN ('queued','passed','failed_exhausted',
                                                         'rescued_passed','rescue_failed')),
-            execution_task_id TEXT UNIQUE,
+            execution_task_id TEXT UNIQUE, started_at TEXT NOT NULL, ended_at TEXT,
             PRIMARY KEY(task_id,run_key), UNIQUE(task_id,card_id,rescue,attempt)
         )"""
     )
@@ -133,8 +141,8 @@ def allocate(conn, task_id, approved, role, run_key):
     ).rowcount
     if changed != 1:
         raise ValueError("pool_card_changed")
-    conn.execute("INSERT INTO dispatch_pool_runs VALUES (?,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL)",
-                 (task_id, card["cardId"], run_key, role, number, int(rescue)))
+    conn.execute("INSERT INTO dispatch_pool_runs (task_id,card_id,run_key,role,attempt,rescue,started_at) "
+                 "VALUES (?,?,?,?,?,?,?)", (task_id, card["cardId"], run_key, role, number, int(rescue), utcnow()))
     return {**card, "assignedRole": role, "state": state, "attempt": attempt, "runKey": run_key}
 
 
@@ -159,7 +167,7 @@ def bind_execution(conn, task_id, approved, role, run_key, execution_task_id):
 def _require_handback(conn, execution_id, approved, role, receipt_id, commit, run_key):
     try:
         row = conn.execute(
-            "SELECT a.worktree_json,a.native_delivery_json,v.receipt_id FROM attempts a "
+            "SELECT a.worktree_json,a.native_delivery_json,v.receipt_id,h.artifacts_json,h.content_sha256 FROM attempts a "
             "JOIN branches b ON b.task_id=a.task_id AND b.role=a.role AND b.current_attempt=a.attempt_no "
             "JOIN receipts h ON h.task_id=a.task_id AND h.role=a.role AND h.attempt_no=a.attempt_no "
             "JOIN receipts v ON v.task_id=a.task_id AND v.role=a.role AND v.attempt_no=a.attempt_no "
@@ -170,8 +178,9 @@ def _require_handback(conn, execution_id, approved, role, receipt_id, commit, ru
             "AND v.source='real' AND v.kind='review' AND v.state='accepted'",
             (execution_id, role, receipt_id),
         ).fetchall()
-        (worktree, delivery, review), = row
-        worktree, delivery = json.loads(worktree), json.loads(delivery)
+        (worktree_raw, delivery, review, artifacts, content_sha), = row
+        worktree = json.loads(worktree_raw)
+        delivery = json.loads(delivery)
         if (worktree["commit"] != commit or worktree["base"] != approved.get("baseCommit")
                 or not _COMMIT.fullmatch(worktree["base"]) or worktree.get("execution_origin") != "headless_cli"
                 or delivery.get("run") != run_key or delivery.get("state") != "finished"
@@ -179,7 +188,7 @@ def _require_handback(conn, execution_id, approved, role, receipt_id, commit, ru
             raise ValueError
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ValueError("pool_handback_evidence_changed") from None
-    return review
+    return review, worktree_raw, artifacts, content_sha
 
 
 def _require_stopped_failure(conn, execution_id, role, run_key, reason):
@@ -239,8 +248,8 @@ def record_outcome(conn, task_id, approved, role, run_key, *,
         retryable = reason in REWORK_CODES or _CLI_EXIT.fullmatch(reason) is not None
         state = ("rescue_failed" if rescue else
                  "queued" if retryable and card["attempt"] < card["maxAttempts"] else "failed_exhausted")
-    conn.execute("UPDATE dispatch_pool_runs SET reason=?,commit_sha=?,receipt_id=?,outcome_state=? "
-                 "WHERE task_id=? AND run_key=?", (reason, commit, receipt_id, state, task_id, run_key))
+    conn.execute("UPDATE dispatch_pool_runs SET reason=?,commit_sha=?,receipt_id=?,outcome_state=?,ended_at=? "
+                 "WHERE task_id=? AND run_key=?", (reason, commit, receipt_id, state, utcnow(), task_id, run_key))
     conn.execute("UPDATE dispatch_pool_cards SET state=?,reason=? WHERE task_id=? AND card_id=?",
                  (state, reason, task_id, card["cardId"]))
     return state
@@ -253,11 +262,19 @@ def projection(conn, task_id, approved):
     failed = sum(card["state"] in ("failed_exhausted", "rescue_failed") for card in cards)
     awaiting_rescue = approved["rescueByLead"] and any(card["state"] == "failed_exhausted" for card in cards)
     terminal = passed + failed == len(cards) and not awaiting_rescue
+    runs = {row[0]: (row[1], row[2]) for row in conn.execute(
+        "SELECT run_key,started_at,ended_at FROM dispatch_pool_runs WHERE task_id=?", (task_id,)
+    )}
     return {
         "cards": [
-            {key: card[key] for key in ("cardId", "title", "assignedRole", "state", "attempt", "maxAttempts", "reasonCode")}
+            {key: card[key] for key in ("cardId", "title", "assignedRole", "state", "attempt",
+                                       "maxAttempts", "reasonCode", "eligibleRoles")}
             | {"handedBack": card["state"] in PASS_STATES,
-               "rescuedByLead": card["state"] in ("rescuing", "rescued_passed", "rescue_failed")}
+               "rescuedByLead": card["state"] in ("rescuing", "rescued_passed", "rescue_failed"),
+               "attemptCount": card["attempt"],
+               "pathCount": len(card["paths"]),
+               "startedAt": runs.get(card["runKey"], (None, None))[0],
+               "endedAt": runs.get(card["runKey"], (None, None))[1]}
             for card in cards
         ],
         "passedCount": passed, "failedCount": failed, "totalCards": len(cards),
@@ -287,9 +304,16 @@ def final_material(conn, task_id, approved):
             if (not run or run[3] != card["state"] or run[4] != card["assignedRole"] or run[5] != int(rescue)
                     or not run[0] or not run[1] or not run[2]):
                 raise ValueError("pool_handback_evidence_changed")
-            review = _require_handback(conn, run[0], approved, run[4], run[2], run[1], card["runKey"])
+            review, worktree, artifacts, content_sha = _require_handback(
+                conn, run[0], approved, run[4], run[2], run[1], card["runKey"],
+            )
+            artifacts = json.loads(artifacts)
+            if (not isinstance(artifacts, list) or len(artifacts) != 1 or not isinstance(artifacts[0], dict)
+                    or not _RUN.fullmatch(str(artifacts[0].get("sha256"))) or not _RUN.fullmatch(str(content_sha))):
+                raise ValueError("pool_handback_evidence_changed")
             item.update(executionTaskId=run[0], runKey=card["runKey"], commit=run[1],
-                        handbackId=run[2], reviewId=review)
+                        handbackId=run[2], reviewId=review, artifactSha256=artifacts[0]["sha256"],
+                        contentSha256=content_sha, worktreeDigest=digest(json.loads(worktree)))
         else:
             run = conn.execute(
                 "SELECT execution_task_id,role,reason,outcome_state FROM dispatch_pool_runs "
@@ -303,3 +327,162 @@ def final_material(conn, task_id, approved):
         results.append(item)
     return {"taskId": task_id, "approvalDigest": digest(approved), "baseCommit": approved["baseCommit"],
             "partialSuccess": public["partialSuccess"], "cards": results}
+
+
+def validate_final_material(material, task_id):
+    """Validate a stored final card before interpreting its signed rows."""
+    if (not isinstance(material, dict) or set(material) != {
+            "taskId", "approvalDigest", "baseCommit", "partialSuccess", "cards",
+            } or material["taskId"] != task_id or not _RUN.fullmatch(str(material["approvalDigest"]))
+            or not _COMMIT.fullmatch(str(material["baseCommit"])) or type(material["partialSuccess"]) is not bool
+            or not isinstance(material["cards"], list) or not 1 <= len(material["cards"]) <= 16):
+        raise ValueError("pool_final_invalid")
+    keys = {"cardId", "state", "role", "attempt", "paths", "executionTaskId", "runKey"}
+    passed = 0
+    identities, executions, runs = set(), set(), set()
+    for item in material["cards"]:
+        if (not isinstance(item, dict) or not keys <= item.keys() or not CARD_ID.fullmatch(str(item["cardId"]))
+                or item["cardId"] in identities or not isinstance(item["role"], str) or item["role"] not in POOL_ROLES
+                or type(item["attempt"]) is not int or not 1 <= item["attempt"] <= 3
+                or not isinstance(item["paths"], list) or not 1 <= len(item["paths"]) <= 8
+                or any(normalize_exclusive_path(path) != path for path in item["paths"])
+                or not _EXECUTION_TASK.fullmatch(str(item["executionTaskId"])) or item["executionTaskId"] == task_id
+                or item["executionTaskId"] in executions or not _RUN.fullmatch(str(item["runKey"]))
+                or item["runKey"] in runs or not isinstance(item["state"], str)):
+            raise ValueError("pool_final_invalid")
+        identities.add(item["cardId"])
+        executions.add(item["executionTaskId"])
+        runs.add(item["runKey"])
+        if item["state"] in PASS_STATES:
+            if (set(item) != keys | {"commit", "handbackId", "reviewId", "artifactSha256", "contentSha256", "worktreeDigest"}
+                    or not _COMMIT.fullmatch(str(item["commit"]))
+                    or not re.fullmatch(r"R-[a-f0-9]{16}", str(item["handbackId"]))
+                    or not re.fullmatch(r"V-[a-f0-9]{16}", str(item["reviewId"]))
+                    or not all(_RUN.fullmatch(str(item[key])) for key in ("artifactSha256", "contentSha256", "worktreeDigest"))):
+                raise ValueError("pool_final_invalid")
+            passed += 1
+        elif (set(item) != keys | {"reasonCode"} or item["state"] not in ("failed_exhausted", "rescue_failed")
+              or _reason(item["reasonCode"])[0] is None):
+            raise ValueError("pool_final_invalid")
+    if not passed or material["partialSuccess"] != (passed < len(material["cards"])):
+        raise ValueError("pool_final_invalid")
+
+
+def _reason(value):
+    from .headless_coordinator import public_reason
+
+    if not public_reason(value):
+        return None, None
+    return value, _REASON_ZH.get(value, "执行待核" if not _CLI_EXIT.fullmatch(value) else "CLI 异常退出")
+
+
+def public_timeline(conn, task_id, task_ref, approved=None):
+    """Public per-card timeline for a current or historical protected task."""
+    from .core import ROLE_TITLES, parse_timestamp
+    from .lead_router import sanitize_draft_text
+    from .readable_diff import redact_secrets_only
+    from .snapshot import _publicize
+
+    task = conn.execute("SELECT created_at FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    if not task:
+        return None
+
+    def timestamp(value):
+        parsed = parse_timestamp(value) if isinstance(value, str) else None
+        return int(parsed.timestamp() * 1000) if parsed else None
+
+    created = timestamp(task[0])
+    cards = []
+    terminal = None
+    if approved and "cards" in approved:
+        terminal = projection(conn, task_id, approved)["terminal"]
+        for item in _ordered_cards(conn, task_id, approved):
+            rows = conn.execute(
+                "SELECT r.role,r.attempt,r.rescue,r.reason,r.commit_sha,r.outcome_state,r.started_at,r.ended_at,"
+                "a.state,a.native_delivery_json,h.created_at FROM dispatch_pool_runs r "
+                "LEFT JOIN attempts a ON a.task_id=r.execution_task_id AND a.role=r.role AND a.attempt_no='1' "
+                "LEFT JOIN receipts h ON h.task_id=a.task_id AND h.role=a.role AND h.attempt_no='1' "
+                "AND h.kind='claim' AND h.state='accepted' WHERE r.task_id=? AND r.card_id=? "
+                "ORDER BY r.rescue,r.attempt", (task_id, item["cardId"]),
+            ).fetchall()
+            runs = []
+            for role, number, rescue, reason, commit, outcome, allocated, ended, phase, delivery, claim in rows:
+                blocked = not outcome and phase == "needs_verification"
+                if blocked:
+                    reason = (json.loads(delivery or "{}").get("diagnostic") or {}).get("reasonCode")
+                code, label = _reason(reason)
+                runs.append({
+                    "attempt": number, "kind": "rescue" if rescue else "worker", "role": role,
+                    "status": ("blocked_non_retryable" if blocked else "rework_failed" if outcome == "queued" else outcome or
+                               ("rescuing" if rescue else "executing")),
+                    "claimedAt": timestamp(allocated), "startedAt": timestamp(claim), "endedAt": timestamp(ended),
+                    "reasonCode": code, "reasonZh": label,
+                })
+            last = runs[-1] if runs else {}
+            status = last.get("status") if last.get("status") == "blocked_non_retryable" else item["state"]
+            title = redact_secrets_only(item["title"])
+            title = re.sub(r"(?i)(?<![a-z0-9])(?:[a-z]:[\\/]|\\\\)[^\r\n]+", "[本机路径]", title)
+            cards.append({
+                "cardId": item["cardId"], "title": _publicize(sanitize_draft_text(title, max_chars=160), {}),
+                "status": status, "assignedRole": item["assignedRole"], "eligibleRoles": item["eligibleRoles"],
+                "attempt": item["attempt"], "maxAttempts": item["maxAttempts"],
+                "rescueAttempted": any(run["kind"] == "rescue" for run in runs),
+                "reasonCode": last.get("reasonCode"), "reasonZh": last.get("reasonZh"),
+                "createdAt": created, "claimedAt": last.get("claimedAt"), "startedAt": last.get("startedAt"),
+                "endedAt": last.get("endedAt"),
+                "commitSha": rows[-1][4] if rows and status in PASS_STATES else None,
+                "pathCount": len(item["paths"]), "runs": runs,
+            })
+        mode = "dynamic_pool"
+    else:
+        mode = "legacy"
+        for role, scope, phase, review, current, blocker in conn.execute(
+                "SELECT role,write_scope,status,review_state,current_attempt,blocker "
+                "FROM branches WHERE task_id=? ORDER BY role", (task_id,)):
+            if scope == "scope:readonly":
+                continue
+            rows = conn.execute(
+                "SELECT attempt_no,state,created_at,updated_at,worktree_json FROM attempts "
+                "WHERE task_id=? AND role=? ORDER BY CAST(attempt_no AS INTEGER)", (task_id, role),
+            ).fetchall()
+            status = ("passed" if phase == "reviewed" and review == "accepted" else
+                      "blocked_non_retryable" if phase in ("blocked", "rework", "cancelled") else
+                      "executing" if int(current or 0) else "queued")
+            code, label = _reason(blocker)
+            runs = [{
+                "attempt": int(number), "kind": "worker", "role": role,
+                "status": status if number == current else "blocked_non_retryable",
+                "startedAt": timestamp(start), "endedAt": timestamp(end) if state in (
+                    "handed_back", "needs_verification", "stopped", "cancelled") else None,
+                "reasonCode": code if number == current else None, "reasonZh": label if number == current else None,
+            } for number, state, start, end, _ in rows]
+            last = runs[-1] if runs else {}
+            commit = json.loads(rows[-1][4] or "{}").get("commit") if rows and status == "passed" else None
+            cards.append({
+                "cardId": role, "title": ROLE_TITLES.get(role, role), "status": status,
+                "assignedRole": role if int(current or 0) else None, "eligibleRoles": [role],
+                "attempt": int(current or 0), "maxAttempts": max(1, int(current or 0)), "rescueAttempted": False,
+                "reasonCode": code, "reasonZh": label, "createdAt": created, "claimedAt": last.get("startedAt"),
+                "startedAt": last.get("startedAt"), "endedAt": last.get("endedAt"),
+                "commitSha": commit if isinstance(commit, str) and _COMMIT.fullmatch(commit) else None,
+                "runs": runs,
+            })
+    counts = {"total": len(cards), "claimed": sum(bool(card["runs"]) for card in cards),
+              "unclaimed": sum(card["status"] == "queued" for card in cards),
+              "green": sum(card["status"] in PASS_STATES for card in cards),
+              "red": sum(card["status"] in _RED for card in cards),
+              "running": sum(card["status"] in _ACTIVE for card in cards),
+              "rework": sum(card["status"] == "rescuing" or card["status"] == "executing" and card["attempt"] > 1
+                            for card in cards)}
+    claimed_roles = sorted({run["role"] for card in cards for run in card["runs"]})
+    by_role = [{
+        "role": role, "claimed": sum(any(run["role"] == role for run in card["runs"]) for card in cards),
+        **{key: sum(card["assignedRole"] == role and card["status"] in states for card in cards)
+           for key, states in (("green", PASS_STATES), ("red", _RED), ("running", _ACTIVE))},
+    } for role in claimed_roles]
+    ends = [run["endedAt"] for card in cards for run in card["runs"] if run["endedAt"] is not None]
+    complete = terminal if terminal is not None else bool(cards and counts["green"] + counts["red"] == len(cards))
+    return {"mode": mode, "taskRef": task_ref, "windowStartAt": created,
+            "windowEndAt": max(ends, default=created) if complete else None,
+            "terminal": complete, "allowPartialAcceptance": bool(approved and approved.get("allowPartialAcceptance")),
+            "counts": counts, "byRole": by_role, "cards": cards}

@@ -1001,6 +1001,19 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
             details.append(("代码基线", str(card["baseCommit"])))
         if draft.get("blueprintDigest"):
             details.append(("蓝图摘要", str(draft["blueprintDigest"])))
+        if draft.get("cards"):
+            details.extend([
+                ("允许通过部分工单", "是" if draft["allowPartialAcceptance"] else "否"),
+                ("允许主控兜底", "是" if draft["rescueByLead"] else "否"),
+            ])
+            for item in draft["cards"]:
+                details.extend([
+                    (item["cardId"], item["title"]),
+                    ("候选执行端", " → ".join(item["eligibleRoles"])),
+                    ("最多执行轮次", str(item["maxAttempts"])),
+                    ("独占写域", "\n".join(item["paths"])),
+                    ("交付要求", item["summary"]),
+                ])
         return {
             "kind": "task",
             "badge": "开启任务",
@@ -1021,6 +1034,13 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
             details.append((f"工件 · {art.get('name', '')}", str(art.get("sha256") or "")[:32]))
             if art.get("commit"):
                 details.append(("固定提交", str(art["commit"])))
+        pool = card.get("poolFinal")
+        if pool:
+            labels = {"passed": "通过", "rescued_passed": "兜底通过", "failed_exhausted": "执行失败",
+                      "rescue_failed": "兜底失败", "blocked_non_retryable": "受阻"}
+            details.append(("批次验收", "仅签发通过工单" if pool["partialSuccess"] else "全部工单通过"))
+            for item in pool["cards"]:
+                details.append((item["cardId"], f"{labels[item['state']]} · {item['role']}"))
         return {
             "kind": "accept",
             "badge": "交付终验",

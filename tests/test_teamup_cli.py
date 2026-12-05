@@ -393,14 +393,17 @@ class TeamUpCliTests(unittest.TestCase):
         self.assertEqual(preview["blueprint"]["baseCommit"], "1" * 40)
         self.assertEqual(preview["blueprint"]["projectWorkspace"], "C:/TeamUpCliExample")
         self.assertEqual(preview["blueprint"]["executionModes"], {"codex": "cli", "dsh": "cli", "opencode": "cli"})
-        status, reply = self.request("POST", "/api/cli/dispatch", data)
-        self.assertEqual((status, reply["code"]), (409, "pool_execution_not_ready"))
         _, listing = self.request("GET", "/api/projects", headers=self.browser)
         self.assertNotIn(data["requestId"], listing["taskStates"])
+        status, submitted = self.request("POST", "/api/cli/dispatch", data)
+        self.assertEqual((status, submitted["state"]), (202, "pending_approval"), submitted)
+        op, draft = self.requests[-1]
+        self.assertEqual(op, "propose_task")
+        self.assertEqual(draft["cards"], preview["blueprint"]["cards"])
         data["spec"]["cards"][0]["eligibleRoles"] = ["antigravity"]
         status, reply = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": True})
         self.assertEqual((status, reply["code"]), (400, "pool_cli_role_unavailable"))
-        self.assertTrue(all(op == "blueprint_context" and args["includePool"] for op, args in self.requests))
+        self.assertTrue(all(args["includePool"] for op, args in self.requests if op == "blueprint_context"))
 
     def test_cli_draft_preview_submission_replay_and_web_projection(self):
         project = self.project()

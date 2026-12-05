@@ -2536,8 +2536,19 @@ class Service:
             parts.append({'role': role, 'attempt': number, 'handback': hb['receipt_id'],
                           'review': review['receipt_id'], 'commit': meta['commit'],
                           'artifact_sha256': artifacts[0]['sha256']})
-        body = canonical({'task_id': task_id, 'origin': f'coordinator_aggregate_not_{lead}_session',
-                          'branches': parts}).encode('utf-8')
+        summary = {'task_id': task_id, 'origin': f'coordinator_aggregate_not_{lead}_session', 'branches': parts}
+        assertions = [{'name': 'selected_handbacks_reviewed', 'passed': True}]
+        if self._production_mode:
+            from .dispatch_pool import final_material
+            from .shared_task_start import approved_card
+
+            with self.store.connect() as conn:
+                conn.execute("BEGIN")
+                card = approved_card(conn, task_id)
+                if card and "cards" in card["draft"]:
+                    summary["poolFinal"] = final_material(conn, task_id, card["draft"])
+                    assertions.append({"name": "pool_digest_" + digest(summary["poolFinal"]), "passed": True})
+        body = canonical(summary).encode('utf-8')
         directory = self._shared_codex_summary_root(deployment)
         self._assert_frozen_workspace_identity(own_attempt, str(directory))
         path = directory / (task_id + '-' + step_id + '.json')
@@ -2549,7 +2560,7 @@ class Service:
         checksum = hashlib.sha256(body).hexdigest()
         return self.handback(task_id=task_id, role=lead, attempt_no=attempt_no, handback_state='final',
                              summary='协调器汇总已评审交回：' + ', '.join(part['role'] for part in parts), run_no=1,
-                             assertions=[{'name': 'selected_handbacks_reviewed', 'passed': True}],
+                             assertions=assertions,
                              evidence=[{'name': 'coordinator_summary', 'path': str(path), 'sha256': checksum}],
                              artifacts=[{'name': 'coordinator_summary', 'path': str(path), 'sha256': checksum}],
                              authorized_roots=[str(directory)], actor='coordinator')
@@ -2636,8 +2647,17 @@ class Service:
         with self.store.lock(), self.op_lock:
             lead = self._committed_lead(task_id) if isinstance(task_id, str) else 'codex'
             tasks = self.store.rows('tasks')
+            pool_parent = False
             if self._production_mode:
-                tasks = [task for task in tasks if task['status'] not in ('accepted', 'cancelled')]
+                from .pool_runtime import task_ids
+                from .shared_task_start import approved_card
+
+                with self.store.connect() as conn:
+                    internal = task_ids(conn)
+                    approval = approved_card(conn, task_id) if task_id and task_id not in internal else None
+                    pool_parent = bool(approval and "cards" in approval["draft"])
+                tasks = [task for task in tasks if task['status'] not in ('accepted', 'cancelled')
+                         and task["task_id"] not in internal]
             if action == 'discover_task':
                 if len(tasks) != 1 or tasks[0].get('source') != 'real':
                     return {'ok': False, 'code': 'shared_task_mismatch'}
@@ -2701,8 +2721,17 @@ class Service:
             summary_dispatch = action == 'dispatch' and 'isolated_retry' not in payload
             if summary_dispatch and payload['roles'] != [lead]:
                 return {'ok': False, 'code': 'task_preauthorization_required'}
+            if pool_parent and action in ('dispatch', 'codex_handback'):
+                if action == 'dispatch' and not summary_dispatch:
+                    return {'ok': False, 'code': 'task_preauthorization_required'}
+                from .dispatch_pool import final_material
+
+                with self.store.connect() as conn:
+                    conn.execute("BEGIN")
+                    final_material(conn, task_id, approval["draft"])
             if (self._production_mode and (lead != 'codex' or 'codex' in getattr(self, '_headless_runner_roles', ())
                                            or (action == 'dispatch' and payload['roles'] == ['zcode']))
+                    and not pool_parent
                     and action in ('dispatch', 'codex_handback')):
                 from .shared_task_start import _require_approved_plan
                 with self.store.connect() as conn:
@@ -3499,7 +3528,7 @@ class Service:
                     )
                     conn.execute("COMMIT")
                     raise DomainError("stale", "主控代次已变更", exit_code=EXIT_BLOCKED)
-                if conn.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled') LIMIT 1").fetchone():
+                if conn.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled','pool_closed') LIMIT 1").fetchone():
                     raise DomainError("active_task_exists", "存在未结束任务，禁止中途切换主控", exit_code=EXIT_BLOCKED)
                 if self._unconfirmed_write_locks(conn_override=conn):
                     raise DomainError("unconfirmed_write_lock", "存在未确认停写写锁，禁止切换主控", exit_code=EXIT_BLOCKED)
@@ -3902,10 +3931,11 @@ class Service:
         elif op_name == "board_bakeoff_proposals":
             valid_fields = {"op", "deployment_id", "task_ref"} <= set(req) <= {"op", "deployment_id", "task_ref", "roles"}
         elif op_name == "board_snapshot":
-            valid_fields = set(req) == {"op", "deployment_id"}
+            valid_fields = {"op", "deployment_id"} <= set(req) <= {"op", "deployment_id", "task_ref"}
         else:
             valid_fields = False
         if (not valid_fields
+                or ("task_ref" in req and (not isinstance(req["task_ref"], str) or not TASK_REF.fullmatch(req["task_ref"])))
                 or ((diff or bakeoff) and (not isinstance(req.get("task_ref"), str) or not TASK_REF.fullmatch(req["task_ref"])))
                 or (diff and (not isinstance(req.get("role"), str) or (req["role"] not in ROLES
                            and not (req["role"] == "zcode" and self._zcode_registered()))))
@@ -3942,11 +3972,12 @@ class Service:
                 runner_states = {}
                 quota = {}
                 task_queue = None
+                selected_task_id = None
                 if self._production_mode:
                     from .headless_coordinator import public_runner_states
                     from .im_notify import approval_waiting
                     from .quota_telemetry import read_protected_quota
-                    from .shared_task_start import queue_projection
+                    from .shared_task_start import _has_table, queue_projection
 
                     runner_states = public_runner_states(self)
                     quota = read_protected_quota(deployment)
@@ -3955,10 +3986,24 @@ class Service:
                         conn.execute("BEGIN")
                         awaiting_approval = approval_waiting(conn, session, self._approval_queue)
                         task_queue = queue_projection(conn, session)
+                        if "task_ref" in req:
+                            from .snapshot import _public_ref
+
+                            if not _has_table(conn, "shared_task_drafts"):
+                                return {"ok": False, "code": "board_task_not_found"}
+                            matches = [row[0] for row in conn.execute(
+                                "SELECT task_id FROM shared_task_drafts WHERE desktop_session=? AND state='committed' "
+                                "AND task_id IS NOT NULL", (session,),
+                            ) if _public_ref("TASK", row[0]) == req["task_ref"]]
+                            if len(matches) != 1:
+                                return {"ok": False, "code": "board_task_not_found"}
+                            selected_task_id = matches[0]
+                elif "task_ref" in req:
+                    return {"ok": False, "code": "board_bad_request"}
                 snapshot = to_kimi_2_2(build_shared_snapshot(
                     view, production=self._production_mode, runner_states=runner_states,
                     awaiting_approval=awaiting_approval, quota=quota, zcode_enrolled=self._zcode_registered(),
-                    runtime_service=self))
+                    runtime_service=self, task_id=selected_task_id))
                 if task_queue is not None:
                     snapshot["taskQueue"] = task_queue
         except (DomainError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
@@ -4619,6 +4664,13 @@ class Service:
             evidence["readOnlyRoles"] = sorted(read_only)
         if blueprint_digest:
             evidence["blueprintDigest"] = blueprint_digest
+        if blueprint_digest:
+            from .dispatch_pool import final_material
+            from .shared_task_start import approved_card
+
+            card = approved_card(conn, task_id)
+            if card and "cards" in card["draft"]:
+                evidence["poolFinal"] = final_material(conn, task_id, card["draft"])
         if any(row[0] == "zcode" for row in branches):
             from .shared_task_start import approved_card
 
@@ -4665,11 +4717,15 @@ class Service:
                                              "AND acceptance_state='accepted'", (task_id,)).fetchone()
                     return {"ok": True, "committed": committed is not None}
                 now = time.time()
+                has_pool = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_pool_runs'").fetchone()
+                ignore = ("AND NOT EXISTS (SELECT 1 FROM dispatch_pool_runs r WHERE r.execution_task_id=t.task_id) "
+                          if has_pool else "")
                 row = conn.execute(
                     "SELECT t.task_id FROM tasks t LEFT JOIN final_acceptance_approvals a ON a.request_id=("
                     "SELECT request_id FROM final_acceptance_approvals WHERE task_id=t.task_id AND used=0 "
                     "ORDER BY created_at DESC LIMIT 1) WHERE t.source='real' "
-                    "AND coalesce(t.acceptance_state,'')<>'accepted' AND t.status NOT IN ('accepted','cancelled','paused') "
+                    "AND coalesce(t.acceptance_state,'')<>'accepted' AND t.status NOT IN ('accepted','cancelled','paused','pool_closed') "
+                    + ignore +
                     "AND coalesce(t.cancel_state,'none') IN ('','none') "
                     "AND (a.request_id IS NULL OR (a.state IN ('pending','approved') AND a.expires_at>? "
                     "AND (a.statement_expires_at IS NULL OR a.statement_expires_at>?))) "
@@ -5171,7 +5227,7 @@ class Service:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 self._assert_live_controller_in_tx(conn, "变更主控端")
-                if conn.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled') LIMIT 1").fetchone():
+                if conn.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled','pool_closed') LIMIT 1").fetchone():
                     raise DomainError("active_task_exists", "有活动任务，无法切换主控", exit_code=EXIT_BLOCKED)
                 if self._unconfirmed_write_locks(conn_override=conn):
                     raise DomainError("unconfirmed_write_lock", "存在未确认停写的写锁", exit_code=EXIT_BLOCKED)
@@ -6060,7 +6116,7 @@ class Service:
             raise DomainError("proof_store_invalid", "终验证明库必须使用 FULL 同步", exit_code=EXIT_BLOCKED)
         return alias
 
-    def _verify_shared_handback(self, conn, task_id, role, binding, attempt, receipt) -> None:
+    def _verify_shared_handback(self, conn, task_id, role, binding, attempt, receipt, *, closed_pool=False) -> None:
         """Recheck the shared test ledger's protected approval, binding and sealed commit."""
         from .admin_auth import get_current_windows_token_identity
 
@@ -6124,7 +6180,8 @@ class Service:
                 if len(uses) != 1:
                     raise DomainError("branches_not_accepted", "领取或交回缺少独立批准证据", exit_code=EXIT_BLOCKED)
                 if policy:
-                    require_use(conn, self, task_id, role, tool, int(attempt["attempt_no"]), *uses[0])
+                    kwargs = {"closed_pool": True} if closed_pool else {}
+                    require_use(conn, self, task_id, role, tool, int(attempt["attempt_no"]), *uses[0], **kwargs)
             self._assert_pinned_worktree(attempt, receipt)
             workspace, acl, frozen = self._manual_worktree_acl(attempt)
             acl.verify(workspace, writable=False, expected_root=frozen)
@@ -6921,12 +6978,12 @@ class Service:
             raise DomainError("bad_task", "任务标题必填", exit_code=EXIT_USAGE)
         protected_start = self.source == "real" and self._production_mode and self._shared_setup_active
         tasks = self.store.rows("tasks") if protected_start or not allow_multiple else []
-        closed = {task["task_id"] for task in tasks if task["status"] in ("accepted", "cancelled")} if protected_start else set()
+        closed = {task["task_id"] for task in tasks if task["status"] in ("accepted", "cancelled", "pool_closed")} if protected_start else set()
         if any(branch["task_id"] not in closed and self.branch_pause_reason(branch)
                for branch in self.store.rows("branches")):
             raise DomainError("task_paused", "已有任务暂停待核对，禁止新建任务", exit_code=EXIT_BLOCKED)
         if not allow_multiple:
-            active = [t for t in tasks if t["status"] not in ("accepted", "cancelled")]
+            active = [t for t in tasks if t["status"] not in ("accepted", "cancelled", "pool_closed")]
             if active:
                 raise DomainError("active_task_exists",
                                   f"首版只支持一条主任务，当前活动任务：{active[0]['task_id']}")
@@ -10845,6 +10902,13 @@ class Service:
             ).fetchone()
             if pending_msg and int(pending_msg[0]) > 0:
                 raise DomainError("branches_not_accepted", "事务提交前存在未完结消息，拒绝终验", exit_code=EXIT_BLOCKED)
+            if self._production_mode:
+                from .pool_runtime import verify_final_worktrees
+                from .shared_task_start import approved_card
+
+                card = approved_card(conn, task_id)
+                if card and "cards" in card["draft"]:
+                    verify_final_worktrees(self, conn, task_id, card["draft"])
             got_ctrl = conn.execute("SELECT control_role, generation FROM control_state WHERE id = 1").fetchone()
             tx_live_role = str(got_ctrl[0]).strip().lower() if got_ctrl else live_role
             tx_live_gen = int(got_ctrl[1]) if got_ctrl else live_gen

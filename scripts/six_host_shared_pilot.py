@@ -1864,7 +1864,7 @@ def _verify_no_queued_retirement(shared: dict) -> None:
         metadata = db.execute("SELECT deployment_id,ledger_instance_id FROM ledger_meta WHERE id=1").fetchone()
         if metadata != (shared["deployment_id"], shared["ledger_instance_id"]):
             raise PermissionError("retirement ledger identity changed")
-        if db.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled') LIMIT 1").fetchone():
+        if db.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled','pool_closed') LIMIT 1").fetchone():
             raise PermissionError("retirement_active_task")
         if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_task_drafts'").fetchone()
                 and db.execute("SELECT 1 FROM shared_task_drafts WHERE state='queued' LIMIT 1").fetchone()):

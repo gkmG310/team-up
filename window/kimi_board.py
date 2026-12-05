@@ -1657,6 +1657,11 @@ def make_handler(
         history = task.get("historyVerification") or {}
         if not isinstance(agents, list) or history.get("collectReady") is not True:
             return False
+        pool = task.get("dispatchPool") or {}
+        if pool.get("mode") == "dynamic_pool":
+            return pool.get("terminal") is True and (pool.get("counts") or {}).get("green", 0) > 0 and (
+                history.get("summaryReady") is True or history.get("historicalAccepted") is True
+            )
         phase = (task.get("stage") or {}).get("label")
         if history.get("summaryReady") is not True and phase not in ("待确认验收", "待验收", "已验收"):
             return False
@@ -1695,6 +1700,17 @@ def make_handler(
             return []
         receipt_kind_map = {"claimed": "worker_claimed", "returned": "worker_handback"}
         items: list[dict[str, Any]] = []
+        pool = task_obj.get("dispatchPool")
+        if isinstance(pool, dict) and pool.get("mode") == "dynamic_pool":
+            pool_digest = hashlib.sha256(json.dumps(pool, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+            items.append({
+                "project_id": project_id,
+                "task_id": raw_task_id,
+                "sender_role": "workbench",
+                "kind": "workbench_sync",
+                "text": "",
+                "event_id": f"coord:{raw_task_id}:pool:{pool_digest.hexdigest()[:24]}",
+            })
         phase = (task_obj.get("stage") or {}).get("label")
         wake_state = {"已验收": "accepted", "已取消": "cancelled"}.get(phase)
         if wake_state is None and _task_collect_ready(task_obj, agents):
@@ -2371,6 +2387,7 @@ def make_handler(
             if not state_rec and not is_live:
                 return None
             project = (state_rec or {}).get("project_id") or live.get("projectId") or snap.get("projectId")
+            pool = live.get("dispatchPool") if is_live else None
             return {
                 "taskRef": canon, "projectId": project or project_store.DEFAULT_PROJECT_ID,
                 "title": (state_rec or {}).get("display_title") or (state_rec or {}).get("title") or live.get("title") or canon,
@@ -2387,6 +2404,15 @@ def make_handler(
                                            if isinstance(r, dict) and re.fullmatch(r"RCP-[0-9A-F]{8}", str(r.get("publicRef") or ""))]}
                              for a in (snap.get("agents") or []) if isinstance(a, dict)] if is_live else [],
                 "collectReady": bool(is_live and _task_collect_ready(live, snap.get("agents"))),
+                **({
+                    "dispatchPool": pool,
+                    "cards": [{**card, "state": card["status"], "handedBack": card["status"] in ("passed", "rescued_passed"),
+                               "rescuedByLead": card["rescueAttempted"]} for card in pool["cards"]],
+                    "passedCount": pool["counts"]["green"], "failedCount": pool["counts"]["red"],
+                    "totalCards": pool["counts"]["total"], "poolTerminal": pool["terminal"],
+                    "poolAllowsPartial": pool["allowPartialAcceptance"],
+                    "partialSuccess": bool(pool["terminal"] and pool["counts"]["green"] and pool["counts"]["red"]),
+                } if pool and pool.get("mode") == "dynamic_pool" else {}),
             }
 
         def _cli_task_wait_get(self, params):
@@ -2495,15 +2521,17 @@ def make_handler(
             self._draft_json(200, {"ok": True, "task": task, "messages": notes})
 
         def _cli_export_get(self, query):
+            from trisession.dispatch_spec import CARD_ID
+
             try:
                 params = self._parse_query(query, max_fields=2)
-                if (not {"task"} <= params.keys() <= {"task", "role"}
+                if (not {"task"} <= params.keys() <= {"task", "role", "card"}
                         or not re.fullmatch(r"TASK-[0-9A-F]{8}|T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", params["task"])
-                        or ("role" in params and params["role"] not in EXTENDED_SHARED_ROLE_NAMES)):
+                        or ("role" in params and params["role"] not in EXTENDED_SHARED_ROLE_NAMES)
+                        or ("card" in params and not CARD_ID.fullmatch(params["card"]))):
                     raise ValueError("invalid_export_query")
                 args = {"task_id": params["task"]}
-                if "role" in params:
-                    args["role"] = params["role"]
+                args.update({name: params[name] for name in ("role", "card") if name in params})
                 result = draft_call("export_project_bundle", **args)
             except ValueError:
                 self._draft_error(400, "invalid_export_query")
@@ -2699,9 +2727,6 @@ def make_handler(
                         if dry:
                             self._draft_json(200, {"ok": True, "state": "preview", "blueprint": wire,
                                                    "blueprintDigest": wire["blueprintDigest"]})
-                            return
-                        if "cards" in wire:
-                            self._draft_error(409, "pool_execution_not_ready")
                             return
                         with db_lock, closing(self._open_db()) as conn:
                             conn.execute("BEGIN IMMEDIATE")
@@ -6583,6 +6608,43 @@ def make_handler(
                     self._draft_error(403, "origin_denied")
                 else:
                     self._send(400, b"bad host", "text/plain; charset=utf-8")
+                return
+            if path == "/api/snapshot" and shared:
+                if not self._workbench_origin(browser_read=True):
+                    self._draft_error(403, "origin_denied")
+                    return
+                if not query:
+                    value, online, last_ok = self._snapshot()
+                    self._draft_json(200 if value is not None else 503, {
+                        "ok": value is not None, "online": online, "stale": not online,
+                        "lastSuccessAt": last_ok, "snapshot": value,
+                    })
+                    return
+                try:
+                    pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+                except ValueError:
+                    pairs = []
+                if (len(pairs) != 1 or pairs[0][0] != "task_ref"
+                        or not re.fullmatch(r"TASK-[A-F0-9]{8}", pairs[0][1])):
+                    self._draft_error(400, "bad_task_query")
+                    return
+                if draft_call is None:
+                    self._draft_error(503, "snapshot_unavailable")
+                    return
+                try:
+                    reply = draft_call("board_snapshot", deployment_id=deployment_id, task_ref=pairs[0][1])
+                except (OSError, RuntimeError, ValueError):
+                    reply = None
+                if not isinstance(reply, dict) or reply.get("ok") is not True:
+                    missing = isinstance(reply, dict) and reply.get("code") == "board_task_not_found"
+                    self._draft_error(404 if missing else 503, "unknown_task" if missing else "snapshot_unavailable")
+                    return
+                value = reply.get("snapshot")
+                if (reply.get("deploymentId") != deployment_id or not isinstance(value, dict)
+                        or (value.get("task") or {}).get("id") != pairs[0][1]):
+                    self._draft_error(503, "snapshot_unavailable")
+                    return
+                self._draft_json(200, {"ok": True, "online": True, "stale": False, "snapshot": value})
                 return
             if path == DRAFT_STATUS_PATH and shared and draft_call is not None:
                 self._draft_status(query)

@@ -148,7 +148,9 @@ def parser():
                             epilog="总量超限可用 --role 分端导出。单端超限返回 project_export_too_large。"
                                    "在已有审批基线的业务仓库运行 git bundle verify <bundle>，再按返回的 refs 执行 git fetch <bundle> <ref>。")
     export.add_argument("--task", required=True, help="看板 TASK-短号或原生任务 ID")
-    export.add_argument("--role", help="仅导出指定端，省略则导出全部已验收写入端")
+    selection = export.add_mutually_exclusive_group()
+    selection.add_argument("--role", help="仅导出指定端，省略则导出全部已验收写入端")
+    selection.add_argument("--card", help="仅导出已签终验且通过的指定批次工单")
     export.add_argument("--out", required=True, help="本机 Git bundle 输出路径")
     cmd.add_parser("quota").add_subparsers(dest="action", required=True).add_parser("refresh")
     return root
@@ -335,6 +337,8 @@ def wait_task(args, wb):
         else:
             task = state["task"]
             last.update({key: task[key] for key in fields if key in task})
+            last.update({key: task[key] for key in ("cards", "poolTerminal", "partialSuccess", "passedCount",
+                                                    "failedCount", "totalCards") if key in task})
             start = task.get("startState")
             pref = task.get("taskRef") or ""
             phase = task.get("phase")
@@ -357,6 +361,11 @@ def wait_task(args, wb):
                 return output(True, "accepted")
             if args.until == "collect_ready" and (collect_ready or terminal == "accepted"):
                 return output(True, "collect_ready")
+            if args.until in ("collect_ready", "accepted") and task.get("poolTerminal") is True:
+                if task.get("passedCount") == 0:
+                    return output(False, "blocked", code="all_cards_failed", lastState="blocked")
+                if task.get("partialSuccess") and task.get("poolAllowsPartial") is False:
+                    return output(False, "blocked", code="pool_partial_disallowed", lastState="blocked")
             if args.until == "collect_ready":
                 branches = last["branches"]
                 workers = [branch for branch in branches if branch.get("writeRequired") is True]
@@ -501,6 +510,8 @@ def run(args, wb):
         query = {"task": args.task}
         if args.role:
             query["role"] = args.role
+        if args.card:
+            query["card"] = args.card
         result = wb.call("/api/cli/export", query=query)
         try:
             bundle = base64.b64decode(result["bundleBase64"], validate=True)

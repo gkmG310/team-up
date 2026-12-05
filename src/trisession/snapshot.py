@@ -797,9 +797,10 @@ def build_snapshot(service: Service, task_id: str | None = None) -> dict[str, An
 
 def build_shared_snapshot(service: Service, *, production: bool = False,
                           runner_states=None, awaiting_approval=False, quota=None,
-                          zcode_enrolled: bool = False, runtime_service: Service | None = None) -> dict[str, Any]:
+                          zcode_enrolled: bool = False, runtime_service: Service | None = None,
+                          task_id: str | None = None) -> dict[str, Any]:
     """Project shared-ledger status without copying user-authored display text."""
-    snapshot = _build_snapshot_inner(service, verify_files=False)
+    snapshot = _build_snapshot_inner(service, task_id, verify_files=False, exclude_pool_executions=production)
     snapshot["snapshotAt"] = utcnow()
     role_names = EXTENDED_SHARED_ROLE_NAMES if production and zcode_enrolled else SHARED_ROLE_NAMES
     if production:
@@ -845,14 +846,28 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
     from .bakeoff_projection import detect_bound_bakeoff
     from .shared_task_start import approved_card, execution_roles
 
-    card = None
+    card = timeline = pool_ready = None
     with service.store.connect() as conn:
+        conn.execute("BEGIN")
         bound_bakeoff = detect_bound_bakeoff(service, conn, snapshot["scenarioId"])
         if production:
+            from . import dispatch_pool
+
             try:
                 card = approved_card(conn, snapshot["scenarioId"])
             except DomainError:
                 pass
+            approved = card["draft"] if card else None
+            timeline = dispatch_pool.public_timeline(conn, snapshot["scenarioId"], _public_ref("TASK", snapshot["scenarioId"]), approved)
+            if approved and "cards" in approved:
+                pool_ready = False
+                if timeline["terminal"]:
+                    try:
+                        dispatch_pool.final_material(conn, snapshot["scenarioId"], approved)
+                    except ValueError:
+                        pass
+                    else:
+                        pool_ready = True
     if bound_bakeoff is not None:
         task["bakeoff"] = bound_bakeoff
     roles = {agent["id"] for agent in agents}
@@ -944,13 +959,16 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
     if production and not history["historicalAccepted"]:
         # The historical fingerprint check is true for unfinished tasks when
         # there are no previously accepted artifacts. Require real handbacks.
-        history["collectReady"] = bool(review_roles) and review_roles <= reviewed_roles
+        history["collectReady"] = (pool_ready and history.get("summaryReady") is True if pool_ready is not None
+                                   else bool(review_roles) and review_roles <= reviewed_roles)
     snapshot["pilot"]["sessions"] = {role: name for role, name in role_names.items() if role in roles}
     # The vendor panel cannot display a confirmed stop without its private evidence.
     snapshot["exceptions"] = [item for item in snapshot["exceptions"]
                               if item["stop"]["state"] != "confirmed"]
     public = publicize_snapshot(snapshot)
     if production:
+        if timeline is not None:
+            public["task"]["dispatchPool"] = timeline
         _add_production_status(public, attempts, runner_states, awaiting_approval, quota)
     return public
 
@@ -1004,8 +1022,19 @@ def _add_production_status(public, attempts, runner_states, awaiting_approval, q
         }
 
 
-def _build_snapshot_inner(service: Service, task_id: str | None = None, *, verify_files: bool = True) -> dict[str, Any]:
-    task = service.task(task_id) if task_id else (service.store.rows("tasks") or [None])[-1]
+def _build_snapshot_inner(service: Service, task_id: str | None = None, *, verify_files: bool = True,
+                          exclude_pool_executions: bool = False) -> dict[str, Any]:
+    if task_id:
+        task = service.task(task_id)
+    else:
+        tasks = service.store.rows("tasks")
+        if exclude_pool_executions:
+            from .pool_runtime import task_ids
+
+            with service.store.connect() as conn:
+                children = task_ids(conn)
+            tasks = [row for row in tasks if row["task_id"] not in children]
+        task = (tasks or [None])[-1]
     source = {"kind": "synthetic" if service.source == "synthetic" else "native-bridge",
               "snapshotId": "SN-NONE", "origin": "trisession-state",
               "connectedToNativeSessions": False}

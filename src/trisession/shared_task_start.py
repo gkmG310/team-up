@@ -9,7 +9,7 @@ import time
 import unicodedata
 
 from .core import DomainError, EXIT_BLOCKED, canonical, canonical_identity, digest, parse_timestamp, utcnow
-from .dispatch_spec import MAX_DISPATCH_TEXT, normalize_exclusive_path
+from .dispatch_spec import MAX_DISPATCH_TEXT, POOL_FIELDS, normalize_dispatch_pool, normalize_exclusive_path
 
 ROLES = ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
 MANUAL_ROLES = ("kimiwork", "kimicode", "antigravity")
@@ -17,7 +17,7 @@ LEAD_CONTROLLERS = ("codex", "antigravity")
 BLUEPRINT_FIELDS = {"blueprintId", "blueprintDigest", "revision", "expectedRevision", "workflow"}
 EXECUTION_MODE_ROLES = frozenset(("codex", "dsh", "opencode", "kimicode", "antigravity", "zcode"))
 DRAFT_OPTIONS = {"baseCommit", "projectWorkspace", "goal", "taskKind", "exclusivePaths", "leadRole", "projectId", "modelOverrides", "effortOverrides",
-                 "executionModes", "expectedApprovalPolicy", *BLUEPRINT_FIELDS}
+                 "executionModes", "expectedApprovalPolicy", *BLUEPRINT_FIELDS, *POOL_FIELDS}
 SCOPED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TOOLS = ("trisession_claim_task", "trisession_submit_result")
 DRAFT_ID = re.compile(r"start-[A-Fa-f0-9]{32}")
@@ -128,6 +128,14 @@ def execution_roles(plan, *, include_codex=False, lead_role="codex"):
     participants = {row["participant"] for row in plan if row["write_scope"] != "scope:readonly"}
     workers = tuple(role for role in (*ROLES, "zcode") if role != lead_role and role in participants)
     return (*workers, "codex") if include_codex and "codex" in participants else workers
+
+
+def card_execution_roles(card):
+    draft = card["draft"]
+    if "cards" in draft:
+        return tuple(sorted(draft["executionModes"]))
+    return execution_roles(draft["plan"], include_codex=card.get("codexWorker") is True,
+                           lead_role=draft.get("leadRole", "codex"))
 
 
 def execution_capabilities(service, role, policy, *, binding=None, read_store=None):
@@ -270,7 +278,7 @@ def queue_projection(conn, session):
 
 
 def _active_task(conn):
-    return conn.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled') LIMIT 1").fetchone()
+    return conn.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled','pool_closed') LIMIT 1").fetchone()
 
 
 def _can_start(service, conn):
@@ -328,6 +336,19 @@ def propose(service, deployment, request, session):
     if task_kind not in ("standard", "bakeoff"):
         raise _denied("bad_task_draft")
     raw_ep = request.get("exclusivePaths")
+    try:
+        pool = normalize_dispatch_pool(request)
+    except ValueError as exc:
+        raise _denied(str(exc)) from None
+    if pool:
+        candidates = {role for item in pool["cards"] for role in item["eligibleRoles"]}
+        if pool["rescueByLead"]:
+            candidates.add("codex")
+        if (lead != "codex" or task_kind != "standard" or raw_ep != {}
+                or not request.get("blueprintDigest") or not request.get("baseCommit")
+                or request["plan"].keys() != candidates | {"codex"}
+                or request.get("executionModes") != {target: "cli" for target in candidates}):
+            raise _denied("bad_task_draft")
     clean_ep: dict[str, list[str]] = {}
     if raw_ep is not None:
         ep_allowed = set(request["plan"]) if codex_headless else (set(request["plan"]) - {"codex"})
@@ -378,7 +399,7 @@ def propose(service, deployment, request, session):
 
         if not isinstance(request.get("projectWorkspace"), str) or not request.get("blueprintDigest") or not request.get("baseCommit"):
             raise _denied("project_repo_invalid")
-        if not clean_ep:
+        if not clean_ep and not pool:
             raise _denied("external_write_paths_required")
         try:
             physical, base_commit = inspect_deployment_repository(deployment, request["projectWorkspace"])
@@ -418,6 +439,8 @@ def propose(service, deployment, request, session):
     if role != lead or service._controller_binding_problem(lead)[0]:
         raise _denied("controller_binding_required")
     summary: dict[str, Any] = {"title": title, "scope": scope, "plan": plan}
+    if pool:
+        summary.update(pool, baseCommit=base_commit)
     if external:
         summary.update(projectWorkspace=physical, baseCommit=base_commit)
     if "goal" in request:
@@ -464,14 +487,14 @@ def propose(service, deployment, request, session):
         if "expectedApprovalPolicy" in request and request["expectedApprovalPolicy"] != card["approvalPolicy"]:
             raise _denied("approval_mode_mismatch")
         if "zcode" in request["plan"]:
-            if card["approvalPolicy"] == "strict" or "zcode" not in clean_ep:
+            if card["approvalPolicy"] == "strict" or not pool and "zcode" not in clean_ep:
                 raise _denied("bad_task_draft")
             card["zcodePinDigest"] = digest(service._headless_zcode_pin)
         # The board automatically adds Codex as the summarizer of a multi-role
         # draft. A worker needs its own explicit path there (or a solo plan).
         if codex_headless and card["approvalPolicy"] != "strict" and (len(plan) == 1 or "codex" in clean_ep):
             card["codexWorker"] = True
-        workers = execution_roles(plan, include_codex=bool(card.get("codexWorker")), lead_role=lead)
+        workers = card_execution_roles(card)
         if "executionModes" not in summary:
             # Persist defaults inside the displayed digest while keeping the legacy
             # request digest stable for replays of previously submitted draft IDs.
@@ -489,7 +512,7 @@ def propose(service, deployment, request, session):
             if (old["bindingGeneration"], old["controlGeneration"]) != (card["bindingGeneration"], generation):
                 raise _denied("stale")
             return _reply(conn, card["requestId"], previous[2:5])
-        if not card.get("codexWorker") and (len(plan) == 1 or "codex" in clean_ep):
+        if not pool and not card.get("codexWorker") and (len(plan) == 1 or "codex" in clean_ep):
             raise _denied("bad_task_draft")
         if not workers:
             raise _denied("bad_task_draft")
@@ -608,6 +631,11 @@ def _verified_card(raw, args_sha):
 
 
 def approved_card(conn, task_id):
+    from .pool_runtime import child_card, linked_run
+
+    run = linked_run(conn, task_id)
+    if run:
+        return child_card(conn, task_id, run)
     if not _has_table(conn, "task_preauthorizations"):
         if _has_table(conn, "shared_task_drafts") and conn.execute(
                 "SELECT 1 FROM shared_task_drafts WHERE task_id=? AND state='committed'", (task_id,)).fetchone():
@@ -674,7 +702,7 @@ def _approval_pins(service, deployment, card, sid, *, queued=False):
 
     draft = card["draft"]
     _require_zcode_card(service, card)
-    workers = execution_roles(draft["plan"], include_codex=card.get("codexWorker") is True, lead_role=lead)
+    workers = card_execution_roles(card)
     _check_execution_modes(service, draft, workers, card["approvalPolicy"])
     from .headless_coordinator import registered_cli_identity
 
@@ -805,7 +833,7 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
         _require_controller_generation(conn, card)
         # Store.record already applied task and branch rows in this transaction.
         task = conn.execute("SELECT task_id,source FROM tasks "
-                            "WHERE status NOT IN ('accepted','cancelled')").fetchall()
+                            "WHERE status NOT IN ('accepted','cancelled','pool_closed')").fetchall()
         if (len(task) != 1 or task[0][1] != "real" or service._current_desktop_session() != session
                 or service._unconfirmed_write_locks(conn_override=conn)):
             raise _denied()
@@ -834,9 +862,12 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
                      "revoked,displayed_digest) VALUES (?,?,?,?,?,?,?,?,?,?,1,0,?)",
                      (task_id, request_id, card["deploymentId"], card["ledgerId"], plan[0], plan[1],
                       card["controlGeneration"], sid,
-                      canonical(execution_roles(card["draft"]["plan"], include_codex=card.get("codexWorker") is True,
-                                                lead_role=lead)),
+                      canonical(card_execution_roles(card)),
                       canonical(TOOLS), card["displayedDigest"]))
+        if "cards" in card["draft"]:
+            from .dispatch_pool import initialize
+
+            initialize(conn, task_id, card["draft"])
         _record_draft_history(conn, request_id, card, session, "used", task_id=task_id)
 
     service._shared_setup_active = True
@@ -917,6 +948,22 @@ def _require_zcode_card(service, card):
 
 
 def _require_approved_plan(conn, service, deployment, task_id):
+    from .pool_runtime import child_card, linked_run
+
+    run = linked_run(conn, task_id)
+    if run:
+        if run[5] is not None:
+            raise _denied("task_preauthorization_required")
+        parent_roles, policy = _require_approved_plan(conn, service, deployment, run[0])
+        child_card(conn, task_id, run)
+        leaf = conn.execute(
+            "SELECT t.status,t.scope,t.plan_json,p.plan_digest,p.confirmed FROM tasks t "
+            "JOIN plan_confirmations p ON p.task_id=t.task_id WHERE t.task_id=?", (task_id,),
+        ).fetchone()
+        if (run[2] not in parent_roles or not leaf or leaf[0] in ("accepted", "cancelled", "paused", "pool_closed")
+                or leaf[4] != 1 or service._task_plan_digest({"scope": leaf[1], "plan_json": leaf[2]}) != leaf[3]):
+            raise _denied("task_preauthorization_required")
+        return (run[2],), policy
     task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
     approved = conn.execute(
         "SELECT p.plan_digest,p.control_generation,c.plan_digest,d.state,p.roles_json FROM task_preauthorizations p "
@@ -951,7 +998,7 @@ def _require_approved_plan(conn, service, deployment, task_id):
     codex_worker = card.get("codexWorker") is True
     if codex_worker and not codex_headless:
         raise _denied("task_preauthorization_required")
-    roles = execution_roles(plan, include_codex=codex_worker, lead_role=lead)
+    roles = card_execution_roles(card)
     policy = card.get("approvalPolicy", "default")
     if approved[4] != canonical(roles) or policy not in APPROVAL_POLICIES:
         raise _denied("task_preauthorization_required")
@@ -965,7 +1012,7 @@ def require_policy(conn, service, task_id, role, tool, attempt):
             or tool not in TOOLS or type(attempt) is not int or attempt != 1):
         raise _denied("task_preauthorization_required")
     roles, policy = _require_approved_plan(conn, service, deployment, task_id)
-    if role not in roles:
+    if role not in roles or "cards" in ((approved_card(conn, task_id) or {}).get("draft") or {}):
         raise _denied("task_preauthorization_required")
     branch = conn.execute("SELECT current_attempt,session_key,harness FROM branches WHERE task_id=? AND role=?",
                           (task_id, role)).fetchone()
@@ -974,8 +1021,21 @@ def require_policy(conn, service, task_id, role, tool, attempt):
     return policy
 
 
-def require_use(conn, service, task_id, role, tool, attempt, request_id, approval_mode):
-    require_policy(conn, service, task_id, role, tool, attempt)
+def require_use(conn, service, task_id, role, tool, attempt, request_id, approval_mode, *, closed_pool=False):
+    if closed_pool:
+        from .dispatch_pool import PASS_STATES
+        from .pool_runtime import child_card, linked_run
+
+        run = linked_run(conn, task_id)
+        if (not run or run[5] not in PASS_STATES or role != run[2] or attempt != 1 or tool not in TOOLS):
+            raise _denied("task_preauthorization_required")
+        deployment, _ = service._load_deployment()
+        roles, _ = _require_approved_plan(conn, service, deployment, run[0])
+        if role not in roles:
+            raise _denied("task_preauthorization_required")
+        child_card(conn, task_id, run)
+    else:
+        require_policy(conn, service, task_id, role, tool, attempt)
     row = conn.execute("SELECT request_id,approval_mode FROM task_policy_uses WHERE task_id=? AND role=? AND tool=?",
                        (task_id, role, tool)).fetchone()
     if not row or tuple(row) != (request_id, approval_mode):
@@ -983,6 +1043,10 @@ def require_use(conn, service, task_id, role, tool, attempt, request_id, approva
 
 
 def has_policy(conn, task_id):
+    from .pool_runtime import linked_run
+
+    if linked_run(conn, task_id):
+        return True
     return (conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_preauthorizations'").fetchone()
             and conn.execute("SELECT 1 FROM task_preauthorizations WHERE task_id=?", (task_id,)).fetchone()) is not None
 
@@ -1100,6 +1164,11 @@ def advance(service, deployment):
 
             reconcile(service, deployment)
             _promote(service, deployment, session)
+            return
+        if "cards" in draft:
+            from .pool_runtime import advance as advance_pool
+
+            advance_pool(service, deployment, task_id, card)
             return
         if recover_role:
             recovery = step("verify_delivery", recover_role, {"role": recover_role}, "-" + retry_epoch)

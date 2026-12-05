@@ -527,6 +527,11 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
             payload["run"][field] = lease[field]
     if "cliPinDigest" in lease:
         payload["run"]["cliPinDigest"] = lease["cliPinDigest"]
+    if "poolCardId" in lease:
+        payload["run"].update(poolCardId=lease["poolCardId"], poolTakeRequest=lease["poolTakeRequest"],
+                              maxReworkTurns=1)
+        if lease.get("poolFeedback"):
+            payload["run"]["reworkFeedback"] = lease["poolFeedback"]
     return payload
 
 
@@ -611,6 +616,11 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
     server = runtime.server(caller, setup=True)
     service._headless_runner_live[role] = time.monotonic()
     server._protected_headless = True
+    request_id = run_id
+    if getattr(service, "_production_mode", False) is True:
+        from .pool_runtime import prepare_take
+
+        run_id = prepare_take(service, deployment, role, request_id, cli_identity)
     attempts = service.store.rows("attempts", role=role)
     for attempt in attempts:
         lease = _lease(attempt)
@@ -619,7 +629,7 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
         if (_is_headless(attempt) and attempt["state"] == "claimed" and lease.get("state") == "issued"
                 and lease.get("desktopSession") == caller.session_id and lease["deadline"] > time.time()
                 and _active(service, deployment, attempt)):
-            if lease.get("cliIdentity") == cli_identity:
+            if lease.get("cliIdentity") == cli_identity and lease.get("poolTakeRequest", request_id) == request_id:
                 return _payload(service, attempt, lease)
             return {"ok": False, "code": "headless_cli_identity_changed"}
         return {"ok": False, "code": "headless_run_stale"}
@@ -629,8 +639,29 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
                 or _lease(attempt)):
             continue
         task_id = attempt["task_id"]
+        from .pool_runtime import linked_run
+        from .shared_task_start import approved_card
+
+        with service.store.connect() as conn:
+            card = approved_card(conn, task_id)
+            pool_run = linked_run(conn, task_id)
+            if pool_run and (pool_run[2] != role or pool_run[3] != run_id):
+                continue
+            pool_feedback = None
+            if pool_run:
+                old = conn.execute(
+                    "SELECT reason FROM dispatch_pool_runs WHERE task_id=? AND card_id=? AND reason IS NOT NULL "
+                    "AND rescue=0 ORDER BY attempt DESC LIMIT 1", (pool_run[0], pool_run[1]),
+                ).fetchone()
+                if old and public_reason(old[0]):
+                    pool_feedback = old[0]
         lease = {"source": "headless_cli_job", "state": "issued", "run": run_id,
                  "desktopSession": caller.session_id, "deadline": time.time() + RUN_TIMEOUT + 60}
+        if pool_run:
+            lease["poolTakeRequest"] = request_id
+            lease["poolCardId"] = pool_run[1]
+            if pool_feedback:
+                lease["poolFeedback"] = pool_feedback
         try:
             verify_material = _export_attempt_verify_material(attempt)
         except Exception as exc:
@@ -644,9 +675,6 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
                             text=f"{role} verify config invalid ({exc.code})", meta=diagnostic)
                 raise DomainError(exc.code, "项目冻结基线验证声明无效", exit_code=EXIT_BLOCKED) from None
             raise
-        from .shared_task_start import approved_card
-        with service.store.connect() as conn:
-            card = approved_card(conn, task_id)
         frozen = (card or {}).get("cliExecutionIdentities", {}).get(role)
         if ((not frozen and getattr(service, "_headless_require_cli_identity", False))
                 or (frozen and cli_identity != frozen)

@@ -1122,6 +1122,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 stderr_text = stderr.decode("utf-8", errors="replace")
                 if (
                     turn_idx == 1
+                    and "poolCardId" not in effective_run
                     and used_cached_session
                     and reused
                     and outcome == "cli_failed"
@@ -1431,7 +1432,10 @@ def main():
                         requests[role] = secrets.token_hex(32)
                     response = call(role, "headless_take", runId=requests[role])
                     run = response.get("run")
-                    if response.get("ok") and run and run.get("id") == requests[role]:
+                    if response.get("ok") and run and (
+                            run.get("id") == requests[role] or
+                            run.get("poolTakeRequest") == requests[role] and
+                            HEX.fullmatch(str(run.get("id") or ""))):
                         stop = threading.Event()
                         result = workers.submit(
                             run_job, role, config["cli"][role], public.parent, run, stop,

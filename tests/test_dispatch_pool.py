@@ -31,9 +31,11 @@ class DispatchPoolTest(unittest.TestCase):
         # Exercise the ledger joins with the same attempt, branch and receipt
         # fields as the protected coordinator. No physical seal is simulated here.
         self.conn.executescript(
-            "CREATE TABLE attempts(task_id,role,attempt_no,state,write_state,worktree_json,native_delivery_json);"
+            "CREATE TABLE attempts(task_id,role,attempt_no,state,write_state,worktree_json,native_delivery_json,"
+            "created_at DEFAULT '2026-12-05T01:00:00Z',updated_at DEFAULT '2026-12-05T01:01:00Z');"
             "CREATE TABLE branches(task_id,role,current_attempt,status,review_state,handback_state);"
-            "CREATE TABLE receipts(task_id,role,attempt_no,kind,state,source,receipt_id,handback_id);"
+            "CREATE TABLE receipts(task_id,role,attempt_no,kind,state,source,receipt_id,handback_id,"
+            "artifacts_json DEFAULT '[]',content_sha256 DEFAULT '',created_at DEFAULT '2026-12-05T01:00:00Z');"
         )
         self.conn.execute("BEGIN IMMEDIATE")
         initialize(self.conn, "test-pool", self.approved)
@@ -61,12 +63,15 @@ class DispatchPoolTest(unittest.TestCase):
         self.conn.execute("BEGIN IMMEDIATE")
         bind_execution(self.conn, "test-pool", self.approved, role, run * 64, native)
         worktree = {"commit": run * 40, "base": self.approved["baseCommit"], "execution_origin": "headless_cli"}
-        self.conn.execute("INSERT INTO attempts VALUES (?,?,'1','handed_back','stopped',?,?)",
+        self.conn.execute("INSERT INTO attempts (task_id,role,attempt_no,state,write_state,worktree_json,native_delivery_json) "
+                          "VALUES (?,?,'1','handed_back','stopped',?,?)",
                           (native, role, json.dumps(worktree), json.dumps({"run": run * 64, "state": "finished"})))
         self.conn.execute("INSERT INTO branches VALUES (?,?,'1','reviewed','accepted','final')", (native, role))
-        self.conn.execute("INSERT INTO receipts VALUES (?,?,'1','handback','accepted','real',?,'')",
-                          (native, role, handback))
-        self.conn.execute("INSERT INTO receipts VALUES (?,?,'1','review','accepted','real',?,?)",
+        self.conn.execute("INSERT INTO receipts (task_id,role,attempt_no,kind,state,source,receipt_id,handback_id,"
+                          "artifacts_json,content_sha256) VALUES (?,?,'1','handback','accepted','real',?,'',?,?)",
+                          (native, role, handback, json.dumps([{"sha256": "d" * 64}]), "e" * 64))
+        self.conn.execute("INSERT INTO receipts (task_id,role,attempt_no,kind,state,source,receipt_id,handback_id) "
+                          "VALUES (?,?,'1','review','accepted','real',?,?)",
                           (native, role, review, handback))
         self.conn.commit()
 
@@ -75,7 +80,8 @@ class DispatchPoolTest(unittest.TestCase):
         self.conn.execute("BEGIN IMMEDIATE")
         bind_execution(self.conn, "test-pool", self.approved, role, run * 64, native)
         delivery = {"run": run * 64, "state": "failed", "diagnostic": {"reasonCode": reason}}
-        self.conn.execute("INSERT INTO attempts VALUES (?,?,'1','needs_verification',?,'{}',?)",
+        self.conn.execute("INSERT INTO attempts (task_id,role,attempt_no,state,write_state,worktree_json,native_delivery_json) "
+                          "VALUES (?,?,'1','needs_verification',?,'{}',?)",
                           (native, role, write_state, json.dumps(delivery)))
         self.conn.commit()
 

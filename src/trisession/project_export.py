@@ -10,6 +10,7 @@ from time import monotonic
 
 from .attempt_worktree import GitOutputLimitError, _git, _ref
 from .core import DomainError, EXIT_BLOCKED
+from .dispatch_spec import CARD_ID
 from .final_write_closeout import verify_accepted_attempt
 from .shared_task_start import approved_card
 from .snapshot import _public_ref
@@ -61,10 +62,13 @@ def export_project_bundle(service, req, session, deployment):
 
     task_ref = req.get("task_id")
     role = req.get("role")
-    if (not {"op", "task_id"} <= req.keys() <= {"op", "task_id", "role"}
+    card_id = req.get("card")
+    if (not {"op", "task_id"} <= req.keys() <= {"op", "task_id", "role", "card"}
+            or ("role" in req and "card" in req)
             or service.source != "real" or not isinstance(task_ref, str)
             or not re.fullmatch(r"TASK-[A-F0-9]{8}|T-[A-Za-z0-9-]{1,80}", task_ref)
-            or ("role" in req and (not isinstance(role, str) or not re.fullmatch(r"[a-z]{1,16}", role)))):
+            or ("role" in req and (not isinstance(role, str) or not re.fullmatch(r"[a-z]{1,16}", role)))
+            or ("card" in req and (not isinstance(card_id, str) or not CARD_ID.fullmatch(card_id)))):
         raise _refused("project_export_invalid")
     with service.store.connect() as conn:
         conn.execute("PRAGMA query_only=ON")
@@ -86,16 +90,49 @@ def export_project_bundle(service, req, session, deployment):
                                 (matches[0]["request_id"],)).fetchone()
         task_id = approval["task_id"]
         start = approved_card(conn, task_id)
-        if not start or not start.get("projectWorkspace"):
+        if not start:
             raise _refused("project_export_repo_unbound")
         draft = start["draft"]
         base = start["baseCommit"]
-        repo = project_staging_path(deployment, draft["projectId"])
         summary = json.loads(approval["summary_json"])
-        if (draft.get("baseCommit") != base or draft.get("projectWorkspace") != start["projectWorkspace"]
+        if (draft.get("baseCommit") != base or draft.get("projectWorkspace") != start.get("projectWorkspace")
                 or not draft.get("blueprintDigest") or summary.get("blueprintDigest") != draft["blueprintDigest"]):
             raise _refused()
+        if start.get("projectWorkspace"):
+            repo = project_staging_path(deployment, draft["projectId"])
+        elif "cards" in draft:
+            repo = Path(deployment["attempt_worktree"]["staging_repo"])
+        else:
+            raise _refused("project_export_repo_unbound")
         heads = {}
+        if "cards" in draft:
+            from .dispatch_pool import PASS_STATES
+            from .pool_runtime import verify_final_worktrees
+
+            lead = conn.execute(
+                "SELECT * FROM attempts WHERE task_id=? AND role='codex' AND attempt_no='1' AND state='handed_back'",
+                (task_id,),
+            ).fetchone()
+            if not lead or verify_accepted_attempt(
+                    service, conn, deployment, approval, dict(lead), accepted_history=True,
+            ) != "protected_coordinator_summary":
+                raise _refused()
+            material = verify_final_worktrees(service, conn, task_id, draft, accepted_history=True)
+            if material != summary.get("poolFinal"):
+                raise _refused()
+            for item in material["cards"]:
+                if (item["state"] not in PASS_STATES or (card_id is not None and item["cardId"] != card_id)
+                        or (role is not None and item["role"] != role)):
+                    continue
+                leaf = conn.execute("SELECT worktree_json FROM attempts WHERE task_id=? AND role=? AND attempt_no='1'",
+                                    (item["executionTaskId"], item["role"])).fetchone()
+                branch = f"teamup/{item['executionTaskId']}/{item['role']}/a1"
+                meta = json.loads(leaf["worktree_json"])
+                if meta["branch"] != branch or Path(meta["staging_repo"]) != repo:
+                    raise _refused()
+                heads[_ref(branch)] = item["commit"]
+        elif card_id is not None:
+            raise _refused("project_export_card_not_found")
         for item in summary["branches"]:
             if not item["commit_sha"] or (role is not None and item["role"] != role):
                 continue
@@ -118,7 +155,7 @@ def export_project_bundle(service, req, session, deployment):
                 raise _refused()
             heads[_ref(branch)] = item["commit_sha"]
         if not heads:
-            raise _refused("project_export_role_not_found")
+            raise _refused("project_export_card_not_found" if card_id is not None else "project_export_role_not_found")
         result = _incremental_bundle(repo, base, heads)
     return {"ok": True, "bundleBase64": base64.b64encode(result).decode("ascii"),
             "sha256": hashlib.sha256(result).hexdigest(), "refs": heads}
