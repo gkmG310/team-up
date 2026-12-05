@@ -5,11 +5,11 @@
   "files": {
     "app.js": "b935620453e80e0da78d4c601c45b16266e52398fc485f5f5af6b1a85d2a75f6",
     "dsh-adapter.js": "17d7de04cc314e4f7eb7a3675f8e6179939c1c02308972255a820f832e31de0e",
-    "index.html": "34cf49a55f1ea2918498436ba32b385e3b36a995831b72b00a46ec22b61fcae7",
+    "index.html": "4dd9fbb84f68d3e8e4251fb600a88186438a213230bacfd2a181ceb97e864ccd",
     "public-projection.js": "b199ab83178a9e495dacd3cc1a5dfc755651c98b148361b9928ed46d43c82f50",
     "styles.css": "96ae5461a71297080b447f5975fa4967e831e12365cfbad7ef3c37c19f786dee",
     "window-status.js": "edfdc2143c7033ad219c4116ed17f0d98b37682c17c60b7626ed038f7aad1b95",
-    "workbench.js": "d1cbb62d27a38d5ea00ff0f746f168c779a3995e156c896fdc8429ac0cdf5dd6"
+    "workbench.js": "32e1a0a6e4fcf7370d185388e7e671c3c07380966b5517fb9392ea61e0ee9fd8"
   },
   "note": "Kimi R2 read-only window integrated through trisession.kimi_contract; backend DSH 2.1 projection adapted at window boundary.",
   "integration": "Team up v3 local cockpit, FIFO status and sealed redacted review"

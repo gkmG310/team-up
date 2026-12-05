@@ -130,6 +130,7 @@
   const taskView = document.getElementById("teamup-task-view");
   const chatTaskTitle = document.getElementById("chat-task-title");
   const chatRenameBtn = document.getElementById("chat-rename-btn");
+  const chatReacceptBtn = document.getElementById("chat-reaccept-btn");
   const chatCancelBtn = document.getElementById("chat-cancel-btn");
   const chatArchivedBadge = document.getElementById("chat-archived-badge");
   const taskRenameDialog = document.getElementById("task-rename-dialog");
@@ -1837,6 +1838,44 @@
 
   chatRenameBtn?.addEventListener("click", () => openTaskRename(findActiveProject(), findActiveTask()));
   let cancellingTask = false;
+  let reacceptingTask = false;
+  function reacceptableTaskRef(task) {
+    if (!task || task.archived || isTerminalTaskStatus(task) || !isActiveLiveSnapshotTask(task)) return "";
+    const live = resolveTaskRef(task);
+    if (!/^TASK-[A-F0-9]{8}$/.test(live)) return "";
+    const fa = window.SANYUAN_SAMPLE?.task?.finalApproval;
+    return fa && fa.canReapply === true ? live : "";
+  }
+  chatReacceptBtn?.addEventListener("click", async () => {
+    const task = findActiveTask();
+    const ref = reacceptableTaskRef(task);
+    if (!ref || reacceptingTask) return;
+    reacceptingTask = true;
+    chatReacceptBtn.disabled = true;
+    try {
+      const result = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/manage`, {
+        method: "POST", body: { action: "accept" },
+      });
+      if (result.ok && result.data?.requestId) {
+        showToast(`已重新发起终验（${result.data.requestId}），请在系统终验窗确认`, "ok");
+        await loadPendingDrafts();
+      } else if (result.data?.code === "final_approval_already_pending") {
+        showToast("已有进行中的终验单，请在系统终验窗确认", "ok");
+        await loadPendingDrafts();
+      } else if (result.data?.code === "task_already_accepted") {
+        showToast("任务已完成终验", "ok");
+      } else if (result.data?.code === "final_approval_not_ready") {
+        showToast("当前任务未处于可终验状态", "warn");
+      } else {
+        showToast("暂未确认重发终验结果，请查看任务状态", "warn");
+      }
+      await loadProjects();
+    } finally {
+      reacceptingTask = false;
+      chatReacceptBtn.disabled = false;
+      renderActiveWorkspace();
+    }
+  });
   function cancellableTaskRef(task) {
     if (!task || task.archived) return "";
     const live = resolveTaskRef(task);
@@ -6713,6 +6752,10 @@
     }
     chatTaskTitle.textContent = displayTaskTitle(task);
     if (chatRenameBtn) chatRenameBtn.hidden = !task;
+    if (chatReacceptBtn) {
+      chatReacceptBtn.hidden = !reacceptableTaskRef(task);
+      chatReacceptBtn.disabled = reacceptingTask;
+    }
     if (chatCancelBtn) {
       chatCancelBtn.hidden = !cancellableTaskRef(task);
       chatCancelBtn.disabled = cancellingTask;
