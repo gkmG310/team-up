@@ -84,7 +84,9 @@ def main() -> int:
     def call(op: str, **values):
         return call_admin_pipe(
             descriptor["coordinator_pipe"], {"op": op, **values},
-            timeout_sec=min(3.0, descriptor["pipe_io_timeout_sec"]),
+            timeout_sec=(120.0 if op == "approval_decide" and values.get("decision") == "approve"
+                         and str(values.get("request_id", "")).startswith("start-")
+                         else min(3.0, descriptor["pipe_io_timeout_sec"])),
             expected_server_sid=descriptor["service_sid"],
             expected_server_mode=descriptor["service_sid_mode"],
             require_server_identity=True,
@@ -991,6 +993,10 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
             ("审批策略", policies.get(policy, str(policy))),
             ("参数摘要", str(card["argsSha"])[:32]),
         ])
+        if draft.get("projectWorkspace"):
+            details.append(("目标仓库", str(draft["projectWorkspace"])))
+        if draft.get("goal"):
+            details.append(("任务目标", str(draft["goal"])))
         if card.get("baseCommit"):
             details.append(("代码基线", str(card["baseCommit"])))
         if draft.get("blueprintDigest"):

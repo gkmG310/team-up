@@ -41,7 +41,7 @@ class HighApprovalTests(unittest.TestCase):
 
         fx = self.teamup_fixture()
         active = fx.decide(fx._submit_draft("a"))["taskId"]
-        draft = dict(fx.draft, request_id="start-" + "b" * 32, projectId="project-a", blueprintId="bp-a",
+        draft = dict(fx.draft, request_id="start-" + "b" * 32, projectId="proj-default", blueprintId="bp-a",
                      revision=1, expectedRevision=1, leadRole="codex", baseCommit="a" * 40,
                      plan={"codex": "汇总", "dsh": "实现"}, exclusivePaths={"dsh": ["proof.md"]},
                      modelOverrides={}, workflow={"strategyId": "dual", "complexityTier": "L0",

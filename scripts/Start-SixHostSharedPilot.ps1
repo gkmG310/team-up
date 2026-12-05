@@ -592,8 +592,8 @@ try {
     # Public clients verify the owner/DACL of each ancestor in their descriptor path.
     $desktopTraversal = 'ReadAttributes,ReadPermissions,Traverse'
     Add-Traversal $root $desktopSid $desktopTraversal
-    foreach ($folder in @('private','private\mcp','worktree-main','staging.git','attempts')) {
-        $rights = if ($folder -in @('worktree-main','staging.git','attempts')) {'Modify'} else {'ReadAndExecute'}
+    foreach ($folder in @('private','private\mcp','worktree-main','staging.git','projects','attempts')) {
+        $rights = if ($folder -in @('worktree-main','staging.git','projects','attempts')) {'Modify'} else {'ReadAndExecute'}
         New-ProtectedDirectory (Join-Path $root $folder) @{$serviceSid=$rights}
     }
     if ($InstallProduction) {

@@ -183,9 +183,10 @@ class PrivateConclusionTests(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         service = fixture.service
-        fixture.draft["projectId"] = "proj-m"
+        fixture.bind_project("proj-m")
         self.assertTrue(fixture.propose()["ok"])
-        tid = fixture.decide(fixture.card())["taskId"]
+        with patch.object(service, "_worktree_policy"):
+            tid = fixture.decide(fixture.card())["taskId"]
         task_ref = _public_ref("TASK", tid)
         rpc = service.handle_coordinator_pipe_request
         query = {"op": "task_conclusions_summary", "task_ref": task_ref, "project_id": "proj-m", "since_seq": 0}

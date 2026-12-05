@@ -9,13 +9,14 @@ import time
 import unicodedata
 
 from .core import DomainError, EXIT_BLOCKED, canonical, canonical_identity, digest, parse_timestamp, utcnow
+from .dispatch_spec import MAX_DISPATCH_TEXT, normalize_exclusive_path
 
 ROLES = ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
 MANUAL_ROLES = ("kimiwork", "kimicode", "antigravity")
 LEAD_CONTROLLERS = ("codex", "antigravity")
 BLUEPRINT_FIELDS = {"blueprintId", "blueprintDigest", "revision", "expectedRevision", "workflow"}
 EXECUTION_MODE_ROLES = frozenset(("codex", "dsh", "opencode", "kimicode", "antigravity", "zcode"))
-DRAFT_OPTIONS = {"baseCommit", "taskKind", "exclusivePaths", "leadRole", "projectId", "modelOverrides", "effortOverrides",
+DRAFT_OPTIONS = {"baseCommit", "projectWorkspace", "goal", "taskKind", "exclusivePaths", "leadRole", "projectId", "modelOverrides", "effortOverrides",
                  "executionModes", "expectedApprovalPolicy", *BLUEPRINT_FIELDS}
 SCOPED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TOOLS = ("trisession_claim_task", "trisession_submit_result")
@@ -107,6 +108,14 @@ def _text(value, limit, *, empty=False):
             or any(unicodedata.category(ch).startswith("C") and ch != "\n" for ch in value)):
         raise _denied("bad_task_draft")
     return value.strip()
+
+
+def _execution_scope(draft):
+    scope = draft["scope"]
+    goal = draft.get("goal")
+    if not goal or goal == scope:
+        return scope
+    return f"目标\n{goal}\n\n范围\n{scope}"
 
 
 def enabled(service, deployment):
@@ -324,13 +333,21 @@ def propose(service, deployment, request, session):
         ep_allowed = set(request["plan"]) if codex_headless else (set(request["plan"]) - {"codex"})
         if not isinstance(raw_ep, dict) or not set(raw_ep) <= ep_allowed:
             raise _denied("bad_task_draft")
+        owners = {}
         for ep_role, ep_list in raw_ep.items():
-            if (not isinstance(ep_list, list) or not (1 <= len(ep_list) <= 8)
-                    or any(not isinstance(p, str) or not re.fullmatch(r"[A-Za-z0-9_./-]{1,64}", p)
-                           or p.startswith("/") or any(part in ("", ".", "..") for part in p.split("/"))
-                           for p in ep_list)):
+            if not isinstance(ep_list, list) or not 1 <= len(ep_list) <= 8:
                 raise _denied("bad_task_draft")
-            clean_ep[ep_role] = list(dict.fromkeys(ep_list))
+            try:
+                paths = list(dict.fromkeys(normalize_exclusive_path(p) for p in ep_list))
+            except ValueError as exc:
+                raise _denied(str(exc)) from None
+            for path in paths:
+                key = path.casefold()
+                if any(other != ep_role and (key == prefix or key.startswith(prefix + "/")
+                                             or prefix.startswith(key + "/")) for prefix, other in owners.items()):
+                    raise _denied("cli_write_paths_overlap")
+                owners[key] = ep_role
+            clean_ep[ep_role] = paths
     if lead == "antigravity" and lead in clean_ep:
         raise _denied("bad_task_draft")
     if task_kind == "bakeoff":
@@ -355,11 +372,30 @@ def propose(service, deployment, request, session):
             round_hashes.add(m.group(1))
         if len(round_hashes) != 1:
             raise _denied("bad_task_draft")
-    base_commit = (deployment.get("attempt_worktree") or {}).get("pilot_base", "")
+    external = request.get("projectId", "proj-default") != "proj-default"
+    if external:
+        from .project_repository import ProjectRepositoryError, inspect_deployment_repository
+
+        if not isinstance(request.get("projectWorkspace"), str) or not request.get("blueprintDigest") or not request.get("baseCommit"):
+            raise _denied("project_repo_invalid")
+        if not clean_ep:
+            raise _denied("external_write_paths_required")
+        try:
+            physical, base_commit = inspect_deployment_repository(deployment, request["projectWorkspace"])
+        except ProjectRepositoryError as exc:
+            raise _denied(str(exc)) from None
+        if physical != request["projectWorkspace"]:
+            raise _denied("project_repo_invalid")
+    else:
+        if "projectWorkspace" in request:
+            raise _denied("project_repo_invalid")
+        base_commit = (deployment.get("attempt_worktree") or {}).get("pilot_base", "")
     if "baseCommit" in request and (not base_commit or request["baseCommit"] != base_commit):
         raise _denied("worktree_base_mismatch")
     title = _text(request["title"], 160)
-    scope = _text(request["scope"], 2400)
+    if isinstance(request["scope"], str) and len(request["scope"]) > MAX_DISPATCH_TEXT:
+        raise _denied("scope_too_long_max_8000")
+    scope = _text(request["scope"], MAX_DISPATCH_TEXT)
     plan_inputs = []
     for role in ("codex", *worker_roles):
         if role not in request["plan"]:
@@ -382,6 +418,12 @@ def propose(service, deployment, request, session):
     if role != lead or service._controller_binding_problem(lead)[0]:
         raise _denied("controller_binding_required")
     summary: dict[str, Any] = {"title": title, "scope": scope, "plan": plan}
+    if external:
+        summary.update(projectWorkspace=physical, baseCommit=base_commit)
+    if "goal" in request:
+        if isinstance(request["goal"], str) and len(request["goal"]) > MAX_DISPATCH_TEXT:
+            raise _denied("goal_too_long_max_8000")
+        summary["goal"] = _text(request["goal"], MAX_DISPATCH_TEXT)
     if "modelOverrides" in request:
         overrides = request["modelOverrides"]
         if not isinstance(overrides, dict) or not overrides.keys() <= request["plan"].keys():
@@ -410,6 +452,8 @@ def propose(service, deployment, request, session):
             "argsSha": args_sha, "expiresAt": now + DRAFT_SECONDS, "artifacts": [], "draft": summary}
     if base_commit:
         card["baseCommit"] = base_commit
+    if external:
+        card["projectWorkspace"] = physical
     if upgraded:
         card["requestArgs"] = request_args
     with service.store.connect() as conn:
@@ -578,7 +622,7 @@ def approved_card(conn, task_id):
     return card
 
 
-def _approval_pins(service, deployment, card, sid):
+def _approval_pins(service, deployment, card, sid, *, queued=False):
     """Bind the approved plan to the exact deployment and participant identities."""
     if service._active_operation_grant is not None or service._shared_setup_active:
         raise _denied("task_queue_busy")
@@ -587,13 +631,31 @@ def _approval_pins(service, deployment, card, sid):
     binding = service.binding(lead) or {}
     root = service.acceptor_trust_root() or {}
     root_expiry = parse_timestamp(str(root.get("valid_until") or ""))
+    workspace = card.get("projectWorkspace")
+    if not workspace and card["draft"].get("projectId", "proj-default") != "proj-default":
+        raise _denied("project_repo_invalid")
+    if workspace is not None:
+        from .project_repository import ProjectRepositoryError, inspect_deployment_repository
+
+        if (card["draft"].get("projectWorkspace") != workspace or card["draft"].get("baseCommit") != card.get("baseCommit")
+                or (card["draft"].get("projectId") or "proj-default") == "proj-default"):
+            raise _denied("task_draft_changed")
+        if queued:
+            service._worktree_policy({"base": card["baseCommit"]}, approved=card)
+        else:
+            try:
+                identity = inspect_deployment_repository(deployment, workspace)
+            except ProjectRepositoryError as exc:
+                raise _denied(str(exc)) from None
+            if identity != (workspace, card["baseCommit"]):
+                raise _denied("worktree_base_mismatch")
     if (role != lead or generation != card["controlGeneration"]
             or sid != deployment["approval_client_sid"]
             or service._controller_binding_problem(lead)[0]
             or str(binding.get("generation")) != card["bindingGeneration"]
             or card["deploymentId"] != deployment["deployment_id"]
             or card["ledgerId"] != deployment["ledger_instance_id"]
-            or card.get("baseCommit", "") != (deployment.get("attempt_worktree") or {}).get("pilot_base", "")
+            or (workspace is None and card.get("baseCommit", "") != (deployment.get("attempt_worktree") or {}).get("pilot_base", ""))
             or root.get("generation") != 1 or root.get("issuer_id") != "codex-independent"
             or root.get("revoked_at") or (root.get("valid_until") and
                 (not root_expiry or root_expiry <= datetime.now(timezone.utc)))
@@ -613,7 +675,7 @@ def _approval_pins(service, deployment, card, sid):
         if mode == "cli" and role in workers and (required or role in frozen):
             if role not in frozen or registered_cli_identity(service, role) != frozen[role]:
                 raise _denied("stale")
-    plan_digest = service._task_plan_digest({"scope": draft["scope"], "plan_json": canonical(draft["plan"])})
+    plan_digest = service._task_plan_digest({"scope": _execution_scope(draft), "plan_json": canonical(draft["plan"])})
     identities = []
     seen_targets = set()
     for entry in draft["plan"]:
@@ -699,6 +761,8 @@ def decide(service, deployment, request, caller):
         _require_blueprint_revision(conn, card["draft"], caller.session_id, request_id)
         _require_controller_generation(conn, card)
         plan_digest, environment_digest = _approval_pins(service, deployment, card, caller.user_sid)
+        if card.get("projectWorkspace"):
+            service._worktree_policy({"base": card["baseCommit"]}, approved=card, import_approved=True)
         if start_will_queue(service, conn):
             if conn.execute("UPDATE shared_task_drafts SET state='queued' WHERE request_id=? "
                             "AND state='pending' AND expires_at>? AND card_json=?",
@@ -772,7 +836,7 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
         with service._with_proof_consumer(commit_start):
             result = service.create_task(
                 title=card["draft"]["title"],
-                scope=card["draft"]["scope"],
+                scope=_execution_scope(card["draft"]),
                 plan=card["draft"]["plan"],
                 actor=lead,
                 require_plan_confirm=True,
@@ -807,9 +871,10 @@ def _promote(service, deployment, session):
     try:
         with service.store.connect() as conn:
             _require_blueprint_revision(conn, card["draft"], session, request_id)
-        match = row[9] == session and _approval_pins(service, deployment, card, sid) == (plan_digest, environment_digest)
+        match = row[9] == session and _approval_pins(service, deployment, card, sid, queued=True) == (plan_digest, environment_digest)
     except DomainError as exc:
-        if exc.code not in ("task_start_scope_denied", "blueprint_revision_conflict", "stale"):
+        if exc.code not in ("task_start_scope_denied", "blueprint_revision_conflict", "stale",
+                            "worktree_base_mismatch", "project_repo_invalid", "project_repo_unreadable"):
             raise
         match = False
     if not match:
@@ -1090,7 +1155,13 @@ def advance(service, deployment):
                     if role == "opencode":
                         note_wake_problem(role, "opencode_health_unverified")
                     continue
-                payload["isolated_retry"] = {"expected_attempt": 0, "base": deployment["attempt_worktree"]["pilot_base"]}
+                base = card.get("baseCommit")
+                if not base and draft.get("projectId", "proj-default") == "proj-default":
+                    base = (deployment.get("attempt_worktree") or {}).get("pilot_base")
+                if not base or (draft.get("projectId", "proj-default") != "proj-default" and not card.get("projectWorkspace")):
+                    note_wake_problem(role, "worktree_base_unpinned")
+                    continue
+                payload["isolated_retry"] = {"expected_attempt": 0, "base": base}
                 if role in MANUAL_ROLES or use_cli:
                     payload["isolated_retry"]["manual_wake"] = True
             if int(branch["current_attempt"] or 0) == 0:

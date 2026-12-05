@@ -126,6 +126,20 @@ def digest_text(text: str) -> str:
     return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
 
 
+def project_staging_path(deployment: dict, project_id: str) -> Path:
+    from .project_store import _PROJECT_ID_RE
+
+    if (not isinstance(project_id, str) or not _PROJECT_ID_RE.fullmatch(project_id)
+            or project_id == "proj-default"):
+        raise DomainError("project_repo_invalid", "项目标识无效")
+    # Hex preserves case distinctions on NTFS. Hash longer IDs to bound Git paths.
+    encoded = project_id.encode("ascii")
+    directory = ("p-" + encoded.hex() if len(encoded) < 32
+                 else "h-" + hashlib.sha256(encoded).hexdigest())
+    return (Path(deployment["attempt_worktree"]["staging_repo"]).parent / "projects"
+            / directory / "staging.git")
+
+
 def digest_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -1810,6 +1824,7 @@ class Service:
         "task_draft_status": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "pending_drafts_summary": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "task_conclusions_summary": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
+        "export_project_bundle": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
         "blueprint_context": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "register_blueprint_revision": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "rebind_session": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
@@ -2704,12 +2719,19 @@ class Service:
                     return {'ok': False, 'code': 'mcp_binding_unverified'}
                 if payload['roles'][0] == 'codex' and self._controller_binding_problem('codex')[0]:
                     return {'ok': False, 'code': 'controller_binding_required'}
-                frozen_base = (deployment.get('attempt_worktree') or {}).get('pilot_base')
+                from .shared_task_start import approved_card
+                with self.store.connect() as conn:
+                    approved = approved_card(conn, task_id)
+                external = approved if (approved or {}).get("projectWorkspace") else None
+                frozen_base = (external["baseCommit"] if external else
+                               (deployment.get('attempt_worktree') or {}).get('pilot_base'))
                 if not isinstance(frozen_base, str) or not re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', frozen_base):
                     return {'ok': False, 'code': 'worktree_base_unpinned'}
-                policy, _ = self._worktree_policy(payload['isolated_retry'])
+                if payload['isolated_retry']['base'] != frozen_base:
+                    return {'ok': False, 'code': 'worktree_base_mismatch'}
+                policy, _ = self._worktree_policy(payload['isolated_retry'], approved=external)
                 base = _git(Path(policy['staging_repo']), 'rev-parse', '--verify',
-                            'refs/heads/pilot-base').decode('ascii').strip()
+                            frozen_base if external else 'refs/heads/pilot-base').decode('ascii').strip()
                 if (not hmac.compare_digest(base, frozen_base)
                         or not hmac.compare_digest(payload['isolated_retry']['base'], frozen_base)):
                     return {'ok': False, 'code': 'worktree_base_mismatch'}
@@ -3591,7 +3613,7 @@ class Service:
                         conn.execute("COMMIT")
                     return {"ok": True, "approvalPolicy": req["policy"]}
                 if op in ("propose_task", "task_draft_status", "pending_drafts_summary", "task_conclusions_summary",
-                          "blueprint_context", "register_blueprint_revision"):
+                          "blueprint_context", "export_project_bundle", "register_blueprint_revision"):
                     if not starts_enabled:
                         raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
                     session = self._current_desktop_session()
@@ -3600,12 +3622,29 @@ class Service:
                         return self._pending_drafts_summary(req, session)
                     if op == "task_conclusions_summary":
                         return self._task_conclusions_summary(req, session, deployment)
+                    if op == "export_project_bundle":
+                        from .project_export import export_project_bundle
+
+                        return export_project_bundle(self, req, session, deployment)
                     if op == "blueprint_context":
-                        base = (deployment.get("attempt_worktree") or {}).get("pilot_base", "")
-                        if (set(req) != {"op"} or not isinstance(base, str)
-                                or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base)):
-                            raise denied("blueprint_context_unavailable", "无法核对项目基准")
-                        context = {"ok": True, "baseCommit": base}
+                        project = req.get("projectId", "proj-default")
+                        if project == "proj-default":
+                            base = (deployment.get("attempt_worktree") or {}).get("pilot_base", "")
+                            if (set(req) - {"op", "projectId"} or not isinstance(base, str)
+                                    or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base)):
+                                raise denied("blueprint_context_unavailable", "无法核对项目基准")
+                            context = {"ok": True, "baseCommit": base}
+                        else:
+                            from .project_repository import ProjectRepositoryError, inspect_deployment_repository
+
+                            if (not isinstance(project, str) or not shared_task_start.SCOPED_ID.fullmatch(project)
+                                    or set(req) != {"op", "projectId", "projectWorkspace"}):
+                                raise denied("project_repo_invalid", "缺少项目工作区")
+                            try:
+                                physical, base = inspect_deployment_repository(deployment, req["projectWorkspace"])
+                            except ProjectRepositoryError as exc:
+                                raise denied(str(exc), "无法核对项目 Git 工作区或提交") from None
+                            context = {"ok": True, "projectWorkspace": physical, "workspacePath": physical, "baseCommit": base}
                         with self.store.connect() as conn:
                             if shared_task_start.approval_policy(conn) != "strict":
                                 from .headless_coordinator import registered_model_efforts, registered_models
@@ -3983,7 +4022,7 @@ class Service:
                     allowed += ("send_mcp_message",)
                 if getattr(self, "_production_task_preauth", False):
                     allowed += ("propose_task", "task_draft_status", "pending_drafts_summary", "task_conclusions_summary",
-                                "blueprint_context", "register_blueprint_revision",
+                                "blueprint_context", "export_project_bundle", "register_blueprint_revision",
                                 "approval_history_summary", "enqueue_controller_switch",
                                 "enqueue_rebind_request", "enqueue_policy_request", "enqueue_cli_repin")
                 high_decision_path = (
@@ -4529,7 +4568,7 @@ class Service:
         return {"ok": True, "revoked_at": now, "generation": next_gen, "reason": reason}
 
     @staticmethod
-    def _acceptance_evidence_digest(conn: sqlite3.Connection, task_id: str) -> str:
+    def _acceptance_evidence_digest(conn: sqlite3.Connection, task_id: str, *, accepted_history: bool = False) -> str:
         """Freeze task scope, current branches, and accepted evidence for an independent signature."""
         task = conn.execute(
             "SELECT scope, candidate_json, plan_json FROM tasks WHERE task_id = ?", (task_id,),
@@ -4556,7 +4595,7 @@ class Service:
             "receipts": [list(row) for row in receipts],
         }
         from .shared_final import task_routing
-        lead, read_only, blueprint_digest = task_routing(conn, task_id)
+        lead, read_only, blueprint_digest = task_routing(conn, task_id, accepted_history=accepted_history)
         if lead != "codex":
             evidence["leadRole"] = lead
         if read_only:
@@ -7230,12 +7269,14 @@ class Service:
         gaps = self.adapters.probe(harness, session_key, binding)
         return binding, gaps, session_key, harness
 
-    def _worktree_policy(self, spec: dict[str, Any], *, saved: bool = False) -> tuple[dict[str, Any], Any]:
+    def _worktree_policy(self, spec: dict[str, Any], *, saved: bool = False,
+                         approved: dict | None = None, import_approved: bool = False) -> tuple[dict[str, Any], Any]:
         from .admin_auth import directory_physical_identity, verify_protected_path
         from .worktree_acl import WindowsWorktreeAcl
 
         names = ("staging_repo", "worktree_parent", "main_repo")
         acl = None
+        project_id = None
         if self.source == "real":
             deployment, _ = self._load_deployment()
             if (not deployment or not deployment.get("dsh_medium_client_sid")
@@ -7247,6 +7288,16 @@ class Service:
             if not isinstance(policy, dict):
                 raise DomainError("worktree_deployment_unverified", "工作树路径未登记或已变化", exit_code=EXIT_BLOCKED)
             acl = WindowsWorktreeAcl(deployment["service_sid"], deployment["dsh_medium_client_sid"])
+            if approved:
+                project_id = approved["draft"]["projectId"]
+            elif saved:
+                project_id = spec.get("project_id")
+            if project_id is not None:
+                repo = project_staging_path(deployment, project_id)
+                acl.require_protected(repo.parent.parent)
+                if approved:
+                    self._prepare_project_staging(acl, repo, approved, spec["base"], import_approved=import_approved)
+                policy = {**policy, "staging_repo": str(repo)}
         else:
             policy = spec
         result = {}
@@ -7268,7 +7319,38 @@ class Service:
             acl.require_protected(Path(result["main_repo"]), tree=True)
             acl.require_protected(Path(result["staging_repo"]), tree=True)
             acl.require_protected(Path(result["worktree_parent"]))
+        if project_id is not None:
+            result["project_id"] = project_id
         return result, acl
+
+    @staticmethod
+    def _prepare_project_staging(acl, repo: Path, card: dict, expected_base: str, *, import_approved: bool) -> None:
+        from .attempt_worktree import _git
+        from .project_repository import ProjectRepositoryError, import_project_repository
+
+        workspace = card["projectWorkspace"]
+        if (card["baseCommit"] != expected_base or card["draft"].get("baseCommit") != expected_base
+                or card["draft"].get("projectWorkspace") != workspace):
+            raise DomainError("worktree_base_mismatch", "工作树与批准的项目基线不一致")
+        if import_approved:
+            repo.parent.mkdir(exist_ok=True)
+        acl.require_protected(repo.parent)
+        ref = "refs/bases/" + digest([workspace, expected_base])
+        if os.path.lexists(repo):
+            acl.require_protected(repo, tree=True)
+            existing = _git(repo, "for-each-ref", "--format=%(objectname)", ref, output_limit=128).strip()
+            if existing:
+                if existing != expected_base.encode("ascii"):
+                    raise DomainError("worktree_base_mismatch", "受保护的项目基线已变化")
+                return
+        if not import_approved:
+            raise DomainError("project_base_unavailable", "缺少批准时封存的项目基线")
+        try:
+            import_project_repository(workspace, expected_base, repo, scratch_parent=repo.parent.parent)
+        except ProjectRepositoryError as exc:
+            raise DomainError(str(exc), "无法只读导入已批准的项目基线") from None
+        acl.require_protected(repo, tree=True)
+        _git(repo, "update-ref", ref, expected_base)
 
     def _worktree_validate(self, attempt: dict[str, Any], *, pinned: bool = False,
                            at_base: bool = False) -> dict[str, Any]:
@@ -7339,6 +7421,7 @@ class Service:
         if role == "zcode" and self.source == "real" and not (self._zcode_registered() and manual_wake):
             raise DomainError("worktree_dispatch_not_ready", "Z-Code 只支持已登记的无头派工", exit_code=EXIT_BLOCKED)
         approved_mode = None
+        card = None
         if self.source == "real" and self._production_mode:
             from .shared_task_start import approved_card, execution_capabilities, frozen_execution_modes
 
@@ -7436,7 +7519,10 @@ class Service:
             ensure_idle()
         self._check_pending_op_guard_now()
         try:
-            policy, acl = self._worktree_policy(spec)
+            if (card or {}).get("projectWorkspace"):
+                policy, acl = self._worktree_policy(spec, approved=card)
+            else:
+                policy, acl = self._worktree_policy(spec)
             old_in_main = False
             if old_root is not None:
                 previous = json.loads(old.get("worktree_json") or "{}")

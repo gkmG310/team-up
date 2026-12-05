@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -58,10 +59,34 @@ class SharedTaskStartTests(unittest.TestCase):
     def propose(self):
         return self.service.handle_coordinator_pipe_request(self.draft, self.medium)
 
+    def bind_project(self, project_id, repo=None):
+        from trisession.lead_router import compute_blueprint_digest
+        from trisession.project_repository import inspect_project_repository
+
+        if repo is None:
+            repo = self.service.root / "business"
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=Team Up", "-c",
+                            "user.email=team@example.test", "commit", "--allow-empty", "-m", "Business base"],
+                           check=True, capture_output=True)
+        workspace, head = inspect_project_repository(str(repo))
+        workflow = {"complexityTier": "L1", "strategyId": "multi", "maxReviewRounds": 2,
+                    "gates": {f"gate{i}": True for i in range(1, 5)}}
+        self.draft.update(projectId=project_id, projectWorkspace=workspace, blueprintId="bp-business",
+                          revision=1, expectedRevision=1, workflow=workflow, baseCommit=head)
+        self.draft.setdefault("exclusivePaths", {role: [role + ".txt"] for role in self.draft["plan"] if role != "codex"})
+        self.draft["blueprintDigest"] = compute_blueprint_digest({**self.draft, **workflow})
+        revision = {k: self.draft[k] for k in ("projectId", "blueprintId", "revision", "blueprintDigest")}
+        registered = self.service.handle_coordinator_pipe_request(
+            {"op": "register_blueprint_revision", **revision, "expectedRevision": 0}, self.medium)
+        self.assertTrue(registered.get("ok"), registered)
+        return workspace, head
+
     def test_pending_projection_is_project_and_session_scoped(self):
         call = self.service.handle_coordinator_pipe_request
         query = {"op": "pending_drafts_summary", "project_id": "proj-a"}
-        self.draft.update(projectId="proj-a", scope="Bearer abcdefghijklmnopq12345")
+        self.draft.update(scope="Bearer abcdefghijklmnopq12345")
+        self.bind_project("proj-a")
         self.assertTrue(self.propose()["ok"])
         projected = call(query, self.medium)["drafts"]
         self.assertEqual([item["requestId"] for item in projected], [self.draft["request_id"]])
@@ -79,6 +104,47 @@ class SharedTaskStartTests(unittest.TestCase):
             pending = self.service.handle_coordinator_pipe_request({"op": "approval_pending"}, self.high)
         return (pending["requests"][0] if request_id is None
                 else next(card for card in pending["requests"] if card["requestId"] == request_id))
+
+    def test_business_start_requires_signed_canonical_repository_and_live_head(self):
+        self.draft["plan"] = {"codex": "Read only", "dsh": "Implement the approved files"}
+        self.draft["projectId"] = "proj-business"
+        self.assertEqual(self.propose()["code"], "project_repo_invalid")
+        workspace, base = self.bind_project("proj-business")
+        self.service._headless_runner_roles = ("codex",)
+        read_only = dict(self.draft, plan={"codex": "Read only"}, exclusivePaths={})
+        self.assertEqual(self.service.handle_coordinator_pipe_request(read_only, self.medium)["code"],
+                         "external_write_paths_required")
+        other = Path(workspace).with_name("other-business")
+        subprocess.run(["git", "clone", "--no-local", workspace, str(other)], check=True, capture_output=True)
+        self.draft["projectWorkspace"] = str(other)
+        self.assertEqual(self.propose()["code"], "blueprint_revision_conflict")
+        self.draft.update(projectWorkspace=workspace, baseCommit="0" * len(base))
+        self.assertEqual(self.propose()["code"], "worktree_base_mismatch")
+        self.draft["baseCommit"] = base
+        self.assertEqual(self.propose()["state"], "pending")
+        card = self.card()
+        self.assertEqual((card["projectWorkspace"], card["baseCommit"]), (workspace, base))
+        subprocess.run(["git", "-C", workspace, "-c", "user.name=Team Up", "-c",
+                        "user.email=team@example.test", "commit", "--allow-empty", "-m", "Advance"],
+                       check=True, capture_output=True)
+        self.assertEqual(self.decide(card)["code"], "worktree_base_mismatch")
+        self.assertFalse(self.service.store.rows("tasks"))
+
+    def test_protected_start_normalizes_business_write_domains_and_rejects_overlaps(self):
+        self.draft.update(plan={"codex": "Read only", "dsh": "Implement the backend", "opencode": "Implement UI"})
+        long_path = "backend/" + "a" * 120
+        self.draft["exclusivePaths"] = {"dsh": [long_path + "/**"], "opencode": ["ui/"]}
+        self.assertEqual(self.propose()["state"], "pending")
+        paths = {row["participant"]: row["exclusive_paths"] for row in self.card()["draft"]["plan"]
+                 if "exclusive_paths" in row}
+        self.assertEqual(paths["dsh"], [long_path])
+        self.assertEqual(paths["opencode"], ["ui"])
+        self.draft["exclusivePaths"]["opencode"] = ["BACKEND/"]
+        self.assertEqual(self.propose()["code"], "cli_write_paths_overlap")
+        self.draft["exclusivePaths"]["opencode"] = ["frontend/*/dist"]
+        self.assertEqual(self.propose()["code"], "invalid_exclusive_path")
+        self.draft["exclusivePaths"]["opencode"] = [long_path + "b"]
+        self.assertEqual(self.propose()["code"], "exclusive_path_too_long_max_128")
 
     def decide(self, card, decision="approve", token=None, **change):
         return self.service.handle_coordinator_pipe_request(
@@ -215,6 +281,36 @@ class SharedTaskStartTests(unittest.TestCase):
     def _draft_status(self, card):
         return self.service.handle_coordinator_pipe_request(
             {"op": "task_draft_status", "request_id": card["requestId"]}, self.medium)
+
+    def test_external_fifo_uses_approved_objects_after_source_moves(self):
+        from trisession.core import project_staging_path
+
+        active = self.decide(self._submit_draft("a"))["taskId"]
+        owned = self.service.root / "deployment"
+        for name in ("projects", "worktree-main", "attempts"):
+            (owned / name).mkdir(parents=True)
+        policy = {"staging_repo": str(owned / "staging.git"), "main_repo": str(owned / "worktree-main"),
+                  "worktree_parent": str(owned / "attempts"), "pilot_base": "a" * 40}
+        self.deployment.update(attempt_worktree=policy, config_path=str(owned / "deployment.json"),
+                               service_sid=self.sid, dsh_medium_client_sid=self.sid)
+        self.draft["plan"] = {"codex": "Check the handback", "dsh": "Implement"}
+        workspace, base = self.bind_project("proj-fifo")
+        pending = self._submit_draft("b")
+        staging = project_staging_path(self.deployment, "proj-fifo")
+        self.assertFalse(staging.exists())
+        with patch("trisession.admin_auth.verify_protected_path", return_value=True), \
+                patch("trisession.worktree_acl.WindowsWorktreeAcl"):
+            self.assertEqual(self.decide(pending)["state"], "queued")
+            self.assertTrue(staging.is_dir())
+            Path(workspace).rename(Path(workspace).with_name("business-moved"))
+            with self.service.store.connect() as conn:
+                conn.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
+            start._promote(self.service, self.deployment, 5)
+            start._promote(self.service, self.deployment, 5)
+        self.assertEqual(self._draft_status(pending)["state"], "committed")
+        self.assertEqual(len(self.service.store.rows("tasks")), 2)
+        self.assertEqual(subprocess.run(["git", "-C", str(staging), "show-ref", "--hash", "refs/heads/pilot-base"],
+                                        capture_output=True, check=True, text=True).stdout.strip(), base)
 
     def test_queue_follows_high_approval_order_and_stays_blocked_until_physical_stop(self):
         active = self.decide(self._submit_draft("c"))["taskId"]

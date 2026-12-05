@@ -110,7 +110,8 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
         registrations = []
         def coordinator(op, **args):
             if op == "blueprint_context":
-                return {"ok": True, "baseCommit": base}
+                self.assertEqual(args, {"projectId": "proj-a", "projectWorkspace": "D:/workbench-a"})
+                return {"ok": True, "baseCommit": base, "projectWorkspace": "D:/workbench-a"}
             if op == "register_blueprint_revision":
                 registrations.append(args)
                 if args["revision"] > 1:
@@ -126,11 +127,15 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
                 return status, json.loads(raw)
             build = "/api/lead/blueprint"
             payload = {"prompt": "核对工作树", "projectId": "proj-a", "leadRole": "codex"}
+            self.assertEqual(post(build, payload)[1]["code"], "unknown_project")
+            self.assertEqual(post("/api/projects", {"project_id": "proj-a", "name": "A",
+                                                   "workspace_path": "D:/workbench-a"})[0], 201)
             self.assertEqual(post(build, {**payload, "baseCommit": "a" * 40})[0], 409)
             status, created = post(build, payload)
             self.assertEqual(status, 200, created)
             bp = created["blueprint"]
             self.assertEqual(bp["baseCommit"], base)
+            self.assertEqual(bp["projectWorkspace"], "D:/workbench-a")
             self.assertEqual(registrations, [{"revision": 1, "expectedRevision": 0, "projectId": "proj-a",
                                              "blueprintId": bp["blueprintId"], "blueprintDigest": bp["blueprintDigest"]}])
             self.assertEqual(post(build + "/revise", {"blueprintId": bp["blueprintId"], "expectedRevision": 1,

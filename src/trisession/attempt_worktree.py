@@ -48,7 +48,7 @@ def _git(repo: Path, *args: str, worktree: Path | None = None, metadata: Path | 
         _git_binary(), "--no-replace-objects",
         "-c", f"core.hooksPath={repo / 'teamup-no-hooks'}",
         "-c", f"safe.directory={repo}", "-c", "core.fsmonitor=false",
-        "-c", "core.autocrlf=false", "-c", "core.protectNTFS=true",
+        "-c", "core.autocrlf=false", "-c", "core.protectNTFS=true", "-c", "core.longpaths=true",
         "-c", "commit.gpgSign=false", "-c", "maintenance.auto=false",
         "-c", "gc.auto=0", "-c", "submodule.recurse=false",
     ]

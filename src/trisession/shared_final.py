@@ -17,7 +17,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def task_routing(conn, task_id):
+def task_routing(conn, task_id, *, accepted_history=False):
     """Read the exact approved plan that may exempt a role from a worker attempt."""
     from .shared_task_start import approved_card
 
@@ -26,19 +26,27 @@ def task_routing(conn, task_id):
     except DomainError as exc:
         raise ValueError('approved start card is unavailable') from exc
     if not card:
+        if accepted_history:
+            raise ValueError('historical routing requires an approved start card')
         return 'codex', frozenset(), ''
     draft = card['draft']
     lead = draft.get('leadRole', 'codex')
     read_only = frozenset(row['participant'] for row in draft['plan'] if row['write_scope'] == 'scope:readonly')
     if lead not in Service.ALLOWED_CONTROLLERS or lead in read_only:
         raise ValueError('invalid approved lead')
-    live = conn.execute("SELECT control_role,generation FROM control_state WHERE id=1").fetchone()
-    binding = conn.execute("SELECT generation,revoked_at FROM bindings WHERE role=?", (lead,)).fetchone()
-    plan = conn.execute("SELECT plan_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-    if (not live or tuple(live) != (lead, card['controlGeneration'])
-            or not binding or str(binding[0]) != card['bindingGeneration'] or binding[1]
-            or not plan or json.loads(plan[0]) != draft['plan']):
+    plan = conn.execute("SELECT plan_json,status,acceptance_state FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    if not plan or json.loads(plan[0]) != draft['plan']:
         raise ValueError('approved task routing changed')
+    if accepted_history:
+        if (tuple(plan[1:]) != ('accepted', 'accepted') or not conn.in_transaction
+                or conn.execute('PRAGMA query_only').fetchone()[0] != 1):
+            raise ValueError('historical routing requires a read-only accepted snapshot')
+    else:
+        live = conn.execute("SELECT control_role,generation FROM control_state WHERE id=1").fetchone()
+        binding = conn.execute("SELECT generation,revoked_at FROM bindings WHERE role=?", (lead,)).fetchone()
+        if (not live or tuple(live) != (lead, card['controlGeneration'])
+                or not binding or str(binding[0]) != card['bindingGeneration'] or binding[1]):
+            raise ValueError('approved task routing changed')
     return lead, read_only, draft.get('blueprintDigest', '')
 
 

@@ -43,7 +43,7 @@ def _verify_summary(service, conn, deployment, attempt, receipt, item, lead):
             raise ValueError("summary artifact differs")
 
 
-def _close_attempt(service, conn, deployment, approval, attempt):
+def verify_accepted_attempt(service, conn, deployment, approval, attempt, *, accepted_history=False):
     task_id, role, number = (attempt[key] for key in ("task_id", "role", "attempt_no"))
     summary = json.loads(approval["summary_json"])
     card = json.loads(approval["card_json"])
@@ -51,7 +51,7 @@ def _close_attempt(service, conn, deployment, approval, attempt):
     if (summary["task_id"] != task_id or summary["deployment_id"] != deployment["deployment_id"]
             or summary["ledger_id"] != deployment["ledger_instance_id"]
             or summary["evidence_sha256"] != approval["evidence_sha256"]
-            or service._acceptance_evidence_digest(conn, task_id) != approval["evidence_sha256"]
+            or service._acceptance_evidence_digest(conn, task_id, accepted_history=accepted_history) != approval["evidence_sha256"]
             or decision_status(conn, request_id, card["displayedDigest"]) != "committed"):
         raise ValueError("accepted evidence differs")
     proof_row = conn.execute(
@@ -160,7 +160,7 @@ def reconcile(service, deployment):
             ).fetchall()
             if approval["request_id"] != request_id:
                 raise ValueError("final approval changed")
-            if _close_attempt(service, conn, deployment, approval, attempt) != basis:
+            if verify_accepted_attempt(service, conn, deployment, approval, attempt) != basis:
                 raise ValueError("closeout evidence kind changed")
 
         # Verify inside the same write transaction. A failed probe leaves the old lock intact.

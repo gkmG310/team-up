@@ -37,6 +37,20 @@ class ApprovalWindowMinimalTests(unittest.TestCase):
         self.assertFalse(approval_window.details_required_for_card(admin_switch))
         self.assertTrue(approval_window.approval_details_viewed(admin_switch, 0.0, details_open=False))
 
+    def test_start_card_shows_approved_business_repository_and_full_base(self):
+        workspace = r"D:\sample-workspace"
+        base = "17" * 20
+        card = {"draft": {"title": "external", "scope": "api", "goal": "ship feature",
+                          "projectWorkspace": workspace}, "requestId": "start-test",
+                "taskId": "start-test", "argsSha": "ab" * 32, "baseCommit": base, "tool": "start_task",
+                "host": "Team up", "attempt": 0, "expiresAt": time.time() + 120}
+        view = approval_window._card_kind_and_copy(card, {})
+        details = dict(view["details"])
+        self.assertEqual(details["目标仓库"], workspace)
+        self.assertEqual(details["代码基线"], base)
+        self.assertEqual(details["任务目标"], "ship feature")
+        self.assertTrue(view["requires_details"])
+
     def test_footer_hidden_when_empty_or_in_history_tab_or_challenge_card(self):
         self.assertFalse(approval_window._should_show_footer(active_tab="pending", pending_count=0))
         self.assertFalse(approval_window._should_show_footer(active_tab="history", pending_count=3))

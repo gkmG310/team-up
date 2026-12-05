@@ -65,6 +65,7 @@ from trisession.admin_auth import (
 )
 from trisession.attempt_worktree import GitOutputLimitError
 from trisession.core import Service
+from trisession.dispatch_spec import MAX_DISPATCH_TEXT, normalize_exclusive_path
 from trisession.kimi_contract import to_kimi_2_2
 from trisession.shared_task_start import APPROVAL_POLICIES, DRAFT_ID, EXECUTION_MODE_ROLES
 from trisession.shared_diff import MAX_DIFF_BYTES, validate_diff_rows, validate_unified_diff
@@ -83,6 +84,7 @@ DRAFT_CHAT_PATH = "/api/drafts/chat"
 DRAFT_PENDING_PATH = "/api/drafts/pending"
 CLI_TASKS_PATH = "/api/cli/tasks"
 CLI_DISPATCH_PATH = "/api/cli/dispatch"
+CLI_EXPORT_PATH = "/api/cli/export"
 CLI_PROOF_PATH = "/api/cli/proof"
 DIFF_PATH = "/api/diff"
 PROJECTS_PATH = "/api/projects"
@@ -149,6 +151,14 @@ _DRAFT_ASSIGNMENT = re.compile(
 _DRAFT_REMOVE = re.compile(r"(?:移除|取消|去掉)\s*([^。！？!?]+)[。！？!?]?", re.I)
 DRAFT_STATES = {"pending", "queued", "stale", "expired", "rejected", "committed"}
 DRAFT_ERRORS = {
+    "external_write_paths_required": 400,
+    "project_repo_invalid": 400,
+    "project_repo_unreadable": 403,
+    "project_repo_preview_limit": 413,
+    "project_repo_import_limit": 413,
+    "project_repo_scratch_untrusted": 503,
+    "project_base_unavailable": 409,
+    "project_workspace_mismatch": 409,
     "approval_mode_mismatch": 409,
     "bad_task_draft": 400,
     "worktree_base_mismatch": 409,
@@ -2102,11 +2112,11 @@ def make_handler(
         def _check_cli_header(self, path):
             self._cli_request = False
             values = self.headers.get_all("X-TeamUp-CLI-Token")
-            if values is None and path not in (CLI_TASKS_PATH, CLI_DISPATCH_PATH):
+            if values is None and path not in (CLI_TASKS_PATH, CLI_DISPATCH_PATH, CLI_EXPORT_PATH):
                 return True
             read = self.command == "GET" and (
                 path in (OPS_STATUS_PATH, QUOTA_POOLS_PATH, DRAFT_PENDING_PATH, PROJECTS_PATH,
-                         MODELS_PATH, HOST_MODES_PATH, DIFF_PATH, APPROVALS_HISTORY_PATH, CLI_TASKS_PATH)
+                         MODELS_PATH, HOST_MODES_PATH, DIFF_PATH, APPROVALS_HISTORY_PATH, CLI_TASKS_PATH, CLI_EXPORT_PATH)
                 or TASK_MESSAGES_RE.fullmatch(path) or TASK_CONCLUSIONS_RE.fullmatch(path)
             )
             write = self.command == "POST" and (
@@ -2214,7 +2224,7 @@ def make_handler(
                 return None
             lengths = self.headers.get_all("Content-Length", [])
             if (self.headers.get_all("Transfer-Encoding") is not None
-                    or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,5}", lengths[0])):
+                    or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,6}", lengths[0])):
                 self._reject_post(400, "bad_request")
                 return None
             size = int(lengths[0])
@@ -2358,6 +2368,52 @@ def make_handler(
                 return
             self._draft_json(200, {"ok": True, "task": task, "messages": notes})
 
+        def _cli_export_get(self, query):
+            try:
+                params = self._parse_query(query, max_fields=2)
+                if (not {"task"} <= params.keys() <= {"task", "role"}
+                        or not re.fullmatch(r"TASK-[0-9A-F]{8}|T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", params["task"])
+                        or ("role" in params and params["role"] not in EXTENDED_SHARED_ROLE_NAMES)):
+                    raise ValueError("invalid_export_query")
+                args = {"task_id": params["task"]}
+                if "role" in params:
+                    args["role"] = params["role"]
+                result = draft_call("export_project_bundle", **args)
+            except ValueError:
+                self._draft_error(400, "invalid_export_query")
+                return
+            except (OSError, RuntimeError):
+                self._draft_error(503, "project_export_unavailable")
+                return
+            if not isinstance(result, Mapping) or result.get("ok") is not True:
+                code = result.get("code") if isinstance(result, Mapping) else None
+                if not isinstance(code, str) or not re.fullmatch(r"[a-z0-9_]{1,80}", code):
+                    code = "project_export_unavailable"
+                self._draft_error(409 if code != "project_export_unavailable" else 503, code)
+                return
+            self._draft_json(200, {key: result[key] for key in ("ok", "bundleBase64", "sha256", "refs") if key in result})
+
+        def _blueprint_context(self, project_id):
+            args = {}
+            if project_id != project_store.DEFAULT_PROJECT_ID:
+                with db_lock, closing(self._open_db()) as conn:
+                    project = project_store.get_project(conn, project_id)
+                if not project or project["archived"]:
+                    raise ValueError("unknown_project")
+                args = {"projectId": project_id, "projectWorkspace": project["workspace_path"]}
+            context = draft_call("blueprint_context", **args)
+            if not isinstance(context, Mapping) or context.get("ok") is not True:
+                code = context.get("code") if isinstance(context, Mapping) else None
+                if isinstance(code, str) and code in DRAFT_ERRORS:
+                    raise ValueError(code)
+                raise RuntimeError("blueprint_context_unavailable")
+            if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", str(context.get("baseCommit") or "")):
+                raise RuntimeError("blueprint_context_unavailable")
+            if args and (not isinstance(context.get("projectWorkspace"), str)
+                         or not context["projectWorkspace"]):
+                raise ValueError("project_workspace_mismatch")
+            return context
+
         def _build_cli_draft(self, data, project_id, request_id):
             lead = data.get("leadRole", "codex")
             if not isinstance(lead, str) or lead not in lead_router.CONTROLLERS:
@@ -2369,24 +2425,27 @@ def make_handler(
                 or snap.get("approvalPolicy") != requested
             ):
                 raise ValueError("approval_mode_mismatch")
-            context = draft_call("blueprint_context")
-            base = context.get("baseCommit", "") if isinstance(context, dict) and context.get("ok") is True else ""
-            if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base):
-                raise RuntimeError("blueprint_context_unavailable")
             spec = data.get("spec")
             if "spec" in data:
-                if (not isinstance(spec, dict)
-                        or set(spec) - {"title", "goal", "scope", "participants", "modelOverrides",
-                                        "effortOverrides", "executionModes"}):
-                    raise ValueError("bad_cli_spec")
+                if not isinstance(spec, dict):
+                    raise ValueError("spec_must_be_object")
+                required = ("title", "goal", "scope", "participants")
+                for field in required:
+                    if field not in spec:
+                        raise ValueError("spec_missing_" + field)
+                if set(spec) - {*required, "modelOverrides", "effortOverrides", "executionModes"}:
+                    raise ValueError("spec_unknown_top_level_field")
                 title = project_store._non_empty_text(spec.get("title"), "title", 160)
-                prompt = project_store._non_empty_text(spec.get("goal"), "goal", 2400, allow_newlines=True)
-                scope = project_store._non_empty_text(spec.get("scope"), "scope", 2400, allow_newlines=True)
+                prompt = project_store._non_empty_text(spec["goal"], "goal", MAX_DISPATCH_TEXT, allow_newlines=True)
+                scope = project_store._non_empty_text(spec["scope"], "scope", MAX_DISPATCH_TEXT, allow_newlines=True)
             else:
-                prompt = project_store._non_empty_text(data.get("prompt"), "prompt", 2400, allow_newlines=True)
-            bp = lead_router.build_blueprint(prompt, lead_role=lead, base_commit=base, project_id=project_id,
+                prompt = project_store._non_empty_text(data.get("prompt"), "prompt", MAX_DISPATCH_TEXT, allow_newlines=True)
+            context = self._blueprint_context(project_id)
+            bp = lead_router.build_blueprint(prompt, lead_role=lead, base_commit=context["baseCommit"], project_id=project_id,
                                               blueprint_id="bp-" + request_id[6:],
                                               allow_zcode=context.get("zcodeCliEnrolled") is True)
+            if project_id != project_store.DEFAULT_PROJECT_ID:
+                bp["projectWorkspace"] = context["projectWorkspace"]
             bp["scope"] = prompt
             if "spec" in data:
                 workers = spec.get("participants")
@@ -2399,10 +2458,9 @@ def make_handler(
                     role, paths = worker["role"], worker["paths"]
                     if not isinstance(role, str) or role not in EXTENDED_SHARED_ROLE_NAMES or role in plan:
                         raise ValueError("invalid_cli_participants")
-                    if (not isinstance(paths, list) or len(paths) > 8
-                            or any(not _is_safe_project_rel_path(path) or len(path) > 64 or path.strip() != path
-                                   for path in paths)):
+                    if not isinstance(paths, list) or len(paths) > 8:
                         raise ValueError("invalid_cli_write_paths")
+                    paths = [normalize_exclusive_path(path) for path in paths]
                     if paths and role == lead and lead != "codex":
                         raise ValueError("invalid_cli_write_paths")
                     plan[role] = project_store._non_empty_text(worker["summary"], "summary", 1200)
@@ -2417,8 +2475,7 @@ def make_handler(
                     if any(path == other or path.startswith(other + "/") or other.startswith(path + "/")
                            for other in all_paths[:index]):
                         raise ValueError("cli_write_paths_overlap")
-                wire_scope = project_store._non_empty_text(f"{prompt}\n\n范围：{scope}", "scope", 2400, allow_newlines=True)
-                bp.update(title=title, scope=wire_scope, plan=plan, exclusivePaths=exclusive)
+                bp.update(title=title, goal=prompt, scope=scope, plan=plan, exclusivePaths=exclusive)
             with db_lock, closing(self._open_db()) as conn:
                 modes = self._execution_modes_for_draft(conn, bp)
             overrides = spec.get("modelOverrides", {}) if spec is not None else {}
@@ -2451,14 +2508,15 @@ def make_handler(
             wire = {key: bp[key] for key in ("title", "scope", "plan", "exclusivePaths", "baseCommit",
                     "projectId", "blueprintId", "revision", "blueprintDigest", "leadRole",
                     "modelOverrides", "effortOverrides", "executionModes")}
+            wire.update({key: bp[key] for key in ("goal", "projectWorkspace") if key in bp})
             wire.update(request_id=request_id, expectedRevision=bp["revision"],
                         workflow={key: bp[key] for key in ("complexityTier", "strategyId", "gates", "maxReviewRounds")})
             if "approvalMode" in data:
                 wire["expectedApprovalPolicy"] = requested
-            return wire, wire_scope if "spec" in data else prompt
+            return wire, prompt
 
         def _cli_dispatch_post(self):
-            data = self._read_json_post(max_bytes=MAX_TASK_DRAFT_BYTES)
+            data = self._read_json_post(max_bytes=128 * 1024)
             if data is None:
                 return
             request_id, project_id = data.get("requestId"), data.get("projectId")
@@ -2469,7 +2527,11 @@ def make_handler(
                     or not isinstance(project_id, str) or not project_store._PROJECT_ID_RE.fullmatch(project_id)):
                 self._draft_error(400, "bad_cli_dispatch")
                 return
-            fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            try:
+                fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            except UnicodeEncodeError:
+                self._draft_error(400, "invalid_dispatch_text")
+                return
             try:
                 with blueprint_lock:
                     with db_lock, closing(self._open_db()) as conn:
@@ -2524,7 +2586,9 @@ def make_handler(
                     self._cli_dispatch_reply(result, request_id)
             except ValueError as exc:
                 code = str(exc)
-                self._draft_error(400, code if re.fullmatch(r"[a-z0-9_]{1,80}", code) else "bad_cli_dispatch")
+                if code in ("goal_too_long", "scope_too_long", "prompt_too_long"):
+                    code += f"_max_{MAX_DISPATCH_TEXT}"
+                self._draft_error(DRAFT_ERRORS.get(code, 400), code if re.fullmatch(r"[a-z0-9_]{1,80}", code) else "bad_cli_dispatch")
             except (OSError, RuntimeError, sqlite3.Error):
                 if not dry:
                     try:
@@ -2585,7 +2649,8 @@ def make_handler(
                 code = str(exc)
                 self._draft_error(409 if code == "project_id_conflict" else 400, code)
                 return
-            self._draft_json(201, {"ok": True, "project": project, "scope": "local_workbench_view_only"})
+            self._draft_json(201, {"ok": True, "project": project, "scope": "workbench_project",
+                                   "repositoryCheck": "at_dispatch"})
 
         def _task_messages_get(self, raw_task_ref: str, query: str) -> None:
             if not self._workbench_origin(browser_read=True):
@@ -3968,6 +4033,9 @@ def make_handler(
             plan = draft["plan"]
             lead = draft.get("leadRole", "codex")
             paths = draft.get("exclusivePaths") or {}
+            if (draft.get("projectId", project_store.DEFAULT_PROJECT_ID) != project_store.DEFAULT_PROJECT_ID
+                    and not any(paths.get(role) for role in plan if role != lead or role == "codex")):
+                raise ValueError("external_write_paths_required")
             workers = set(plan) & EXECUTION_MODE_ROLES
             if lead != "codex" or (len(plan) != 1 and "codex" not in paths):
                 workers.discard(lead)
@@ -4044,7 +4112,7 @@ def make_handler(
             return False
 
         def _lead_blueprint_post(self) -> None:
-            data = self._read_json_post(max_bytes=MAX_DRAFT_CHAT_BYTES)
+            data = self._read_json_post(max_bytes=MAX_TASK_DRAFT_BYTES)
             if data is None:
                 return
             allowed = {
@@ -4058,6 +4126,9 @@ def make_handler(
             prompt = data.get("prompt")
             if not isinstance(prompt, str) or not prompt.strip():
                 self._draft_error(400, "blueprint_prompt_required")
+                return
+            if len(prompt.strip()) > MAX_DISPATCH_TEXT:
+                self._draft_error(400, "prompt_too_long_max_8000")
                 return
             raw_pid = data.get("project_id", data.get("projectId"))
             if raw_pid is not None and not isinstance(raw_pid, str):
@@ -4095,8 +4166,12 @@ def make_handler(
             context = None
             if production_blueprints:
                 try:
-                    context = draft_call("blueprint_context")
-                except (OSError, RuntimeError, ValueError):
+                    context = self._blueprint_context(project_id)
+                except ValueError as exc:
+                    code = str(exc)
+                    self._draft_error(DRAFT_ERRORS.get(code, 400), code)
+                    return
+                except (OSError, RuntimeError):
                     context = None
                 if (not isinstance(context, Mapping) or context.get("ok") is not True
                         or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", str(context.get("baseCommit") or ""))):
@@ -4124,6 +4199,8 @@ def make_handler(
                     models=models_snap,
                     allow_zcode=allow_zcode,
                 )
+                if context and project_id != project_store.DEFAULT_PROJECT_ID:
+                    bp["projectWorkspace"] = context["projectWorkspace"]
                 saved_models = self._load_saved_role_models()
                 if production_blueprints:
                     with db_lock, closing(self._open_db()) as conn:
@@ -6136,6 +6213,17 @@ def make_handler(
                                 state="submitting",
                             )
                             if production_blueprints:
+                                if draft.get("projectId", project_store.DEFAULT_PROJECT_ID) != project_store.DEFAULT_PROJECT_ID:
+                                    row = conn.execute(
+                                        "SELECT blueprint_json FROM workbench_blueprints WHERE project_id=? AND blueprint_id=? AND revision=?",
+                                        (draft["projectId"], draft.get("blueprintId"), draft.get("revision")),
+                                    ).fetchone()
+                                    stored = json.loads(row[0]) if row else {}
+                                    workspace = stored.get("projectWorkspace")
+                                    if (not workspace or stored.get("blueprintDigest") != draft.get("blueprintDigest")
+                                            or draft.get("projectWorkspace", workspace) != workspace):
+                                        return {"ok": False, "code": "project_workspace_mismatch"}
+                                    draft["projectWorkspace"] = workspace
                                 frozen = conn.execute(
                                     "SELECT modes_json FROM workbench_draft_modes WHERE request_id=?", (req_id.lower(),)
                                 ).fetchone()
@@ -6335,6 +6423,9 @@ def make_handler(
             if path == CLI_TASKS_PATH and shared and draft_call is not None:
                 self._cli_tasks_get(query)
                 return
+            if path == CLI_EXPORT_PATH and shared and draft_call is not None:
+                self._cli_export_get(query)
+                return
             if shared and not self._local_host():
                 if (path in (DRAFT_PENDING_PATH, MODELS_PATH, QUOTA_POOLS_PATH)
                         or TASK_CONCLUSIONS_RE.fullmatch(path)):
@@ -6514,10 +6605,11 @@ def _shared_channel(config_dir: Path):
         raise ValueError("缺少受保护的协调器连接描述")
 
     def call(op, **values):
+        timeout = 120 if op == "export_project_bundle" else min(SHARED_PIPE_TIMEOUT_SECONDS, descriptor["pipe_io_timeout_sec"])
         return call_admin_pipe(
             descriptor["coordinator_pipe"], {"op": op, **values},
             expected_server_sid=descriptor["service_sid"], expected_server_mode=descriptor["service_sid_mode"],
-            require_server_identity=True, timeout_sec=min(SHARED_PIPE_TIMEOUT_SECONDS, descriptor["pipe_io_timeout_sec"]),
+            require_server_identity=True, timeout_sec=timeout,
         )
 
     return descriptor, call

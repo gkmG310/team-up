@@ -3018,6 +3018,9 @@ def compute_blueprint_digest(blueprint: Mapping[str, Any]) -> str:
         },
         "maxReviewRounds": int(blueprint.get("maxReviewRounds") or 2),
     }
+    for key in ("projectWorkspace", "goal"):
+        if key in blueprint:
+            payload[key] = blueprint[key]
     if blueprint.get("effortOverrides"):
         payload["effortOverrides"] = blueprint["effortOverrides"]
     if blueprint.get("executionModes"):
@@ -3042,7 +3045,11 @@ def build_blueprint(
     """Build a read-only Team up 2.0 lead blueprint with canonical blueprintDigest."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be a non-empty string")
-    clean_prompt = sanitize_transcript_text(prompt, max_chars=MAX_DISCUSS_TURN_CHARS)
+    from .dispatch_spec import MAX_DISPATCH_TEXT
+
+    if len(prompt) > MAX_DISPATCH_TEXT:
+        raise ValueError("prompt_too_long_max_8000")
+    clean_prompt = sanitize_transcript_text(prompt, max_chars=MAX_DISPATCH_TEXT)
     if not clean_prompt:
         raise ValueError("prompt must be a non-empty string")
 

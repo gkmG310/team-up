@@ -1,4 +1,5 @@
 from contextlib import closing
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
@@ -10,7 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts import teamup_cli
 from trisession import cli_session, policy_bridge, worktree_acl
@@ -25,17 +26,20 @@ class TeamUpCliTests(unittest.TestCase):
         self.token = "a" * 64
         self.requests = []
         self.start = {}
+        self.export_reply = {"ok": False, "code": "project_export_not_ready"}
 
         def call(operation, **args):
             self.requests.append((operation, args))
             if operation == "blueprint_context":
-                return {"ok": True, "baseCommit": "1" * 40}
+                return {"ok": True, "baseCommit": "1" * 40, "projectWorkspace": args.get("projectWorkspace")}
             if operation == "propose_task":
                 request = args["request_id"]
                 self.start[request] = {"ok": True, "requestId": request, "state": "pending"}
                 return self.start[request]
             if operation == "task_draft_status":
                 return self.start.get(args["request_id"], {"ok": False, "code": "task_draft_not_found"})
+            if operation == "export_project_bundle":
+                return self.export_reply
             if operation == "approval_history_summary":
                 return {"ok": True, "items": [], "total": 0}
             return {"ok": True}
@@ -76,6 +80,7 @@ class TeamUpCliTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/projects", headers={})[0], 403)
         self.assertEqual(self.request("GET", "/api/projects", headers={"X-TeamUp-CLI-Token": "b" * 64})[0], 403)
         self.assertEqual(self.request("GET", "/api/cli/tasks", headers=self.browser)[0], 403)
+        self.assertEqual(self.request("GET", "/api/cli/export?task=TASK-AABBCCDD", headers=self.browser)[0], 403)
         self.assertEqual(self.request("POST", "/api/drafts/approve", {})[0], 403)
         self.assertEqual(self.request("POST", "/api/drafts/approve", {}, headers=self.browser)[0], 404)
         self.assertEqual(self.request("POST", "/api/ops/cli-repin", {})[0], 403)
@@ -136,6 +141,121 @@ class TeamUpCliTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/tasks/TASK-AABB1234/messages",
                                       {"body": "fake", "kind": "worker_handback"})[0], 403)
         self.assertNotIn("propose_task", [op for op, _ in self.requests])
+
+    def test_external_project_custom_spec_preview_is_exact_and_lossless(self):
+        project = self.project()
+        data = self.spec(project)
+        data.update(dryRun=True)
+        spec = data["spec"]
+        long_path = "backend/" + "x" * 120
+        spec.update(goal="甲" * 8000, scope="乙" * 8000)
+        spec["participants"].extend([
+            {"role": "opencode", "paths": [long_path + "/**"], "summary": "后端"},
+            {"role": "kimicode", "paths": ["frontend-v060/"], "summary": "前端"},
+        ])
+        status, result = self.request("POST", "/api/cli/dispatch", data)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(self.requests, [("blueprint_context", {"projectId": project, "projectWorkspace": "C:/TeamUpCliExample"})])
+        wire = result["blueprint"]
+        self.assertEqual((wire["goal"], wire["scope"]), (spec["goal"], spec["scope"]))
+        self.assertEqual(wire["exclusivePaths"], {"dsh": ["docs/mark.txt"], "opencode": [long_path],
+                                                  "kimicode": ["frontend-v060"]})
+        self.assertEqual(set(wire["plan"]), {"dsh", "codex", "opencode", "kimicode"})
+        self.assertEqual(wire["projectWorkspace"], "C:/TeamUpCliExample")
+        self.assertEqual(wire["baseCommit"], "1" * 40)
+        status, saved = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": False})
+        self.assertEqual(status, 202, saved)
+        status, thread = self.request("GET", f"/api/tasks/{saved['requestId']}/messages?project_id={project}")
+        self.assertEqual(status, 200)
+        full_text = "".join(entry["body"] for entry in thread["messages"])
+        for text in (spec["goal"], spec["scope"], long_path):
+            self.assertIn(text, full_text)
+        req = lambda: self.request("POST", "/api/cli/dispatch", data)
+        for key in ("scope", "goal"):
+            saved = spec[key]
+            spec[key] += "!"
+            self.assertEqual(req()[1]["code"], key + "_too_long_max_8000")
+            spec[key] = saved
+        for path, code in ((long_path + "y/", "exclusive_path_too_long_max_128"),
+                           ("docs/**", "cli_write_paths_overlap"), ("a/*/b", "invalid_exclusive_path"),
+                           ("../src", "invalid_exclusive_path"), ("D:/absolute", "invalid_exclusive_path"),
+                           ("x\\y", "invalid_exclusive_path"), (".GIT/config", "invalid_exclusive_path"),
+                           ("src/con.x", "invalid_exclusive_path")):
+            spec["participants"][2]["paths"] = [path]
+            self.assertEqual(req()[1]["code"], code)
+        del spec["participants"]
+        self.assertEqual(req()[1]["code"], "spec_missing_participants")
+        data.pop("spec")
+        data["prompt"] = "a" * 8001
+        self.assertEqual(req()[1]["code"], "prompt_too_long_max_8000")
+
+    def test_external_project_requires_authorized_writer_before_preview_or_submit(self):
+        data = self.spec(self.project())
+        roles = data["spec"]["participants"]
+        roles[1]["paths"] = []
+        for plan in (roles[:1], roles):
+            data["spec"]["participants"] = plan
+            for dry in (True, False):
+                status, result = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": dry})
+                self.assertEqual((status, result["code"]), (400, "external_write_paths_required"))
+        self.assertNotIn("propose_task", [op for op, _ in self.requests])
+        roles[0]["paths"] = ["src/main.py"]
+        data["spec"]["participants"] = roles[:1]
+        status, result = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": True})
+        self.assertEqual((status, result["blueprint"]["exclusivePaths"]), (200, {"codex": ["src/main.py"]}))
+
+    def test_export_route_has_no_output_path_or_browser_authority(self):
+        path = "/api/cli/export?task=TASK-AABBCCDD&role=dsh"
+        self.assertEqual(self.request("GET", path, headers=self.browser)[0], 403)
+        self.assertEqual(self.request("GET", path + "&out=elsewhere")[0], 400)
+        self.assertEqual(self.requests, [])
+        status, blocked = self.request("GET", path)
+        self.assertEqual((status, blocked["code"]), (409, "project_export_not_ready"))
+        self.assertEqual(self.requests[-1], ("export_project_bundle", {"task_id": "TASK-AABBCCDD", "role": "dsh"}))
+        self.export_reply = {"ok": True, "bundleBase64": "aGVsbG8=", "sha256": "f" * 64, "refs": {},
+                             "private": "do not return"}
+        status, body = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(body), {"ok", "bundleBase64", "sha256", "refs"})
+
+    def test_export_has_time_for_protected_worktree_verification(self):
+        wb = teamup_cli.Workbench.__new__(teamup_cli.Workbench)
+        wb.port, wb.token = self.server.server_port, self.token
+        real_connection = teamup_cli.http.client.HTTPConnection
+        with patch.object(teamup_cli.http.client, "HTTPConnection", wraps=real_connection) as connection:
+            with self.assertRaises(teamup_cli.CliError) as err:
+                wb.call("/api/cli/export", query={"task": "TASK-AABBCCDD"})
+            self.assertEqual(err.exception.code, "project_export_not_ready")
+            self.assertEqual(connection.call_args.kwargs["timeout"], 135)
+            wb.call("/api/projects")
+            self.assertEqual(connection.call_args.kwargs["timeout"], 35)
+
+    def test_export_help_and_exclusive_output(self):
+        for command, expected in (("dispatch", ["participants", "modelOverrides", "8000", "/**"]),
+                                  ("export", ["git fetch", "--out", "--role"])):
+            with self.assertRaises(teamup_cli.HelpRequested) as h:
+                teamup_cli.parser().parse_args([command, "--help"])
+            for text in expected:
+                self.assertIn(text, str(h.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "accepted.bundle"
+            args = teamup_cli.parser().parse_args(["export", "--task", "TASK-12345678", "--out", str(target)])
+            payload = b"# v2 git bundle\n" + b"example\n"
+            wb = Mock()
+            wb.call.return_value = {"ok": True, "bundleBase64": base64.b64encode(payload).decode(),
+                                    "sha256": "0" * 64, "refs": {}}
+            with self.assertRaises(teamup_cli.CliError) as failure:
+                teamup_cli.run(args, wb)
+            self.assertEqual(failure.exception.code, "invalid_export_bundle")
+            self.assertFalse(target.exists())
+            wb.call.return_value["sha256"] = hashlib.sha256(payload).hexdigest().upper()
+            self.assertTrue(teamup_cli.run(args, wb)["ok"])
+            wb.call.assert_called_with("/api/cli/export", query={"task": "TASK-12345678"})
+            with self.assertRaises(teamup_cli.CliError) as failure:
+                teamup_cli.run(args, wb)
+            self.assertEqual(failure.exception.code, "export_output_exists")
+            self.assertEqual(list(Path(tmp).iterdir()), [target])
+            self.assertEqual(target.read_bytes(), payload)
 
     def test_no_credentials_or_body_are_sent_to_a_different_listener(self):
         received = []

@@ -176,6 +176,10 @@ class Wave21VerifierIdentityTests(unittest.TestCase):
                 self.revoked.append((str(path), sid, expected_root))
 
         fake_acl = NoopAcl()
+        actual_attempt = service.attempt
+        service.attempt = lambda task_id, role, no: (
+            attempt if (task_id, role, int(no)) == (tid, "dsh", 1) else actual_attempt(task_id, role, no)
+        )
         service._worktree_policy = lambda *a, **kw: ({}, fake_acl)
         service._manual_worktree_acl = lambda att: (
             Path(att["target_workspace"]),

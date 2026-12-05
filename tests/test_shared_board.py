@@ -249,6 +249,11 @@ class SharedBoardTests(unittest.TestCase):
             self.assertEqual(pipe.call_args.args[1], {"op": "board_snapshot", "deployment_id": "shared-test"})
             self.assertEqual(pipe.call_args.kwargs["expected_server_sid"], descriptor["service_sid"])
             self.assertIs(pipe.call_args.kwargs["require_server_identity"], True)
+            self.assertEqual(pipe.call_args.kwargs["timeout_sec"], 5)
+            _, call = window._shared_channel(Path("fixture"))
+            call("export_project_bundle", task_id="TASK-AABBCCDD")
+            self.assertEqual(pipe.call_args.kwargs["timeout_sec"], 120)
+            self.assertIs(pipe.call_args.kwargs["require_server_identity"], True)
             pipe.return_value = {**response, "deploymentId": "wrong"}
             with self.assertRaises(ValueError):
                 read()

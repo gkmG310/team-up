@@ -40,6 +40,10 @@ class SixProductionFlowTests(unittest.TestCase):
     def test_dsh_exclusive_file_with_codex_summary_to_independent_acceptance(self):
         self.run_flow(("dsh",), headless=True, codex_pin=True, exclusive_paths={"dsh": ["artifact.txt"]})
 
+    def test_business_repo_pinned_handback_signature_and_git_fetch(self):
+        self.run_flow(("dsh",), headless=True, codex_pin=True, exclusive_paths={"dsh": ["artifact.txt"]},
+                      external_project=True)
+
     @unittest.skipUnless(sys.platform == "win32", "requires Windows file-handle checks")
     def test_accepted_dsh_and_codex_close_writes_then_promote_same_approved_request(self):
         self.run_flow(("dsh",), headless=True, codex_pin=True, exclusive_paths={"dsh": ["artifact.txt"]},
@@ -100,7 +104,8 @@ class SixProductionFlowTests(unittest.TestCase):
                                            fixture.medium, approval_setup=True)
         self.assertEqual(denied.exception.code, "approval_endpoint_disabled")
 
-    def run_flow(self, executors, *, headless=False, live=None, codex_pin=False, exclusive_paths=None, lead="codex", closeout=False):
+    def run_flow(self, executors, *, headless=False, live=None, codex_pin=False, exclusive_paths=None,
+                 lead="codex", closeout=False, external_project=False):
         fixture = start_fixture.SharedTaskStartTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -166,6 +171,17 @@ class SixProductionFlowTests(unittest.TestCase):
             attempts_dir.mkdir()
             policy = dict(staging_repo=str(staging), worktree_parent=str(attempts_dir), main_repo=str(main))
             dep["attempt_worktree"] = {**policy, "pilot_base": base}
+            if external_project:
+                business = parent / "business"
+                git("init", business)
+                (business / "business.md").write_text("distinct source", encoding="utf-8")
+                git("-C", business, "add", ".")
+                git("-C", business, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                    "commit", "-m", "Independent business history")
+                repo_path, base = fixture.bind_project("proj-business", business)
+                self.assertNotEqual(base, dep["attempt_worktree"]["pilot_base"])
+                (repo_parent / "projects").mkdir()
+                dep.update(config_path=str(config / "deployment.json"), dsh_medium_client_sid=fixture.sid)
             dep.update(allowed_mcp_client_sids=[fixture.sid], protected_config_root_raw=str(config))
             svc.adapters.config_dir = config
             # SCM constructs Service without an injected token. The isolated fixture
@@ -310,7 +326,7 @@ class SixProductionFlowTests(unittest.TestCase):
                            (lead, lead, lead + "-desktop", "fixture-" + lead, str(lead_workspace), utcnow()))
             workflow = {"strategyId": "dual", "complexityTier": "L1", "maxReviewRounds": 2,
                         "gates": {f"gate{i}": True for i in range(1, 5)}}
-            fixture.draft.update(leadRole=lead, projectId="fixture-project", blueprintId="bp-fixture",
+            fixture.draft.update(leadRole=lead, projectId="proj-default", blueprintId="bp-fixture",
                                  revision=1, expectedRevision=1, workflow=workflow, baseCommit=base)
             fixture.draft["blueprintDigest"] = compute_blueprint_digest({**fixture.draft, **workflow})
             switch = {"op": "approval_switch_controller", "expected_role": "codex",
@@ -328,7 +344,7 @@ class SixProductionFlowTests(unittest.TestCase):
         if zcode_worker:
             from trisession.lead_router import build_blueprint
 
-            args = {"lead_role": lead, "strategy_id": "dual", "project_id": "fixture-project",
+            args = {"lead_role": lead, "strategy_id": "dual", "project_id": "proj-default",
                     "blueprint_id": "bp-zcode", "base_commit": base}
             prompt = "Use Z-Code to write the isolated worker artifact"
             self.assertNotIn("zcode", build_blueprint(prompt, **args)["plan"])
@@ -360,7 +376,23 @@ class SixProductionFlowTests(unittest.TestCase):
             self.assertEqual(start_card["zcodePinDigest"], digest(zcode_pin))
             with patch.object(svc, "_headless_zcode_pin", {**zcode_pin, "entrySha256": "0" * 64}):
                 self.assertFalse(fixture.decide(start_card)["ok"])
-        decision = fixture.decide(start_card)
+        if external_project:
+            from trisession.project_repository import ProjectRepositoryError
+            with patch("trisession.admin_auth.verify_protected_path", return_value=True), \
+                    patch("trisession.worktree_acl.WindowsWorktreeAcl"):
+                with patch("trisession.project_repository.import_project_repository",
+                           side_effect=ProjectRepositoryError("project_repo_unreadable")):
+                    self.assertEqual(fixture.decide(start_card).get("code"), "project_repo_unreadable")
+                self.assertFalse(svc.store.rows("tasks"))
+                self.assertFalse(svc.store.rows("attempts"))
+                decision = fixture.decide(start_card)
+            # Once approved, execution and export are independent of later source changes.
+            git("-C", business, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                "commit", "--allow-empty", "-m", "Work continues outside Team Up")
+            advanced = git("-C", business, "rev-parse", "HEAD")
+            self.assertNotEqual(advanced, base)
+        else:
+            decision = fixture.decide(start_card)
         self.assertEqual(decision.get("state"), "committed", decision)
         self.assertEqual(fixture.decide(start_card), decision)
         task = decision["taskId"]
@@ -487,7 +519,9 @@ class SixProductionFlowTests(unittest.TestCase):
                 mocks.enter_context(patch("trisession.admin_auth.verify_protected_path", return_value=True))
                 if not broker_worktrees:
                     mocks.enter_context(patch("trisession.admin_auth._verify_p256_signature", return_value=True))
-                if broker_worktrees:
+                if external_project:
+                    mocks.enter_context(patch("trisession.worktree_acl.WindowsWorktreeAcl", return_value=acl))
+                elif broker_worktrees:
                     mocks.enter_context(patch.object(svc, "_worktree_policy", return_value=(policy, acl)))
                 elif live is not None:
                     mocks.enter_context(patch.object(svc, "_worktree_policy", return_value=(live.policy, live.acl)))
@@ -702,6 +736,49 @@ class SixProductionFlowTests(unittest.TestCase):
                 applied = svc.handle_coordinator_pipe_request(request, signer)
                 self.assertTrue(applied.get("applied"), applied)
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, signer)["ok"])
+                if external_project:
+                    from trisession.snapshot import _public_ref
+                    from trisession.shared_diff import read_sealed_diff
+
+                    self.assertEqual(start_card["projectWorkspace"], repo_path)
+                    self.assertEqual(start_card["baseCommit"], base)
+                    task_ref = _public_ref("TASK", task)
+                    with svc.store.connect() as db:
+                        diff = read_sealed_diff(svc, db, task_ref, "dsh")
+                        self.assertTrue(diff["ok"], diff)
+                    query = {"op": "export_project_bundle", "task_id": task_ref, "role": "dsh"}
+                    for invalid in ({"role": "opencode"}, {"task_id": "TASK-00000000"}, {"out": str(business)}):
+                        self.assertFalse(svc.handle_coordinator_pipe_request({**query, **invalid}, fixture.medium)["ok"])
+                    self.assertFalse(svc.handle_coordinator_pipe_request(query, fixture.high)["ok"])
+                    # A subsequent physical rebind changes current generations,
+                    # not the accepted project's signed historical routing.
+                    with svc.store.connect() as db:
+                        db.execute("UPDATE control_state SET generation=generation+1 WHERE id=1")
+                    with svc.store.connect() as db, self.assertRaisesRegex(ValueError, "routing changed"):
+                        svc._acceptance_evidence_digest(db, task)
+                    result = svc.handle_coordinator_pipe_request(query, fixture.medium)
+                    self.assertTrue(result.get("ok"), result)
+                    data = base64.b64decode(result["bundleBase64"], validate=True)
+                    self.assertEqual(hashlib.sha256(data).hexdigest(), result["sha256"])
+                    file = parent / "accepted.bundle"
+                    file.write_bytes(data)
+                    self.assertEqual(git("-C", business, "status", "--porcelain"), "")
+                    self.assertFalse((business / ".git/worktrees").exists())
+                    git("-C", business, "bundle", "verify", file)
+                    ref, = result["refs"]
+                    git("-C", business, "fetch", file, ref)
+                    self.assertEqual(git("-C", business, "rev-parse", "FETCH_HEAD"), result["refs"][ref])
+                    self.assertEqual(git("-C", business, "show", "FETCH_HEAD:artifact.txt"), "isolated worker edit")
+                    self.assertEqual(git("-C", business, "rev-parse", "HEAD"), advanced)
+                    with svc.store.connect() as db:
+                        nonce, raw = db.execute("SELECT nonce,proof_json FROM consumed_grants WHERE action='accept_task'").fetchone()
+                        proof = json.loads(raw)
+                        proof["grant"]["signature"] = "0" * 128
+                        db.execute("UPDATE consumed_grants SET proof_json=? WHERE nonce=?", (canonical(proof), nonce))
+                    self.assertFalse(svc.handle_coordinator_pipe_request(query, fixture.medium)["ok"])
+                    with svc.store.connect() as db:
+                        db.execute("UPDATE consumed_grants SET proof_json=? WHERE nonce=?", (raw, nonce))
+                        db.execute("UPDATE control_state SET generation=generation-1 WHERE id=1")
                 if closeout:
                     self._verify_terminal_closeout(svc, dep, task, queued_id, summary, acl)
         self.assertEqual(svc.task(task)["acceptance_state"], "accepted")

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -20,10 +22,10 @@ class ApprovalHistorySecurityTests(TeamUp20WorkbenchApiTests):
         # Drafts in two projects (proj-a with secret token in scope, proj-b)
         fixture.draft.update(
             request_id="start-" + "a" * 32,
-            projectId="proj-a",
             title="Proj A Task",
             scope="Call with Bearer sk-secret-token-value-12345678",
         )
+        repo_a, _ = fixture.bind_project("proj-a")
         self.assertTrue(fixture.propose()["ok"])
         with patch("trisession.admin_auth.active_console_session_id", return_value=5):
             c_a = fixture.card(fixture.draft["request_id"])
@@ -31,10 +33,12 @@ class ApprovalHistorySecurityTests(TeamUp20WorkbenchApiTests):
 
         fixture.draft.update(
             request_id="start-" + "b" * 32,
-            projectId="proj-b",
             title="Proj B Task",
             scope="Secret proj B scope",
         )
+        repo_b = Path(repo_a).with_name("business-b")
+        subprocess.run(["git", "clone", "--no-local", repo_a, str(repo_b)], check=True, capture_output=True)
+        fixture.bind_project("proj-b", repo_b)
         self.assertTrue(fixture.propose()["ok"])
         with patch("trisession.admin_auth.active_console_session_id", return_value=5):
             c_b = fixture.card(fixture.draft["request_id"])

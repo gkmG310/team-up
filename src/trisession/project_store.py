@@ -637,10 +637,14 @@ def reserve_cli_dispatch(conn, *, request_id, project_id, title, original, froze
         for label in ("exclusivePaths", "modelOverrides", "effortOverrides", "executionModes"):
             if blueprint.get(label):
                 summary += "\n" + label + " " + json.dumps(blueprint[label], ensure_ascii=False)
-        append_message(conn, project_id, request_id, "user", "user_followup",
-                       body=summary[:MAX_BODY], meta={"source": "cli_agent", "deliveredToHosts": False,
-                       "cliPlan": {"plan": blueprint["plan"], "leadRole": blueprint["leadRole"],
-                                   "executionModes": blueprint["executionModes"]}})
+        if blueprint.get("goal"):
+            summary = "范围：" + blueprint["scope"] + "\n\n" + summary
+        for offset in range(0, len(summary), MAX_BODY):
+            append_message(conn, project_id, request_id, "user", "user_followup",
+                           body=summary[offset:offset + MAX_BODY],
+                           meta={"source": "cli_agent", "deliveredToHosts": False,
+                                 "cliPlan": {"plan": blueprint["plan"], "leadRole": blueprint["leadRole"],
+                                             "executionModes": blueprint["executionModes"]}})
         append_message(conn, project_id, request_id, "user", "user_followup",
                        body=f"CLI 起跑请求 {request_id}",
                        meta={"source": "cli_agent", "requestId": request_id, "deliveredToHosts": False})

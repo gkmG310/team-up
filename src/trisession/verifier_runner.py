@@ -451,9 +451,14 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
         material = json.loads(lease["material_json"])
 
         # Always revoke verifier ACL before inspecting final sealed tree integrity.
-        _, acl = service._worktree_policy({}, saved=True)
+        attempt = service.attempt(lease["task_id"], lease["role"], int(lease["attempt_no"]))
+        if not attempt:
+            return {"ok": False, "code": "verify_worktree_identity_mismatch"}
         acl_err = ""
         try:
+            pinned_root, acl, pinned_identity = service._manual_worktree_acl(attempt)
+            if pinned_root != wt_root or pinned_identity != expected_root:
+                return {"ok": False, "code": "verify_worktree_identity_mismatch"}
             acl.revoke_sid(wt_root, verifier_sid, expected_root=expected_root)
             acl.verify(wt_root, writable=False, expected_root=expected_root, require_no_write_handles=True)
         except Exception:

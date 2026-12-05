@@ -1,6 +1,7 @@
 """JSON client for the Team Up desktop user's loopback workbench."""
 
 import argparse
+import base64
 import hashlib
 import hmac
 import http.client
@@ -11,6 +12,7 @@ import re
 import secrets
 import stat
 import sys
+import tempfile
 from urllib.parse import quote, urlencode
 import uuid
 
@@ -34,6 +36,37 @@ class Parser(argparse.ArgumentParser):
         raise HelpRequested(self.format_help())
 
 
+def dispatch_help():
+    roles = ["codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode"]
+    overrides = {"type": "object", "propertyNames": {"enum": roles}, "additionalProperties": {"type": "string"}}
+    schema = {
+        "type": "object", "required": ["title", "goal", "scope", "participants"], "additionalProperties": False,
+        "properties": {
+            "title": {"type": "string", "minLength": 1, "maxLength": 160},
+            "goal": {"type": "string", "minLength": 1, "maxLength": 8000},
+            "scope": {"type": "string", "minLength": 1, "maxLength": 8000},
+            "participants": {"type": "array", "minItems": 1, "maxItems": 7, "items": {
+                "type": "object", "additionalProperties": False, "required": ["role", "paths", "summary"],
+                "properties": {"role": {"enum": roles},
+                               "paths": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 131}},
+                               "summary": {"type": "string", "minLength": 1, "maxLength": 1200}}}},
+            "modelOverrides": overrides, "effortOverrides": overrides,
+            "executionModes": {**overrides, "additionalProperties": {"enum": ["cli", "desktop"]}},
+        },
+    }
+    example = {"title": "W1", "goal": "实现后端契约", "scope": "仅写负责目录",
+               "participants": [{"role": "codex", "paths": [], "summary": "只读汇总"},
+                                {"role": "dsh", "paths": ["backend/contracts/**"], "summary": "实现契约"}]}
+    return (
+        "--prompt / --prompt-file、goal、scope 各最多 8000 字符。--spec-file 为 UTF-8 JSON。\n"
+        "participants 声明全部参与端（含 --lead），每端仅出现一次。paths 可写单文件或目录前缀，"
+        "末尾 /、/** 均规范化为目录前缀，规范化后每条最多 128 字符，写域不得重叠。\n"
+        "modelOverrides、effortOverrides、executionModes 为可选角色映射，仅可设置相应参与端支持的值。\n"
+        "JSON Schema\n" + json.dumps(schema, ensure_ascii=False, indent=2)
+        + "\n最小双端示例\n" + json.dumps(example, ensure_ascii=False, indent=2)
+    )
+
+
 def parser():
     root = Parser(prog="teamup")
     cmd = root.add_subparsers(dest="command", required=True)
@@ -50,7 +83,7 @@ def parser():
     edit.add_argument("--model")
     edit.add_argument("--effort")
     edit.add_argument("--mode", choices=["cli", "desktop"])
-    dispatch = cmd.add_parser("dispatch")
+    dispatch = cmd.add_parser("dispatch", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=dispatch_help())
     dispatch.add_argument("--project", required=True)
     dispatch.add_argument("--lead", choices=["codex", "antigravity"], default="codex")
     dispatch.add_argument("--approval-mode", choices=["auto", "strict", "default", "turbo"])
@@ -76,16 +109,22 @@ def parser():
     diff.add_argument("--task", required=True)
     diff.add_argument("--role", required=True)
     diff.add_argument("--text", action="store_true")
+    export = cmd.add_parser("export", description="将已验收任务的固定提交导出为增量 Git bundle（压缩后最大 2 MiB）。目标文件须尚不存在。",
+                            epilog="总量超限可用 --role 分端导出。单端超限返回 project_export_too_large。"
+                                   "在已有审批基线的业务仓库运行 git bundle verify <bundle>，再按返回的 refs 执行 git fetch <bundle> <ref>。")
+    export.add_argument("--task", required=True, help="看板 TASK-短号或原生任务 ID")
+    export.add_argument("--role", help="仅导出指定端，省略则导出全部已验收写入端")
+    export.add_argument("--out", required=True, help="本机 Git bundle 输出路径")
     cmd.add_parser("quota").add_subparsers(dest="action", required=True).add_parser("refresh")
     return root
 
 
-def read_file(path, limit):
+def read_file(path, limit, *, size_error="input_too_large"):
     try:
         with Path(path).open("rb") as file:
             raw = file.read(limit + 1)
         if len(raw) > limit:
-            raise CliError("input_too_large")
+            raise CliError(size_error)
         return raw.decode("utf-8-sig")
     except (OSError, UnicodeError):
         raise CliError("input_file_unreadable") from None
@@ -129,7 +168,9 @@ class Workbench:
     def call(self, path, *, data=None, query=None):
         method = "GET" if data is None else "POST"
         uri = path + ("?" + urlencode(query) if query else "")
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=35)
+        # A protected export can spend up to 120 seconds verifying sealed worktrees.
+        timeout = 135 if path == "/api/cli/export" and method == "GET" else 35
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         sent = False
         try:
             body = None if data is None else json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -165,7 +206,14 @@ class Workbench:
                 code = parsed.get("code")
                 if not isinstance(code, str) or not re.fullmatch("[a-z0-9_]{1,80}", code) or self.token in code:
                     code = "workbench_rejected"
-                raise CliError(code)
+                hints = {
+                    "spec_unknown_top_level_field": "spec 顶层仅支持 title、goal、scope、participants、modelOverrides、effortOverrides、executionModes；详见 dispatch --help。",
+                    "invalid_cli_participants": "participants 必须包含主控，各角色唯一，每条有 role、paths、summary。",
+                    "invalid_exclusive_path": "participants[].paths 仅支持安全相对路径、目录前缀及末尾 / 或 /**。",
+                    "external_write_paths_required": "外部项目至少有一名写入端的 participants[].paths 需要包含文件或目录。",
+                    "cli_write_paths_overlap": "participants[].paths 中存在重复或包含关系。",
+                }
+                raise CliError(code, hints.get(code))
             return parsed
         except (OSError, UnicodeError, http.client.HTTPException):
             code = "write_result_unknown" if method == "POST" and sent else "workbench_unavailable"
@@ -246,9 +294,12 @@ def run(args, wb):
         if args.approval_mode:
             data["approvalMode"] = args.approval_mode
         if args.spec_file:
-            data["spec"] = json_object(read_file(args.spec_file, 32000))
+            data["spec"] = json_object(read_file(args.spec_file, 128 * 1024, size_error="spec_file_too_large_max_128_kib"))
         else:
-            data["prompt"] = args.prompt if args.prompt is not None else read_file(args.prompt_file, 24000)
+            data["prompt"] = args.prompt if args.prompt is not None else read_file(
+                args.prompt_file, 4 * 8000 + 3, size_error="prompt_too_long_max_8000")
+            if len(data["prompt"].strip()) > 8000:
+                raise CliError("prompt_too_long_max_8000")
         try:
             return {**wb.call("/api/cli/dispatch", data=data), "idempotencyKey": key}
         except CliError as exc:
@@ -287,6 +338,41 @@ def run(args, wb):
         if args.action == "rename":
             data["title"] = args.title
         return wb.call(path + "/manage", data=data)
+    if args.command == "export":
+        path = Path(args.out)
+        if os.name == "nt" and (path.is_reserved() or any(":" in part for part in path.parts if part != path.anchor)):
+            raise CliError("invalid_export_path")
+        query = {"task": args.task}
+        if args.role:
+            query["role"] = args.role
+        result = wb.call("/api/cli/export", query=query)
+        try:
+            bundle = base64.b64decode(result["bundleBase64"], validate=True)
+            sha = hashlib.sha256(bundle).hexdigest()
+            if (not bundle.startswith((b"# v2 git bundle\n", b"# v3 git bundle\n"))
+                    or not isinstance(result["sha256"], str) or sha != result["sha256"].lower()):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise CliError("invalid_export_bundle") from None
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(bundle)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if os.name == "nt":
+                os.rename(temporary, path)
+            else:
+                os.link(temporary, path)
+        except FileExistsError:
+            raise CliError("export_output_exists") from None
+        except OSError:
+            raise CliError("export_output_unwritable") from None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return {"ok": True, "out": str(path), "sha256": sha, "bytes": len(bundle), "refs": result.get("refs", {})}
     if args.command == "diff":
         result = wb.call("/api/diff", query={"task_ref": args.task, "role": args.role, "mode": "readable"})
         return {"ok": True, "text": "\n".join(file.get("unified", file.get("diff", ""))
