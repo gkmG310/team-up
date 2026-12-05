@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from trisession.attempt_worktree import _git_binary, create_worktree, pin_worktree
 from trisession.verify_hooks import (
@@ -676,6 +676,21 @@ checks:
         self.assertTrue(res["blockedHandback"])
         self.assertTrue(res["checks"][0]["timedOut"])
         self.assertFalse(res["checks"][0]["ok"])
+
+    @unittest.skipUnless(os.name == "nt", "requires the Windows Job Object runner")
+    def test_unverified_job_drain_stops_even_optional_checks(self):
+        from trisession.headless_job import JobDrainUnverified
+        from trisession.verify_hooks import run_lease_verify_hooks
+
+        material = {"configSha256": "c" * 64, "minRequired": 1, "checks": [
+            {"name": "optional", "required": False, "timeoutSec": 5, "command": [sys.executable, "-c", "pass"]},
+            {"name": "after", "required": True, "timeoutSec": 5, "command": [sys.executable, "-c", "pass"]},
+        ]}
+        runner = Mock(side_effect=JobDrainUnverified("fixture cannot verify process exit"))
+        with self.assertRaises(JobDrainUnverified):
+            run_lease_verify_hooks(self.worktree, material, allowed_executables=[Path(sys.executable).name],
+                                   windows_runner=runner)
+        runner.assert_called_once()
 
     def test_output_capture_is_bounded(self):
         (self.worktree / "teamup-verify.json").write_text(

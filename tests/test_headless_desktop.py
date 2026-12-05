@@ -79,6 +79,15 @@ class HeadlessDesktopTests(unittest.TestCase):
                 self.assertEqual(receipt["outcome"], "completed", receipt)
                 self.assertEqual(receipt["cliIdentity"], approved)
                 self.assertEqual(events, ["open", "version", "child", "verify", "close"])
+                from trisession.headless_job import JobDrainUnverified
+                from trisession.task_stop_closeout import managed_runner_finished
+
+                with patch.object(desktop.verify_hooks, "run_lease_verify_hooks", side_effect=JobDrainUnverified()):
+                    undrained = desktop.run_job("codex", {}, root, {**run, "cliIdentity": approved},
+                                               threading.Event(), allow_opt_in=True)
+                self.assertTrue(coordinator._result_valid(undrained), undrained)
+                self.assertEqual((undrained["outcome"], undrained["reasonCode"]), ("launch_failed", "spawn_error"))
+                self.assertFalse(managed_runner_finished({"state": "failed", "result": undrained}))
                 held["dependencies"]["asarSha256"] = {"sha256": "3" * 64}
                 events.clear()
                 receipt = desktop.run_job("codex", {}, root, {**run, "cliIdentity": approved},

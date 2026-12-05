@@ -933,7 +933,7 @@ def _run_bounded_check(
             resolved_cmd[0] = which
 
     if not spawn_error and os.name == "nt":
-        from .headless_job import run_headless_process
+        from .headless_job import JobDrainUnverified, run_headless_process
 
         exe_path = Path(resolved_cmd[0])
         if not exe_path.is_absolute():
@@ -959,6 +959,8 @@ def _run_bounded_check(
                     exit_code = int(job_res.exit_code)
                 elif job_res.status == "exited":
                     exit_code = int(job_res.exit_code)
+            except JobDrainUnverified:
+                raise
             except (OSError, ValueError) as exc:
                 spawn_error = f"{type(exc).__name__}: {exc}"
     elif not spawn_error:

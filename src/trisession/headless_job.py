@@ -13,6 +13,10 @@ import tempfile
 import time
 
 
+class JobDrainUnverified(OSError):
+    """The process tree could still hold handles to its work directory."""
+
+
 class _StartupInfo(ctypes.Structure):
     _fields_ = [
         ("size", win.DWORD), ("reserved", win.LPWSTR), ("desktop", win.LPWSTR), ("title", win.LPWSTR),
@@ -211,17 +215,20 @@ def _drain_observed_output(readers, captured, limit, observer):
 
 def _stop_and_wait(api, job, process):
     deadline = time.monotonic() + 5
-    if _active_processes(api, job):
-        _checked(api.TerminateJobObject(job, 1))
-        while _active_processes(api, job):
-            if time.monotonic() >= deadline:
-                raise OSError("headless process tree did not stop")
-            time.sleep(0.02)
-    wait = api.WaitForSingleObject(process, max(0, int((deadline - time.monotonic()) * 1000)))
-    if wait == 258:
-        raise OSError("headless process did not finish exiting")
-    if wait != 0:
-        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if _active_processes(api, job):
+            _checked(api.TerminateJobObject(job, 1))
+            while _active_processes(api, job):
+                if time.monotonic() >= deadline:
+                    raise OSError("headless process tree did not stop")
+                time.sleep(0.02)
+        wait = api.WaitForSingleObject(process, max(0, int((deadline - time.monotonic()) * 1000)))
+        if wait == 258:
+            raise OSError("headless process did not finish exiting")
+        if wait != 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+    except OSError as exc:
+        raise JobDrainUnverified("headless process tree stop not verified") from exc
 
 
 def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
