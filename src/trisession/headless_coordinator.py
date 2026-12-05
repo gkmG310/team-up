@@ -213,7 +213,7 @@ def registered_cli_identity(service, role):
 
 
 def _remember_models(service, role, catalog, efforts=None, selection_digest=None):
-    if catalog is not None:
+    if catalog is not None and (role != "antigravity" or catalog):
         if not hasattr(service, "_headless_model_catalogs"):
             service._headless_model_catalogs = {}
         service._headless_model_catalogs[role] = time.monotonic(), catalog, efforts or {}, selection_digest
@@ -223,6 +223,9 @@ def _remember_runner_report(service, role, observation, *, advertised, observed_
     service._headless_runner_live[role] = time.monotonic()
     if advertised:
         identities = service._headless_cli_identities
+        prior = identities.get(role)
+        if prior and prior[1] != observation:
+            getattr(service, "_headless_model_catalogs", {}).pop(role, None)
         if observation is None:
             identities.pop(role, None)
         else:
@@ -277,7 +280,8 @@ _RESULT_REASONS = {
         "verify_hook_timeout",
         "verify_hook_config_invalid",
     },
-    "launch_failed": {"worktree_identity", "cli_pin", "prompt_invalid", "spawn_error", "bad_model_override"},
+    "launch_failed": {"worktree_identity", "cli_pin", "prompt_invalid", "spawn_error",
+                      "bad_model_override", "bad_effort_override"},
 }
 
 
@@ -831,7 +835,7 @@ def _finish(service, runtime, caller, attempt, lease, result):
         new = _headless_untracked_files(repo, root, directory)
         changed = sorted({item.decode("utf-8") for item in (*modified.split(b"\0"), *new) if item})
         if not changed:
-            if role == "antigravity" and result.get("toolPermissionDeniedObserved") is True:
+            if result.get("toolPermissionDeniedObserved") is True:
                 stage = "headless_tool_permission_denied"
                 raise DomainError(stage, "无头执行报告工具权限被拒绝，且无已封存的工作树改动", exit_code=EXIT_BLOCKED)
             stage = "headless_no_project_changes"
@@ -1017,6 +1021,9 @@ def handle(service, req, caller):
                 if cli_identity:
                     if not hasattr(service, "_headless_cli_identities"):
                         service._headless_cli_identities = {}
+                    prior = service._headless_cli_identities.get(role)
+                    if prior and prior[1] != cli_identity:
+                        getattr(service, "_headless_model_catalogs", {}).pop(role, None)
                     service._headless_cli_identities[role] = time.monotonic(), dict(cli_identity)
                     response = _take(service, deployment, role, runtime, caller, run_id, cli_identity=cli_identity)
                 else:

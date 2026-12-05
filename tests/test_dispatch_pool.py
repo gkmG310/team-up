@@ -41,10 +41,10 @@ class DispatchPoolTest(unittest.TestCase):
         initialize(self.conn, "test-pool", self.approved)
         self.conn.commit()
 
-    def take(self, role, run):
+    def take(self, role, run, *, online=()):
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            return allocate(self.conn, "test-pool", self.approved, role, run * 64)
+            return allocate(self.conn, "test-pool", self.approved, role, run * 64, online_roles=online)
         finally:
             self.conn.commit()
 
@@ -163,7 +163,12 @@ class DispatchPoolTest(unittest.TestCase):
         self.take("opencode", "d")
         self.take("dsh", "e")
         self.stopped_failure("opencode", "d", "headless_timed_out")
-        self.assertEqual(self.finish("opencode", "d", reason="headless_timed_out"), "failed_exhausted")
+        self.assertEqual(self.finish("opencode", "d", reason="headless_timed_out"), "queued")
+        self.assertIsNone(self.take("opencode", "9", online=("dsh", "opencode")))
+        for run, attempt, outcome in (("8", 2, "queued"), ("9", 3, "failed_exhausted")):
+            self.assertEqual(self.take("opencode", run)["attempt"], attempt)
+            self.stopped_failure("opencode", run, "headless_timed_out")
+            self.assertEqual(self.finish("opencode", run, reason="headless_timed_out"), outcome)
         self.verified_handback("dsh", "e")
         self.assertEqual(self.finish("dsh", "e"), "passed")
         self.assertFalse(projection(self.conn, "test-pool", self.approved)["canCollect"])
@@ -191,6 +196,19 @@ class DispatchPoolTest(unittest.TestCase):
         self.conn.rollback()
         with self.assertRaisesRegex(ValueError, "pool_approval_changed"):
             projection(self.conn, "test-pool", {**self.approved, "allowPartialAcceptance": False})
+
+    def test_failed_role_cools_down_then_yields_retry_to_untried_online_role(self):
+        from unittest.mock import patch
+
+        with patch("trisession.dispatch_pool.utcnow", return_value="2026-12-05T01:00:00+00:00"):
+            self.assertEqual(self.take("opencode", "a")["cardId"], "slow-first")
+            self.stopped_failure("opencode", "a", "headless_cli_exit_3")
+            self.assertEqual(self.finish("opencode", "a", reason="headless_cli_exit_3"), "queued")
+            self.assertIsNone(self.take("opencode", "b"))
+        with patch("trisession.dispatch_pool.utcnow", return_value="2026-12-05T01:00:16+00:00"):
+            self.assertNotEqual(self.take("opencode", "c", online=("opencode", "dsh"))["cardId"], "slow-first")
+            retry = self.take("dsh", "d", online=("opencode", "dsh"))
+            self.assertEqual((retry["cardId"], retry["attempt"]), ("slow-first", 2))
 
     def test_concurrent_runners_can_only_allocate_one_card(self):
         approvals = normalize_dispatch_pool({"cards": [definition("either-host", ["dsh", "opencode"], "one.py")]})

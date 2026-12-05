@@ -244,7 +244,7 @@ def build_shared_final_card(summary, *, now=None):
         from .dispatch_pool import validate_final_material
 
         validate_final_material(pool_final, summary["task_id"])
-        if not summary.get("blueprintDigest") or lead != "codex" or not match or match[1] != "PROD":
+        if not summary.get("blueprintDigest") or not match or match[1] != "PROD":
             raise ValueError("invalid final pool routing")
     min_prod_branches = 1 if codex_headless_card or pool_final is not None else 2
     zcode_pin = summary.get("zcodePinDigest", "")
@@ -298,7 +298,7 @@ def build_shared_final_card(summary, *, now=None):
     actual_roles = {item['role'] for item in items}
     if (lead not in actual_roles or len(actual_roles) != len(items) or not set(read_only) <= roles - actual_roles
             or (pool_final is None and ("zcode" in actual_roles) != bool(zcode_pin))
-            or (pool_final is not None and (actual_roles != {"codex"} or codex_headless_card))
+            or (pool_final is not None and (actual_roles != {lead} or codex_headless_card))
             or (match[1] != 'PROD' and actual_roles != roles)):
         raise ValueError('shared final branch roles are incomplete')
     items.sort(key=lambda item: item['role'])

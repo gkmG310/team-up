@@ -343,10 +343,10 @@ def propose(service, deployment, request, session):
     if pool:
         candidates = {role for item in pool["cards"] for role in item["eligibleRoles"]}
         if pool["rescueByLead"]:
-            candidates.add("codex")
-        if (lead != "codex" or task_kind != "standard" or raw_ep != {}
+            candidates.add(lead)
+        if (task_kind != "standard" or raw_ep != {}
                 or not request.get("blueprintDigest") or not request.get("baseCommit")
-                or request["plan"].keys() != candidates | {"codex"}
+                or request["plan"].keys() != candidates | {lead}
                 or request.get("executionModes") != {target: "cli" for target in candidates}):
             raise _denied("bad_task_draft")
     clean_ep: dict[str, list[str]] = {}
@@ -530,7 +530,9 @@ def propose(service, deployment, request, session):
         if cli_identities:
             card["cliExecutionIdentities"] = cli_identities
         if summary.get("modelOverrides"):
-            from .model_probe import ROLE_MODEL_CATALOG_ROLES, validate_effort_override, validate_model_override
+            from .model_probe import (
+                ROLE_MODEL_CATALOG_ROLES, antigravity_variant_effort, validate_effort_override, validate_model_override,
+            )
             from .headless_coordinator import (
                 registered_model_efforts, registered_models, registered_zcode_selection_digest,
             )
@@ -543,17 +545,20 @@ def propose(service, deployment, request, session):
                     raise _denied("bad_model_override")
                 try:
                     validate_model_override(model, allowed_models=registered_models(service, target))
-                    if target in efforts:
-                        validate_effort_override(
-                            efforts[target], supported_efforts=registered_model_efforts(service, target).get(model, ()),
-                        )
-                    if target == "zcode":
-                        selection_digest = registered_zcode_selection_digest(service)
-                        if not isinstance(selection_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", selection_digest):
-                            raise ValueError("bad_model_override")
-                        card["zcodeSelectionDigest"] = selection_digest
                 except ValueError:
                     raise _denied("bad_model_override") from None
+                if target in efforts:
+                    variant = antigravity_variant_effort(model) if target == "antigravity" else None
+                    allowed = (variant,) if variant else registered_model_efforts(service, target).get(model, ())
+                    try:
+                        validate_effort_override(efforts[target], supported_efforts=allowed)
+                    except ValueError:
+                        raise _denied("bad_effort_override") from None
+                if target == "zcode":
+                    selection_digest = registered_zcode_selection_digest(service)
+                    if not isinstance(selection_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", selection_digest):
+                        raise _denied("bad_model_override")
+                    card["zcodeSelectionDigest"] = selection_digest
         card["displayedDigest"] = digest(card)
         count = conn.execute("SELECT count(*) FROM shared_task_drafts WHERE state='pending' AND expires_at>?",
                              (now,)).fetchone()[0]

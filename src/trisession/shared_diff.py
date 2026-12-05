@@ -285,7 +285,8 @@ def project_git_diff(repo: Path, base: str, commit: str, *,
     return files, truncated
 
 
-def read_sealed_diff(service, conn, task_ref: str, role: str) -> dict:
+def read_sealed_diff(service, conn, task_ref: str, role: str | None = None, *,
+                     card_id: str | None = None, readable: bool = False) -> dict:
     deadline = monotonic() + _GIT_SECONDS
     task_ids = [row[0] for row in conn.execute("SELECT task_id FROM tasks WHERE source='real'")
                 if _public_ref("TASK", row[0]) == task_ref]
@@ -293,6 +294,31 @@ def read_sealed_diff(service, conn, task_ref: str, role: str) -> dict:
     if len(task_ids) != 1:
         return unavailable
     task_id = task_ids[0]
+    from .dispatch_pool import PASS_STATES, _ordered_cards, _require_handback
+    from .shared_task_start import approved_card
+
+    pool_card = None
+    approved = approved_card(conn, task_id) if readable or card_id is not None else None
+    if approved and "cards" in approved["draft"]:
+        draft = approved["draft"]
+        selected = [card for card in _ordered_cards(conn, task_id, draft) if card["state"] in PASS_STATES
+                    and (card["cardId"] == card_id if card_id is not None else card["assignedRole"] == role)]
+        if len(selected) > 1:
+            return {"ok": False, "code": "diff_card_selector_required", "cards": [c["cardId"] for c in selected]}
+        if not selected:
+            return unavailable
+        pool_card = selected[0]
+        run = conn.execute(
+            "SELECT execution_task_id,role,receipt_id,commit_sha,outcome_state FROM dispatch_pool_runs "
+            "WHERE task_id=? AND card_id=? AND run_key=?",
+            (task_id, pool_card["cardId"], pool_card["runKey"]),
+        ).fetchone()
+        if not run or not run[0] or (run[1], run[4]) != (pool_card["assignedRole"], pool_card["state"]):
+            return unavailable
+        task_id, role, receipt_id, commit, _ = run
+        _require_handback(conn, task_id, draft, role, receipt_id, commit, pool_card["runKey"])
+    elif card_id is not None or role == "codex":
+        return unavailable
     branch = conn.execute(
         "SELECT current_attempt, handback_state FROM branches WHERE task_id=? AND role=?",
         (task_id, role),
@@ -325,8 +351,16 @@ def read_sealed_diff(service, conn, task_ref: str, role: str) -> dict:
     if (root.parent != Path(meta["worktree_parent"])
             or not re.fullmatch(r"[a-f0-9]{32}", root.name)):
         return unavailable
-    acl.verify(root, writable=False, expected_root=frozen)
+    if pool_card is not None:
+        acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
+    else:
+        acl.verify(root, writable=False, expected_root=frozen)
     service._assert_pinned_worktree(attempt, receipt)
-    files, truncated = project_git_diff(Path(meta["staging_repo"]), meta["base"], meta["commit"],
-                                        deadline=deadline)
-    return {"ok": True, "taskRef": task_ref, "role": role, "files": files, "truncated": truncated}
+    projector = project_git_diff
+    if readable:
+        from .readable_diff import project_readable_diff
+
+        projector = project_readable_diff
+    files, truncated = projector(Path(meta["staging_repo"]), meta["base"], meta["commit"], deadline=deadline)
+    return {"ok": True, "taskRef": task_ref, "role": role, "files": files, "truncated": truncated,
+            **({"cardId": pool_card["cardId"]} if pool_card else {})}

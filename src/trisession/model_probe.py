@@ -174,6 +174,14 @@ def _supported_efforts(values: object, allowed: frozenset[str] = REASONING_EFFOR
     return result
 
 
+def antigravity_variant_effort(model_id: str) -> str | None:
+    for family in _AGY_FAMILIES:
+        prefix = family + "-"
+        if model_id.startswith(prefix) and model_id[len(prefix):] in _AGY_EFFORTS:
+            return model_id[len(prefix):]
+    return None
+
+
 def validate_effort_override(
     effort: object, *, supported_efforts: Iterable[str],
 ) -> str:

@@ -2050,7 +2050,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Isolated six-host bootstrap coordinator")
     parser.add_argument("action", choices=("bootstrap", "shared", "stage-transition", "switch-transition", "recover-transition",
                                            "enroll-bootstrap", "pilot-step", "closeout-seal", "retire-check", "preflight-targets",
-                                           "publish-deployment", "seed-base", "publish-tls", "verify-openssl"))
+                                           "publish-deployment", "seed-base", "publish-tls", "verify-openssl", "inherit-zcode-profile"))
     parser.add_argument("--config-dir", required=True, type=Path)
     parser.add_argument("--step-json", default="")
     parser.add_argument("--step-file", type=Path)
@@ -2112,6 +2112,17 @@ def main(argv: list[str] | None = None) -> int:
     config_dir = args.config_dir
     root = config_dir.parent
     profile = _SHARED_ROOT_RE.fullmatch(root.name)
+    if args.action == 'inherit-zcode-profile':
+        from trisession.zcode_profile_upgrade import inherit
+
+        if (not profile or profile[1] != "Prod" or root.parent != _PROGRAM_DATA
+                or config_dir.name != "private" or not caller.identity_complete
+                or caller.integrity_level != "High" or caller.elevated is not True
+                or caller.is_admin is not True or caller.ui_access is not False
+                or not caller.user_sid):
+            raise PermissionError("credential inheritance requires the original elevated desktop")
+        print(json.dumps({"ok": True, "inherited": inherit(_PROGRAM_DATA, root, caller.user_sid)}))
+        return 0
     if args.action in ('stage-transition', 'switch-transition', 'recover-transition', 'enroll-bootstrap',
                        'pilot-step', 'closeout-seal', 'retire-check'):
         if (not config_dir.is_absolute() or config_dir.name != 'private'

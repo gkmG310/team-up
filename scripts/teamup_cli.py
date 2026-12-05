@@ -19,9 +19,10 @@ import uuid
 
 
 class CliError(Exception):
-    def __init__(self, code, error=None):
+    def __init__(self, code, error=None, details=None):
         self.code = code
         self.error = error or code
+        self.details = details or {}
 
 
 class HelpRequested(Exception):
@@ -122,7 +123,7 @@ def parser():
     ls.add_argument("--project")
     ls.add_argument("--archived", action="store_true")
     tasks.add_parser("status").add_argument("--task")
-    for action in ("rename", "archive", "unarchive", "say", "cancel"):
+    for action in ("rename", "archive", "unarchive", "say", "cancel", "accept"):
         task = tasks.add_parser(action)
         task.add_argument("--task", required=True)
         if action == "rename":
@@ -144,7 +145,9 @@ def parser():
     wait.add_argument("--timeout", type=int, default=600, help="等待秒数，1 至 3600，默认 600")
     diff = cmd.add_parser("diff")
     diff.add_argument("--task", required=True)
-    diff.add_argument("--role", required=True)
+    selection = diff.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--role")
+    selection.add_argument("--card", help="查看已通过且封存的单张批次工单")
     diff.add_argument("--text", action="store_true")
     export = cmd.add_parser("export", description="将已验收任务的固定提交导出为增量 Git bundle（压缩后最大 2 MiB）。目标文件须尚不存在。",
                             epilog="总量超限可用 --role 分端导出。单端超限返回 project_export_too_large。"
@@ -271,7 +274,23 @@ class Workbench:
                     "external_write_paths_required": "外部项目至少有一名写入端的 participants[].paths 需要包含文件或目录。",
                     "cli_write_paths_overlap": "participants[].paths 中存在重复或包含关系。",
                 }
-                raise CliError(code, hints.get(code))
+                roles = {"codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode"}
+                choices = roles | {"auto", "strict", "default", "turbo"}
+                details = {}
+                for field, accepted in (("role", roles), ("field", {"modelOverrides", "effortOverrides"}),
+                                        ("requested", choices), ("current", choices)):
+                    value = parsed.get(field)
+                    if field in parsed and (value is None or isinstance(value, str) and value in accepted):
+                        details[field] = value
+                missing = parsed.get("missingRoles")
+                if isinstance(missing, list) and len(missing) <= len(roles) and all(
+                        isinstance(role, str) and role in roles for role in missing):
+                    details["missingRoles"] = missing
+                cards = parsed.get("cards")
+                if (code == "diff_card_selector_required" and isinstance(cards, list) and 1 < len(cards) <= 16
+                        and all(isinstance(card, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,47}", card) for card in cards)):
+                    details["cards"] = cards
+                raise CliError(code, hints.get(code), details)
             return parsed
         except (OSError, UnicodeError, http.client.HTTPException):
             code = "write_result_unknown" if method == "POST" and sent else "workbench_unavailable"
@@ -311,6 +330,12 @@ class Workbench:
             conn.close()
 
 
+def _current_final_record(task):
+    approval = task.get("finalApproval")
+    if isinstance(approval, dict):
+        return {"kind": "accept", **{key: approval[key] for key in ("requestId", "state", "expiresAt")}}
+
+
 WAIT_RECHECK_SECONDS = 4.0
 _DRAFT_FAILURES = {"rejected", "expired", "stale"}
 
@@ -339,6 +364,12 @@ def wait_task(args, wb):
         else:
             task = state["task"]
             last.update({key: task[key] for key in fields if key in task})
+            approval = _current_final_record(task)
+            if approval:
+                last.update(finalApproval=task["finalApproval"], approvals=[approval])
+            else:
+                last.pop("finalApproval", None)
+                last.pop("approvals", None)
             last.update({key: task[key] for key in ("cards", "poolTerminal", "partialSuccess", "passedCount",
                                                     "failedCount", "totalCards") if key in task})
             start = task.get("startState")
@@ -375,7 +406,7 @@ def wait_task(args, wb):
                     return output(False, "blocked", code="all_cards_failed", lastState="blocked")
                 if task.get("partialSuccess") and task.get("poolAllowsPartial") is False:
                     return output(False, "blocked", code="pool_partial_disallowed", lastState="blocked")
-            if args.until == "collect_ready":
+            if args.until == "collect_ready" and "poolTerminal" not in task:
                 branches = last["branches"]
                 workers = [branch for branch in branches if branch.get("writeRequired") is True]
                 if (workers and all(type(branch.get("writeRequired")) is bool for branch in branches)
@@ -416,6 +447,7 @@ def run(args, wb):
         return {
             "ok": True, "deploymentId": card.get("deploymentId"), "servicesOk": card.get("servicesOk"),
             "approvalReady": card.get("approvalReady"), "approvalReadinessSource": card.get("approvalReadinessSource"),
+            "approvalPolicy": card.get("approvalPolicy"), "controlRole": card.get("controlRole"),
             "cli": {**((card.get("cliHealth") or {}).get("roles") or {}),
                                            "kimiwork": hosts.get("kimiwork") if isinstance(hosts, dict) else None},
             "pendingDraftsCount": len(pending.get("drafts") or []),
@@ -478,13 +510,17 @@ def run(args, wb):
             return {**wb.call("/api/cli/dispatch", data=data), "idempotencyKey": key}
         except CliError as exc:
             return {"ok": False, "code": exc.code, "error": exc.error, "requestId": data["requestId"],
-                    "idempotencyKey": key}
+                    "idempotencyKey": key, **exc.details}
     if args.command == "task":
         if args.action == "list":
             query = {"list": "1", "archived": "1" if args.archived else "0"}
             if args.project:
                 query["project_id"] = args.project
             return wb.call("/api/cli/tasks", query=query)
+        if args.action == "accept":
+            if not re.fullmatch(r"TASK-[A-F0-9]{8}", args.task):
+                raise CliError("bad_final_reapply")
+            return wb.call("/api/tasks/" + quote(args.task, safe="") + "/manage", data={"action": "accept"})
         if args.action == "cancel":
             if not re.fullmatch(r"start-[A-Fa-f0-9]{32}|TASK-[A-F0-9]{8}", args.task) or len(args.reason) > 240:
                 raise CliError("bad_task_cancel")
@@ -498,7 +534,12 @@ def run(args, wb):
                 history = wb.call("/api/approvals/history", query={
                     "project_id": task["projectId"], "task_ref": task["taskRef"], "limit": 50,
                 })
-                lookup["approvals"] = history.get("items", [])
+                approvals = history.get("items") or []
+                current_final = _current_final_record(task)
+                if current_final:
+                    approvals = [current_final, *(item for item in approvals
+                                                  if item.get("requestId") != current_final["requestId"])]
+                lookup["approvals"] = approvals
             if task["taskRef"].startswith("TASK-"):
                 try:
                     lookup["conclusions"] = wb.call(
@@ -555,7 +596,8 @@ def run(args, wb):
                 temporary.unlink(missing_ok=True)
         return {"ok": True, "out": str(path), "sha256": sha, "bytes": len(bundle), "refs": result.get("refs", {})}
     if args.command == "diff":
-        result = wb.call("/api/diff", query={"task_ref": args.task, "role": args.role, "mode": "readable"})
+        selector = {"card": args.card} if args.card is not None else {"role": args.role}
+        result = wb.call("/api/diff", query={"task_ref": args.task, "mode": "readable", **selector})
         return {"ok": True, "text": "\n".join(file.get("unified", file.get("diff", ""))
                                                    for file in result.get("files", [])),
                 "truncated": bool(result.get("truncated"))} if args.text else result
@@ -571,7 +613,7 @@ def main():
     except HelpRequested as exc:
         result = {"ok": True, "help": str(exc)}
     except CliError as exc:
-        result = {"ok": False, "code": exc.code, "error": exc.error}
+        result = {"ok": False, "code": exc.code, "error": exc.error, **exc.details}
     except (KeyError, TypeError, ValueError, RecursionError):
         result = {"ok": False, "code": "workbench_data_invalid", "error": "Invalid workbench data."}
     payload = json.dumps(result, ensure_ascii=False, allow_nan=False)

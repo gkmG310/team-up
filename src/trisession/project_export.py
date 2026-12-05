@@ -110,8 +110,8 @@ def export_project_bundle(service, req, session, deployment):
             from .pool_runtime import verify_final_worktrees
 
             lead = conn.execute(
-                "SELECT * FROM attempts WHERE task_id=? AND role='codex' AND attempt_no='1' AND state='handed_back'",
-                (task_id,),
+                "SELECT * FROM attempts WHERE task_id=? AND role=? AND attempt_no='1' AND state='handed_back'",
+                (task_id, draft.get("leadRole", "codex")),
             ).fetchone()
             if not lead or verify_accepted_attempt(
                     service, conn, deployment, approval, dict(lead), accepted_history=True,

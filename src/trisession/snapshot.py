@@ -12,6 +12,7 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 import json
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -878,8 +879,10 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
     if bound_bakeoff is not None:
         task["bakeoff"] = bound_bakeoff
     roles = {agent["id"] for agent in agents}
+    approved_lead = card["draft"].get("leadRole", "codex") if card else "codex"
     if (len(agents) != len(roles) or not roles <= role_names.keys()
-            or ("codex" not in roles and not {"antigravity", "zcode"} <= roles)
+            or ("codex" not in roles and approved_lead != "antigravity")
+            or approved_lead not in roles
             or (not production and roles != SHARED_ROLE_NAMES.keys())):
         raise ValueError("shared board roles differ from the registered plan")
     if card and {entry["participant"] for entry in card["draft"]["plan"]} != roles:
@@ -976,6 +979,26 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
     if production:
         if timeline is not None:
             public["task"]["dispatchPool"] = timeline
+        if card:
+            from .shared_final_approvals import final_approval_projection
+            from .task_stop_closeout import TERMINAL_TASK_STATES
+
+            public["task"]["leadRole"] = lead
+            try:
+                deployment, _ = service._load_deployment()
+                with service.store.connect() as conn:
+                    conn.execute("BEGIN")
+                    current = conn.execute("SELECT status,cancel_state FROM tasks WHERE task_id=?",
+                                           (snapshot["scenarioId"],)).fetchone()
+                    can_collect = (history["collectReady"] is True and current and
+                                   current[0] not in (*TERMINAL_TASK_STATES, "paused")
+                                   and current[1] in (None, "", "none"))
+                    approval = final_approval_projection(conn, snapshot["scenarioId"],
+                                                         deploy=deployment or {}, can_collect=can_collect)
+                if approval:
+                    public["task"]["finalApproval"] = approval
+            except (DomainError, OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                pass
         _add_production_status(public, attempts, runner_states, awaiting_approval, quota)
     return public
 

@@ -47,6 +47,10 @@ class SixProductionFlowTests(unittest.TestCase):
     def test_pool_card_from_approval_to_signed_bundle(self):
         self.run_flow(("dsh",), headless=True, codex_pin=True, external_project=True, pool=True)
 
+    def test_antigravity_led_pool_with_sealed_diff_and_reissued_final_approval(self):
+        self.run_flow(("dsh",), headless=True, codex_pin=True, lead="antigravity",
+                      external_project=True, pool=True, final_reapply=True)
+
     def test_pool_retry_rescue_and_partial_signed_export(self):
         self.run_flow(("dsh", "opencode", "codex"), headless=True, codex_pin=True,
                       external_project=True, pool="partial")
@@ -142,7 +146,8 @@ class SixProductionFlowTests(unittest.TestCase):
         self.assertEqual(denied.exception.code, "approval_endpoint_disabled")
 
     def run_flow(self, executors, *, headless=False, live=None, codex_pin=False, exclusive_paths=None,
-                 lead="codex", closeout=False, external_project=False, pool=False, close_failed=None):
+                 lead="codex", closeout=False, external_project=False, pool=False, close_failed=None,
+                 final_reapply=False):
         fixture = start_fixture.SharedTaskStartTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -160,7 +165,7 @@ class SixProductionFlowTests(unittest.TestCase):
         broker_worktrees = headless and all(role in ("codex", "dsh", "opencode", "zcode") for role in executors)
         zcode_worker = "zcode" in executors
         artifact_relpath = exclusive_paths["zcode"][0] if zcode_worker else "artifact.txt"
-        roles = tuple(dict.fromkeys(("codex", lead, *executors)))
+        roles = tuple(dict.fromkeys((lead, *executors) if pool else ("codex", lead, *executors)))
         fixture.draft["plan"] = {role: fixture.draft["plan"].get(role, "Write the isolated artifact") for role in roles}
         if exclusive_paths is not None:
             fixture.draft["exclusivePaths"] = exclusive_paths
@@ -402,8 +407,8 @@ class SixProductionFlowTests(unittest.TestCase):
                            (lead, lead, lead + "-desktop", "fixture-" + lead, str(lead_workspace), utcnow()))
             workflow = {"strategyId": "dual", "complexityTier": "L1", "maxReviewRounds": 2,
                         "gates": {f"gate{i}": True for i in range(1, 5)}}
-            fixture.draft.update(leadRole=lead, projectId="proj-default", blueprintId="bp-fixture",
-                                 revision=1, expectedRevision=1, workflow=workflow, baseCommit=base)
+            fixture.draft.update(leadRole=lead, projectId=fixture.draft.get("projectId", "proj-default"),
+                                 blueprintId="bp-fixture", revision=1, expectedRevision=1, workflow=workflow, baseCommit=base)
             fixture.draft["blueprintDigest"] = compute_blueprint_digest({**fixture.draft, **workflow})
             switch = {"op": "approval_switch_controller", "expected_role": "codex",
                       "expected_generation": 1, "new_role": lead}
@@ -481,7 +486,7 @@ class SixProductionFlowTests(unittest.TestCase):
             reverse = {"op": "approval_switch_controller", "expected_role": lead,
                        "expected_generation": 2, "new_role": "codex"}
             self.assertEqual(svc.handle_coordinator_pipe_request(reverse, fixture.high)["code"], "active_task_exists")
-            if not codex_worker:
+            if not codex_worker and "codex" in roles:
                 from trisession.core import DomainError
 
                 with self.assertRaises(DomainError) as readonly:
@@ -794,11 +799,41 @@ class SixProductionFlowTests(unittest.TestCase):
                     self.assertEqual(acl.seal.call_count, len(executors) * (2 if headless else 1))
 
                 intent_request = {"op": "accept_intent", "args": {"task_id": task}}
-                pending = svc.handle_coordinator_pipe_request(intent_request, signer)
-                self.assertEqual(pending.get("state"), "pending_human_approval", pending)
-                self.assertNotIn("statement", pending)
-                final = fixture.card()
+                import time
+                from trisession.shared_final import FINAL_APPROVAL_TTL_SECONDS
+
+                initial_clock = (patch("trisession.shared_final_approvals.time.time",
+                                       return_value=time.time() - FINAL_APPROVAL_TTL_SECONDS - 2)
+                                 if final_reapply else nullcontext())
+                with initial_clock:
+                    pending = svc.handle_coordinator_pipe_request(intent_request, signer)
+                    self.assertEqual(pending.get("state"), "pending_human_approval", pending)
+                    self.assertNotIn("statement", pending)
+                    final = fixture.card()
                 self.assertEqual(final["tool"], "accept_task")
+                if final_reapply:
+                    from trisession.shared_diff import read_sealed_diff
+                    from trisession.snapshot import _public_ref, build_shared_snapshot
+
+                    ref = _public_ref("TASK", task)
+                    with svc.store.connect() as db:
+                        db.execute("BEGIN")
+                        diff = read_sealed_diff(svc, db, ref, card_id="test-card", readable=True)
+                    self.assertTrue(diff["ok"], diff)
+                    self.assertEqual(diff["cardId"], "test-card")
+                    self.assertIn("isolated worker edit", diff["files"][0]["unified"])
+                    renew = {"op": "task_final_reapply", "task_ref": ref}
+                    self.assertFalse(svc.handle_coordinator_pipe_request(renew, fixture.high)["ok"])
+                    before = build_shared_snapshot(svc, production=True)["task"]["finalApproval"]
+                    self.assertEqual((before["state"], before["canReapply"]), ("expired", True))
+                    renewed = svc.handle_coordinator_pipe_request(renew, fixture.medium)
+                    self.assertTrue(renewed.get("reapplied"), renewed)
+                    self.assertNotEqual(renewed["requestId"], final["requestId"])
+                    self.assertFalse(fixture.decide(final)["ok"])
+                    replay = svc.handle_coordinator_pipe_request(renew, fixture.medium)
+                    self.assertEqual((replay["reapplied"], replay["requestId"]), (False, renewed["requestId"]))
+                    final = fixture.card()
+                    self.assertEqual(final["requestId"], renewed["requestId"])
                 if pool:
                     states = {item["cardId"]: item["state"] for item in final["poolFinal"]["cards"]}
                     expected = {"test-card": "passed"}
@@ -809,7 +844,8 @@ class SixProductionFlowTests(unittest.TestCase):
                 if lead != "codex":
                     self.assertEqual(final["leadRole"], lead)
                     self.assertEqual(final["blueprintDigest"], fixture.draft["blueprintDigest"])
-                    self.assertEqual(final.get("readOnlyRoles", []), [] if codex_worker else ["codex"])
+                    expected_read_only = sorted(set(executors) - {lead}) if pool else ([] if codex_worker else ["codex"])
+                    self.assertEqual(final.get("readOnlyRoles", []), expected_read_only)
                 if codex_worker:
                     branch, = [row for row in final["branches"] if row["role"] == "codex"]
                     self.assertEqual(branch["execution_origin"], "headless_cli")

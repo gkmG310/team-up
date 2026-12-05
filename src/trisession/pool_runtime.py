@@ -24,13 +24,14 @@ def linked_run(conn, execution_id):
     ).fetchone()
 
 
-def child_plan(definition, role):
+def child_plan(definition, role, lead="codex"):
     from .core import Service
 
     plan = [{"participant": role, "task_role": definition["summary"], "write_scope": "scope:branch",
              "exclusive_paths": definition["paths"]}]
-    if role != "codex":
-        plan.insert(0, {"participant": "codex", "task_role": "批次读回", "write_scope": "scope:readonly"})
+    observer = lead if role != lead else ("codex" if lead == "antigravity" else None)
+    if observer:
+        plan.insert(0, {"participant": observer, "task_role": "批次读回", "write_scope": "scope:readonly"})
     return Service.normalize_plan(plan)
 
 
@@ -44,19 +45,20 @@ def child_card(conn, execution_id, run):
     draft = parent["draft"]
     definitions = dispatch_pool._ordered_cards(conn, run[0], draft)
     definition = next((row for row in definitions if row["cardId"] == run[1]), None)
-    if (not definition or (run[4] and (not draft["rescueByLead"] or run[2] != "codex"))
+    lead = draft.get("leadRole", "codex")
+    if (not definition or (run[4] and (not draft["rescueByLead"] or run[2] != lead))
             or not run[4] and run[2] not in definition["eligibleRoles"]
             or not run[5] and (definition["runKey"] != run[3] or definition["assignedRole"] != run[2]
                               or definition["state"] != ("rescuing" if run[4] else "executing"))):
         raise denied()
-    plan = child_plan(definition, run[2])
+    plan = child_plan(definition, run[2], lead)
     row = conn.execute("SELECT plan_json,source FROM tasks WHERE task_id=?", (execution_id,)).fetchone()
     if not row or row[0] != canonical(plan) or row[1] != "real":
         raise denied()
     isolated = {key: draft[key] for key in ("projectId", "baseCommit", "projectWorkspace", "blueprintDigest") if key in draft}
     for field in ("modelOverrides", "effortOverrides"):
         isolated[field] = {key: value for key, value in draft.get(field, {}).items() if key == run[2]}
-    isolated.update(leadRole="codex", plan=plan, executionModes={run[2]: "cli"})
+    isolated.update(leadRole=lead, plan=plan, executionModes={run[2]: "cli"})
     return {**parent, "draft": isolated, "codexWorker": run[2] == "codex"}
 
 
@@ -73,7 +75,8 @@ def parent_task(conn):
 
 
 def _materialize(service, task_id, parent, draft, definition, role, run):
-    plan = child_plan(definition, role)
+    lead = draft.get("leadRole", "codex")
+    plan = child_plan(definition, role, lead)
     now = utcnow()
     task = {"task_id": task_id, "title": definition["title"], "scope": draft["scope"],
             "plan_json": canonical(plan), "source": "real", "status": "open", "acceptance_state": "pending",
@@ -93,15 +96,16 @@ def _materialize(service, task_id, parent, draft, definition, role, run):
             raise denied()
         _require_controller_generation(conn, current)
         conn.execute("INSERT INTO plan_confirmations "
-                     "(task_id,confirmed,confirmed_by,confirmed_at,plan_version,plan_digest) VALUES (?,1,'codex',?,1,?)",
-                     (task_id, now, service._task_plan_digest(task)))
+                     "(task_id,confirmed,confirmed_by,confirmed_at,plan_version,plan_digest) VALUES (?,1,?,?,1,?)",
+                     (task_id, lead, now, service._task_plan_digest(task)))
 
     service._record("pool.execution_created", rows={"tasks": task, "branches": branches},
-                    task_id=task_id, role=role, actor="codex", extra_tx=confirm, consume_proof=False)
+                    task_id=task_id, role=role, actor=lead, extra_tx=confirm, consume_proof=False)
 
 
 def prepare_take(service, deployment, role, request, cli_identity):
     """Reserve before any launch. An already issued lease is never reassigned."""
+    from .headless_coordinator import registered_cli_identity, runner_online
     from .shared_task_start import _require_approved_plan, approved_card
 
     with service.store.connect() as conn:
@@ -128,7 +132,11 @@ def prepare_take(service, deployment, role, request, cli_identity):
             if a and (a[0] not in ("worktree_reserved", "manual_awaiting_claim") or a[1] not in (None, "", "{}")):
                 lease = json.loads(a[1] or "{}")
                 return run if lease.get("poolTakeRequest") == request else request
-        item = dispatch_pool.allocate(conn, parent, draft, role, run)
+        pinned_identities = card.get("cliExecutionIdentities", {})
+        online_roles = {candidate for candidate in roles if candidate in pinned_identities
+                        and runner_online(service, candidate)
+                        and registered_cli_identity(service, candidate) == pinned_identities[candidate]}
+        item = dispatch_pool.allocate(conn, parent, draft, role, run, online_roles=online_roles)
         if item is None:
             return request
         if not execution:
@@ -144,22 +152,23 @@ def prepare_take(service, deployment, role, request, cli_identity):
     if not leaf or leaf["state"] == "worktree_reserved":
         spec = {"expected_attempt": 0, "base": draft["baseCommit"], "manual_wake": True}
         with _operation(service, deployment, execution, role, "dispatch", run):
-            service.dispatch(task_id=execution, roles=[role], actor="codex", isolated_retry=spec)
+            service.dispatch(task_id=execution, roles=[role], actor=draft.get("leadRole", "codex"), isolated_retry=spec)
     return run
 
 
 @contextmanager
 def _operation(service, deployment, execution, role, action, run):
     from .admin_auth import sign_operation_grant
-    from .shared_task_start import _require_approved_plan
+    from .shared_task_start import _require_approved_plan, approved_card
 
     with service.store.connect() as conn:
         parent = linked_run(conn, execution)
         roles, _ = _require_approved_plan(conn, service, deployment, execution)
         if not parent or parent[3] != run or role not in roles:
             raise denied()
+        approved = approved_card(conn, parent[0])
     actor, generation = service._read_live_control_state()
-    if actor != "codex" or service._active_operation_grant is not None or service._shared_pilot_step_context is not None:
+    if not approved or actor != approved["draft"].get("leadRole", "codex") or service._active_operation_grant is not None or service._shared_pilot_step_context is not None:
         raise denied()
     args_sha = digest([execution, role, action, run])
     issuer = deployment["trusted_issuers"]["shared-setup"]
@@ -183,6 +192,7 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
     from .shared_task_start import _require_approved_plan
     from .task_stop_closeout import failed_before_claim, managed_runner_finished
 
+    lead = draft.get("leadRole", "codex")
     attempt = service.store.row("attempts", task_id=execution, role=role, attempt_no="1")
     if not attempt or attempt["state"] not in ("needs_verification", "handed_back"):
         return False
@@ -202,7 +212,7 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
         if branch["status"] == "handed_back":
             with _operation(service, deployment, execution, role, "review", run):
                 service.review(task_id=execution, role=role, decision="accept", attempt_no=1,
-                               handback_id=receipt["receipt_id"], actor="codex")
+                               handback_id=receipt["receipt_id"], actor=lead)
         result = {"commit": json.loads(attempt["worktree_json"])["commit"], "receipt_id": receipt["receipt_id"]}
     else:
         reason = (lease.get("diagnostic") or {}).get("reasonCode")
@@ -229,7 +239,7 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
                            **({"state": "stopped"} if "reason" in result else {}),
                            "updated_at": utcnow()},
               "tasks": service._task_put(execution, status="pool_closed")},
-        task_id=task_id, role=role, actor="codex", consume_proof=False,
+        task_id=task_id, role=role, actor=lead, consume_proof=False,
         before_final_commit=completed,
     )
     return True
@@ -265,22 +275,23 @@ def advance(service, deployment, task_id, card):
         close(service, deployment, task_id, card,
               reason="pool_partial_disallowed" if state["passedCount"] else "all_cards_failed", cancelled=False)
         return
-    lead = service.branch(task_id, "codex")
-    if lead["status"] == "pending":
-        action, payload = "dispatch", {"roles": ["codex"]}
-    elif lead["status"] == "running":
+    lead = draft.get("leadRole", "codex")
+    branch = service.branch(task_id, lead)
+    if branch["status"] == "pending":
+        action, payload = "dispatch", {"roles": [lead]}
+    elif branch["status"] == "running":
         action, payload = "codex_handback", {"attempt_no": 1}
-    elif lead["status"] == "handed_back":
-        receipt = service._latest_receipt(task_id, "codex", "handback", "accepted")
+    elif branch["status"] == "handed_back":
+        receipt = service._latest_receipt(task_id, lead, "handback", "accepted")
         if not receipt:
             raise denied()
         action = "review"
-        payload = {"role": "codex", "decision": "accept", "attempt_no": 1, "handback_id": receipt["receipt_id"]}
+        payload = {"role": lead, "decision": "accept", "attempt_no": 1, "handback_id": receipt["receipt_id"]}
     else:
         return
     service._execute_shared_pilot_step(
         {"op": "shared_pilot_step", "action": action, "task_id": task_id,
-         "payload": payload, "step_id": f"run-{task_id}-{action}-codex"}, deployment
+         "payload": payload, "step_id": f"run-{task_id}-{action}-{lead}"}, deployment
     )
 
 

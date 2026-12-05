@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import re
 import sqlite3
 import time
 
@@ -124,6 +125,114 @@ def decision_status(conn, request_id: str, displayed_digest: str, *, now: float 
         if clock() >= row[2]:
             return 'expired'
     return row[1]
+
+
+def _latest(conn, task_id):
+    return conn.execute(
+        "SELECT request_id,state,expires_at,statement_expires_at,used,card_json,created_at "
+        "FROM final_acceptance_approvals WHERE task_id=? ORDER BY created_at DESC, request_id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+
+
+def _expired(row, now):
+    return (row[1] in ("pending", "approved") and row[2] <= now
+            or row[1] == "approved" and row[3] is not None and row[3] <= now)
+
+
+def _reapplyable(row, now):
+    return bool(row and not row[4] and (row[1] in ("rejected", "expired") or _expired(row, now)))
+
+
+def _stale_for_reapply(conn, row):
+    changed = conn.execute(
+        "UPDATE final_acceptance_approvals SET state='stale' WHERE request_id=? AND used=0 AND state=?",
+        (row[0], row[1]),
+    )
+    if changed.rowcount != 1:
+        raise PermissionError("final approval changed before renewal")
+
+
+def final_approval_projection(conn, task_id, *, deploy, can_collect, now=None):
+    now = time.time() if now is None else now
+    row = _latest(conn, task_id)
+    if not row:
+        return None
+    request_id, _, expires, statement_expiry, used, raw_card, _ = row
+    card = json.loads(raw_card)
+    if (card.get("deploymentId") != deploy.get("deployment_id")
+            or card.get("ledgerId") != deploy.get("ledger_instance_id")
+            or card.get("taskId") != task_id):
+        return None
+    state = ("expired" if not used and _expired(row, now)
+             else decision_status(conn, request_id, card["displayedDigest"], now=now))
+    return {"requestId": request_id, "state": "stale" if state == "needs_verification" else state,
+            "expiresAt": min(expires, statement_expiry) if statement_expiry is not None else expires,
+            "canReapply": bool(can_collect and _reapplyable(row, now))}
+
+
+def prepare_desktop_reapply(service, deployment, request, desktop_session):
+    """Prepare a replacement card, leaving decisions and signatures to their existing principals."""
+    from .approval_history import record_history_in_tx
+    from .pool_runtime import linked_run
+    from .shared_task_start import approved_card
+    from .snapshot import _public_ref
+    from .task_stop_closeout import TERMINAL_TASK_STATES
+
+    ref = request.get("task_ref")
+    if (set(request) != {"op", "task_ref"} or not service._production_mode
+            or not isinstance(ref, str) or not re.fullmatch(r"TASK-[0-9A-F]{8}", ref)):
+        return {"ok": False, "code": "bad_final_reapply"}
+    with service.store.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        matches = [row for row in conn.execute(
+            "SELECT t.task_id,t.status,t.acceptance_state,t.cancel_state FROM tasks t "
+            "JOIN shared_task_drafts d ON d.task_id=t.task_id "
+            "WHERE t.source='real' AND d.state='committed' AND d.desktop_session=?", (desktop_session,),
+        ) if _public_ref("TASK", row[0]) == ref]
+        if len(matches) != 1:
+            return {"ok": False, "code": "final_task_not_found"}
+        task_id, status, acceptance, cancellation = matches[0]
+        if status == "accepted" or acceptance == "accepted":
+            return {"ok": False, "code": "task_already_accepted"}
+        if (status in (*TERMINAL_TASK_STATES, "paused") or cancellation not in (None, "", "none")
+                or linked_run(conn, task_id)):
+            return {"ok": False, "code": "final_approval_not_ready"}
+        approved = approved_card(conn, task_id)
+        if (not approved or approved.get("deploymentId") != deployment["deployment_id"]
+                or approved.get("ledgerId") != deployment["ledger_instance_id"]):
+            return {"ok": False, "code": "final_approval_not_ready"}
+        now = time.time()
+        row = _latest(conn, task_id)
+        if not row or row[4]:
+            return {"ok": False, "code": "final_approval_not_ready"}
+        result = {"ok": True, "taskRef": ref, "state": "pending_human_approval"}
+        if row[1] in ("pending", "approved") and not _expired(row, now):
+            card = json.loads(row[5])
+            if decision_status(conn, row[0], card["displayedDigest"], now=now) not in ("pending", "approved"):
+                return {"ok": False, "code": "final_approval_not_ready"}
+            return dict(result, requestId=row[0], reapplied=False)
+        if not _reapplyable(row, now):
+            return {"ok": False, "code": "final_approval_not_ready"}
+        try:
+            summary = shared_final_summary_from_snapshot(
+                conn, task_id, deployment_id=deployment["deployment_id"], ledger_id=deployment["ledger_instance_id"],
+                now=now, _internal_write_transaction=True,
+            )
+            _stale_for_reapply(conn, row)
+            card = prepare(conn, summary)
+        except (ValueError, PermissionError):
+            conn.rollback()
+            return {"ok": False, "code": "final_approval_not_ready"}
+        record_history_in_tx(
+            conn, kind="accept", request_id=row[0], title=f"终验放行 {task_id}", outcome="stale",
+            summary="原终验单已由重新发起的待审单替换", desktop_session=desktop_session,
+            project_id=approved["draft"].get("projectId", "proj-default"),
+            meta={"task_id": task_id, "previous_state": row[1], "replacement_request_id": card["requestId"]},
+            created_at=row[6], decided_at=now,
+        )
+        conn.commit()
+        return dict(result, requestId=card["requestId"], reapplied=True)
 
 
 def prepare(conn, summary: dict, *, now: float | None = None, _clock=None) -> dict:

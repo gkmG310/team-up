@@ -1,6 +1,7 @@
 """Coordinator ledger state for work cards approved as one batch."""
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import re
 
@@ -11,11 +12,16 @@ from .dispatch_spec import CARD_ID, POOL_ROLES, normalize_dispatch_pool, normali
 PASS_STATES = frozenset(("passed", "rescued_passed"))
 REWORK_CODES = frozenset((
     "verify_hook_failed", "verify_hook_timeout", "headless_write_scope_mismatch",
-    "headless_no_project_changes", "headless_cli_failed",
+    "headless_no_project_changes", "headless_cli_failed", "headless_timed_out",
+    "headless_output_limit", "headless_output_parse", "headless_tool_permission_denied",
+    "headless_result_overdue",
 ))
 _COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _RUN = re.compile(r"[a-f0-9]{64}")
 _CLI_EXIT = re.compile(r"headless_cli_exit_[1-9][0-9]{0,9}")
+_FAST_FAILURES = frozenset(("headless_cli_failed", "headless_launch_failed",
+                            "headless_tool_permission_denied", "headless_output_parse"))
+_RETRY_COOLDOWN_SECONDS = (15, 60, 300)
 _EXECUTION_TASK = re.compile(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}")
 _ACTIVE = ("executing", "rescuing")
 _RED = frozenset(("failed_exhausted", "rescue_failed", "blocked_non_retryable"))
@@ -29,8 +35,8 @@ _REASON_ZH = {
 }
 
 
-def _rescue_eligible(card):
-    return (card["state"] == "failed_exhausted" and card["assignedRole"] != "codex"
+def _rescue_eligible(card, lead):
+    return (card["state"] == "failed_exhausted" and card["assignedRole"] != lead
             and card["reasonCode"] != "verify_hook_config_invalid")
 
 
@@ -102,7 +108,33 @@ def _ordered_cards(conn, task_id, approved):
     ]
 
 
-def allocate(conn, task_id, approved, role, run_key):
+def _retry_history(conn, task_id):
+    """Use completed runs only, so restart and lease replay cannot reset cooldowns."""
+    failed_roles, streaks, latest, stopped = {}, {}, {}, set()
+    now = datetime.fromisoformat(utcnow())
+    rows = conn.execute(
+        "SELECT card_id,role,reason,outcome_state,started_at,ended_at FROM dispatch_pool_runs "
+        "WHERE task_id=? AND ended_at IS NOT NULL ORDER BY ended_at DESC, rowid DESC", (task_id,),
+    )
+    for card, role, reason, outcome, started, ended in rows:
+        if reason:
+            failed_roles.setdefault(card, set()).add(role)
+        if role in stopped:
+            continue
+        ended_at = datetime.fromisoformat(ended)
+        if (outcome in PASS_STATES or not reason
+                or not (reason in _FAST_FAILURES or _CLI_EXIT.fullmatch(reason))
+                or (ended_at - datetime.fromisoformat(started)).total_seconds() >= 60):
+            stopped.add(role)
+            continue
+        latest.setdefault(role, ended_at)
+        streaks[role] = streaks.get(role, 0) + 1
+    cooling = {role for role, count in streaks.items()
+               if (now - latest[role]).total_seconds() < _RETRY_COOLDOWN_SECONDS[min(count, 3) - 1]}
+    return failed_roles, cooling
+
+
+def allocate(conn, task_id, approved, role, run_key, *, online_roles=()):
     """Assign a queued card to the authenticated idle role in one transaction."""
     _require_transaction(conn)
     if not isinstance(role, str) or role not in POOL_ROLES or not isinstance(run_key, str) or not _RUN.fullmatch(run_key):
@@ -118,16 +150,24 @@ def allocate(conn, task_id, approved, role, run_key):
     active = [card for card in cards if card["state"] in _ACTIVE]
     if any(card["assignedRole"] == role for card in active):
         return None
-    eligible = [card for card in cards if card["state"] == "queued" and role in card["eligibleRoles"]
-                and (card["attempt"] == 0 or card["assignedRole"] == role
-                     or card["reasonCode"] == "headless_write_scope_mismatch")]
-    # Preserve the original role for ordinary rework. After a scope violation
-    # another approved role can take the retry in a fresh directory.
+    failed_roles, cooling = _retry_history(conn, task_id)
+    if role in cooling:
+        return None
+    healthy = set(online_roles) - cooling
+    eligible = []
+    for card in cards:
+        if card["state"] != "queued" or role not in card["eligibleRoles"]:
+            continue
+        failed = failed_roles.get(card["cardId"], set())
+        if role in failed and (set(card["eligibleRoles"]) & healthy) - failed:
+            continue
+        eligible.append(card)
     eligible.sort(key=lambda card: (card["attempt"] == 0, card["eligibleRoles"][0] != role))
     rescue = False
-    if not eligible and approved["rescueByLead"] and role == "codex" and not active and not any(
+    lead = approved.get("leadRole", "codex")
+    if not eligible and approved["rescueByLead"] and role == lead and not active and not any(
             card["state"] == "queued" for card in cards):
-        eligible = [card for card in cards if _rescue_eligible(card)]
+        eligible = [card for card in cards if _rescue_eligible(card, lead)]
         rescue = True
     if not eligible:
         return None
@@ -266,7 +306,8 @@ def projection(conn, task_id, approved):
     cards = _ordered_cards(conn, task_id, approved)
     passed = sum(card["state"] in PASS_STATES for card in cards)
     failed = sum(card["state"] in ("failed_exhausted", "rescue_failed") for card in cards)
-    awaiting_rescue = approved["rescueByLead"] and any(_rescue_eligible(card) for card in cards)
+    lead = approved.get("leadRole", "codex")
+    awaiting_rescue = approved["rescueByLead"] and any(_rescue_eligible(card, lead) for card in cards)
     terminal = passed + failed == len(cards) and not awaiting_rescue
     runs = {row[0]: (row[1], row[2]) for row in conn.execute(
         "SELECT run_key,started_at,ended_at FROM dispatch_pool_runs WHERE task_id=?", (task_id,)
@@ -298,6 +339,7 @@ def final_material(conn, task_id, approved):
         raise ValueError("pool_not_collectable")
     results = []
     history = []
+    lead = approved.get("leadRole", "codex")
     for card in _ordered_cards(conn, task_id, approved):
         rounds = conn.execute(
             "SELECT r.attempt,r.rescue,r.role,r.run_key,r.execution_task_id,r.outcome_state,r.reason,"
@@ -315,11 +357,11 @@ def final_material(conn, task_id, approved):
             raise ValueError("pool_run_history_changed")
         if rescued and not _rescue_eligible({
             "state": rounds[-2][5], "assignedRole": rounds[-2][2], "reasonCode": rounds[-2][6],
-        }):
+        }, lead):
             raise ValueError("pool_run_history_changed")
         for index, row in enumerate(rounds):
             number, rescue, role, run, execution, outcome, reason, worktree, delivery = row
-            if (role not in (("codex",) if rescue and approved["rescueByLead"] else
+            if (role not in ((lead,) if rescue and approved["rescueByLead"] else
                              card["eligibleRoles"] if not rescue else ())
                     or not _EXECUTION_TASK.fullmatch(execution)
                     or not _RUN.fullmatch(run)):

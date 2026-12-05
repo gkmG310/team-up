@@ -450,10 +450,11 @@ def _approved_antigravity_model_args(run):
         raise ValueError("bad_model_override")
     args = ["--model", model]
     if "requestedEffort" in run:
-        try:
+        variant = model_probe.antigravity_variant_effort(model)
+        if variant is not None:
+            validate_effort_override(effort, supported_efforts=(variant,))
+        else:
             args += ["--effort", validate_effort_override(effort, supported_efforts=REASONING_EFFORTS)]
-        except ValueError:
-            raise ValueError("bad_model_override") from None
     return args
 
 
@@ -509,11 +510,16 @@ def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=No
     if run_obj.get("reworkFeedback"):
         prompt += "\n[VERIFY_REWORK_FEEDBACK]\n" + _sanitize_cli_text(run_obj["reworkFeedback"])
     if role == "codex":
+        # MXC applies filesystem policy without refreshing the coordinator-owned DACL.
+        config = ["-c", 'windows.sandbox="mxc"', "-c", 'approval_policy="never"', "-c", "notify=[]",
+                  "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                  "-c", "sandbox_workspace_write.exclude_slash_tmp=true"]
         if resume_sid:
             return [str(executable), "exec", "resume", *model_args, "--json", "--skip-git-repo-check",
-                    "-c", 'sandbox_mode="workspace-write"', resume_sid, prompt]
+                    "-c", 'sandbox_mode="workspace-write"', *config, resume_sid, prompt]
+        ephemeral = ["--ephemeral"] if run_obj.get("poolTakeRequest") else []
         return [str(executable), "exec", *model_args, "--json", "-s", "workspace-write", "--skip-git-repo-check",
-                "-C", str(workspace), prompt]
+                *ephemeral, *config, "-C", str(workspace), prompt]
     if role == "antigravity":
         argv = [str(executable), *model_args, "--print", prompt, "--mode", "auto", "--sandbox",
                 "--disable-slash-commands", "--output-format", "json"]
@@ -678,12 +684,40 @@ def _antigravity_tool_permission_denied(result):
     return any(matches(envelope.get(field)) for field in fields)
 
 
+_CODEX_SANDBOX_DENIED = re.compile(
+    r"\b(?:setup refresh had errors|windows sandbox failed|approval request failed|helper_unknown_error)\b",
+    re.I,
+)
+
+
+def _codex_tool_permission_denied(result):
+    if _CODEX_SANDBOX_DENIED.search(result.stderr.decode("utf-8-sig", errors="replace")):
+        return True
+    events = _parse_jsonl_events(result.stdout.decode("utf-8-sig", errors="replace"))
+    for event in events:
+        if event.get("type") == "error":
+            message = event.get("message")
+        elif event.get("type") == "turn.failed":
+            message = (event.get("error") or {}).get("message") if isinstance(event.get("error"), dict) else None
+        elif event.get("type") == "item.completed" and isinstance(item := event.get("item"), dict):
+            message = item.get("aggregated_output") if item.get("type") == "command_execution" and item.get("exit_code") else None
+        else:
+            message = None
+        if isinstance(message, str) and _CODEX_SANDBOX_DENIED.search(message):
+            return True
+    return False
+
+
+_PERMISSION_CHECKS = {"antigravity": _antigravity_tool_permission_denied, "codex": _codex_tool_permission_denied}
+
+
 def _worker_outcome(role, result):
     if result.status != "exited":
         reason = {"timeout": "timed_out", "cancelled": "cancelled", "output_limit": "output_limit"}[result.status]
         return reason, reason, None
+    denied = _PERMISSION_CHECKS.get(role)
     if result.exit_code:
-        if role == "antigravity" and _antigravity_tool_permission_denied(result):
+        if denied and denied(result):
             return "cli_failed", "tool_permission_denied", None
         return "cli_failed", "cli_exit", None
     try:
@@ -692,7 +726,7 @@ def _worker_outcome(role, result):
         sid = None
     if isinstance(sid, str) and 0 < len(sid) <= 256:
         return "completed", "completed", sid
-    if role == "antigravity" and _antigravity_tool_permission_denied(result):
+    if denied and denied(result):
         return "cli_failed", "tool_permission_denied", None
     return "cli_failed", "output_parse", None
 
@@ -1247,8 +1281,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         outcome, reason, native_id = "launch_failed", "spawn_error", None
     except (KeyError, OSError, TypeError, ValueError) as exc:
         outcome, native_id = "launch_failed", None
-        if isinstance(exc, ValueError) and str(exc) == "bad_model_override":
-            reason = "bad_model_override"
+        if isinstance(exc, ValueError) and str(exc) in ("bad_model_override", "bad_effort_override"):
+            reason = str(exc)
         elif reason not in ("worktree_identity", "cli_pin", "prompt_invalid"):
             reason = "spawn_error"
         win_error = getattr(exc, "winerror", None)
@@ -1289,7 +1323,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                **verify_extra, **receipt_identity,
                **({"win32Error": win_error} if type(win_error) is int and 0 < win_error < 2**32 else {})}
     if outcome == "completed":
-        if role == "antigravity" and _antigravity_tool_permission_denied(result):
+        if role in _PERMISSION_CHECKS and _PERMISSION_CHECKS[role](result):
             # Let the coordinator classify this only after checking the sealed Git diff.
             receipt["toolPermissionDeniedObserved"] = True
         actual = _actual_model(role, stdout, native_id)
@@ -1400,14 +1434,10 @@ def main():
         raise PermissionError("registered Medium desktop required")
 
     catalog = {}
-    catalog_deadline = 0.0
-
     effort_catalog = {}
     zcode_selection_digest = None
 
     def call(role, op, **values):
-        nonlocal catalog, catalog_deadline, effort_catalog, zcode_selection_digest
-        now = time.monotonic()
         observation = observations.get(role)
         if op in ("headless_take", "headless_status", "headless_finish"):
             values["cliIdentity"] = observation[0] if observation is not None else None
@@ -1415,14 +1445,7 @@ def main():
             if values.get("cliIdentity") is None and op == "headless_take":
                 # An authenticated unavailable heartbeat retires the last observed identity.
                 values = {"runId": values["runId"], "cliIdentity": None}
-            elif now >= catalog_deadline:
-                try:
-                    probed = probe_host_models(public_dir=public, zcode_profile_dir=public.parent / "zcode-profile")["roles"]
-                    catalog, effort_catalog, zcode_selection_digest = _advertised_models(probed)
-                except (KeyError, OSError, TypeError, ValueError):
-                    catalog, effort_catalog, zcode_selection_digest = {}, {}, None
-                catalog_deadline = now + 60
-            if op == "headless_status" or values.get("cliIdentity") is not None:
+            if (role in catalog or role == "zcode") and (op == "headless_status" or values.get("cliIdentity") is not None):
                 values["availableModels"] = catalog.get(role, [])
                 if effort_catalog.get(role):
                     values["availableEfforts"] = effort_catalog[role]
@@ -1463,17 +1486,26 @@ def main():
                 changed = True
         return changed
 
-    def probe():
-        probe_configured_clis(config, deployment_id=dep_id, observations=observations, public_dir=public,
-                              repin_generations=repin_generations)
+    def probe(pins, generations):
+        observed = {}
+        probe_configured_clis({"cli": pins}, deployment_id=dep_id, observations=observed, public_dir=public,
+                              repin_generations=generations)
+        try:
+            probed = probe_host_models(public_dir=public, zcode_profile_dir=public.parent / "zcode-profile")["roles"]
+            return observed, _advertised_models(probed)
+        except (KeyError, OSError, TypeError, ValueError):
+            return observed, ({}, {}, None)
 
     refresh_pins()
-    probe()
     if "zcode" in configured_roles:
         _recover_zcode_attempts(public.parent / "zcode-profile")
-    last_health_probe = time.monotonic()
-    next_pin_check = last_health_probe + 5
-    with ThreadPoolExecutor(max_workers=len(configured_roles)) as workers:
+    last_health_probe = -float("inf")
+    next_pin_check = time.monotonic() + 5
+    refresh = None
+    probe_pins = config["cli"].copy()
+    probe_generations = repin_generations.copy()
+    with (ThreadPoolExecutor(max_workers=len(configured_roles)) as workers,
+          ThreadPoolExecutor(max_workers=1) as probes):
         try:
             while caller.session_id == active_console_session_id():
                 now = time.monotonic()
@@ -1481,12 +1513,48 @@ def main():
                 if now >= next_pin_check:
                     pins_changed = refresh_pins()
                     next_pin_check = now + 5
-                if (pins_changed or now - last_health_probe >= 60.0 or
-                        any(_cli_file_state(paths) != state for _, paths, state in observations.values())):
-                    probe()
-                    if "zcode" in configured_roles:
-                        _recover_zcode_attempts(public.parent / "zcode-profile")
-                    last_health_probe = time.monotonic()
+                if pins_changed:
+                    last_health_probe = -float("inf")
+                    for role in configured_roles:
+                        if (probe_pins.get(role) != config["cli"][role]
+                                or probe_generations.get(role) != repin_generations.get(role)):
+                            observations.pop(role, None)
+                            catalog.pop(role, None)
+                            effort_catalog.pop(role, None)
+                            if role == "zcode":
+                                zcode_selection_digest = None
+                if refresh is not None and refresh.done():
+                    try:
+                        observed, (models, efforts, selection) = refresh.result()
+                    except (OSError, RuntimeError, ValueError):
+                        observed, (models, efforts, selection) = {}, ({}, {}, None)
+                    if probe_pins == config["cli"] and probe_generations == repin_generations:
+                        prior = observations.get("antigravity")
+                        updated = observed.get("antigravity")
+                        if prior and updated and prior[0] == updated[0] and not models.get("antigravity"):
+                            if catalog.get("antigravity"):
+                                models["antigravity"] = catalog["antigravity"]
+                                efforts["antigravity"] = effort_catalog.get("antigravity", {})
+                        observations = observed
+                        catalog = {role: rows for role, rows in models.items() if role in observations}
+                        effort_catalog = {role: rows for role, rows in efforts.items() if role in catalog}
+                        zcode_selection_digest = selection if "zcode" in catalog else None
+                    refresh = None
+                changed_files = {role for role, (_, paths, state) in observations.items()
+                                 if _cli_file_state(paths) != state}
+                for changed_role in changed_files:
+                    observations.pop(changed_role, None)
+                    catalog.pop(changed_role, None)
+                    effort_catalog.pop(changed_role, None)
+                    if changed_role == "zcode":
+                        zcode_selection_digest = None
+                if changed_files:
+                    last_health_probe = -float("inf")
+                if refresh is None and now - last_health_probe >= 60.0:
+                    probe_pins = config["cli"].copy()
+                    probe_generations = repin_generations.copy()
+                    refresh = probes.submit(probe, probe_pins, probe_generations)
+                    last_health_probe = now
                 for role in configured_roles:
                     if role in running:
                         if running[role].poll(call, role):

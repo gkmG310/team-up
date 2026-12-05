@@ -751,7 +751,9 @@ class HeadlessDesktopTests(unittest.TestCase):
                       "exited", 0, b'{"status":"SUCCESS","conversation_id":"session-agy"}', b"")) as launch):
                 receipt = desktop.run_job("antigravity", {}, root, run, threading.Event())
                 self.assertEqual(receipt["outcome"], "completed", receipt)
-                self.assertEqual(launch.call_args.args[0][1:5], ["--model", model, "--effort", "high"])
+                argv = launch.call_args.args[0]
+                self.assertEqual(argv[1:3], ["--model", model])
+                self.assertNotIn("--effort", argv)
                 for change in ({"requestedModel": "unknown-model"}, {"requestedEffort": "medium"},
                                {"approvedModelOverride": None}, {"cliIdentity": None},
                                {"approvedModelOverride": {**approval, "cliIdentityDigest": "0" * 64}},
@@ -760,7 +762,7 @@ class HeadlessDesktopTests(unittest.TestCase):
                     with self.subTest(change=change):
                         failure = desktop.run_job("antigravity", {}, root, {**run, **change}, threading.Event())
                         self.assertEqual(failure["outcome"], "launch_failed", failure)
-                        self.assertIn(failure["reasonCode"], ("cli_pin", "bad_model_override"))
+                        self.assertIn(failure["reasonCode"], ("cli_pin", "bad_model_override", "bad_effort_override"))
                 launch.assert_called_once()
                 probe.assert_not_called()
         model_only = {**run, "approvedModelOverride": {**approval, "effort": None}}
@@ -1693,10 +1695,15 @@ class HeadlessDesktopTests(unittest.TestCase):
                 **run, "resumeSessionId": "thread-1234", "resumeTaskId": "TASK-5CLI", "resumeWorkspace": str(worktree), "resumeTurns": 1, "contextRatio": 0.2,
             })
             self.assertEqual(
-                argv_codex_2[:8],
+                argv_codex_2[:7],
                 [str(codex_exe), "exec", "resume", "--json", "--skip-git-repo-check",
-                 "-c", 'sandbox_mode="workspace-write"', "thread-1234"],
+                 "-c", 'sandbox_mode="workspace-write"'],
             )
+            self.assertEqual(argv_codex_2[-2], "thread-1234")
+            for argv in (argv_codex_1, argv_codex_2):
+                self.assertIn('windows.sandbox="mxc"', argv)
+                self.assertIn('approval_policy="never"', argv)
+                self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
             argv_oc_2 = desktop.command("opencode", oc_exe, worktree, {
                 **run, "resumeSessionId": "ses_oc_99", "resumeTaskId": "TASK-5CLI", "resumeWorkspace": str(worktree), "resumeTurns": 1,
             })

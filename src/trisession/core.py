@@ -1827,6 +1827,7 @@ class Service:
         "task_conclusions_summary": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
         "export_project_bundle": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
         "cancel_managed_task": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
+        "task_final_reapply": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
         "blueprint_context": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "register_blueprint_revision": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "rebind_session": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
@@ -3644,7 +3645,8 @@ class Service:
                         conn.execute("COMMIT")
                     return {"ok": True, "approvalPolicy": req["policy"]}
                 if op in ("propose_task", "task_draft_status", "pending_drafts_summary", "task_conclusions_summary",
-                          "blueprint_context", "export_project_bundle", "register_blueprint_revision", "cancel_managed_task"):
+                          "blueprint_context", "export_project_bundle", "register_blueprint_revision", "cancel_managed_task",
+                          "task_final_reapply"):
                     if not starts_enabled:
                         raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
                     session = self._current_desktop_session()
@@ -3661,6 +3663,10 @@ class Service:
                         from .task_stop_closeout import cancel
 
                         return cancel(self, deployment, req, session)
+                    if op == "task_final_reapply":
+                        from .shared_final_approvals import prepare_desktop_reapply
+
+                        return prepare_desktop_reapply(self, deployment, req, session)
                     if op == "blueprint_context":
                         project = req.get("projectId", "proj-default")
                         pool = req.get("includePool", False)
@@ -3686,6 +3692,9 @@ class Service:
                             context = {"ok": True, "projectWorkspace": physical, "workspacePath": physical, "baseCommit": base}
                         with self.store.connect() as conn:
                             policy = shared_task_start.approval_policy(conn)
+                            if pool:
+                                context["approvalPolicy"] = policy
+                                context["controlRole"] = self._read_live_control_state()[0]
                             if policy != "strict":
                                 from .headless_coordinator import registered_model_efforts, registered_models
                                 from .model_probe import ROLE_MODEL_CATALOG_ROLES
@@ -3933,7 +3942,13 @@ class Service:
         if self.source != "real" or not self._shared_ledger_test or not self._coordinator_service:
             return {"ok": False, "code": unavailable}
         if op_name == "board_diff":
-            valid_fields = set(req) == {"op", "deployment_id", "task_ref", "role"}
+            from .dispatch_spec import CARD_ID
+
+            selector = set(req) & {"role", "card"}
+            valid_fields = (len(selector) == 1 and set(req) - {"readable"} ==
+                            {"op", "deployment_id", "task_ref"} | selector
+                            and ("readable" not in req or req["readable"] is True)
+                            and ("card" not in req or isinstance(req["card"], str) and CARD_ID.fullmatch(req["card"])))
         elif op_name == "board_bakeoff_proposals":
             valid_fields = {"op", "deployment_id", "task_ref"} <= set(req) <= {"op", "deployment_id", "task_ref", "roles"}
         elif op_name == "board_snapshot":
@@ -3943,7 +3958,8 @@ class Service:
         if (not valid_fields
                 or ("task_ref" in req and (not isinstance(req["task_ref"], str) or not TASK_REF.fullmatch(req["task_ref"])))
                 or ((diff or bakeoff) and (not isinstance(req.get("task_ref"), str) or not TASK_REF.fullmatch(req["task_ref"])))
-                or (diff and (not isinstance(req.get("role"), str) or (req["role"] not in ROLES
+                or (diff and "role" in req and (not isinstance(req["role"], str) or (req["role"] not in ROLES
+                           and not (req["role"] == "codex" and req.get("readable") is True)
                            and not (req["role"] == "zcode" and self._zcode_registered()))))
                 or (bakeoff and "roles" in req and (
                     not isinstance(req["roles"], list) or not req["roles"]
@@ -3972,7 +3988,10 @@ class Service:
 
                         if any(_public_ref("TASK", leaf) == req["task_ref"] for leaf in task_ids(conn)):
                             return {"ok": False, "code": "board_diff_not_ready"}
-                        return read_sealed_diff(self, conn, req["task_ref"], req["role"])
+                        if "card" not in req and "readable" not in req:
+                            return read_sealed_diff(self, conn, req["task_ref"], req["role"])
+                        return read_sealed_diff(self, conn, req["task_ref"], req.get("role"),
+                                                card_id=req.get("card"), readable=req.get("readable") is True)
                 if bakeoff:
                     with view.store.connect() as conn:
                         conn.execute("BEGIN")
@@ -4096,7 +4115,7 @@ class Service:
                 if getattr(self, "_production_task_preauth", False):
                     allowed += ("propose_task", "task_draft_status", "pending_drafts_summary", "task_conclusions_summary",
                                 "blueprint_context", "export_project_bundle", "register_blueprint_revision", "cancel_managed_task",
-                                "approval_history_summary", "enqueue_controller_switch",
+                                "task_final_reapply", "approval_history_summary", "enqueue_controller_switch",
                                 "enqueue_rebind_request", "enqueue_policy_request", "enqueue_cli_repin")
                 high_decision_path = (
                     getattr(self, "_approval_desktop_mode", "separate_session") == "same_desktop_high"
@@ -4794,26 +4813,15 @@ class Service:
                 self._ensure_control_tables(conn)
                 now = time.time()
                 if reapply:
-                    latest = conn.execute(
-                        'SELECT request_id,state,expires_at,statement_expires_at,used '
-                        'FROM final_acceptance_approvals WHERE task_id=? ORDER BY created_at DESC LIMIT 1',
-                        (task_id,),
-                    ).fetchone()
+                    latest = gate._latest(conn, task_id)
                     explicit_abandon = bool(latest and abandon_request_id and latest[0] == abandon_request_id
                                             and latest[1] == 'approved' and latest[3] is not None)
                     if abandon_request_id and not explicit_abandon:
                         raise PermissionError('final approval to abandon does not match')
-                    if (not latest or latest[4] or not (explicit_abandon or
-                            latest[1] == 'rejected' or
-                            (latest[1] in ('pending', 'approved') and latest[2] <= now) or
-                            (latest[1] == 'approved' and latest[3] is not None and latest[3] <= now))):
+                    if not (gate._reapplyable(latest, now) or explicit_abandon and not latest[4]):
                         raise PermissionError('final approval cannot be explicitly renewed')
                     if latest[1] in ('pending', 'approved'):
-                        changed = conn.execute("UPDATE final_acceptance_approvals SET state='stale' "
-                                               "WHERE request_id=? AND used=0 AND state=?",
-                                               (latest[0], latest[1]))
-                        if changed.rowcount != 1:
-                            raise PermissionError('final approval changed before renewal')
+                        gate._stale_for_reapply(conn, latest)
                 active = conn.execute(
                     "SELECT request_id,summary_json,card_json,state,expires_at,statement_json "
                     "FROM final_acceptance_approvals WHERE task_id=? AND state IN ('pending','approved') "

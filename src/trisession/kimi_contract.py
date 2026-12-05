@@ -128,6 +128,8 @@ def to_kimi_2_2(snapshot: dict[str, Any]) -> dict[str, Any]:
             "pause": task.get("pause") or {"active": False},
             "historyVerification": task.get("historyVerification") or {},
             **({"dispatchPool": task["dispatchPool"]} if isinstance(task.get("dispatchPool"), dict) else {}),
+            **({"finalApproval": task["finalApproval"]} if isinstance(task.get("finalApproval"), dict) else {}),
+            **({"leadRole": task["leadRole"]} if task.get("leadRole") in ("antigravity", "codex") else {}),
             **({"bakeoff": task["bakeoff"]} if isinstance(task.get("bakeoff"), dict) else {}),
         },
         "agents": agents,

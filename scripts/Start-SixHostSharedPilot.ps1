@@ -602,7 +602,19 @@ try {
         Add-Traversal (Join-Path $root 'attempts') 'S-1-15-2-1' $desktopTraversal
     }
     if ($InstallProduction -and $headlessCli.ContainsKey('zcode')) {
-        New-ProtectedDirectory (Join-Path $root 'zcode-profile') @{$desktopSid='Modify'}
+        $zcodeProfile = Join-Path $root 'zcode-profile'
+        New-ProtectedDirectory $zcodeProfile
+        $inherited = Invoke-Helper @($helper,'inherit-zcode-profile','--config-dir',(Join-Path $root 'private'))
+        if ($inherited.inherited -eq $true) {
+            Set-TrustedOwner $zcodeProfile
+        }
+        # Children inherit from the protected root only after the validated pair
+        # is fully installed and accessible to the same desktop SID.
+        $profileAcl = Get-Acl -LiteralPath $zcodeProfile
+        $profileAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($desktopSid), 'Modify',
+            'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        Set-Acl -LiteralPath $zcodeProfile -AclObject $profileAcl
     }
     New-ProtectedDirectory (Join-Path $root 'package') @{$serviceSid='ReadAndExecute'}
     New-ProtectedDirectory (Join-Path $root 'signer-package') @{$signerSid='ReadAndExecute'}
