@@ -174,7 +174,7 @@ class HighApprovalTests(unittest.TestCase):
             fx.draft["modelOverrides"] = {"dsh": "p/model"}
             for bad in ("high", "max\n-c unsafe=true", 1):
                 fx.draft["effortOverrides"] = {"dsh": bad}
-                self.assertEqual(fx.propose()["code"], "bad_model_override")
+                self.assertEqual(fx.propose()["code"], "bad_effort_override")
             fx.draft["effortOverrides"] = {"dsh": "max"}
             with fx.service.store.connect() as conn:
                 set_approval_policy(conn, "strict")

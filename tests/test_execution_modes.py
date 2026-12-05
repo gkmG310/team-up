@@ -65,7 +65,7 @@ class ExecutionModeTests(unittest.TestCase):
         self.fixture.deployment["attempt_worktree"] = {"pilot_base": "a" * 40}
         with patch.object(self.service, "_zcode_registered", return_value=True):
             self.assertEqual(self.propose(request)["code"], "bad_model_override")
-            self.assertEqual(self.propose({**request, "effortOverrides": {"zcode": "ultra"}})["code"], "bad_model_override")
+            self.assertEqual(self.propose({**request, "effortOverrides": {"zcode": "ultra"}})["code"], "bad_effort_override")
             request["effortOverrides"] = {"zcode": "max"}
             self.assertEqual(self.propose(request)["state"], "pending")
             card = self.fixture.card(request["request_id"])
