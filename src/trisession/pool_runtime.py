@@ -188,6 +188,18 @@ def _operation(service, deployment, execution, role, action, run):
         service._shared_pilot_step_context = None
 
 
+def _checkout_unchanged(service, attempt, root):
+    from .attempt_worktree import _git, _headless_untracked_files, _verify_tree_paths, _worktree_metadata
+
+    meta = service._worktree_validate(attempt, at_base=True)
+    repo, base = Path(meta["staging_repo"]), meta["base"]
+    _verify_tree_paths(root)
+    metadata = _worktree_metadata(repo, root, meta["branch"], base, base)
+    changed = _git(repo, "diff", "--no-renames", "--name-only", "-z", base, "--", ".",
+                   worktree=root, metadata=metadata, output_limit=4096)
+    return not changed and not _headless_untracked_files(repo, root, metadata)
+
+
 def _settle_run(service, deployment, task_id, draft, execution, role, run):
     from .headless_coordinator import _lease, public_reason
     from .shared_task_start import _require_approved_plan
@@ -236,16 +248,8 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
         result["reason"] = reason
         # Only the protected coordinator compares the sealed checkout to the approved base.
         if underlying or reason in dispatch_pool._FAST_FAILURES or dispatch_pool._CLI_EXIT.fullmatch(reason):
-            from .attempt_worktree import _git, _headless_untracked_files, _verify_tree_paths, _worktree_metadata
-
             try:
-                meta = service._worktree_validate(attempt, at_base=True)
-                repo, base = Path(meta["staging_repo"]), meta["base"]
-                _verify_tree_paths(root)
-                metadata = _worktree_metadata(repo, root, meta["branch"], base, base)
-                changed = _git(repo, "diff", "--no-renames", "--name-only", "-z", base, "--", ".",
-                               worktree=root, metadata=metadata, output_limit=4096)
-                result["verified_no_changes"] = not changed and not _headless_untracked_files(repo, root, metadata)
+                result["verified_no_changes"] = _checkout_unchanged(service, attempt, root)
             except (DomainError, OSError, ValueError):
                 result["verified_no_changes"] = False
         if underlying and result.get("verified_no_changes") is True:
@@ -333,8 +337,10 @@ def verify_final_worktrees(service, conn, task_id, approved, *, accepted_history
 
     material = dispatch_pool.final_material(conn, task_id, approved)
     passed = {item["executionTaskId"]: item for item in material["cards"] if item["state"] in dispatch_pool.PASS_STATES}
-    for execution, role, run, outcome, reason in conn.execute(
-            "SELECT execution_task_id,role,run_key,outcome_state,reason "
+    columns = dispatch_pool._run_column_names(conn)
+    infra = "infra_retry" if "infra_retry" in columns else "0"
+    for execution, role, run, outcome, reason, classification in conn.execute(
+            f"SELECT execution_task_id,role,run_key,outcome_state,reason,{infra} "
             "FROM dispatch_pool_runs WHERE task_id=?", (task_id,)):
         if not execution or not outcome:
             raise denied("pool_stop_evidence_required")
@@ -348,6 +354,13 @@ def verify_final_worktrees(service, conn, task_id, approved, *, accepted_history
         item = passed.get(execution)
         if not item:
             dispatch_pool._require_stopped_failure(conn, execution, role, run, reason)
+            if classification == 1:
+                try:
+                    unchanged = _checkout_unchanged(service, attempt, root)
+                except (DomainError, OSError, ValueError):
+                    unchanged = False
+                if not unchanged:
+                    raise denied("pool_infra_worktree_changed")
             continue
         receipt = conn.execute(
             "SELECT * FROM receipts WHERE receipt_id=? AND kind='handback' AND state='accepted' "

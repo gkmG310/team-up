@@ -54,8 +54,9 @@ class TeamUpCliTests(unittest.TestCase):
 
         role = {"availableModels": [{"id": "opencode-go/glm-5.3", "supportedEfforts": ["low", "high", "max"]}],
                 "selectedModel": "opencode-go/glm-5.3"}
+        self.model_roles = {"opencode": role}
         self.server, self.origin, _, self.db = self.fixture._start_server(
-            cli_token=self.token, draft_call=call, models_provider=lambda **_: {"roles": {"opencode": role}},
+            cli_token=self.token, draft_call=call, models_provider=lambda **_: {"roles": self.model_roles},
             quota_pools_provider=lambda **_: self.quota_snapshot, pending_drafts_provider=lambda **_: [],
         )
         self.headers = {"X-TeamUp-CLI-Token": self.token, "Content-Type": "application/json"}
@@ -443,6 +444,7 @@ class TeamUpCliTests(unittest.TestCase):
                              "cliReadyRoles": ["dsh", "antigravity"], "modelOverrideCatalog": {"antigravity": ["gemini-3"]}}
         self.quota_snapshot = {"pools": {"agy": {"status": "ok", "subPools": [
             {"name": "Gemini", "remainingRatio": 0.64}, {"name": "Claude/GPT", "remainingRatio": 0.0},
+            {"name": "Gemini Argon 每周", "remainingRatio": 0.01},
         ]}}, "bindings": {"antigravity": "agy"}}
         data = self.spec(self.project())
         del data["spec"]["participants"]
@@ -458,6 +460,24 @@ class TeamUpCliTests(unittest.TestCase):
         self.assertIn({"code": "controller_binding_required", "requested": "codex", "current": "antigravity"},
                       ready["warnings"])
         self.assertEqual([op for op, _ in self.requests], ["blueprint_context"])
+        self.model_roles["antigravity"] = {"defaultModel": "gemini-3", "availableModels": [{"id": "gemini-3"}]}
+        del data["spec"]["modelOverrides"]
+        status, preview = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": True, "approvalMode": "auto"})
+        self.assertEqual(status, 200, preview)
+        ag = next(item for item in preview["readiness"]["roles"] if item["role"] == "antigravity")
+        self.assertEqual((ag["modelId"], ag["remainingPercent"]), ("gemini-3", 64))
+        self.assertNotIn("approval_mode_mismatch", {item["code"] for item in preview["readiness"]["warnings"]})
+        status, preview = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": True, "approvalMode": "turbo"})
+        self.assertEqual(status, 200, preview)
+        self.assertIn({"code": "approval_mode_mismatch", "requested": "turbo", "current": "auto"},
+                      preview["readiness"]["warnings"])
+        del self.model_roles["antigravity"]
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO workbench_role_models VALUES ('antigravity','gemini-stale','high',1)")
+        status, preview = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": True})
+        self.assertEqual(status, 200, preview)
+        ag = next(item for item in preview["readiness"]["roles"] if item["role"] == "antigravity")
+        self.assertEqual((ag["modelId"], ag["remainingPercent"]), (None, None))
         self.pool_context = {"controlRole": "codex", "approvalPolicy": "strict"}
         data["spec"]["cards"][0]["eligibleRoles"] = ["zcode"]
         data["spec"]["modelOverrides"] = {"zcode": "fixture"}
@@ -479,7 +499,6 @@ class TeamUpCliTests(unittest.TestCase):
                 "rescueByLead": False, "allowPartialAcceptance": True}
         self.set_wait_start(request, "committed", taskId=native, projectId=project, taskFailure="all_cards_failed",
                             retry={"leadRole": "codex", "spec": spec})
-        self.invoke_wait("--task", request, "--until", "terminal", "--timeout", "5")
         self.assertEqual(self.request("GET", f"/api/cli/tasks?task={ref}&retry_failed=1", headers=self.browser)[0], 403)
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder) / "retry.json"
@@ -490,7 +509,7 @@ class TeamUpCliTests(unittest.TestCase):
             result = self.wait_cli_result(proc.returncode, proc.stdout, proc.stderr)
             self.assertEqual(json.loads(out.read_bytes()), spec)
             self.assertEqual(result["preview"]["state"], "preview")
-            self.assertEqual([op for op, _ in self.requests], ["task_draft_status", "blueprint_context"])
+            self.assertEqual([op for op, _ in self.requests], ["task_draft_status", "task_draft_status", "blueprint_context"])
             proc = subprocess.run(command, capture_output=True, env=env, timeout=10)
             self.assertEqual(self.wait_cli_result(proc.returncode, proc.stdout, proc.stderr, expected=1)["code"],
                              "retry_output_exists")
@@ -653,6 +672,40 @@ class TeamUpCliTests(unittest.TestCase):
                     self.assertEqual(error.exception.code, "invalid_export_query")
                     self.assertFalse(target.exists())
         self.assertNotIn("export_project_bundle", [operation for operation, _ in self.requests])
+
+    def test_retry_out_does_not_enter_a_junction_ancestor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside"
+            nested = outside / "child"
+            nested.mkdir(parents=True)
+            link = root / "link"
+            if os.name == "nt":
+                result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            else:
+                link.symlink_to(outside, target_is_directory=True)
+            try:
+                with self.assertRaises(teamup_cli.CliError) as failure:
+                    teamup_cli.write_new_file(link / "child/retry.json", b"{}", kind="retry")
+                self.assertEqual(failure.exception.code, "invalid_retry_path")
+                self.assertEqual(list(nested.iterdir()), [])
+            finally:
+                if os.name == "nt":
+                    link.rmdir()
+                else:
+                    link.unlink()
+
+    @unittest.skipUnless(os.name == "nt", "requires Win32 directory handles")
+    def test_retry_output_holds_ancestor_identity_until_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "original"
+            (parent / "child").mkdir(parents=True)
+            with teamup_cli._pin_output_ancestors(parent / "child/result.json", "retry"):
+                with self.assertRaises(PermissionError):
+                    parent.rename(root / "moved")
 
     def test_export_help_and_exclusive_output(self):
         for command, expected in (("dispatch", ["participants", "modelOverrides", "8000", "/**"]),

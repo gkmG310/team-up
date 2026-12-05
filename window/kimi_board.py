@@ -2614,6 +2614,7 @@ def make_handler(
                     self._cli_task_wait_get(params)
                     return
                 if "retry_failed" in params:
+                    _reconcile_pending_draft_links(force=True)
                     self._cli_retry_failed_get(params)
                     return
                 if not set(params) <= {"list", "archived", "project_id", "task"}:
@@ -2747,21 +2748,33 @@ def make_handler(
             roles = []
             for role, mode in wire["executionModes"].items():
                 model = wire["modelOverrides"].get(role)
+                if model is None and role == "antigravity" and mode == "cli":
+                    if callable(models_provider):
+                        entry = self._get_models_snapshot().get("roles", {}).get(role, {})
+                        model = model_probe._valid_model_id(entry.get("selectedModel"))
+                    else:
+                        model = model_probe.cached_antigravity_default_model()
+                raw = (model or "").lower()
                 pool_id = bindings.get(role)
                 bucket = pools.get(pool_id) if isinstance(pool_id, str) else None
                 bucket = bucket if isinstance(bucket, dict) else {}
                 ranked = []
-                if bucket.get("status") == "ok" and not bucket.get("stale"):
+                if (bucket.get("status") == "ok" and not bucket.get("stale")
+                        and (role != "antigravity" or raw)):
                     for window in bucket.get("subPools") or []:
                         if not isinstance(window, dict):
                             continue
                         name = str(window.get("name") or window.get("label") or "").lower()
-                        raw = (model or "").lower()
                         score = 2 if raw and name == raw else 0
-                        if raw and not score:
-                            family = ("gemini" if "gemini" in raw else
-                                      r"claude|gpt|3p|opus|sonnet" if re.search(r"claude|gpt|opus|sonnet|haiku", raw) else "")
-                            score = int(bool(family and re.search(family, name)))
+                        if role == "antigravity" and raw and not score:
+                            if "argon" in raw:
+                                score = int("argon" in name and "gemini" in name)
+                            elif "gemini" in raw:
+                                score = int("gemini" in name and "argon" not in name)
+                            elif re.search(r"claude|gpt|opus|sonnet|haiku|(^|[-_/])o[134]([-_.]|$)", raw):
+                                score = int(bool(re.search(r"claude|gpt|3p|opus|sonnet", name)))
+                            if not score:
+                                continue
                         ratio, pct = window.get("remainingRatio"), window.get("pct")
                         if type(ratio) in (int, float) and 0 <= ratio <= 1:
                             ranked.append((score, ratio * 100))
@@ -2791,11 +2804,6 @@ def make_handler(
                     raise _DispatchRejection(code, **details)
                 warnings.append({"code": code, **details})
 
-            if "approvalMode" in data:
-                if not isinstance(requested, str) or requested not in APPROVAL_POLICIES:
-                    raise _DispatchRejection("approval_mode_mismatch", current=live_policy)
-                if live_policy != requested:
-                    readiness_issue("approval_mode_mismatch", requested=requested, current=live_policy)
             spec = data.get("spec")
             pool = {}
             if "spec" in data:
@@ -2822,6 +2830,11 @@ def make_handler(
             bp["scope"] = prompt
             live_policy = context.get("approvalPolicy") or live_policy
             live_role = context.get("controlRole") or live_role
+            if "approvalMode" in data:
+                if not isinstance(requested, str) or requested not in APPROVAL_POLICIES:
+                    raise _DispatchRejection("approval_mode_mismatch", current=live_policy)
+                if live_policy != requested:
+                    readiness_issue("approval_mode_mismatch", requested=requested, current=live_policy)
             if pool:
                 if (requested or live_policy) == "strict":
                     readiness_issue("pool_cli_policy_required")

@@ -426,6 +426,13 @@ def _probe_antigravity(home: Path, pin: object) -> dict[str, Any]:
         return deepcopy(result)
 
 
+def cached_antigravity_default_model() -> str | None:
+    cached = _AGY_CATALOG_CACHE
+    if cached and cached[1] > time.monotonic() and not cached[2].get("stale"):
+        return _valid_model_id(cached[2].get("defaultModel"))
+    return None
+
+
 def _probe_codex(
     home: Path,
     db_provs: list[dict[str, Any]],

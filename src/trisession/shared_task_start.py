@@ -674,14 +674,14 @@ def _retry_pool_draft(conn, task_id, status, approved):
         suffix = "\n上轮失败：" + (reason or "执行待核")
         if any(value != redact_secrets_only(value) for value in [card["cardId"], *card["paths"]]):
             raise _denied("retry_spec_unavailable")
-        cards.append({**card, "title": redact_secrets_only(card["title"]),
+        cards.append({**card, "title": redact_secrets_only(card["title"])[:160].rstrip(),
                       "summary": redact_secrets_only(card["summary"])[:1200 - len(suffix)] + suffix})
     if not cards:
         return {"code": "retry_no_failed_cards"}
     spec = {
         "title": ("返工 · " + redact_secrets_only(approved["title"]))[:160],
-        "goal": redact_secrets_only(approved.get("goal") or approved["scope"]),
-        "scope": redact_secrets_only(approved["scope"]),
+        "goal": redact_secrets_only(approved.get("goal") or approved["scope"])[:MAX_DISPATCH_TEXT].rstrip(),
+        "scope": redact_secrets_only(approved["scope"])[:MAX_DISPATCH_TEXT].rstrip(),
         "cards": cards,
         "rescueByLead": approved["rescueByLead"],
         "allowPartialAcceptance": approved["allowPartialAcceptance"],

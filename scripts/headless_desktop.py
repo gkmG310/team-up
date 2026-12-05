@@ -1023,7 +1023,7 @@ def probe_configured_clis(
 
 def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = False, session_cache=None,
             enrollment_pin=None, repin_generation=0):
-    started_at = time.monotonic()
+    cli_elapsed = 0.0
     stdout, stderr, code, native_id = b"", b"", 0, None
     reason, win_error = "worktree_identity", None
     verify_extra: dict[str, object] = {}
@@ -1148,8 +1148,13 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 return HeadlessProcessResult("timeout", 1, b"", b"")
             env = _child_env(role, zcode_profile=zcode_profile, zcode_config=zcode_config, zcode_executable=cli,
                              kimi_effort=effective_run.get("requestedEffort"))
-            return run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), remaining),
-                                        cancelled=stop.is_set, env=env, stall_timeout=STALL_TIMEOUT_SECONDS)
+            nonlocal cli_elapsed
+            launched_at = time.monotonic()
+            try:
+                return run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), remaining),
+                                            cancelled=stop.is_set, env=env, stall_timeout=STALL_TIMEOUT_SECONDS)
+            finally:
+                cli_elapsed += time.monotonic() - launched_at
 
         for turn_idx in range(1, max_turns + 1):
             if stop.is_set():
@@ -1331,7 +1336,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         else:
             session_cache.pop(role, None)
     receipt = {"outcome": outcome, "reasonCode": reason, "exitCode": code,
-               "runtimeMs": min(3600000, max(0, int((time.monotonic() - started_at) * 1000))),
+               "runtimeMs": min(3600000, max(0, int(cli_elapsed * 1000))),
                "outputSha256": hashlib.sha256(len(stdout).to_bytes(8, "big") + stdout + stderr).hexdigest(),
                "sessionSha256": hashlib.sha256(native_id.encode()).hexdigest() if outcome == "completed" else "",
                **verify_extra, **receipt_identity,
@@ -1406,7 +1411,8 @@ class _WorkerRun:
         """Return true once the finish request has a definitive response."""
         if not self.future.done():
             response = call(role, "headless_status", runId=self.run_id)
-            if response.get("ok") is True and response.get("active") is False:
+            if response and ((response.get("ok") is True and response.get("active") is False)
+                             or response.get("code") == "headless_run_stale"):
                 self.stop.set()
             return False
         if time.monotonic() < self.finish_retry_at:
@@ -1414,12 +1420,18 @@ class _WorkerRun:
         if self.finish_result is None:
             self.finish_result = _completed_worker_result(self.future)
         response = call(role, "headless_finish", runId=self.run_id, result=self.finish_result)
+        if response is None:
+            return False
         if not response or response.get("code") in ("headless_storage_unavailable", "pipe_handler_error"):
             # Retain the exact stop evidence and keep this role occupied while the ledger recovers.
             self.finish_retry_at = time.monotonic() + self.finish_retry_delay
             self.finish_retry_delay = min(2 * self.finish_retry_delay, IDLE_WAIT_SECONDS)
             return False
         return True
+
+
+def _runner_pipe_timeout(op, configured):
+    return min(2.0, configured) if op == "headless_status" else max(15.0, configured)
 
 
 def main():
@@ -1454,7 +1466,30 @@ def main():
     effort_catalog = {}
     zcode_selection_digest = None
 
+    def pipe_exchange(op, payload):
+        try:
+            reply = call_admin_pipe(
+                descriptor["coordinator_pipe"], payload,
+                timeout_sec=_runner_pipe_timeout(op, descriptor["pipe_io_timeout_sec"]),
+                expected_server_sid=descriptor["service_sid"], expected_server_mode=descriptor["service_sid_mode"],
+                require_server_identity=True,
+            )
+            return reply if isinstance(reply, dict) else {}
+        except (OSError, ValueError, RuntimeError):
+            return {}
+
     def call(role, op, **values):
+        pending = inflight.get(role)
+        if pending is not None:
+            sent_op, sending = pending
+            if not sending.done():
+                return None
+            del inflight[role]
+            if sent_op == op:
+                return sending.result()
+        if op == "headless_take" and role in take_payloads:
+            inflight[role] = op, exchanges.submit(pipe_exchange, op, take_payloads[role])
+            return None
         observation = observations.get(role)
         if op in ("headless_take", "headless_status", "headless_finish"):
             values["cliIdentity"] = observation[0] if observation is not None else None
@@ -1468,17 +1503,16 @@ def main():
                     values["availableEfforts"] = effort_catalog[role]
                 if role == "zcode" and zcode_selection_digest:
                     values["zcodeSelectionDigest"] = zcode_selection_digest
-        try:
-            return call_admin_pipe(
-                descriptor["coordinator_pipe"], {"op": op, "role": role, "runnerProof": config["credential"], **values},
-                # Six requests plus the one-second loop sleep fit within the heartbeat window.
-                timeout_sec=min(2.0, descriptor["pipe_io_timeout_sec"]),
-                expected_server_sid=descriptor["service_sid"], expected_server_mode=descriptor["service_sid_mode"],
-                require_server_identity=True,
-            )
-        except (OSError, ValueError, RuntimeError):
-            return {}
+        payload = {"op": op, "role": role, "runnerProof": config["credential"], **values}
+        if op == "headless_take":
+            # A timed-out response may have granted the original lease. Keep
+            # its identity and catalog, even when a newer probe completes.
+            take_payloads[role] = payload
+        inflight[role] = op, exchanges.submit(pipe_exchange, op, payload)
+        return None
 
+    take_payloads = {}
+    inflight = {}
     running = {}
     requests = {}
     idle_until = {}
@@ -1527,6 +1561,7 @@ def main():
     probe_pins = config["cli"].copy()
     probe_generations = repin_generations.copy()
     with (ThreadPoolExecutor(max_workers=len(configured_roles)) as workers,
+          ThreadPoolExecutor(max_workers=len(configured_roles)) as exchanges,
           ThreadPoolExecutor(max_workers=2) as probes):
         try:
             while caller.session_id == active_console_session_id():
@@ -1538,7 +1573,7 @@ def main():
                     except Exception:
                         refreshed_pins = {}
                     for role, (pin, generation) in refreshed_pins.items():
-                        if role not in running and (generation != repin_generations.get(role, 0)
+                        if role not in running and role not in take_payloads and (generation != repin_generations.get(role, 0)
                                                     or config["cli"][role] != pin):
                             config["cli"][role] = pin
                             repin_generations[role] = generation
@@ -1625,8 +1660,11 @@ def main():
                     if role not in requests:
                         requests[role] = secrets.token_hex(32)
                     response = call(role, "headless_take", runId=requests[role])
+                    if not response or response.get("code") in ("headless_storage_unavailable", "pipe_handler_error"):
+                        continue
+                    del take_payloads[role]
                     run = response.get("run")
-                    if response.get("ok") and run and (
+                    if response.get("ok") and isinstance(run, dict) and (
                             run.get("id") == requests[role] or
                             run.get("poolTakeRequest") == requests[role] and
                             HEX.fullmatch(str(run.get("id") or ""))):
@@ -1644,13 +1682,15 @@ def main():
                                 and 1 <= wait <= IDLE_WAIT_SECONDS):
                             idle_until[role] = time.monotonic() + wait
                 wake = min((idle_until.get(role, 0) for role in configured_roles if role not in running), default=0)
-                time.sleep(max(1, min(IDLE_WAIT_SECONDS, wake - time.monotonic())) if not running else 1)
+                time.sleep(max(1, min(IDLE_WAIT_SECONDS, wake - time.monotonic())) if not (running or inflight) else 1)
         finally:
             for probe_future in (refresh, pin_refresh):
                 if probe_future is not None:
                     probe_future.cancel()
             for run in running.values():
                 run.stop.set()
+            for _, exchange in inflight.values():
+                exchange.cancel()
     return 0
 
 

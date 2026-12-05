@@ -336,17 +336,24 @@ class HeadlessDesktopTests(unittest.TestCase):
 
         future = Future()
         run = desktop._WorkerRun("f" * 64, future, threading.Event())
-        call = Mock(side_effect=[{"ok": False, "code": "pipe_handler_error"}, {"ok": True, "active": False},
-                                 {"ok": False, "code": "headless_run_stale"}])
-        self.assertFalse(run.poll(call, "antigravity"))
-        self.assertFalse(run.stop.is_set())
+        stale = {"ok": False, "code": "headless_run_stale"}
+        call = Mock(side_effect=[None, {"ok": False, "code": "pipe_handler_error"},
+                                 {"ok": False, "code": "headless_storage_unavailable"}, stale, None, stale])
+        for _ in range(3):
+            self.assertFalse(run.poll(call, "antigravity"))
+            self.assertFalse(run.stop.is_set())
         self.assertFalse(run.poll(call, "antigravity"))
         self.assertTrue(run.stop.is_set())
         call.assert_called_with("antigravity", "headless_status", runId=run.run_id)
         receipt = {"outcome": "cancelled"}
         future.set_result(receipt)
+        self.assertFalse(run.poll(call, "antigravity"))
+        self.assertEqual(run.finish_retry_at, 0)
         self.assertTrue(run.poll(call, "antigravity"))
         call.assert_called_with("antigravity", "headless_finish", runId=run.run_id, result=receipt)
+        self.assertEqual(desktop._runner_pipe_timeout("headless_status", 20), 2)
+        self.assertEqual(desktop._runner_pipe_timeout("headless_take", 8), 15)
+        self.assertEqual(desktop._runner_pipe_timeout("headless_finish", 20), 20)
 
     def test_antigravity_permission_refusal_remains_a_bounded_failure(self):
         log = b"permission check failed for command dir: user denied permission to run command"
@@ -1243,8 +1250,20 @@ class HeadlessDesktopTests(unittest.TestCase):
                 self.assertNotIn("verifyConfigSha256", r_nomat)
 
                 # With verifyMaterial: passes & attaches 5-tuple attestation
-                r1 = desktop.run_job("antigravity", ag_pin, root, mat_run, threading.Event(), session_cache=session_cache)
+                simulated_clock = [desktop.time.monotonic()]
+                hook = desktop.verify_hooks.run_lease_verify_hooks
+                def model_call(*_args, **_kwargs):
+                    simulated_clock[0] += 1.25
+                    return proc_spy.return_value
+                def verify_call(*_args, **_kwargs):
+                    simulated_clock[0] += 90.0
+                    return hook.return_value
+
+                with patch.object(desktop.time, "monotonic", side_effect=lambda: simulated_clock[0]), \
+                        patch.object(proc_spy, "side_effect", model_call), patch.object(hook, "side_effect", verify_call):
+                    r1 = desktop.run_job("antigravity", ag_pin, root, mat_run, threading.Event(), session_cache=session_cache)
                 self.assertEqual(r1["outcome"], "completed")
+                self.assertEqual(r1["runtimeMs"], 1250)
                 self.assertEqual(r1["verifyConfigSha256"], "1" * 64)
                 self.assertEqual(r1["verifyPassedCount"], 2)
                 self.assertEqual(r1["verifyRequiredPassed"], 1)

@@ -1,6 +1,7 @@
 """JSON client for the Team Up desktop user's loopback workbench."""
 
 import argparse
+from contextlib import contextmanager
 import base64
 import hashlib
 import hmac
@@ -181,27 +182,106 @@ def read_file(path, limit, *, size_error="input_too_large"):
         raise CliError("input_file_unreadable") from None
 
 
-def write_new_file(path, content, *, kind):
-    if os.name == "nt" and (path.is_reserved() or any(":" in part for part in path.parts if part != path.anchor)):
-        raise CliError(f"invalid_{kind}_path")
-    temporary = None
+def _output_directory_identity(path, kind):
+    identities = []
+    for directory in path.parents:
+        st = directory.lstat()
+        if (not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode)
+                or getattr(st, "st_file_attributes", 0) & 0x400):
+            raise CliError(f"invalid_{kind}_path")
+        identities.append((st.st_dev, st.st_ino))
+    if os.path.lexists(path):
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
+            raise CliError(f"invalid_{kind}_path")
+    return identities
+
+
+@contextmanager
+def _pin_output_ancestors(path, kind):
+    if os.name != "nt":
+        yield
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    class FileTag(ctypes.Structure):
+        _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handles = []
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if os.name == "nt":
-            os.rename(temporary, path)
-        else:
-            os.link(temporary, path)
+        for directory in reversed(path.parents):
+            # Read attributes, share reads and writes, and deny directory replacement while publishing.
+            handle = kernel.CreateFileW(str(directory), 0x80, 0x3, None, 3, 0x02200000, None)
+            if not handle or handle == ctypes.c_void_p(-1).value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            handles.append(handle)
+            tag = FileTag()
+            if not kernel.GetFileInformationByHandleEx(handle, 9, ctypes.byref(tag), ctypes.sizeof(tag)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if tag.tag or tag.attributes & 0x400 or not tag.attributes & 0x10:
+                raise CliError(f"invalid_{kind}_path")
+        yield
+    finally:
+        for handle in reversed(handles):
+            kernel.CloseHandle(handle)
+
+
+def _regular_output_identity(st, kind):
+    if not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400 or st.st_nlink != 1:
+        raise CliError(f"invalid_{kind}_path")
+    return st.st_dev, st.st_ino
+
+
+def write_new_file(path, content, *, kind):
+    if (".." in path.parts or os.name == "nt" and (
+            str(path).startswith(("\\\\?\\", "\\\\.\\")) or path.is_reserved()
+            or path.drive and not path.is_absolute()
+            or any(":" in part or part.endswith((" ", ".")) for part in path.parts if part != path.anchor))):
+        raise CliError(f"invalid_{kind}_path")
+    path = path.absolute()
+    try:
+        with _pin_output_ancestors(path, kind):
+            parent_identity = _output_directory_identity(path, kind)
+            temporary = staged_identity = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                    temporary = Path(stream.name)
+                    staged_identity = _regular_output_identity(os.fstat(stream.fileno()), kind)
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if (_output_directory_identity(path, kind) != parent_identity
+                        or _regular_output_identity(temporary.lstat(), kind) != staged_identity):
+                    raise CliError(f"invalid_{kind}_path")
+                if os.name == "nt":
+                    os.rename(temporary, path)
+                    temporary = None
+                else:
+                    os.link(temporary, path)
+                    temporary.unlink()
+                    temporary = None
+            finally:
+                if temporary is not None:
+                    try:
+                        if (_output_directory_identity(temporary, kind) == parent_identity
+                                and _regular_output_identity(temporary.lstat(), kind) == staged_identity):
+                            temporary.unlink(missing_ok=True)
+                    except (CliError, OSError):
+                        pass
     except FileExistsError:
         raise CliError(f"{kind}_output_exists") from None
     except OSError:
         raise CliError(f"{kind}_output_unwritable") from None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def json_object(raw):
@@ -318,6 +398,12 @@ class Workbench:
                 if isinstance(missing, list) and len(missing) <= len(roles) and all(
                         isinstance(role, str) and role in roles for role in missing):
                     details["missingRoles"] = missing
+                if path == "/api/cli/profile/import-legacy" and code == "profile_import_applied_persist_pending":
+                    if parsed.get("applied") is True and parsed.get("profilePersisted") is False:
+                        details.update(applied=True, profilePersisted=False)
+                    confirmation = parsed.get("sha256")
+                    if isinstance(confirmation, str) and re.fullmatch(r"[a-f0-9]{64}", confirmation):
+                        details["sha256"] = confirmation
                 cards = parsed.get("cards")
                 if (code == "diff_card_selector_required" and isinstance(cards, list) and 1 < len(cards) <= 16
                         and all(isinstance(card, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,47}", card) for card in cards)):

@@ -256,7 +256,7 @@ class DispatchPoolTest(unittest.TestCase):
         from trisession.shared_task_start import _retry_pool_draft
         self.assertIsNone(_retry_pool_draft(self.conn, "test-pool", "collecting", self.approved))
 
-    def test_coordinator_seal_latency_does_not_charge_quick_worker_fault(self):
+    def test_worker_runtime_cannot_override_coordinator_wall_clock(self):
         from unittest.mock import patch
 
         with patch("trisession.dispatch_pool.utcnow", return_value="2026-12-05T00:00:00+00:00"):
@@ -264,15 +264,69 @@ class DispatchPoolTest(unittest.TestCase):
             self.stopped_failure("opencode", "a", "headless_cli_exit_3", runtime_ms=1200)
         with patch("trisession.dispatch_pool.utcnow", return_value="2026-12-05T00:01:10+00:00"):
             self.assertEqual(self.finish("opencode", "a", reason="headless_cli_exit_3", unchanged=True), "queued")
-            self.assertEqual(self.conn.execute("SELECT infra_retry FROM dispatch_pool_runs").fetchone(), (1,))
-            self.assertIsNone(self.take("opencode", "b"))
+            self.assertEqual(self.conn.execute("SELECT infra_retry FROM dispatch_pool_runs").fetchone(), (0,))
+            self.assertEqual(self.take("opencode", "b")["attempt"], 2)
 
     def test_stall_and_modified_checkout_charge_real_attempt(self):
-        for run, reason, unchanged in (("a", "headless_stalled", True), ("b", "headless_cli_exit_3", False)):
-            self.assertEqual(self.take("opencode", run)["cardId"], "slow-first")
-            self.stopped_failure("opencode", run, reason)
-            self.assertEqual(self.finish("opencode", run, reason=reason, unchanged=unchanged), "queued")
-        self.assertEqual(self.take("opencode", "c")["attempt"], 3)
+        from unittest.mock import patch
+
+        with patch("trisession.dispatch_pool.utcnow", return_value="2026-12-05T01:00:00+00:00"):
+            for run, reason, unchanged in (("a", "headless_stalled", True), ("b", "headless_cli_exit_3", False)):
+                self.assertEqual(self.take("opencode", run)["cardId"], "slow-first")
+                self.stopped_failure("opencode", run, reason)
+                self.assertEqual(self.finish("opencode", run, reason=reason, unchanged=unchanged), "queued")
+            self.assertIsNone(self.take("opencode", "c"))
+        with patch("trisession.dispatch_pool.utcnow", return_value="2026-12-05T01:00:16+00:00"):
+            self.assertEqual(self.take("opencode", "c")["attempt"], 3)
+
+    def test_legacy_runs_schema_migrates_transactionally_and_refunds_on_its_original_pool(self):
+        from trisession import dispatch_pool
+        from unittest.mock import patch
+
+        self.take("opencode", "a")
+        self.stopped_failure("opencode", "a", "headless_cli_exit_3", runtime_ms=1200)
+        columns = ",".join(dispatch_pool._RUN_COLUMNS)
+        legacy = dispatch_pool._RUNS_DDL.format("legacy_runs").replace("BETWEEN 1 AND 9", "BETWEEN 1 AND 3")
+        legacy = "\n".join(line for line in legacy.splitlines() if
+                           "infra_retry INTEGER" not in line and "verified_no_changes INTEGER" not in line)
+        self.conn.execute(legacy)
+        self.conn.execute(f"INSERT INTO legacy_runs ({columns}) SELECT {columns} FROM dispatch_pool_runs")
+        original = self.conn.execute(f"SELECT {columns} FROM legacy_runs").fetchall()
+        self.conn.execute("DROP TABLE dispatch_pool_runs")
+        self.conn.execute("ALTER TABLE legacy_runs RENAME TO dispatch_pool_runs")
+        self.conn.execute("BEGIN IMMEDIATE")
+        dispatch_pool._ensure_runs_schema(self.conn)
+        self.assertEqual(self.conn.execute(f"SELECT {columns} FROM dispatch_pool_runs").fetchall(), original)
+        self.conn.rollback()
+        self.assertNotIn("infra_retry", dispatch_pool._run_column_names(self.conn))
+        self.assertEqual(self.finish("opencode", "a", reason="headless_cli_exit_3", unchanged=True), "queued")
+        self.assertEqual(self.conn.execute("SELECT infra_retry,verified_no_changes FROM dispatch_pool_runs").fetchone(), (1, 1))
+        with patch("trisession.dispatch_pool._RETRY_COOLDOWN_SECONDS", (0, 0, 0)):
+            for run in "bcd":
+                self.assertEqual(self.take("opencode", run)["attempt"], 1)
+                if run != "d":
+                    self.stopped_failure("opencode", run, "headless_cli_exit_3")
+                    self.finish("opencode", run, reason="headless_cli_exit_3", unchanged=True)
+        self.assertEqual(self.conn.execute("SELECT max(attempt) FROM dispatch_pool_runs").fetchone(), (4,))
+
+    def test_retry_redaction_cannot_expand_beyond_the_dispatch_limits(self):
+        from trisession.shared_task_start import _retry_pool_draft, MAX_DISPATCH_TEXT
+        from unittest.mock import patch
+
+        draft = {**self.approved, "title": "Legacy", "goal": "x" * MAX_DISPATCH_TEXT,
+                 "scope": "x" * MAX_DISPATCH_TEXT,
+                 "cards": [{**self.approved["cards"][0], "title": "x" * 160}]}
+        green = {"terminal": True, "cards": [{"cardId": "fast-first", "state": "failed_exhausted",
+                                             "reasonCode": "headless_no_project_changes"}]}
+        def redacted(text):
+            return text.replace("x", "[SECRET_REDACTED]") if len(text) >= 160 else text
+
+        with patch("trisession.dispatch_pool.projection", return_value=green), \
+                patch("trisession.readable_diff.redact_secrets_only", side_effect=redacted):
+            spec = _retry_pool_draft(self.conn, "test-pool", "pool_closed", draft)["spec"]
+        self.assertEqual((len(spec["goal"]), len(spec["scope"]), len(spec["cards"][0]["title"])),
+                         (MAX_DISPATCH_TEXT, MAX_DISPATCH_TEXT, 160))
+        self.assertTrue(normalize_dispatch_pool(spec))
 
     def test_concurrent_runners_can_only_allocate_one_card(self):
         approvals = normalize_dispatch_pool({"cards": [definition("either-host", ["dsh", "opencode"], "one.py")]})

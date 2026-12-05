@@ -257,16 +257,18 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
     if cancelled is not None and cancelled():
         return HeadlessProcessResult("cancelled", 1, b"", b"")
     api = _kernel()
-    ctypes.set_last_error(0)
-    job = api.CreateJobObjectW(None, job_name)
-    _checked(job)
-    if job_name is not None and ctypes.get_last_error() == 183:
-        api.CloseHandle(job)
-        raise PermissionError("verifier_job_already_exists")
     process = _ProcessInfo()
+    job = None
     stop_attempted = False
     change_watch = None
     try:
+        ctypes.set_last_error(0)
+        job = api.CreateJobObjectW(None, job_name)
+        _checked(job)
+        if job_name is not None and ctypes.get_last_error() == 183:
+            api.CloseHandle(job)
+            job = None
+            raise PermissionError("verifier_job_already_exists")
         if stall_timeout is not None:
             # File/directory names, size and last-write changes, recursively.
             change_watch = api.FindFirstChangeNotificationW(str(workspace), True, 0x1B)
@@ -277,13 +279,8 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         _checked(api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
         with open(os.devnull, "rb") as stdin, _output_streams(on_output) as ((stdout, stderr), readers):
-            try:
-                _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process, env=env,
-                                  **({"appcontainer": appcontainer} if appcontainer is not None else {}))
-            except OSError as exc:
-                if not process.process:
-                    raise JobLaunchUnstarted(exc) from exc
-                raise
+            _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process, env=env,
+                              **({"appcontainer": appcontainer} if appcontainer is not None else {}))
             if readers:
                 stdout.close()
                 stderr.close()
@@ -346,6 +343,10 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             stderr.seek(0)
             out = stdout.read(output_limit)
             return HeadlessProcessResult(status, code.value, out, stderr.read(output_limit - len(out)))
+    except OSError as exc:
+        if not process.process and str(exc) != "verifier_job_already_exists":
+            raise JobLaunchUnstarted(exc) from exc
+        raise
     finally:
         try:
             if process.process and not stop_attempted:

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 from trisession.headless_job import JobLaunchUnstarted, run_headless_process
 
@@ -25,6 +26,17 @@ class HeadlessJobTests(unittest.TestCase):
             with self.assertRaises(JobLaunchUnstarted) as raised:
                 run_headless_process([str(Path(path) / "missing.exe")], Path(path), timeout=5)
             self.assertEqual(raised.exception.winerror, 2)
+
+    def test_prelaunch_kernel_setup_fails_with_no_child_receipt(self):
+        with tempfile.TemporaryDirectory() as path:
+            for operation in ("CreateJobObjectW", "FindFirstChangeNotificationW", "SetInformationJobObject"):
+                with self.subTest(operation=operation):
+                    kernel = Mock()
+                    getattr(kernel, operation).side_effect = OSError("fixture")
+                    with patch("trisession.headless_job._kernel", return_value=kernel):
+                        with self.assertRaises(JobLaunchUnstarted):
+                            run_headless_process([sys.executable], Path(path), timeout=5, stall_timeout=1)
+                    kernel.CreateProcessW.assert_not_called()
 
     def test_inactivity_watch_observes_worktree_without_stdout(self):
         with tempfile.TemporaryDirectory() as path:

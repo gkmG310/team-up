@@ -1237,7 +1237,19 @@ class SixProductionFlowTests(unittest.TestCase):
             })
             return result
 
-        first = take("dsh", "round1", "retry-card")
+        quick = take("dsh", "infra-preface", "retry-card")
+        outcome = broker("dsh", "headless_finish", quick["id"], result={
+            "outcome": "cli_failed", "reasonCode": "cli_exit", "exitCode": 3, "runtimeMs": 1200,
+            "outputSha256": digest("output"), "sessionSha256": "", "cliIdentity": identity,
+        })
+        self.assertEqual(outcome.get("reasonCode") or outcome.get("code"), "headless_cli_exit_3", outcome)
+        start.advance(svc, deployment)
+        with svc.store.connect() as db:
+            recording = db.execute("SELECT infra_retry,verified_no_changes FROM dispatch_pool_runs WHERE run_key=?",
+                                   (quick["id"],)).fetchone()
+        self.assertEqual(tuple(recording), (1, 1))
+        with patch("trisession.dispatch_pool._RETRY_COOLDOWN_SECONDS", (0, 0, 0)):
+            first = take("dsh", "round1", "retry-card")
         slow = take("opencode", "slow1", "failed-card")
         take("codex", "before-rescue", None)
         outcome = finish("dsh", first)
@@ -1275,8 +1287,31 @@ class SixProductionFlowTests(unittest.TestCase):
         self.assertTrue(pool["terminal"])
         self.assertEqual((pool["counts"]["green"], pool["counts"]["red"]), (2, 1))
         self.assertEqual([run["status"] for run in pool["cards"][0]["runs"]],
-                         ["rework_failed", "rework_failed", "failed_exhausted", "rescued_passed"])
+                         ["rework_failed", "rework_failed", "rework_failed", "failed_exhausted", "rescued_passed"])
         self.assertEqual(pool["cards"][1]["reasonCode"], "headless_write_scope_mismatch")
+
+        from trisession import dispatch_pool, pool_runtime
+        from trisession.core import DomainError
+
+        with svc.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            approved = start.approved_card(db, parent)["draft"]
+            signed_material = dispatch_pool.final_material(db, parent, approved)
+            db.execute("UPDATE dispatch_pool_runs SET verified_no_changes=NULL WHERE run_key=?", (quick["id"],))
+            with self.assertRaisesRegex(ValueError, "pool_run_history_changed"):
+                dispatch_pool.final_material(db, parent, approved)
+            db.rollback()
+        drift = Path(quick["workspace"]) / "out-of-scope.py"
+        drift.write_text("drift in released checkout", encoding="utf-8")
+        try:
+            with svc.store.connect() as db:
+                db.execute("BEGIN")
+                self.assertEqual(dispatch_pool.final_material(db, parent, approved), signed_material)
+                with self.assertRaises(DomainError) as failure:
+                    pool_runtime.verify_final_worktrees(svc, db, parent, approved)
+                self.assertEqual(failure.exception.code, "pool_infra_worktree_changed")
+        finally:
+            drift.unlink()
 
     def _verify_terminal_closeout(self, svc, dep, task, queued_id, summary_root, acl):
         from trisession.core import Store
