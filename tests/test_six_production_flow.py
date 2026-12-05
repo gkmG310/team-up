@@ -51,6 +51,16 @@ class SixProductionFlowTests(unittest.TestCase):
         self.run_flow(("dsh", "opencode", "codex"), headless=True, codex_pin=True,
                       external_project=True, pool="partial")
 
+    def test_all_blocked_legacy_run_releases_one_queued_start_after_seal(self):
+        self.run_flow(("dsh",), headless=True, close_failed="automatic")
+
+    def test_active_cancel_waits_for_runner_and_releases_one_queued_start(self):
+        self.run_flow(("dsh",), headless=True, close_failed="explicit")
+
+    def test_all_failed_pool_releases_one_queued_start_without_final_approval(self):
+        self.run_flow(("dsh",), headless=True, codex_pin=True, external_project=True, pool=True,
+                      close_failed="pool")
+
     @unittest.skipUnless(sys.platform == "win32", "requires Windows file-handle checks")
     def test_accepted_dsh_and_codex_close_writes_then_promote_same_approved_request(self):
         self.run_flow(("dsh",), headless=True, codex_pin=True, exclusive_paths={"dsh": ["artifact.txt"]},
@@ -112,7 +122,7 @@ class SixProductionFlowTests(unittest.TestCase):
         self.assertEqual(denied.exception.code, "approval_endpoint_disabled")
 
     def run_flow(self, executors, *, headless=False, live=None, codex_pin=False, exclusive_paths=None,
-                 lead="codex", closeout=False, external_project=False, pool=False):
+                 lead="codex", closeout=False, external_project=False, pool=False, close_failed=None):
         fixture = start_fixture.SharedTaskStartTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -648,9 +658,9 @@ class SixProductionFlowTests(unittest.TestCase):
                             self.assertIsNone(active["windowEndAt"])
                             self.assertIsInstance(active["cards"][0]["runs"][0]["startedAt"], int)
                             self.assertNotIn(take["run"]["taskId"], canonical(active))
-                        run_id = take["run"]["id"]
+                        take_id, run_id = run_id, take["run"]["id"]
                         self.assertTrue(broker("headless_status", runId=run_id)["active"])
-                        self.assertEqual(broker("headless_take", runId=run_id), take)
+                        self.assertEqual(broker("headless_take", runId=take_id), take)
                         waiting = broker("headless_take", runId=digest(role + "-different"))
                         self.assertEqual(waiting, {"ok": True, "run": None, "waitSeconds": 5})
                         with patch("trisession.headless_coordinator._active", return_value=False):
@@ -660,6 +670,10 @@ class SixProductionFlowTests(unittest.TestCase):
                                     "outputSha256": digest("output"), "sessionSha256": digest("cli-session")}
                         if pool:
                             readback["cliIdentity"] = identity
+                        if close_failed:
+                            self._exercise_stop_closeout(svc, dep, fixture, task, run_id, broker, acl,
+                                                         readback, mode=close_failed, execution=take["run"]["taskId"])
+                            return
                         self.assertEqual(broker("headless_finish", runId=run_id,
                                                result={**readback, "hostCompletion": "verified"})["code"],
                                          "headless_result_unverified")
@@ -839,6 +853,16 @@ class SixProductionFlowTests(unittest.TestCase):
                         self.assertEqual(set(bundle_all["refs"].values()), {
                             item["commit"] for item in final["poolFinal"]["cards"] if "commit" in item
                         })
+                        with svc.store.connect() as db:
+                            dropped = db.execute(
+                                "SELECT * FROM dispatch_pool_runs WHERE task_id=? AND card_id='retry-card' "
+                                "AND attempt=1 AND rescue=0", (task,),
+                            ).fetchone()
+                            db.execute("DELETE FROM dispatch_pool_runs WHERE run_key=?", (dropped["run_key"],))
+                        self.assertFalse(svc.handle_coordinator_pipe_request(query, fixture.medium)["ok"])
+                        with svc.store.connect() as db:
+                            db.execute("INSERT INTO dispatch_pool_runs VALUES (" + ",".join("?" for _ in dropped) + ")",
+                                       tuple(dropped))
                     data = base64.b64decode(result["bundleBase64"], validate=True)
                     self.assertEqual(hashlib.sha256(data).hexdigest(), result["sha256"])
                     file = parent / "accepted.bundle"
@@ -860,6 +884,12 @@ class SixProductionFlowTests(unittest.TestCase):
                     with svc.store.connect() as db:
                         db.execute("UPDATE consumed_grants SET proof_json=? WHERE nonce=?", (raw, nonce))
                         db.execute("UPDATE control_state SET generation=generation-1 WHERE id=1")
+                    if pool == "partial":
+                        self.assertFalse(svc._unconfirmed_write_locks())
+                        with svc.store.connect() as db:
+                            db.execute("BEGIN")
+                            valid = start._can_start(svc, db)
+                        self.assertTrue(valid)
                 if closeout:
                     self._verify_terminal_closeout(svc, dep, task, queued_id, summary, acl)
         self.assertEqual(svc.task(task)["acceptance_state"], "accepted")
@@ -892,6 +922,46 @@ class SixProductionFlowTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM task_policy_uses WHERE task_id=?", (task,)).fetchone()[0],
                              0 if pool else 2 * len(executors))
             self.assertEqual(db.execute("SELECT sum(used) FROM final_acceptance_approvals").fetchone()[0], 1)
+
+    def _exercise_stop_closeout(self, svc, deployment, fixture, task, run, broker, acl, readback, *, mode, execution):
+        from trisession.snapshot import _public_ref
+
+        explicit = mode == "explicit"
+        req = fixture.draft["request_id"]
+        queued = "start-" + "d" * 32
+        if mode == "pool":
+            fixture.draft = {key: fixture.draft[key] for key in ("op", "title", "scope", "plan")}
+        fixture.draft["request_id"] = queued
+        self.assertEqual(fixture.propose()["state"], "pending")
+        self.assertEqual(fixture.decide(fixture.card(queued))["state"], "queued")
+        cancel = {"op": "cancel_managed_task", "task_ref": _public_ref("TASK", task), "reason": "fixture stop"}
+        if explicit:
+            blocked = svc.handle_coordinator_pipe_request(cancel, fixture.medium)
+            self.assertEqual(blocked["code"], "cancel_stop_unconfirmed", blocked)
+            self.assertEqual(blocked["state"], "cancel_requested")
+            readback = {**readback, "outcome": "cancelled", "exitCode": 1,
+                        "sessionSha256": "", "reasonCode": "cancelled"}
+        reply = broker("headless_finish", runId=run, result=readback)
+        self.assertEqual(reply["code"], "headless_interrupted_hold" if explicit else "headless_no_project_changes")
+        with patch.object(acl, "verify", side_effect=PermissionError("open writer")):
+            start.advance(svc, deployment)
+        self.assertEqual(svc.attempt(execution, "dsh", 1)["write_state"], "unknown")
+        self.assertEqual(start.draft_status(svc, {"op": "task_draft_status", "request_id": queued}, 5)["state"], "queued")
+        start.advance(svc, deployment)
+        if mode == "pool":
+            self.assertEqual(start.draft_status(svc, {"op": "task_draft_status", "request_id": queued}, 5)["state"], "queued")
+            start.advance(svc, deployment)
+        first = start.draft_status(svc, {"op": "task_draft_status", "request_id": queued}, 5)
+        self.assertEqual(first["state"], "committed", first)
+        self.assertEqual(svc.task(task)["status"], "cancelled" if explicit else "pool_closed")
+        self.assertEqual(svc.attempt(execution, "dsh", 1)["write_state"], "stopped")
+        attempts = start.draft_status(svc, {"op": "task_draft_status", "request_id": req}, 5)
+        self.assertEqual(attempts["taskCancelled"] if explicit else attempts["taskFailure"],
+                         True if explicit else "all_cards_failed" if mode == "pool" else "all_workers_blocked")
+        if explicit:
+            self.assertEqual(svc.handle_coordinator_pipe_request(cancel, fixture.medium)["state"], "cancelled")
+        start.advance(svc, deployment)
+        self.assertEqual(start.draft_status(svc, {"op": "task_draft_status", "request_id": queued}, 5), first)
 
     def _exercise_partial_pool(self, svc, deployment, caller, proof, identity, acl, parent):
         from trisession.snapshot import build_shared_snapshot

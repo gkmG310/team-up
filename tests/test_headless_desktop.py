@@ -284,10 +284,16 @@ class HeadlessDesktopTests(unittest.TestCase):
         failed.set_exception(OSError("private worker diagnostics"))
         result = desktop._completed_worker_result(failed)
         self.assertTrue(coordinator._result_valid(result), result)
-        self.assertEqual(result["outcome"], "cli_failed")
+        self.assertEqual((result["outcome"], result["reasonCode"]), ("launch_failed", "spawn_error"))
         self.assertNotIn("private", json.dumps(result))
         succeeding.set_result({"outcome": "completed"})
         self.assertIs(desktop._completed_worker_result(succeeding), succeeding.result())
+
+    def test_antigravity_permission_refusal_remains_a_bounded_failure(self):
+        log = b"permission check failed for command dir: user denied permission to run command"
+        child = HeadlessProcessResult("exited", 0, b'{"status":"SUCCESS","session_id":"fixture"}', log)
+        self.assertEqual(desktop._worker_outcome("antigravity", child), ("cli_failed", "tool_permission_denied", None))
+        self.assertNotEqual(desktop._worker_outcome("dsh", child)[1], "tool_permission_denied")
 
     def test_zcode_advertises_only_unlocked_verified_default(self):
         catalog = {"defaultModel": "current", "source": "zcode_verified_profile", "supportsEffortOverride": True,

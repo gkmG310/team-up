@@ -60,6 +60,20 @@ class SharedTaskStartTests(unittest.TestCase):
     def propose(self):
         return self.service.handle_coordinator_pipe_request(self.draft, self.medium)
 
+    def test_cancel_pending_draft_is_idempotent_and_old_card_cannot_start(self):
+        self.assertEqual(self.propose()["state"], "pending")
+        pending = self.card()
+        ref = self.draft["request_id"]
+        cancel = {"op": "cancel_managed_task", "task_ref": ref, "reason": "test stopped a draft"}
+        call = self.service.handle_coordinator_pipe_request
+        self.assertFalse(call(cancel, self.high)["ok"])
+        result = call(cancel, self.medium)
+        self.assertEqual(result, {"ok": True, "state": "cancelled", "taskRef": ref})
+        self.assertEqual(call(cancel, self.medium), result)
+        self.assertEqual(self.propose()["state"], "cancelled")
+        self.assertEqual(self.decide(pending)["state"], "cancelled")
+        self.assertEqual(self.service.store.rows("tasks"), [])
+
     def bind_project(self, project_id, repo=None):
         from trisession.lead_router import compute_blueprint_digest
         from trisession.project_repository import inspect_project_repository

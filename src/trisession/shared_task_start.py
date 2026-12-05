@@ -27,7 +27,7 @@ _DRAFT_COLUMNS = "request_id,args_sha,card_json,desktop_session,expires_at,state
 _DRAFT_SCHEMA = (
     "request_id TEXT PRIMARY KEY, args_sha TEXT NOT NULL, card_json TEXT NOT NULL, "
     "desktop_session INTEGER NOT NULL, expires_at REAL NOT NULL, "
-    "state TEXT NOT NULL CHECK(state IN ('pending','queued','rejected','committed','stale')), "
+    "state TEXT NOT NULL CHECK(state IN ('pending','queued','rejected','committed','stale','cancelled')), "
     "task_id TEXT UNIQUE"
 )
 
@@ -59,7 +59,7 @@ def ensure_tables(conn):
     schema = conn.execute("SELECT sql FROM sqlite_master WHERE name='shared_task_drafts' AND type='table'").fetchone()
     if schema is None:
         conn.execute(f"CREATE TABLE shared_task_drafts ({_DRAFT_SCHEMA})")
-    elif "'queued'" not in schema[0]:
+    elif "'queued'" not in schema[0] or "'cancelled'" not in schema[0]:
         conn.execute("SAVEPOINT queue_schema")
         try:
             conn.execute(f"CREATE TABLE shared_task_drafts_v3 ({_DRAFT_SCHEMA})")
@@ -600,6 +600,14 @@ def draft_status(service, request, session):
                 result["taskAccepted"] = True
             elif task and task[0] == "cancelled":
                 result["taskCancelled"] = True
+            elif task and task[0] == "pool_closed":
+                if "cards" in card["draft"]:
+                    from .dispatch_pool import projection
+
+                    pool = projection(conn, row[2], card["draft"])
+                    result["taskFailure"] = "pool_partial_disallowed" if pool["passedCount"] else "all_cards_failed"
+                else:
+                    result["taskFailure"] = "all_workers_blocked"
             returned = [
                 role for role, meta in conn.execute(
                     "SELECT b.role,a.worktree_json FROM branches b LEFT JOIN attempts a ON a.task_id=b.task_id "
@@ -1100,6 +1108,29 @@ def advance(service, deployment):
         session = service._current_desktop_session()
         if session is None:
             return
+        from .task_stop_closeout import all_legacy_workers_blocked, close as close_stopped_task
+
+        with service.store.connect() as conn:
+            closing = conn.execute(
+                "SELECT t.task_id,t.cancel_state,t.cancel_reason FROM tasks t "
+                "JOIN task_preauthorizations p ON p.task_id=t.task_id "
+                "WHERE t.status NOT IN ('accepted','cancelled','pool_closed') AND p.revoked=0",
+            ).fetchall() if _has_table(conn, "task_preauthorizations") else []
+            stopped_card = approved_card(conn, closing[0][0]) if len(closing) == 1 else None
+        if stopped_card:
+            closing_id, cancel_state, cancel_reason = closing[0]
+            cancelled = cancel_state == "requested"
+            blocked = ("cards" not in stopped_card["draft"] and all_legacy_workers_blocked(service, closing_id, stopped_card))
+            if cancelled or blocked:
+                try:
+                    close_stopped_task(service, deployment, closing_id, stopped_card,
+                                       reason=cancel_reason or ("人工终止" if cancelled else "all_workers_blocked"),
+                                       cancelled=cancelled)
+                except (DomainError, OSError):
+                    pass
+                else:
+                    _promote(service, deployment, session)
+                return
         task_id = ""
         roles = ()
         policy = "auto"
@@ -1119,7 +1150,7 @@ def advance(service, deployment):
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
             current = conn.execute("SELECT t.task_id FROM tasks t JOIN task_preauthorizations p "
-                                   "ON p.task_id=t.task_id WHERE t.status NOT IN ('accepted','cancelled','paused') "
+                                   "ON p.task_id=t.task_id WHERE t.status NOT IN ('accepted','cancelled','paused','pool_closed') "
                                    "AND p.revoked=0").fetchall()
             if len(current) > 1:
                 return
@@ -1169,6 +1200,8 @@ def advance(service, deployment):
             from .pool_runtime import advance as advance_pool
 
             advance_pool(service, deployment, task_id, card)
+            if service.task(task_id)["status"] == "pool_closed":
+                _promote(service, deployment, session)
             return
         if recover_role:
             recovery = step("verify_delivery", recover_role, {"role": recover_role}, "-" + retry_epoch)

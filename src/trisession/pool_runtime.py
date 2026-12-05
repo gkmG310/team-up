@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import sqlite3
 import uuid
 
 from . import dispatch_pool
@@ -64,7 +65,7 @@ def parent_task(conn):
         return None
     rows = conn.execute(
         "SELECT t.task_id FROM tasks t JOIN dispatch_pool_approvals p ON p.task_id=t.task_id "
-        "WHERE t.status NOT IN ('accepted','cancelled','paused') AND t.cancel_state='none'"
+        "WHERE t.status NOT IN ('accepted','cancelled','paused','pool_closed') AND t.cancel_state='none'"
     ).fetchall()
     if len(rows) > 1:
         raise denied()
@@ -113,14 +114,15 @@ def prepare_take(service, deployment, role, request, cli_identity):
         if role not in roles or policy == "strict" or card.get("cliExecutionIdentities", {}).get(role) != cli_identity:
             return request
         draft = card["draft"]
+        requested_run = digest(["teamup-pool-run-v1", deployment["ledger_instance_id"], parent, role, request])
         reserved = conn.execute(
             "SELECT r.run_key,r.execution_task_id FROM dispatch_pool_runs r JOIN dispatch_pool_cards c "
             "ON c.task_id=r.task_id AND c.run_key=r.run_key WHERE r.task_id=? AND r.role=? "
             "AND c.state IN ('executing','rescuing') AND r.outcome_state IS NULL", (parent, role),
         ).fetchone()
         execution = reserved[1] if reserved else None
-        run = reserved[0] if reserved else request
-        if reserved and run != request and execution:
+        run = reserved[0] if reserved else requested_run
+        if reserved and run != requested_run and execution:
             a = conn.execute("SELECT state,native_delivery_json FROM attempts "
                              "WHERE task_id=? AND role=? AND attempt_no='1'", (execution, role)).fetchone()
             if a and (a[0] not in ("worktree_reserved", "manual_awaiting_claim") or a[1] not in (None, "", "{}")):
@@ -176,11 +178,68 @@ def _operation(service, deployment, execution, role, action, run):
         service._shared_pilot_step_context = None
 
 
-def advance(service, deployment, task_id, card):
-    """Reconcile durable leaf outcomes, then generate a single parent summary."""
+def _settle_run(service, deployment, task_id, draft, execution, role, run):
     from .headless_coordinator import _lease, public_reason
     from .shared_task_start import _require_approved_plan
+    from .task_stop_closeout import managed_runner_finished
 
+    attempt = service.store.row("attempts", task_id=execution, role=role, attempt_no="1")
+    if not attempt or attempt["state"] not in ("needs_verification", "handed_back"):
+        return False
+    lease = _lease(attempt)
+    if lease.get("run") != run:
+        return False
+    root, acl, frozen = service._manual_worktree_acl(attempt)
+    # Never reopen the failed directory or trust the runner to seal it.
+    acl.seal(root, require_no_write_handles=True, expected_root=frozen)
+    acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
+    result = {}
+    if attempt["state"] == "handed_back":
+        receipt = service._latest_receipt(execution, role, "handback", "accepted")
+        if not receipt:
+            raise denied()
+        branch = service.branch(execution, role)
+        if branch["status"] == "handed_back":
+            with _operation(service, deployment, execution, role, "review", run):
+                service.review(task_id=execution, role=role, decision="accept", attempt_no=1,
+                               handback_id=receipt["receipt_id"], actor="codex")
+        result = {"commit": json.loads(attempt["worktree_json"])["commit"], "receipt_id": receipt["receipt_id"]}
+    else:
+        reason = (lease.get("diagnostic") or {}).get("reasonCode")
+        if not public_reason(reason):
+            reason = service.branch(execution, role).get("blocker")
+        if not public_reason(reason):
+            return False
+        pre_launch_failure = (lease.get("state") == "failed"
+                              and reason in ("headless_claim_unverified", "verify_hook_config_invalid")
+                              and not service._attempt_receipt(execution, role, 1, "claim", "accepted"))
+        # Coordinator restart/expiry can leave a held directory with no
+        # final runner receipt. Keep that slot held rather than starting a
+        # fresh writer while the original caller might still be alive.
+        if not pre_launch_failure and not managed_runner_finished(lease):
+            return False
+        result["reason"] = reason
+        lease = {**lease, "state": "failed", "diagnostic": {"reasonCode": reason}}
+
+    def completed(conn):
+        _require_approved_plan(conn, service, deployment, task_id)
+        acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
+        dispatch_pool.record_outcome(conn, task_id, draft, role, run, verified_sealed=True, **result)
+
+    service._record(
+        "pool.execution_sealed",
+        rows={"attempts": {**attempt, "write_state": "stopped", "native_delivery_json": canonical(lease),
+                           **({"state": "stopped"} if "reason" in result else {}),
+                           "updated_at": utcnow()},
+              "tasks": service._task_put(execution, status="pool_closed")},
+        task_id=task_id, role=role, actor="codex", consume_proof=False,
+        before_final_commit=completed,
+    )
+    return True
+
+
+def advance(service, deployment, task_id, card):
+    """Reconcile durable leaf outcomes, then generate a single parent summary."""
     draft = card["draft"]
     with service.store.connect() as conn:
         rows = conn.execute(
@@ -189,59 +248,26 @@ def advance(service, deployment, task_id, card):
             (task_id,),
         ).fetchall()
     for execution, role, run in rows:
-        attempt = service.store.row("attempts", task_id=execution, role=role, attempt_no="1")
-        if not attempt or attempt["state"] not in ("needs_verification", "handed_back"):
-            continue
-        lease = _lease(attempt)
-        if lease.get("run") != run:
-            continue
         try:
-            root, acl, frozen = service._manual_worktree_acl(attempt)
-            # A failed directory will never be activated again.
-            acl.seal(root, require_no_write_handles=True, expected_root=frozen)
-            acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
-        except (DomainError, OSError, ValueError):
+            if _settle_run(service, deployment, task_id, draft, execution, role, run):
+                return
+        except (DomainError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            # Leave the affected run held. Other approved cards keep their
+            # own slots and may settle independently.
             continue
-        result = {}
-        if attempt["state"] == "handed_back":
-            receipt = service._latest_receipt(execution, role, "handback", "accepted")
-            if not receipt:
-                raise denied()
-            branch = service.branch(execution, role)
-            if branch["status"] == "handed_back":
-                with _operation(service, deployment, execution, role, "review", run):
-                    service.review(task_id=execution, role=role, decision="accept", attempt_no=1,
-                                   handback_id=receipt["receipt_id"], actor="codex")
-            result = {"commit": json.loads(attempt["worktree_json"])["commit"], "receipt_id": receipt["receipt_id"]}
-        else:
-            reason = (lease.get("diagnostic") or {}).get("reasonCode")
-            if not public_reason(reason):
-                reason = service.branch(execution, role).get("blocker")
-            if not public_reason(reason):
-                continue
-            result["reason"] = reason
-            lease = {**lease, "state": "failed", "diagnostic": {"reasonCode": reason}}
-
-        def completed(conn):
-            _require_approved_plan(conn, service, deployment, task_id)
-            acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
-            dispatch_pool.record_outcome(conn, task_id, draft, role, run, verified_sealed=True, **result)
-
-        service._record(
-            "pool.execution_sealed",
-            rows={"attempts": {**attempt, "write_state": "stopped", "native_delivery_json": canonical(lease),
-                               "updated_at": utcnow()},
-                  "tasks": service._task_put(execution, status="pool_closed")},
-            task_id=task_id, role=role, actor="codex", consume_proof=False,
-            before_final_commit=completed,
-        )
-        return
     with service.store.connect() as conn:
         conn.execute("BEGIN")
         state = dispatch_pool.projection(conn, task_id, draft)
-        if not state["canCollect"]:
+        if not state["terminal"]:
             return
-        dispatch_pool.final_material(conn, task_id, draft)
+        if state["canCollect"]:
+            dispatch_pool.final_material(conn, task_id, draft)
+    if not state["canCollect"]:
+        from .task_stop_closeout import close
+
+        close(service, deployment, task_id, card,
+              reason="pool_partial_disallowed" if state["passedCount"] else "all_cards_failed", cancelled=False)
+        return
     lead = service.branch(task_id, "codex")
     if lead["status"] == "pending":
         action, payload = "dispatch", {"roles": ["codex"]}

@@ -1825,6 +1825,7 @@ class Service:
         "pending_drafts_summary": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "task_conclusions_summary": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
         "export_project_bundle": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
+        "cancel_managed_task": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
         "blueprint_context": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "register_blueprint_revision": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "rebind_session": {"category": "approval", "enabled": True, "auth": "windows_approval_sid", "task_scoped": False},
@@ -2381,7 +2382,7 @@ class Service:
                     unfinished = db.execute(
                         "SELECT 1 FROM branches b LEFT JOIN tasks t ON t.task_id=b.task_id "
                         "WHERE b.session_key=? AND CAST(b.current_attempt AS INTEGER)>0 "
-                        "AND (t.status IS NULL OR t.status NOT IN ('accepted','cancelled')) LIMIT 1", (role,),
+                        "AND (t.status IS NULL OR t.status NOT IN ('accepted','cancelled','pool_closed')) LIMIT 1", (role,),
                     ).fetchone()
                 active_attempts = bool(unfinished or self._unconfirmed_write_locks(binding_session_key=role))
             if (endpoint.get('endpointId') != role or endpoint.get('hostType') != role
@@ -2656,7 +2657,7 @@ class Service:
                     internal = task_ids(conn)
                     approval = approved_card(conn, task_id) if task_id and task_id not in internal else None
                     pool_parent = bool(approval and "cards" in approval["draft"])
-                tasks = [task for task in tasks if task['status'] not in ('accepted', 'cancelled')
+                tasks = [task for task in tasks if task['status'] not in ('accepted', 'cancelled', 'pool_closed')
                          and task["task_id"] not in internal]
             if action == 'discover_task':
                 if len(tasks) != 1 or tasks[0].get('source') != 'real':
@@ -3642,7 +3643,7 @@ class Service:
                         conn.execute("COMMIT")
                     return {"ok": True, "approvalPolicy": req["policy"]}
                 if op in ("propose_task", "task_draft_status", "pending_drafts_summary", "task_conclusions_summary",
-                          "blueprint_context", "export_project_bundle", "register_blueprint_revision"):
+                          "blueprint_context", "export_project_bundle", "register_blueprint_revision", "cancel_managed_task"):
                     if not starts_enabled:
                         raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
                     session = self._current_desktop_session()
@@ -3655,6 +3656,10 @@ class Service:
                         from .project_export import export_project_bundle
 
                         return export_project_bundle(self, req, session, deployment)
+                    if op == "cancel_managed_task":
+                        from .task_stop_closeout import cancel
+
+                        return cancel(self, deployment, req, session)
                     if op == "blueprint_context":
                         project = req.get("projectId", "proj-default")
                         pool = req.get("includePool", False)
@@ -3961,6 +3966,11 @@ class Service:
                 if diff:
                     with view.store.connect() as conn:
                         conn.execute("BEGIN")
+                        from .pool_runtime import task_ids
+                        from .snapshot import _public_ref
+
+                        if any(_public_ref("TASK", leaf) == req["task_ref"] for leaf in task_ids(conn)):
+                            return {"ok": False, "code": "board_diff_not_ready"}
                         return read_sealed_diff(self, conn, req["task_ref"], req["role"])
                 if bakeoff:
                     with view.store.connect() as conn:
@@ -4084,7 +4094,7 @@ class Service:
                     allowed += ("send_mcp_message",)
                 if getattr(self, "_production_task_preauth", False):
                     allowed += ("propose_task", "task_draft_status", "pending_drafts_summary", "task_conclusions_summary",
-                                "blueprint_context", "export_project_bundle", "register_blueprint_revision",
+                                "blueprint_context", "export_project_bundle", "register_blueprint_revision", "cancel_managed_task",
                                 "approval_history_summary", "enqueue_controller_switch",
                                 "enqueue_rebind_request", "enqueue_policy_request", "enqueue_cli_repin")
                 high_decision_path = (
@@ -5211,7 +5221,7 @@ class Service:
         if code:
             raise DomainError(code, f"拒绝切换主控：{msg}", exit_code=EXIT_BLOCKED)
         active = [t["task_id"] for t in self.store.rows("tasks")
-                  if t.get("status") not in ("accepted", "cancelled")]
+                  if t.get("status") not in ("accepted", "cancelled", "pool_closed")]
         if active:
             raise DomainError("active_task_exists",
                               f"存在未结束主任务（{active[-1]}），禁止中途切换主控端",
@@ -5486,7 +5496,7 @@ class Service:
                                   f"绑定 {role} 与已有绑定 {other['role']} 指向同一宿主/会话身份",
                                   exit_code=EXIT_USAGE)
         for active in self.store.rows("tasks"):
-            if active["status"] in ("accepted", "cancelled"):
+            if active["status"] in ("accepted", "cancelled", "pool_closed"):
                 continue
             seen: set[tuple[str, str]] = set()
             for entry in self.normalize_plan(
@@ -5512,7 +5522,7 @@ class Service:
         # 重绑必须重新校验所有受影响未终态任务的物理独占目录（含冻结尝试工作区）
         affected_plan_task_ids: list[str] = []
         for active in self.store.rows("tasks"):
-            if active["status"] in ("accepted", "cancelled"):
+            if active["status"] in ("accepted", "cancelled", "pool_closed"):
                 continue
             plan_entries = self.normalize_plan(
                 json.loads(active["plan_json"]) if active.get("plan_json") else None
@@ -5540,7 +5550,7 @@ class Service:
                                   exit_code=EXIT_BLOCKED)
             for branch in self.store.rows("branches", session_key=role):
                 task = self.task(branch["task_id"])
-                if task["status"] in ("accepted", "cancelled"):
+                if task["status"] in ("accepted", "cancelled", "pool_closed"):
                     continue
                 branch_attempts = self.store.rows("attempts", task_id=task["task_id"], role=branch["role"])
                 if not branch_attempts:
@@ -6256,8 +6266,17 @@ class Service:
         binding = self._mcp_binding(endpoint)
         out: list[dict[str, Any]] = []
         tasks = [self.task(task_id)] if task_id else self.store.rows("tasks")
+        hidden = frozenset()
+        if self._production_mode:
+            from .pool_runtime import task_ids
+            from .shared_task_start import _has_table
+
+            with self.store.connect() as conn:
+                hidden = task_ids(conn)
+                if _has_table(conn, "dispatch_pool_approvals"):
+                    hidden |= frozenset(row[0] for row in conn.execute("SELECT task_id FROM dispatch_pool_approvals"))
         for task in tasks:
-            if task["status"] in ("accepted", "cancelled"):
+            if task["status"] in ("accepted", "cancelled", "pool_closed") or task["task_id"] in hidden:
                 continue
             try:
                 branch = self._mcp_branch(task["task_id"], endpoint)

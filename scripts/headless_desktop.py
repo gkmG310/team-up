@@ -514,7 +514,7 @@ def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=No
         return [str(executable), "exec", *model_args, "--json", "-s", "workspace-write", "--skip-git-repo-check",
                 "-C", str(workspace), prompt]
     if role == "antigravity":
-        argv = [str(executable), *model_args, "--print", prompt, "--mode", "accept-edits", "--sandbox",
+        argv = [str(executable), *model_args, "--print", prompt, "--mode", "auto", "--sandbox",
                 "--disable-slash-commands", "--output-format", "json"]
         if resume_sid:
             argv.extend(["--conversation", resume_sid])
@@ -646,6 +646,10 @@ def _worker_outcome(role, result):
     if result.status != "exited":
         reason = {"timeout": "timed_out", "cancelled": "cancelled", "output_limit": "output_limit"}[result.status]
         return reason, reason, None
+    if role == "antigravity":
+        diagnostic = result.stderr + b"\n" + result.stdout
+        if re.search(rb"permission check failed for command[^\r\n]{0,2048}user denied permission", diagnostic, re.I):
+            return "cli_failed", "tool_permission_denied", None
     if result.exit_code:
         return "cli_failed", "cli_exit", None
     try:
@@ -1291,7 +1295,7 @@ def _completed_worker_result(future):
     except Exception:
         # An unexpected worker exception can occur after the vendor started.
         # Return a failed lease without exposing the exception or retrying work.
-        return {"outcome": "cli_failed", "exitCode": 1, "sessionSha256": "",
+        return {"outcome": "launch_failed", "reasonCode": "spawn_error", "exitCode": 1, "sessionSha256": "",
                 "outputSha256": hashlib.sha256(bytes(8)).hexdigest()}
 
 

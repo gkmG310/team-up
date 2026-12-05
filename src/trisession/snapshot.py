@@ -1111,7 +1111,7 @@ def _build_snapshot_inner(service: Service, task_id: str | None = None, *, verif
                      "已暂停派工" if pause["pauseActive"] else {
                      "open": "登记派工", "dispatched": "多端并行执行", "collecting": "回收交回与验收",
                      "blocked": "阻塞待处理", "cancel_requested": "取消收尾",
-                     "cancelled": "已取消",
+                     "cancelled": "已取消", "pool_closed": "工单已结束 · 未验收",
                      "accepted": ("已验收 · 当前待核" if history_gaps else "已验收"),
                      "paused": "已暂停派工"}.get(task.get("status") or "",
                                                                      "状态未记录"))},

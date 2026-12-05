@@ -117,6 +117,7 @@ class TeamUpCliTests(unittest.TestCase):
                 self.assertEqual(self.request("GET", "/api/projects", headers={**self.headers, **extra})[0], 403)
                 self.assertEqual(self.request("POST", "/api/projects", {}, headers={**self.headers, **extra})[0], 403)
         self.assertEqual(self.request("GET", "/api/projects", headers={})[0], 403)
+
         self.assertEqual(self.request("GET", "/api/projects", headers={"X-TeamUp-CLI-Token": "b" * 64})[0], 403)
         self.assertEqual(self.request("GET", "/api/cli/tasks", headers=self.browser)[0], 403)
         self.assertEqual(self.request("GET", "/api/cli/export?task=TASK-AABBCCDD", headers=self.browser)[0], 403)
@@ -125,6 +126,15 @@ class TeamUpCliTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/ops/cli-repin", {})[0], 403)
         self.assertEqual(self.request("GET", "/api/projects", headers=self.browser)[0], 200)
         self.assertEqual(self.requests, [])
+
+    def test_wait_failed_pool_distinguishes_terminal_from_acceptance(self):
+        request = self.seed_wait_draft(self.project())
+        native = "T-20261205-090000-543210"
+        self.set_wait_start(request, "committed", taskId=native, taskFailure="all_cards_failed")
+        result = self.invoke_wait("--task", request, "--until", "terminal", "--timeout", "5")
+        self.assertEqual((result["event"], result["taskRef"]), ("failed", _public_ref("TASK", native)))
+        result = self.invoke_wait("--task", request, "--until", "collect_ready", "--timeout", "5", expected=1)
+        self.assertEqual((result["event"], result["code"]), ("failed", "all_cards_failed"))
 
     def test_wait_sse_keeps_browser_origin_gate_and_cli_token_boundary(self):
         path = "/api/events?stream=1&project_id=proj-default"

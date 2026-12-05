@@ -130,6 +130,7 @@
   const taskView = document.getElementById("teamup-task-view");
   const chatTaskTitle = document.getElementById("chat-task-title");
   const chatRenameBtn = document.getElementById("chat-rename-btn");
+  const chatCancelBtn = document.getElementById("chat-cancel-btn");
   const chatArchivedBadge = document.getElementById("chat-archived-badge");
   const taskRenameDialog = document.getElementById("task-rename-dialog");
   const taskRenameForm = document.getElementById("task-rename-form");
@@ -552,6 +553,7 @@
     headless_write_scope_mismatch: "改动超出独占写域（含未忽略的临时/缓存文件）",
     headless_timed_out: "单次执行超时（达到 30 分钟上限，建议拆分任务）",
     headless_no_project_changes: "未产生有效工作树改动",
+    headless_tool_permission_denied: "宿主拒绝执行工具命令",
     headless_cli_failed: "无头 CLI 执行异常退出",
     headless_launch_failed: "无头 CLI 启动失败",
     headless_result_overdue: "执行租约已过期",
@@ -670,15 +672,16 @@
     const agents = Array.isArray(snapshot?.agents) ? snapshot.agents : [];
     const historicalAccepted = Boolean(hv ? hv.historicalAccepted === true : stageLabel === "已验收");
     if (!historicalAccepted) {
+      const stopped = ["已取消", "工单已结束 · 未验收"].includes(stageLabel);
       return {
         kind: "none",
         historicalAccepted: false,
-        isTerminal: stageLabel === "已取消",
+        isTerminal: stopped,
         current: hv?.current || "pending",
         gaps: [],
         hasDrift: false,
-        statusLabel: stageLabel === "已取消" ? "已取消" : "",
-        statusNote: stageLabel === "已取消" ? "任务已取消" : "",
+        statusLabel: stopped ? stageLabel : "",
+        statusNote: stopped ? stageLabel : "",
       };
     }
     const gaps = sanitizePublicGaps(hv?.gaps);
@@ -1648,7 +1651,7 @@
 
   function isProtectedActiveLiveTask(task) {
     if (!task || task.kind !== "live") return false;
-    return !["done", "committed", "accepted", "completed", "cancelled", "rejected", "expired", "failed"].includes(task.status);
+    return !["done", "committed", "accepted", "completed", "cancelled", "rejected", "expired", "failed", "pool_closed"].includes(task.status);
   }
 
   function closeTaskContextMenu() {
@@ -1697,6 +1700,43 @@
   }
 
   chatRenameBtn?.addEventListener("click", () => openTaskRename(findActiveProject(), findActiveTask()));
+  let cancellingTask = false;
+  function cancellableTaskRef(task) {
+    if (!task || task.archived) return "";
+    const draft = task.requestId;
+    if (["pending", "queued"].includes(task.cliStartState) || ["approval", "queued"].includes(task.status)) {
+      if (/^start-[a-f0-9]{32}$/.test(draft || "")) return draft;
+    }
+    const live = resolveTaskRef(task);
+    return isProtectedActiveLiveTask(task) && /^TASK-[A-F0-9]{8}$/.test(live) ? live : "";
+  }
+  chatCancelBtn?.addEventListener("click", async () => {
+    const task = findActiveTask();
+    const ref = cancellableTaskRef(task);
+    if (!ref || cancellingTask || window.confirm?.(`终止「${displayTaskTitle(task)}」？`) !== true) return;
+    cancellingTask = true;
+    chatCancelBtn.disabled = true;
+    try {
+      const result = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/manage`, {
+        method: "POST", body: { action: "cancel" },
+      });
+      if (result.ok && result.data?.state === "cancelled") {
+        task.status = "cancelled";
+        if (ref.startsWith("start-")) task.cliStartState = "cancelled";
+        if (modalStartRequestId === ref) closeApprovalModal();
+        showToast("任务已终止", "ok");
+      } else if (result.data?.code === "cancel_stop_unconfirmed") {
+        showToast("已请求停止，确认停写后结束任务", "warn");
+      } else {
+        showToast("暂未确认终止结果，请查看任务状态", "warn");
+      }
+      await loadProjects();
+    } finally {
+      cancellingTask = false;
+      chatCancelBtn.disabled = false;
+      renderActiveWorkspace();
+    }
+  });
   taskRenameCancel?.addEventListener("click", () => taskRenameDialog.close());
   taskRenameDialog?.addEventListener("cancel", (event) => {
     if (taskRenameSave.disabled) event.preventDefault();
@@ -2215,7 +2255,23 @@
     if (reviewStatus) reviewStatus.textContent = "";
     renderReviewResults();
     clearDiff();
-    if (targetTask) void loadTaskMessages(targetTask);
+    if (targetTask) {
+      void loadTaskMessages(targetTask);
+      const ref = resolveTaskRef(targetTask);
+      if (/^TASK-[A-F0-9]{8}$/.test(ref) && !isActiveLiveSnapshotTask(targetTask)) {
+        void apiJson(`/api/snapshot?task_ref=${encodeURIComponent(ref)}`).then((result) => {
+          if (!result.ok || result.data?.snapshot?.task?.id !== ref) return;
+          const phase = result.data.snapshot.task.stage?.label;
+          const stopped = { "已取消": "cancelled", "工单已结束 · 未验收": "failed" }[phase];
+          if (stopped) {
+            targetTask.status = stopped;
+            targetTask.statusNote = phase;
+            if (findActiveTask() === targetTask) renderActiveWorkspace();
+            renderSidebarTree();
+          }
+        });
+      }
+    }
     if (activeView !== "task") {
       setActiveView("task");
     } else {
@@ -5562,12 +5618,13 @@
     rejected: "起跑已拒绝",
     stale: "起跑请求已失效",
     expired: "起跑请求已过期",
+    cancelled: "起跑请求已终止",
     submission_unknown: "提交结果待确认",
     submission_failed: "起跑请求提交失败",
   };
 
   function cliDraftStatus(startState) {
-    return startState === "queued" ? "queued" : (startState === "pending" ? "approval" : "draft");
+    return startState === "queued" ? "queued" : (startState === "pending" ? "approval" : (startState === "cancelled" ? "cancelled" : "draft"));
   }
 
   function renderNoticeAudit(task) {
@@ -5608,6 +5665,10 @@
     }
     chatTaskTitle.textContent = displayTaskTitle(task);
     if (chatRenameBtn) chatRenameBtn.hidden = !task;
+    if (chatCancelBtn) {
+      chatCancelBtn.hidden = !cancellableTaskRef(task);
+      chatCancelBtn.disabled = cancellingTask;
+    }
     if (chatArchivedBadge) chatArchivedBadge.hidden = !task?.archived;
     if (draftModeHelp) draftModeHelp.hidden = !task?.hostModeError || Boolean(task.archived);
     status.textContent = task?.archived ? "已归档 · 取消归档后可继续对话"
@@ -7120,8 +7181,8 @@
       }
       return;
     }
-    task.status = "draft";
-    task.statusNote = state === "rejected"
+    task.status = state === "cancelled" ? "cancelled" : "draft";
+    task.statusNote = state === "cancelled" ? "起跑请求已终止" : state === "rejected"
       ? "草案未获批准，可调整后重新发送"
       : state === "expired"
         ? "草案已过期，请重新发送"
@@ -7834,16 +7895,17 @@
       request.taskId = value.taskId;
     }
     request.observedAt = Date.now();
-    if (modalStartRequestId === id && ["queued", "committed", "rejected", "expired", "stale"].includes(value.state)) {
+    if (modalStartRequestId === id && ["queued", "committed", "rejected", "expired", "stale", "cancelled"].includes(value.state)) {
       closeApprovalModal();
     }
     const task = request.task;
     if (!task || task.requestId !== id) return;
     syncDraftTaskState(request, value.state, request.position, value.taskId);
     if (value.state === "committed") {
-      if (value.taskAccepted === true || value.taskCancelled === true) {
-        task.status = value.taskAccepted === true ? "done" : "cancelled";
-        task.statusNote = value.taskAccepted === true ? "任务已验收，可查看实时记录" : "任务已取消";
+      if (value.taskAccepted === true || value.taskCancelled === true || value.taskFailure) {
+        task.status = value.taskAccepted === true ? "done" : (value.taskFailure ? "failed" : "cancelled");
+        task.statusNote = value.taskAccepted === true ? "任务已验收，可查看实时记录"
+          : (value.taskFailure ? "工单已结束 · 未验收" : "任务已取消");
         task.cards = {};
       }
       if (typeof value.taskRef === "string" && /^TASK-[0-9A-F]{8}$/.test(value.taskRef)) {
@@ -7854,7 +7916,7 @@
     if (value.state === "pending" && approvalModal?.hidden) {
       openApprovalModal("high-il-pending", null, task || findActiveTask());
     }
-    if (["rejected", "expired", "stale"].includes(value.state)) requests.delete(id);
+    if (["rejected", "expired", "stale", "cancelled"].includes(value.state)) requests.delete(id);
 
     renderSidebarTree();
     renderActiveWorkspace();

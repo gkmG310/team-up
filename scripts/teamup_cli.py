@@ -83,8 +83,8 @@ def dispatch_help():
         "--prompt / --prompt-file、goal、scope 各最多 8000 字符。--spec-file 为 UTF-8 JSON。\n"
         "participants 声明全部参与端（含 --lead），每端仅出现一次。paths 可写单文件或目录前缀，"
         "末尾 /、/** 均规范化为目录前缀，规范化后每条最多 128 字符，写域不得重叠。\n"
-        "cards 预览与 participants 互斥。每批最多 16 张，eligibleRoles 按优先顺序填写，"
-        "各卡写域不得重叠。目前 cards 仅开放 --dry-run。\n"
+        "cards 与 participants 互斥。每批 1 至 16 张，eligibleRoles 按优先顺序填写，"
+        "各卡写域不得重叠，每卡最多 3 轮。--dry-run 预览，正式提交需要一次桌面起跑审批。\n"
         "modelOverrides、effortOverrides、executionModes 为可选角色映射，仅可设置相应参与端支持的值。\n"
         "JSON Schema\n" + json.dumps(schema, ensure_ascii=False, indent=2)
         + "\n最小双端示例\n" + json.dumps(example, ensure_ascii=False, indent=2)
@@ -122,13 +122,15 @@ def parser():
     ls.add_argument("--project")
     ls.add_argument("--archived", action="store_true")
     tasks.add_parser("status").add_argument("--task")
-    for action in ("rename", "archive", "unarchive", "say"):
+    for action in ("rename", "archive", "unarchive", "say", "cancel"):
         task = tasks.add_parser(action)
         task.add_argument("--task", required=True)
         if action == "rename":
             task.add_argument("--title", required=True)
         elif action == "say":
             task.add_argument("--message", required=True)
+        elif action == "cancel":
+            task.add_argument("--reason", default="", help="可选终止原因，最多 240 字")
     wait = cmd.add_parser(
         "wait", description="只读等待任务状态变化，适合在后台运行。命中即输出一行 JSON 并退出。",
         epilog=("在 Agent 的后台命令工具中运行，或在 PowerShell 使用："
@@ -344,7 +346,7 @@ def wait_task(args, wb):
             phase = task.get("phase")
             terminal = (start if start in _DRAFT_FAILURES else
                         task.get("terminalState") or {"已验收": "accepted", "已取消": "cancelled"}.get(phase))
-            if terminal not in _DRAFT_FAILURES | {"accepted", "cancelled"}:
+            if terminal not in _DRAFT_FAILURES | {"accepted", "cancelled", "failed"}:
                 terminal = None
             approved = bool(re.fullmatch(r"TASK-[0-9A-F]{8}", pref)) and (start == "committed" or args.task.startswith("TASK-"))
             collect_ready = task.get("collectReady") is True
@@ -357,6 +359,11 @@ def wait_task(args, wb):
                 return output(True, "queued" if start == "queued" else "approved")
             if terminal == "cancelled":
                 return output(False, terminal, code="task_cancelled")
+            if terminal == "failed":
+                code = task.get("failureCode")
+                if code not in ("all_cards_failed", "pool_partial_disallowed", "all_workers_blocked"):
+                    code = "pool_failed"
+                return output(False, terminal, code=code)
             if args.until == "accepted" and terminal == "accepted":
                 return output(True, "accepted")
             if args.until == "collect_ready" and (collect_ready or terminal == "accepted"):
@@ -476,6 +483,11 @@ def run(args, wb):
             if args.project:
                 query["project_id"] = args.project
             return wb.call("/api/cli/tasks", query=query)
+        if args.action == "cancel":
+            if not re.fullmatch(r"start-[A-Fa-f0-9]{32}|TASK-[A-F0-9]{8}", args.task) or len(args.reason) > 240:
+                raise CliError("bad_task_cancel")
+            return wb.call("/api/tasks/" + quote(args.task, safe="") + "/manage",
+                           data={"action": "cancel", "reason": args.reason})
         query = {"task": args.task} if args.task else {}
         lookup = wb.call("/api/cli/tasks", query=query)
         if args.action == "status":

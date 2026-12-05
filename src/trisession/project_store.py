@@ -655,7 +655,7 @@ def observe_cli_dispatch(conn, request_id, state, live_ref=""):
     row = conn.execute(
         "SELECT task_id, project_id, start_state FROM workbench_task_state WHERE request_id=?", (request_id,),
     ).fetchone()
-    if (not row or row[2] in ("committed", "expired", "stale", "rejected")
+    if (not row or row[2] in ("committed", "expired", "stale", "rejected", "cancelled")
             or row[2] == state or (row[2] == "queued" and state == "pending")):
         return None
     task_id, project_id, _ = row

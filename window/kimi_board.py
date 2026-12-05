@@ -150,7 +150,7 @@ _DRAFT_ASSIGNMENT = re.compile(
     + r")(?![a-z0-9_-])\s*(?:负责|来)?\s*(\S.*)", re.I,
 )
 _DRAFT_REMOVE = re.compile(r"(?:移除|取消|去掉)\s*([^。！？!?]+)[。！？!?]?", re.I)
-DRAFT_STATES = {"pending", "queued", "stale", "expired", "rejected", "committed"}
+DRAFT_STATES = {"pending", "queued", "stale", "expired", "rejected", "committed", "cancelled"}
 DRAFT_ERRORS = {
     "external_write_paths_required": 400,
     "project_repo_invalid": 400,
@@ -1712,7 +1712,7 @@ def make_handler(
                 "event_id": f"coord:{raw_task_id}:pool:{pool_digest.hexdigest()[:24]}",
             })
         phase = (task_obj.get("stage") or {}).get("label")
-        wake_state = {"已验收": "accepted", "已取消": "cancelled"}.get(phase)
+        wake_state = {"已验收": "accepted", "已取消": "cancelled", "工单已结束 · 未验收": "failed"}.get(phase)
         if wake_state is None and _task_collect_ready(task_obj, agents):
             wake_state = "collect_ready"
         if wake_state:
@@ -2263,6 +2263,8 @@ def make_handler(
                     body["taskAccepted"] = True
                 elif result.get("taskCancelled") is True:
                     body["taskCancelled"] = True
+                elif result.get("taskFailure") in ("all_workers_blocked", "all_cards_failed", "pool_partial_disallowed"):
+                    body["taskFailure"] = result["taskFailure"]
             if shared or db_state["path"] is not None:
                 try:
                     _observe_draft(result, submit=submit)
@@ -2386,24 +2388,33 @@ def make_handler(
             is_live = canon == live_ref
             if not state_rec and not is_live:
                 return None
-            project = (state_rec or {}).get("project_id") or live.get("projectId") or snap.get("projectId")
-            pool = live.get("dispatchPool") if is_live else None
+            project = (state_rec or {}).get("project_id") or live.get("projectId") or (snap or {}).get("projectId")
             return {
                 "taskRef": canon, "projectId": project or project_store.DEFAULT_PROJECT_ID,
                 "title": (state_rec or {}).get("display_title") or (state_rec or {}).get("title") or live.get("title") or canon,
                 "archived": bool((state_rec or {}).get("archived")),
                 "startRequestId": (state_rec or {}).get("request_id", ""),
                 "startState": (state_rec or {}).get("start_state", ""),
-                "phase": (live.get("stage") or {}).get("label") if is_live else None,
-                "status": (live.get("status") or live.get("lifecycle")) if is_live else (state_rec or {}).get("start_state") or "local_session",
+                "status": (state_rec or {}).get("start_state") or "local_session",
+                "phase": None, "branches": [], "collectReady": False,
+                **(self._cli_runtime_fields(snap) if is_live else {}),
+            }
+
+        @staticmethod
+        def _cli_runtime_fields(snap):
+            current = snap["task"]
+            pool = current.get("dispatchPool")
+            return {
+                "phase": (current.get("stage") or {}).get("label"),
+                "status": current.get("status") or current.get("lifecycle"),
                 "branches": [{"role": a.get("id"), "state": (a.get("activity") or {}).get("state"),
                               **_branch_diagnostic(a.get("activity") or {}),
                               **({"writeRequired": a["writeRequired"]} if type(a.get("writeRequired")) is bool else {}),
                               "handedBack": a.get("handedBack") is True,
                               "receipts": [r["publicRef"] for r in a.get("receipts") or []
                                            if isinstance(r, dict) and re.fullmatch(r"RCP-[0-9A-F]{8}", str(r.get("publicRef") or ""))]}
-                             for a in (snap.get("agents") or []) if isinstance(a, dict)] if is_live else [],
-                "collectReady": bool(is_live and _task_collect_ready(live, snap.get("agents"))),
+                             for a in (snap.get("agents") or []) if isinstance(a, dict)],
+                "collectReady": _task_collect_ready(current, snap.get("agents")),
                 **({
                     "dispatchPool": pool,
                     "cards": [{**card, "state": card["status"], "handedBack": card["status"] in ("passed", "rescued_passed"),
@@ -2414,6 +2425,28 @@ def make_handler(
                     "partialSuccess": bool(pool["terminal"] and pool["counts"]["green"] and pool["counts"]["red"]),
                 } if pool and pool.get("mode") == "dynamic_pool" else {}),
             }
+
+        def _selected_task_snapshot(self, ref):
+            try:
+                reply = draft_call("board_snapshot", deployment_id=deployment_id, task_ref=ref)
+            except (OSError, RuntimeError, ValueError):
+                return None, "snapshot_unavailable"
+            if not isinstance(reply, dict) or reply.get("ok") is not True:
+                missing = isinstance(reply, dict) and reply.get("code") == "board_task_not_found"
+                return None, "unknown_task" if missing else "snapshot_unavailable"
+            value = reply.get("snapshot")
+            if (reply.get("deploymentId") != deployment_id or not isinstance(value, dict)
+                    or (value.get("task") or {}).get("id") != ref):
+                return None, "snapshot_unavailable"
+            return value, ""
+
+        def _cli_history_fields(self, task, ref):
+            if (production_blueprints and re.fullmatch(r"TASK-[0-9A-F]{8}", ref)
+                    and task.get("phase") is None):
+                snap, _ = self._selected_task_snapshot(ref)
+                if snap:
+                    return self._cli_runtime_fields(snap)
+            return {}
 
         def _cli_task_wait_get(self, params):
             ref = params.get("task", "")
@@ -2470,14 +2503,21 @@ def make_handler(
                 with db_lock, closing(self._open_db()) as conn:
                     task = self._cli_task_lookup(conn, task_ref)
             task = task or {"phase": None, "collectReady": False, "branches": []}
+            if start == "committed":
+                task.update(self._cli_history_fields(task, task_ref))
+            failure = result.get("taskFailure")
+            if failure not in ("all_cards_failed", "pool_partial_disallowed", "all_workers_blocked"):
+                failure = None
             terminal = ("accepted" if result.get("taskAccepted") is True else
-                        "cancelled" if result.get("taskCancelled") is True else
+                        "cancelled" if result.get("taskCancelled") is True or start == "cancelled" else
+                        "failed" if failure else
                         {"已验收": "accepted", "已取消": "cancelled"}.get(task.get("phase")))
-            phase = {"accepted": "已验收", "cancelled": "已取消"}.get(terminal) or task.get("phase")
+            phase = {"accepted": "已验收", "cancelled": "已取消", "failed": "工单已结束 · 未验收"}.get(terminal) or task.get("phase")
             self._draft_json(200, {
                 "ok": True, "eventCursor": cursor,
                 "task": {**task, "taskRef": task_ref, "projectId": project, "startRequestId": request_id,
-                         "startState": start, "terminalState": terminal, "phase": phase},
+                         "startState": start, "terminalState": terminal, "phase": phase,
+                         **({"failureCode": failure} if failure else {})},
             })
 
         def _cli_tasks_get(self, query):
@@ -2518,6 +2558,7 @@ def make_handler(
             except (ValueError, sqlite3.Error):
                 self._draft_error(400, "bad_task_query")
                 return
+            task.update(self._cli_history_fields(task, task["taskRef"]))
             self._draft_json(200, {"ok": True, "task": task, "messages": notes})
 
         def _cli_export_get(self, query):
@@ -3106,15 +3147,15 @@ def make_handler(
             data = self._read_json_post()
             if data is None:
                 return
-            allowed = {"action", "targetProjectId", "target_project_id", "projectId", "project_id", "title"}
+            allowed = {"action", "targetProjectId", "target_project_id", "projectId", "project_id", "title", "reason"}
             if not set(data) <= allowed or "action" not in data:
                 self._draft_error(400, "bad_task_manage_request")
                 return
             action = str(data.get("action") or "").strip().lower()
-            if action not in ("move", "archive", "unarchive", "delete", "rename"):
+            if action not in ("move", "archive", "unarchive", "delete", "rename", "cancel"):
                 self._draft_error(400, "invalid_task_manage_action")
                 return
-            if self._cli_request and action not in ("rename", "archive", "unarchive"):
+            if self._cli_request and action not in ("rename", "archive", "unarchive", "cancel"):
                 self._draft_error(403, "cli_access_denied")
                 return
             try:
@@ -3123,6 +3164,35 @@ def make_handler(
                 raw_base_id = _safe_task_ref_segment(task_ref[5:]) if is_live_ref else task_ref
             except ValueError as exc:
                 self._draft_error(400, str(exc) or "invalid_task_id")
+                return
+            if action == "cancel":
+                if not self._workbench_origin():
+                    self._draft_error(403, "origin_denied")
+                    return
+                reason = data.get("reason", "")
+                if (not data.keys() <= {"action", "reason"} or not isinstance(reason, str) or len(reason) > 240
+                        or not (DRAFT_ID.fullmatch(raw_base_id) or re.fullmatch(r"TASK-[0-9A-F]{8}", raw_base_id))):
+                    self._draft_error(400, "bad_task_cancel")
+                    return
+                try:
+                    result = draft_call("cancel_managed_task", task_ref=raw_base_id, reason=reason)
+                except (RuntimeError, OSError, ValueError):
+                    self._draft_error(503, "draft_unavailable")
+                    return
+                if isinstance(result, dict) and result.get("ok") is True and result.get("state") == "cancelled":
+                    if DRAFT_ID.fullmatch(str(result.get("taskRef") or "")):
+                        _observe_draft({"requestId": result["taskRef"], "state": "cancelled"})
+                    self._draft_json(200, result)
+                elif isinstance(result, dict) and result.get("code") == "cancel_stop_unconfirmed":
+                    self._draft_json(409, result)
+                elif isinstance(result, dict) and result.get("code") in (
+                        "task_closed", "task_cancel_not_found", "task_cancel_task_ref_required"):
+                    self._draft_error(404 if result["code"] == "task_cancel_not_found" else 409, result["code"])
+                else:
+                    self._draft_error(503, "draft_unavailable")
+                return
+            if "reason" in data:
+                self._draft_error(400, "bad_task_manage_request")
                 return
             if self._cli_request:
                 with db_lock, closing(self._open_db()) as conn:
@@ -3181,9 +3251,10 @@ def make_handler(
                         waiting = stardust.get("notification") == "pending_approval"
                         is_terminal = (
                             lifecycle in ("committed", "accepted", "completed", "done", "closed", "cancelled", "rejected", "expired", "failed")
-                            or stage_label in ("已验收", "已取消")
+                            or stage_label in ("已验收", "已取消", "工单已结束 · 未验收")
                         )
-                        if not is_terminal or pending_cnt > 0 or waiting:
+                        safe_stop_archive = action == "archive" and stage_label in ("已取消", "工单已结束 · 未验收")
+                        if not is_terminal or ((pending_cnt > 0 or waiting) and not safe_stop_archive):
                             err_code = "active_live_task_cannot_delete" if action == "delete" else "active_live_task_cannot_archive"
                             self._draft_error(409, err_code)
                             return
@@ -6631,18 +6702,9 @@ def make_handler(
                 if draft_call is None:
                     self._draft_error(503, "snapshot_unavailable")
                     return
-                try:
-                    reply = draft_call("board_snapshot", deployment_id=deployment_id, task_ref=pairs[0][1])
-                except (OSError, RuntimeError, ValueError):
-                    reply = None
-                if not isinstance(reply, dict) or reply.get("ok") is not True:
-                    missing = isinstance(reply, dict) and reply.get("code") == "board_task_not_found"
-                    self._draft_error(404 if missing else 503, "unknown_task" if missing else "snapshot_unavailable")
-                    return
-                value = reply.get("snapshot")
-                if (reply.get("deploymentId") != deployment_id or not isinstance(value, dict)
-                        or (value.get("task") or {}).get("id") != pairs[0][1]):
-                    self._draft_error(503, "snapshot_unavailable")
+                value, error = self._selected_task_snapshot(pairs[0][1])
+                if error:
+                    self._draft_error(404 if error == "unknown_task" else 503, error)
                     return
                 self._draft_json(200, {"ok": True, "online": True, "stale": False, "snapshot": value})
                 return

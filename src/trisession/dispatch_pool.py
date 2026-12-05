@@ -24,6 +24,7 @@ _REASON_ZH = {
     "verify_hook_config_invalid": "验证配置无效", "headless_write_scope_mismatch": "改动超出独占写域",
     "headless_no_project_changes": "未产生有效改动", "headless_timed_out": "执行超时",
     "headless_launch_failed": "执行启动失败", "headless_bad_model_override": "模型或档位未通过校验",
+    "headless_tool_permission_denied": "宿主拒绝执行工具命令",
     "headless_result_overdue": "执行租约已过期", "headless_interrupted_hold": "执行中断，仍待核",
 }
 
@@ -115,8 +116,8 @@ def allocate(conn, task_id, approved, role, run_key):
     eligible = [card for card in cards if card["state"] == "queued" and role in card["eligibleRoles"]
                 and (card["attempt"] == 0 or card["assignedRole"] == role
                      or card["reasonCode"] == "headless_write_scope_mismatch")]
-    # An in-place retry stays with its previous role. Scope violations instead
-    # require a clean worktree, so another approved role can take that retry.
+    # Preserve the original role for ordinary rework. After a scope violation
+    # another approved role can take the retry in a fresh directory.
     eligible.sort(key=lambda card: (card["attempt"] == 0, card["eligibleRoles"][0] != role))
     rescue = False
     if not eligible and approved["rescueByLead"] and role == "codex" and not active and not any(
@@ -291,7 +292,35 @@ def final_material(conn, task_id, approved):
     if not public["canCollect"]:
         raise ValueError("pool_not_collectable")
     results = []
+    history = []
     for card in _ordered_cards(conn, task_id, approved):
+        rounds = conn.execute(
+            "SELECT r.attempt,r.rescue,r.role,r.run_key,r.execution_task_id,r.outcome_state,r.reason,"
+            "a.worktree_json,a.native_delivery_json FROM dispatch_pool_runs r "
+            "JOIN attempts a ON a.task_id=r.execution_task_id AND a.role=r.role AND a.attempt_no='1' "
+            "WHERE r.task_id=? AND r.card_id=? ORDER BY r.rescue,r.attempt", (task_id, card["cardId"]),
+        ).fetchall()
+        rescued = card["state"] in ("rescued_passed", "rescue_failed")
+        expected = [(number, 0) for number in range(1, card["attempt"] + 1)]
+        if rescued:
+            expected.append((1, 1))
+        if (not rounds or [tuple(row[:2]) for row in rounds] != expected
+                or tuple(rounds[-1][2:4]) != (card["assignedRole"], card["runKey"])
+                or rounds[-1][5] != card["state"]):
+            raise ValueError("pool_run_history_changed")
+        for index, row in enumerate(rounds):
+            number, rescue, role, run, execution, outcome, reason, worktree, delivery = row
+            if (role not in (("codex",) if rescue and approved["rescueByLead"] else
+                             card["eligibleRoles"] if not rescue else ())
+                    or not _EXECUTION_TASK.fullmatch(execution)
+                    or not _RUN.fullmatch(run)):
+                raise ValueError("pool_run_history_changed")
+            if index < len(rounds) - 1:
+                expected_outcome = "failed_exhausted" if rescued and number == card["attempt"] else "queued"
+                if outcome != expected_outcome:
+                    raise ValueError("pool_run_history_changed")
+                _require_stopped_failure(conn, execution, role, run, reason)
+            history.append([card["cardId"], *row[:7], digest([worktree, delivery])])
         item = {"cardId": card["cardId"], "state": card["state"], "role": card["assignedRole"],
                 "attempt": card["attempt"], "paths": card["paths"]}
         if card["state"] in PASS_STATES:
@@ -326,14 +355,16 @@ def final_material(conn, task_id, approved):
             item.update(reasonCode=run[2], executionTaskId=run[0], runKey=card["runKey"])
         results.append(item)
     return {"taskId": task_id, "approvalDigest": digest(approved), "baseCommit": approved["baseCommit"],
+            "runHistoryDigest": digest(history),
             "partialSuccess": public["partialSuccess"], "cards": results}
 
 
 def validate_final_material(material, task_id):
     """Validate a stored final card before interpreting its signed rows."""
     if (not isinstance(material, dict) or set(material) != {
-            "taskId", "approvalDigest", "baseCommit", "partialSuccess", "cards",
+            "taskId", "approvalDigest", "baseCommit", "runHistoryDigest", "partialSuccess", "cards",
             } or material["taskId"] != task_id or not _RUN.fullmatch(str(material["approvalDigest"]))
+            or not _RUN.fullmatch(str(material["runHistoryDigest"]))
             or not _COMMIT.fullmatch(str(material["baseCommit"])) or type(material["partialSuccess"]) is not bool
             or not isinstance(material["cards"], list) or not 1 <= len(material["cards"]) <= 16):
         raise ValueError("pool_final_invalid")
@@ -420,7 +451,7 @@ def public_timeline(conn, task_id, task_ref, approved=None):
                 })
             last = runs[-1] if runs else {}
             status = last.get("status") if last.get("status") == "blocked_non_retryable" else item["state"]
-            title = redact_secrets_only(item["title"])
+            title = redact_secrets_only(sanitize_draft_text(item["title"], max_chars=160))
             title = re.sub(r"(?i)(?<![a-z0-9])(?:[a-z]:[\\/]|\\\\)[^\r\n]+", "[本机路径]", title)
             cards.append({
                 "cardId": item["cardId"], "title": _publicize(sanitize_draft_text(title, max_chars=160), {}),
