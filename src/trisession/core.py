@@ -4883,14 +4883,20 @@ class Service:
                                                               _internal_write_transaction=True)
                 card = gate.prepare(conn, summary)
                 if superseded:
-                    from .shared_task_start import approved_card
+                    from .approval_history import _has_table
 
-                    origin = approved_card(conn, task_id)
-                    desktop = conn.execute("SELECT desktop_session FROM shared_task_drafts WHERE task_id=?",
-                                           (task_id,)).fetchone()
-                    gate.record_replaced_final(conn, latest, card["requestId"], task_id=task_id,
-                                               desktop_session=desktop[0] if desktop else 0,
-                                               draft=origin["draft"] if origin else {}, now=now)
+                    origin = (conn.execute(
+                        "SELECT desktop_session, json_extract(card_json,'$.draft.projectId') "
+                        "FROM shared_task_drafts WHERE task_id=? AND state='committed'",
+                        (task_id,),
+                    ).fetchone() if _has_table(conn, "shared_task_drafts") else None)
+                    gate.record_replaced_final(
+                        conn, latest, card["requestId"], task_id=task_id,
+                        desktop_session=origin[0] if origin else 0,
+                        draft={"projectId": (origin[1] if origin else None) or "proj-default",
+                               "leadRole": summary.get("leadRole") or summary.get("lead_role") or "codex"},
+                        now=now,
+                    )
                 conn.execute('COMMIT')
                 return {'ok': True, 'state': 'pending_human_approval', 'requestId': card['requestId']}
         except (sqlite3.Error, OSError, ValueError, PermissionError, KeyError, TypeError) as exc:

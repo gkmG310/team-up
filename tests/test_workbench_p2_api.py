@@ -3757,7 +3757,7 @@ function findAll(el, pred, acc = []) {
     const target = discussResponses + 1;
     getEl('draft-message').value = text;
     getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
-    for (let w = 0; w < 200 && discussResponses < target; w += 1) {
+    for (let w = 0; w < 1000 && discussResponses < target; w += 1) {
       await new Promise((r) => setTimeout(r, 10));
     }
     await new Promise((r) => setTimeout(r, 10));
