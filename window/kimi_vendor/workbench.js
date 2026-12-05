@@ -163,6 +163,10 @@
   const splitter = document.getElementById("todos-splitter");
   const boardUnfoldChat = document.getElementById("board-unfold-chat");
   const boardFullscreenBtn = document.getElementById("board-fullscreen-btn");
+  const boardViewButtons = [...document.querySelectorAll("#board-view-switch .board-view-pill")];
+  const todosColumns = document.getElementById("todos-columns");
+  const todosGantt = document.getElementById("todos-gantt");
+  const ganttTooltip = document.getElementById("gantt-tooltip");
   const originButtons = [...document.querySelectorAll(".origin-filter .filter-pill")];
 
   const projectTree = document.getElementById("project-tree");
@@ -331,6 +335,14 @@
   let diffMessage = "";
   let focusedRole = "";
   let originFilter = "all";
+  let boardViewMode = "kanban";
+  let ganttRoleFilter = "";
+  let ganttGroupFilter = "";
+  const ganttCollapsedGroups = new Set();
+  let ganttExpandedCardId = "";
+  let ganttBoundTaskRef = "";
+  const historicalSnapshots = new Map();
+  const historicalLoadSeq = new Map();
   let activeDrawer = "";
   let boardFullscreen = false;
   const seenLiveEventSigs = new Map();
@@ -734,11 +746,56 @@
     };
   }
 
-  function classifyLiveAgentState(agent, taskAcceptance) {
+  function classifyLiveAgentState(agent, taskAcceptance, snapshot = window.SANYUAN_SAMPLE) {
     const receipts = Array.isArray(agent?.receipts) ? agent.receipts : [];
     const hasReturned = receipts.some((r) => r?.kind === "returned");
     const actState = agent?.activity?.state || "pending";
     if (!taskAcceptance?.historicalAccepted) {
+      const pool = snapshot?.task?.dispatchPool;
+      if (!hasReturned && (actState === "pending" || actState === "pending-receipt")
+          && pool?.mode === "dynamic_pool" && Array.isArray(pool.cards) && pool.cards.length > 0) {
+        const roleId = agent?.id;
+        const roleRow = (Array.isArray(pool.byRole) ? pool.byRole : []).find((r) => r?.role === roleId);
+        if (roleRow) {
+          if (Number(roleRow.running || 0) > 0) {
+            return {
+              statusKey: "executing",
+              statusText: `执行中 (${roleRow.claimed || roleRow.running}卡)`,
+              chipTone: "executing",
+              col: "executing",
+              planState: "executing",
+            };
+          }
+          if (Number(roleRow.red || 0) > 0) {
+            return {
+              statusKey: "blocked",
+              statusText: `受阻 (${roleRow.red}红)`,
+              chipTone: "blocked",
+              col: "review",
+              planState: "warn",
+            };
+          }
+          if (Number(roleRow.green || 0) > 0) {
+            return {
+              statusKey: "returned",
+              statusText: `已交付 (${roleRow.green}绿)`,
+              chipTone: "returned",
+              col: "review",
+              planState: "review",
+            };
+          }
+        }
+        const leadRole = getSnapshotLeadRole(snapshot);
+        if (roleId === leadRole && Number(pool.counts?.claimed || 0) > 0) {
+          return {
+            statusKey: "executing",
+            statusText: `统筹中 (${pool.counts.green || 0}/${pool.counts.total || pool.cards.length}绿)`,
+            chipTone: "executing",
+            col: "executing",
+            planState: "executing",
+          };
+        }
+      }
       const st = hasReturned ? "returned" : actState;
       const [stText, stTone] = activityLabels[st] || [st || "待开始", "pending"];
       return {
@@ -1675,13 +1732,33 @@
     return true;
   }
 
+  function cacheHistoricalSnapshot(ref, snapshot) {
+    if (!ref || !snapshot || snapshot?.task?.id !== ref) return;
+    const prev = historicalSnapshots.get(ref);
+    if (prev && typeof prev.snapshotAt === "number" && typeof snapshot.snapshotAt === "number"
+        && snapshot.snapshotAt < prev.snapshotAt) {
+      return;
+    }
+    if (historicalSnapshots.has(ref)) historicalSnapshots.delete(ref);
+    historicalSnapshots.set(ref, snapshot);
+    while (historicalSnapshots.size > 24) {
+      const oldest = historicalSnapshots.keys().next().value;
+      if (oldest === undefined) break;
+      historicalSnapshots.delete(oldest);
+    }
+  }
+
   async function readHistoricalTaskStatus(task) {
     const ref = resolveTaskRef(task);
     if (!isProtectedActiveLiveTask(task) || !/^TASK-[A-F0-9]{8}$/.test(ref)) return false;
+    const seq = (historicalLoadSeq.get(ref) || 0) + 1;
+    historicalLoadSeq.set(ref, seq);
     const result = await apiJson(`/api/snapshot?task_ref=${encodeURIComponent(ref)}`);
     const snapshot = result.data?.snapshot;
+    if (historicalLoadSeq.get(ref) !== seq) return false;
     if (!result.ok || result.data?.online !== true || result.data?.stale === true
         || snapshot?.task?.id !== ref || findTaskByRef(ref) !== task) return false;
+    cacheHistoricalSnapshot(ref, snapshot);
     const phase = snapshot.task.stage?.label;
     const acceptance = classifyTaskAcceptance(snapshot);
     const terminal = acceptance.historicalAccepted || ["已验收", "已验收 · 当前待核"].includes(phase)
@@ -1690,6 +1767,27 @@
     if (findActiveTask() === task && activeView === "task") renderActiveWorkspace();
     renderSidebarTree();
     return true;
+  }
+
+  async function loadHistoricalSnapshot(task) {
+    const ref = resolveTaskRef(task);
+    if (!task || !/^TASK-[A-F0-9]{8}$/.test(ref) || isActiveLiveSnapshotTask(task)) return null;
+    const seq = (historicalLoadSeq.get(ref) || 0) + 1;
+    historicalLoadSeq.set(ref, seq);
+    const result = await apiJson(`/api/snapshot?task_ref=${encodeURIComponent(ref)}`);
+    const snapshot = result.data?.snapshot;
+    if (historicalLoadSeq.get(ref) !== seq) return null;
+    if (!result.ok || result.data?.online !== true || result.data?.stale === true
+        || snapshot?.task?.id !== ref || findTaskByRef(ref) !== task) return null;
+    cacheHistoricalSnapshot(ref, snapshot);
+    const phase = snapshot.task.stage?.label;
+    const acceptance = classifyTaskAcceptance(snapshot);
+    const terminal = acceptance.historicalAccepted || ["已验收", "已验收 · 当前待核"].includes(phase)
+      ? "accepted" : phase === "已取消" ? "cancelled" : phase === "工单已结束 · 未验收" ? "failed" : "";
+    if (terminal) applyLiveTerminal(task, terminal, acceptance.statusNote || phase);
+    if (findActiveTask() === task && activeView === "task") renderActiveWorkspace();
+    renderSidebarTree();
+    return snapshot;
   }
 
   function closeTaskContextMenu() {
@@ -2272,6 +2370,7 @@
   }
 
   function setActiveView(view) {
+    hideGanttTooltip();
     const prevView = activeView;
     activeView = view === "quota" ? "quota" : "task";
     const isQuota = activeView === "quota";
@@ -2319,7 +2418,9 @@
     clearDiff();
     if (targetTask) {
       void loadTaskMessages(targetTask);
-      if (!isActiveLiveSnapshotTask(targetTask)) void readHistoricalTaskStatus(targetTask);
+      if (!isActiveLiveSnapshotTask(targetTask)) {
+        void loadHistoricalSnapshot(targetTask);
+      }
     }
     if (activeView !== "task") {
       setActiveView("task");
@@ -2676,6 +2777,7 @@
   }
 
   function setDrawer(next, opts = {}) {
+    hideGanttTooltip();
     if (next && activeView === "quota") setActiveView("task");
     const prev = activeDrawer;
     activeDrawer = next === prev && !opts.keepOpen ? "" : next;
@@ -3982,6 +4084,36 @@
     splitter.addEventListener("keydown", (event) => {
       if (event.key === "ArrowLeft") { event.preventDefault(); updateSplit(chatPct - 3); }
       else if (event.key === "ArrowRight") { event.preventDefault(); updateSplit(chatPct + 3); }
+    });
+  }
+
+  function hideGanttTooltip() {
+    if (!ganttTooltip) return;
+    ganttTooltip.hidden = true;
+    ganttTooltip.replaceChildren();
+  }
+  window.addEventListener("blur", hideGanttTooltip);
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") hideGanttTooltip();
+  });
+
+  function setBoardViewMode(mode) {
+    const next = mode === "gantt" ? "gantt" : "kanban";
+    boardViewMode = next;
+    hideGanttTooltip();
+    for (const b of boardViewButtons) {
+      const active = (b.dataset.boardView || "kanban") === next;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-pressed", String(active));
+    }
+    if (todosColumns) todosColumns.hidden = next !== "kanban";
+    if (todosGantt) todosGantt.hidden = next !== "gantt";
+    if (activeView === "task") renderKanban();
+  }
+
+  for (const btn of boardViewButtons) {
+    btn.addEventListener("click", () => {
+      setBoardViewMode(btn.dataset.boardView || "kanban");
     });
   }
 
@@ -5507,18 +5639,817 @@
     return card;
   }
 
+  function getEffectiveSnapshot(activeTask) {
+    const live = window.SANYUAN_SAMPLE || {};
+    if (isActiveLiveSnapshotTask(activeTask)) {
+      return { snapshot: live, isViewingLive: true };
+    }
+    const ref = resolveTaskRef(activeTask);
+    if (ref && historicalSnapshots.has(ref)) {
+      return { snapshot: historicalSnapshots.get(ref), isViewingLive: false };
+    }
+    return { snapshot: live, isViewingLive: false };
+  }
+
+  function classifyPoolGroup(status) {
+    if (status === "passed" || status === "rescued_passed") return "green";
+    if (status === "rework_failed" || status === "failed_exhausted"
+        || status === "rescue_failed" || status === "blocked_non_retryable" || status === "failed") {
+      return "red";
+    }
+    if (status === "executing" || status === "running" || status === "verifying"
+        || status === "retrying" || status === "rescuing") {
+      return "active";
+    }
+    return "queued";
+  }
+
+  function poolCardClaimed(card) {
+    return (Array.isArray(card?.runs) && card.runs.length > 0) || classifyPoolGroup(card?.status) !== "queued";
+  }
+
+  function poolCardMatchesRole(card, roleId) {
+    if (!roleId) return true;
+    if (card?.assignedRole === roleId) return true;
+    if (Array.isArray(card?.runs) && card.runs.some((r) => r?.role === roleId)) return true;
+    return !card?.assignedRole && Array.isArray(card?.eligibleRoles) && card.eligibleRoles.includes(roleId);
+  }
+
+  function poolStatusLabel(status, attempt, maxAttempts) {
+    if (status === "executing" && Number(attempt || 0) > 1) {
+      return `自动返工 ${attempt}/${maxAttempts || 3}`;
+    }
+    return {
+      queued: "待领取",
+      executing: "执行中",
+      rescuing: "Codex 兜底中",
+      rework_failed: "单次未通过",
+      passed: "绿灯通过",
+      rescued_passed: "兜底通过",
+      failed_exhausted: "返工耗尽 · 红灯",
+      rescue_failed: "兜底未过 · 红灯",
+      blocked_non_retryable: "受阻 · 红灯",
+      failed: "红灯受阻",
+    }[status] || String(status || "待开始");
+  }
+
+  function formatGanttDuration(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return "—";
+    const totalSec = Math.max(0, Math.round(ms / 1000));
+    const hours = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    if (hours > 0) return `${hours}h${mins < 10 ? "0" : ""}${mins}m`;
+    return mins > 0 ? `${mins}m${secs < 10 ? "0" : ""}${secs}s` : `${secs}s`;
+  }
+
+  function formatGanttTick(mins) {
+    if (mins <= 0) return "0m";
+    if (mins >= 1440) {
+      const days = mins / 1440;
+      return `+${Number.isInteger(days) ? days : days.toFixed(1)}d`;
+    }
+    if (mins >= 60) {
+      const hrs = mins / 60;
+      return `+${Number.isInteger(hrs) ? hrs : hrs.toFixed(1)}h`;
+    }
+    return `+${mins}m`;
+  }
+
+  function normalizeGanttPool(effectiveSnapshot, activeTask) {
+    const pool = effectiveSnapshot?.task?.dispatchPool;
+    if (pool && Array.isArray(pool.cards)) {
+      return {
+        mode: pool.mode || "dynamic_pool",
+        taskRef: pool.taskRef || effectiveSnapshot?.task?.id || resolveTaskRef(activeTask) || "",
+        windowStartAt: typeof pool.windowStartAt === "number" ? pool.windowStartAt : null,
+        windowEndAt: typeof pool.windowEndAt === "number" ? pool.windowEndAt : null,
+        terminal: pool.terminal === true,
+        allowPartialAcceptance: pool.allowPartialAcceptance === true,
+        counts: pool.counts && typeof pool.counts === "object" ? pool.counts : null,
+        byRole: Array.isArray(pool.byRole) ? pool.byRole : null,
+        cards: pool.cards,
+      };
+    }
+    const agents = Array.isArray(effectiveSnapshot?.agents) ? effectiveSnapshot.agents : [];
+    const snapLead = getSnapshotLeadRole(effectiveSnapshot);
+    const nonLead = agents.filter((a) => a?.id && a.id !== snapLead);
+    if (nonLead.length > 0) {
+      const taskAcceptance = classifyTaskAcceptance(effectiveSnapshot);
+      const cards = nonLead.map((agent) => {
+        const cls = classifyLiveAgentState(agent, taskAcceptance);
+        const reasonCode = branchBlockReason(effectiveSnapshot, agent) || null;
+        let status = "queued";
+        if (cls.col === "executing") status = "executing";
+        else if (cls.statusKey === "blocked" || cls.statusKey === "needs-verification" || reasonCode) status = "blocked_non_retryable";
+        else if (cls.col === "review") status = "passed";
+        return {
+          cardId: agent.id,
+          title: humanDeliverable(agent.id, agent, (agent.receipts || []).slice(-1)[0], taskAcceptance),
+          status,
+          assignedRole: agent.id,
+          eligibleRoles: [agent.id],
+          executionMode: agent.executionMode || undefined,
+          attempt: 1,
+          maxAttempts: 1,
+          rescueAttempted: false,
+          reasonCode,
+          reasonZh: reasonCode ? blockReasonText(reasonCode) : null,
+          createdAt: null,
+          claimedAt: null,
+          startedAt: null,
+          endedAt: null,
+          commitSha: null,
+          runs: [],
+        };
+      });
+      return {
+        mode: "legacy",
+        taskRef: effectiveSnapshot?.task?.id || resolveTaskRef(activeTask) || "",
+        windowStartAt: null,
+        windowEndAt: null,
+        terminal: Boolean(taskAcceptance.isTerminal),
+        allowPartialAcceptance: false,
+        counts: null,
+        byRole: null,
+        cards,
+      };
+    }
+    return null;
+  }
+
+  function positionGanttTooltip(event) {
+    if (!ganttTooltip || ganttTooltip.hidden) return;
+    const pad = 12;
+    let x = 0;
+    let y = 0;
+    const rect = ganttTooltip.getBoundingClientRect();
+    if (event && typeof event.clientX === "number" && typeof event.clientY === "number") {
+      x = event.clientX + 12;
+      y = event.clientY + 12;
+      if (x + rect.width > window.innerWidth - pad) x = Math.max(pad, event.clientX - rect.width - 12);
+      if (y + rect.height > window.innerHeight - pad) y = Math.max(pad, event.clientY - rect.height - 12);
+    } else if (event?.currentTarget?.getBoundingClientRect) {
+      const targetRect = event.currentTarget.getBoundingClientRect();
+      x = Math.min(window.innerWidth - rect.width - pad, Math.max(pad, targetRect.left));
+      y = targetRect.bottom + 8;
+      if (y + rect.height > window.innerHeight - pad) y = Math.max(pad, targetRect.top - rect.height - 8);
+    }
+    ganttTooltip.style.left = `${x}px`;
+    ganttTooltip.style.top = `${y}px`;
+  }
+
+  function showGanttTooltip(event, titleText, durationText, metaText, errorText) {
+    if (!ganttTooltip) return;
+    const head = node("div", "", "gantt-tt-head");
+    head.append(node("span", titleText));
+    if (durationText) head.append(node("span", durationText));
+    const parts = [head];
+    if (metaText) parts.push(node("div", metaText, "gantt-tt-meta"));
+    if (errorText) parts.push(node("div", errorText, "gantt-tt-err"));
+    ganttTooltip.replaceChildren(...parts);
+    ganttTooltip.hidden = false;
+    positionGanttTooltip(event);
+  }
+
+  function renderGantt(effectiveSnapshot, activeTask, isViewingLive) {
+    if (!todosGantt) return;
+    hideGanttTooltip();
+    const prevFocusKey = (document.activeElement && todosGantt.contains(document.activeElement))
+      ? (document.activeElement.dataset?.ganttFocusKey || "")
+      : "";
+    const prevViewport = todosGantt.querySelector(".gantt-viewport");
+    const prevScrollTop = prevViewport ? prevViewport.scrollTop : 0;
+    const prevScrollLeft = prevViewport ? prevViewport.scrollLeft : 0;
+
+    const pool = normalizeGanttPool(effectiveSnapshot, activeTask);
+    if (!pool || !pool.cards.length) {
+      const empty = node("div", "", "gantt-empty");
+      const tile = node("span", "", "kanban-empty-tile");
+      tile.append(svgIcon("icon-gantt"));
+      empty.append(tile, node("p", "当前任务暂无可展示的子任务甘特数据"));
+      todosGantt.replaceChildren(empty);
+      return;
+    }
+
+    if (pool.taskRef && pool.taskRef !== ganttBoundTaskRef) {
+      ganttBoundTaskRef = pool.taskRef;
+      ganttRoleFilter = "";
+      ganttGroupFilter = "";
+      ganttExpandedCardId = "";
+    }
+
+    const snapLead = getSnapshotLeadRole(effectiveSnapshot);
+    const derivedCounts = { total: pool.cards.length, claimed: 0, unclaimed: 0, green: 0, red: 0, running: 0, rework: 0 };
+    const roleMap = new Map();
+    for (const c of pool.cards) {
+      const grp = classifyPoolGroup(c.status);
+      if (poolCardClaimed(c)) derivedCounts.claimed += 1;
+      if (grp === "queued") derivedCounts.unclaimed += 1;
+      if (grp === "green") derivedCounts.green += 1;
+      else if (grp === "red") derivedCounts.red += 1;
+      else if (grp === "active") {
+        derivedCounts.running += 1;
+        if (c.status === "rescuing" || Number(c.attempt || 0) > 1) derivedCounts.rework += 1;
+      }
+      if (c.assignedRole) {
+        if (!roleMap.has(c.assignedRole)) {
+          roleMap.set(c.assignedRole, { role: c.assignedRole, claimed: 0, green: 0, red: 0, running: 0 });
+        }
+        const entry = roleMap.get(c.assignedRole);
+        entry.claimed += 1;
+        if (grp === "green") entry.green += 1;
+        else if (grp === "red") entry.red += 1;
+        else if (grp === "active") entry.running += 1;
+      }
+    }
+    const counts = {
+      total: typeof pool.counts?.total === "number" ? pool.counts.total : derivedCounts.total,
+      claimed: typeof pool.counts?.claimed === "number" ? pool.counts.claimed : derivedCounts.claimed,
+      unclaimed: typeof pool.counts?.unclaimed === "number" ? pool.counts.unclaimed : derivedCounts.unclaimed,
+      green: typeof pool.counts?.green === "number" ? pool.counts.green : derivedCounts.green,
+      red: typeof pool.counts?.red === "number" ? pool.counts.red : derivedCounts.red,
+      running: typeof pool.counts?.running === "number" ? pool.counts.running : derivedCounts.running,
+      rework: typeof pool.counts?.rework === "number" ? pool.counts.rework : derivedCounts.rework,
+    };
+    const roleOrder = ["antigravity", "opencode", "dsh", "kimicode", "codex", "zcode", "kimiwork"];
+    const byRole = (pool.byRole && pool.byRole.length ? pool.byRole : [...roleMap.values()])
+      .slice()
+      .sort((a, b) => {
+        const ia = roleOrder.indexOf(a.role);
+        const ib = roleOrder.indexOf(b.role);
+        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+      });
+
+    // Summary & Host Filter Strip
+    const summaryShell = node("div", "", "gantt-summary-shell");
+    const kpiRow = node("div", "", "gantt-kpi-row");
+    const progCluster = node("div", "", "gantt-progress-cluster");
+    const progTrack = node("div", "", "gantt-progress-track");
+    const denom = Math.max(1, counts.total);
+    const activePlain = Math.max(0, counts.running - counts.rework);
+    for (const [clsName, val] of [
+      ["is-green", counts.green],
+      ["is-running", activePlain],
+      ["is-rework", counts.rework],
+      ["is-red", counts.red],
+    ]) {
+      const seg = node("div", "", "gantt-progress-seg " + clsName);
+      seg.style.width = `${((Math.max(0, val) / denom) * 100).toFixed(2)}%`;
+      progTrack.append(seg);
+    }
+    const ratio = node("span", "", "gantt-progress-ratio");
+    ratio.append(document.createTextNode(`${counts.green} `), node("span", `/ ${counts.total} 绿灯`));
+    progCluster.append(progTrack, ratio);
+
+    const counters = node("div", "", "gantt-counters");
+    counters.setAttribute("role", "group");
+    counters.setAttribute("aria-label", "状态汇总筛选");
+    const kpiSpecs = [
+      { key: "", label: "总卡", val: counts.total, dot: "", cls: "" },
+      { key: "claimed", label: "已领", val: counts.claimed, dot: "is-running", cls: "" },
+      { key: "active", label: "进行中", val: counts.running, dot: "is-running", cls: "" },
+      { key: "queued", label: "待领", val: counts.unclaimed, dot: "is-queued", cls: "" },
+      { key: "green", label: "绿灯", val: counts.green, dot: "is-green", cls: "is-green" },
+      { key: "red", label: "红灯", val: counts.red, dot: "is-red", cls: "is-red" },
+    ];
+    for (const spec of kpiSpecs) {
+      const chip = node("button", "", "gantt-kpi-chip" + (spec.cls ? " " + spec.cls : "") + (ganttGroupFilter === spec.key ? " is-active" : ""));
+      chip.type = "button";
+      chip.dataset.ganttFocusKey = `kpi:${spec.key || "all"}`;
+      chip.setAttribute("aria-pressed", String(ganttGroupFilter === spec.key));
+      if (spec.dot) {
+        const d = node("i", "", "gantt-kpi-dot " + spec.dot);
+        d.setAttribute("aria-hidden", "true");
+        chip.append(d);
+      }
+      chip.append(document.createTextNode(spec.label + " "), node("strong", String(spec.val)));
+      chip.addEventListener("click", () => {
+        ganttGroupFilter = ganttGroupFilter === spec.key ? "" : spec.key;
+        renderGantt(effectiveSnapshot, activeTask, isViewingLive);
+      });
+      counters.append(chip);
+    }
+    if (ganttRoleFilter || ganttGroupFilter) {
+      const resetBtn = node("button", "重置筛选", "gantt-kpi-chip is-active");
+      resetBtn.type = "button";
+      resetBtn.dataset.ganttFocusKey = "kpi:reset";
+      resetBtn.addEventListener("click", () => {
+        ganttRoleFilter = "";
+        ganttGroupFilter = "";
+        renderGantt(effectiveSnapshot, activeTask, isViewingLive);
+      });
+      counters.append(resetBtn);
+    }
+    kpiRow.append(progCluster, counters);
+    summaryShell.append(kpiRow);
+
+    if (byRole.length > 0) {
+      const hostsRow = node("div", "", "gantt-hosts-row");
+      hostsRow.setAttribute("role", "group");
+      hostsRow.setAttribute("aria-label", "各端领取汇总");
+      for (const r of byRole) {
+        const pill = node("button", "", "gantt-host-pill" + (ganttRoleFilter === r.role ? " is-active" : ""));
+        pill.type = "button";
+        pill.dataset.ganttFocusKey = `role:${r.role}`;
+        pill.setAttribute("aria-pressed", String(ganttRoleFilter === r.role));
+        pill.append(
+          agentAvatar(r.role, "is-xs"),
+          node("span", humanRoleName(r.role), "gantt-host-name"),
+          node("span", String(r.claimed || 0), "gantt-host-count"),
+        );
+        const stats = node("span", "", "gantt-host-stats");
+        if (r.green) stats.append(node("span", `${r.green}绿`, "gantt-mini-stat is-g"));
+        if (r.running) stats.append(node("span", `${r.running}跑`, "gantt-mini-stat is-b"));
+        if (r.red) stats.append(node("span", `${r.red}红`, "gantt-mini-stat is-r"));
+        if (stats.childNodes.length) pill.append(stats);
+        pill.addEventListener("click", () => {
+          ganttRoleFilter = ganttRoleFilter === r.role ? "" : r.role;
+          renderGantt(effectiveSnapshot, activeTask, isViewingLive);
+        });
+        hostsRow.append(pill);
+      }
+      summaryShell.append(hostsRow);
+    }
+
+    // Time window calculation (guarded against bad/epoch-0 timestamps and capped at <= 8 ticks)
+    const MIN_VALID_TS = 946684800000;
+    const validTs = (v) => typeof v === "number" && Number.isFinite(v) && v >= MIN_VALID_TS;
+    const nowMs = Date.now();
+    let minTs = validTs(pool.windowStartAt) ? pool.windowStartAt : Infinity;
+    let maxTs = validTs(pool.windowEndAt) ? pool.windowEndAt : -Infinity;
+    for (const c of pool.cards) {
+      for (const ts of [c.createdAt, c.claimedAt, c.startedAt]) {
+        if (validTs(ts) && ts < minTs) minTs = ts;
+      }
+      if (validTs(c.endedAt) && c.endedAt > maxTs) maxTs = c.endedAt;
+      for (const r of Array.isArray(c.runs) ? c.runs : []) {
+        for (const ts of [r.claimedAt, r.startedAt]) {
+          if (validTs(ts) && ts < minTs) minTs = ts;
+        }
+        if (validTs(r.endedAt) && r.endedAt > maxTs) maxTs = r.endedAt;
+      }
+    }
+    const isLiveWindow = !pool.terminal && !validTs(pool.windowEndAt);
+    if (!Number.isFinite(minTs)) minTs = nowMs - 60000;
+    if (isLiveWindow) maxTs = Math.max(nowMs, maxTs, minTs + 60000);
+    else if (!Number.isFinite(maxTs) || maxTs <= minTs) maxTs = minTs + 60000;
+    const spanMs = Math.max(60000, maxTs - minTs);
+    const totalMins = Math.max(1, Math.ceil(spanMs / 60000));
+    const niceSteps = [1, 2, 3, 5, 10, 15, 30, 60, 120, 240, 360, 720, 1440, 2880, 4320, 10080];
+    const minStep = totalMins / 6;
+    const stepMins = niceSteps.find((s) => s >= minStep) || Math.ceil(minStep / 1440) * 1440;
+    const nowPct = isLiveWindow ? 94 : 100;
+    const ticks = [];
+    for (let t = 0; t <= totalMins && ticks.length < 8; t += stepMins) {
+      const pct = Math.min(100, ((t * 60000) / spanMs) * 100) * (nowPct / 100);
+      if (isLiveWindow && t > 0 && pct >= nowPct - 10) continue;
+      ticks.push({ pct, label: formatGanttTick(t), isEnd: false });
+    }
+    if (!isLiveWindow && ticks.length > 1 && ticks[ticks.length - 1].pct >= 92) {
+      ticks[ticks.length - 1].isEnd = true;
+    }
+    const scalePct = (ts) => {
+      if (!validTs(ts)) return 0;
+      const ratioVal = (ts - minTs) / spanMs;
+      return Math.max(0, Math.min(nowPct, ratioVal * nowPct));
+    };
+
+    // Filter cards by host pill, focusedRole, originFilter, and group filter
+    const filteredCards = pool.cards.filter((c) => {
+      const roleForFilter = c.assignedRole || (Array.isArray(c.eligibleRoles) ? c.eligibleRoles[0] : "");
+      if (focusedRole && !poolCardMatchesRole(c, focusedRole)) return false;
+      if (ganttRoleFilter && !poolCardMatchesRole(c, ganttRoleFilter)) return false;
+      if (originFilter !== "all" && roleForFilter) {
+        const modeHint = pool.mode === "dynamic_pool" ? "cli" : c.executionMode;
+        const [, , originType] = hostOrigin(roleForFilter, modeHint);
+        if (originFilter !== originType) return false;
+      }
+      if (ganttGroupFilter === "claimed") return poolCardClaimed(c);
+      if (ganttGroupFilter && classifyPoolGroup(c.status) !== ganttGroupFilter) return false;
+      return true;
+    });
+
+    const viewport = node("div", "", "gantt-viewport");
+    viewport.addEventListener("scroll", hideGanttTooltip, { passive: true });
+    const canvas = node("div", "", "gantt-canvas");
+
+    // Sticky Time Ruler
+    const rulerRow = node("div", "", "gantt-ruler-row");
+    const rulerLabel = node("div", "", "gantt-ruler-label");
+    rulerLabel.append(node("span", "子任务卡 · 领取端"), node("span", `${filteredCards.length} 张`));
+    const rulerAxis = node("div", "", "gantt-ruler-axis");
+    for (const tick of ticks) {
+      const tk = node("span", tick.label, "gantt-tick" + (tick.isEnd ? " is-end" : ""));
+      tk.style.left = `${tick.pct.toFixed(2)}%`;
+      rulerAxis.append(tk);
+    }
+    if (isLiveWindow) {
+      const nb = node("span", "现在", "gantt-now-badge");
+      nb.style.left = `${nowPct}%`;
+      rulerAxis.append(nb);
+    }
+    rulerRow.append(rulerLabel, rulerAxis);
+    canvas.append(rulerRow);
+
+    // Option-3 Status Groups (Red pinned top -> Active -> Queued -> Green)
+    const groups = [
+      { key: "red", title: "需关注 · 红灯受阻", dot: "is-red" },
+      { key: "active", title: "进行中 · 含自动返工与兜底", dot: "is-active" },
+      { key: "queued", title: "待领取 · 动态任务池", dot: "is-queued" },
+      { key: "green", title: "已通过 · 绿灯就绪", dot: "is-green" },
+    ];
+
+    let renderedGroups = 0;
+    for (const grp of groups) {
+      const grpCards = filteredCards.filter((c) => classifyPoolGroup(c.status) === grp.key);
+      if (!grpCards.length) continue;
+      renderedGroups += 1;
+      const collapsed = ganttCollapsedGroups.has(grp.key);
+      const bodyId = `gantt-group-body-${grp.key}`;
+      const section = node("section", "", "gantt-group" + (collapsed ? " is-collapsed" : ""));
+      section.dataset.groupKey = grp.key;
+
+      const headBtn = node("button", "", "gantt-group-head");
+      headBtn.type = "button";
+      headBtn.dataset.ganttFocusKey = `group:${grp.key}`;
+      headBtn.setAttribute("aria-expanded", String(!collapsed));
+      headBtn.setAttribute("aria-controls", bodyId);
+      const headLeft = node("div", "", "gantt-group-head-left");
+      const chev = svgIcon("icon-chevron-down");
+      chev.classList.add("gantt-group-chevron");
+      const dot = node("span", "", "gantt-group-dot " + grp.dot);
+      dot.setAttribute("aria-hidden", "true");
+      headLeft.append(chev, dot, node("span", grp.title, "gantt-group-title"), node("span", String(grpCards.length), "gantt-group-count"));
+      headBtn.append(headLeft);
+      headBtn.addEventListener("click", () => {
+        if (ganttCollapsedGroups.has(grp.key)) ganttCollapsedGroups.delete(grp.key);
+        else ganttCollapsedGroups.add(grp.key);
+        renderGantt(effectiveSnapshot, activeTask, isViewingLive);
+      });
+      section.append(headBtn);
+
+      const body = node("div", "", "gantt-group-body");
+      body.id = bodyId;
+      for (const card of grpCards) {
+        const expanded = ganttExpandedCardId === card.cardId;
+        const safeId = String(card.cardId || "card").replace(/[^A-Za-z0-9_-]/g, "_");
+        const drawerId = `gantt-detail-${safeId}`;
+        const rowWrap = node("div", "", "gantt-row-wrap" + (expanded ? " is-expanded" : ""));
+        const row = node("div", "", "gantt-card-row");
+        row.tabIndex = 0;
+        row.dataset.ganttFocusKey = `card:${card.cardId}`;
+        row.setAttribute("role", "button");
+        row.setAttribute("aria-expanded", String(expanded));
+        if (expanded) row.setAttribute("aria-controls", drawerId);
+        const toggleCard = () => {
+          ganttExpandedCardId = ganttExpandedCardId === card.cardId ? "" : card.cardId;
+          renderGantt(effectiveSnapshot, activeTask, isViewingLive);
+        };
+        row.addEventListener("click", toggleCard);
+        row.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            toggleCard();
+          }
+        });
+
+        // Left pinned cell
+        const metaCell = node("div", "", "gantt-card-meta");
+        if (card.assignedRole) {
+          metaCell.append(agentAvatar(card.assignedRole, "is-sm"));
+        } else {
+          const stack = node("span", "", "gantt-avatar-stack");
+          const elig = Array.isArray(card.eligibleRoles) && card.eligibleRoles.length ? card.eligibleRoles : ["codex"];
+          for (const er of elig.slice(0, 3)) stack.append(agentAvatar(er, "is-xs"));
+          metaCell.append(stack);
+        }
+        const copy = node("div", "", "gantt-card-copy");
+        const line1 = node("div", "", "gantt-card-line1");
+        line1.append(node("span", card.cardId, "gantt-card-id"));
+        const titleEl = node("span", card.title || card.cardId, "gantt-card-title");
+        titleEl.title = card.title || card.cardId;
+        line1.append(titleEl);
+
+        const line2 = node("div", "", "gantt-card-line2");
+        const assigneeText = card.assignedRole
+          ? humanRoleName(card.assignedRole)
+          : `可领: ${(card.eligibleRoles || []).map((r) => humanRoleName(r)).join(" / ")}`;
+        const assigneeEl = node("span", assigneeText, "gantt-assignee-txt");
+        assigneeEl.title = assigneeText;
+        line2.append(assigneeEl);
+        if (card.status === "executing" && Number(card.attempt || 0) > 1) {
+          line2.append(node("span", `返工 ${card.attempt}/${card.maxAttempts || 3}`, "gantt-micro-badge is-rework"));
+        } else if (card.status === "rescuing") {
+          line2.append(node("span", "Codex 兜底", "gantt-micro-badge is-rescue"));
+        } else if (card.status === "rescued_passed") {
+          line2.append(node("span", "兜底通过", "gantt-micro-badge is-rescue"));
+        } else if (grp.key === "red") {
+          const runCount = Array.isArray(card.runs) && card.runs.length ? card.runs.length : (card.attempt || 1);
+          line2.append(node("span", `×${runCount}`, "gantt-micro-badge is-red"));
+        } else if (card.status === "queued") {
+          line2.append(node("span", "待领", "gantt-micro-badge is-queued"));
+        } else if (Number(card.attempt || 0) > 1 && grp.key === "green") {
+          line2.append(node("span", `第${card.attempt}次通过`, "gantt-micro-badge is-green"));
+        }
+        copy.append(line1, line2);
+        metaCell.append(copy);
+
+        // Right timeline track
+        const track = node("div", "", "gantt-track");
+        for (const tick of ticks.slice(1)) {
+          const gl = node("span", "", "gantt-gridline");
+          gl.style.left = `${tick.pct.toFixed(2)}%`;
+          track.append(gl);
+        }
+        if (isLiveWindow) {
+          const nl = node("span", "", "gantt-now-line");
+          nl.style.left = `${nowPct}%`;
+          track.append(nl);
+        }
+
+        const bindBarTooltip = (barEl, ttTitle, ttDur, ttMeta, ttErr) => {
+          barEl.tabIndex = 0;
+          barEl.setAttribute("aria-describedby", "gantt-tooltip");
+          const openTip = (e) => showGanttTooltip(e, ttTitle, ttDur, ttMeta, ttErr);
+          barEl.addEventListener("mouseenter", openTip);
+          barEl.addEventListener("mousemove", positionGanttTooltip);
+          barEl.addEventListener("mouseleave", hideGanttTooltip);
+          barEl.addEventListener("focus", openTip);
+          barEl.addEventListener("blur", hideGanttTooltip);
+        };
+
+        const runs = Array.isArray(card.runs) ? card.runs : [];
+        if (card.status === "queued" && !runs.length) {
+          const qSeg = node("div", "", "gantt-seg is-queued");
+          qSeg.style.left = "1%";
+          qSeg.style.width = `${Math.max(14, nowPct - 3).toFixed(2)}%`;
+          qSeg.append(node("span", "排队等待空闲端领取", "gantt-seg-label"));
+          bindBarTooltip(qSeg, `${card.cardId} · 待领取`, "", `${card.title || ""} · ${assigneeText}`, "");
+          track.append(qSeg);
+        } else if (runs.length) {
+          for (const run of runs) {
+            const startTs = validTs(run.startedAt) ? run.startedAt
+              : (validTs(run.claimedAt) ? run.claimedAt
+                : (validTs(card.startedAt) ? card.startedAt : minTs));
+            const endTs = validTs(run.endedAt) ? run.endedAt : maxTs;
+            const rawLeft = scalePct(startTs);
+            const rawRight = scalePct(endTs);
+            const clampedW = Math.min(nowPct, Math.max(3.5, rawRight - rawLeft));
+            const clampedL = Math.max(0, Math.min(rawLeft, nowPct - clampedW));
+            const durText = formatGanttDuration(endTs - startTs);
+            const visualState = (run.status === "executing" && run.kind !== "rescue" && Number(run.attempt || 0) > 1)
+              ? "retrying"
+              : (run.status || card.status);
+            const seg = node("div", "", "gantt-seg is-" + visualState);
+            seg.style.left = `${clampedL.toFixed(2)}%`;
+            seg.style.width = `${clampedW.toFixed(2)}%`;
+            const accent = node("span", "", "gantt-seg-accent");
+            accent.setAttribute("aria-hidden", "true");
+            const labelTxt = run.kind === "rescue"
+              ? `兜底 · ${durText}`
+              : (runs.length > 1 ? `#${run.attempt} · ${durText}` : durText);
+            seg.append(accent, node("span", labelTxt, "gantt-seg-label"));
+            const errTxt = run.reasonZh || (run.reasonCode ? blockReasonText(run.reasonCode) : "");
+            bindBarTooltip(
+              seg,
+              `${card.cardId} · ${run.kind === "rescue" ? "Codex 兜底" : `第 ${run.attempt} 次`}`,
+              durText,
+              `${humanRoleName(run.role)} · ${poolStatusLabel(run.status, run.attempt, card.maxAttempts)}`,
+              errTxt,
+            );
+            track.append(seg);
+          }
+        } else {
+          const startTs = validTs(card.startedAt) ? card.startedAt : minTs;
+          const endTs = validTs(card.endedAt) ? card.endedAt : maxTs;
+          const rawLeft = scalePct(startTs);
+          const clampedW = Math.min(nowPct, Math.max(10, scalePct(endTs) - rawLeft));
+          const clampedL = Math.max(0, Math.min(rawLeft, nowPct - clampedW));
+          const seg = node("div", "", "gantt-seg is-" + (card.status || "queued"));
+          seg.style.left = `${clampedL.toFixed(2)}%`;
+          seg.style.width = `${clampedW.toFixed(2)}%`;
+          const accent = node("span", "", "gantt-seg-accent");
+          accent.setAttribute("aria-hidden", "true");
+          seg.append(accent, node("span", poolStatusLabel(card.status, card.attempt, card.maxAttempts), "gantt-seg-label"));
+          bindBarTooltip(seg, `${card.cardId}`, "", `${assigneeText} · ${poolStatusLabel(card.status, card.attempt, card.maxAttempts)}`, card.reasonZh || "");
+          track.append(seg);
+        }
+
+        row.append(metaCell, track);
+        rowWrap.append(row);
+
+        // Inline accordion detail drawer
+        if (expanded) {
+          const drawer = node("div", "", "gantt-detail-drawer");
+          drawer.id = drawerId;
+          const inner = node("div", "", "gantt-detail-inner");
+          const topBar = node("div", "", "gantt-detail-top");
+          const metaInfo = [];
+          if (typeof card.pathCount === "number") metaInfo.push(`独占路径 ${card.pathCount} 条`);
+          metaInfo.push(`尝试 ${card.attempt || 0}/${card.maxAttempts || 3}`);
+          topBar.append(node("span", metaInfo.join(" · ")));
+          if (card.commitSha) {
+            topBar.append(node("span", `commit ${String(card.commitSha).slice(0, 8)}`, "mono"));
+          } else {
+            topBar.append(node("span", poolStatusLabel(card.status, card.attempt, card.maxAttempts)));
+          }
+          inner.append(topBar);
+
+          const cardReason = card.reasonZh || (card.reasonCode ? blockReasonText(card.reasonCode) : "");
+          if (cardReason) {
+            const reasonBox = node("div", "", "gantt-detail-reason");
+            reasonBox.append(
+              svgIcon("icon-alert-triangle"),
+              node("span", card.reasonCode ? `${cardReason} (${card.reasonCode})` : cardReason),
+            );
+            inner.append(reasonBox);
+          }
+
+          const runsWrap = node("div", "", "gantt-detail-runs");
+          if (runs.length) {
+            for (const r of runs) {
+              const rItem = node("div", "", "gantt-detail-run");
+              const rLeft = node("div", "", "gantt-detail-run-left");
+              rLeft.append(
+                agentAvatar(r.role, "is-xs"),
+                node("strong", r.kind === "rescue" ? "Codex 兜底" : `第 ${r.attempt} 次`),
+                node("span", humanRoleName(r.role)),
+                node("span", poolStatusLabel(r.status, r.attempt, card.maxAttempts), "gantt-micro-badge " + (
+                  r.status === "passed" || r.status === "rescued_passed" ? "is-green"
+                    : r.status === "rescuing" ? "is-rescue"
+                      : r.status === "executing" ? (Number(r.attempt || 0) > 1 ? "is-rework" : "is-running")
+                        : "is-red"
+                )),
+              );
+              const rRight = node("div", "", "gantt-detail-run-right");
+              const rReason = r.reasonZh || (r.reasonCode ? blockReasonText(r.reasonCode) : "");
+              if (rReason) rRight.append(node("span", rReason));
+              const rStart = validTs(r.startedAt) ? r.startedAt : r.claimedAt;
+              const rEnd = validTs(r.endedAt) ? r.endedAt : maxTs;
+              rRight.append(node("span", validTs(rStart) ? formatGanttDuration(rEnd - rStart) : "—"));
+              rItem.append(rLeft, rRight);
+              runsWrap.append(rItem);
+            }
+          } else {
+            const waitItem = node("div", "", "gantt-detail-run");
+            waitItem.append(node("span", "尚未领取，空闲兼容端将自动接入。"));
+            runsWrap.append(waitItem);
+          }
+          inner.append(runsWrap);
+
+          const actRow = node("div", "", "gantt-detail-actions");
+          actRow.append(node("span", pool.mode === "legacy" ? "旧静态分工兼容视图" : "按卡隔离执行 · 核验通过纳入终验"));
+          if (card.assignedRole && card.assignedRole !== snapLead && isViewingLive && shownTask) {
+            const diffBtn = node("button", "看改动", "kanban-card-action");
+            diffBtn.type = "button";
+            diffBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              openDiffForRole(card.assignedRole);
+            });
+            actRow.append(diffBtn);
+          }
+          inner.append(actRow);
+          drawer.append(inner);
+          rowWrap.append(drawer);
+        }
+
+        body.append(rowWrap);
+      }
+      section.append(body);
+      canvas.append(section);
+    }
+
+    if (!renderedGroups) {
+      const noMatch = node("div", "", "gantt-empty");
+      noMatch.append(node("p", "当前筛选条件下暂无匹配子任务卡"));
+      canvas.append(noMatch);
+    }
+
+    viewport.append(canvas);
+
+    const footer = node("div", "", "gantt-footer");
+    const legend = node("div", "", "gantt-legend");
+    for (const [clsName, lbl] of [
+      ["is-ok", "绿灯"],
+      ["is-run", "执行中"],
+      ["is-rework", "返工"],
+      ["is-rescue", "兜底"],
+      ["is-red", "红灯"],
+      ["is-q", "待领"],
+    ]) {
+      const item = node("span", "", "gantt-legend-item");
+      const sw = node("i", "", "gantt-legend-swatch " + clsName);
+      sw.setAttribute("aria-hidden", "true");
+      item.append(sw, document.createTextNode(lbl));
+      legend.append(item);
+    }
+    footer.append(legend);
+
+    todosGantt.replaceChildren(summaryShell, viewport, footer);
+    if (prevScrollTop || prevScrollLeft) {
+      viewport.scrollTop = prevScrollTop;
+      viewport.scrollLeft = prevScrollLeft;
+    }
+    if (prevFocusKey) {
+      for (const el of todosGantt.querySelectorAll("[data-gantt-focus-key]")) {
+        if (el.dataset.ganttFocusKey === prevFocusKey) {
+          el.focus({ preventScroll: true });
+          break;
+        }
+      }
+    }
+  }
+
   function renderKanban() {
-    const snapshot = window.SANYUAN_SAMPLE || {};
-    const stardust = !isSnapshotStale() ? snapshot.stardust : null;
     const activeTask = findActiveTask();
-    const isViewingLive = Boolean(activeTask?.kind === "live" && (!snapshot.task?.id || activeTask.liveTaskId === snapshot.task.id));
-    const taskAcceptance = isViewingLive ? classifyTaskAcceptance(snapshot) : { kind: "none", historicalAccepted: false };
+    const { snapshot, isViewingLive } = getEffectiveSnapshot(activeTask);
+    const stardust = isViewingLive && !isSnapshotStale() ? snapshot.stardust : null;
+    const hasSnapshotView = isViewingLive || Boolean(resolveTaskRef(activeTask) && historicalSnapshots.has(resolveTaskRef(activeTask)));
+    const taskAcceptance = hasSnapshotView ? classifyTaskAcceptance(snapshot) : { kind: "none", historicalAccepted: false };
+
+    if (todosColumns) todosColumns.hidden = boardViewMode !== "kanban";
+    if (todosGantt) todosGantt.hidden = boardViewMode !== "gantt";
+    if (boardViewMode === "gantt") {
+      renderGantt(hasSnapshotView ? snapshot : null, activeTask, isViewingLive);
+      return;
+    }
 
     const backlogCards = [];
     const executingCards = [];
     const reviewCards = [];
+    const dispatchPool = hasSnapshotView ? snapshot.task?.dispatchPool : null;
+    const isDynamicPoolView = Boolean(hasSnapshotView && dispatchPool?.mode === "dynamic_pool" && Array.isArray(dispatchPool.cards));
 
-    if (isViewingLive) {
+    if (isDynamicPoolView) {
+      const snapLead = getSnapshotLeadRole(snapshot);
+      const poolTaskScope = dispatchPool.taskRef || activeTask?.id || "live";
+      for (const poolCard of dispatchPool.cards) {
+        const displayRole = poolCard.assignedRole || (Array.isArray(poolCard.eligibleRoles) ? poolCard.eligibleRoles[0] : "") || "codex";
+        if (focusedRole && !poolCardMatchesRole(poolCard, focusedRole)) continue;
+        const [originLabel, originIcon, originType] = hostOrigin(displayRole, "cli");
+        if (originFilter !== "all" && originFilter !== originType) continue;
+
+        const grp = classifyPoolGroup(poolCard.status);
+        const col = grp === "active" ? "executing" : (grp === "queued" ? "backlog" : "review");
+        const statusKey = grp === "active"
+          ? "executing"
+          : grp === "queued"
+            ? "pending"
+            : grp === "red"
+              ? "blocked"
+              : (taskAcceptance.historicalAccepted ? "accepted" : "returned");
+        const chipTone = grp === "active"
+          ? (poolCard.status === "rescuing" || Number(poolCard.attempt || 0) > 1 ? "warn" : "info")
+          : grp === "queued"
+            ? "muted"
+            : grp === "red"
+              ? "danger"
+              : "ok";
+        const chips = [
+          [originLabel, originType, originIcon],
+          [poolStatusLabel(poolCard.status, poolCard.attempt, poolCard.maxAttempts), chipTone],
+        ];
+        const reasonSummary = poolCard.reasonZh || (poolCard.reasonCode ? blockReasonText(poolCard.reasonCode) : "");
+        if (grp === "red" && reasonSummary) {
+          chips.push([reasonSummary, "danger"]);
+        } else if (poolCard.status === "rescued_passed") {
+          chips.push(["Codex 兜底", "info"]);
+        }
+        const metaText = poolCard.assignedRole
+          ? humanRoleName(poolCard.assignedRole)
+          : `待领 · ${(poolCard.eligibleRoles || []).map((r) => humanRoleName(r)).join(" / ")}`;
+        const canDiff = Boolean(isViewingLive && shownTask && poolCard.assignedRole && poolCard.assignedRole !== snapLead);
+        const card = buildKanbanCard({
+          cardId: `pool-${poolTaskScope}-${poolCard.cardId}`,
+          title: `${poolCard.cardId} · ${poolCard.title || poolCard.cardId}`,
+          roleId: displayRole,
+          statusKey,
+          chips,
+          meta: metaText,
+          reasonCode: null,
+          actionLabel: canDiff ? "看改动" : null,
+          onAction: canDiff ? () => openDiffForRole(poolCard.assignedRole) : null,
+        });
+        if (col === "executing") executingCards.push(card);
+        else if (col === "review") reviewCards.push(card);
+        else backlogCards.push(card);
+      }
+
+      const pendingTotal = queueCounts?.pending || 0;
+      if (isViewingLive && !taskAcceptance.historicalAccepted && (pendingTotal > 0 || stardust?.notification === "pending_approval")) {
+        reviewCards.unshift(buildKanbanCard({
+          cardId: "live-approval-gate",
+          title: "本次推进需要你确认后继续放行",
+          roleId: "codex",
+          statusKey: "needs-verification",
+          chips: [["等待你确认", "warn"]],
+          meta: "主协调提醒",
+          actionLabel: "查看详情",
+          onAction: () => openApprovalModal("high-il-pending", null, activeTask),
+        }));
+      }
+    } else if (isViewingLive) {
       const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
       for (const agent of active) {
         const roleId = agent.id;
@@ -5641,7 +6572,18 @@
     let reviewDotClass = "col-dot is-review";
     let reviewEmptyHint = "暂无待确认事项";
     const allAgentsAccepted = reviewCards.length > 0 && reviewCards.every((el) => el?.dataset?.state === "accepted");
-    if ((taskAcceptance.kind === "accepted_verified" || taskAcceptance.kind === "accepted_historical")
+    const poolAcceptedClean = isDynamicPoolView
+      && (taskAcceptance.kind === "accepted_verified" || taskAcceptance.kind === "accepted_historical")
+      && !activeReview?.blocksRelease;
+    const poolHasRedCards = isDynamicPoolView && (
+      (typeof dispatchPool.counts?.red === "number" && dispatchPool.counts.red > 0)
+      || dispatchPool.cards.some((c) => classifyPoolGroup(c.status) === "red")
+    );
+    if (poolAcceptedClean) {
+      reviewHeadingText = poolHasRedCards ? "已验收 · 部分通过" : "已验收";
+      reviewDotClass = "col-dot is-done";
+      reviewEmptyHint = "暂无已验收记录";
+    } else if ((taskAcceptance.kind === "accepted_verified" || taskAcceptance.kind === "accepted_historical")
       && !activeReview?.blocksRelease && (!reviewCards.length || allAgentsAccepted)) {
       reviewHeadingText = "已验收";
       reviewDotClass = "col-dot is-done";
@@ -5706,6 +6648,15 @@
           || (Object.hasOwn(optInRoles, roleId) ? optInRoles[roleId][0] : "执行端");
         lines.add(`${role} · ${blockReasonText(code)}`);
       }
+      const pool = snapshot.task?.dispatchPool;
+      if (pool?.mode === "dynamic_pool" && Array.isArray(pool.cards)) {
+        for (const c of pool.cards) {
+          if (classifyPoolGroup(c.status) === "red") {
+            const msg = c.reasonZh || (c.reasonCode ? blockReasonText(c.reasonCode) : "子卡受阻");
+            lines.add(`${c.cardId} · ${msg}`);
+          }
+        }
+      }
     }
     const content = [...lines].flatMap((line, index) => [
       ...(index ? [node("br", "")] : []), node("span", line, "chat-text"),
@@ -5728,8 +6679,14 @@
     }
     if (chatArchivedBadge) chatArchivedBadge.hidden = !task?.archived;
     if (draftModeHelp) draftModeHelp.hidden = !task?.hostModeError || Boolean(task.archived);
+    const activePool = isActiveLiveSnapshotTask(task) ? window.SANYUAN_SAMPLE?.task?.dispatchPool : null;
+    const poolIsLiveRunning = Boolean(activePool?.mode === "dynamic_pool" && activePool.counts && !activePool.terminal && !isTerminalTaskStatus(task));
+    const poolStatusLine = poolIsLiveRunning
+      ? `动态任务池 · 已领 ${activePool.counts.claimed}/${activePool.counts.total} · 绿灯 ${activePool.counts.green} · 进行中 ${activePool.counts.running}`
+        + (activePool.counts.red > 0 ? ` · 红灯 ${activePool.counts.red}` : "")
+      : "";
     status.textContent = task?.archived ? "已归档 · 取消归档后可继续对话"
-      : cliStartLabels[task?.cliStartState] || task?.statusNote || "";
+      : cliStartLabels[task?.cliStartState] || poolStatusLine || task?.statusNote || "";
     const snapLead = getSnapshotLeadRole();
     const snapshotAgents = Array.isArray(window.SANYUAN_SAMPLE?.agents)
       ? window.SANYUAN_SAMPLE.agents.filter((a) => a?.id && a.id !== snapLead)
@@ -5804,6 +6761,7 @@
   }
 
   function openApprovalModal(mode, draftObj, targetTask) {
+    hideGanttTooltip();
     if (!approvalModal) return;
     modalMode = mode;
     modalGeneration += 1;
