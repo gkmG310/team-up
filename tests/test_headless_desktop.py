@@ -593,6 +593,8 @@ class HeadlessDesktopTests(unittest.TestCase):
         service._load_deployment.return_value = ({"id": "fixture"}, {})
         service._headless_runner_roles = (role,)
         service._headless_runner_credential_sha = hashlib.sha256(proof.encode()).hexdigest()
+        service._headless_runner_live = {}
+        service._headless_cli_identities = {}
         caller = Mock(session_id=7)
         with (
             patch.object(coordinator, "enabled", return_value=True),

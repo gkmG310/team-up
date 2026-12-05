@@ -544,7 +544,7 @@ class SharedTaskStartTests(unittest.TestCase):
         start.advance(self.service, self.deployment)
         self.assertEqual(self._draft_status(valid)["state"], "committed")
 
-    def test_unavailable_head_is_retired_but_busy_head_keeps_its_position(self):
+    def test_busy_and_unavailable_head_keeps_its_fifo_position(self):
         active = self.decide(self._submit_draft("c"))["taskId"]
         first = self._submit_draft("d", plan={"codex": "Review", "dsh": "Execute"})
         second = self._submit_draft("e", plan={"codex": "Review", "opencode": "Execute"})
@@ -555,21 +555,22 @@ class SharedTaskStartTests(unittest.TestCase):
         original = start._approval_pins
 
         def probe(code):
-            def check(service, deployment, card, sid, *, queued=False):
+            def check(service, deployment, card, sid, *, queued_pins=None):
                 if card["requestId"] == first["requestId"]:
                     raise DomainError(code, "fixture")
-                return original(service, deployment, card, sid, queued=queued)
+                return original(service, deployment, card, sid, queued_pins=queued_pins)
             return check
 
-        with patch.object(start, "_approval_pins", side_effect=probe("task_queue_busy")):
-            start.advance(self.service, self.deployment)
-        self.assertEqual(self._draft_status(first)["position"], 1)
-        self.assertEqual(self._draft_status(second)["position"], 2)
-        with patch.object(start, "_approval_pins", side_effect=probe("cli_execution_unavailable")):
-            start.advance(self.service, self.deployment)
-        self.assertEqual(self._draft_status(first)["state"], "stale")
-        self.assertEqual(self._draft_status(second)["state"], "committed")
-        self.assertEqual(len(self.service.store.rows("tasks")), 2)
+        for code in ("task_queue_busy", "cli_execution_unavailable", "desktop_execution_unavailable",
+                     "project_repo_unreadable", "project_staging_unavailable", "project_base_pin_unreadable",
+                     "project_base_unavailable"):
+            with self.subTest(code=code), patch.object(start, "_approval_pins", side_effect=probe(code)):
+                start.advance(self.service, self.deployment)
+                self.assertEqual(self._draft_status(first)["position"], 1)
+                self.assertEqual(self._draft_status(second)["position"], 2)
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(first)["state"], "committed")
+        self.assertEqual(self._draft_status(second)["position"], 1)
 
     def test_corrupted_fifo_card_is_stale_without_poisoning_scoped_history_or_next_start(self):
         from trisession.approval_history import query_history_with_conn
@@ -610,6 +611,7 @@ class SharedTaskStartTests(unittest.TestCase):
                    "trustMode": "authenticode_publisher", "cliIdentityDigest": "d" * 64}
         observations = {"kimicode": (time.monotonic(), original)}
         self.service._headless_cli_identities = observations
+        self.service._headless_runner_live = {"kimicode": time.monotonic()}
         self.assertEqual(self.propose()["state"], "pending")
         card = self.card()
         self.assertEqual(card["cliExecutionIdentities"], {"kimicode": original})
@@ -617,12 +619,72 @@ class SharedTaskStartTests(unittest.TestCase):
         self.assertEqual(self.decide(card)["code"], "stale")
         observations["kimicode"] = (time.monotonic(), original)
         self.assertEqual(self.decide(card)["state"], "queued")
+        second = self._submit_draft("e", plan={"codex": "Review", "dsh": "Execute"})
+        self.assertEqual(self.decide(second)["position"], 2)
         observations["kimicode"] = (time.monotonic(), updated)
         with self.service.store.connect() as conn:
             conn.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
+        del self.service._headless_runner_live["kimicode"]
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(card)["position"], 1)
+        self.service._headless_runner_live["kimicode"] = time.monotonic()
         start.advance(self.service, self.deployment)
         self.assertEqual(self._draft_status(card)["state"], "stale")
-        self.assertEqual(len(self.service.store.rows("tasks")), 1)
+        self.assertEqual(self._draft_status(second)["state"], "committed")
+        self.assertEqual(len(self.service.store.rows("tasks")), 2)
+
+    def test_cold_runner_and_missing_identity_preserve_approved_fifo(self):
+        active = self.decide(self._submit_draft("c"))["taskId"]
+        self.service._headless_runner_roles = ("dsh",)
+        self.service._headless_require_cli_identity = True
+        identity = {"cliSha256": "a" * 64, "cliVersion": "1.0", "trustMode": "pinned_sha256",
+                    "cliIdentityDigest": "b" * 64}
+        with self.service.store.connect() as db:
+            db.execute("INSERT INTO bindings(role,generation,harness,host,session_id,verified,verified_at) "
+                       "VALUES ('dsh','1','dsh','dsh-desktop','runner','1',?)", (start.utcnow(),))
+        self.draft.update(executionModes={"dsh": "cli"})
+        self.service._headless_cli_identities = {"dsh": (time.monotonic(), identity)}
+        self.service._headless_runner_live = {"dsh": time.monotonic()}
+        first = self._submit_draft("d", plan={"codex": "Review", "dsh": "Execute"})
+        self.assertEqual(self.decide(first)["position"], 1)
+        with self.service.store.connect() as db:
+            db.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
+        self.service._headless_cli_identities.clear()
+        self.service._headless_runner_live.clear()
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(first)["position"], 1)
+        self.service._headless_runner_live["dsh"] = time.monotonic()
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(first)["position"], 1)
+        self.service._headless_cli_identities["dsh"] = (time.monotonic(), identity)
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(first)["state"], "committed")
+        self.assertEqual(len(self.service.store.rows("tasks")), 2)
+
+    def test_revoked_frozen_binding_retires_head_even_with_offline_runner(self):
+        active = self.decide(self._submit_draft("c"))["taskId"]
+        self.service._headless_runner_roles = ("dsh",)
+        self.service._headless_runner_live = {"dsh": time.monotonic()}
+        self.service._headless_cli_identities = {"dsh": (time.monotonic(), {
+            "cliSha256": "a" * 64, "cliVersion": "1.0", "trustMode": "pinned_sha256", "cliIdentityDigest": "b" * 64,
+        })}
+        with self.service.store.connect() as db:
+            db.execute("INSERT INTO bindings(role,generation,harness,host,session_id,verified,verified_at) "
+                       "VALUES ('dsh','1','dsh','dsh-desktop','runner','1',?)", (start.utcnow(),))
+        self.draft["executionModes"] = {"dsh": "cli"}
+        first = self._submit_draft("d", plan={"codex": "Review", "dsh": "Execute"})
+        self.assertEqual(self.decide(first)["position"], 1)
+        del self.draft["executionModes"]
+        second = self._submit_draft("e", plan={"codex": "Review", "opencode": "Execute"})
+        self.assertEqual(self.decide(second)["position"], 2)
+        with self.service.store.connect() as db:
+            db.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
+            db.execute("UPDATE bindings SET revoked_at=? WHERE role='dsh'", (start.utcnow(),))
+        self.service._headless_runner_live.clear()
+        self.service._headless_cli_identities.clear()
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(first)["state"], "stale")
+        self.assertEqual(self._draft_status(second)["state"], "committed")
 
     def test_legacy_draft_migration_preserves_existing_pending_and_committed_rows(self):
         active_card = self._submit_draft("c")
@@ -692,6 +754,15 @@ class SharedTaskStartTests(unittest.TestCase):
                                               kind="question", body="late delivery")
         self.assertEqual(rejected.exception.code, "task_closed")
         self.assertFalse(self.service.store.rows("messages", task_id=task_id))
+
+    def test_legacy_cancel_request_cannot_reopen_pool_closed(self):
+        task_id = self.decide(self._submit_draft("c"))["taskId"]
+        with self.service.store.connect() as db:
+            db.execute("UPDATE tasks SET status='pool_closed',acceptance_state='failed' WHERE task_id=?", (task_id,))
+        with patch.object(self.service, "_verify_controller_operation_grant"), self.assertRaises(DomainError) as rejected:
+            self.service.cancel_request(task_id=task_id, actor="codex")
+        self.assertEqual(rejected.exception.code, "task_closed")
+        self.assertEqual(self.service.task(task_id)["status"], "pool_closed")
 
     def test_scheduler_continues_after_one_role_fails_before_dispatch_reservation(self):
         self.assertTrue(self.propose()["ok"])

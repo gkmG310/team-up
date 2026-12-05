@@ -219,6 +219,16 @@ def _remember_models(service, role, catalog, efforts=None, selection_digest=None
         service._headless_model_catalogs[role] = time.monotonic(), catalog, efforts or {}, selection_digest
 
 
+def _remember_runner_report(service, role, observation, *, advertised, observed_at):
+    service._headless_runner_live[role] = time.monotonic()
+    if advertised:
+        identities = service._headless_cli_identities
+        if observation is None:
+            identities.pop(role, None)
+        else:
+            identities[role] = observed_at, dict(observation)
+
+
 def public_runner_states(service):
     return {role: "sleeping" for role in getattr(service, "_headless_runner_roles", ())
             if runner_online(service, role)}
@@ -906,7 +916,7 @@ def handle(service, req, caller):
     fields = {"op", "role", "runnerProof", "runId"}
     if op == "headless_finish":
         fields.add("result")
-    if op in ("headless_take", "headless_status") and "cliIdentity" in req:
+    if op in ("headless_take", "headless_status", "headless_finish") and "cliIdentity" in req:
         fields.add("cliIdentity")
     if op in ("headless_take", "headless_status") and "availableModels" in req:
         fields.add("availableModels")
@@ -940,27 +950,37 @@ def handle(service, req, caller):
                     current = runtime_pin(conn, role, enrolled_pin(service, role))
                 return {"ok": True, "cliPin": current["pin"], "generation": current["generation"]}
             cli_identity = req.get("cliIdentity")
+            observed_at = time.monotonic()
             if (op == "headless_take" and set(req) == {"op", "role", "runnerProof", "runId", "cliIdentity"}
                     and cli_identity is None):
                 getattr(service, "_headless_cli_identities", {}).pop(role, None)
                 getattr(service, "_headless_model_catalogs", {}).pop(role, None)
                 service._headless_runner_live.pop(role, None)
                 return {"ok": True, "state": "unavailable", "waitSeconds": IDLE_WAIT_SECONDS}
-            if (("cliIdentity" in req or (
+            identity_advertised = "cliIdentity" in req
+            if (((identity_advertised and (cli_identity is not None or op == "headless_take")) or (
                     op == "headless_take" and getattr(service, "_headless_require_cli_identity", False)
                 )) and not cli_identity_is_valid(cli_identity)):
                 return {"ok": False, "code": "headless_cli_identity_unverified"}
-            if cli_identity and op == "headless_take" and role in getattr(service, "_headless_installed_pins", {}):
+            if cli_identity and role in getattr(service, "_headless_installed_pins", {}):
                 from .cli_repin import enrolled_pin, runtime_pin
 
-                with service.store.connect() as conn:
-                    effective = runtime_pin(conn, role, enrolled_pin(service, role))
-                if (cli_identity["trustMode"] == "pinned_sha256" and
-                        (effective["generation"] or cli_identity["cliSha256"] != effective["pin"]["sha256"])):
-                    return {"ok": False, "code": "headless_cli_identity_changed"}
-                if (cli_identity["trustMode"] == "re_pinned_high_il" and
-                        (not effective["generation"] or cli_identity["cliSha256"] != effective["pin"]["sha256"])):
-                    return {"ok": False, "code": "headless_cli_identity_changed"}
+                trust = cli_identity["trustMode"]
+                if trust in ("pinned_sha256", "re_pinned_high_il"):
+                    try:
+                        with service.store.connect() as conn:
+                            effective = runtime_pin(conn, role, enrolled_pin(service, role))
+                        pin_matches = (bool(effective["generation"]) == (trust == "re_pinned_high_il")
+                                       and cli_identity["cliSha256"] == effective["pin"]["sha256"])
+                    except (OSError, ValueError, sqlite3.Error):
+                        if op == "headless_take":
+                            raise
+                        pin_matches = False
+                    if not pin_matches:
+                        if op == "headless_take":
+                            return {"ok": False, "code": "headless_cli_identity_changed"}
+                        # This optional observation cannot invalidate the original receipt.
+                        cli_identity = None
             catalog = None
             efforts = {}
             selection_digest = req.get("zcodeSelectionDigest")
@@ -1029,7 +1049,16 @@ def handle(service, req, caller):
                     if attempt["state"] == "claimed":
                         if op != "headless_finish":
                             return {"ok": True, "active": False}
-                        code = _hold_finalized_lease(service, attempt, lease)
+                        try:
+                            code = _hold_finalized_lease(service, attempt, lease)
+                        finally:
+                            _remember_runner_report(service, role, cli_identity, advertised=identity_advertised,
+                                                    observed_at=observed_at)
+                    elif not public_reason(code) and attempt["state"] == "needs_verification":
+                        branch = service.branch(attempt["task_id"], role)
+                        if (branch.get("current_attempt") == attempt["attempt_no"]
+                                and branch.get("blocker") == "headless_coordinator_interrupted"):
+                            code = branch["blocker"]
                     if not public_reason(code):
                         break
                     return {"ok": True, "state": "blocked", "code": code}
@@ -1047,31 +1076,38 @@ def handle(service, req, caller):
                     if ((result["outcome"] == "completed" or result_identity is not None)
                             and result_identity != lease.get("cliIdentity")):
                         return {"ok": False, "code": "headless_cli_identity_unverified"}
-                if stop_readback:
-                    # Record only the original managed runner's end result.
-                    # Never pin or accept a handback after a hold or deadline.
-                    code = ("headless_result_overdue" if overdue
-                            else "headless_coordinator_interrupted")
-                    held = _record(service, attempt, {**lease, "state": "failed", "result": result,
-                                                     "diagnostic": {"reasonCode": code}}, "headless.stop_readback")
-                    service._hold_manual_worktree(held, reason_code=code)
-                    return {"ok": True, "state": "blocked", "code": code}
-                try:
-                    active = _active(service, deployment, attempt)
-                except DomainError:
-                    active = False
                 if op == "headless_status":
+                    try:
+                        active = _active(service, deployment, attempt)
+                    except DomainError:
+                        active = False
                     if active:
-                        service._headless_runner_live[role] = time.monotonic()
+                        _remember_runner_report(service, role, cli_identity, advertised=identity_advertised,
+                                                observed_at=observed_at)
                         _remember_models(service, role, catalog, efforts, selection_digest)
                     return {"ok": True, "active": active}
-                if not active:
-                    code = "headless_interrupted_hold"
+                try:
+                    if stop_readback:
+                        # Late results attest stopping only, without pinning or handback.
+                        code = "headless_result_overdue" if overdue else "headless_coordinator_interrupted"
+                        event = "headless.stop_readback"
+                    else:
+                        try:
+                            active = _active(service, deployment, attempt)
+                        except DomainError:
+                            active = False
+                        if active:
+                            return _finish(service, runtime, caller, attempt, lease, result)
+                        code, event = "headless_interrupted_hold", "headless.job_held"
                     held = _record(service, attempt, {**lease, "state": "failed", "result": result,
-                                                     "diagnostic": {"reasonCode": code}}, "headless.job_held")
+                                                     "diagnostic": {"reasonCode": code}}, event)
                     service._hold_manual_worktree(held, reason_code=code)
                     return {"ok": True, "state": "blocked", "code": code}
-                return _finish(service, runtime, caller, attempt, lease, result)
+                finally:
+                    # Renew liveness after a slow finish; identity ages from receipt,
+                    # and replaying an already finalized lease never renews it.
+                    _remember_runner_report(service, role, cli_identity, advertised=identity_advertised,
+                                            observed_at=observed_at)
             return {"ok": False, "code": "headless_run_stale"}
     except (DomainError, EndpointError, IntentError) as error:
         return {"ok": False, "code": error.code}

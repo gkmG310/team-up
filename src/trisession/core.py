@@ -4910,7 +4910,7 @@ class Service:
             self._assert_binding_active_in_tx(conn, "codex", str(binding[2]))
             control = conn.execute("SELECT generation FROM control_state WHERE id = 1").fetchone()
             task = conn.execute(
-                "SELECT source, cancel_state, acceptance_state, plan_json FROM tasks WHERE task_id = ?", (task_id,),
+                "SELECT source, cancel_state, acceptance_state, plan_json, status FROM tasks WHERE task_id = ?", (task_id,),
             ).fetchone()
             plan = conn.execute("SELECT confirmed FROM plan_confirmations WHERE task_id = ?", (task_id,)).fetchone()
             branches = conn.execute(
@@ -4929,7 +4929,7 @@ class Service:
                 for role in read_only:
                     validate_read_only_branch(conn, task_id, role)
             if (not control or not task or task[0] != self.source or (task[1] or "none") != "none"
-                    or task[2] == "accepted" or (plan is not None and not plan[0])
+                    or task[2] == "accepted" or task[4] in TERMINAL_TASK_STATES or (plan is not None and not plan[0])
                     or (self._shared_ledger_test and (plan is None or type(plan[0]) is not int or plan[0] != 1)) or unresolved
                     or not branches or any(tuple(row[:4]) != ("reviewed", "accepted", "final", "handed_back")
                                            for row in branches if row[4] not in read_only)):
@@ -7207,6 +7207,8 @@ class Service:
             raise DomainError("task_closed", "已验收的任务不能取消")
         if task["status"] == "cancelled":
             return {"ok": True, "applied": False, "duplicate": True, "task": task}
+        if task["status"] in TERMINAL_TASK_STATES:
+            raise DomainError("task_closed", "任务已结束，不能取消", exit_code=EXIT_BLOCKED)
         pending: list[dict[str, Any]] = []
         for branch in self.store.rows("branches", task_id=task_id):
             if int(branch["current_attempt"] or 0) <= 0:
@@ -7446,6 +7448,8 @@ class Service:
                 if existing != expected_base.encode("ascii"):
                     raise DomainError("worktree_base_mismatch", "受保护的项目基线已变化")
                 return
+            if not import_approved:
+                raise DomainError("project_base_pin_missing", "受保护的项目仓缺少获批基线引用")
         if not import_approved:
             raise DomainError("project_base_unavailable", "缺少批准时封存的项目基线")
         try:
@@ -7833,8 +7837,18 @@ class Service:
                 continue
             if (json.loads(attempt["worktree_json"]).get("execution_origin") == "headless_cli"
                     and (phase != "manual_awaiting_claim" or (attempt.get("native_delivery_json") or "") not in ("", "{}"))):
+                from .headless_coordinator import _lease, public_reason
+
+                lease = _lease(attempt)
+                reason = (lease.get("diagnostic") or {}).get("reasonCode")
+                if not public_reason(reason):
+                    reason = "headless_coordinator_interrupted"
+                    if lease.get("state") in ("failed", "finished"):
+                        attempt = {**attempt, "native_delivery_json": canonical({
+                            **lease, "diagnostic": {"reasonCode": reason},
+                        })}
                 self._reconcile_uncommitted_headless_worktree(attempt)
-                sealed += int(self._hold_manual_worktree(attempt, reason_code="headless_coordinator_interrupted"))
+                sealed += int(self._hold_manual_worktree(attempt, reason_code=reason))
                 held += 1
                 continue
             if phase in ("manual_awaiting_claim", "claimed"):

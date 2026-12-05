@@ -1408,12 +1408,10 @@ def main():
     def call(role, op, **values):
         nonlocal catalog, catalog_deadline, effort_catalog, zcode_selection_digest
         now = time.monotonic()
+        observation = observations.get(role)
+        if op in ("headless_take", "headless_status", "headless_finish"):
+            values["cliIdentity"] = observation[0] if observation is not None else None
         if op in ("headless_take", "headless_status"):
-            observation = observations.get(role)
-            if observation is None and op == "headless_take":
-                values["cliIdentity"] = None
-            elif observation is not None:
-                values["cliIdentity"] = observation[0]
             if values.get("cliIdentity") is None and op == "headless_take":
                 # An authenticated unavailable heartbeat retires the last observed identity.
                 values = {"runId": values["runId"], "cliIdentity": None}

@@ -63,6 +63,12 @@ class SixProductionFlowTests(unittest.TestCase):
     def test_failed_result_replay_recovers_interrupted_hold_without_missing_fifo(self):
         self.run_flow(("dsh",), headless=True, close_failed="split_hold")
 
+    def test_long_runner_and_slow_finish_keep_the_original_fifo_head_ready(self):
+        self.run_flow(("dsh",), headless=True, close_failed="heartbeat")
+
+    def test_restarted_coordinator_retains_the_interrupted_finish_receipt(self):
+        self.run_flow(("dsh",), headless=True, close_failed="restart_finish")
+
     def test_all_failed_pool_releases_one_queued_start_without_final_approval(self):
         self.run_flow(("dsh",), headless=True, codex_pin=True, external_project=True, pool=True,
                       close_failed="pool")
@@ -834,6 +840,16 @@ class SixProductionFlowTests(unittest.TestCase):
                                   {"test-card"} if pool else set(executors)))
                 self.assertFalse(fixture.decide(final, token=fixture.medium)["ok"])
                 self.assertEqual(fixture.decide(final).get("state"), "approved")
+                if zcode_worker and not pool:
+                    from trisession.core import DomainError
+
+                    with svc.store.connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute("UPDATE tasks SET status='pool_closed' WHERE task_id=?", (task,))
+                        with self.assertRaises(DomainError) as closed:
+                            svc._public_acceptor_intent(task, signer, _shared_internal=True, _conn_override=db)
+                        self.assertEqual(closed.exception.code, "accept_intent_not_ready")
+                        db.rollback()
                 intent = svc.handle_coordinator_pipe_request(intent_request, signer)
                 import base64
                 signature = signing_key.sign(base64.b64decode(intent["canonical_b64"])) if broker_worktrees else "a" * 128
@@ -998,6 +1014,20 @@ class SixProductionFlowTests(unittest.TestCase):
         queued = "start-" + "d" * 32
         if pool_failure:
             fixture.draft = {key: fixture.draft[key] for key in ("op", "title", "scope", "plan")}
+        if mode == "heartbeat":
+            import time
+            from trisession import headless_coordinator
+
+            clock = Mock(wraps=time)
+            origin = time.monotonic()
+            clock.monotonic.return_value = origin
+            self.enterContext(patch.object(headless_coordinator, "time", clock))
+            identity = {"cliSha256": "a" * 64, "cliVersion": "1.0", "trustMode": "pinned_sha256",
+                        "cliIdentityDigest": "b" * 64}
+            fixture.draft["executionModes"] = {"dsh": "cli"}
+            svc._headless_require_cli_identity = True
+            svc._headless_cli_identities = {"dsh": (origin, identity)}
+            svc._headless_runner_live["dsh"] = origin
         fixture.draft["request_id"] = queued
         self.assertEqual(fixture.propose()["state"], "pending")
         self.assertEqual(fixture.decide(fixture.card(queued))["state"], "queued")
@@ -1032,7 +1062,53 @@ class SixProductionFlowTests(unittest.TestCase):
             changed = {**readback, "outputSha256": digest("another receipt")}
             self.assertEqual(broker("headless_finish", runId=run, result=changed)["code"], "headless_result_changed")
             self.assertEqual(svc.attempt(execution, "dsh", 1)["write_state"], "writing")
-        if readback is not None:
+        if mode == "heartbeat":
+            clock.monotonic.return_value = origin + 76.0
+            self.assertIsNone(headless_coordinator.registered_cli_identity(svc, "dsh"))
+            pong = broker("headless_status", runId=run, cliIdentity=identity)
+            self.assertEqual(pong, {"ok": True, "active": True})
+            self.assertEqual(headless_coordinator.registered_cli_identity(svc, "dsh"), identity)
+            clock.monotonic.return_value = origin + 90.0
+            original_finish = headless_coordinator._finish
+
+            def slow_finish(*args):
+                try:
+                    return original_finish(*args)
+                finally:
+                    clock.monotonic.return_value = origin + 110.0
+
+            with patch.object(headless_coordinator, "_finish", side_effect=slow_finish):
+                reply = broker("headless_finish", runId=run, result=readback, cliIdentity=identity)
+            self.assertEqual(reply["code"], "headless_no_project_changes")
+            self.assertTrue(headless_coordinator.runner_online(svc, "dsh"))
+            self.assertEqual(svc._headless_cli_identities["dsh"], (origin + 90.0, identity))
+            current = {**identity, "cliVersion": "2.0"}
+            svc._headless_cli_identities["dsh"] = (origin + 111.0, current)
+            svc._headless_runner_live["dsh"] = origin + 111.0
+            clock.monotonic.return_value = origin + 112.0
+            self.assertEqual(broker("headless_finish", runId=run, result=readback, cliIdentity=identity)["state"], "blocked")
+            self.assertEqual(svc._headless_cli_identities["dsh"], (origin + 111.0, current))
+            self.assertEqual(svc._headless_runner_live["dsh"], origin + 111.0)
+            svc._headless_cli_identities["dsh"] = (origin + 111.0, identity)
+        elif mode == "restart_finish":
+            active = svc.attempt(execution, "dsh", 1)
+            lease = json.loads(active["native_delivery_json"])
+            svc.store.record("fixture.finish_committed_before_restart", rows={
+                "attempts": {**active, "native_delivery_json": canonical({
+                    **lease, "state": "finished", "result": readback,
+                })},
+            }, task_id=task, role="dsh")
+            svc.recover_manual_worktrees()
+            after_restart = svc.attempt(execution, "dsh", 1)
+            self.assertEqual(after_restart["state"], "needs_verification")
+            self.assertEqual(json.loads(after_restart["native_delivery_json"])["diagnostic"],
+                             {"reasonCode": "headless_coordinator_interrupted"})
+            expected = {"ok": True, "state": "blocked", "code": "headless_coordinator_interrupted"}
+            self.assertEqual(broker("headless_finish", runId=run, result=readback), expected)
+            self.assertEqual(broker("headless_finish", runId=run, result=readback), expected)
+            altered = {**readback, "outputSha256": digest("different finish")}
+            self.assertEqual(broker("headless_finish", runId=run, result=altered)["code"], "headless_result_changed")
+        elif readback is not None:
             reply = broker("headless_finish", runId=run, result=readback)
             self.assertEqual(reply["code"], "headless_interrupted_hold" if explicit else
                              "headless_result_overdue" if mode == "deadline" else

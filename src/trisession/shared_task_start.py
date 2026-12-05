@@ -676,7 +676,7 @@ def approved_card(conn, task_id):
     return card
 
 
-def _approval_pins(service, deployment, card, sid, *, queued=False):
+def _approval_pins(service, deployment, card, sid, *, queued_pins=None):
     """Bind the approved plan to the exact deployment and participant identities."""
     if service._active_operation_grant is not None or service._shared_setup_active:
         raise _denied("task_queue_busy")
@@ -688,21 +688,10 @@ def _approval_pins(service, deployment, card, sid, *, queued=False):
     workspace = card.get("projectWorkspace")
     if not workspace and card["draft"].get("projectId", "proj-default") != "proj-default":
         raise _denied("project_repo_invalid")
-    if workspace is not None:
-        from .project_repository import ProjectRepositoryError, inspect_deployment_repository
-
-        if (card["draft"].get("projectWorkspace") != workspace or card["draft"].get("baseCommit") != card.get("baseCommit")
-                or (card["draft"].get("projectId") or "proj-default") == "proj-default"):
-            raise _denied("task_draft_changed")
-        if queued:
-            service._worktree_policy({"base": card["baseCommit"]}, approved=card)
-        else:
-            try:
-                identity = inspect_deployment_repository(deployment, workspace)
-            except ProjectRepositoryError as exc:
-                raise _denied(str(exc)) from None
-            if identity != (workspace, card["baseCommit"]):
-                raise _denied("worktree_base_mismatch")
+    if workspace is not None and (
+            card["draft"].get("projectWorkspace") != workspace or card["draft"].get("baseCommit") != card.get("baseCommit")
+            or (card["draft"].get("projectId") or "proj-default") == "proj-default"):
+        raise _denied("task_draft_changed")
     if (role != lead or generation != card["controlGeneration"]
             or sid != deployment["approval_client_sid"]
             or service._controller_binding_problem(lead)[0]
@@ -719,16 +708,6 @@ def _approval_pins(service, deployment, card, sid, *, queued=False):
 
     draft = card["draft"]
     _require_zcode_card(service, card)
-    workers = card_execution_roles(card)
-    _check_execution_modes(service, draft, workers, card["approvalPolicy"])
-    from .headless_coordinator import registered_cli_identity
-
-    frozen = card.get("cliExecutionIdentities", {})
-    required = getattr(service, "_headless_require_cli_identity", False)
-    for role, mode in frozen_execution_modes(card).items():
-        if mode == "cli" and role in workers and (required or role in frozen):
-            if role not in frozen or registered_cli_identity(service, role) != frozen[role]:
-                raise _denied("stale")
     plan_digest = service._task_plan_digest({"scope": _execution_scope(draft), "plan_json": canonical(draft["plan"])})
     identities = []
     seen_targets = set()
@@ -748,7 +727,41 @@ def _approval_pins(service, deployment, card, sid, *, queued=False):
     authority = tuple(root.get(field) for field in (
         "issuer_id", "generation", "token_sha256", "request_id", "public_session_sha256", "valid_until",
     ))
-    return plan_digest, digest([authority, identities])
+    pins = plan_digest, digest([authority, identities])
+    if queued_pins is not None and pins != queued_pins:
+        raise _denied("stale")
+
+    if workspace is not None:
+        from .project_repository import ProjectRepositoryError, inspect_deployment_repository
+
+        if queued_pins is not None:
+            service._worktree_policy({"base": card["baseCommit"]}, approved=card)
+        else:
+            try:
+                identity = inspect_deployment_repository(deployment, workspace)
+            except ProjectRepositoryError as exc:
+                raise _denied(str(exc)) from None
+            if identity != (workspace, card["baseCommit"]):
+                raise _denied("worktree_base_mismatch")
+
+    from .headless_coordinator import registered_cli_identity, runner_online
+
+    workers = card_execution_roles(card)
+    frozen = card.get("cliExecutionIdentities", {})
+    required = getattr(service, "_headless_require_cli_identity", False)
+    identity_unavailable = False
+    for role, mode in frozen_execution_modes(card).items():
+        if mode == "cli" and role in workers and (required or role in frozen):
+            observed = registered_cli_identity(service, role)
+            if queued_pins is not None and not runner_online(service, role):
+                observed = None
+            if role not in frozen or (observed is not None and observed != frozen[role]):
+                raise _denied("stale")
+            identity_unavailable |= observed is None
+    _check_execution_modes(service, draft, workers, card["approvalPolicy"])
+    if identity_unavailable:
+        raise _denied("headless_cli_identity_unverified")
+    return pins
 
 
 def _record_draft_history(conn, request_id, card, desktop_session, outcome, *, task_id=None):
@@ -932,21 +945,23 @@ def _promote(service, deployment, session):
             card = verified
             with service.store.connect() as conn:
                 _require_blueprint_revision(conn, card["draft"], session, request_id)
-            if (row[9] == session
-                    and _approval_pins(service, deployment, card, sid, queued=True) == (plan_digest, environment_digest)):
+            if row[9] == session:
+                _approval_pins(service, deployment, card, sid, queued_pins=(plan_digest, environment_digest))
                 _commit_start(service, deployment, request_id, card, raw_card, sid, session, plan_digest,
                               queued_environment=environment_digest)
                 return
         except DomainError as exc:
-            if exc.code in ("task_queue_busy", "task_queue_changed"):
+            if exc.code in (
+                    "task_queue_busy", "task_queue_changed", "headless_cli_identity_unverified",
+                    "cli_execution_unavailable", "desktop_execution_unavailable", "project_repo_unreadable",
+                    "project_staging_acl_unverified", "project_staging_unavailable", "project_base_pin_unreadable",
+                    "project_base_unavailable", "project_base_pin_failed", "worktree_path_invalid",
+            ):
                 return exc.code
             if exc.code not in (
                     "task_start_scope_denied", "blueprint_revision_conflict", "stale", "task_draft_changed",
-                    "cli_execution_unavailable", "desktop_execution_unavailable", "worktree_base_mismatch",
-                    "project_repo_invalid", "project_repo_unreadable", "project_staging_acl_unverified",
-                    "project_staging_unavailable", "project_base_pin_unreadable", "project_base_unavailable",
-                    "project_base_pin_failed",
-            ) and not (card.get("projectWorkspace") and exc.code in ("worktree_path_invalid", "worktree_path_overlap")):
+                    "worktree_base_mismatch", "project_repo_invalid", "project_base_pin_missing",
+            ) and not (card and card.get("projectWorkspace") and exc.code == "worktree_path_overlap"):
                 # Deployment-wide or unknown failure: preserve the approved queue.
                 raise
         with service.store.connect() as conn:
