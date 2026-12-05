@@ -17,7 +17,7 @@ class SharedFinalCardTests(unittest.TestCase):
         self.addCleanup(conn.close)
         conn.executescript('''
             CREATE TABLE ledger_meta(id, deployment_id, ledger_instance_id);
-            CREATE TABLE tasks(task_id,source,cancel_state,acceptance_state,scope,candidate_json,plan_json);
+            CREATE TABLE tasks(task_id,source,cancel_state,acceptance_state,scope,candidate_json,plan_json,status);
             CREATE TABLE plan_confirmations(task_id,confirmed,plan_version,plan_digest);
             CREATE TABLE acceptor_trust_root(id,token_sha256,public_session_sha256,generation,revoked_at,issuer_id);
             CREATE TABLE bindings(role,host,session_id,generation,transport,revoked_at);
@@ -33,7 +33,8 @@ class SharedFinalCardTests(unittest.TestCase):
         host, session = canonical_identity('codex-desktop', 'fixture-session')
         session_digest = digest({'host': host, 'session_id': session})
         conn.execute('INSERT INTO ledger_meta VALUES(1,?,?)', (dep, ledger))
-        conn.execute('INSERT INTO tasks VALUES(?,?,?,?,?,?,?)', (task, 'real', 'none', '', '{}', '{}', json.dumps(make_test_plan())))
+        conn.execute('INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?)',
+                     (task, 'real', 'none', '', '{}', '{}', json.dumps(make_test_plan()), 'collecting'))
         conn.execute('INSERT INTO plan_confirmations VALUES(?,1,1,?)', (task, 'a' * 64))
         conn.execute('INSERT INTO acceptor_trust_root VALUES(1,?,?,1,?,?)', ('f' * 64, session_digest, '', 'codex-independent'))
         conn.execute('INSERT INTO bindings VALUES(?,?,?,?,?,?)', ('codex', host, session, '1', 'self', ''))
@@ -85,6 +86,14 @@ class SharedFinalCardTests(unittest.TestCase):
         conn.execute('PRAGMA query_only=ON')
         conn.execute('BEGIN')
         with self.assertRaisesRegex(ValueError, 'artifact evidence'):
+            shared_final_summary_from_snapshot(conn, task, deployment_id=dep, ledger_id=ledger, now=1000)
+        conn.rollback()
+        conn.execute('PRAGMA query_only=OFF')
+        conn.execute("UPDATE tasks SET status='pool_closed'")
+        conn.commit()
+        conn.execute('PRAGMA query_only=ON')
+        conn.execute('BEGIN')
+        with self.assertRaisesRegex(ValueError, 'shared final task is not ready'):
             shared_final_summary_from_snapshot(conn, task, deployment_id=dep, ledger_id=ledger, now=1000)
 
     def setUp(self):
