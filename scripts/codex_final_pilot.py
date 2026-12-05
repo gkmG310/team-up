@@ -79,8 +79,15 @@ def journaled_shared_sign(journal_dir, request_id, statement, *, sign_once, veri
 
     def status():
         result = readback()
-        if not isinstance(result, dict) or result.get('ok') is not True:
+        if not isinstance(result, dict):
             return 'unknown'
+        if result.get('ok') is not True:
+            return 'inactive' if result.get('code') in (
+                'approval_expired', 'approval_rejected', 'approval_task_inactive') else 'unknown'
+        if (result.get('state') in ('pending_human_approval', 'approved')
+                and result.get('requestId') != request_id
+                and re.fullmatch(r'final-[a-f0-9]{24}', str(result.get('requestId', '')))):
+            return 'inactive'
         if (result.get('state') == 'historical_committed' and result.get('requestId') == request_id
                 and result.get('consumedNonceSha256') == nonce_hash):
             return 'committed'
@@ -94,6 +101,8 @@ def journaled_shared_sign(journal_dir, request_id, statement, *, sign_once, veri
             current = status()
             if current == 'committed':
                 return {'state': 'historical_committed'}
+            if current == 'inactive':
+                return {'state': 'approval_task_inactive'}
             if current != 'uncommitted':
                 return {'state': 'needs_verification'}
             if (type(statement.get('expires_at')) not in (int, float) or not math.isfinite(statement['expires_at'])
@@ -127,9 +136,11 @@ def journaled_shared_sign(journal_dir, request_id, statement, *, sign_once, veri
             if data['state'] != 'submitted':
                 publish({**data, 'state': 'submitted', 'submission': 'finished'})
             return {'state': 'historical_committed'}
-        if current != 'uncommitted':
-            return {'state': 'needs_verification'}
         if data['state'] == 'submitted' or data.get('submission') != 'not_started':
+            return {'state': 'needs_verification'}
+        if current == 'inactive':
+            return {'state': 'approval_task_inactive'}
+        if current != 'uncommitted':
             return {'state': 'needs_verification'}
         if (type(statement.get('expires_at')) not in (int, float) or not math.isfinite(statement['expires_at'])
                 or time.time() >= statement['expires_at']):
@@ -306,7 +317,7 @@ def shared_sign_once(c, task_id, journal_dir):
     if isinstance(intent, dict) and intent.get('ok') is True and intent.get('state') == 'pending_human_approval':
         return {'state': 'pending_human_approval', 'requestId': intent.get('requestId')}
     if (c['deploymentId'].startswith('DEP-SIX-PROD-') and isinstance(intent, dict)
-            and intent.get('code') in ('approval_rejected', 'approval_expired')):
+            and intent.get('code') in ('approval_rejected', 'approval_expired', 'approval_task_inactive')):
         return {'state': intent['code']}
     if (not isinstance(intent, dict) or intent.get('ok') is not True
             or intent.get('state') not in ('approved', 'historical_committed')):

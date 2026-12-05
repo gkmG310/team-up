@@ -117,6 +117,11 @@ class HeadlessDesktopTests(unittest.TestCase):
             observed, paths, state = observations["dsh"]
             self.assertNotIn(observed["cliSha256"], args["health_path"].read_text())
             self.assertNotIn(str(root), args["health_path"].read_text())
+            with (patch.object(desktop, "verified_cli", return_value=nullcontext(held)),
+                  patch.object(desktop, "verified_cli_version", return_value="2.0"),
+                  patch.object(desktop.tempfile, "mkstemp", side_effect=PermissionError)):
+                self.assertEqual(desktop.probe_configured_clis(config, **args)["verifiedCount"], 1)
+            self.assertEqual(observations["dsh"][0], observed)
             dep.write_bytes(b"changed dependency")
             self.assertNotEqual(desktop._cli_file_state(paths), state)
             for failure, status, code in (("repin_required", "needs_review", "repin_required"),
@@ -1702,6 +1707,7 @@ class HeadlessDesktopTests(unittest.TestCase):
             self.assertEqual(argv_codex_2[-2], "thread-1234")
             for argv in (argv_codex_1, argv_codex_2):
                 self.assertIn('windows.sandbox="mxc"', argv)
+                self.assertIn('sandbox_workspace_write.writable_roots=[]', argv)
                 self.assertIn('approval_policy="never"', argv)
                 self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
             argv_oc_2 = desktop.command("opencode", oc_exe, worktree, {

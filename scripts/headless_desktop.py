@@ -512,6 +512,7 @@ def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=No
     if role == "codex":
         # MXC applies filesystem policy without refreshing the coordinator-owned DACL.
         config = ["-c", 'windows.sandbox="mxc"', "-c", 'approval_policy="never"', "-c", "notify=[]",
+                  "-c", "sandbox_workspace_write.writable_roots=[]",
                   "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                   "-c", "sandbox_workspace_write.exclude_slash_tmp=true"]
         if resume_sid:
@@ -998,17 +999,20 @@ def probe_configured_clis(
         "roles": roles_out,
     }
     target = health_path if health_path is not None else _cli_health_file_path(deployment_id)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".cli-health-", suffix=".tmp", dir=str(target.parent))
+    tmp_name = None
     try:
+        cc_switch_engine._assert_no_reparse_ancestors(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".cli-health-", suffix=".tmp", dir=str(target.parent))
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             json.dump(report, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         os.replace(tmp_name, target)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+    except (OSError, ValueError):
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
     return report
 
 

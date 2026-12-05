@@ -88,6 +88,28 @@ class SharedSignerJournalTests(unittest.TestCase):
         self.assertEqual(self.run_sign()['state'], 'historical_committed')
         self.assertEqual((self.signed, self.submitted), (1, 1))
 
+    def test_replacement_before_signing_requires_no_side_effect(self):
+        replacement = {'ok': True, 'state': 'pending_human_approval', 'requestId': 'final-' + 'd' * 24}
+        self.assertEqual(self.run_sign(status=lambda: replacement)['state'], 'approval_task_inactive')
+        self.assertEqual((self.signed, self.submitted), (0, 0))
+        self.assertFalse(any(self.directory.glob('*.json')))
+
+    def test_cancel_after_signing_stops_before_submission(self):
+        active = iter([self.status(), {'ok': False, 'code': 'approval_task_inactive'}])
+        self.assertEqual(self.run_sign(status=lambda: next(active))['state'], 'approval_task_inactive')
+        self.assertEqual((self.signed, self.submitted), (1, 0))
+
+    def test_replacement_does_not_clear_unknown_submission(self):
+        def crash_submit(_grant):
+            self.submitted += 1
+            raise RuntimeError('lost response')
+
+        with self.assertRaises(RuntimeError):
+            self.run_sign(submit=crash_submit)
+        replacement = {'ok': True, 'state': 'pending_human_approval', 'requestId': 'final-' + 'd' * 24}
+        self.assertEqual(self.run_sign(status=lambda: replacement)['state'], 'needs_verification')
+        self.assertEqual((self.signed, self.submitted), (1, 1))
+
     def test_unknown_authoritative_status_never_signs_or_submits(self):
         self.assertEqual(self.run_sign(status=lambda: {'state': 'needs_verification'})['state'], 'needs_verification')
         self.assertEqual((self.signed, self.submitted), (0, 0))

@@ -4811,6 +4811,15 @@ class Service:
             with self.store.lock(), self.op_lock, self.store.connect() as conn:
                 conn.execute('BEGIN IMMEDIATE')
                 self._ensure_control_tables(conn)
+                task = conn.execute(
+                    "SELECT status,cancel_state,acceptance_state FROM tasks WHERE task_id=? AND source='real'",
+                    (task_id,),
+                ).fetchone()
+                if not reapply and task and task[2] != 'accepted' and (
+                        task[0] in TERMINAL_TASK_STATES or task[0] == 'paused'
+                        or task[1] not in (None, '', 'none')):
+                    conn.commit()
+                    return {'ok': False, 'code': 'approval_task_inactive'}
                 now = time.time()
                 if reapply:
                     latest = gate._latest(conn, task_id)

@@ -77,7 +77,8 @@ def signer(root: Path, stop, ready) -> int:
             outcome = shared_sign_once(descriptor, task, journal_dir)
             if outcome.get("state") == "historical_committed":
                 last_committed = task
-            elif outcome.get("state") not in ("pending_human_approval", "approval_rejected", "approval_expired"):
+            elif outcome.get("state") not in ("pending_human_approval", "approval_rejected", "approval_expired",
+                                             "approval_task_inactive"):
                 return 2
         stop.wait(2)
     return 0
