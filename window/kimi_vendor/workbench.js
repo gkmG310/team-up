@@ -3023,7 +3023,7 @@
       }
       updateComposerModelUi();
       renderComposerModelPopover();
-      if (activeView === "quota") renderQuotaDashboard();
+      if (activeView === "quota" || liveQuotaPoolsData) renderQuotaDashboard();
       if (activeDrawer === "blueprint") renderBlueprintDrawer();
       if (opsDrawer && !opsDrawer.hidden) void loadOpsStatus();
       const label = modelId ? shortModelLabel(roleId) : "端默认";
@@ -3347,7 +3347,7 @@
       modelsCatalog = res.data.roles;
       modelCatalogReadFailed = false;
       updateComposerModelUi();
-      if (activeView === "quota") renderQuotaDashboard();
+      if (activeView === "quota" || liveQuotaPoolsData) renderQuotaDashboard();
       if (activeDrawer === "blueprint") renderBlueprintDrawer();
     } else if (!modelsCatalog) {
       modelCatalogReadFailed = true;
@@ -4339,7 +4339,7 @@
     }
     if (changed) {
       updateComposerModelUi();
-      if (activeView === "quota") renderQuotaDashboard();
+      if (activeView === "quota" || liveQuotaPoolsData) renderQuotaDashboard();
       else if (activeView === "task") {
         const activeTask = findActiveTask();
         if (activeTask) renderTaskChatHistory(activeTask);
@@ -4360,8 +4360,25 @@
 
   const openQuotaProviders = new Set();
 
-  function minPoolPct(pool) {
+  function selectPoolSubPoolsForModel(pool, modelId) {
     const subs = validPoolSubPools(pool);
+    if (!subs.length) return subs;
+    const raw = String(modelId || "").trim().toLowerCase();
+    if (!raw) return subs;
+    const exact = subs.filter((item) => String(item.name || "").trim().toLowerCase() === raw);
+    if (exact.length) return exact;
+    if (raw.includes("gemini")) {
+      const gemini = subs.filter((item) => /gemini/i.test(String(item.name || "")));
+      if (gemini.length) return gemini;
+    } else if (/(claude|gpt|opus|sonnet|haiku|(^|[-_/])o[134]([-_.]|$))/i.test(raw)) {
+      const thirdParty = subs.filter((item) => /(claude|gpt|3p|opus|sonnet)/i.test(String(item.name || "")));
+      if (thirdParty.length) return thirdParty;
+    }
+    return subs;
+  }
+
+  function minPoolPct(pool, modelId = "") {
+    const subs = selectPoolSubPoolsForModel(pool, modelId);
     return pool?.ok !== false && pool?.supported !== false && !pool?.stale && subs.length
       ? Math.min(...subs.map((item) => item.pct))
       : null;
@@ -4589,8 +4606,26 @@
     const costText = (value) => price(value) === null ? "—" : `$${value.toFixed(2)}`;
     const costs = pricedUsage.map((usage) => price(usage?.todayCostUsd)).filter((value) => value !== null);
     const totalTodayUsd = costs.length ? costs.reduce((sum, n) => sum + n, 0) : null;
-    const freshPct = (pool) => poolsData.cache?.stale ? null : minPoolPct(pool);
-    const remainPcts = [...boundPools].map((id) => freshPct(poolsById.get(id))).filter((pct) => pct !== null);
+    const roleModelId = (role) => {
+      const roleModel = modelsCatalog?.[role] || {};
+      return roleModel.selectedModel || roleModel.defaultModel || "";
+    };
+    const freshPct = (pool, modelId = "") => poolsData.cache?.stale ? null : minPoolPct(pool, modelId);
+    const poolModels = new Map();
+    for (const [role] of viewRoles) {
+      const id = bindings[role];
+      if (!poolsById.has(id)) continue;
+      if (!poolModels.has(id)) poolModels.set(id, []);
+      const mid = roleModelId(role);
+      if (mid) poolModels.get(id).push(mid);
+    }
+    const remainPcts = [...boundPools].map((id) => {
+      const pool = poolsById.get(id);
+      const mids = poolModels.get(id) || [];
+      if (!mids.length) return freshPct(pool);
+      const matched = mids.map((mid) => freshPct(pool, mid)).filter((pct) => pct !== null);
+      return matched.length ? Math.min(...matched) : freshPct(pool);
+    }).filter((pct) => pct !== null);
     const avgRemain = remainPcts.length ? Math.round(remainPcts.reduce((sum, n) => sum + n, 0) / remainPcts.length) : null;
     const pctText = (pct) => pct === null ? "—" : `${pct}%`;
     const providerGroups = new Map();
@@ -4664,11 +4699,16 @@
           });
         }
         modelCell.append(modelButton);
-        const pct = freshPct(pool);
+        const pct = freshPct(pool, modelId);
         const balance = node("div", "", "quota-binding-balance");
         if (pct === null) {
           balance.append(node("span", pool?.statusText || "—", "quota-empty-note"));
         } else {
+          const matchedSubs = selectPoolSubPoolsForModel(pool, modelId);
+          const allSubs = validPoolSubPools(pool);
+          if (matchedSubs.length && matchedSubs.length < allSubs.length) {
+            balance.title = `按当前模型匹配：${matchedSubs.map((s) => `${s.name} ${pctText(s.pct)}`).join(" / ")}`;
+          }
           balance.append(quotaTrack(pct), node("span", pctText(pct), "quota-value"));
         }
         const cost = node("div", costText(localUsage?.[role]?.todayCostUsd), "quota-binding-cost");
