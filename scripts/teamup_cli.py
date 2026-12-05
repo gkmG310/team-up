@@ -41,7 +41,12 @@ def dispatch_help():
     roles = ["codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode"]
     overrides = {"type": "object", "propertyNames": {"enum": roles}, "additionalProperties": {"type": "string"}}
     schema = {
-        "type": "object", "required": ["title", "goal", "scope", "participants"], "additionalProperties": False,
+        "type": "object", "required": ["title", "goal", "scope"], "additionalProperties": False,
+        "oneOf": [
+            {"required": ["participants"], "not": {"anyOf": [{"required": [key]} for key in
+                                                              ("cards", "rescueByLead", "allowPartialAcceptance")]}},
+            {"required": ["cards"], "not": {"required": ["participants"]}},
+        ],
         "properties": {
             "title": {"type": "string", "minLength": 1, "maxLength": 160},
             "goal": {"type": "string", "minLength": 1, "maxLength": 8000},
@@ -51,6 +56,22 @@ def dispatch_help():
                 "properties": {"role": {"enum": roles},
                                "paths": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 131}},
                                "summary": {"type": "string", "minLength": 1, "maxLength": 1200}}}},
+            "cards": {"type": "array", "minItems": 1, "maxItems": 16, "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["cardId", "title", "eligibleRoles", "paths", "summary"],
+                "properties": {
+                    "cardId": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{1,47}$"},
+                    "title": {"type": "string", "minLength": 1, "maxLength": 160},
+                    "eligibleRoles": {"type": "array", "minItems": 1, "maxItems": 6, "uniqueItems": True,
+                                      "items": {"enum": [role for role in roles if role != "kimiwork"]}},
+                    "paths": {"type": "array", "minItems": 1, "maxItems": 8,
+                              "items": {"type": "string", "maxLength": 131}},
+                    "summary": {"type": "string", "minLength": 1, "maxLength": 1200},
+                    "maxAttempts": {"type": "integer", "minimum": 1, "maximum": 3, "default": 3},
+                },
+            }},
+            "rescueByLead": {"type": "boolean", "default": True},
+            "allowPartialAcceptance": {"type": "boolean", "default": True},
             "modelOverrides": overrides, "effortOverrides": overrides,
             "executionModes": {**overrides, "additionalProperties": {"enum": ["cli", "desktop"]}},
         },
@@ -62,6 +83,8 @@ def dispatch_help():
         "--prompt / --prompt-file、goal、scope 各最多 8000 字符。--spec-file 为 UTF-8 JSON。\n"
         "participants 声明全部参与端（含 --lead），每端仅出现一次。paths 可写单文件或目录前缀，"
         "末尾 /、/** 均规范化为目录前缀，规范化后每条最多 128 字符，写域不得重叠。\n"
+        "cards 预览与 participants 互斥。每批最多 16 张，eligibleRoles 按优先顺序填写，"
+        "各卡写域不得重叠。目前 cards 仅开放 --dry-run。\n"
         "modelOverrides、effortOverrides、executionModes 为可选角色映射，仅可设置相应参与端支持的值。\n"
         "JSON Schema\n" + json.dumps(schema, ensure_ascii=False, indent=2)
         + "\n最小双端示例\n" + json.dumps(example, ensure_ascii=False, indent=2)

@@ -1,12 +1,16 @@
 """Canonical path and size rules shared by the workbench and protected task start."""
 
 import re
+from collections.abc import Mapping
 
 
 MAX_DISPATCH_TEXT = 8000
 MAX_EXCLUSIVE_PATH = 128
 _SEGMENT = re.compile(r"[a-zA-Z0-9_.-]+")
 _WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", re.I)
+CARD_ID = re.compile(r"[a-z0-9][a-z0-9._-]{1,47}")
+POOL_FIELDS = frozenset(("cards", "rescueByLead", "allowPartialAcceptance"))
+POOL_ROLES = frozenset(("codex", "antigravity", "dsh", "kimicode", "opencode", "zcode"))
 
 
 def normalize_exclusive_path(value: object) -> str:
@@ -20,3 +24,51 @@ def normalize_exclusive_path(value: object) -> str:
            or _WINDOWS_DEVICE.fullmatch(part) for part in path.split("/")):
         raise ValueError("invalid_exclusive_path")
     return path
+
+
+def paths_overlap(first: str, second: str) -> bool:
+    left, right = first.casefold(), second.casefold()
+    return left == right or left.startswith(right + "/") or right.startswith(left + "/")
+
+
+def normalize_dispatch_pool(spec: Mapping) -> dict:
+    """Normalize every field that contributes to the approved pool digest."""
+    if not POOL_FIELDS.intersection(spec):
+        return {}
+    cards = spec.get("cards")
+    if "participants" in spec or not isinstance(cards, list) or not 1 <= len(cards) <= 16:
+        raise ValueError("invalid_cli_cards")
+    options = {key: spec.get(key, True) for key in sorted(POOL_FIELDS - {"cards"})}
+    if any(type(value) is not bool for value in options.values()):
+        raise ValueError("invalid_cli_card_policy")
+    seen_ids, all_paths, normalized = set(), [], []
+    required = {"cardId", "title", "eligibleRoles", "paths", "summary"}
+    for card in cards:
+        if not isinstance(card, dict) or not required <= card.keys() <= required | {"maxAttempts"}:
+            raise ValueError("invalid_cli_card")
+        cid, title, roles, paths, summary = (card[name] for name in ("cardId", "title", "eligibleRoles", "paths", "summary"))
+        limit = card.get("maxAttempts", 3)
+        if not isinstance(cid, str) or not CARD_ID.fullmatch(cid) or cid in seen_ids:
+            raise ValueError("invalid_cli_card_id")
+        if not isinstance(roles, list) or not 1 <= len(roles) <= 6 or any(
+                not isinstance(role, str) or role not in POOL_ROLES for role in roles) or len(set(roles)) != len(roles):
+            raise ValueError("invalid_cli_card_roles")
+        if type(limit) is not int or not 1 <= limit <= 3:
+            raise ValueError("invalid_cli_card_max_attempts")
+        if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 160
+                or any(ord(c) < 32 for c in title) or not isinstance(summary, str)
+                or not 1 <= len(summary.strip()) <= 1200
+                or any(ord(c) < 32 and c not in "\t\n\r" for c in summary)):
+            raise ValueError("invalid_cli_card_text")
+        if not isinstance(paths, list) or not 1 <= len(paths) <= 8:
+            raise ValueError("invalid_cli_write_paths")
+        clean = [normalize_exclusive_path(path) for path in paths]
+        if len({path.casefold() for path in clean}) != len(clean):
+            raise ValueError("invalid_cli_write_paths")
+        if any(paths_overlap(path, other) for path in clean for other in all_paths):
+            raise ValueError("cli_write_paths_overlap")
+        seen_ids.add(cid)
+        all_paths.extend(clean)
+        normalized.append({"cardId": cid, "title": title.strip(), "eligibleRoles": roles.copy(),
+                           "paths": clean, "summary": summary.strip(), "maxAttempts": limit})
+    return {"cards": normalized, **options}

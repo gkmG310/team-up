@@ -311,6 +311,8 @@
   let modalMode = "high-il-pending";
   let modalStartRequestId = "";
   let modalFinalTaskRef = "";
+  let modalProjectId = "";
+  let modalOpenedAt = 0;
   let modalGeneration = 0;
   let lastAutoModalFingerprint = "";
   let currentRequest = "";
@@ -5658,6 +5660,8 @@
     modalGeneration += 1;
     modalStartRequestId = "";
     modalFinalTaskRef = "";
+    modalProjectId = "";
+    modalOpenedAt = 0;
     approvalModalFeedback.hidden = true;
     approvalModalFeedback.textContent = "";
     approvalModalFeedback.className = "approval-modal-feedback";
@@ -5688,6 +5692,8 @@
     modalGeneration += 1;
     modalStartRequestId = "";
     modalFinalTaskRef = "";
+    modalProjectId = taskOwnerProjectId(targetTask || findActiveTask()) || activeProjectId;
+    modalOpenedAt = Date.now();
     approvalModalConfirm.disabled = false;
     approvalModalFeedback.hidden = true;
     approvalModalFeedback.textContent = "";
@@ -5919,6 +5925,15 @@
     const pending = queueCounts?.pending || 0;
     const taskAcceptance = classifyTaskAcceptance(snapshot);
     if (live && modalFinalTaskRef && modalFinalTaskRef === snapshot.task?.id && taskAcceptance.isTerminal) {
+      closeApprovalModal();
+    }
+    const snapshotProject = snapshot.projectId || snapshot.task?.projectId;
+    if (live && window.SANYUAN_WINDOW_META?.online === true && counts?.pendingCount === 0
+        && stardust?.notification !== "pending_approval" && snapshot.notificationCard?.kind !== "pending_approval"
+        && modalMode === "high-il-pending" && !approvalModal?.hidden
+        && modalProjectId === activeProjectId && (!snapshotProject || snapshotProject === modalProjectId)
+        && Date.parse(snapshot.snapshotAt || "") > modalOpenedAt) {
+      lastAutoModalFingerprint = "";
       closeApprovalModal();
     }
     const waitingApproval = taskAcceptance.historicalAccepted

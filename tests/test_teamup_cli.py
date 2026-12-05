@@ -33,7 +33,10 @@ class TeamUpCliTests(unittest.TestCase):
         def call(operation, **args):
             self.requests.append((operation, args))
             if operation == "blueprint_context":
-                return {"ok": True, "baseCommit": "1" * 40, "projectWorkspace": args.get("projectWorkspace")}
+                output = {"ok": True, "baseCommit": "1" * 40, "projectWorkspace": args.get("projectWorkspace")}
+                if args.get("includePool"):
+                    output["cliReadyRoles"] = ["codex", "dsh", "opencode"]
+                return output
             if operation == "propose_task":
                 request = args["request_id"]
                 self.start[request] = {"ok": True, "requestId": request, "state": "pending"}
@@ -374,6 +377,30 @@ class TeamUpCliTests(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
                     proc.communicate()
+
+    def test_cli_pool_preview_binds_real_context_without_creating_a_start_request(self):
+        data = self.spec(self.project())
+        del data["spec"]["participants"]
+        data["spec"]["cards"] = [
+            {"cardId": "first-card", "title": "敲一个标记", "eligibleRoles": ["dsh", "opencode"],
+             "paths": ["doc/log/**"], "summary": "写标记"},
+        ]
+        status, preview = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": True})
+        self.assertEqual(status, 200, preview)
+        card, = preview["blueprint"]["cards"]
+        self.assertEqual((card["paths"], card["maxAttempts"], card["eligibleRoles"]),
+                         (["doc/log"], 3, ["dsh", "opencode"]))
+        self.assertEqual(preview["blueprint"]["baseCommit"], "1" * 40)
+        self.assertEqual(preview["blueprint"]["projectWorkspace"], "C:/TeamUpCliExample")
+        self.assertEqual(preview["blueprint"]["executionModes"], {"codex": "cli", "dsh": "cli", "opencode": "cli"})
+        status, reply = self.request("POST", "/api/cli/dispatch", data)
+        self.assertEqual((status, reply["code"]), (409, "pool_execution_not_ready"))
+        _, listing = self.request("GET", "/api/projects", headers=self.browser)
+        self.assertNotIn(data["requestId"], listing["taskStates"])
+        data["spec"]["cards"][0]["eligibleRoles"] = ["antigravity"]
+        status, reply = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": True})
+        self.assertEqual((status, reply["code"]), (400, "pool_cli_role_unavailable"))
+        self.assertTrue(all(op == "blueprint_context" and args["includePool"] for op, args in self.requests))
 
     def test_cli_draft_preview_submission_replay_and_web_projection(self):
         project = self.project()

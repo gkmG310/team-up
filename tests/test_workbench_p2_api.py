@@ -1063,6 +1063,34 @@ class WorkbenchP2ApiTests(unittest.TestCase):
         self.assertEqual(ops_card["overallStatus"], "healthy")
         self.assertIn("6/6", approval_window.format_ops_summary_line(ops_card))
 
+    def test_scheduled_approval_readiness_does_not_inherit_desktop_console_input(self):
+        if policy_bridge.os.name != "nt":
+            self.skipTest("Windows task scheduler probe")
+        public = Path("C:/TeamUpFixture/public")
+        executable = str(public.parent / "approval-package/runtime/python.exe")
+        reg = {
+            "protected": True, "pid": 5555, "hwnd": 9999, "title": policy_bridge.WINDOW_TITLE,
+            "creation_time": 133700000000000000, "executable_path": executable,
+            "registration_path": str(public / "approval-window.json"),
+        }
+        task = {
+            "state": 4, "level": 1, "logon": 3, "result": 0x41301,
+            "started": reg["creation_time"], "executable": executable, "principal": "fixture", "current": "fixture",
+        }
+
+        def run_detached(*args, **kwargs):
+            if kwargs.get("stdin") != subprocess.DEVNULL:
+                raise OSError(6, "detached console input handle")
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(task).encode())
+
+        with (patch.object(policy_bridge, "_verify_high_il_process", return_value=(False, "fixture")),
+              patch.object(policy_bridge, "verify_protected_path", return_value=True),
+              patch.object(policy_bridge.subprocess, "run", side_effect=run_detached) as run):
+            self.assertEqual(policy_bridge.approval_readiness(reg, public), "verified_scheduled_task")
+            run.assert_called_once()
+            run.side_effect = subprocess.TimeoutExpired("powershell.exe", 5)
+            self.assertEqual(policy_bridge.approval_readiness(reg, public), "unverified")
+
     def test_browser_cannot_impersonate_member_and_projects_real_coordinator_receipts(self):
         current_snapshot = {
             "contractVersion": "2.2.0",
@@ -4701,7 +4729,8 @@ sandbox.window.fetch = sandbox.fetch;
 sandbox.window.EventSource = sandbox.EventSource;
 sandbox.window.SANYUAN_SAMPLE = sandbox.SANYUAN_SAMPLE;
 sandbox.window.SANYUAN_WINDOW_META = sandbox.SANYUAN_WINDOW_META;
-vm.runInNewContext(wbCode.replace(/\}\)\(\);\s*$/, 'window.testProjects = projects; })();'), sandbox);
+vm.runInNewContext(wbCode.replace(/\}\)\(\);\s*$/,
+  'window.testProjects = projects; window.approvalFixture = { openApprovalModal, updateSessions, project: () => activeProjectId }; })();'), sandbox);
 
 function findAll(el, pred, acc = []) {
   if (!el || typeof el !== 'object') return acc;
@@ -4844,6 +4873,37 @@ function findAll(el, pred, acc = []) {
   assert.strictEqual(switchCalls.length, 2);
   assert.deepStrictEqual(switchCalls[1], { role: 'codex', providerId: 'codex-alt', requestedBy: 'workbench' });
   assert(findAll(bindings, n => n.textContent === '当前账号').length, 'Pending switch cannot relabel current account');
+
+  const approvals = sandbox.window.approvalFixture;
+  const modal = getEl('approval-modal');
+  const snapshot = sandbox.window.SANYUAN_SAMPLE;
+  const projectId = approvals.project();
+  approvals.openApprovalModal('high-il-pending');
+  const refreshApproval = (counts, overrides = {}, loaded = true) => {
+    sandbox.window.SANYUAN_SAMPLE = {
+      ...snapshot, projectId, snapshotAt: new Date(Date.now() + 1000).toISOString(),
+      taskQueue: counts, ...overrides,
+    };
+    approvals.updateSessions(loaded);
+  };
+  const none = { pendingCount: 0, queuedCount: 0 };
+  refreshApproval(none, { snapshotAt: '2026-12-01T00:00:00Z' });
+  assert(modal.classList.contains('is-open'), 'Cached snapshot predating modal open cannot clear it');
+  refreshApproval(none, {}, false);
+  assert(modal.classList.contains('is-open'), 'Failed refresh cannot clear the modal');
+  refreshApproval(none, { projectId: 'proj-unrelated' });
+  assert(modal.classList.contains('is-open'), 'A different project cannot clear the modal');
+  refreshApproval({});
+  assert(modal.classList.contains('is-open'), 'Missing pending count is not an observed zero');
+  refreshApproval({ pendingCount: 1, queuedCount: 0 });
+  assert(modal.classList.contains('is-open'), 'Pending draft retains the modal');
+  refreshApproval(none, { stardust: { notification: 'pending_approval' } });
+  assert(modal.classList.contains('is-open'), 'Separate High IL pending signal retains the modal');
+  refreshApproval(none);
+  assert(!modal.classList.contains('is-open'), 'Fresh zero pending and no High IL signal dismiss the modal');
+  approvals.openApprovalModal('strict-dispatch', { title: '待核对分工', plan: {} });
+  refreshApproval(none);
+  assert(modal.classList.contains('is-open'), 'The local plan confirmation remains open');
   console.log('PHASE13_WORKBENCH_VM_OK');
   process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

@@ -3628,9 +3628,13 @@ class Service:
                         return export_project_bundle(self, req, session, deployment)
                     if op == "blueprint_context":
                         project = req.get("projectId", "proj-default")
+                        pool = req.get("includePool", False)
+                        if type(pool) is not bool:
+                            raise denied("blueprint_context_unavailable", "工单池预览请求格式无效")
+                        keys = set(req) - {"includePool"}
                         if project == "proj-default":
                             base = (deployment.get("attempt_worktree") or {}).get("pilot_base", "")
-                            if (set(req) - {"op", "projectId"} or not isinstance(base, str)
+                            if (keys - {"op", "projectId"} or not isinstance(base, str)
                                     or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base)):
                                 raise denied("blueprint_context_unavailable", "无法核对项目基准")
                             context = {"ok": True, "baseCommit": base}
@@ -3638,7 +3642,7 @@ class Service:
                             from .project_repository import ProjectRepositoryError, inspect_deployment_repository
 
                             if (not isinstance(project, str) or not shared_task_start.SCOPED_ID.fullmatch(project)
-                                    or set(req) != {"op", "projectId", "projectWorkspace"}):
+                                    or keys != {"op", "projectId", "projectWorkspace"}):
                                 raise denied("project_repo_invalid", "缺少项目工作区")
                             try:
                                 physical, base = inspect_deployment_repository(deployment, req["projectWorkspace"])
@@ -3646,7 +3650,8 @@ class Service:
                                 raise denied(str(exc), "无法核对项目 Git 工作区或提交") from None
                             context = {"ok": True, "projectWorkspace": physical, "workspacePath": physical, "baseCommit": base}
                         with self.store.connect() as conn:
-                            if shared_task_start.approval_policy(conn) != "strict":
+                            policy = shared_task_start.approval_policy(conn)
+                            if policy != "strict":
                                 from .headless_coordinator import registered_model_efforts, registered_models
                                 from .model_probe import ROLE_MODEL_CATALOG_ROLES
 
@@ -3659,6 +3664,11 @@ class Service:
                                     role: {model: sorted(efforts) for model, efforts in registered_model_efforts(self, role).items()}
                                     for role in context["modelOverrideCatalog"]
                                 }
+                                if pool:
+                                    context["cliReadyRoles"] = [
+                                        role for role in sorted(getattr(self, "_headless_runner_roles", ()))
+                                        if shared_task_start.execution_capabilities(self, role, policy)["cliReady"]
+                                    ]
                                 if self._zcode_registered():
                                     context["zcodeCliEnrolled"] = True
                         return context

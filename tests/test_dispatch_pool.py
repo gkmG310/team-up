@@ -1,0 +1,217 @@
+import json
+import sqlite3
+import tempfile
+import threading
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+from trisession.dispatch_pool import allocate, bind_execution, final_material, initialize, projection, record_outcome
+from trisession.dispatch_spec import normalize_dispatch_pool
+from trisession.lead_router import compute_blueprint_digest
+
+
+def definition(card_id, roles, path, *, limit=3):
+    return {"cardId": card_id, "title": card_id, "eligibleRoles": roles, "paths": [path],
+            "summary": "Implement the approved deliverable", "maxAttempts": limit}
+
+
+class DispatchPoolTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.ledger = Path(self.temp.name) / "test.sqlite3"
+        self.conn = sqlite3.connect(self.ledger, isolation_level=None)
+        self.addCleanup(self.conn.close)
+        self.approved = normalize_dispatch_pool({"cards": [
+            definition("fast-first", ["dsh"], "fast/"),
+            definition("slow-first", ["opencode", "dsh"], "slow/**"),
+            definition("fast-next", ["dsh", "opencode"], "next/result.py"),
+        ]}) | {"baseCommit": "c" * 40, "projectWorkspace": r"D:\fixture"}
+        # Exercise the ledger joins with the same attempt, branch and receipt
+        # fields as the protected coordinator. No physical seal is simulated here.
+        self.conn.executescript(
+            "CREATE TABLE attempts(task_id,role,attempt_no,state,write_state,worktree_json,native_delivery_json);"
+            "CREATE TABLE branches(task_id,role,current_attempt,status,review_state,handback_state);"
+            "CREATE TABLE receipts(task_id,role,attempt_no,kind,state,source,receipt_id,handback_id);"
+        )
+        self.conn.execute("BEGIN IMMEDIATE")
+        initialize(self.conn, "test-pool", self.approved)
+        self.conn.commit()
+
+    def take(self, role, run):
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            return allocate(self.conn, "test-pool", self.approved, role, run * 64)
+        finally:
+            self.conn.commit()
+
+    def finish(self, role, run, *, reason=None, sealed=True):
+        self.conn.execute("BEGIN IMMEDIATE")
+        payload = {"reason": reason} if reason else {"commit": run * 40, "receipt_id": "R-" + run * 16}
+        try:
+            return record_outcome(self.conn, "test-pool", self.approved, role, run * 64,
+                                  verified_sealed=sealed, **payload)
+        finally:
+            self.conn.commit()
+
+    def verified_handback(self, role, run):
+        native = f"T-20261205-010100-{run * 6}"
+        handback, review = "R-" + run * 16, "V-" + run * 16
+        self.conn.execute("BEGIN IMMEDIATE")
+        bind_execution(self.conn, "test-pool", self.approved, role, run * 64, native)
+        worktree = {"commit": run * 40, "base": self.approved["baseCommit"], "execution_origin": "headless_cli"}
+        self.conn.execute("INSERT INTO attempts VALUES (?,?,'1','handed_back','stopped',?,?)",
+                          (native, role, json.dumps(worktree), json.dumps({"run": run * 64, "state": "finished"})))
+        self.conn.execute("INSERT INTO branches VALUES (?,?,'1','reviewed','accepted','final')", (native, role))
+        self.conn.execute("INSERT INTO receipts VALUES (?,?,'1','handback','accepted','real',?,'')",
+                          (native, role, handback))
+        self.conn.execute("INSERT INTO receipts VALUES (?,?,'1','review','accepted','real',?,?)",
+                          (native, role, review, handback))
+        self.conn.commit()
+
+    def stopped_failure(self, role, run, reason, *, write_state="stopped"):
+        native = f"T-20261205-010100-{run * 6}"
+        self.conn.execute("BEGIN IMMEDIATE")
+        bind_execution(self.conn, "test-pool", self.approved, role, run * 64, native)
+        delivery = {"run": run * 64, "state": "failed", "diagnostic": {"reasonCode": reason}}
+        self.conn.execute("INSERT INTO attempts VALUES (?,?,'1','needs_verification',?,'{}',?)",
+                          (native, role, write_state, json.dumps(delivery)))
+        self.conn.commit()
+
+    def test_next_card_does_not_wait_for_other_worker_and_replay_is_exact(self):
+        self.assertIsNone(self.take("kimicode", "1"))
+        first = self.take("dsh", "2")
+        self.assertEqual(first["cardId"], "fast-first")
+        self.assertIsNone(self.take("dsh", "3"))
+        self.assertEqual(self.take("dsh", "2"), first)
+        with self.assertRaisesRegex(ValueError, "pool_run_identity_changed"):
+            self.take("opencode", "2")
+        self.assertEqual(self.take("opencode", "4")["cardId"], "slow-first")
+        self.verified_handback("dsh", "2")
+        self.assertEqual(self.finish("dsh", "2"), "passed")
+        self.assertEqual(self.take("dsh", "5")["cardId"], "fast-next")
+        self.assertEqual(self.finish("dsh", "2"), "passed")
+        self.assertIsNone(self.take("dsh", "2"))
+        self.assertEqual(projection(self.conn, "test-pool", self.approved)["passedCount"], 1)
+
+    def test_no_slot_release_without_verified_seal_and_rescue_waits_for_pool(self):
+        self.assertEqual(self.take("dsh", "a")["attempt"], 1)
+        self.stopped_failure("dsh", "a", "verify_hook_failed", write_state="unknown")
+        with self.assertRaisesRegex(ValueError, "pool_stop_evidence_required"):
+            self.finish("dsh", "a", reason="headless_write_scope_mismatch", sealed=False)
+        with self.assertRaisesRegex(ValueError, "pool_stop_evidence_required"):
+            self.finish("dsh", "a", reason="verify_hook_failed")
+        self.assertIsNone(self.take("dsh", "b"))
+        self.assertIsNone(self.take("codex", "b"))
+        self.conn.execute("UPDATE attempts SET write_state='stopped'")
+        self.assertEqual(self.finish("dsh", "a", reason="verify_hook_failed"), "queued")
+        self.assertEqual(self.take("dsh", "b")["cardId"], "fast-first")
+        self.assertEqual(self.finish("dsh", "a", reason="verify_hook_failed"), "queued")
+        self.stopped_failure("dsh", "b", "headless_no_project_changes")
+        self.assertEqual(self.finish("dsh", "b", reason="headless_no_project_changes"), "queued")
+        self.assertEqual(self.take("dsh", "c")["attempt"], 3)
+        self.stopped_failure("dsh", "c", "headless_write_scope_mismatch")
+        self.assertEqual(self.finish("dsh", "c", reason="headless_write_scope_mismatch"), "failed_exhausted")
+        self.assertIsNone(self.take("codex", "d"))
+        self.take("opencode", "d")
+        self.take("dsh", "e")
+        self.stopped_failure("opencode", "d", "headless_timed_out")
+        self.assertEqual(self.finish("opencode", "d", reason="headless_timed_out"), "failed_exhausted")
+        self.verified_handback("dsh", "e")
+        self.assertEqual(self.finish("dsh", "e"), "passed")
+        self.assertFalse(projection(self.conn, "test-pool", self.approved)["canCollect"])
+        rescue = self.take("codex", "f")
+        self.assertEqual((rescue["cardId"], rescue["paths"], rescue["state"]),
+                         ("fast-first", ["fast"], "rescuing"))
+        self.verified_handback("codex", "f")
+        self.assertEqual(self.finish("codex", "f"), "rescued_passed")
+        self.assertEqual(self.take("codex", "0")["cardId"], "slow-first")
+        self.stopped_failure("codex", "0", "verify_hook_failed")
+        self.assertEqual(self.finish("codex", "0", reason="verify_hook_failed"), "rescue_failed")
+        self.assertIsNone(self.take("codex", "1"))
+        result = projection(self.conn, "test-pool", self.approved)
+        self.assertEqual((result["passedCount"], result["failedCount"], result["terminal"],
+                          result["canCollect"], result["partialSuccess"]), (2, 1, True, True, True))
+        self.conn.execute("BEGIN")
+        material = final_material(self.conn, "test-pool", self.approved)
+        self.assertEqual([item["commit"] for item in material["cards"] if "commit" in item], ["f" * 40, "e" * 40])
+        self.assertTrue(material["partialSuccess"])
+        self.conn.commit()
+        self.conn.execute("UPDATE receipts SET receipt_id='invalidated' WHERE receipt_id=?", ("R-" + "f" * 16,))
+        self.conn.execute("BEGIN")
+        with self.assertRaisesRegex(ValueError, "pool_handback_evidence_changed"):
+            final_material(self.conn, "test-pool", self.approved)
+        self.conn.rollback()
+        with self.assertRaisesRegex(ValueError, "pool_approval_changed"):
+            projection(self.conn, "test-pool", {**self.approved, "allowPartialAcceptance": False})
+
+    def test_concurrent_runners_can_only_allocate_one_card(self):
+        approvals = normalize_dispatch_pool({"cards": [definition("either-host", ["dsh", "opencode"], "one.py")]})
+        self.conn.execute("BEGIN IMMEDIATE")
+        initialize(self.conn, "concurrent", approvals)
+        self.conn.commit()
+        barrier = threading.Barrier(2, timeout=3)
+        outcomes = []
+
+        def take(role, run):
+            try:
+                with closing(sqlite3.connect(self.ledger, timeout=3, isolation_level=None)) as conn:
+                    barrier.wait()
+                    conn.execute("BEGIN IMMEDIATE")
+                    outcomes.append(allocate(conn, "concurrent", approvals, role, run * 64))
+                    conn.commit()
+            except (sqlite3.Error, ValueError, threading.BrokenBarrierError) as exc:
+                outcomes.append(exc)
+
+        threads = [threading.Thread(target=take, args=pair) for pair in (("dsh", "1"), ("opencode", "2"))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(len(outcomes), 2)
+        self.assertEqual(sum(isinstance(outcome, dict) for outcome in outcomes), 1)
+        self.assertEqual(outcomes.count(None), 1)
+
+    def test_invalid_pool_or_changed_result_rejected(self):
+        with self.assertRaisesRegex(ValueError, "invalid_cli_card_max_attempts"):
+            normalize_dispatch_pool({"cards": [definition("limit", ["dsh"], "test.py", limit=4)]})
+        with self.assertRaisesRegex(ValueError, "cli_write_paths_overlap"):
+            normalize_dispatch_pool({"cards": [definition("first", ["dsh"], "Src/**"),
+                                               definition("second", ["opencode"], "src/file.py")]})
+        with self.assertRaisesRegex(ValueError, "invalid_cli_cards"):
+            normalize_dispatch_pool({"cards": self.approved["cards"], "participants": []})
+        self.take("dsh", "1")
+        self.stopped_failure("dsh", "1", "verify_hook_timeout")
+        self.finish("dsh", "1", reason="verify_hook_timeout")
+        with self.assertRaisesRegex(ValueError, "pool_outcome_changed"):
+            self.finish("dsh", "1", reason="headless_cli_failed")
+
+    def test_pool_digest_binds_candidate_order_attempt_limit_and_acceptance_flags(self):
+        blueprint = {"projectId": "proj-x", "projectWorkspace": r"D:\sandbox", "baseCommit": "a" * 40,
+                     **self.approved}
+        value = compute_blueprint_digest(blueprint)
+        for option in ("rescueByLead", "allowPartialAcceptance"):
+            self.assertNotEqual(compute_blueprint_digest({**blueprint, option: False}), value)
+        variants = ({"eligibleRoles": ["dsh", "opencode"]}, {"maxAttempts": 2}, {"paths": ["different.py"]})
+        for variant in variants:
+            changed = {**blueprint, "cards": [blueprint["cards"][0], {**blueprint["cards"][1], **variant},
+                                             blueprint["cards"][2]]}
+            self.assertNotEqual(compute_blueprint_digest(changed), value)
+        self.assertNotEqual(compute_blueprint_digest({**blueprint, "projectWorkspace": r"D:\other"}), value)
+        self.assertNotEqual(compute_blueprint_digest({**blueprint, "baseCommit": "b" * 40}), value)
+
+    def test_missing_or_wrong_native_handback_is_never_counted(self):
+        self.take("dsh", "1")
+        with self.assertRaisesRegex(ValueError, "pool_execution_identity_required"):
+            self.finish("dsh", "1")
+        self.verified_handback("dsh", "1")
+        self.conn.execute("UPDATE receipts SET handback_id='another-receipt' WHERE kind='review'")
+        with self.assertRaisesRegex(ValueError, "pool_handback_evidence_changed"):
+            self.finish("dsh", "1")
+        result = projection(self.conn, "test-pool", self.approved)
+        self.assertEqual(result["passedCount"], 0)
+        self.assertFalse(result["canCollect"])
+        with self.assertRaisesRegex(ValueError, "pool_approval_changed"):
+            projection(self.conn, "test-pool", {**self.approved, "baseCommit": "a" * 40})

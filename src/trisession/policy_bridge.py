@@ -319,6 +319,8 @@ $sid=if($user -match '^S-1-'){$user}else{
         powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         result = subprocess.run(
             [str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
+            # The detached workbench has no inheritable console input handle.
+            stdin=subprocess.DEVNULL,
             capture_output=True, timeout=5, check=True, creationflags=subprocess.CREATE_NO_WINDOW,
         )
         task = json.loads(result.stdout)

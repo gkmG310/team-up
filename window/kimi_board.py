@@ -65,7 +65,7 @@ from trisession.admin_auth import (
 )
 from trisession.attempt_worktree import GitOutputLimitError
 from trisession.core import Service
-from trisession.dispatch_spec import MAX_DISPATCH_TEXT, normalize_exclusive_path
+from trisession.dispatch_spec import MAX_DISPATCH_TEXT, normalize_dispatch_pool, normalize_exclusive_path
 from trisession.headless_coordinator import public_reason
 from trisession.kimi_contract import to_kimi_2_2
 from trisession.shared_task_start import APPROVAL_POLICIES, DRAFT_ID, EXECUTION_MODE_ROLES
@@ -2519,14 +2519,14 @@ def make_handler(
                 return
             self._draft_json(200, {key: result[key] for key in ("ok", "bundleBase64", "sha256", "refs") if key in result})
 
-        def _blueprint_context(self, project_id):
-            args = {}
+        def _blueprint_context(self, project_id, *, include_pool=False):
+            args = {"includePool": True} if include_pool else {}
             if project_id != project_store.DEFAULT_PROJECT_ID:
                 with db_lock, closing(self._open_db()) as conn:
                     project = project_store.get_project(conn, project_id)
                 if not project or project["archived"]:
                     raise ValueError("unknown_project")
-                args = {"projectId": project_id, "projectWorkspace": project["workspace_path"]}
+                args.update(projectId=project_id, projectWorkspace=project["workspace_path"])
             context = draft_call("blueprint_context", **args)
             if not isinstance(context, Mapping) or context.get("ok") is not True:
                 code = context.get("code") if isinstance(context, Mapping) else None
@@ -2535,8 +2535,8 @@ def make_handler(
                 raise RuntimeError("blueprint_context_unavailable")
             if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", str(context.get("baseCommit") or "")):
                 raise RuntimeError("blueprint_context_unavailable")
-            if args and (not isinstance(context.get("projectWorkspace"), str)
-                         or not context["projectWorkspace"]):
+            if project_id != project_store.DEFAULT_PROJECT_ID and (
+                    not isinstance(context.get("projectWorkspace"), str) or not context["projectWorkspace"]):
                 raise ValueError("project_workspace_mismatch")
             return context
 
@@ -2552,28 +2552,45 @@ def make_handler(
             ):
                 raise ValueError("approval_mode_mismatch")
             spec = data.get("spec")
+            pool = {}
             if "spec" in data:
                 if not isinstance(spec, dict):
                     raise ValueError("spec_must_be_object")
-                required = ("title", "goal", "scope", "participants")
+                pool = normalize_dispatch_pool(spec)
+                required = ("title", "goal", "scope", "cards" if pool else "participants")
                 for field in required:
                     if field not in spec:
                         raise ValueError("spec_missing_" + field)
-                if set(spec) - {*required, "modelOverrides", "effortOverrides", "executionModes"}:
+                if set(spec) - {*required, *pool, "modelOverrides", "effortOverrides", "executionModes"}:
                     raise ValueError("spec_unknown_top_level_field")
                 title = project_store._non_empty_text(spec.get("title"), "title", 160)
                 prompt = project_store._non_empty_text(spec["goal"], "goal", MAX_DISPATCH_TEXT, allow_newlines=True)
                 scope = project_store._non_empty_text(spec["scope"], "scope", MAX_DISPATCH_TEXT, allow_newlines=True)
             else:
                 prompt = project_store._non_empty_text(data.get("prompt"), "prompt", MAX_DISPATCH_TEXT, allow_newlines=True)
-            context = self._blueprint_context(project_id)
+            context = self._blueprint_context(project_id, include_pool=bool(pool))
             bp = lead_router.build_blueprint(prompt, lead_role=lead, base_commit=context["baseCommit"], project_id=project_id,
                                               blueprint_id="bp-" + request_id[6:],
                                               allow_zcode=context.get("zcodeCliEnrolled") is True)
             if project_id != project_store.DEFAULT_PROJECT_ID:
                 bp["projectWorkspace"] = context["projectWorkspace"]
             bp["scope"] = prompt
-            if "spec" in data:
+            if pool:
+                if lead != "codex" or requested == "strict":
+                    raise ValueError("pool_cli_policy_required")
+                roles = {role for card in pool["cards"] for role in card["eligibleRoles"]}
+                if pool["rescueByLead"]:
+                    roles.add("codex")
+                if "zcode" in roles and context.get("zcodeCliEnrolled") is not True:
+                    raise ValueError("zcode_not_enrolled")
+                if not roles <= set(context.get("cliReadyRoles") or ()):
+                    raise ValueError("pool_cli_role_unavailable")
+                roles_in_plan = roles | {lead}
+                plan = {role: "按获批小卡执行" if role != lead else "汇总批次交回并按获批范围兜底"
+                        for role in sorted(roles_in_plan)}
+                bp.update(title=title, goal=prompt, scope=scope, plan=plan, exclusivePaths={}, **pool)
+                modes = {role: "cli" for role in sorted(roles)}
+            elif "spec" in data:
                 workers = spec.get("participants")
                 if not isinstance(workers, list) or not 1 <= len(workers) <= 7:
                     raise ValueError("invalid_cli_participants")
@@ -2602,14 +2619,16 @@ def make_handler(
                            for other in all_paths[:index]):
                         raise ValueError("cli_write_paths_overlap")
                 bp.update(title=title, goal=prompt, scope=scope, plan=plan, exclusivePaths=exclusive)
-            with db_lock, closing(self._open_db()) as conn:
-                modes = self._execution_modes_for_draft(conn, bp)
+            if not pool:
+                with db_lock, closing(self._open_db()) as conn:
+                    modes = self._execution_modes_for_draft(conn, bp)
             overrides = spec.get("modelOverrides", {}) if spec is not None else {}
             efforts = spec.get("effortOverrides", {}) if spec is not None else {}
             requested_modes = spec.get("executionModes", {}) if spec is not None else {}
             if (not all(isinstance(item, dict) for item in (overrides, efforts, requested_modes))
                     or requested_modes.keys() - modes.keys() or efforts.keys() - overrides.keys()
-                    or any(value not in ("cli", "desktop") for value in requested_modes.values())):
+                    or any(value not in (("cli",) if pool else ("cli", "desktop"))
+                           for value in requested_modes.values())):
                 raise ValueError("invalid_cli_execution_options")
             modes.update(requested_modes)
             registered_models = context.get("modelOverrideCatalog") or {}
@@ -2634,7 +2653,7 @@ def make_handler(
             wire = {key: bp[key] for key in ("title", "scope", "plan", "exclusivePaths", "baseCommit",
                     "projectId", "blueprintId", "revision", "blueprintDigest", "leadRole",
                     "modelOverrides", "effortOverrides", "executionModes")}
-            wire.update({key: bp[key] for key in ("goal", "projectWorkspace") if key in bp})
+            wire.update({key: bp[key] for key in ("goal", "projectWorkspace", *pool) if key in bp})
             wire.update(request_id=request_id, expectedRevision=bp["revision"],
                         workflow={key: bp[key] for key in ("complexityTier", "strategyId", "gates", "maxReviewRounds")})
             if "approvalMode" in data:
@@ -2680,6 +2699,9 @@ def make_handler(
                         if dry:
                             self._draft_json(200, {"ok": True, "state": "preview", "blueprint": wire,
                                                    "blueprintDigest": wire["blueprintDigest"]})
+                            return
+                        if "cards" in wire:
+                            self._draft_error(409, "pool_execution_not_ready")
                             return
                         with db_lock, closing(self._open_db()) as conn:
                             conn.execute("BEGIN IMMEDIATE")

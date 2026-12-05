@@ -2990,6 +2990,8 @@ def _build_blueprint_strategies(
 
 def compute_blueprint_digest(blueprint: Mapping[str, Any]) -> str:
     """Bind a blueprint and any worker effort overrides to the signed approval."""
+    from .dispatch_spec import normalize_dispatch_pool
+
     gates_raw = blueprint.get("gates") if isinstance(blueprint.get("gates"), Mapping) else {}
     ep_raw = blueprint.get("exclusivePaths") if isinstance(blueprint.get("exclusivePaths"), Mapping) else {}
     ep_norm = {
@@ -3025,6 +3027,9 @@ def compute_blueprint_digest(blueprint: Mapping[str, Any]) -> str:
         payload["effortOverrides"] = blueprint["effortOverrides"]
     if blueprint.get("executionModes"):
         payload["executionModes"] = blueprint["executionModes"]
+    pool = normalize_dispatch_pool(blueprint)
+    if pool:
+        payload.update(pool)
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
