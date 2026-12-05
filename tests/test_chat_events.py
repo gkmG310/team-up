@@ -29,6 +29,7 @@ class ChatEventBusTests(unittest.TestCase):
                     "worker_handback",
                     "user_followup",
                     "lead_summary",
+                "workbench_sync",
                 }
             ),
         )

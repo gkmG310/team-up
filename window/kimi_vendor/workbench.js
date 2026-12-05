@@ -1299,7 +1299,7 @@
     let added = false;
     let cursor = task.messageCursor || 0;
     for (let page = 0; page < 20; page += 1) {
-      const query = new URLSearchParams({ project_id: projId, since_id: String(cursor), limit: "500" });
+      const query = `project_id=${encodeURIComponent(projId)}&since_id=${cursor}&limit=500`;
       const res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/messages?${query}`);
       if (res.ok && res.data?.serverEpoch) syncServerEpoch(res.data.serverEpoch);
       if (seq !== messageLoadSeq || !res.ok || !res.data || resolveTaskRef(task) !== taskRef) break;
