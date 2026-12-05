@@ -1531,7 +1531,7 @@ class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
             service_art._manual_worktree_acl.return_value = (wt, Mock(), (1, 2))
             with patch("trisession.attempt_worktree._verify_tree_paths"), \
                  patch("trisession.attempt_worktree._worktree_metadata"), \
-                 patch("trisession.attempt_worktree._git", side_effect=[b"", b"analysis_report.md\0"]), \
+                 patch("trisession.attempt_worktree._git", side_effect=[b"", b"analysis_report.md\0", b""]), \
                  patch.object(coordinator, "_run_tool", return_value={"state": "accepted", "receiptId": "HB-ART"}) as run_tool:
                 res = coordinator._finish(service_art, Mock(), Mock(), attempt_art, {"source": "headless_cli_job", "run": "2" * 64}, base_result)
         self.assertEqual(res["state"], "accepted")

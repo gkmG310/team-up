@@ -633,7 +633,8 @@ class SixProductionFlowTests(unittest.TestCase):
                         else:
                             artifact.write_text(f"isolated CLI fixture for {role}", encoding="utf-8")
                             with patch("trisession.attempt_worktree._worktree_metadata"), \
-                                 patch("trisession.attempt_worktree._git", side_effect=[b"", b"artifact.txt\0"]):
+                                 patch("trisession.attempt_worktree._git",
+                                       side_effect=[b"", b"artifact.txt\0", b""]):
                                 finish = broker("headless_finish", runId=run_id, result=readback)
                         self.assertEqual(finish.get("state"), "accepted", finish)
                         if live is not None:
