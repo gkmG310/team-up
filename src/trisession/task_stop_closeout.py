@@ -60,12 +60,15 @@ def _frozen_stop(service, deployment, attempt, is_summary):
         acl.seal(root, require_no_write_handles=True, expected_root=frozen)
         acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
         return root, acl, frozen
+    unclaimed_manual = (meta.get("dispatch_mode") == "manual_wake" and attempt["state"] == "manual_awaiting_claim"
+                        and attempt["write_state"] == "not_delivered" and not lease
+                        and not service._attempt_receipt(attempt["task_id"], attempt["role"], int(attempt["attempt_no"]),
+                                                         "claim", "accepted"))
     if meta.get("execution_origin") == "headless_cli":
         if attempt["state"] == "handed_back":
             require_completed(attempt)
         elif (not ordinary_stopped and not (
-                attempt["state"] in ("manual_awaiting_claim", "worktree_reserved")
-                and attempt["write_state"] == "not_delivered" and not lease
+                unclaimed_manual
                 or managed_runner_finished(lease)
                 or lease.get("state") == "failed"
                 and (lease.get("diagnostic") or {}).get("reasonCode") in (
@@ -74,7 +77,7 @@ def _frozen_stop(service, deployment, attempt, is_summary):
                 and not service._attempt_receipt(attempt["task_id"], attempt["role"], 1, "claim", "accepted")
         )):
             raise _unverified()
-    elif not ordinary_stopped and attempt["state"] != "handed_back":
+    elif not ordinary_stopped and not unclaimed_manual and attempt["state"] != "handed_back":
         raise _unverified()
     root, acl, frozen = service._manual_worktree_acl(attempt)
     acl.seal(root, require_no_write_handles=True, expected_root=frozen)

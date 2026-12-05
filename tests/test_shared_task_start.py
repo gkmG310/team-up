@@ -94,6 +94,23 @@ class SharedTaskStartTests(unittest.TestCase):
             with self.assertRaisesRegex(DomainError, "仍有执行端未确认停止"):
                 _frozen_stop(self.service, self.deployment, {**attempt, "state": "claimed"}, False)
 
+    def test_waiting_native_desktop_closeout_gets_verified_before_release(self):
+        from trisession.task_stop_closeout import _frozen_stop
+
+        root = self.service.store.root.resolve()
+        attempt = {"task_id": "fixture-native-wait", "role": "kimiwork", "attempt_no": "1",
+                   "state": "manual_awaiting_claim", "write_state": "not_delivered",
+                   "stop_state": "", "children_stop_state": "", "worktree_json": json.dumps({
+                       "dispatch_mode": "manual_wake", "execution_origin": "native_desktop",
+                   })}
+        acl = Mock()
+        evidence = (root, acl, (1, 2))
+        with patch.object(self.service, "_manual_worktree_acl", return_value=evidence):
+            self.assertEqual(_frozen_stop(self.service, self.deployment, attempt, False), evidence)
+            acl.verify.assert_called_once_with(root, writable=False, expected_root=(1, 2), require_no_write_handles=True)
+            with self.assertRaises(DomainError):
+                _frozen_stop(self.service, self.deployment, {**attempt, "write_state": "unknown"}, False)
+
     def bind_project(self, project_id, repo=None):
         from trisession.lead_router import compute_blueprint_digest
         from trisession.project_repository import inspect_project_repository
