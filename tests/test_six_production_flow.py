@@ -57,6 +57,9 @@ class SixProductionFlowTests(unittest.TestCase):
     def test_active_cancel_waits_for_runner_and_releases_one_queued_start(self):
         self.run_flow(("dsh",), headless=True, close_failed="explicit")
 
+    def test_expired_result_can_close_queue_slot_but_cannot_hand_back(self):
+        self.run_flow(("dsh",), headless=True, close_failed="deadline")
+
     def test_all_failed_pool_releases_one_queued_start_without_final_approval(self):
         self.run_flow(("dsh",), headless=True, codex_pin=True, external_project=True, pool=True,
                       close_failed="pool")
@@ -941,8 +944,22 @@ class SixProductionFlowTests(unittest.TestCase):
             self.assertEqual(blocked["state"], "cancel_requested")
             readback = {**readback, "outcome": "cancelled", "exitCode": 1,
                         "sessionSha256": "", "reasonCode": "cancelled"}
+        if mode == "deadline":
+            import time
+
+            active = svc.attempt(execution, "dsh", 1)
+            lease = json.loads(active["native_delivery_json"])
+            lease["deadline"] = time.time() - 1
+            svc.store.record("fixture.expired_lease", rows={
+                "attempts": {**active, "native_delivery_json": canonical(lease)},
+            }, task_id=task, role="dsh")
+            start.advance(svc, deployment)
+            self.assertEqual(svc.attempt(execution, "dsh", 1)["write_state"], "unknown")
+            self.assertEqual(start.draft_status(svc, {"op": "task_draft_status", "request_id": queued}, 5)["state"], "queued")
         reply = broker("headless_finish", runId=run, result=readback)
-        self.assertEqual(reply["code"], "headless_interrupted_hold" if explicit else "headless_no_project_changes")
+        self.assertEqual(reply["code"], "headless_interrupted_hold" if explicit else
+                         "headless_result_overdue" if mode == "deadline" else "headless_no_project_changes")
+        self.assertFalse(svc._attempt_receipt(execution, "dsh", 1, "handback", "accepted"))
         with patch.object(acl, "verify", side_effect=PermissionError("open writer")):
             start.advance(svc, deployment)
         self.assertEqual(svc.attempt(execution, "dsh", 1)["write_state"], "unknown")
@@ -954,6 +971,7 @@ class SixProductionFlowTests(unittest.TestCase):
         first = start.draft_status(svc, {"op": "task_draft_status", "request_id": queued}, 5)
         self.assertEqual(first["state"], "committed", first)
         self.assertEqual(svc.task(task)["status"], "cancelled" if explicit else "pool_closed")
+        self.assertEqual(svc.branch(task, "codex")["status"], "cancelled" if explicit else "stopped")
         self.assertEqual(svc.attempt(execution, "dsh", 1)["write_state"], "stopped")
         attempts = start.draft_status(svc, {"op": "task_draft_status", "request_id": req}, 5)
         self.assertEqual(attempts["taskCancelled"] if explicit else attempts["taskFailure"],

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import re
 import time
 
@@ -24,6 +26,7 @@ def managed_runner_finished(lease):
 
 
 def _frozen_stop(service, deployment, attempt, is_summary):
+    from .admin_auth import directory_physical_identity
     from .headless_coordinator import _lease, require_completed
 
     meta = json.loads(attempt.get("worktree_json") or "{}")
@@ -38,11 +41,31 @@ def _frozen_stop(service, deployment, attempt, is_summary):
                         and attempt["children_stop_state"] == "confirmed"
                         and attempt["host_stop_evidence"] and attempt["children_evidence"])
     lease = _lease(attempt)
+    if (attempt["state"] == "worktree_reserved" and attempt["write_state"] == "not_delivered"
+            and not lease and not attempt.get("target_workspace_real")
+            and not service._attempt_receipt(attempt["task_id"], attempt["role"], int(attempt["attempt_no"]),
+                                             "claim", "accepted")):
+        policy, acl = service._worktree_policy(meta, saved=True)
+        root = Path(attempt["target_workspace"])
+        expected = f"teamup/{attempt['task_id']}/{attempt['role']}/a{attempt['attempt_no']}"
+        if (acl is None or root.parent != Path(policy["worktree_parent"])
+                or not re.fullmatch(r"[a-f0-9]{32}", root.name) or meta["branch"] != expected):
+            raise _unverified()
+        if not os.path.lexists(root):
+            return None
+        info = directory_physical_identity(str(root))
+        if not info.get("ok") or info.get("hasReparseAncestor") or Path(info["realPath"]) != root:
+            raise _unverified()
+        frozen = int(info["device"]), int(info["inode"])
+        acl.seal(root, require_no_write_handles=True, expected_root=frozen)
+        acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
+        return root, acl, frozen
     if meta.get("execution_origin") == "headless_cli":
         if attempt["state"] == "handed_back":
             require_completed(attempt)
         elif (not ordinary_stopped and not (
-                attempt["state"] in ("manual_awaiting_claim", "worktree_reserved") and not lease
+                attempt["state"] in ("manual_awaiting_claim", "worktree_reserved")
+                and attempt["write_state"] == "not_delivered" and not lease
                 or managed_runner_finished(lease)
                 or lease.get("state") == "failed"
                 and (lease.get("diagnostic") or {}).get("reasonCode") in (
@@ -79,6 +102,9 @@ def close(service, deployment, task_id, card, *, reason, cancelled):
                                         and has_summary and attempt["role"] == lead)
                 if evidence:
                     checks.append(evidence)
+                    root, _, frozen = evidence
+                    attempt = {**attempt, "target_workspace_real": str(root),
+                               "target_workspace_dev": str(frozen[0]), "target_workspace_ino": str(frozen[1])}
                 attempts.append({**attempt, "write_state": "closed" if attempt["write_state"] == "closed" else "stopped",
                                  **({"state": "stopped"} if attempt["state"] != "handed_back" else {}),
                                  "updated_at": utcnow()})
@@ -106,6 +132,8 @@ def close(service, deployment, task_id, card, *, reason, cancelled):
     if cancelled:
         rows["branches"] = [service._branch_put(task_id, branch["role"], status="cancelled", blocker="已取消")
                             for branch in service.store.rows("branches", task_id=task_id)]
+    elif has_summary and service.branch(task_id, lead)["status"] != "reviewed":
+        rows["branches"] = service._branch_put(task_id, lead, status="stopped", blocker=reason)
     service._record("task.cancelled" if cancelled else "task.workers_blocked_closed",
                     rows=rows, task_id=task_id, actor=lead, consume_proof=False, before_final_commit=commit_guard)
 
@@ -119,7 +147,7 @@ def all_legacy_workers_blocked(service, task_id, card):
     for role in roles:
         branch = service.branch(task_id, role)
         number = int(branch["current_attempt"] or 0)
-        attempt = service.attempt(task_id, role, number) if number else None
+        attempt = service.store.row("attempts", task_id=task_id, role=role, attempt_no=str(number)) if number else None
         if (branch["status"] != "blocked" or not attempt
                 or attempt["state"] not in ("needs_verification", "stopped", "failed")
                 or service._attempt_receipt(task_id, role, number, "handback", "accepted")):

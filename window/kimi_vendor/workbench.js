@@ -1408,10 +1408,10 @@
     const liveKey = "live:" + liveId;
     const savedState = serverTaskStates.get(liveId) || serverTaskStates.get(liveKey) || null;
     const isTerminalLabel = Boolean(taskAcceptance?.isTerminal || ["已验收", "已取消"].includes(snapshot.task?.stage?.label || ""));
-    const effectiveWaitingApproval = taskAcceptance?.historicalAccepted ? false : waitingApproval;
-    const nextLiveStatus = taskAcceptance?.historicalAccepted
-      ? "done"
-      : (effectiveWaitingApproval ? "approval" : (isTerminalLabel ? "done" : "executing"));
+    const effectiveWaitingApproval = !isTerminalLabel && waitingApproval;
+    const terminalStatus = snapshot.task?.stage?.label === "已取消" ? "cancelled"
+      : snapshot.task?.stage?.label === "工单已结束 · 未验收" ? "failed" : "done";
+    const nextLiveStatus = isTerminalLabel ? terminalStatus : (effectiveWaitingApproval ? "approval" : "executing");
     const desiredProjId = (savedState?.project_id && projects.some((p) => p.id === savedState.project_id))
       ? savedState.project_id
       : mainProj.id;
@@ -1491,9 +1491,9 @@
       renderReviewResults();
     } else {
       liveTask.title = cleanedTitle;
-      liveTask.status = nextLiveStatus;
+      liveTask.status = liveTask.confirmedStopped || nextLiveStatus;
       liveTask.acceptanceState = taskAcceptance?.historicalAccepted ? taskAcceptance.kind : "";
-      liveTask.statusNote = taskAcceptance?.statusNote || "";
+      if (!liveTask.confirmedStopped || isTerminalLabel) liveTask.statusNote = taskAcceptance?.statusNote || "";
       if (savedState?.project_id && liveOwnerProj && savedState.project_id !== liveOwnerProj.id && destProj !== liveOwnerProj) {
         liveOwnerProj.tasks = liveOwnerProj.tasks.filter((t) => t !== liveTask);
         liveTask.projectId = destProj.id;
@@ -1649,9 +1649,12 @@
     }
   }
 
+  function isTerminalTaskStatus(task) {
+    return ["done", "committed", "accepted", "completed", "cancelled", "rejected", "expired", "failed", "pool_closed"].includes(task?.status);
+  }
+
   function isProtectedActiveLiveTask(task) {
-    if (!task || task.kind !== "live") return false;
-    return !["done", "committed", "accepted", "completed", "cancelled", "rejected", "expired", "failed", "pool_closed"].includes(task.status);
+    return task?.kind === "live" && !isTerminalTaskStatus(task);
   }
 
   function closeTaskContextMenu() {
@@ -1703,12 +1706,15 @@
   let cancellingTask = false;
   function cancellableTaskRef(task) {
     if (!task || task.archived) return "";
+    const live = resolveTaskRef(task);
+    if (task.kind === "live" || /^TASK-[A-F0-9]{8}$/.test(live)) {
+      return !isTerminalTaskStatus(task) && /^TASK-[A-F0-9]{8}$/.test(live) ? live : "";
+    }
     const draft = task.requestId;
     if (["pending", "queued"].includes(task.cliStartState) || ["approval", "queued"].includes(task.status)) {
       if (/^start-[a-f0-9]{32}$/.test(draft || "")) return draft;
     }
-    const live = resolveTaskRef(task);
-    return isProtectedActiveLiveTask(task) && /^TASK-[A-F0-9]{8}$/.test(live) ? live : "";
+    return "";
   }
   chatCancelBtn?.addEventListener("click", async () => {
     const task = findActiveTask();
@@ -1722,7 +1728,14 @@
       });
       if (result.ok && result.data?.state === "cancelled") {
         task.status = "cancelled";
-        if (ref.startsWith("start-")) task.cliStartState = "cancelled";
+        if (ref.startsWith("start-")) {
+          task.cliStartState = "cancelled";
+          report(ref, { state: "cancelled" });
+          requests.delete(ref);
+        } else {
+          task.confirmedStopped = "cancelled";
+          task.statusNote = "任务已取消";
+        }
         if (modalStartRequestId === ref) closeApprovalModal();
         showToast("任务已终止", "ok");
       } else if (result.data?.code === "cancel_stop_unconfirmed") {
@@ -2265,6 +2278,7 @@
           const stopped = { "已取消": "cancelled", "工单已结束 · 未验收": "failed" }[phase];
           if (stopped) {
             targetTask.status = stopped;
+            targetTask.confirmedStopped = stopped;
             targetTask.statusNote = phase;
             if (findActiveTask() === targetTask) renderActiveWorkspace();
             renderSidebarTree();

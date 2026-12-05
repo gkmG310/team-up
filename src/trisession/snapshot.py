@@ -526,12 +526,16 @@ def _activity_state(service: Service, task_id: str, branch: dict[str, Any]) -> s
         return "waiting-context" if pending else "executing"
     if status in ("queued", "delivering", "pending"):
         return "pending-receipt"
+    if status in ("stopped", "cancelled"):
+        return "stopped"
     return "executing"
 
 
 def _user_actions(service: Service, task_id: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     task = service.task(task_id)
+    if task["status"] in ("pool_closed", "cancelled"):
+        return out
     for branch in service.store.rows("branches", task_id=task_id):
         blocker = branch.get("blocker") or ""
         if branch["status"] != "blocked" or not blocker:
@@ -610,6 +614,7 @@ def _stop_payload(attempt: dict[str, Any], task_id: str) -> dict[str, Any]:
 
 def _exceptions(service: Service, task_id: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
+    closed = service.task(task_id)["status"] in ("pool_closed", "cancelled")
     for branch in service.store.rows("branches", task_id=task_id):
         no = int(branch.get("current_attempt") or 0)
         if no <= 0:
@@ -617,6 +622,8 @@ def _exceptions(service: Service, task_id: str) -> list[dict[str, Any]]:
         attempt = service.store.row("attempts", task_id=task_id, role=branch["role"],
                                     attempt_no=str(no))
         if not attempt:
+            continue
+        if closed and attempt["state"] == "stopped" and attempt["write_state"] in ("closed", "stopped"):
             continue
         if attempt["state"] in ("timed_out", "stopped"):
             stop = _stop_payload(attempt, task_id)

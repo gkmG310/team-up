@@ -1001,6 +1001,22 @@ def handle(service, req, caller):
                     if op == "headless_finish" and req["result"] != outcome:
                         return {"ok": False, "code": "headless_result_changed"}
                     return {"ok": True, "state": "blocked", "code": code}
+                if (op == "headless_finish" and lease.get("state") == "issued"
+                        and (attempt["state"] == "needs_verification" or (
+                            attempt["state"] == "claimed" and _lease_remaining_sec(lease) <= 0.0))):
+                    result = req["result"]
+                    if not _result_valid(result):
+                        return {"ok": False, "code": "headless_result_unverified"}
+                    if result.get("cliIdentity") != lease.get("cliIdentity"):
+                        return {"ok": False, "code": "headless_cli_identity_unverified"}
+                    # Record only the original managed runner's end result.
+                    # Never pin or accept a handback after a hold or deadline.
+                    code = ("headless_result_overdue" if _lease_remaining_sec(lease) <= 0.0
+                            else "headless_coordinator_interrupted")
+                    held = _record(service, attempt, {**lease, "state": "failed", "result": result,
+                                                     "diagnostic": {"reasonCode": code}}, "headless.stop_readback")
+                    service._hold_manual_worktree(held, reason_code=code)
+                    return {"ok": True, "state": "blocked", "code": code}
                 if (attempt["state"] != "claimed" or lease["state"] != "issued"
                         or _lease_remaining_sec(lease) <= 0.0):
                     break

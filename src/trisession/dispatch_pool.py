@@ -414,7 +414,7 @@ def public_timeline(conn, task_id, task_ref, approved=None):
     from .readable_diff import redact_secrets_only
     from .snapshot import _publicize
 
-    task = conn.execute("SELECT created_at FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    task = conn.execute("SELECT created_at,status,updated_at FROM tasks WHERE task_id=?", (task_id,)).fetchone()
     if not task:
         return None
 
@@ -423,10 +423,11 @@ def public_timeline(conn, task_id, task_ref, approved=None):
         return int(parsed.timestamp() * 1000) if parsed else None
 
     created = timestamp(task[0])
+    cancelled = task[1] == "cancelled"
     cards = []
     terminal = None
     if approved and "cards" in approved:
-        terminal = projection(conn, task_id, approved)["terminal"]
+        terminal = cancelled or projection(conn, task_id, approved)["terminal"]
         for item in _ordered_cards(conn, task_id, approved):
             rows = conn.execute(
                 "SELECT r.role,r.attempt,r.rescue,r.reason,r.commit_sha,r.outcome_state,r.started_at,r.ended_at,"
@@ -442,15 +443,20 @@ def public_timeline(conn, task_id, task_ref, approved=None):
                 if blocked:
                     reason = (json.loads(delivery or "{}").get("diagnostic") or {}).get("reasonCode")
                 code, label = _reason(reason)
+                stopped = cancelled and not outcome
                 runs.append({
                     "attempt": number, "kind": "rescue" if rescue else "worker", "role": role,
-                    "status": ("blocked_non_retryable" if blocked else "rework_failed" if outcome == "queued" else outcome or
+                    "status": ("blocked_non_retryable" if blocked or stopped else "rework_failed" if outcome == "queued" else outcome or
                                ("rescuing" if rescue else "executing")),
-                    "claimedAt": timestamp(allocated), "startedAt": timestamp(claim), "endedAt": timestamp(ended),
-                    "reasonCode": code, "reasonZh": label,
+                    "claimedAt": timestamp(allocated), "startedAt": timestamp(claim),
+                    "endedAt": timestamp(task[2] if stopped else ended),
+                    "reasonCode": "task_cancelled" if stopped else code, "reasonZh": "已取消" if stopped else label,
                 })
             last = runs[-1] if runs else {}
             status = last.get("status") if last.get("status") == "blocked_non_retryable" else item["state"]
+            cancelled_card = cancelled and item["state"] in ("queued", "executing", "rescuing")
+            if cancelled_card:
+                status = "blocked_non_retryable"
             title = redact_secrets_only(sanitize_draft_text(item["title"], max_chars=160))
             title = re.sub(r"(?i)(?<![a-z0-9])(?:[a-z]:[\\/]|\\\\)[^\r\n]+", "[本机路径]", title)
             cards.append({
@@ -458,7 +464,8 @@ def public_timeline(conn, task_id, task_ref, approved=None):
                 "status": status, "assignedRole": item["assignedRole"], "eligibleRoles": item["eligibleRoles"],
                 "attempt": item["attempt"], "maxAttempts": item["maxAttempts"],
                 "rescueAttempted": any(run["kind"] == "rescue" for run in runs),
-                "reasonCode": last.get("reasonCode"), "reasonZh": last.get("reasonZh"),
+                "reasonCode": "task_cancelled" if cancelled_card else last.get("reasonCode"),
+                "reasonZh": "已取消" if cancelled_card else last.get("reasonZh"),
                 "createdAt": created, "claimedAt": last.get("claimedAt"), "startedAt": last.get("startedAt"),
                 "endedAt": last.get("endedAt"),
                 "commitSha": rows[-1][4] if rows and status in PASS_STATES else None,
@@ -477,7 +484,7 @@ def public_timeline(conn, task_id, task_ref, approved=None):
                 "WHERE task_id=? AND role=? ORDER BY CAST(attempt_no AS INTEGER)", (task_id, role),
             ).fetchall()
             status = ("passed" if phase == "reviewed" and review == "accepted" else
-                      "blocked_non_retryable" if phase in ("blocked", "rework", "cancelled") else
+                      "blocked_non_retryable" if phase in ("blocked", "rework", "cancelled", "stopped") else
                       "executing" if int(current or 0) else "queued")
             code, label = _reason(blocker)
             runs = [{

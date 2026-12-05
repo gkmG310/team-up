@@ -74,6 +74,26 @@ class SharedTaskStartTests(unittest.TestCase):
         self.assertEqual(self.decide(pending)["state"], "cancelled")
         self.assertEqual(self.service.store.rows("tasks"), [])
 
+    def test_unactivated_reservation_can_close_with_or_without_its_directory(self):
+        from trisession.task_stop_closeout import _frozen_stop
+
+        base = self.service.store.root.resolve()
+        root = base / ("a" * 32)
+        attempt = {"task_id": "fixture-reservation", "role": "dsh", "attempt_no": "1", "state": "worktree_reserved",
+                   "write_state": "not_delivered", "stop_state": "", "children_stop_state": "",
+                   "target_workspace": str(root), "worktree_json": json.dumps({
+                       "branch": "teamup/fixture-reservation/dsh/a1", "execution_origin": "headless_cli",
+                   })}
+        acl = Mock()
+        with patch.object(self.service, "_worktree_policy", return_value=({"worktree_parent": str(base)}, acl)):
+            self.assertIsNone(_frozen_stop(self.service, self.deployment, attempt, False))
+            root.mkdir()
+            actual, _, identity = _frozen_stop(self.service, self.deployment, attempt, False)
+            self.assertEqual(actual, root)
+            acl.verify.assert_called_once_with(root, writable=False, expected_root=identity, require_no_write_handles=True)
+            with self.assertRaisesRegex(DomainError, "仍有执行端未确认停止"):
+                _frozen_stop(self.service, self.deployment, {**attempt, "state": "claimed"}, False)
+
     def bind_project(self, project_id, repo=None):
         from trisession.lead_router import compute_blueprint_digest
         from trisession.project_repository import inspect_project_repository

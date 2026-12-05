@@ -6,7 +6,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from trisession.dispatch_pool import allocate, bind_execution, final_material, initialize, projection, record_outcome
+from trisession.dispatch_pool import allocate, bind_execution, final_material, initialize, projection, public_timeline, record_outcome
 from trisession.dispatch_spec import normalize_dispatch_pool
 from trisession.lead_router import compute_blueprint_digest
 
@@ -100,6 +100,22 @@ class DispatchPoolTest(unittest.TestCase):
         self.assertEqual(self.finish("dsh", "2"), "passed")
         self.assertIsNone(self.take("dsh", "2"))
         self.assertEqual(projection(self.conn, "test-pool", self.approved)["passedCount"], 1)
+
+    def test_cancelled_timeline_keeps_passed_card_and_stops_pending_cards(self):
+        self.take("dsh", "2")
+        self.verified_handback("dsh", "2")
+        self.finish("dsh", "2")
+        self.take("opencode", "4")
+        self.conn.execute("CREATE TABLE tasks (task_id,status,created_at,updated_at)")
+        self.conn.execute("INSERT INTO tasks VALUES ('test-pool','cancelled',?,?)",
+                          ("2026-12-05T01:00:00Z", "2026-12-05T01:02:00Z"))
+        timeline = public_timeline(self.conn, "test-pool", "TASK-00112233", self.approved)
+        self.assertTrue(timeline["terminal"])
+        self.assertEqual((timeline["counts"]["green"], timeline["counts"]["running"], timeline["counts"]["unclaimed"]),
+                         (1, 0, 0))
+        self.assertEqual([card["status"] for card in timeline["cards"]],
+                         ["passed", "blocked_non_retryable", "blocked_non_retryable"])
+        self.assertEqual(timeline["cards"][1]["runs"][0]["reasonCode"], "task_cancelled")
 
     def test_no_slot_release_without_verified_seal_and_rescue_waits_for_pool(self):
         self.assertEqual(self.take("dsh", "a")["attempt"], 1)
