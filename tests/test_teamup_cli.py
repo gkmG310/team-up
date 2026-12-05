@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import teamup_cli
-from trisession import cli_session, worktree_acl
+from trisession import cli_session, policy_bridge, worktree_acl
 from trisession.snapshot import _public_ref
 import test_workbench_p2_api
 
@@ -241,6 +241,26 @@ class CliSessionAclTests(unittest.TestCase):
                             cli_session.publish(8766, "DEP-SIX-PROD-test", "b" * 64, script)
                 finally:
                     link.rmdir()
+
+    def test_approval_readiness_requires_the_matching_running_high_task(self):
+        public = Path("C:/ProgramData/TeamUpExample/public")
+        executable = str(public.parent / "approval-package/runtime/python.exe")
+        reg = {"protected": True, "pid": 1234, "hwnd": 4567, "title": policy_bridge.WINDOW_TITLE,
+               "creation_time": 134409191594492429, "executable_path": executable,
+               "registration_path": str(public / "approval-window.json")}
+        task = {"state": 4, "level": 1, "logon": 3, "result": 0x41301,
+                "started": 134409191590000000, "executable": executable,
+                "principal": "S-1-5-21-1-2-3-500", "current": "S-1-5-21-1-2-3-500"}
+        with (patch.object(policy_bridge, "_verify_high_il_process", return_value=(False, "identity_unverified")),
+              patch.object(policy_bridge, "verify_protected_path", return_value=True),
+              patch.object(policy_bridge.subprocess, "run") as run):
+            for change in ({"state": 3}, {"level": 0}, {"logon": 2}, {"result": 5},
+                           {"started": task["started"] - 40 * 10_000_000},
+                           {"principal": "S-1-5-18"}, {"executable": "C:/Windows/notepad.exe"}, {}):
+                with self.subTest(change=change):
+                    run.return_value.stdout = json.dumps({**task, **change}).encode()
+                    self.assertEqual(policy_bridge.approval_readiness(reg, public),
+                                     "unverified" if change else "verified_scheduled_task")
 
 
 if __name__ == "__main__":

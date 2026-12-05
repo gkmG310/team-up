@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import subprocess
 from typing import Any, Callable
 
 from .admin_auth import verify_protected_path
@@ -274,6 +275,62 @@ def _registration_payload_matches_window(payload: dict, registered_window: dict)
     ):
         return False
     return _normalize_exe_path(file_exe) == _normalize_exe_path(registered_window["executable_path"])
+
+
+def approval_readiness(registered_window: dict | None, public_dir: Path | None) -> str:
+    """Read UI readiness without granting the separate High IL focus operation."""
+    registered, pid, _ = _validate_registered_window(registered_window, expected_title=WINDOW_TITLE)
+    if not registered:
+        return "unverified"
+    if _verify_high_il_process(pid, registered_window)[0]:
+        return "verified_window"
+    if os.name != "nt" or public_dir is None:
+        return "unverified"
+    exe = public_dir.parent / "approval-package/runtime/python.exe"
+    reg_path = public_dir / "approval-window.json"
+    if (Path(registered_window["registration_path"]) != reg_path
+            or not verify_protected_path(reg_path)
+            or _normalize_exe_path(registered_window["executable_path"]) != _normalize_exe_path(str(exe))):
+        return "unverified"
+    command = r"""
+$ErrorActionPreference='Stop'
+$env:PSModulePath=Join-Path $PSHOME 'Modules'
+$service=New-Object -ComObject Schedule.Service
+$service.Connect()
+$t=$service.GetFolder('\').GetTask('TeamUpApproval')
+$definition=$t.Definition
+if($definition.Actions.Count -ne 1) { exit 1 }
+$user=$definition.Principal.UserId
+$sid=if($user -match '^S-1-'){$user}else{
+  [Security.Principal.NTAccount]::new($user).Translate([Security.Principal.SecurityIdentifier]).Value
+}
+@{
+  state=$t.State
+  level=$definition.Principal.RunLevel
+  logon=$definition.Principal.LogonType
+  result=$t.LastTaskResult
+  started=[datetime]::SpecifyKind([datetime]$t.LastRunTime,[DateTimeKind]::Local).ToFileTimeUtc()
+  executable=$definition.Actions.Item(1).Path
+  principal=$sid
+  current=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+} | ConvertTo-Json -Compress
+"""
+    try:
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, timeout=5, check=True, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        task = json.loads(result.stdout)
+        age = registered_window["creation_time"] - task["started"]
+        if (task["state"] == 4 and task["level"] == 1 and task["logon"] == 3
+                and task["result"] == 0x41301 and abs(age) < 30 * 10_000_000
+                and task["principal"] == task["current"]
+                and _normalize_exe_path(task["executable"]) == _normalize_exe_path(str(exe))):
+            return "verified_scheduled_task"
+    except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
+    return "unverified"
 
 
 def _verify_high_il_process(

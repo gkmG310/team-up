@@ -2412,6 +2412,7 @@
           continue;
         }
         existingTask.archived = Boolean(st.archived);
+        if (!existingTask.taskRef) existingTask.taskRef = tid;
         if (st.request_id) {
           existingTask.requestId = st.request_id;
           existingTask.cliStartState = st.start_state;

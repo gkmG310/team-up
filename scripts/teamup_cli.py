@@ -193,7 +193,8 @@ def run(args, wb):
         hosts = card.get("hosts") or {}
         return {
             "ok": True, "deploymentId": card.get("deploymentId"), "servicesOk": card.get("servicesOk"),
-            "approvalReady": card.get("approvalReady"), "cli": {**((card.get("cliHealth") or {}).get("roles") or {}),
+            "approvalReady": card.get("approvalReady"), "approvalReadinessSource": card.get("approvalReadinessSource"),
+            "cli": {**((card.get("cliHealth") or {}).get("roles") or {}),
                                            "kimiwork": hosts.get("kimiwork") if isinstance(hosts, dict) else None},
             "pendingDraftsCount": len(pending.get("drafts") or []),
             **quota_summary(wb.call("/api/quota-pools")),
