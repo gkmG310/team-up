@@ -282,7 +282,7 @@ _RESULT_REASONS = {
         "verify_hook_timeout",
         "verify_hook_config_invalid",
     },
-    "launch_failed": {"worktree_identity", "cli_pin", "prompt_invalid", "spawn_error",
+    "launch_failed": {"worktree_identity", "cli_pin", "prompt_invalid", "spawn_error", "launch_failed",
                       "bad_model_override", "bad_effort_override"},
 }
 

@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from trisession.headless_job import run_headless_process
+from trisession.headless_job import JobLaunchUnstarted, run_headless_process
 
 
 @unittest.skipUnless(os.name == "nt", "requires Windows Job Objects")
@@ -19,6 +19,12 @@ class HeadlessJobTests(unittest.TestCase):
             result = run_headless_process(command, Path(path), timeout=10)
             self.assertEqual((result.status, result.exit_code, result.stdout.strip(), result.stderr.strip()),
                              ("exited", 3, b"out", b"err"))
+
+    def test_invalid_executable_confirms_no_child_was_created(self):
+        with tempfile.TemporaryDirectory() as path:
+            with self.assertRaises(JobLaunchUnstarted) as raised:
+                run_headless_process([str(Path(path) / "missing.exe")], Path(path), timeout=5)
+            self.assertEqual(raised.exception.winerror, 2)
 
     def test_inactivity_watch_observes_worktree_without_stdout(self):
         with tempfile.TemporaryDirectory() as path:

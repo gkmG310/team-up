@@ -30,7 +30,7 @@ from trisession.cli_contract import verified_cli_version
 from trisession.headless_coordinator import (
     ALL_ROLES, HEX, IDLE_WAIT_SECONDS, OPTIONAL_ROLES, ROLES, RUN_TIMEOUT, SUPPORTED_CLI_ROLES, cli_identity_is_valid,
 )
-from trisession.headless_job import HeadlessProcessResult, JobDrainUnverified, run_headless_process
+from trisession.headless_job import HeadlessProcessResult, JobDrainUnverified, JobLaunchUnstarted, run_headless_process
 from trisession import cc_switch_engine, model_probe, verify_hooks
 from trisession.model_probe import (
     ANTIGRAVITY_EXE, REASONING_EFFORTS, ROLE_CLI_FLAGS, ROLE_EFFORT_OVERRIDES, _model_entry, _probe_dsh_headless,
@@ -1280,6 +1280,9 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     }
                     break
             break
+    except JobLaunchUnstarted as exc:
+        outcome, reason, native_id = "launch_failed", "launch_failed", None
+        win_error = exc.winerror
     except JobDrainUnverified:
         outcome, reason, native_id = "launch_failed", "spawn_error", None
     except (KeyError, OSError, TypeError, ValueError) as exc:

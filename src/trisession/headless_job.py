@@ -13,6 +13,14 @@ import tempfile
 import time
 
 
+class JobLaunchUnstarted(OSError):
+    """Process creation failed before Windows returned a child process handle."""
+
+    def __init__(self, error):
+        super().__init__("headless child process was not created")
+        self.winerror = getattr(error, "winerror", None)
+
+
 class JobDrainUnverified(OSError):
     """The process tree could still hold handles to its work directory."""
 
@@ -269,8 +277,13 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         _checked(api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
         with open(os.devnull, "rb") as stdin, _output_streams(on_output) as ((stdout, stderr), readers):
-            _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process, env=env,
-                              **({"appcontainer": appcontainer} if appcontainer is not None else {}))
+            try:
+                _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process, env=env,
+                                  **({"appcontainer": appcontainer} if appcontainer is not None else {}))
+            except OSError as exc:
+                if not process.process:
+                    raise JobLaunchUnstarted(exc) from exc
+                raise
             if readers:
                 stdout.close()
                 stderr.close()
