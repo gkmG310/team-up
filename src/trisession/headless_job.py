@@ -85,6 +85,9 @@ def _kernel():
         "GetExitCodeProcess": (win.BOOL, handle, ctypes.POINTER(word)),
         "TerminateJobObject": (win.BOOL, handle, word),
         "CloseHandle": (win.BOOL, handle),
+        "FindFirstChangeNotificationW": (handle, win.LPCWSTR, win.BOOL, word),
+        "FindNextChangeNotification": (win.BOOL, handle),
+        "FindCloseChangeNotification": (win.BOOL, handle),
     }
     for name, (result, *parameters) in signatures.items():
         call = getattr(api, name)
@@ -234,12 +237,13 @@ def _stop_and_wait(api, job, process):
 def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                          output_limit: int = 8 * 1024 * 1024, cancelled=None,
                          env: Mapping[str, str] | None = None, appcontainer=None, job_name: str | None = None,
-                         on_output=None) -> HeadlessProcessResult:
+                         on_output=None, stall_timeout: float | None = None) -> HeadlessProcessResult:
     """Run an approved command after enrolling it in a non-breakaway job."""
     if (os.name != "nt" or not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
             or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024
             or (env is not None and not isinstance(env, Mapping))
-            or (on_output is not None and not callable(on_output))):
+            or (on_output is not None and not callable(on_output))
+            or (stall_timeout is not None and not 0 < stall_timeout <= 3600)):
         raise ValueError("invalid Windows headless process inputs")
     deadline = time.monotonic() + timeout
     if cancelled is not None and cancelled():
@@ -253,7 +257,14 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
         raise PermissionError("verifier_job_already_exists")
     process = _ProcessInfo()
     stop_attempted = False
+    change_watch = None
     try:
+        if stall_timeout is not None:
+            # File/directory names, size and last-write changes, recursively.
+            change_watch = api.FindFirstChangeNotificationW(str(workspace), True, 0x1B)
+            if not change_watch or change_watch == ctypes.c_void_p(-1).value:
+                change_watch = None
+                raise ctypes.WinError(ctypes.get_last_error())
         limits = _ExtendedLimits()
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         _checked(api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
@@ -273,10 +284,16 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             if api.ResumeThread(process.thread) == 0xFFFFFFFF:
                 raise ctypes.WinError(ctypes.get_last_error())
             status = "exited"
+            last_activity = time.monotonic()
+            last_output_size = 0
             while True:
                 wait = api.WaitForSingleObject(process.process, 100)
-                within_limit = (_drain_observed_output(readers, captured, output_limit, on_output) if readers
-                                else sum(os.fstat(stream.fileno()).st_size for stream in (stdout, stderr)) <= output_limit)
+                if readers:
+                    within_limit = _drain_observed_output(readers, captured, output_limit, on_output)
+                    output_size = sum(map(len, captured))
+                else:
+                    output_size = sum(os.fstat(stream.fileno()).st_size for stream in (stdout, stderr))
+                    within_limit = output_size <= output_limit
                 if not within_limit:
                     status = "output_limit"
                     break
@@ -287,9 +304,22 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                     break
                 if wait != 258:
                     raise ctypes.WinError(ctypes.get_last_error())
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     status = "timeout"
                     break
+                if change_watch:
+                    changed = api.WaitForSingleObject(change_watch, 0)
+                    if changed == 0:
+                        _checked(api.FindNextChangeNotification(change_watch))
+                    elif changed != 258:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    if changed == 0 or output_size != last_output_size:
+                        last_activity = now
+                        last_output_size = output_size
+                    elif now - last_activity >= stall_timeout:
+                        status = "stalled"
+                        break
             stop_attempted = True
             _stop_and_wait(api, job, process.process)
             code = win.DWORD()
@@ -310,6 +340,8 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                 # process is suspended. Job close alone only requests exit.
                 _stop_and_wait(api, job, process.process)
         finally:
+            if change_watch:
+                api.FindCloseChangeNotification(change_watch)
             for handle in (process.thread, process.process, job):
                 if handle:
                     api.CloseHandle(handle)

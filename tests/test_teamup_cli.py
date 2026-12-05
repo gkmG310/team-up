@@ -28,6 +28,8 @@ class TeamUpCliTests(unittest.TestCase):
         self.token = "a" * 64
         self.requests = []
         self.start = {}
+        self.pool_context = {}
+        self.quota_snapshot = {"pools": {}, "bindings": {}}
         self.export_reply = {"ok": False, "code": "project_export_not_ready"}
 
         def call(operation, **args):
@@ -36,6 +38,7 @@ class TeamUpCliTests(unittest.TestCase):
                 output = {"ok": True, "baseCommit": "1" * 40, "projectWorkspace": args.get("projectWorkspace")}
                 if args.get("includePool"):
                     output["cliReadyRoles"] = ["codex", "dsh", "opencode"]
+                    output.update(self.pool_context)
                 return output
             if operation == "propose_task":
                 request = args["request_id"]
@@ -53,7 +56,7 @@ class TeamUpCliTests(unittest.TestCase):
                 "selectedModel": "opencode-go/glm-5.3"}
         self.server, self.origin, _, self.db = self.fixture._start_server(
             cli_token=self.token, draft_call=call, models_provider=lambda **_: {"roles": {"opencode": role}},
-            quota_pools_provider=lambda **_: {"pools": {}, "bindings": {}}, pending_drafts_provider=lambda **_: [],
+            quota_pools_provider=lambda **_: self.quota_snapshot, pending_drafts_provider=lambda **_: [],
         )
         self.headers = {"X-TeamUp-CLI-Token": self.token, "Content-Type": "application/json"}
         self.browser = {"Origin": self.origin, "Content-Type": "application/json"}
@@ -426,8 +429,71 @@ class TeamUpCliTests(unittest.TestCase):
         self.assertEqual(draft["cards"], preview["blueprint"]["cards"])
         data["spec"]["cards"][0]["eligibleRoles"] = ["antigravity"]
         status, reply = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": True})
-        self.assertEqual((status, reply["code"]), (400, "pool_cli_role_unavailable"))
+        self.assertEqual(status, 200, reply)
+        self.assertIn({"code": "pool_cli_role_unavailable", "missingRoles": ["antigravity"]},
+                      reply["readiness"]["warnings"])
+        data["requestId"] = "start-" + "e" * 32
+        status, reply = self.request("POST", "/api/cli/dispatch", data)
+        self.assertEqual((status, reply["code"], reply["missingRoles"]),
+                         (409, "pool_cli_role_unavailable", ["antigravity"]))
         self.assertTrue(all(args["includePool"] for op, args in self.requests if op == "blueprint_context"))
+
+    def test_preview_reports_correct_model_family_and_preserves_runtime_blockers(self):
+        self.pool_context = {"controlRole": "antigravity", "approvalPolicy": "auto",
+                             "cliReadyRoles": ["dsh", "antigravity"], "modelOverrideCatalog": {"antigravity": ["gemini-3"]}}
+        self.quota_snapshot = {"pools": {"agy": {"status": "ok", "subPools": [
+            {"name": "Gemini", "remainingRatio": 0.64}, {"name": "Claude/GPT", "remainingRatio": 0.0},
+        ]}}, "bindings": {"antigravity": "agy"}}
+        data = self.spec(self.project())
+        del data["spec"]["participants"]
+        data["spec"].update(cards=[{"cardId": "fixture-card", "title": "Fixture",
+                                    "eligibleRoles": ["antigravity", "dsh"], "paths": ["one.py"], "summary": "Fixture"}],
+                            rescueByLead=False, modelOverrides={"antigravity": "gemini-3"})
+        status, preview = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": True})
+        self.assertEqual(status, 200, preview)
+        ready = preview["readiness"]
+        self.assertEqual((ready["controlRole"], ready["approvalPolicy"]), ("antigravity", "auto"))
+        ag = next(item for item in ready["roles"] if item["role"] == "antigravity")
+        self.assertEqual(ag["remainingPercent"], 64)
+        self.assertIn({"code": "controller_binding_required", "requested": "codex", "current": "antigravity"},
+                      ready["warnings"])
+        self.assertEqual([op for op, _ in self.requests], ["blueprint_context"])
+        self.pool_context = {"controlRole": "codex", "approvalPolicy": "strict"}
+        data["spec"]["cards"][0]["eligibleRoles"] = ["zcode"]
+        data["spec"]["modelOverrides"] = {"zcode": "fixture"}
+        data["spec"]["effortOverrides"] = {"zcode": "high"}
+        status, preview = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": True})
+        self.assertEqual(status, 200, preview)
+        self.assertEqual({item["code"] for item in preview["readiness"]["warnings"]}, {
+            "pool_cli_policy_required", "zcode_not_enrolled", "pool_cli_role_unavailable", "model_catalog_unverified",
+        })
+
+    def test_retry_failed_writes_exclusive_spec_and_only_previews(self):
+        project = self.project()
+        request = self.seed_wait_draft(project)
+        native = "T-20261205-090000-123456"
+        ref = _public_ref("TASK", native)
+        spec = {"title": "Retry", "goal": "Retry a failed card", "scope": "Keep the original path",
+                "cards": [{"cardId": "failed-card", "title": "Retry", "eligibleRoles": ["dsh"],
+                           "paths": ["failed.txt"], "summary": "Retry the original card", "maxAttempts": 2}],
+                "rescueByLead": False, "allowPartialAcceptance": True}
+        self.set_wait_start(request, "committed", taskId=native, projectId=project, taskFailure="all_cards_failed",
+                            retry={"leadRole": "codex", "spec": spec})
+        self.invoke_wait("--task", request, "--until", "terminal", "--timeout", "5")
+        self.assertEqual(self.request("GET", f"/api/cli/tasks?task={ref}&retry_failed=1", headers=self.browser)[0], 403)
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "retry.json"
+            command, env = self.wait_cli()
+            command[-1:] = ["task", "retry-failed", "--task", ref, "--out", str(out), "--dry-run"]
+            self.requests.clear()
+            proc = subprocess.run(command, capture_output=True, env=env, timeout=10)
+            result = self.wait_cli_result(proc.returncode, proc.stdout, proc.stderr)
+            self.assertEqual(json.loads(out.read_bytes()), spec)
+            self.assertEqual(result["preview"]["state"], "preview")
+            self.assertEqual([op for op, _ in self.requests], ["task_draft_status", "blueprint_context"])
+            proc = subprocess.run(command, capture_output=True, env=env, timeout=10)
+            self.assertEqual(self.wait_cli_result(proc.returncode, proc.stdout, proc.stderr, expected=1)["code"],
+                             "retry_output_exists")
 
     def test_cli_draft_preview_submission_replay_and_web_projection(self):
         project = self.project()
@@ -497,7 +563,8 @@ class TeamUpCliTests(unittest.TestCase):
         ])
         status, result = self.request("POST", "/api/cli/dispatch", data)
         self.assertEqual(status, 200, result)
-        self.assertEqual(self.requests, [("blueprint_context", {"projectId": project, "projectWorkspace": "C:/TeamUpCliExample"})])
+        self.assertEqual(self.requests, [("blueprint_context", {"includePool": True, "projectId": project,
+                                                                "projectWorkspace": "C:/TeamUpCliExample"})])
         wire = result["blueprint"]
         self.assertEqual((wire["goal"], wire["scope"]), (spec["goal"], spec["scope"]))
         self.assertEqual(wire["exclusivePaths"], {"dsh": ["docs/mark.txt"], "opencode": [long_path],

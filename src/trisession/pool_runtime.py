@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 import json
 import sqlite3
 import uuid
@@ -225,7 +226,30 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
         # fresh writer while the original caller might still be alive.
         if not (failed_before_claim(service, attempt, lease) or managed_runner_finished(lease)):
             return False
+        observed = lease.get("result") or {}
+        underlying = None
+        if reason in ("verify_hook_failed", "verify_hook_timeout"):
+            if observed.get("sandboxFailureObserved") is True:
+                underlying = "headless_sandbox_failed"
+            elif observed.get("toolPermissionDeniedObserved") is True:
+                underlying = "headless_tool_permission_denied"
         result["reason"] = reason
+        # Only the protected coordinator compares the sealed checkout to the approved base.
+        if underlying or reason in dispatch_pool._FAST_FAILURES or dispatch_pool._CLI_EXIT.fullmatch(reason):
+            from .attempt_worktree import _git, _headless_untracked_files, _verify_tree_paths, _worktree_metadata
+
+            try:
+                meta = service._worktree_validate(attempt, at_base=True)
+                repo, base = Path(meta["staging_repo"]), meta["base"]
+                _verify_tree_paths(root)
+                metadata = _worktree_metadata(repo, root, meta["branch"], base, base)
+                changed = _git(repo, "diff", "--no-renames", "--name-only", "-z", base, "--", ".",
+                               worktree=root, metadata=metadata, output_limit=4096)
+                result["verified_no_changes"] = not changed and not _headless_untracked_files(repo, root, metadata)
+            except (DomainError, OSError, ValueError):
+                result["verified_no_changes"] = False
+        if underlying and result.get("verified_no_changes") is True:
+            reason = result["reason"] = underlying
         lease = {**lease, "state": "failed", "diagnostic": {"reasonCode": reason}}
 
     def completed(conn):

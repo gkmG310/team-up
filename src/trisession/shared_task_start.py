@@ -99,8 +99,17 @@ def ensure_tables(conn):
                      "CHECK(approval_mode IN ('policy_preauthorized','human_confirmed'))")
 
 
-def _denied(code="task_start_scope_denied"):
-    return DomainError(code, "任务起跑草案或预授权校验失败", exit_code=EXIT_BLOCKED)
+class _TaskStartError(DomainError):
+    def __init__(self, code, details):
+        super().__init__(code, "任务起跑草案或预授权校验失败", exit_code=EXIT_BLOCKED)
+        self.details = details
+
+    def as_dict(self):
+        return {**super().as_dict(), **self.details}
+
+
+def _denied(code="task_start_scope_denied", **details):
+    return _TaskStartError(code, details)
 
 
 def _text(value, limit, *, empty=False):
@@ -437,7 +446,7 @@ def propose(service, deployment, request, session):
     role, generation = service._read_live_control_state()
     binding = service.binding(lead) or {}
     if role != lead or service._controller_binding_problem(lead)[0]:
-        raise _denied("controller_binding_required")
+        raise _denied("controller_binding_required", requested=lead, current=role)
     summary: dict[str, Any] = {"title": title, "scope": scope, "plan": plan}
     if pool:
         summary.update(pool, baseCommit=base_commit)
@@ -485,7 +494,8 @@ def propose(service, deployment, request, session):
         _require_blueprint_revision(conn, summary, session, request_id)
         card["approvalPolicy"] = approval_policy(conn)
         if "expectedApprovalPolicy" in request and request["expectedApprovalPolicy"] != card["approvalPolicy"]:
-            raise _denied("approval_mode_mismatch")
+            raise _denied("approval_mode_mismatch", requested=request["expectedApprovalPolicy"],
+                          current=card["approvalPolicy"])
         if "zcode" in request["plan"]:
             if card["approvalPolicy"] == "strict" or not pool and "zcode" not in clean_ep:
                 raise _denied("bad_task_draft")
@@ -542,18 +552,18 @@ def propose(service, deployment, request, session):
                 if (card["approvalPolicy"] == "strict" or target not in workers or target not in ROLE_MODEL_CATALOG_ROLES
                         or (target == "zcode" and target not in efforts)
                         or target not in getattr(service, "_headless_runner_roles", ())):
-                    raise _denied("bad_model_override")
+                    raise _denied("bad_model_override", role=target, field="modelOverrides")
                 try:
                     validate_model_override(model, allowed_models=registered_models(service, target))
                 except ValueError:
-                    raise _denied("bad_model_override") from None
+                    raise _denied("bad_model_override", role=target, field="modelOverrides") from None
                 if target in efforts:
                     variant = antigravity_variant_effort(model) if target == "antigravity" else None
                     allowed = (variant,) if variant else registered_model_efforts(service, target).get(model, ())
                     try:
                         validate_effort_override(efforts[target], supported_efforts=allowed)
                     except ValueError:
-                        raise _denied("bad_effort_override") from None
+                        raise _denied("bad_effort_override", role=target, field="effortOverrides") from None
                 if target == "zcode":
                     selection_digest = registered_zcode_selection_digest(service)
                     if not isinstance(selection_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", selection_digest):
@@ -575,7 +585,12 @@ def propose(service, deployment, request, session):
 
 def draft_status(service, request, session):
     include_project = request.get("include_project", False)
-    expected = {"op", "request_id", "include_project"} if include_project is True else {"op", "request_id"}
+    include_retry = request.get("include_retry", False)
+    expected = {"op", "request_id"}
+    if include_project is True:
+        expected.add("include_project")
+    if include_retry is True and include_project is True:
+        expected.add("include_retry")
     if (set(request) != expected or not isinstance(request["request_id"], str)
             or not DRAFT_ID.fullmatch(request["request_id"])):
         raise _denied("bad_task_draft")
@@ -609,7 +624,9 @@ def draft_status(service, request, session):
                 raise _denied("task_preauthorization_required")
             workers = execution_roles(card["draft"]["plan"], lead_role=card["draft"].get("leadRole", "codex"),
                                       include_codex=card.get("codexWorker") is True)
-            task = conn.execute("SELECT status FROM tasks WHERE task_id=?", (row[2],)).fetchone()
+            task = conn.execute("SELECT status FROM tasks WHERE task_id=? AND source='real'", (row[2],)).fetchone()
+            if include_retry:
+                result["retry"] = _retry_pool_draft(conn, row[2], task[0] if task else "", card["draft"])
             if task and task[0] == "accepted":
                 result["taskAccepted"] = True
             elif task and task[0] == "cancelled":
@@ -632,6 +649,41 @@ def draft_status(service, request, session):
             if returned:
                 result["returnedRoles"] = returned
         return result
+
+
+def _retry_pool_draft(conn, task_id, status, approved):
+    """Derive a new spec from the protected approved card and released red runs."""
+    from . import dispatch_pool
+    from .readable_diff import redact_secrets_only
+
+    if status not in ("accepted", "pool_closed") or "cards" not in approved:
+        return None
+    pool = dispatch_pool.projection(conn, task_id, approved)
+    if not pool["terminal"]:
+        return None
+    red = {card["cardId"]: card["reasonCode"] for card in pool["cards"]
+           if card["state"] in ("failed_exhausted", "rescue_failed", "blocked_non_retryable")}
+    cards = []
+    for card in approved["cards"]:
+        if card["cardId"] not in red:
+            continue
+        reason, _ = dispatch_pool._reason(red[card["cardId"]])
+        suffix = "\n上轮失败：" + (reason or "执行待核")
+        if any(value != redact_secrets_only(value) for value in [card["cardId"], *card["paths"]]):
+            raise _denied("retry_spec_unavailable")
+        cards.append({**card, "title": redact_secrets_only(card["title"]),
+                      "summary": redact_secrets_only(card["summary"])[:1200 - len(suffix)] + suffix})
+    if not cards:
+        return {"code": "retry_no_failed_cards"}
+    spec = {
+        "title": ("返工 · " + redact_secrets_only(approved["title"]))[:160],
+        "goal": redact_secrets_only(approved.get("goal") or approved["scope"]),
+        "scope": redact_secrets_only(approved["scope"]),
+        "cards": cards,
+        "rescueByLead": approved["rescueByLead"],
+        "allowPartialAcceptance": approved["allowPartialAcceptance"],
+    }
+    return {"leadRole": approved.get("leadRole", "codex"), "spec": spec}
 
 
 def pending(conn, session):

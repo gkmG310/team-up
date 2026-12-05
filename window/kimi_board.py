@@ -178,6 +178,8 @@ DRAFT_ERRORS = {
     "worktree_base_mismatch": 409,
     "blueprint_revision_conflict": 409,
     "controller_binding_required": 409,
+    "pool_cli_policy_required": 409,
+    "pool_cli_role_unavailable": 409,
     "stale": 409,
     "bad_model_override": 400,
     "bad_effort_override": 400,
@@ -282,6 +284,26 @@ def _launch_host_credential_dialog(role: str, shared_config_dir: Path | None) ->
 # Parse only known device-flow labels. Never keep the CLI's raw output: it may
 # contain credentials, usernames or full URLs. Continue draining both pipes even
 # after a long line, so a noisy child cannot block on a full pipe.
+def _dispatch_details(result):
+    roles = set(EXTENDED_SHARED_ROLE_NAMES)
+    choices = roles | set(APPROVAL_POLICIES)
+    details = {}
+    for key, allowed in (("role", roles), ("field", {"modelOverrides", "effortOverrides"}),
+                         ("requested", choices), ("current", choices)):
+        value = result.get(key)
+        if key in result and (value is None or isinstance(value, str) and value in allowed):
+            details[key] = value
+    missing = result.get("missingRoles")
+    if isinstance(missing, list) and len(missing) <= len(roles) and all(
+            isinstance(role, str) and role in roles for role in missing):
+        details["missingRoles"] = missing
+    cards = result.get("cards")
+    if isinstance(cards, list) and 1 <= len(cards) <= 16 and all(
+            isinstance(card, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,47}", card) for card in cards):
+        details["cards"] = cards
+    return details
+
+
 class _DispatchRejection(ValueError):
     def __init__(self, code, **details):
         super().__init__(code)
@@ -2267,7 +2289,7 @@ def make_handler(
             if result.get("ok") is not True:
                 code = result.get("code")
                 if isinstance(code, str) and code in DRAFT_ERRORS:
-                    self._draft_error(DRAFT_ERRORS[code], code)
+                    self._draft_json(DRAFT_ERRORS[code], {"ok": False, "code": code, **_dispatch_details(result)})
                 else:
                     self._draft_error(503, "draft_unavailable")
                 return
@@ -2590,6 +2612,9 @@ def make_handler(
                 if "wait" in params:
                     self._cli_task_wait_get(params)
                     return
+                if "retry_failed" in params:
+                    self._cli_retry_failed_get(params)
+                    return
                 if not set(params) <= {"list", "archived", "project_id", "task"}:
                     raise ValueError("bad_task_query")
                 _reconcile_pending_draft_links()
@@ -2624,6 +2649,40 @@ def make_handler(
                 return
             task.update(self._cli_history_fields(task, task["taskRef"]))
             self._draft_json(200, {"ok": True, "task": task, "messages": notes})
+
+        def _cli_retry_failed_get(self, params):
+            ref = params.get("task")
+            if (set(params) != {"task", "retry_failed"} or params["retry_failed"] != "1"
+                    or not re.fullmatch(r"TASK-[0-9A-F]{8}", str(ref or ""))):
+                self._draft_error(400, "bad_task_query")
+                return
+            with db_lock, closing(self._open_db()) as conn:
+                row = conn.execute(
+                    "SELECT request_id,project_id FROM workbench_task_state WHERE task_id=? "
+                    "AND deleted=0 AND start_state='committed'", (ref,),
+                ).fetchone()
+            if not row or not DRAFT_ID.fullmatch(row[0]):
+                self._draft_error(404, "retry_task_not_found")
+                return
+            try:
+                result = draft_call("task_draft_status", request_id=row[0], include_project=True, include_retry=True)
+            except (OSError, RuntimeError, ValueError):
+                self._draft_error(503, "retry_spec_unavailable")
+                return
+            if (not isinstance(result, dict) or not result.get("ok") or result.get("state") != "committed"
+                    or result.get("requestId") != row[0] or result.get("projectId") != row[1]
+                    or _canonical_task_ref(result.get("taskId", "")) != ref):
+                self._draft_error(409, "retry_spec_unavailable")
+                return
+            retry = result.get("retry")
+            if not isinstance(retry, dict) or retry.get("code") == "retry_no_failed_cards":
+                self._draft_error(409, "retry_no_failed_cards" if retry else "retry_requires_terminal_pool")
+                return
+            if set(retry) != {"leadRole", "spec"} or retry["leadRole"] not in lead_router.CONTROLLERS:
+                self._draft_error(503, "retry_spec_unavailable")
+                return
+            self._draft_json(200, {"ok": True, "taskRef": ref, "projectId": row[1],
+                                   "leadRole": retry["leadRole"], "spec": retry["spec"]})
 
         def _cli_export_get(self, query):
             from trisession.dispatch_spec import CARD_ID
@@ -2673,20 +2732,69 @@ def make_handler(
                 raise ValueError("project_workspace_mismatch")
             return context
 
-        def _build_cli_draft(self, data, project_id, request_id):
+        def _cli_preview_readiness(self, wire, context, warnings, live_role, policy):
+            try:
+                snapshot = self._get_quota_pools_snapshot(cache_only=True)
+            except _LOCAL_PROBE_ERRORS:
+                snapshot = {}
+            pools = snapshot.get("pools")
+            if isinstance(pools, list):
+                pools = {p.get("id"): p for p in pools if isinstance(p, dict) and isinstance(p.get("id"), str)}
+            pools = pools if isinstance(pools, dict) else {}
+            bindings = snapshot.get("bindings")
+            bindings = bindings if isinstance(bindings, dict) else {}
+            roles = []
+            for role, mode in wire["executionModes"].items():
+                model = wire["modelOverrides"].get(role)
+                pool_id = bindings.get(role)
+                bucket = pools.get(pool_id) if isinstance(pool_id, str) else None
+                bucket = bucket if isinstance(bucket, dict) else {}
+                ranked = []
+                if bucket.get("status") == "ok" and not bucket.get("stale"):
+                    for window in bucket.get("subPools") or []:
+                        if not isinstance(window, dict):
+                            continue
+                        name = str(window.get("name") or window.get("label") or "").lower()
+                        raw = (model or "").lower()
+                        score = 2 if raw and name == raw else 0
+                        if raw and not score:
+                            family = ("gemini" if "gemini" in raw else
+                                      r"claude|gpt|3p|opus|sonnet" if re.search(r"claude|gpt|opus|sonnet|haiku", raw) else "")
+                            score = int(bool(family and re.search(family, name)))
+                        ratio, pct = window.get("remainingRatio"), window.get("pct")
+                        if type(ratio) in (int, float) and 0 <= ratio <= 1:
+                            ranked.append((score, ratio * 100))
+                        elif type(pct) in (int, float) and 0 <= pct <= 100:
+                            ranked.append((score, pct))
+                rank = max((score for score, _ in ranked), default=0)
+                remaining = min((pct for score, pct in ranked if score == rank), default=None)
+                if remaining is not None and remaining <= 10:
+                    warnings.append({"code": "quota_low", "role": role, "remainingPercent": round(remaining, 2)})
+                roles.append({"role": role, "mode": mode, "modelId": model,
+                              "remainingPercent": round(remaining, 2) if remaining is not None else None,
+                              "cliReady": role in (context.get("cliReadyRoles") or []) if "cliReadyRoles" in context else None})
+            return {"approvalPolicy": policy, "controlRole": live_role, "roles": roles, "warnings": warnings}
+
+        def _build_cli_draft(self, data, project_id, request_id, *, dry=False):
             lead = data.get("leadRole", "codex")
             if not isinstance(lead, str) or lead not in lead_router.CONTROLLERS:
                 raise ValueError("bad_lead_role")
             snap, online, _ = self._snapshot()
             requested = data.get("approvalMode")
             live_policy = snap.get("approvalPolicy") if online and isinstance(snap, dict) else None
-            if "approvalMode" in data and (not isinstance(requested, str)
-                    or requested not in APPROVAL_POLICIES or live_policy != requested):
-                raise _DispatchRejection(
-                    "approval_mode_mismatch",
-                    requested=requested if isinstance(requested, str) and requested in APPROVAL_POLICIES else None,
-                    current=live_policy if isinstance(live_policy, str) and live_policy in APPROVAL_POLICIES else None,
-                )
+            live_role = (snap.get("pilot") or {}).get("controlRole") if online and isinstance(snap, dict) else None
+            warnings = []
+
+            def readiness_issue(code, **details):
+                if not dry:
+                    raise _DispatchRejection(code, **details)
+                warnings.append({"code": code, **details})
+
+            if "approvalMode" in data:
+                if not isinstance(requested, str) or requested not in APPROVAL_POLICIES:
+                    raise _DispatchRejection("approval_mode_mismatch", current=live_policy)
+                if live_policy != requested:
+                    readiness_issue("approval_mode_mismatch", requested=requested, current=live_policy)
             spec = data.get("spec")
             pool = {}
             if "spec" in data:
@@ -2704,28 +2812,28 @@ def make_handler(
                 scope = project_store._non_empty_text(spec["scope"], "scope", MAX_DISPATCH_TEXT, allow_newlines=True)
             else:
                 prompt = project_store._non_empty_text(data.get("prompt"), "prompt", MAX_DISPATCH_TEXT, allow_newlines=True)
-            context = self._blueprint_context(project_id, include_pool=bool(pool))
+            context = self._blueprint_context(project_id, include_pool=bool(pool) or dry)
             bp = lead_router.build_blueprint(prompt, lead_role=lead, base_commit=context["baseCommit"], project_id=project_id,
                                               blueprint_id="bp-" + request_id[6:],
                                               allow_zcode=context.get("zcodeCliEnrolled") is True)
             if project_id != project_store.DEFAULT_PROJECT_ID:
                 bp["projectWorkspace"] = context["projectWorkspace"]
             bp["scope"] = prompt
+            live_policy = context.get("approvalPolicy") or live_policy
+            live_role = context.get("controlRole") or live_role
             if pool:
-                if (requested or context.get("approvalPolicy") or live_policy) == "strict":
-                    raise ValueError("pool_cli_policy_required")
-                live_role = context.get("controlRole") or ((snap.get("pilot") or {}).get("controlRole")
-                                                          if online and isinstance(snap, dict) else None)
+                if (requested or live_policy) == "strict":
+                    readiness_issue("pool_cli_policy_required")
                 if live_role in lead_router.CONTROLLERS and live_role != lead:
-                    raise _DispatchRejection("controller_binding_required", requested=lead, current=live_role)
+                    readiness_issue("controller_binding_required", requested=lead, current=live_role)
                 roles = {role for card in pool["cards"] for role in card["eligibleRoles"]}
                 if pool["rescueByLead"]:
                     roles.add(lead)
                 if "zcode" in roles and context.get("zcodeCliEnrolled") is not True:
-                    raise ValueError("zcode_not_enrolled")
+                    readiness_issue("zcode_not_enrolled", role="zcode")
                 missing = sorted(roles - set(context.get("cliReadyRoles") or ()))
                 if missing:
-                    raise _DispatchRejection("pool_cli_role_unavailable", missingRoles=missing)
+                    readiness_issue("pool_cli_role_unavailable", missingRoles=missing)
                 roles_in_plan = roles | {lead}
                 plan = {role: "按获批小卡执行" if role != lead else "汇总批次交回并按获批范围兜底"
                         for role in sorted(roles_in_plan)}
@@ -2752,8 +2860,11 @@ def make_handler(
                         exclusive[role] = paths
                 if lead not in plan or (len(plan) == 1 and lead != "codex"):
                     raise ValueError("invalid_cli_participants")
-                if "zcode" in plan and (context.get("zcodeCliEnrolled") is not True or "zcode" not in exclusive):
-                    raise ValueError("zcode_not_enrolled")
+                if "zcode" in plan:
+                    if "zcode" not in exclusive:
+                        raise ValueError("zcode_not_enrolled")
+                    if context.get("zcodeCliEnrolled") is not True:
+                        readiness_issue("zcode_not_enrolled", role="zcode")
                 all_paths = [path.casefold() for paths in exclusive.values() for path in paths]
                 for index, path in enumerate(all_paths):
                     if any(path == other or path.startswith(other + "/") or other.startswith(path + "/")
@@ -2781,15 +2892,26 @@ def make_handler(
                     if effort is not None:
                         efforts[role] = effort
             for role, model in overrides.items():
-                if (modes.get(role) != "cli" or not isinstance(model, str)
-                        or model not in (context.get("modelOverrideCatalog") or {}).get(role, ())
-                        or role == "zcode" and role not in efforts):
+                models = registered_models.get(role, ())
+                catalog_unavailable = dry and not models
+                try:
+                    if modes.get(role) != "cli" or role == "zcode" and role not in efforts:
+                        raise ValueError("bad_model_override")
+                    model_probe.validate_model_override(model, allowed_models=None if catalog_unavailable else models)
+                except ValueError:
                     raise _DispatchRejection("bad_model_override", role=role if role in EXTENDED_SHARED_ROLE_NAMES else None,
-                                             field="modelOverrides")
+                                             field="modelOverrides") from None
+                if catalog_unavailable:
+                    readiness_issue("model_catalog_unverified", role=role, field="modelOverrides")
                 variant = model_probe.antigravity_variant_effort(model) if role == "antigravity" else None
                 allowed = (variant,) if variant else registered_efforts.get(role, {}).get(model, ())
-                if role in efforts and efforts[role] not in allowed:
-                    raise _DispatchRejection("bad_effort_override", role=role, field="effortOverrides")
+                if catalog_unavailable and not variant:
+                    allowed = model_probe.REASONING_EFFORTS
+                if role in efforts:
+                    try:
+                        model_probe.validate_effort_override(efforts[role], supported_efforts=allowed)
+                    except ValueError:
+                        raise _DispatchRejection("bad_effort_override", role=role, field="effortOverrides") from None
             bp.update(executionModes=modes, modelOverrides=overrides, effortOverrides=efforts)
             bp["blueprintDigest"] = lead_router.compute_blueprint_digest(bp)
             wire = {key: bp[key] for key in ("title", "scope", "plan", "exclusivePaths", "baseCommit",
@@ -2800,7 +2922,8 @@ def make_handler(
                         workflow={key: bp[key] for key in ("complexityTier", "strategyId", "gates", "maxReviewRounds")})
             if "approvalMode" in data:
                 wire["expectedApprovalPolicy"] = requested
-            return wire, prompt
+            readiness = self._cli_preview_readiness(wire, context, warnings, live_role, live_policy) if dry else None
+            return wire, prompt, readiness
 
         def _cli_dispatch_post(self):
             data = self._read_json_post(max_bytes=128 * 1024)
@@ -2837,10 +2960,10 @@ def make_handler(
                             return
                         wire = frozen["draft"]
                     else:
-                        wire, original = self._build_cli_draft(data, project_id, request_id)
+                        wire, original, readiness = self._build_cli_draft(data, project_id, request_id, dry=dry)
                         if dry:
                             self._draft_json(200, {"ok": True, "state": "preview", "blueprint": wire,
-                                                   "blueprintDigest": wire["blueprintDigest"]})
+                                                   "blueprintDigest": wire["blueprintDigest"], "readiness": readiness})
                             return
                         with db_lock, closing(self._open_db()) as conn:
                             conn.execute("BEGIN IMMEDIATE")
@@ -2872,7 +2995,8 @@ def make_handler(
                     result = draft_call("propose_task", **wire)
                     self._cli_dispatch_reply(result, request_id)
             except _DispatchRejection as exc:
-                self._draft_json(DRAFT_ERRORS.get(str(exc), 400), {"ok": False, "code": str(exc), **exc.details})
+                self._draft_json(DRAFT_ERRORS.get(str(exc), 400),
+                                 {"ok": False, "code": str(exc), **_dispatch_details(exc.details)})
             except ValueError as exc:
                 code = str(exc)
                 if code in ("goal_too_long", "scope_too_long", "prompt_too_long"):
@@ -4375,19 +4499,20 @@ def make_handler(
                 base["roles"] = merged_roles
             return base
 
-        def _get_quota_pools_snapshot(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        def _get_quota_pools_snapshot(self, *, force_refresh: bool = False, cache_only: bool = False) -> dict[str, Any]:
             zprof = self._zcode_profile_dir()
             if callable(quota_pools_provider):
                 data = _call_with_supported_kwargs(
                     quota_pools_provider,
                     force_refresh=force_refresh,
+                    cache_only=cache_only,
                     cc_switch_dir=cc_switch_dir,
                     zcode_profile_dir=zprof,
                 )
                 if isinstance(data, Mapping):
                     return dict(data)
             return quota_pool.read_quota_pools(
-                cc_switch_dir=cc_switch_dir, zcode_profile_dir=zprof, force_refresh=force_refresh,
+                cc_switch_dir=cc_switch_dir, zcode_profile_dir=zprof, force_refresh=force_refresh, cache_only=cache_only,
             )
 
         def _execution_modes_for_draft(self, conn, draft):

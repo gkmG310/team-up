@@ -223,6 +223,11 @@ def _assert_no_secrets(testcase: unittest.TestCase, obj: object, secret_values: 
 
 
 class QuotaPoolTest(unittest.TestCase):
+    def test_cache_only_skips_connector_and_inflight_wait(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def network(*_args, **_kwargs):
+                self.fail("dry-run quota lookup must not start a connector")
+            self.assertEqual(quota_pool.read_quota_pools(folder, http_fetcher=network, cache_only=True), {})
     def setUp(self) -> None:
         quota_pool.clear_quota_pool_cache()
 

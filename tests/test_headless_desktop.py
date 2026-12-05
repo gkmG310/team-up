@@ -312,7 +312,8 @@ class HeadlessDesktopTests(unittest.TestCase):
         future.set_result(receipt)
         run = desktop._WorkerRun("e" * 64, future, threading.Event())
         unavailable = {"ok": False, "code": "headless_storage_unavailable"}
-        call = Mock(side_effect=[unavailable, {}, unavailable, unavailable, {"ok": True, "state": "blocked"}])
+        call = Mock(side_effect=[unavailable, {}, {"ok": False, "code": "pipe_handler_error"},
+                                 unavailable, {"ok": True, "state": "blocked"}])
         with (
             patch.object(desktop.time, "monotonic") as clock,
             patch.object(desktop, "_completed_worker_result", wraps=desktop._completed_worker_result) as completed,
@@ -335,10 +336,13 @@ class HeadlessDesktopTests(unittest.TestCase):
 
         future = Future()
         run = desktop._WorkerRun("f" * 64, future, threading.Event())
-        call = Mock(side_effect=[{"ok": True, "active": False}, {"ok": False, "code": "headless_run_stale"}])
+        call = Mock(side_effect=[{"ok": False, "code": "pipe_handler_error"}, {"ok": True, "active": False},
+                                 {"ok": False, "code": "headless_run_stale"}])
+        self.assertFalse(run.poll(call, "antigravity"))
+        self.assertFalse(run.stop.is_set())
         self.assertFalse(run.poll(call, "antigravity"))
         self.assertTrue(run.stop.is_set())
-        call.assert_called_once_with("antigravity", "headless_status", runId=run.run_id)
+        call.assert_called_with("antigravity", "headless_status", runId=run.run_id)
         receipt = {"outcome": "cancelled"}
         future.set_result(receipt)
         self.assertTrue(run.poll(call, "antigravity"))
@@ -352,13 +356,26 @@ class HeadlessDesktopTests(unittest.TestCase):
         for child in (HeadlessProcessResult("exited", 1, b"", multiline),
                       HeadlessProcessResult("exited", 1, log, b""),
                       HeadlessProcessResult("exited", 1, error, b""),
-                      HeadlessProcessResult("exited", 0, error, b"")):
+                      HeadlessProcessResult("exited", 0, error, b""),
+                      HeadlessProcessResult("exited", 1, b'{"status":"FAILURE","message":"User denied permission"}', b""),
+                      HeadlessProcessResult("exited", 1, b'{"message":"User denied permission"}', b"")):
             self.assertEqual(desktop._worker_outcome("antigravity", child),
                              ("cli_failed", "tool_permission_denied", None))
-            self.assertNotEqual(desktop._worker_outcome("dsh", child)[1], "tool_permission_denied")
+            for role in desktop.SUPPORTED_CLI_ROLES:
+                self.assertEqual(desktop._worker_outcome(role, child)[1], "tool_permission_denied")
         child = HeadlessProcessResult("exited", 0, reply, b"")
         self.assertEqual(desktop._worker_outcome("antigravity", child), ("completed", "completed", "fixture"))
-        self.assertFalse(desktop._antigravity_tool_permission_denied(child))
+        self.assertIsNone(desktop._worker_diagnostic(child))
+        sandbox = HeadlessProcessResult("exited", 1, b'{"type":"error","error":{"data":{"message":"Windows sandbox failed"}}}', b"")
+        self.assertEqual(desktop._worker_outcome("opencode", sandbox), ("cli_failed", "sandbox_failed", None))
+        tool = {"type": "tool_use", "part": {"state": {"status": "error", "error": "User denied permission"}}}
+        child = HeadlessProcessResult("exited", 1, json.dumps(tool).encode(), b"")
+        self.assertEqual(desktop._worker_diagnostic(child), "tool_permission_denied")
+        tool["part"]["state"]["status"] = "completed"
+        child = HeadlessProcessResult("exited", 0, json.dumps(tool).encode(), b"")
+        self.assertIsNone(desktop._worker_diagnostic(child))
+        stalled = HeadlessProcessResult("stalled", 1, b"", b"")
+        self.assertEqual(desktop._worker_outcome("codex", stalled), ("stalled", "stalled", None))
 
     def test_antigravity_cli_permission_observation_does_not_override_scoped_changes(self):
         with tempfile.TemporaryDirectory() as folder:

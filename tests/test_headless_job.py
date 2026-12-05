@@ -20,6 +20,16 @@ class HeadlessJobTests(unittest.TestCase):
             self.assertEqual((result.status, result.exit_code, result.stdout.strip(), result.stderr.strip()),
                              ("exited", 3, b"out", b"err"))
 
+    def test_inactivity_watch_observes_worktree_without_stdout(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            command = [sys.executable, "-I", "-B", "-c", "import time; time.sleep(6)"]
+            self.assertEqual(run_headless_process(command, root, timeout=5, stall_timeout=0.7).status, "stalled")
+            writer = ("import time; from pathlib import Path; p=Path('activity.txt'); "
+                      "[(p.write_text(str(i)),time.sleep(0.25)) for i in range(6)]")
+            outcome = run_headless_process([*command[:-1], writer], root, timeout=6, stall_timeout=1.1)
+            self.assertEqual((outcome.status, outcome.stdout, (root / "activity.txt").read_text()), ("exited", b"", "5"))
+
     def test_timeout_and_parent_exit_leave_no_running_descendant(self):
         with tempfile.TemporaryDirectory() as path:
             for terminal, tail in (("timeout", "time.sleep(12)"), ("exited", "pass")):

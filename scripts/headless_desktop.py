@@ -650,86 +650,84 @@ def session_id(role, output):
     return sid.strip() if isinstance(sid, str) and sid.strip() else None
 
 
-_AGY_PERMISSION_DENIED = re.compile(
+_TOOL_DENIED = re.compile(
     r"\bpermission\s+check\s+failed\b.{0,8192}?\buser\s+denied\s+permission\b"
-    r"|\b(?:tool_permission_denied|user_denied_permission)\b",
+    r"|\b(?:user\s+denied\s+permission|tool_permission_denied|user_denied_permission|approval request failed)\b",
     re.I | re.S,
 )
-
-
-def _antigravity_tool_permission_denied(result):
-    if _AGY_PERMISSION_DENIED.search(result.stderr.decode("utf-8-sig", errors="replace")):
-        return True
-    output = result.stdout.decode("utf-8-sig", errors="replace")
-    try:
-        envelope = json.loads(output)
-    except (ValueError, RecursionError):
-        # Failed CLI invocations can report an error as plain text.
-        return bool(result.exit_code and not output.lstrip().startswith(("{", "["))
-                    and _AGY_PERMISSION_DENIED.search(output))
-    if not isinstance(envelope, dict):
-        return False
-
-    def matches(value, depth=3):
-        if isinstance(value, str):
-            return _AGY_PERMISSION_DENIED.search(value) is not None
-        if depth and isinstance(value, list):
-            return any(matches(item, depth - 1) for item in value)
-        if depth and isinstance(value, dict):
-            return any(matches(value.get(key), depth - 1) for key in ("code", "message", "reason", "detail", "details"))
-        return False
-
-    fields = ("error", "errors", "errorMessage", "diagnostic", "diagnostics")
-    if envelope.get("status") != "SUCCESS":
-        fields += ("code", "message")
-    return any(matches(envelope.get(field)) for field in fields)
-
-
-_CODEX_SANDBOX_DENIED = re.compile(
-    r"\b(?:setup refresh had errors|windows sandbox failed|approval request failed|helper_unknown_error)\b",
+_SANDBOX_FAILED = re.compile(
+    r"\b(?:setup refresh had errors|windows sandbox failed|sandbox_failed|helper_unknown_error)\b",
     re.I,
 )
+STALL_TIMEOUT_SECONDS = 480
 
 
-def _codex_tool_permission_denied(result):
-    if _CODEX_SANDBOX_DENIED.search(result.stderr.decode("utf-8-sig", errors="replace")):
-        return True
-    events = _parse_jsonl_events(result.stdout.decode("utf-8-sig", errors="replace"))
-    for event in events:
-        if event.get("type") == "error":
-            message = event.get("message")
-        elif event.get("type") == "turn.failed":
-            message = (event.get("error") or {}).get("message") if isinstance(event.get("error"), dict) else None
-        elif event.get("type") == "item.completed" and isinstance(item := event.get("item"), dict):
-            message = item.get("aggregated_output") if item.get("type") == "command_execution" and item.get("exit_code") else None
-        else:
-            message = None
-        if isinstance(message, str) and _CODEX_SANDBOX_DENIED.search(message):
-            return True
-    return False
+def _worker_diagnostic(result):
+    """Read host errors across adapters without inspecting successful assistant output."""
+    def messages(value, depth=3):
+        if isinstance(value, str):
+            yield value
+        elif depth and isinstance(value, list):
+            for item in value:
+                yield from messages(item, depth - 1)
+        elif depth and isinstance(value, dict):
+            for key in ("code", "message", "reason", "detail", "details", "error", "data"):
+                yield from messages(value.get(key), depth - 1)
 
+    def diagnostic_messages():
+        yield result.stderr.decode("utf-8-sig", errors="replace")
+        output = result.stdout.decode("utf-8-sig", errors="replace")
+        events = _parse_jsonl_events(output)
+        if not events:
+            try:
+                events = [json.loads(output)]
+            except (ValueError, RecursionError):
+                if result.exit_code and not output.lstrip().startswith(("{", "[")):
+                    yield output
+                return
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            for key in ("error", "errors", "errorMessage", "diagnostic", "diagnostics"):
+                yield from messages(event.get(key))
+            if event.get("type") in ("error", "turn.failed", "run.failed", "tool.error", "tool_error"):
+                yield from messages(event)
+            elif event.get("type") == "item.completed":
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "command_execution" and item.get("exit_code"):
+                    yield from messages(item.get("aggregated_output"))
+            elif event.get("type") == "tool_use":
+                part = event.get("part")
+                state = part.get("state") if isinstance(part, dict) else None
+                if isinstance(state, dict) and state.get("status") == "error":
+                    yield from messages(state.get("error"))
+            elif (str(event.get("status", "")).lower() in ("error", "failed", "failure", "denied", "rejected")
+                  or result.exit_code and not event.get("type")
+                  and str(event.get("status", "")).lower() not in ("ok", "success", "completed")):
+                yield from messages(event)
 
-_PERMISSION_CHECKS = {"antigravity": _antigravity_tool_permission_denied, "codex": _codex_tool_permission_denied}
+    denied = False
+    for message in diagnostic_messages():
+        if _SANDBOX_FAILED.search(message):
+            return "sandbox_failed"
+        denied = denied or _TOOL_DENIED.search(message) is not None
+    return "tool_permission_denied" if denied else None
 
 
 def _worker_outcome(role, result):
     if result.status != "exited":
-        reason = {"timeout": "timed_out", "cancelled": "cancelled", "output_limit": "output_limit"}[result.status]
+        reason = {"timeout": "timed_out", "stalled": "stalled", "cancelled": "cancelled",
+                  "output_limit": "output_limit"}[result.status]
         return reason, reason, None
-    denied = _PERMISSION_CHECKS.get(role)
     if result.exit_code:
-        if denied and denied(result):
-            return "cli_failed", "tool_permission_denied", None
-        return "cli_failed", "cli_exit", None
+        return "cli_failed", _worker_diagnostic(result) or "cli_exit", None
     try:
         sid = session_id(role, result.stdout.decode("utf-8-sig"))
     except (UnicodeError, ValueError):
         sid = None
     if isinstance(sid, str) and 0 < len(sid) <= 256:
         return "completed", "completed", sid
-    if denied and denied(result):
-        return "cli_failed", "tool_permission_denied", None
-    return "cli_failed", "output_parse", None
+    return "cli_failed", _worker_diagnostic(result) or "output_parse", None
 
 
 def _actual_model(role, stdout, native_id):
@@ -1018,6 +1016,7 @@ def probe_configured_clis(
 
 def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = False, session_cache=None,
             enrollment_pin=None, repin_generation=0):
+    started_at = time.monotonic()
     stdout, stderr, code, native_id = b"", b"", 0, None
     reason, win_error = "worktree_identity", None
     verify_extra: dict[str, object] = {}
@@ -1143,7 +1142,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             env = _child_env(role, zcode_profile=zcode_profile, zcode_config=zcode_config, zcode_executable=cli,
                              kimi_effort=effective_run.get("requestedEffort"))
             return run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), remaining),
-                                        cancelled=stop.is_set, env=env)
+                                        cancelled=stop.is_set, env=env, stall_timeout=STALL_TIMEOUT_SECONDS)
 
         for turn_idx in range(1, max_turns + 1):
             if stop.is_set():
@@ -1322,14 +1321,18 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         else:
             session_cache.pop(role, None)
     receipt = {"outcome": outcome, "reasonCode": reason, "exitCode": code,
+               "runtimeMs": min(3600000, max(0, int((time.monotonic() - started_at) * 1000))),
                "outputSha256": hashlib.sha256(len(stdout).to_bytes(8, "big") + stdout + stderr).hexdigest(),
                "sessionSha256": hashlib.sha256(native_id.encode()).hexdigest() if outcome == "completed" else "",
                **verify_extra, **receipt_identity,
                **({"win32Error": win_error} if type(win_error) is int and 0 < win_error < 2**32 else {})}
+    if outcome == "completed" or reason in ("verify_hook_failed", "verify_hook_timeout"):
+        observed = _worker_diagnostic(result)
+        if observed:
+            # A successful turn can include a refused tool. Resolve it against the sealed diff.
+            field = "sandboxFailureObserved" if observed == "sandbox_failed" else "toolPermissionDeniedObserved"
+            receipt[field] = True
     if outcome == "completed":
-        if role in _PERMISSION_CHECKS and _PERMISSION_CHECKS[role](result):
-            # Let the coordinator classify this only after checking the sealed Git diff.
-            receipt["toolPermissionDeniedObserved"] = True
         actual = _actual_model(role, stdout, native_id)
         if actual:
             receipt["actualModel"] = actual
@@ -1393,7 +1396,7 @@ class _WorkerRun:
         """Return true once the finish request has a definitive response."""
         if not self.future.done():
             response = call(role, "headless_status", runId=self.run_id)
-            if response and not response.get("active"):
+            if response.get("ok") is True and response.get("active") is False:
                 self.stop.set()
             return False
         if time.monotonic() < self.finish_retry_at:
@@ -1401,7 +1404,7 @@ class _WorkerRun:
         if self.finish_result is None:
             self.finish_result = _completed_worker_result(self.future)
         response = call(role, "headless_finish", runId=self.run_id, result=self.finish_result)
-        if not response or (response.get("ok") is False and response.get("code") == "headless_storage_unavailable"):
+        if not response or response.get("code") in ("headless_storage_unavailable", "pipe_handler_error"):
             # Retain the exact stop evidence and keep this role occupied while the ledger recovers.
             self.finish_retry_at = time.monotonic() + self.finish_retry_delay
             self.finish_retry_delay = min(2 * self.finish_retry_delay, IDLE_WAIT_SECONDS)
@@ -1458,7 +1461,8 @@ def main():
         try:
             return call_admin_pipe(
                 descriptor["coordinator_pipe"], {"op": op, "role": role, "runnerProof": config["credential"], **values},
-                timeout_sec=min(15.0, descriptor["pipe_io_timeout_sec"]),
+                # Six requests plus the one-second loop sleep fit within the heartbeat window.
+                timeout_sec=min(2.0, descriptor["pipe_io_timeout_sec"]),
                 expected_server_sid=descriptor["service_sid"], expected_server_mode=descriptor["service_sid_mode"],
                 require_server_identity=True,
             )
@@ -1474,21 +1478,14 @@ def main():
     enrollment_pins = config["cli"].copy()
     repin_generations = {}
 
-    def refresh_pins():
-        changed = False
-        for role in ("dsh", "zcode"):
-            if role not in configured_roles or role in running:
-                continue
+    def read_runtime_pins(roles):
+        updates = {}
+        for role in roles:
             try:
-                pin, generation = desktop_pin(public, role, descriptor=descriptor, credential=config["credential"])
-            except (OSError, ValueError, RuntimeError, KeyError):
+                updates[role] = desktop_pin(public, role, descriptor=descriptor, credential=config["credential"])
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
                 continue
-            if generation != repin_generations.get(role, 0) or config["cli"][role] != pin:
-                config["cli"][role] = pin
-                repin_generations[role] = generation
-                session_cache.pop(role, None)
-                changed = True
-        return changed
+        return updates
 
     def probe(pins, generations):
         observed = {}
@@ -1500,22 +1497,33 @@ def main():
         except (KeyError, OSError, TypeError, ValueError):
             return observed, ({}, {}, None)
 
-    refresh_pins()
     if "zcode" in configured_roles:
         _recover_zcode_attempts(public.parent / "zcode-profile")
     last_health_probe = -float("inf")
-    next_pin_check = time.monotonic() + 5
-    refresh = None
+    next_pin_check = 0
+    refresh = pin_refresh = None
+    catalog_at = {}
     probe_pins = config["cli"].copy()
     probe_generations = repin_generations.copy()
     with (ThreadPoolExecutor(max_workers=len(configured_roles)) as workers,
-          ThreadPoolExecutor(max_workers=1) as probes):
+          ThreadPoolExecutor(max_workers=2) as probes):
         try:
             while caller.session_id == active_console_session_id():
                 now = time.monotonic()
                 pins_changed = False
-                if now >= next_pin_check:
-                    pins_changed = refresh_pins()
+                if pin_refresh is not None and pin_refresh.done():
+                    for role, (pin, generation) in pin_refresh.result().items():
+                        if role not in running and (generation != repin_generations.get(role, 0)
+                                                    or config["cli"][role] != pin):
+                            config["cli"][role] = pin
+                            repin_generations[role] = generation
+                            session_cache.pop(role, None)
+                            pins_changed = True
+                    pin_refresh = None
+                if pin_refresh is None and now >= next_pin_check:
+                    roles = tuple(role for role in ("dsh", "zcode") if role in configured_roles and role not in running)
+                    if roles:
+                        pin_refresh = probes.submit(read_runtime_pins, roles)
                     next_pin_check = now + 5
                 if pins_changed:
                     last_health_probe = -float("inf")
@@ -1533,12 +1541,14 @@ def main():
                     except (OSError, RuntimeError, ValueError):
                         observed, (models, efforts, selection) = {}, ({}, {}, None)
                     if probe_pins == config["cli"] and probe_generations == repin_generations:
-                        prior = observations.get("antigravity")
-                        updated = observed.get("antigravity")
-                        if prior and updated and prior[0] == updated[0] and not models.get("antigravity"):
-                            if catalog.get("antigravity"):
-                                models["antigravity"] = catalog["antigravity"]
-                                efforts["antigravity"] = effort_catalog.get("antigravity", {})
+                        for role, updated in observed.items():
+                            prior = observations.get(role)
+                            if models.get(role):
+                                catalog_at[role] = now
+                            elif (role != "zcode" and prior and prior == updated and catalog.get(role)
+                                  and now - catalog_at.get(role, -float("inf")) < 300):
+                                models[role] = catalog[role]
+                                efforts[role] = effort_catalog.get(role, {})
                         observations = observed
                         catalog = {role: rows for role, rows in models.items() if role in observations}
                         effort_catalog = {role: rows for role, rows in efforts.items() if role in catalog}

@@ -936,6 +936,19 @@ class SixProductionFlowTests(unittest.TestCase):
                 applied = svc.handle_coordinator_pipe_request(request, signer)
                 self.assertTrue(applied.get("applied"), applied)
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, signer)["ok"])
+                if pool == "partial":
+                    response = svc.handle_coordinator_pipe_request({
+                        "op": "task_draft_status", "request_id": fixture.draft["request_id"],
+                        "include_project": True, "include_retry": True,
+                    }, fixture.medium)
+                    self.assertTrue(response["ok"], response)
+                    retry = response["retry"]
+                    self.assertEqual(retry["leadRole"], lead)
+                    card, = retry["spec"]["cards"]
+                    original = next(item for item in start_card["draft"]["cards"] if item["cardId"] == "failed-card")
+                    self.assertEqual({key: card[key] for key in ("cardId", "paths", "eligibleRoles", "maxAttempts")},
+                                     {key: original[key] for key in ("cardId", "paths", "eligibleRoles", "maxAttempts")})
+                    self.assertIn("上轮失败", card["summary"])
                 if external_project:
                     from trisession.snapshot import _public_ref
                     from trisession.shared_diff import read_sealed_diff

@@ -1602,6 +1602,7 @@ def read_quota_pools(
     force_refresh: bool = False,
     http_fetcher: Callable[..., Any] | None = None,
     now: float | None = None,
+    cache_only: bool = False,
 ) -> dict[str, Any]:
     """Read-only two-layer Role -> Binding -> QuotaPool snapshot with 60s TTL & single-flight."""
     from .kimi_renewal import POOL_ID
@@ -1622,6 +1623,10 @@ def read_quota_pools(
         entry = _CACHE.get(cache_key)
         if entry is not None and entry["credential_revision"] != revision:
             entry = None
+        if cache_only:
+            if entry is None or not 0 <= eff_now - entry["ts"] < CACHE_TTL_SECONDS:
+                return {}
+            return copy.deepcopy(entry["data"])
         if not force_refresh and entry is not None:
             age = eff_now - float(entry["ts"])
             if 0.0 <= age < CACHE_TTL_SECONDS:

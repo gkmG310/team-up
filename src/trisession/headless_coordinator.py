@@ -28,7 +28,7 @@ IDLE_WAIT_SECONDS = 5
 RUNNER_FRESH_SECONDS = 15
 MODEL_CATALOG_TTL = 75
 HEX = re.compile(r"[a-f0-9]{64}")
-OUTCOMES = ("completed", "timed_out", "cancelled", "output_limit", "cli_failed", "launch_failed")
+OUTCOMES = ("completed", "timed_out", "stalled", "cancelled", "output_limit", "cli_failed", "launch_failed")
 
 
 def set_event_callback(service, callback) -> None:
@@ -213,7 +213,7 @@ def registered_cli_identity(service, role):
 
 
 def _remember_models(service, role, catalog, efforts=None, selection_digest=None):
-    if catalog is not None and (role != "antigravity" or catalog):
+    if catalog or role == "zcode" and catalog is not None:
         if not hasattr(service, "_headless_model_catalogs"):
             service._headless_model_catalogs = {}
         service._headless_model_catalogs[role] = time.monotonic(), catalog, efforts or {}, selection_digest
@@ -270,12 +270,14 @@ def _is_headless(attempt):
 _RESULT_REASONS = {
     "completed": {"completed"},
     "timed_out": {"timed_out"},
+    "stalled": {"stalled"},
     "cancelled": {"cancelled"},
     "output_limit": {"output_limit"},
     "cli_failed": {
         "cli_exit",
         "output_parse",
         "tool_permission_denied",
+        "sandbox_failed",
         "verify_hook_failed",
         "verify_hook_timeout",
         "verify_hook_config_invalid",
@@ -293,16 +295,18 @@ def _result_valid(result):
         "verifyConfigSha256", "verifyPassedCount", "verifyRequiredPassed",
         "verifyRunId", "verifyWorktreeSha256",
     }
-    telemetry_fields = {"reworkTurns", "sessionReusedCount", "sessionResetCount", "contextRatioMilli"}
-    optional = {"reasonCode", "win32Error", "actualModel", "cliIdentity", "toolPermissionDeniedObserved"}
+    telemetry_fields = {"reworkTurns", "sessionReusedCount", "sessionResetCount", "contextRatioMilli", "runtimeMs"}
+    observed = {"toolPermissionDeniedObserved", "sandboxFailureObserved"}
+    optional = {"reasonCode", "win32Error", "actualModel", "cliIdentity"} | observed
     optional |= verify_fields | telemetry_fields
     if not required <= result.keys() <= required | optional:
         return False
     if "cliIdentity" in result and not cli_identity_is_valid(result["cliIdentity"]):
         return False
     outcome, code = result["outcome"], result["exitCode"]
-    if "toolPermissionDeniedObserved" in result and (
-            outcome != "completed" or result["toolPermissionDeniedObserved"] is not True):
+    diagnostic_allowed = (outcome == "completed" or outcome == "cli_failed"
+                          and result.get("reasonCode") in ("verify_hook_failed", "verify_hook_timeout"))
+    if any(not diagnostic_allowed or result[key] is not True for key in observed & result.keys()):
         return False
     if "actualModel" in result:
         from .model_probe import validate_model_override
@@ -345,6 +349,7 @@ def _result_valid(result):
         "sessionReusedCount": (0, 3),
         "sessionResetCount": (0, 3),
         "contextRatioMilli": (0, 1000),
+        "runtimeMs": (0, 3600000),
     }
     for tk, (lo, hi) in telemetry_bounds.items():
         if tk in result:
@@ -835,6 +840,9 @@ def _finish(service, runtime, caller, attempt, lease, result):
         new = _headless_untracked_files(repo, root, directory)
         changed = sorted({item.decode("utf-8") for item in (*modified.split(b"\0"), *new) if item})
         if not changed:
+            if result.get("sandboxFailureObserved") is True:
+                stage = "headless_sandbox_failed"
+                raise DomainError(stage, "无头沙箱失败，且无已封存的工作树改动", exit_code=EXIT_BLOCKED)
             if result.get("toolPermissionDeniedObserved") is True:
                 stage = "headless_tool_permission_denied"
                 raise DomainError(stage, "无头执行报告工具权限被拒绝，且无已封存的工作树改动", exit_code=EXIT_BLOCKED)

@@ -48,12 +48,12 @@ class DispatchPoolTest(unittest.TestCase):
         finally:
             self.conn.commit()
 
-    def finish(self, role, run, *, reason=None, sealed=True):
+    def finish(self, role, run, *, reason=None, sealed=True, unchanged=False):
         self.conn.execute("BEGIN IMMEDIATE")
         payload = {"reason": reason} if reason else {"commit": run * 40, "receipt_id": "R-" + run * 16}
         try:
             return record_outcome(self.conn, "test-pool", self.approved, role, run * 64,
-                                  verified_sealed=sealed, **payload)
+                                  verified_sealed=sealed, verified_no_changes=unchanged, **payload)
         finally:
             self.conn.commit()
 
@@ -75,11 +75,13 @@ class DispatchPoolTest(unittest.TestCase):
                           (native, role, review, handback))
         self.conn.commit()
 
-    def stopped_failure(self, role, run, reason, *, write_state="stopped"):
+    def stopped_failure(self, role, run, reason, *, write_state="stopped", runtime_ms=None):
         native = f"T-20261205-010100-{run * 6}"
         self.conn.execute("BEGIN IMMEDIATE")
         bind_execution(self.conn, "test-pool", self.approved, role, run * 64, native)
         delivery = {"run": run * 64, "state": "failed", "diagnostic": {"reasonCode": reason}}
+        if runtime_ms is not None:
+            delivery["result"] = {"runtimeMs": runtime_ms}
         self.conn.execute("INSERT INTO attempts (task_id,role,attempt_no,state,write_state,worktree_json,native_delivery_json) "
                           "VALUES (?,?,'1','needs_verification',?,'{}',?)",
                           (native, role, write_state, json.dumps(delivery)))
@@ -203,12 +205,48 @@ class DispatchPoolTest(unittest.TestCase):
         with patch("trisession.dispatch_pool.utcnow", return_value="2026-12-05T01:00:00+00:00"):
             self.assertEqual(self.take("opencode", "a")["cardId"], "slow-first")
             self.stopped_failure("opencode", "a", "headless_cli_exit_3")
-            self.assertEqual(self.finish("opencode", "a", reason="headless_cli_exit_3"), "queued")
+            self.assertEqual(self.finish("opencode", "a", reason="headless_cli_exit_3", unchanged=True), "queued")
             self.assertIsNone(self.take("opencode", "b"))
         with patch("trisession.dispatch_pool.utcnow", return_value="2026-12-05T01:00:16+00:00"):
             self.assertNotEqual(self.take("opencode", "c", online=("opencode", "dsh"))["cardId"], "slow-first")
             retry = self.take("dsh", "d", online=("opencode", "dsh"))
-            self.assertEqual((retry["cardId"], retry["attempt"]), ("slow-first", 2))
+            self.assertEqual((retry["cardId"], retry["attempt"]), ("slow-first", 1))
+
+    def test_infra_exemption_is_bounded_with_every_physical_run_preserved(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+
+        start = datetime(2026, 12, 5, tzinfo=timezone.utc)
+        for index, run in enumerate("abcdef"):
+            now = (start + timedelta(seconds=360 * index)).isoformat()
+            with patch("trisession.dispatch_pool.utcnow", return_value=now):
+                self.assertEqual(self.take("opencode", run)["attempt"], max(1, index - 2))
+                self.stopped_failure("opencode", run, "headless_sandbox_failed")
+                self.assertEqual(self.finish("opencode", run, reason="headless_sandbox_failed", unchanged=True),
+                                 "failed_exhausted" if index == 5 else "queued")
+        records = self.conn.execute("SELECT attempt,infra_retry FROM dispatch_pool_runs ORDER BY attempt").fetchall()
+        self.assertEqual(records, [(1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2)])
+        self.assertEqual(self.conn.execute("SELECT attempt FROM dispatch_pool_cards WHERE card_id='slow-first'").fetchone(), (3,))
+        from trisession.shared_task_start import _retry_pool_draft
+        self.assertIsNone(_retry_pool_draft(self.conn, "test-pool", "collecting", self.approved))
+
+    def test_coordinator_seal_latency_does_not_charge_quick_worker_fault(self):
+        from unittest.mock import patch
+
+        with patch("trisession.dispatch_pool.utcnow", return_value="2026-12-05T00:00:00+00:00"):
+            self.take("opencode", "a")
+            self.stopped_failure("opencode", "a", "headless_cli_exit_3", runtime_ms=1200)
+        with patch("trisession.dispatch_pool.utcnow", return_value="2026-12-05T00:01:10+00:00"):
+            self.assertEqual(self.finish("opencode", "a", reason="headless_cli_exit_3", unchanged=True), "queued")
+            self.assertEqual(self.conn.execute("SELECT infra_retry FROM dispatch_pool_runs").fetchone(), (1,))
+            self.assertIsNone(self.take("opencode", "b"))
+
+    def test_stall_and_modified_checkout_charge_real_attempt(self):
+        for run, reason, unchanged in (("a", "headless_stalled", True), ("b", "headless_cli_exit_3", False)):
+            self.assertEqual(self.take("opencode", run)["cardId"], "slow-first")
+            self.stopped_failure("opencode", run, reason)
+            self.assertEqual(self.finish("opencode", run, reason=reason, unchanged=unchanged), "queued")
+        self.assertEqual(self.take("opencode", "c")["attempt"], 3)
 
     def test_concurrent_runners_can_only_allocate_one_card(self):
         approvals = normalize_dispatch_pool({"cards": [definition("either-host", ["dsh", "opencode"], "one.py")]})

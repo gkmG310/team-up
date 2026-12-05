@@ -132,6 +132,10 @@ def parser():
             task.add_argument("--message", required=True)
         elif action == "cancel":
             task.add_argument("--reason", default="", help="可选终止原因，最多 240 字")
+    retry = tasks.add_parser("retry-failed", help="从已结束批次读取失败卡草案")
+    retry.add_argument("--task", required=True)
+    retry.add_argument("--out", help="将 spec 写入尚不存在的 JSON 文件")
+    retry.add_argument("--dry-run", action="store_true", help="同时执行只读派工预检")
     wait = cmd.add_parser(
         "wait", description="只读等待任务状态变化，适合在后台运行。命中即输出一行 JSON 并退出。",
         epilog=("在 Agent 的后台命令工具中运行，或在 PowerShell 使用："
@@ -170,6 +174,29 @@ def read_file(path, limit, *, size_error="input_too_large"):
         return raw.decode("utf-8-sig")
     except (OSError, UnicodeError):
         raise CliError("input_file_unreadable") from None
+
+
+def write_new_file(path, content, *, kind):
+    if os.name == "nt" and (path.is_reserved() or any(":" in part for part in path.parts if part != path.anchor)):
+        raise CliError(f"invalid_{kind}_path")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "nt":
+            os.rename(temporary, path)
+        else:
+            os.link(temporary, path)
+    except FileExistsError:
+        raise CliError(f"{kind}_output_exists") from None
+    except OSError:
+        raise CliError(f"{kind}_output_unwritable") from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def json_object(raw):
@@ -517,6 +544,26 @@ def run(args, wb):
             if args.project:
                 query["project_id"] = args.project
             return wb.call("/api/cli/tasks", query=query)
+        if args.action == "retry-failed":
+            if not re.fullmatch(r"TASK-[A-F0-9]{8}", args.task):
+                raise CliError("bad_task_query")
+            result = wb.call("/api/cli/tasks", query={"task": args.task, "retry_failed": "1"})
+            if (result.get("taskRef") != args.task or result.get("leadRole") not in ("codex", "antigravity")
+                    or not re.fullmatch(r"proj-[a-zA-Z0-9_-]{1,64}", str(result.get("projectId") or ""))
+                    or not isinstance(result.get("spec"), dict)):
+                raise CliError("retry_spec_unavailable")
+            if args.dry_run:
+                result["preview"] = wb.call("/api/cli/dispatch", data={
+                    "projectId": result["projectId"], "leadRole": result["leadRole"], "dryRun": True,
+                    "requestId": "start-" + uuid.uuid4().hex, "spec": result["spec"],
+                })
+            if args.out is not None:
+                content = json.dumps(result["spec"], ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+                if getattr(wb, "token", None) and wb.token in content:
+                    raise CliError("retry_spec_unavailable")
+                write_new_file(Path(args.out), content.encode("utf-8"), kind="retry")
+                result["out"] = str(Path(args.out))
+            return result
         if args.action == "accept":
             if not re.fullmatch(r"TASK-[A-F0-9]{8}", args.task):
                 raise CliError("bad_final_reapply")
@@ -576,24 +623,7 @@ def run(args, wb):
                 raise ValueError
         except (KeyError, TypeError, ValueError):
             raise CliError("invalid_export_bundle") from None
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-                temporary = Path(stream.name)
-                stream.write(bundle)
-                stream.flush()
-                os.fsync(stream.fileno())
-            if os.name == "nt":
-                os.rename(temporary, path)
-            else:
-                os.link(temporary, path)
-        except FileExistsError:
-            raise CliError("export_output_exists") from None
-        except OSError:
-            raise CliError("export_output_unwritable") from None
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        write_new_file(path, bundle, kind="export")
         return {"ok": True, "out": str(path), "sha256": sha, "bytes": len(bundle), "refs": result.get("refs", {})}
     if args.command == "diff":
         selector = {"card": args.card} if args.card is not None else {"role": args.role}
