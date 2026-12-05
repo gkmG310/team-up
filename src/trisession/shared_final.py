@@ -7,7 +7,7 @@ import re
 import time
 
 from .admin_auth import canonical_json
-from .core import Service, DomainError, canonical_identity, digest
+from .core import TERMINAL_TASK_STATES, Service, DomainError, canonical_identity, digest
 
 HEX = re.compile(r"[0-9a-f]{64}")
 FINAL_APPROVAL_TTL_SECONDS = 600
@@ -73,14 +73,14 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
                                     and _internal_write_transaction is not True)):
         raise ValueError('shared final summary requires a read-only transaction')
     meta = conn.execute('SELECT deployment_id,ledger_instance_id FROM ledger_meta WHERE id=1').fetchone()
-    task = conn.execute('SELECT source,cancel_state,acceptance_state,plan_json FROM tasks WHERE task_id=?', (task_id,)).fetchone()
+    task = conn.execute('SELECT source,cancel_state,acceptance_state,plan_json,status FROM tasks WHERE task_id=?', (task_id,)).fetchone()
     plan = conn.execute('SELECT confirmed FROM plan_confirmations WHERE task_id=?', (task_id,)).fetchone()
     root = conn.execute('SELECT token_sha256,public_session_sha256,generation,revoked_at,issuer_id FROM acceptor_trust_root WHERE id=1').fetchone()
     binding = conn.execute("SELECT host,session_id,generation,transport,revoked_at FROM bindings WHERE role='codex'").fetchone()
     control = conn.execute('SELECT generation FROM control_state WHERE id=1').fetchone()
     active = conn.execute("SELECT 1 FROM messages WHERE task_id=? AND state IN ('queued','delivering','unknown') LIMIT 1", (task_id,)).fetchone()
     if (not meta or tuple(meta) != (deployment_id, ledger_id) or not task or task[0] != 'real'
-            or (task[1] or 'none') != 'none' or task[2] == 'accepted'
+            or (task[1] or 'none') != 'none' or task[2] == 'accepted' or task[4] in TERMINAL_TASK_STATES
             or not plan or type(plan[0]) is not int or plan[0] != 1 or active
             or not root or root[2] != 1 or root[3] or root[4] != 'codex-independent'
             or not binding or not binding[2] or binding[3] != 'self' or binding[4]

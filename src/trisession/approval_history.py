@@ -231,8 +231,10 @@ def _merge_legacy_records(
             try:
                 card = json.loads(raw_card or "{}")
             except (ValueError, TypeError):
-                card = {}
-            draft = card.get("draft") if isinstance(card, dict) else {}
+                continue
+            if not isinstance(card, dict):
+                continue
+            draft = card.get("draft")
             if not isinstance(draft, dict):
                 draft = {}
             proj = str(draft.get("projectId") or "proj-default")
@@ -312,6 +314,8 @@ def _merge_legacy_records(
                 out = "approved"
             elif st == "rejected":
                 out = "rejected"
+            elif st == "stale":
+                out = "stale"
             elif exp_at and float(exp_at) <= now:
                 out = "expired"
             else:
@@ -460,13 +464,28 @@ def query_history_with_conn(
 
         allowed = set()
         if _has_table(conn, "shared_task_drafts"):
+            has_history = _has_table(conn, "approval_decision_history")
             rows = conn.execute(
-                "SELECT request_id, task_id FROM shared_task_drafts WHERE desktop_session=? "
-                "AND coalesce(json_extract(card_json,'$.draft.projectId'),'proj-default')=?",
-                (desktop_session, project_id),
+                "SELECT request_id,task_id,state,card_json FROM shared_task_drafts WHERE desktop_session=?",
+                (desktop_session,),
             ).fetchall()
-            for start_id, task_id in rows:
+            for start_id, task_id, state, raw in rows:
                 if task_ref != start_id and (not task_id or task_ref != _public_ref("TASK", task_id)):
+                    continue
+                history = None
+                if state == "stale" and has_history:
+                    history = conn.execute(
+                        "SELECT project_id FROM approval_decision_history WHERE kind='task' "
+                        "AND request_id=? AND desktop_session=? AND outcome='stale'", (start_id, desktop_session),
+                    ).fetchone()
+                if history:
+                    draft_project = history[0]
+                else:
+                    try:
+                        draft_project = json.loads(raw).get("draft", {}).get("projectId") or "proj-default"
+                    except (AttributeError, TypeError, ValueError):
+                        continue
+                if draft_project != project_id:
                     continue
                 allowed.add(("task", start_id))
                 if task_id and _has_table(conn, "final_acceptance_approvals"):

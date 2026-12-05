@@ -8,7 +8,7 @@ import sqlite3
 import uuid
 
 from . import dispatch_pool
-from .core import DomainError, EXIT_BLOCKED, canonical, digest, utcnow
+from .core import TERMINAL_TASK_STATES, DomainError, EXIT_BLOCKED, canonical, digest, utcnow
 
 
 def denied(code="pool_execution_unverified"):
@@ -65,7 +65,7 @@ def parent_task(conn):
         return None
     rows = conn.execute(
         "SELECT t.task_id FROM tasks t JOIN dispatch_pool_approvals p ON p.task_id=t.task_id "
-        "WHERE t.status NOT IN ('accepted','cancelled','paused','pool_closed') AND t.cancel_state='none'"
+        f"WHERE t.status NOT IN {TERMINAL_TASK_STATES} AND t.status<>'paused' AND t.cancel_state='none'"
     ).fetchall()
     if len(rows) > 1:
         raise denied()
@@ -181,7 +181,7 @@ def _operation(service, deployment, execution, role, action, run):
 def _settle_run(service, deployment, task_id, draft, execution, role, run):
     from .headless_coordinator import _lease, public_reason
     from .shared_task_start import _require_approved_plan
-    from .task_stop_closeout import managed_runner_finished
+    from .task_stop_closeout import failed_before_claim, managed_runner_finished
 
     attempt = service.store.row("attempts", task_id=execution, role=role, attempt_no="1")
     if not attempt or attempt["state"] not in ("needs_verification", "handed_back"):
@@ -210,13 +210,10 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
             reason = service.branch(execution, role).get("blocker")
         if not public_reason(reason):
             return False
-        pre_launch_failure = (lease.get("state") == "failed"
-                              and reason in ("headless_claim_unverified", "verify_hook_config_invalid")
-                              and not service._attempt_receipt(execution, role, 1, "claim", "accepted"))
         # Coordinator restart/expiry can leave a held directory with no
         # final runner receipt. Keep that slot held rather than starting a
         # fresh writer while the original caller might still be alive.
-        if not pre_launch_failure and not managed_runner_finished(lease):
+        if not (failed_before_claim(service, attempt, lease) or managed_runner_finished(lease)):
             return False
         result["reason"] = reason
         lease = {**lease, "state": "failed", "diagnostic": {"reasonCode": reason}}

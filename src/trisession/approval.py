@@ -10,7 +10,7 @@ import sqlite3
 import time
 from typing import Any
 
-from .core import DomainError, EXIT_BLOCKED, digest, safe_file_digest
+from .core import TERMINAL_TASK_STATES, DomainError, EXIT_BLOCKED, digest, safe_file_digest
 
 WRITE_TOOLS = frozenset({"trisession_claim_task", "trisession_submit_result"})
 READ_TOOLS = frozenset({"trisession_list_tasks", "trisession_read_inbox"})
@@ -105,7 +105,7 @@ def snapshot(conn: sqlite3.Connection, task_id: str, role: str) -> tuple[str, in
     if task is None or branch is None:
         raise denied("approval_task_scope", "审批任务或分支不存在")
     task_row, branch_row = dict(task), dict(branch)
-    if (task_row["status"] in ("accepted", "cancelled")
+    if (task_row["status"] in TERMINAL_TASK_STATES
             or task_row["cancel_state"] not in (None, "", "none")
             or branch_row["pause_state"] not in (None, "", "none")):
         raise denied("approval_task_closed", "任务已关闭、取消或处于暂停保锁")

@@ -352,7 +352,12 @@ class WorkbenchP2ApiTests(unittest.TestCase):
                 ],
             },
         )
-        state = window.WindowState("", "secret-board-token", "", 0, snapshot_reader=lambda: snapshot)
+        snapshot_reader = handler_kwargs.pop("shared_snapshot_reader", None)
+        if snapshot_reader is None:
+            state = window.WindowState("", "secret-board-token", "", 0, snapshot_reader=lambda: snapshot)
+        else:
+            state = window.SharedWindowState(snapshot_reader)
+            state.refresh_now()
         stop_event = threading.Event()
         self.addCleanup(stop_event.set)
         handler = window.make_handler(
@@ -4311,6 +4316,102 @@ function findAll(el, pred, acc = []) {
                                    "AND action IN ('worker_handback','task_completed')", (tid,)).fetchall()
         self.assertCountEqual(actions, [("worker_handback", target), ("task_completed", target)])
 
+    def test_terminal_live_task_can_be_archived_immediately_after_cancel_with_unrelated_approval(self):
+        task_ref = "TASK-AABB1234"
+        execution = {"id": task_ref, "lifecycle": "committed", "stage": {"label": "执行中"}}
+        snapshot = {"projectId": "proj-default", "task": execution,
+                    "taskQueue": {"pendingCount": 1}, "queueCounts": {"pendingCount": 1},
+                    "stardust": {"notification": "pending_approval"}}
+        current = [snapshot]
+
+        def call(operation, **params):
+            self.assertEqual((operation, params["task_ref"]), ("cancel_managed_task", task_ref))
+            current[0] = {**snapshot, "task": {**execution, "lifecycle": "cancelled", "stage": {"label": "已取消"}}}
+            return {"ok": True, "state": "cancelled", "taskRef": task_ref}
+
+        server, origin, _, _ = self._start_server(shared_snapshot_reader=lambda: current[0], draft_call=call)
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+
+        def manage(action):
+            status, body, _ = self._req(server.server_port, "POST", f"/api/tasks/{task_ref}/manage",
+                                        headers=headers, body={"action": action})
+            return status, json.loads(body)
+
+        for action in ("archive", "delete"):
+            status, result = manage(action)
+            self.assertEqual((status, result["code"]), (409, f"active_live_task_cannot_{action}"))
+        self.assertEqual(manage("cancel")[0], 200)
+        self.assertEqual(manage("archive")[0], 200)
+        self.assertEqual(manage("delete")[0], 200)
+
+    def test_historical_archive_and_delete_use_selected_task_terminal_evidence(self):
+        life = {"TASK-AAAABBBB": "accepted", "TASK-AAAABBCC": "pool_closed", "TASK-AAAABBDD": "committed",
+                "TASK-AAAABBEE": "not_found", "TASK-AAAABBFF": "other_task"}
+
+        def call(operation, **params):
+            self.assertEqual(operation, "board_snapshot")
+            ref = params["task_ref"]
+            if life[ref] == "not_found":
+                return {"ok": False, "code": "board_task_not_found"}
+            if life[ref] == "other_task":
+                return {"ok": True, "deploymentId": params["deployment_id"],
+                        "snapshot": {"task": {"id": "TASK-AAAABBBB", "lifecycle": "accepted"}}}
+            return {"ok": True, "deploymentId": params["deployment_id"],
+                    "snapshot": {"task": {"id": ref, "lifecycle": life[ref]}}}
+
+        config = tempfile.TemporaryDirectory()
+        self.addCleanup(config.cleanup)
+        server, origin, _, _ = self._start_server(shared_config_dir=Path(config.name), draft_call=call)
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+        for ref, state in life.items():
+            for action in ("archive", "delete"):
+                with self.subTest(ref=ref, action=action):
+                    code, body, _ = self._req(server.server_port, "POST", f"/api/tasks/{ref}/manage",
+                                              headers=headers, body={"action": action})
+                    if state == "committed":
+                        self.assertEqual((code, json.loads(body)["code"]), (409, f"active_live_task_cannot_{action}"))
+                    elif state in ("not_found", "other_task"):
+                        self.assertEqual((code, json.loads(body)["code"]), (409, "live_task_status_unverified"))
+                    else:
+                        self.assertEqual(code, 200, body)
+        self.assertEqual(self._req(server.server_port, "POST", "/api/tasks/draft-local-only/manage",
+                                   headers=headers, body={"action": "archive"})[0], 200)
+
+    def test_historical_management_alias_mutates_the_verified_task_record(self):
+        import sqlite3
+        from contextlib import closing
+        from trisession import project_store
+        from trisession.snapshot import _public_ref
+
+        native = "T-20261204-090807-aabbcc"
+        ref = _public_ref("TASK", native)
+        owner = "proj-historic"
+
+        def call(operation, **params):
+            self.assertEqual((operation, params["task_ref"]), ("board_snapshot", ref))
+            return {"ok": True, "deploymentId": params["deployment_id"],
+                    "snapshot": {"task": {"id": ref, "stage": {"label": "已验收"}}}}
+
+        with tempfile.TemporaryDirectory() as config:
+            server, origin, _, db = self._start_server(shared_config_dir=Path(config), draft_call=call)
+            headers = {"Origin": origin, "Content-Type": "application/json"}
+            self._req(server.server_port, "GET", "/api/projects", headers=headers)
+            with closing(sqlite3.connect(db)) as conn:
+                project_store.create_project(conn, "历史项目", "D:/Work/History", project_id=owner)
+                project_store.assign_task_project(conn, ref, owner)
+                project_store.set_task_archived(conn, ref, False)
+            for alias, action, flag in ((f"live:{native}", "archive", "archived"), (native, "delete", "deleted")):
+                code, body, _ = self._req(server.server_port, "POST", f"/api/tasks/{alias}/manage",
+                                         headers=headers, body={"action": action})
+                self.assertEqual(code, 200, body)
+                result = json.loads(body)
+                self.assertEqual(result["taskId"], ref)
+                self.assertEqual(result["state"]["project_id"], owner)
+                self.assertTrue(result["state"][flag])
+            with closing(sqlite3.connect(db)) as conn:
+                rows = conn.execute("SELECT task_id,project_id,deleted FROM workbench_task_state").fetchall()
+            self.assertEqual(rows, [(ref, owner, 1)])
+
     def test_phase13_offline_manage_protects_bare_and_preexisting_task_ids(self):
         from contextlib import closing
         import sqlite3
@@ -4654,6 +4755,11 @@ const sandbox = {
   EventSource: function FakeES() {},
   fetch: async (url, opts = {}) => {
     const p = String(url);
+    if (p === '/api/snapshot?task_ref=TASK-AAAABBBB') {
+      return { ok: true, status: 200, async json() { return { ok: true, online: true, stale: false,
+        snapshot: { task: { id: 'TASK-AAAABBBB', stage: { label: '已验收' },
+          historyVerification: { historicalAccepted: true, current: 'accepted' } } } }; } };
+    }
     if (p.startsWith('/api/projects')) {
       projectReads++;
       if (managementFailure === 'unreachable') throw new Error('offline');
@@ -4730,7 +4836,7 @@ sandbox.window.EventSource = sandbox.EventSource;
 sandbox.window.SANYUAN_SAMPLE = sandbox.SANYUAN_SAMPLE;
 sandbox.window.SANYUAN_WINDOW_META = sandbox.SANYUAN_WINDOW_META;
 vm.runInNewContext(wbCode.replace(/\}\)\(\);\s*$/,
-  'window.testProjects = projects; window.approvalFixture = { openApprovalModal, updateSessions, project: () => activeProjectId }; })();'), sandbox);
+  'window.testProjects = projects; window.approvalFixture = { openApprovalModal, updateSessions, project: () => activeProjectId, cancellableTaskRef, loadProjects, selectTask, findTaskByRef, findActiveTask }; })();'), sandbox);
 
 function findAll(el, pred, acc = []) {
   if (!el || typeof el !== 'object') return acc;
@@ -4891,19 +4997,60 @@ function findAll(el, pred, acc = []) {
   assert(modal.classList.contains('is-open'), 'Cached snapshot predating modal open cannot clear it');
   refreshApproval(none, {}, false);
   assert(modal.classList.contains('is-open'), 'Failed refresh cannot clear the modal');
-  refreshApproval(none, { projectId: 'proj-unrelated' });
-  assert(modal.classList.contains('is-open'), 'A different project cannot clear the modal');
   refreshApproval({});
   assert(modal.classList.contains('is-open'), 'Missing pending count is not an observed zero');
   refreshApproval({ pendingCount: 1, queuedCount: 0 });
   assert(modal.classList.contains('is-open'), 'Pending draft retains the modal');
   refreshApproval(none, { stardust: { notification: 'pending_approval' } });
   assert(modal.classList.contains('is-open'), 'Separate High IL pending signal retains the modal');
-  refreshApproval(none);
-  assert(!modal.classList.contains('is-open'), 'Fresh zero pending and no High IL signal dismiss the modal');
+  refreshApproval(none, { projectId: 'proj-unrelated' });
+  assert(!modal.classList.contains('is-open'), 'Fresh desktop-wide zero dismisses the modal across projects');
   approvals.openApprovalModal('strict-dispatch', { title: '待核对分工', plan: {} });
   refreshApproval(none);
   assert(modal.classList.contains('is-open'), 'The local plan confirmation remains open');
+  const request = 'start-' + '3'.repeat(32);
+  assert.strictEqual(approvals.cancellableTaskRef({ kind: 'draft', requestId: request, status: 'approval', pendingStrict: true }), '');
+  assert.strictEqual(approvals.cancellableTaskRef({ kind: 'draft', requestId: request, status: 'approval', cliStartState: 'failed' }), '');
+  assert.strictEqual(approvals.cancellableTaskRef({ kind: 'draft', requestId: request, cliStartState: 'queued' }), request);
+  const archivedRef = 'TASK-AAAABBAA';
+  taskStates[archivedRef] = { request_id: request, start_state: 'committed', project_id: projectId, terminal_state: 'failed' };
+  const acceptedRef = 'TASK-AAAABBBB';
+  taskStates[acceptedRef] = { request_id: 'start-' + '4'.repeat(32), start_state: 'committed', project_id: projectId };
+  await approvals.loadProjects();
+  assert.strictEqual(approvals.findTaskByRef(archivedRef).status, 'failed');
+  const acceptedTask = approvals.findTaskByRef(acceptedRef);
+  assert.strictEqual(acceptedTask.status, 'executing');
+  assert.strictEqual(approvals.cancellableTaskRef(acceptedTask), '');
+  approvals.selectTask(projectId, acceptedTask.id);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(acceptedTask.status, 'done', 'Loaded historical acceptance must replace executing');
+  const poolRef = 'TASK-ABCDEF12';
+  const poolReview = { id: poolRef, historyVerification: { collectReady: true },
+    dispatchPool: { mode: 'dynamic_pool', terminal: true, allowPartialAcceptance: true } };
+  const poolAgents = [{ id: 'codex', activity: { state: 'returned' } },
+    { id: 'dsh', activity: { state: 'returned' } }, { id: 'opencode', activity: { state: 'needs-verification' } }];
+  const pendingElsewhere = { pendingCount: 1, queuedCount: 0 };
+  const pendingSignal = { notification: 'pending_approval' };
+  refreshApproval(pendingElsewhere, {
+    projectId: 'proj-dest', task: poolReview, agents: poolAgents, stardust: pendingSignal,
+  });
+  assert(sandbox.window.testProjects.some(p => p.tasks.includes(acceptedTask)),
+    'A new task must not evict accepted CLI history from the sidebar');
+  assert.strictEqual(approvals.findActiveTask(), acceptedTask,
+    'A new task in another project must not replace a selected historical task');
+  approvals.openApprovalModal('high-il-pending', null, approvals.findTaskByRef(poolRef));
+  refreshApproval(pendingElsewhere, {
+    task: { id: acceptedRef, stage: { label: '已验收' } }, stardust: pendingSignal,
+  });
+  assert(modal.classList.contains('is-open'), 'A different accepted task cannot dismiss this pool review');
+  refreshApproval(pendingElsewhere, {
+    projectId: 'proj-dest', task: { ...poolReview, stage: { label: '已验收' },
+      historyVerification: { historicalAccepted: true, current: 'accepted' } }, stardust: pendingSignal,
+  });
+  assert(!modal.classList.contains('is-open'), 'Passing partial pool review closes its modal despite other pending items');
+  await approvals.loadProjects();
+  assert(sandbox.window.testProjects.some(p => p.tasks.includes(acceptedTask)),
+    'Project refresh preserves historical CLI entries beside a new active task');
   console.log('PHASE13_WORKBENCH_VM_OK');
   process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

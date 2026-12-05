@@ -344,8 +344,10 @@ def wait_task(args, wb):
             start = task.get("startState")
             pref = task.get("taskRef") or ""
             phase = task.get("phase")
-            terminal = (start if start in _DRAFT_FAILURES else
-                        task.get("terminalState") or {"已验收": "accepted", "已取消": "cancelled"}.get(phase))
+            terminal = (start if start in _DRAFT_FAILURES else task.get("terminalState") or {
+                "已验收": "accepted", "已验收 · 当前待核": "accepted", "已取消": "cancelled",
+                "工单已结束 · 未验收": "failed",
+            }.get(phase))
             if terminal not in _DRAFT_FAILURES | {"accepted", "cancelled", "failed"}:
                 terminal = None
             approved = bool(re.fullmatch(r"TASK-[0-9A-F]{8}", pref)) and (start == "committed" or args.task.startswith("TASK-"))
@@ -520,9 +522,9 @@ def run(args, wb):
         if os.name == "nt" and (path.is_reserved() or any(":" in part for part in path.parts if part != path.anchor)):
             raise CliError("invalid_export_path")
         query = {"task": args.task}
-        if args.role:
+        if args.role is not None:
             query["role"] = args.role
-        if args.card:
+        if args.card is not None:
             query["card"] = args.card
         result = wb.call("/api/cli/export", query=query)
         try:

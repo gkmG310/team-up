@@ -8,7 +8,7 @@ import re
 import time
 import unicodedata
 
-from .core import DomainError, EXIT_BLOCKED, canonical, canonical_identity, digest, parse_timestamp, utcnow
+from .core import TERMINAL_TASK_STATES, DomainError, EXIT_BLOCKED, canonical, canonical_identity, digest, parse_timestamp, utcnow
 from .dispatch_spec import MAX_DISPATCH_TEXT, POOL_FIELDS, normalize_dispatch_pool, normalize_exclusive_path
 
 ROLES = ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
@@ -278,7 +278,7 @@ def queue_projection(conn, session):
 
 
 def _active_task(conn):
-    return conn.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled','pool_closed') LIMIT 1").fetchone()
+    return conn.execute(f"SELECT 1 FROM tasks WHERE status NOT IN {TERMINAL_TASK_STATES} LIMIT 1").fetchone()
 
 
 def _can_start(service, conn):
@@ -583,9 +583,18 @@ def draft_status(service, request, session):
             raise _denied("task_draft_not_found")
         result = _reply(conn, ref, row[:3])
         if include_project:
-            frozen = _verified_card(row[3], row[4])
-            draft = frozen.get("draft")
-            project_id = draft.get("projectId", "proj-default") if isinstance(draft, dict) else None
+            try:
+                frozen = _verified_card(row[3], row[4])
+                draft = frozen.get("draft")
+                project_id = draft.get("projectId", "proj-default") if isinstance(draft, dict) else None
+            except DomainError:
+                if row[1] != "stale" or not _has_table(conn, "approval_decision_history"):
+                    raise
+                history = conn.execute(
+                    "SELECT project_id FROM approval_decision_history "
+                    "WHERE kind='task' AND request_id=? AND desktop_session=? AND outcome='stale'", (ref, session),
+                ).fetchone()
+                project_id = history[0] if history else None
             if not isinstance(project_id, str) or not SCOPED_ID.fullmatch(project_id):
                 raise _denied("task_draft_changed")
             result["projectId"] = project_id
@@ -841,9 +850,10 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
         _require_controller_generation(conn, card)
         # Store.record already applied task and branch rows in this transaction.
         task = conn.execute("SELECT task_id,source FROM tasks "
-                            "WHERE status NOT IN ('accepted','cancelled','pool_closed')").fetchall()
-        if (len(task) != 1 or task[0][1] != "real" or service._current_desktop_session() != session
-                or service._unconfirmed_write_locks(conn_override=conn)):
+                            f"WHERE status NOT IN {TERMINAL_TASK_STATES}").fetchall()
+        if len(task) != 1 or service._unconfirmed_write_locks(conn_override=conn):
+            raise _denied("task_queue_busy" if queued else "task_start_scope_denied")
+        if task[0][1] != "real" or service._current_desktop_session() != session:
             raise _denied()
         head = conn.execute("SELECT request_id,approved_by_sid,displayed_digest,plan_digest,environment_digest "
                             "FROM shared_task_queue ORDER BY seq LIMIT 1").fetchone()
@@ -896,47 +906,67 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
 
 
 def _promote(service, deployment, session):
-    """Advance the oldest High-approved draft, or retire a stale authorization."""
-    with service.store.connect() as conn:
-        if not _has_table(conn, "shared_task_queue"):
-            return
-        row = conn.execute(
-            "SELECT q.request_id,q.approved_by_sid,q.displayed_digest,q.plan_digest,q.environment_digest,"
-            "d.card_json,d.args_sha,d.state,d.task_id,d.desktop_session FROM shared_task_queue q "
-            "LEFT JOIN shared_task_drafts d ON d.request_id=q.request_id ORDER BY q.seq LIMIT 1").fetchone()
-        if row is None:
-            if conn.execute("SELECT 1 FROM shared_task_drafts WHERE state='queued' LIMIT 1").fetchone():
-                raise _denied("task_queue_invalid")
-            return
-        if row[7] != "queued" or row[8] is not None:
-            raise _denied("task_queue_invalid")
-        if not _can_start(service, conn):
-            return
-    request_id, sid, displayed_digest, plan_digest, environment_digest, raw_card, args_sha = row[:7]
-    card = _verified_card(raw_card, args_sha)
-    if card["requestId"] != request_id or card["displayedDigest"] != displayed_digest:
-        raise _denied("task_queue_invalid")
-    try:
+    """Retire invalid heads and start at most one still-authorized FIFO entry."""
+    while True:
         with service.store.connect() as conn:
-            _require_blueprint_revision(conn, card["draft"], session, request_id)
-        match = row[9] == session and _approval_pins(service, deployment, card, sid, queued=True) == (plan_digest, environment_digest)
-    except DomainError as exc:
-        if exc.code not in ("task_start_scope_denied", "blueprint_revision_conflict", "stale",
-                            "worktree_base_mismatch", "project_repo_invalid", "project_repo_unreadable"):
-            raise
-        match = False
-    if not match:
+            if not _has_table(conn, "shared_task_queue"):
+                return
+            row = conn.execute(
+                "SELECT q.request_id,q.approved_by_sid,q.displayed_digest,q.plan_digest,q.environment_digest,"
+                "d.card_json,d.args_sha,d.state,d.task_id,d.desktop_session FROM shared_task_queue q "
+                "LEFT JOIN shared_task_drafts d ON d.request_id=q.request_id ORDER BY q.seq LIMIT 1").fetchone()
+            if row is None:
+                if conn.execute("SELECT 1 FROM shared_task_drafts WHERE state='queued' LIMIT 1").fetchone():
+                    raise _denied("task_queue_invalid")
+                return
+            if row[7] != "queued" or row[8] is not None:
+                raise _denied("task_queue_invalid")
+            if not _can_start(service, conn):
+                return "task_queue_busy"
+        request_id, sid, displayed_digest, plan_digest, environment_digest, raw_card, args_sha = row[:7]
+        card = None
+        try:
+            verified = _verified_card(raw_card, args_sha)
+            if verified.get("requestId") != request_id or verified["displayedDigest"] != displayed_digest:
+                raise _denied("task_draft_changed")
+            card = verified
+            with service.store.connect() as conn:
+                _require_blueprint_revision(conn, card["draft"], session, request_id)
+            if (row[9] == session
+                    and _approval_pins(service, deployment, card, sid, queued=True) == (plan_digest, environment_digest)):
+                _commit_start(service, deployment, request_id, card, raw_card, sid, session, plan_digest,
+                              queued_environment=environment_digest)
+                return
+        except DomainError as exc:
+            if exc.code in ("task_queue_busy", "task_queue_changed"):
+                return exc.code
+            if exc.code not in (
+                    "task_start_scope_denied", "blueprint_revision_conflict", "stale", "task_draft_changed",
+                    "cli_execution_unavailable", "desktop_execution_unavailable", "worktree_base_mismatch",
+                    "project_repo_invalid", "project_repo_unreadable", "project_staging_acl_unverified",
+                    "project_staging_unavailable", "project_base_pin_unreadable", "project_base_unavailable",
+                    "project_base_pin_failed",
+            ) and not (card.get("projectWorkspace") and exc.code in ("worktree_path_invalid", "worktree_path_overlap")):
+                # Deployment-wide or unknown failure: preserve the approved queue.
+                raise
         with service.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            head = conn.execute("SELECT request_id FROM shared_task_queue ORDER BY seq LIMIT 1").fetchone()
+            if not head or head[0] != request_id:
+                return "task_queue_changed"
             if conn.execute("UPDATE shared_task_drafts SET state='stale' WHERE request_id=? "
-                            "AND state='queued' AND card_json=?", (request_id, raw_card)).rowcount != 1:
-                raise _denied("task_queue_changed")
+                            "AND state='queued' AND task_id IS NULL AND card_json=? AND args_sha=?",
+                            (request_id, raw_card, args_sha)).rowcount != 1:
+                return "task_queue_changed"
             conn.execute("DELETE FROM shared_task_queue WHERE request_id=?", (request_id,))
-            _record_draft_history(conn, request_id, card, int(row[9]), "stale")
+            if card is not None:
+                _record_draft_history(conn, request_id, card, int(row[9]), "stale")
+            elif _has_table(conn, "approval_decision_history"):
+                # Keep the previous trusted history content when raw card bytes drift.
+                now = time.time()
+                conn.execute("UPDATE approval_decision_history SET outcome='stale',decided_at=?,sort_ts=max(sort_ts,?) "
+                             "WHERE kind='task' AND request_id=? AND outcome='queued'", (now, now, request_id))
             conn.execute("COMMIT")
-        return
-    _commit_start(service, deployment, request_id, card, raw_card, sid, session, plan_digest,
-                  queued_environment=environment_digest)
 
 
 def _require_controller_generation(conn, card):
@@ -968,7 +998,7 @@ def _require_approved_plan(conn, service, deployment, task_id):
             "SELECT t.status,t.scope,t.plan_json,p.plan_digest,p.confirmed FROM tasks t "
             "JOIN plan_confirmations p ON p.task_id=t.task_id WHERE t.task_id=?", (task_id,),
         ).fetchone()
-        if (run[2] not in parent_roles or not leaf or leaf[0] in ("accepted", "cancelled", "paused", "pool_closed")
+        if (run[2] not in parent_roles or not leaf or leaf[0] in (*TERMINAL_TASK_STATES, "paused")
                 or leaf[4] != 1 or service._task_plan_digest({"scope": leaf[1], "plan_json": leaf[2]}) != leaf[3]):
             raise _denied("task_preauthorization_required")
         return (run[2],), policy
@@ -987,7 +1017,7 @@ def _require_approved_plan(conn, service, deployment, task_id):
                         (deployment["deployment_id"], deployment["ledger_instance_id"])).fetchone()
     root_expiry = parse_timestamp(root[3]) if root and root[3] else None
     if (not task or task["source"] != "real" or task["cancel_state"] not in ("", "none")
-            or task["status"] in ("cancelled", "paused")
+            or task["status"] in (*TERMINAL_TASK_STATES, "paused")
             or not approved or approved[0] != approved[2] or approved[0] != service._task_plan_digest(dict(task))
             or approved[3] != "committed"
             or not root or tuple(root[:3]) != (1, "codex-independent", "")
@@ -1114,9 +1144,10 @@ def advance(service, deployment):
             closing = conn.execute(
                 "SELECT t.task_id,t.cancel_state,t.cancel_reason FROM tasks t "
                 "JOIN task_preauthorizations p ON p.task_id=t.task_id "
-                "WHERE t.status NOT IN ('accepted','cancelled','pool_closed') AND p.revoked=0",
+                f"WHERE t.status NOT IN {TERMINAL_TASK_STATES} AND p.revoked=0",
             ).fetchall() if _has_table(conn, "task_preauthorizations") else []
             stopped_card = approved_card(conn, closing[0][0]) if len(closing) == 1 else None
+        waiting_for_stop = False
         if stopped_card:
             closing_id, cancel_state, cancel_reason = closing[0]
             cancelled = cancel_state == "requested"
@@ -1127,10 +1158,14 @@ def advance(service, deployment):
                                        reason=cancel_reason or ("人工终止" if cancelled else "all_workers_blocked"),
                                        cancelled=cancelled)
                 except (DomainError, OSError):
-                    pass
+                    if cancelled:
+                        return
+                    # A native dispatch may still need its original delivery
+                    # receipt read back before it can be closed.
+                    waiting_for_stop = True
                 else:
                     _promote(service, deployment, session)
-                return
+                    return
         task_id = ""
         roles = ()
         policy = "auto"
@@ -1150,7 +1185,7 @@ def advance(service, deployment):
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
             current = conn.execute("SELECT t.task_id FROM tasks t JOIN task_preauthorizations p "
-                                   "ON p.task_id=t.task_id WHERE t.status NOT IN ('accepted','cancelled','paused','pool_closed') "
+                                   f"ON p.task_id=t.task_id WHERE t.status NOT IN {TERMINAL_TASK_STATES} AND t.status<>'paused' "
                                    "AND p.revoked=0").fetchall()
             if len(current) > 1:
                 return
@@ -1190,6 +1225,8 @@ def advance(service, deployment):
                         return
                     recover_role = role
                     retry_epoch = f"r{existing + 1}"
+        if waiting_for_stop and not recover_role:
+            return
         if not current:
             from .final_write_closeout import reconcile
 
@@ -1205,7 +1242,7 @@ def advance(service, deployment):
             return
         if recover_role:
             recovery = step("verify_delivery", recover_role, {"role": recover_role}, "-" + retry_epoch)
-            if not recovery.get("ok"):
+            if waiting_for_stop or not recovery.get("ok"):
                 return
             with service.store.connect() as conn:
                 conn.execute("PRAGMA query_only=ON")

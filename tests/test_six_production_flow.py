@@ -60,9 +60,16 @@ class SixProductionFlowTests(unittest.TestCase):
     def test_expired_result_can_close_queue_slot_but_cannot_hand_back(self):
         self.run_flow(("dsh",), headless=True, close_failed="deadline")
 
+    def test_failed_result_replay_recovers_interrupted_hold_without_missing_fifo(self):
+        self.run_flow(("dsh",), headless=True, close_failed="split_hold")
+
     def test_all_failed_pool_releases_one_queued_start_without_final_approval(self):
         self.run_flow(("dsh",), headless=True, codex_pin=True, external_project=True, pool=True,
                       close_failed="pool")
+
+    def test_pool_verify_material_timeout_before_claim_releases_only_after_seal(self):
+        self.run_flow(("dsh",), headless=True, codex_pin=True, external_project=True, pool=True,
+                      close_failed="pool_preclaim")
 
     @unittest.skipUnless(sys.platform == "win32", "requires Windows file-handle checks")
     def test_accepted_dsh_and_codex_close_writes_then_promote_same_approved_request(self):
@@ -71,6 +78,10 @@ class SixProductionFlowTests(unittest.TestCase):
 
     def test_zcode_from_pinned_blueprint_to_verified_git_artifact_and_independent_signature(self):
         self.run_flow(("zcode",), headless=True, exclusive_paths={"zcode": ["src/worktrees/zcode_slice_1.py"]})
+
+    def test_zcode_pool_pin_is_bound_to_independent_p256_signature(self):
+        self.run_flow(("zcode",), headless=True, pool=True,
+                      exclusive_paths={"zcode": ["src/worktrees/zcode_slice_1.py"]})
 
     def test_antigravity_summary_and_isolated_codex_writer_to_independent_signature(self):
         self.run_flow(("codex",), headless=True, lead="antigravity", exclusive_paths={"codex": ["artifact.txt"]})
@@ -148,10 +159,11 @@ class SixProductionFlowTests(unittest.TestCase):
         if exclusive_paths is not None:
             fixture.draft["exclusivePaths"] = exclusive_paths
         if pool:
-            fixture.draft.update(exclusivePaths={}, executionModes={"dsh": "cli"}, rescueByLead=False,
+            worker = "zcode" if zcode_worker else "dsh"
+            fixture.draft.update(exclusivePaths={}, executionModes={worker: "cli"}, rescueByLead=False,
                                  allowPartialAcceptance=False, cards=[{
-                                     "cardId": "test-card", "title": "Write a marker", "eligibleRoles": ["dsh"],
-                                     "paths": ["artifact.txt"], "summary": "Write a marker", "maxAttempts": 1,
+                                     "cardId": "test-card", "title": "Write a marker", "eligibleRoles": [worker],
+                                     "paths": [artifact_relpath], "summary": "Write a marker", "maxAttempts": 1,
                                  }])
         if pool == "partial":
             fixture.draft.update(executionModes={role: "cli" for role in executors}, rescueByLead=True,
@@ -355,13 +367,20 @@ class SixProductionFlowTests(unittest.TestCase):
 
             identity = {"cliSha256": "a" * 64, "cliVersion": "0.2.2-rc.5", "trustMode": "pinned_sha256",
                         "cliIdentityDigest": "b" * 64}
+            if zcode_worker:
+                from scripts import headless_desktop
+
+                with patch("trisession.cli_trust._expected_path", return_value=zcode_exe), \
+                        headless_desktop.verified_cli("zcode", zcode_pin, allow_opt_in=True) as held:
+                    identity = headless_desktop._execution_identity("zcode", held)
             svc._headless_cli_identities = {}
             for role in executors:
                 binding = svc.binding(role)
                 endpoint = {"sessionKey": role, "hostType": role, "endpointId": role,
                             "host": binding["host"], "account": binding["account"], "workspace": binding["workspace"],
                             "sessionId": binding["session_id"]}
-                svc._verify_shared_live_binding(role, endpoint, method="protected-desktop-cli-broker")
+                svc._verify_shared_live_binding(role, zcode_endpoint if role == "zcode" else endpoint,
+                                                method="protected-desktop-cli-broker")
                 svc._headless_runner_live[role] = monotonic()
                 svc._headless_cli_identities[role] = (monotonic(), identity)
         if lead != "codex":
@@ -393,7 +412,7 @@ class SixProductionFlowTests(unittest.TestCase):
                 {**revision, "op": "register_blueprint_revision", "expectedRevision": 0}, fixture.medium)
             self.assertTrue(registered.get("ok"), registered)
         if zcode_worker:
-            from trisession.lead_router import build_blueprint
+            from trisession.lead_router import build_blueprint, compute_blueprint_digest
 
             args = {"lead_role": lead, "strategy_id": "dual", "project_id": "proj-default",
                     "blueprint_id": "bp-zcode", "base_commit": base}
@@ -407,6 +426,9 @@ class SixProductionFlowTests(unittest.TestCase):
                                  expectedRevision=blueprint["revision"],
                                  workflow={key: blueprint[key] for key in
                                            ("strategyId", "complexityTier", "maxReviewRounds", "gates")})
+            if pool:
+                fixture.draft["exclusivePaths"] = {}
+                fixture.draft["blueprintDigest"] = compute_blueprint_digest({**fixture.draft, **fixture.draft["workflow"]})
             revision = {k: fixture.draft[k] for k in ("projectId", "blueprintId", "revision", "blueprintDigest")}
             self.assertTrue(svc.handle_coordinator_pipe_request(
                 {**revision, "op": "register_blueprint_revision", "expectedRevision": 0}, fixture.medium)["ok"])
@@ -647,15 +669,34 @@ class SixProductionFlowTests(unittest.TestCase):
                                             call_id="untrusted-transport", hook_evidence=evidence, **credentials[role],
                                         )
                                     self.assertEqual(denied.exception.code, code)
+                        if close_failed == "pool_preclaim":
+                            from trisession.verify_hooks import VerifyHookError
+
+                            with patch("trisession.headless_coordinator._export_attempt_verify_material",
+                                       side_effect=VerifyHookError("verify_hook_timeout")), \
+                                    patch.object(svc, "_hold_manual_worktree", side_effect=OSError("fixture hold write")):
+                                failed = broker("headless_take", runId=run_id)
+                            self.assertEqual(failed.get("code"), "headless_storage_unavailable")
+                            with svc.store.connect() as db:
+                                execution, = db.execute("SELECT execution_task_id FROM dispatch_pool_runs "
+                                                        "WHERE task_id=?", (task,)).fetchone()
+                            initial = svc.attempt(execution, role, 1)
+                            self.assertEqual(initial["state"], "manual_awaiting_claim")
+                            self.assertEqual(json.loads(initial["native_delivery_json"])["diagnostic"],
+                                             {"reasonCode": "verify_hook_timeout"})
+                            self.assertFalse(svc._attempt_receipt(execution, role, 1, "claim", "accepted"))
+                            self._exercise_stop_closeout(svc, dep, fixture, task, run_id, broker, acl, None,
+                                                         mode=close_failed, execution=execution)
+                            return
                         take = broker("headless_take", runId=run_id)
                         self.assertTrue(take.get("run"), take)
                         if pool:
                             self.assertEqual(take["run"]["poolCardId"], "test-card")
                             self.assertEqual(take["run"]["maxReworkTurns"], 1)
-                            artifact = Path(take["run"]["workspace"]) / "artifact.txt"
+                            artifact = Path(take["run"]["workspace"]) / artifact_relpath
                             from trisession.snapshot import build_shared_snapshot
 
-                            active = build_shared_snapshot(svc, production=True)["task"]["dispatchPool"]
+                            active = build_shared_snapshot(svc, production=True, zcode_enrolled=zcode_worker)["task"]["dispatchPool"]
                             self.assertEqual((active["mode"], active["counts"]["running"], active["terminal"]),
                                              ("dynamic_pool", 1, False))
                             self.assertIsNone(active["windowEndAt"])
@@ -772,16 +813,21 @@ class SixProductionFlowTests(unittest.TestCase):
                     status = start.draft_status(svc, {"op": "draft_status", "request_id": fixture.draft["request_id"]}, 5)
                     self.assertEqual(status["returnedRoles"], ["codex"])
                 if zcode_worker:
-                    branch, = [row for row in final["branches"] if row["role"] == "zcode"]
                     self.assertEqual(final["blueprintDigest"], fixture.draft["blueprintDigest"])
-                    self.assertEqual(branch["execution_origin"], "headless_cli")
-                    self.assertEqual(branch["commit_sha"], git("-C", staging, "rev-parse",
-                                                               "refs/heads/teamup/" + task + "/zcode/a1"))
-                    self.assertEqual(git("-C", staging, "show", f'{branch["commit_sha"]}:{artifact_relpath}'),
+                    self.assertEqual(final["zcodePinDigest"], digest(zcode_pin))
+                    if pool:
+                        item, = final["poolFinal"]["cards"]
+                        commit, execution = item["commit"], item["executionTaskId"]
+                    else:
+                        branch, = [row for row in final["branches"] if row["role"] == "zcode"]
+                        self.assertEqual(branch["execution_origin"], "headless_cli")
+                        commit, execution = branch["commit_sha"], task
+                        status = start.draft_status(svc, {"op": "draft_status", "request_id": fixture.draft["request_id"]}, 5)
+                        self.assertEqual(status["returnedRoles"], ["zcode"])
+                    self.assertEqual(commit, git("-C", staging, "rev-parse", f"refs/heads/teamup/{execution}/zcode/a1"))
+                    self.assertEqual(git("-C", staging, "show", f'{commit}:{artifact_relpath}'),
                                      "zcode isolated CLI edit")
                     self.assertEqual(git("-C", main, "rev-parse", "HEAD"), base)
-                    status = start.draft_status(svc, {"op": "draft_status", "request_id": fixture.draft["request_id"]}, 5)
-                    self.assertEqual(status["returnedRoles"], ["zcode"])
                 self.assertEqual({row["name"] for row in final["artifacts"] if
                                   row.get("approvalMode") == "policy_preauthorized"},
                                  ({"test-card", "retry-card"} if pool == "partial" else
@@ -797,6 +843,23 @@ class SixProductionFlowTests(unittest.TestCase):
                 grant = {**intent["statement"], "signature": signature}
                 request = {"op": "accept_task", "args": {"task_id": task, "actor": "codex", "acceptor_grant": grant}}
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, fixture.high)["ok"])
+                if zcode_worker:
+                    with svc.store.connect() as db:
+                        old_card, = db.execute("SELECT card_json FROM shared_task_drafts WHERE task_id=?", (task,)).fetchone()
+                        edited = json.loads(old_card)
+                        old_digest = edited.pop("displayedDigest")
+                        edited["zcodePinDigest"] = "c" * 64
+                        edited["displayedDigest"] = digest(edited)
+                        db.execute("UPDATE shared_task_drafts SET card_json=? WHERE task_id=?", (canonical(edited), task))
+                        db.execute("UPDATE task_preauthorizations SET displayed_digest=? WHERE task_id=?",
+                                   (edited["displayedDigest"], task))
+                    with svc.store.connect() as db:
+                        db.execute("BEGIN")
+                        self.assertNotEqual(svc._acceptance_evidence_digest(db, task), grant["evidence_sha256"])
+                    self.assertFalse(svc.handle_coordinator_pipe_request(request, signer)["ok"])
+                    with svc.store.connect() as db:
+                        db.execute("UPDATE shared_task_drafts SET card_json=? WHERE task_id=?", (old_card, task))
+                        db.execute("UPDATE task_preauthorizations SET displayed_digest=? WHERE task_id=?", (old_digest, task))
                 if codex_worker:
                     invalid = {**request, "args": {**request["args"], "acceptor_grant": {**grant, "signature": "0" * 128}}}
                     self.assertFalse(svc.handle_coordinator_pipe_request(invalid, signer)["ok"])
@@ -900,7 +963,7 @@ class SixProductionFlowTests(unittest.TestCase):
             from trisession.kimi_contract import to_kimi_2_2
             from trisession.snapshot import build_shared_snapshot, _public_ref
 
-            view = to_kimi_2_2(build_shared_snapshot(svc, production=True, task_id=task))
+            view = to_kimi_2_2(build_shared_snapshot(svc, production=True, task_id=task, zcode_enrolled=zcode_worker))
             timeline = view["task"]["dispatchPool"]
             self.assertEqual(timeline["taskRef"], _public_ref("TASK", task))
             self.assertEqual(timeline["counts"]["green"], 2 if pool == "partial" else 1)
@@ -930,9 +993,10 @@ class SixProductionFlowTests(unittest.TestCase):
         from trisession.snapshot import _public_ref
 
         explicit = mode == "explicit"
+        pool_failure = mode in ("pool", "pool_preclaim")
         req = fixture.draft["request_id"]
         queued = "start-" + "d" * 32
-        if mode == "pool":
+        if pool_failure:
             fixture.draft = {key: fixture.draft[key] for key in ("op", "title", "scope", "plan")}
         fixture.draft["request_id"] = queued
         self.assertEqual(fixture.propose()["state"], "pending")
@@ -956,16 +1020,30 @@ class SixProductionFlowTests(unittest.TestCase):
             start.advance(svc, deployment)
             self.assertEqual(svc.attempt(execution, "dsh", 1)["write_state"], "unknown")
             self.assertEqual(start.draft_status(svc, {"op": "task_draft_status", "request_id": queued}, 5)["state"], "queued")
-        reply = broker("headless_finish", runId=run, result=readback)
-        self.assertEqual(reply["code"], "headless_interrupted_hold" if explicit else
-                         "headless_result_overdue" if mode == "deadline" else "headless_no_project_changes")
+        if mode == "split_hold":
+            readback = {**readback, "outcome": "cli_failed", "exitCode": 7, "sessionSha256": "",
+                        "reasonCode": "cli_exit"}
+            with patch.object(svc, "_hold_manual_worktree", side_effect=OSError("fixture hold write")):
+                lost_hold = broker("headless_finish", runId=run, result=readback)
+            self.assertEqual(lost_hold["code"], "headless_storage_unavailable")
+            saved = svc.attempt(execution, "dsh", 1)
+            self.assertEqual(saved["state"], "claimed")
+            self.assertEqual(json.loads(saved["native_delivery_json"])["result"], readback)
+            changed = {**readback, "outputSha256": digest("another receipt")}
+            self.assertEqual(broker("headless_finish", runId=run, result=changed)["code"], "headless_result_changed")
+            self.assertEqual(svc.attempt(execution, "dsh", 1)["write_state"], "writing")
+        if readback is not None:
+            reply = broker("headless_finish", runId=run, result=readback)
+            self.assertEqual(reply["code"], "headless_interrupted_hold" if explicit else
+                             "headless_result_overdue" if mode == "deadline" else
+                             "headless_cli_exit_7" if mode == "split_hold" else "headless_no_project_changes")
         self.assertFalse(svc._attempt_receipt(execution, "dsh", 1, "handback", "accepted"))
         with patch.object(acl, "verify", side_effect=PermissionError("open writer")):
             start.advance(svc, deployment)
         self.assertEqual(svc.attempt(execution, "dsh", 1)["write_state"], "unknown")
         self.assertEqual(start.draft_status(svc, {"op": "task_draft_status", "request_id": queued}, 5)["state"], "queued")
         start.advance(svc, deployment)
-        if mode == "pool":
+        if pool_failure:
             self.assertEqual(start.draft_status(svc, {"op": "task_draft_status", "request_id": queued}, 5)["state"], "queued")
             start.advance(svc, deployment)
         first = start.draft_status(svc, {"op": "task_draft_status", "request_id": queued}, 5)
@@ -975,7 +1053,7 @@ class SixProductionFlowTests(unittest.TestCase):
         self.assertEqual(svc.attempt(execution, "dsh", 1)["write_state"], "stopped")
         attempts = start.draft_status(svc, {"op": "task_draft_status", "request_id": req}, 5)
         self.assertEqual(attempts["taskCancelled"] if explicit else attempts["taskFailure"],
-                         True if explicit else "all_cards_failed" if mode == "pool" else "all_workers_blocked")
+                         True if explicit else "all_cards_failed" if pool_failure else "all_workers_blocked")
         if explicit:
             self.assertEqual(svc.handle_coordinator_pipe_request(cancel, fixture.medium)["state"], "cancelled")
         start.advance(svc, deployment)

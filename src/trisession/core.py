@@ -41,7 +41,8 @@ ROLE_TITLES = {
 }
 ROLE_HOSTS = {"codex": "codex-desktop", "dsh": "dsh-desktop", "kimi": "kimi-desktop"}
 
-TASK_STATUS = ("open", "dispatched", "collecting", "accepted", "blocked", "cancel_requested", "cancelled", "paused")
+TERMINAL_TASK_STATES = ("accepted", "cancelled", "pool_closed")
+TASK_STATUS = ("open", "dispatched", "collecting", "blocked", "cancel_requested", "paused", *TERMINAL_TASK_STATES)
 BRANCH_STATUS = ("pending", "delivering", "queued", "running", "handed_back", "rework", "reviewed", "blocked", "cancelled")
 ATTEMPT_STATE = ("delivering", "queued", "delivered", "unknown", "failed", "timed_out", "stopped", "handed_back", "cancelled")
 ATTEMPT_TERMINAL = ("failed", "stopped", "handed_back", "cancelled")
@@ -2382,7 +2383,7 @@ class Service:
                     unfinished = db.execute(
                         "SELECT 1 FROM branches b LEFT JOIN tasks t ON t.task_id=b.task_id "
                         "WHERE b.session_key=? AND CAST(b.current_attempt AS INTEGER)>0 "
-                        "AND (t.status IS NULL OR t.status NOT IN ('accepted','cancelled','pool_closed')) LIMIT 1", (role,),
+                        f"AND (t.status IS NULL OR t.status NOT IN {TERMINAL_TASK_STATES}) LIMIT 1", (role,),
                     ).fetchone()
                 active_attempts = bool(unfinished or self._unconfirmed_write_locks(binding_session_key=role))
             if (endpoint.get('endpointId') != role or endpoint.get('hostType') != role
@@ -2657,7 +2658,7 @@ class Service:
                     internal = task_ids(conn)
                     approval = approved_card(conn, task_id) if task_id and task_id not in internal else None
                     pool_parent = bool(approval and "cards" in approval["draft"])
-                tasks = [task for task in tasks if task['status'] not in ('accepted', 'cancelled', 'pool_closed')
+                tasks = [task for task in tasks if task['status'] not in TERMINAL_TASK_STATES
                          and task["task_id"] not in internal]
             if action == 'discover_task':
                 if len(tasks) != 1 or tasks[0].get('source') != 'real':
@@ -3529,7 +3530,7 @@ class Service:
                     )
                     conn.execute("COMMIT")
                     raise DomainError("stale", "主控代次已变更", exit_code=EXIT_BLOCKED)
-                if conn.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled','pool_closed') LIMIT 1").fetchone():
+                if conn.execute(f"SELECT 1 FROM tasks WHERE status NOT IN {TERMINAL_TASK_STATES} LIMIT 1").fetchone():
                     raise DomainError("active_task_exists", "存在未结束任务，禁止中途切换主控", exit_code=EXIT_BLOCKED)
                 if self._unconfirmed_write_locks(conn_override=conn):
                     raise DomainError("unconfirmed_write_lock", "存在未确认停写写锁，禁止切换主控", exit_code=EXIT_BLOCKED)
@@ -4674,18 +4675,16 @@ class Service:
             evidence["readOnlyRoles"] = sorted(read_only)
         if blueprint_digest:
             evidence["blueprintDigest"] = blueprint_digest
-        if blueprint_digest:
-            from .dispatch_pool import final_material
+        has_zcode = any(row[0] == "zcode" for row in evidence["branches"])
+        if blueprint_digest or has_zcode:
             from .shared_task_start import approved_card
 
             card = approved_card(conn, task_id)
             if card and "cards" in card["draft"]:
-                evidence["poolFinal"] = final_material(conn, task_id, card["draft"])
-        if any(row[0] == "zcode" for row in branches):
-            from .shared_task_start import approved_card
+                from .dispatch_pool import final_material
 
-            card = approved_card(conn, task_id)
-            if card and card.get("zcodePinDigest"):
+                evidence["poolFinal"] = final_material(conn, task_id, card["draft"])
+            if has_zcode and card and card.get("zcodePinDigest"):
                 evidence["zcodePinDigest"] = card["zcodePinDigest"]
         return digest(evidence)
 
@@ -4734,7 +4733,7 @@ class Service:
                     "SELECT t.task_id FROM tasks t LEFT JOIN final_acceptance_approvals a ON a.request_id=("
                     "SELECT request_id FROM final_acceptance_approvals WHERE task_id=t.task_id AND used=0 "
                     "ORDER BY created_at DESC LIMIT 1) WHERE t.source='real' "
-                    "AND coalesce(t.acceptance_state,'')<>'accepted' AND t.status NOT IN ('accepted','cancelled','paused','pool_closed') "
+                    f"AND coalesce(t.acceptance_state,'')<>'accepted' AND t.status NOT IN {TERMINAL_TASK_STATES} AND t.status<>'paused' "
                     + ignore +
                     "AND coalesce(t.cancel_state,'none') IN ('','none') "
                     "AND (a.request_id IS NULL OR (a.state IN ('pending','approved') AND a.expires_at>? "
@@ -5221,7 +5220,7 @@ class Service:
         if code:
             raise DomainError(code, f"拒绝切换主控：{msg}", exit_code=EXIT_BLOCKED)
         active = [t["task_id"] for t in self.store.rows("tasks")
-                  if t.get("status") not in ("accepted", "cancelled", "pool_closed")]
+                  if t.get("status") not in TERMINAL_TASK_STATES]
         if active:
             raise DomainError("active_task_exists",
                               f"存在未结束主任务（{active[-1]}），禁止中途切换主控端",
@@ -5237,7 +5236,7 @@ class Service:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 self._assert_live_controller_in_tx(conn, "变更主控端")
-                if conn.execute("SELECT 1 FROM tasks WHERE status NOT IN ('accepted','cancelled','pool_closed') LIMIT 1").fetchone():
+                if conn.execute(f"SELECT 1 FROM tasks WHERE status NOT IN {TERMINAL_TASK_STATES} LIMIT 1").fetchone():
                     raise DomainError("active_task_exists", "有活动任务，无法切换主控", exit_code=EXIT_BLOCKED)
                 if self._unconfirmed_write_locks(conn_override=conn):
                     raise DomainError("unconfirmed_write_lock", "存在未确认停写的写锁", exit_code=EXIT_BLOCKED)
@@ -5496,7 +5495,7 @@ class Service:
                                   f"绑定 {role} 与已有绑定 {other['role']} 指向同一宿主/会话身份",
                                   exit_code=EXIT_USAGE)
         for active in self.store.rows("tasks"):
-            if active["status"] in ("accepted", "cancelled", "pool_closed"):
+            if active["status"] in TERMINAL_TASK_STATES:
                 continue
             seen: set[tuple[str, str]] = set()
             for entry in self.normalize_plan(
@@ -5522,7 +5521,7 @@ class Service:
         # 重绑必须重新校验所有受影响未终态任务的物理独占目录（含冻结尝试工作区）
         affected_plan_task_ids: list[str] = []
         for active in self.store.rows("tasks"):
-            if active["status"] in ("accepted", "cancelled", "pool_closed"):
+            if active["status"] in TERMINAL_TASK_STATES:
                 continue
             plan_entries = self.normalize_plan(
                 json.loads(active["plan_json"]) if active.get("plan_json") else None
@@ -5550,7 +5549,7 @@ class Service:
                                   exit_code=EXIT_BLOCKED)
             for branch in self.store.rows("branches", session_key=role):
                 task = self.task(branch["task_id"])
-                if task["status"] in ("accepted", "cancelled", "pool_closed"):
+                if task["status"] in TERMINAL_TASK_STATES:
                     continue
                 branch_attempts = self.store.rows("attempts", task_id=task["task_id"], role=branch["role"])
                 if not branch_attempts:
@@ -6276,7 +6275,7 @@ class Service:
                 if _has_table(conn, "dispatch_pool_approvals"):
                     hidden |= frozenset(row[0] for row in conn.execute("SELECT task_id FROM dispatch_pool_approvals"))
         for task in tasks:
-            if task["status"] in ("accepted", "cancelled", "pool_closed") or task["task_id"] in hidden:
+            if task["status"] in TERMINAL_TASK_STATES or task["task_id"] in hidden:
                 continue
             try:
                 branch = self._mcp_branch(task["task_id"], endpoint)
@@ -6537,7 +6536,7 @@ class Service:
                               f"绑定代次已变更（请求 {expected_binding_generation}，当前 {binding.get('generation')}）",
                               exit_code=EXIT_BLOCKED)
         task = self.task(task_id)
-        if self._cancel_locked(task) or task["status"] in ("accepted", "cancelled"):
+        if self._cancel_locked(task) or task["status"] in TERMINAL_TASK_STATES:
             raise DomainError("claim_closed", "任务已取消/关闭，不能再领单",
                               exit_code=EXIT_BLOCKED)
         if not self._plan_confirmed(task_id):
@@ -6874,7 +6873,7 @@ class Service:
                               f"绑定代次已变更（请求 {expected_binding_generation}，当前 {binding.get('generation')}）",
                               exit_code=EXIT_BLOCKED)
         task = self.task(task_id)
-        if self._cancel_locked(task) or task["status"] in ("accepted", "cancelled"):
+        if self._cancel_locked(task) or task["status"] in TERMINAL_TASK_STATES:
             raise DomainError("task_closed", "任务已关闭或正取消，消息不再投递",
                               exit_code=EXIT_BLOCKED)
         branch = self._mcp_branch(task_id, endpoint)
@@ -6997,12 +6996,12 @@ class Service:
             raise DomainError("bad_task", "任务标题必填", exit_code=EXIT_USAGE)
         protected_start = self.source == "real" and self._production_mode and self._shared_setup_active
         tasks = self.store.rows("tasks") if protected_start or not allow_multiple else []
-        closed = {task["task_id"] for task in tasks if task["status"] in ("accepted", "cancelled", "pool_closed")} if protected_start else set()
+        closed = {task["task_id"] for task in tasks if task["status"] in TERMINAL_TASK_STATES} if protected_start else set()
         if any(branch["task_id"] not in closed and self.branch_pause_reason(branch)
                for branch in self.store.rows("branches")):
             raise DomainError("task_paused", "已有任务暂停待核对，禁止新建任务", exit_code=EXIT_BLOCKED)
         if not allow_multiple:
-            active = [t for t in tasks if t["status"] not in ("accepted", "cancelled", "pool_closed")]
+            active = [t for t in tasks if t["status"] not in TERMINAL_TASK_STATES]
             if active:
                 raise DomainError("active_task_exists",
                                   f"首版只支持一条主任务，当前活动任务：{active[0]['task_id']}")
@@ -7171,7 +7170,7 @@ class Service:
                         actor: str | None = None) -> dict[str, Any]:
         """缺原生停写证据时持久化暂停：保留尝试、绑定和写锁，停止后续派工。"""
         task = self.task(task_id)
-        if task.get("status") in ("accepted", "cancelled"):
+        if task.get("status") in TERMINAL_TASK_STATES:
             return task
         attempt = dict(self.attempt(task_id, role, no))
         branch = self.branch(task_id, role)
@@ -7237,7 +7236,7 @@ class Service:
         """取消第二步：与超时停写共用同一完整证据判定（保持 cancel_stop 独立授权隔离，不触发 stop_confirm 二次鉴权）；失败即暂停保锁。"""
         actor = self._resolve_controller_actor(actor, "确认取消停写", task_id=task_id)
         task = self.task(task_id)
-        if task["status"] in ("accepted", "cancelled"):
+        if task["status"] in TERMINAL_TASK_STATES:
             raise DomainError("task_closed", "任务已终态，迟到的停止回调不能改写",
                               exit_code=EXIT_BLOCKED)
         if task["status"] != "cancel_requested" and not self._cancel_locked(task):
@@ -7497,7 +7496,7 @@ class Service:
         old_no = spec["expected_attempt"]
         branch = self.branch(task_id, role)
         current = int(branch["current_attempt"] or 0)
-        if task["status"] in ("accepted", "cancelled", "cancel_requested") or task.get("cancel_state") in ("requested", "confirmed"):
+        if task["status"] in (*TERMINAL_TASK_STATES, "cancel_requested") or task.get("cancel_state") in ("requested", "confirmed"):
             raise DomainError("task_closed", "任务已取消或结束", exit_code=EXIT_BLOCKED)
         if (not self._plan_confirmed(task_id) or
                 any(b["role"] != role and self.branch_pause_reason(b)
@@ -7902,7 +7901,7 @@ class Service:
             ).fetchone()
             if (current is None or tuple(current)[:2] != (str(no), expected_state)
                     or current[2] not in (None, "", "none") or current[3] not in (None, "", "none")
-                    or current[4] in ("accepted", "cancelled", "cancel_requested")):
+                    or current[4] in (*TERMINAL_TASK_STATES, "cancel_requested")):
                 raise DomainError("manual_claim_state_changed", "手动领取状态已变化", exit_code=EXIT_BLOCKED)
             self._assert_frozen_workspace_identity(attempt, str(root))
             self._assert_isolated_lock(attempt, conn)
@@ -7949,7 +7948,7 @@ class Service:
         task = self.task(task_id)
         if (str(binding["generation"]) != generation or int(branch["current_attempt"] or 0) != attempt_no
                 or self.branch_pause_reason(branch) or self._cancel_locked(task)
-                or task["status"] in ("accepted", "cancelled", "cancel_requested")):
+                or task["status"] in (*TERMINAL_TASK_STATES, "cancel_requested")):
             raise DomainError("manual_workspace_unavailable", "当前绑定或尝试不能读回可用目录", exit_code=EXIT_BLOCKED)
         role = branch["role"]
         attempt = self.attempt(task_id, role, attempt_no)
@@ -8018,7 +8017,7 @@ class Service:
             ).fetchone()
             if (live is None or tuple(live)[:2] != (str(no), expected_state)
                     or live[2] not in (None, "", "none") or live[3] not in (None, "", "none")
-                    or live[4] in ("accepted", "cancelled", "cancel_requested")):
+                    or live[4] in (*TERMINAL_TASK_STATES, "cancel_requested")):
                 raise DomainError("worktree_claim_not_ready", "独立尝试状态已变化，拒绝领取", exit_code=EXIT_BLOCKED)
             self._assert_frozen_workspace_identity(attempt, attempt["target_workspace"])
             self._assert_isolated_lock(attempt, conn)
@@ -8597,7 +8596,7 @@ class Service:
             if len(role_list) != 1:
                 raise DomainError("worktree_retry_role", "独立重试必须且只能指定一个角色", exit_code=EXIT_USAGE)
             return self._dispatch_in_worktree(task, role_list[0], isolated_retry, actor)
-        if self._cancel_locked(task) or task["status"] in ("accepted", "cancelled"):
+        if self._cancel_locked(task) or task["status"] in TERMINAL_TASK_STATES:
             raise DomainError("task_closed", "任务处于暂停/取消/结束状态，拒绝派工",
                               exit_code=EXIT_BLOCKED)
         if not self._plan_confirmed(task_id):
@@ -9078,7 +9077,7 @@ class Service:
         return {"ok": True, "advanced": advanced}
 
     def _cancel_locked(self, task: dict[str, Any]) -> bool:
-        if (task.get("status") in ("cancel_requested", "cancelled", "paused")
+        if (task.get("status") in ("cancel_requested", "cancelled", "paused", "pool_closed")
                 or task.get("cancel_state") in ("requested", "confirmed")):
             return True
         try:
@@ -9462,7 +9461,7 @@ class Service:
                            "children_evidence_missing"}
             if exc.code in pause_codes:
                 task_cur = self.task(task_id)
-                if task_cur.get("status") not in ("accepted", "cancelled"):
+                if task_cur.get("status") not in TERMINAL_TASK_STATES:
                     branch = self.branch(task_id, role)
                     no = int(attempt_no or branch["current_attempt"] or 0)
                     att_cur = self.attempt(task_id, role, no) if no > 0 else None
@@ -9472,7 +9471,7 @@ class Service:
             raise
         except (TypeError, ValueError) as exc:
             task_cur = self.task(task_id)
-            if task_cur.get("status") not in ("accepted", "cancelled"):
+            if task_cur.get("status") not in TERMINAL_TASK_STATES:
                 branch = self.branch(task_id, role)
                 no = int(attempt_no or branch["current_attempt"] or 0)
                 att_cur = self.attempt(task_id, role, no) if no > 0 else None
@@ -9495,7 +9494,7 @@ class Service:
         else:
             actor = self._resolve_controller_actor(actor, "确认恢复/停写", task_id=task_id)
         task = self.task(task_id)
-        terminal_task = task.get("status") in ("accepted", "cancelled")
+        terminal_task = task.get("status") in TERMINAL_TASK_STATES
         branch = self.branch(task_id, role)
         no = int(attempt_no or branch["current_attempt"])
         if no != int(branch["current_attempt"] or 0):
@@ -10516,7 +10515,7 @@ class Service:
         if int(attempt_no) != int(branch["current_attempt"] or 0):
             raise DomainError("stale_attempt",
                               f"评审轮次 a{attempt_no} 不是当前轮次 a{branch['current_attempt']}")
-        if self.task(task_id)["status"] not in ("accepted", "cancelled"):
+        if self.task(task_id)["status"] not in TERMINAL_TASK_STATES:
             attempt = self.attempt(task_id, role, int(attempt_no))
             binding = self.binding(branch.get("session_key") or role) or {}
             if not self._same_attempt_target(attempt, binding):
@@ -10547,6 +10546,8 @@ class Service:
                                           exit_code=EXIT_BLOCKED, gaps=gaps)
             return {"ok": ok_state, "applied": False, "duplicate": True,
                     "code": existing["state"], "receipt": existing}
+        if self.task(task_id)["status"] == "pool_closed":
+            raise DomainError("task_closed", "任务已结束，不能添加评审", exit_code=EXIT_BLOCKED)
         if branch["status"] != "handed_back":
             raise DomainError("not_awaiting_review",
                               f"{role} 分支状态 {branch['status']}，不在待评审状态")
@@ -10831,7 +10832,8 @@ class Service:
             trow = conn.execute(
                 "SELECT cancel_state, status, acceptance_state FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
-            if trow and (str(trow[0] or "none") != "none" or str(trow[1] or "") in ("cancel_requested", "cancelled")):
+            if trow and (str(trow[0] or "none") != "none"
+                         or str(trow[1] or "") in ("cancel_requested", "cancelled", "pool_closed")):
                 raise DomainError("task_closed", "事务提交前检测到任务进入取消流程，拒绝终验", exit_code=EXIT_BLOCKED)
             if trow and str(trow[2] or "") == "accepted":
                 raise DomainError("already_accepted", "事务提交前检测到任务已完成终验，拒绝重复写入", exit_code=EXIT_BLOCKED)

@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -642,15 +643,48 @@ def session_id(role, output):
     return sid.strip() if isinstance(sid, str) and sid.strip() else None
 
 
+_AGY_PERMISSION_DENIED = re.compile(
+    r"\bpermission\s+check\s+failed\b.{0,8192}?\buser\s+denied\s+permission\b"
+    r"|\b(?:tool_permission_denied|user_denied_permission)\b",
+    re.I | re.S,
+)
+
+
+def _antigravity_tool_permission_denied(result):
+    if _AGY_PERMISSION_DENIED.search(result.stderr.decode("utf-8-sig", errors="replace")):
+        return True
+    output = result.stdout.decode("utf-8-sig", errors="replace")
+    try:
+        envelope = json.loads(output)
+    except (ValueError, RecursionError):
+        # Failed CLI invocations can report an error as plain text.
+        return bool(result.exit_code and not output.lstrip().startswith(("{", "["))
+                    and _AGY_PERMISSION_DENIED.search(output))
+    if not isinstance(envelope, dict):
+        return False
+
+    def matches(value, depth=3):
+        if isinstance(value, str):
+            return _AGY_PERMISSION_DENIED.search(value) is not None
+        if depth and isinstance(value, list):
+            return any(matches(item, depth - 1) for item in value)
+        if depth and isinstance(value, dict):
+            return any(matches(value.get(key), depth - 1) for key in ("code", "message", "reason", "detail", "details"))
+        return False
+
+    fields = ("error", "errors", "errorMessage", "diagnostic", "diagnostics")
+    if envelope.get("status") != "SUCCESS":
+        fields += ("code", "message")
+    return any(matches(envelope.get(field)) for field in fields)
+
+
 def _worker_outcome(role, result):
     if result.status != "exited":
         reason = {"timeout": "timed_out", "cancelled": "cancelled", "output_limit": "output_limit"}[result.status]
         return reason, reason, None
-    if role == "antigravity":
-        diagnostic = result.stderr + b"\n" + result.stdout
-        if re.search(rb"permission check failed for command[^\r\n]{0,2048}user denied permission", diagnostic, re.I):
-            return "cli_failed", "tool_permission_denied", None
     if result.exit_code:
+        if role == "antigravity" and _antigravity_tool_permission_denied(result):
+            return "cli_failed", "tool_permission_denied", None
         return "cli_failed", "cli_exit", None
     try:
         sid = session_id(role, result.stdout.decode("utf-8-sig"))
@@ -658,6 +692,8 @@ def _worker_outcome(role, result):
         sid = None
     if isinstance(sid, str) and 0 < len(sid) <= 256:
         return "completed", "completed", sid
+    if role == "antigravity" and _antigravity_tool_permission_denied(result):
+        return "cli_failed", "tool_permission_denied", None
     return "cli_failed", "output_parse", None
 
 
@@ -1210,9 +1246,11 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
     except JobDrainUnverified:
         outcome, reason, native_id = "launch_failed", "spawn_error", None
     except (KeyError, OSError, TypeError, ValueError) as exc:
-        outcome = "launch_failed"
+        outcome, native_id = "launch_failed", None
         if isinstance(exc, ValueError) and str(exc) == "bad_model_override":
             reason = "bad_model_override"
+        elif reason not in ("worktree_identity", "cli_pin", "prompt_invalid"):
+            reason = "spawn_error"
         win_error = getattr(exc, "winerror", None)
     finally:
         try:
@@ -1251,6 +1289,9 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                **verify_extra, **receipt_identity,
                **({"win32Error": win_error} if type(win_error) is int and 0 < win_error < 2**32 else {})}
     if outcome == "completed":
+        if role == "antigravity" and _antigravity_tool_permission_denied(result):
+            # Let the coordinator classify this only after checking the sealed Git diff.
+            receipt["toolPermissionDeniedObserved"] = True
         actual = _actual_model(role, stdout, native_id)
         if actual:
             receipt["actualModel"] = actual
@@ -1299,6 +1340,35 @@ def _completed_worker_result(future):
         # Return a failed lease without exposing the exception or retrying work.
         return {"outcome": "launch_failed", "reasonCode": "spawn_error", "exitCode": 1, "sessionSha256": "",
                 "outputSha256": hashlib.sha256(bytes(8)).hexdigest()}
+
+
+@dataclass
+class _WorkerRun:
+    run_id: str
+    future: Future
+    stop: threading.Event
+    finish_result: dict | None = None
+    finish_retry_at: float = 0.0
+    finish_retry_delay: int = 1
+
+    def poll(self, call, role):
+        """Return true once the finish request has a definitive response."""
+        if not self.future.done():
+            response = call(role, "headless_status", runId=self.run_id)
+            if response and not response.get("active"):
+                self.stop.set()
+            return False
+        if time.monotonic() < self.finish_retry_at:
+            return False
+        if self.finish_result is None:
+            self.finish_result = _completed_worker_result(self.future)
+        response = call(role, "headless_finish", runId=self.run_id, result=self.finish_result)
+        if not response or (response.get("ok") is False and response.get("code") == "headless_storage_unavailable"):
+            # Retain the exact stop evidence and keep this role occupied while the ledger recovers.
+            self.finish_retry_at = time.monotonic() + self.finish_retry_delay
+            self.finish_retry_delay = min(2 * self.finish_retry_delay, IDLE_WAIT_SECONDS)
+            return False
+        return True
 
 
 def main():
@@ -1421,16 +1491,9 @@ def main():
                     last_health_probe = time.monotonic()
                 for role in configured_roles:
                     if role in running:
-                        run_id, result, stop = running[role]
-                        if result.done():
-                            response = call(role, "headless_finish", runId=run_id, result=_completed_worker_result(result))
-                            if response:
-                                del running[role]
-                                del requests[role]
-                        else:
-                            response = call(role, "headless_status", runId=run_id)
-                            if response and not response.get("active"):
-                                stop.set()
+                        if running[role].poll(call, role):
+                            del running[role]
+                            del requests[role]
                         continue
                     if idle_until.get(role, 0) > time.monotonic():
                         continue
@@ -1448,7 +1511,7 @@ def main():
                             allow_opt_in=True, session_cache=session_cache,
                             enrollment_pin=enrollment_pins[role], repin_generation=repin_generations.get(role, 0),
                         )
-                        running[role] = (run["id"], result, stop)
+                        running[role] = _WorkerRun(run["id"], result, stop)
                     elif response:
                         del requests[role]
                         wait = response.get("waitSeconds")
@@ -1458,8 +1521,8 @@ def main():
                 wake = min((idle_until.get(role, 0) for role in configured_roles if role not in running), default=0)
                 time.sleep(max(1, min(IDLE_WAIT_SECONDS, wake - time.monotonic())) if not running else 1)
         finally:
-            for _, _, stop in running.values():
-                stop.set()
+            for run in running.values():
+                run.stop.set()
     return 0
 
 

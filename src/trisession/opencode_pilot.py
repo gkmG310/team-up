@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 from .adapters import HostBridgeAdapter
 from .approval import ApprovalQueue
-from .core import DomainError, EXIT_BLOCKED, canonical, parse_timestamp, utcnow
+from .core import TERMINAL_TASK_STATES, DomainError, EXIT_BLOCKED, canonical, parse_timestamp, utcnow
 from .mcp_server import EndpointError
 
 
@@ -33,7 +33,7 @@ def _pending(service, task, attempt, binding, state):
     if (branch["harness"] != "opencode" or branch["session_key"] != "opencode"
             or str(branch["current_attempt"]) != str(number) or attempt["state"] != state
             or service.branch_pause_reason(branch) or service._cancel_locked(task)
-            or task["status"] in ("accepted", "cancelled", "cancel_requested")
+            or task["status"] in (*TERMINAL_TASK_STATES, "cancel_requested")
             or not service._plan_confirmed(task["task_id"])
             or json.loads(attempt.get("worktree_json") or "{}").get("dispatch_mode") != "opencode_native"):
         raise DomainError("opencode_wake_stale", "OpenCode 冻结派工已失效", exit_code=EXIT_BLOCKED)
@@ -54,7 +54,7 @@ def _pending(service, task, attempt, binding, state):
             (task["task_id"], role, str(number)),
         ).fetchone()
         if (not row or row[0] != state or row[1] != attempt.get("native_delivery_json")
-                or row[2] not in (None, "", "none") or row[3] in ("accepted", "cancelled", "cancel_requested")
+                or row[2] not in (None, "", "none") or row[3] in (*TERMINAL_TASK_STATES, "cancel_requested")
                 or row[4] not in (None, "", "none")):
             raise DomainError("opencode_wake_stale", "OpenCode 冻结派工已变化", exit_code=EXIT_BLOCKED)
         service._assert_frozen_workspace_identity(attempt, attempt["target_workspace"])

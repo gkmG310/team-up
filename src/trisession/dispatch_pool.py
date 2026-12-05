@@ -29,6 +29,11 @@ _REASON_ZH = {
 }
 
 
+def _rescue_eligible(card):
+    return (card["state"] == "failed_exhausted" and card["assignedRole"] != "codex"
+            and card["reasonCode"] != "verify_hook_config_invalid")
+
+
 def _require_transaction(conn):
     if not conn.in_transaction or conn.execute("PRAGMA query_only").fetchone()[0]:
         raise ValueError("pool_write_transaction_required")
@@ -122,7 +127,7 @@ def allocate(conn, task_id, approved, role, run_key):
     rescue = False
     if not eligible and approved["rescueByLead"] and role == "codex" and not active and not any(
             card["state"] == "queued" for card in cards):
-        eligible = [card for card in cards if card["state"] == "failed_exhausted"]
+        eligible = [card for card in cards if _rescue_eligible(card)]
         rescue = True
     if not eligible:
         return None
@@ -261,7 +266,7 @@ def projection(conn, task_id, approved):
     cards = _ordered_cards(conn, task_id, approved)
     passed = sum(card["state"] in PASS_STATES for card in cards)
     failed = sum(card["state"] in ("failed_exhausted", "rescue_failed") for card in cards)
-    awaiting_rescue = approved["rescueByLead"] and any(card["state"] == "failed_exhausted" for card in cards)
+    awaiting_rescue = approved["rescueByLead"] and any(_rescue_eligible(card) for card in cards)
     terminal = passed + failed == len(cards) and not awaiting_rescue
     runs = {row[0]: (row[1], row[2]) for row in conn.execute(
         "SELECT run_key,started_at,ended_at FROM dispatch_pool_runs WHERE task_id=?", (task_id,)
@@ -307,6 +312,10 @@ def final_material(conn, task_id, approved):
         if (not rounds or [tuple(row[:2]) for row in rounds] != expected
                 or tuple(rounds[-1][2:4]) != (card["assignedRole"], card["runKey"])
                 or rounds[-1][5] != card["state"]):
+            raise ValueError("pool_run_history_changed")
+        if rescued and not _rescue_eligible({
+            "state": rounds[-2][5], "assignedRole": rounds[-2][2], "reasonCode": rounds[-2][6],
+        }):
             raise ValueError("pool_run_history_changed")
         for index, row in enumerate(rounds):
             number, rescue, role, run, execution, outcome, reason, worktree, delivery = row

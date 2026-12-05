@@ -135,6 +135,20 @@ class TeamUpCliTests(unittest.TestCase):
         self.assertEqual((result["event"], result["taskRef"]), ("failed", _public_ref("TASK", native)))
         result = self.invoke_wait("--task", request, "--until", "collect_ready", "--timeout", "5", expected=1)
         self.assertEqual((result["event"], result["code"]), ("failed", "all_cards_failed"))
+        code, projects = self.request("GET", "/api/projects", headers=self.browser)
+        self.assertEqual((code, projects["taskStates"][_public_ref("TASK", native)]["terminal_state"]), (200, "failed"))
+
+    def test_wait_detects_failed_live_phase_without_a_start_request_link(self):
+        task_ref = "TASK-ABCDEF01"
+        snapshot = {"projectId": "proj-default", "task": {"id": task_ref,
+                    "stage": {"label": "工单已结束 · 未验收"}}, "agents": []}
+        server, _, call, _ = self.fixture._start_server(cli_token=self.token, snapshot=snapshot)
+        result = self.invoke_wait("--task", task_ref, "--until", "terminal", "--timeout", "1", port=server.server_port)
+        self.assertEqual((result["event"], result["taskRef"]), ("failed", task_ref))
+        result = self.invoke_wait("--task", task_ref, "--until", "accepted", "--timeout", "1",
+                                  expected=1, port=server.server_port)
+        self.assertEqual((result["event"], result["code"]), ("failed", "pool_failed"))
+        self.assertFalse(any(args.args == ("task_draft_status",) for args in call.call_args_list))
 
     def test_wait_sse_keeps_browser_origin_gate_and_cli_token_boundary(self):
         path = "/api/events?stream=1&project_id=proj-default"
@@ -557,6 +571,21 @@ class TeamUpCliTests(unittest.TestCase):
             self.assertEqual(connection.call_args.kwargs["timeout"], 135)
             wb.call("/api/projects")
             self.assertEqual(connection.call_args.kwargs["timeout"], 35)
+
+    def test_empty_export_selectors_never_export_all(self):
+        wb = teamup_cli.Workbench.__new__(teamup_cli.Workbench)
+        wb.port, wb.token = self.server.server_port, self.token
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "accepted.bundle"
+            for selector in ("--role", "--card"):
+                with self.subTest(selector=selector):
+                    args = teamup_cli.parser().parse_args(["export", "--task", "TASK-AABBCCDD",
+                                                           "--out", str(target), selector, ""])
+                    with self.assertRaises(teamup_cli.CliError) as error:
+                        teamup_cli.run(args, wb)
+                    self.assertEqual(error.exception.code, "invalid_export_query")
+                    self.assertFalse(target.exists())
+        self.assertNotIn("export_project_bundle", [operation for operation, _ in self.requests])
 
     def test_export_help_and_exclusive_output(self):
         for command, expected in (("dispatch", ["participants", "modelOverrides", "8000", "/**"]),

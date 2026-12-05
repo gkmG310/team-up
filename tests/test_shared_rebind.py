@@ -191,7 +191,7 @@ class SessionRebindTests(TestCase):
         self.assertEqual(self.issue()["code"], "rebind_active_attempt")
         self.assertEqual(self.fixture.decide(card)["code"], "rebind_active_attempt")
         with self.service.store.connect() as conn:
-            conn.execute("UPDATE tasks SET status='cancelled' WHERE task_id=?", (task,))
+            conn.execute("UPDATE tasks SET status='pool_closed' WHERE task_id=?", (task,))
         self.assertEqual(self.fixture.decide(card)["state"], "committed")
         self.assertEqual(self.service.store.rows("attempts", task_id=task, role=self.role)[0]["state"],
                          "manual_awaiting_claim")

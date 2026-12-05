@@ -11,7 +11,7 @@ import threading
 import time
 import unittest
 from dataclasses import replace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from scripts import headless_desktop as desktop
 from trisession import headless_coordinator as coordinator
@@ -298,11 +298,99 @@ class HeadlessDesktopTests(unittest.TestCase):
         succeeding.set_result({"outcome": "completed"})
         self.assertIs(desktop._completed_worker_result(succeeding), succeeding.result())
 
+    def test_worker_finish_retries_the_same_receipt_until_storage_recovers(self):
+        from concurrent.futures import Future
+
+        future = Future()
+        receipt = {"outcome": "cancelled", "reasonCode": "cancelled", "exitCode": 1,
+                   "sessionSha256": "", "outputSha256": "a" * 64}
+        future.set_result(receipt)
+        run = desktop._WorkerRun("e" * 64, future, threading.Event())
+        unavailable = {"ok": False, "code": "headless_storage_unavailable"}
+        call = Mock(side_effect=[unavailable, {}, unavailable, unavailable, {"ok": True, "state": "blocked"}])
+        with (
+            patch.object(desktop.time, "monotonic") as clock,
+            patch.object(desktop, "_completed_worker_result", wraps=desktop._completed_worker_result) as completed,
+        ):
+            for when, calls, settled in ((0, 1, False), (0.9, 1, False), (1, 2, False), (2.9, 2, False),
+                                         (3, 3, False), (6.9, 3, False), (7, 4, False), (11.9, 4, False),
+                                         (12, 5, True)):
+                clock.return_value = when
+                self.assertEqual(run.poll(call, "antigravity"), settled)
+                self.assertEqual(call.call_count, calls)
+            completed.assert_called_once_with(future)
+        for sent in call.call_args_list:
+            self.assertEqual(sent.args, ("antigravity", "headless_finish"))
+            self.assertEqual(sent.kwargs["runId"], run.run_id)
+            self.assertIs(sent.kwargs["result"], receipt)
+        self.assertFalse(run.stop.is_set())
+
+    def test_worker_poll_preserves_cancellation_and_definitive_finish_reply(self):
+        from concurrent.futures import Future
+
+        future = Future()
+        run = desktop._WorkerRun("f" * 64, future, threading.Event())
+        call = Mock(side_effect=[{"ok": True, "active": False}, {"ok": False, "code": "headless_run_stale"}])
+        self.assertFalse(run.poll(call, "antigravity"))
+        self.assertTrue(run.stop.is_set())
+        call.assert_called_once_with("antigravity", "headless_status", runId=run.run_id)
+        receipt = {"outcome": "cancelled"}
+        future.set_result(receipt)
+        self.assertTrue(run.poll(call, "antigravity"))
+        call.assert_called_with("antigravity", "headless_finish", runId=run.run_id, result=receipt)
+
     def test_antigravity_permission_refusal_remains_a_bounded_failure(self):
         log = b"permission check failed for command dir: user denied permission to run command"
-        child = HeadlessProcessResult("exited", 0, b'{"status":"SUCCESS","session_id":"fixture"}', log)
-        self.assertEqual(desktop._worker_outcome("antigravity", child), ("cli_failed", "tool_permission_denied", None))
-        self.assertNotEqual(desktop._worker_outcome("dsh", child)[1], "tool_permission_denied")
+        multiline = b"permission check failed for edit tool:\nfile selection\nuser denied permission to edit"
+        error = b'{"status":"ERROR","error":{"code":"tool_permission_denied"}}'
+        reply = json.dumps({"status": "SUCCESS", "conversation_id": "fixture", "response": log.decode()}).encode()
+        for child in (HeadlessProcessResult("exited", 1, b"", multiline),
+                      HeadlessProcessResult("exited", 1, log, b""),
+                      HeadlessProcessResult("exited", 1, error, b""),
+                      HeadlessProcessResult("exited", 0, error, b"")):
+            self.assertEqual(desktop._worker_outcome("antigravity", child),
+                             ("cli_failed", "tool_permission_denied", None))
+            self.assertNotEqual(desktop._worker_outcome("dsh", child)[1], "tool_permission_denied")
+        child = HeadlessProcessResult("exited", 0, reply, b"")
+        self.assertEqual(desktop._worker_outcome("antigravity", child), ("completed", "completed", "fixture"))
+        self.assertFalse(desktop._antigravity_tool_permission_denied(child))
+
+    def test_antigravity_cli_permission_observation_does_not_override_scoped_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            workspace = root / "attempts" / ("a" * 32)
+            workspace.mkdir(parents=True)
+            identity = directory_physical_identity(str(workspace))
+            run = {"id": "f" * 64, "workspace": str(workspace),
+                   "workspaceIdentity": [str(identity["dev"]), str(identity["ino"])]}
+            log = b"permission check failed for edit tool:\nuser denied permission"
+            reply = json.dumps({"status": "SUCCESS", "conversation_id": "fixture", "response": log.decode()}).encode()
+            attempt = {"task_id": "T-fixture", "role": "antigravity", "attempt_no": "1", "state": "claimed"}
+            service = Mock()
+            service._manual_worktree_acl.return_value = (workspace, Mock(), (1, 2))
+            service._worktree_validate.return_value = {"staging_repo": str(root), "branch": "fixture", "base": "0" * 40}
+            service._attempt_receipt.return_value = {"receipt_id": "CLAIM"}
+            with (
+                patch.object(desktop, "verified_cli", side_effect=lambda *_a, **_kw: fixture_cli(root / "agy.exe")),
+                patch.object(desktop, "run_headless_process") as launch,
+                patch("trisession.attempt_worktree._verify_tree_paths"),
+                patch("trisession.attempt_worktree._worktree_metadata"),
+                patch("trisession.attempt_worktree._git", return_value=b"ok.py\0"),
+                patch("trisession.attempt_worktree._headless_untracked_files", return_value=[]),
+                patch.object(coordinator, "pin_material", side_effect=[("one.json", ""), ("two.json", "")]),
+                patch.object(coordinator, "_run_tool", return_value={"state": "accepted", "receiptId": "RCP"}),
+            ):
+                for stderr in (b"", log):
+                    launch.return_value = HeadlessProcessResult("exited", 0, reply, stderr)
+                    receipt = desktop.run_job("antigravity", {}, root, run, threading.Event())
+                    self.assertTrue(coordinator._result_valid(receipt), receipt)
+                    self.assertEqual(receipt.get("toolPermissionDeniedObserved", False), bool(stderr))
+                    self.assertFalse(coordinator._result_valid({**receipt, "toolPermissionDeniedObserved": 1}))
+                    (workspace / "ok.py").write_text("value = 1\n", encoding="utf-8")
+                    result = coordinator._finish(service, Mock(), Mock(), attempt,
+                                                 {"source": "headless_cli_job", "run": run["id"]}, receipt)
+                    self.assertEqual(result, {"ok": True, "state": "accepted", "receiptId": "RCP"})
+            service._hold_manual_worktree.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "requires a real Windows Job Object")
     def test_pre_resume_timeout_drains_windows_job_before_returning(self):
@@ -485,9 +573,56 @@ class HeadlessDesktopTests(unittest.TestCase):
         self.assertEqual(diagnostic, {"reasonCode": "headless_cli_exit_1"})
         self.assertEqual(coordinator.public_diagnostic("antigravity", "headless_cli_exit_1",
                          {"diagnostic": diagnostic, "result": result, "run": "private-run"}), diagnostic)
-        for patch in ({"reasonCode": "private raw error"}, {"exitCode": 0}, {"win32Error": 5}):
+        for patch in ({"reasonCode": "private raw error"}, {"exitCode": 0}, {"win32Error": 5},
+                      {"toolPermissionDeniedObserved": True}):
             self.assertFalse(coordinator._result_valid({**result, **patch}))
         self.assertIsNone(coordinator.public_diagnostic("antigravity", "unregistered blocker", {}))
+
+    def test_overdue_and_interrupted_lease_can_record_failure_without_cli_identity(self):
+        role, run_id, proof = "antigravity", "e" * 64, "f" * 64
+        with fixture_cli(Path("agy.exe")) as held:
+            identity = desktop._execution_identity(role, held)
+        wrong = {**identity, "cliVersion": "2.0"}
+        result = {"outcome": "launch_failed", "reasonCode": "cli_pin", "exitCode": 0,
+                  "outputSha256": "a" * 64, "sessionSha256": ""}
+        completed = {**result, "outcome": "completed", "reasonCode": "completed", "sessionSha256": "b" * 64}
+        request = {"op": "headless_finish", "role": role, "runnerProof": proof, "runId": run_id}
+        service = Mock()
+        service.store.lock.return_value = nullcontext()
+        service.op_lock = nullcontext()
+        service._load_deployment.return_value = ({"id": "fixture"}, {})
+        service._headless_runner_roles = (role,)
+        service._headless_runner_credential_sha = hashlib.sha256(proof.encode()).hexdigest()
+        caller = Mock(session_id=7)
+        with (
+            patch.object(coordinator, "enabled", return_value=True),
+            patch.object(coordinator, "require_medium_dsh"),
+            patch.object(coordinator, "_headless_runtime_for"),
+            patch.object(coordinator, "_finish") as finish,
+            patch.object(coordinator.time, "time", return_value=50),
+        ):
+            for state, deadline, code in (("claimed", 49, "headless_result_overdue"),
+                                           ("needs_verification", 51, "headless_coordinator_interrupted")):
+                with self.subTest(state=state):
+                    lease = {"source": "headless_cli_job", "state": "issued", "run": run_id,
+                             "deadline": deadline, "desktopSession": 7, "cliIdentity": identity}
+                    attempt = {"task_id": "T-fixture", "role": role, "attempt_no": "1", "state": state,
+                               "worktree_json": '{"execution_origin":"headless_cli"}',
+                               "native_delivery_json": json.dumps(lease)}
+                    service.store.rows.return_value = [attempt]
+                    service._hold_manual_worktree.reset_mock()
+                    for denied in ({**result, "cliIdentity": wrong}, completed):
+                        response = coordinator.handle(service, {**request, "result": denied}, caller)
+                        self.assertEqual(response, {"ok": False, "code": "headless_cli_identity_unverified"})
+                    service._hold_manual_worktree.assert_not_called()
+                    for readback in (result, {**result, "reasonCode": "spawn_error"}, {**completed, "cliIdentity": identity}):
+                        response = coordinator.handle(service, {**request, "result": readback}, caller)
+                        self.assertEqual(response, {"ok": True, "state": "blocked", "code": code})
+                        persisted = service._hold_manual_worktree.call_args.args[0]
+                        self.assertEqual(coordinator._lease(persisted), {
+                            **lease, "state": "failed", "diagnostic": {"reasonCode": code}, "result": readback,
+                        })
+            finish.assert_not_called()
 
     def test_successful_cli_with_no_changes_has_distinct_diagnostic(self):
         service = Mock()
@@ -508,6 +643,17 @@ class HeadlessDesktopTests(unittest.TestCase):
         self.assertEqual(service._hold_manual_worktree.call_args.kwargs,
                          {"reason_code": "headless_no_project_changes"})
         self.assertIsNotNone(coordinator.public_diagnostic("antigravity", raised.exception.code, {}))
+
+        service._hold_manual_worktree.reset_mock()
+        with patch("trisession.attempt_worktree._verify_tree_paths"), \
+             patch("trisession.attempt_worktree._worktree_metadata"), \
+             patch("trisession.attempt_worktree._git", return_value=b""):
+            with self.assertRaises(DomainError) as denied:
+                coordinator._finish(service, Mock(), Mock(), attempt, {"source": "headless_cli_job"},
+                                    {**result, "toolPermissionDeniedObserved": True})
+        self.assertEqual(denied.exception.code, "headless_tool_permission_denied")
+        service._hold_manual_worktree.assert_called_once_with(ANY, reason_code="headless_tool_permission_denied")
+        self.assertIsNotNone(coordinator.public_diagnostic("antigravity", denied.exception.code, {}))
 
         service._hold_manual_worktree.reset_mock()
         service._check_exclusive_paths.side_effect = DomainError("exclusive_path_violation", "outside scope")
@@ -1113,6 +1259,18 @@ class HeadlessDesktopTests(unittest.TestCase):
             self.assertIn("--conversation", rw_argv2)
             self.assertEqual(rw_argv2[rw_argv2.index("--conversation") + 1], "ag-rw-1")
             self.assertIn("[VERIFY_REWORK_FEEDBACK]", rw_argv2[rw_argv2.index("--print") + 1])
+
+            # A plain exception launching the next turn must not reuse the first turn's reason.
+            with patch.object(Path, "home", return_value=root), \
+                 patch.object(desktop, "run_headless_process", side_effect=[
+                     HeadlessProcessResult("exited", 0, ag_t1, b""), OSError("private spawn exception"),
+                 ]), \
+                 patch.object(desktop.verify_hooks, "run_lease_verify_hooks", return_value={
+                     "configured": True, "blockedHandback": True, "reasonCode": "verify_hook_failed",
+                 }):
+                failed = desktop.run_job("antigravity", ag_pin, root, mat_run, threading.Event())
+            self.assertTrue(coordinator._result_valid(failed), failed)
+            self.assertEqual((failed["outcome"], failed["reasonCode"]), ("launch_failed", "spawn_error"))
 
             # When contextRatio >= 0.70 on Turn 1, Turn 2 RESETS fresh session (no --conversation)
             ag_high = json.dumps({"status": "SUCCESS", "conversation_id": "ag-hi-1", "usage": {"context_ratio": 0.75}}).encode("utf-8")

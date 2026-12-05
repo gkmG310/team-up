@@ -117,6 +117,17 @@ class RepinTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'repin_runtime_unverified'):
             self.decide(card, verify_idle=lambda _: False)
 
+    def test_pool_closed_releases_repin_but_unconfirmed_writes_still_block(self):
+        task_id = self.service.create_task(title="Pool run", scope="Fixture")["task"]["task_id"]
+        with self.assertRaisesRegex(ValueError, "repin_active_task"):
+            self.propose()
+        with self.service.store.connect() as conn:
+            conn.execute("UPDATE tasks SET status='pool_closed' WHERE task_id=?", (task_id,))
+        self.assertEqual(self.decide(self.propose())["state"], "approved")
+        self.service._unconfirmed_write_locks = lambda **_: ["retained write lock"]
+        with self.assertRaisesRegex(ValueError, "repin_write_locked"):
+            self.propose()
+
     def test_browser_replay_reuses_the_pending_card_without_approving_it(self):
         kwargs = dict(role="dsh", initial_pin=self.pin, desktop_session=2, observe=self.observe,
                       verify_idle=lambda _: True, reuse_pending=True)

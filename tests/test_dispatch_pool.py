@@ -85,6 +85,30 @@ class DispatchPoolTest(unittest.TestCase):
                           (native, role, write_state, json.dumps(delivery)))
         self.conn.commit()
 
+    def test_rescue_skips_invalid_hook_configuration_and_cannot_retry_codex_itself(self):
+        for index, role, reason in (
+                ("c", "codex", "headless_no_project_changes"),
+                ("d", "dsh", "verify_hook_config_invalid")):
+            with self.subTest(role=role, reason=reason), self.conn:
+                task = "fixture-" + index
+                run = index * 64
+                execution = "T-20261205-010100-" + index * 6
+                approved = normalize_dispatch_pool({"rescueByLead": True, "cards": [
+                    definition("only", [role], "fixture.py", limit=1),
+                ]}) | {"baseCommit": "c" * 40}
+                self.conn.execute("BEGIN IMMEDIATE")
+                initialize(self.conn, task, approved)
+                self.assertIsNotNone(allocate(self.conn, task, approved, role, run))
+                bind_execution(self.conn, task, approved, role, run, execution)
+                lease = {"run": run, "state": "failed", "diagnostic": {"reasonCode": reason}}
+                self.conn.execute("INSERT INTO attempts (task_id,role,attempt_no,state,write_state,"
+                                  "worktree_json,native_delivery_json) VALUES (?,?,'1','needs_verification',"
+                                  "'stopped','{}',?)", (execution, role, json.dumps(lease)))
+                self.assertEqual(record_outcome(self.conn, task, approved, role, run, verified_sealed=True,
+                                                reason=reason), "failed_exhausted")
+                self.assertIsNone(allocate(self.conn, task, approved, "codex", "e" * 64))
+                self.assertTrue(projection(self.conn, task, approved)["terminal"])
+
     def test_next_card_does_not_wait_for_other_worker_and_replay_is_exact(self):
         self.assertIsNone(self.take("kimicode", "1"))
         first = self.take("dsh", "2")

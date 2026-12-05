@@ -151,6 +151,11 @@ _DRAFT_ASSIGNMENT = re.compile(
 )
 _DRAFT_REMOVE = re.compile(r"(?:移除|取消|去掉)\s*([^。！？!?]+)[。！？!?]?", re.I)
 DRAFT_STATES = {"pending", "queued", "stale", "expired", "rejected", "committed", "cancelled"}
+_TASK_FAILURE_CODES = ("all_workers_blocked", "all_cards_failed", "pool_partial_disallowed")
+_TERMINAL_PHASES = {"已验收": "accepted", "已验收 · 当前待核": "accepted", "已取消": "cancelled",
+                    "工单已结束 · 未验收": "failed"}
+_TERMINAL_TASK_STATES = {"accepted", "completed", "done", "closed", "cancelled",
+                         "pool_closed", "failed", "rejected", "expired"}
 DRAFT_ERRORS = {
     "external_write_paths_required": 400,
     "project_repo_invalid": 400,
@@ -1712,7 +1717,7 @@ def make_handler(
                 "event_id": f"coord:{raw_task_id}:pool:{pool_digest.hexdigest()[:24]}",
             })
         phase = (task_obj.get("stage") or {}).get("label")
-        wake_state = {"已验收": "accepted", "已取消": "cancelled", "工单已结束 · 未验收": "failed"}.get(phase)
+        wake_state = _TERMINAL_PHASES.get(phase)
         if wake_state is None and _task_collect_ready(task_obj, agents):
             wake_state = "collect_ready"
         if wake_state:
@@ -1807,7 +1812,8 @@ def make_handler(
             meta = {"discussionId": discussion_id} if discussion_id else {}
             accepted = state == "committed" and result.get("taskAccepted") is True
             cancelled = state == "committed" and result.get("taskCancelled") is True
-            if linked and linked[1] in ("completed", "cancelled"):
+            failed = state == "committed" and result.get("taskFailure") in _TASK_FAILURE_CODES
+            if linked and linked[1] in ("completed", "cancelled", "failed"):
                 return
             if state in ("pending", "queued", "committed") or submit:
                 ok = state in ("pending", "queued", "committed")
@@ -1835,7 +1841,7 @@ def make_handler(
                 usage_telemetry.record_event(conn, strict=False, category="ops", action="task_completed",
                                              task_id=task_id, outcome="ok", source="protected_backend",
                                              entity_id=task_id, dedup_key=f"snap_task_completed:{task_id}")
-            stored_state = "completed" if accepted else "cancelled" if cancelled else state
+            stored_state = "completed" if accepted else "cancelled" if cancelled else "failed" if failed else state
             usage_telemetry.upsert_draft_link(conn, request_id=request_id, task_id=task_id, state=stored_state)
             updated = project_store.observe_cli_dispatch(conn, request_id, state, task_id)
             conn.commit()
@@ -2263,7 +2269,7 @@ def make_handler(
                     body["taskAccepted"] = True
                 elif result.get("taskCancelled") is True:
                     body["taskCancelled"] = True
-                elif result.get("taskFailure") in ("all_workers_blocked", "all_cards_failed", "pool_partial_disallowed"):
+                elif result.get("taskFailure") in _TASK_FAILURE_CODES:
                     body["taskFailure"] = result["taskFailure"]
             if shared or db_state["path"] is not None:
                 try:
@@ -2366,6 +2372,14 @@ def make_handler(
             with db_lock, closing(self._open_db()) as conn:
                 projects = project_store.list_projects(conn, include_archived=include_archived)
                 task_states = project_store.list_workbench_task_states(conn)
+                terminal_states = {(request_id, task_id): end for request_id, task_id, end in conn.execute(
+                    "SELECT request_id, task_id, state FROM telemetry_draft_links "
+                    "WHERE state IN ('completed','cancelled','failed') AND task_id != ''"
+                )}
+            for task_id, task in task_states.items():
+                end = terminal_states.get((task.get("request_id"), task_id))
+                if end:
+                    task["terminal_state"] = "accepted" if end == "completed" else end
             self._draft_json(200, {"ok": True, "projects": projects, "taskStates": task_states})
 
         def _cli_task_lookup(self, conn, ref):
@@ -2469,7 +2483,7 @@ def make_handler(
                 if not task or task["phase"] is None:
                     self._draft_error(404, "unknown_task")
                     return
-                terminal = {"已验收": "accepted", "已取消": "cancelled"}.get(task["phase"])
+                terminal = _TERMINAL_PHASES.get(task["phase"])
                 self._draft_json(200, {"ok": True, "eventCursor": cursor,
                                       "task": {**task, "startState": "committed", "terminalState": terminal}})
                 return
@@ -2506,12 +2520,12 @@ def make_handler(
             if start == "committed":
                 task.update(self._cli_history_fields(task, task_ref))
             failure = result.get("taskFailure")
-            if failure not in ("all_cards_failed", "pool_partial_disallowed", "all_workers_blocked"):
+            if failure not in _TASK_FAILURE_CODES:
                 failure = None
             terminal = ("accepted" if result.get("taskAccepted") is True else
                         "cancelled" if result.get("taskCancelled") is True or start == "cancelled" else
                         "failed" if failure else
-                        {"已验收": "accepted", "已取消": "cancelled"}.get(task.get("phase")))
+                        _TERMINAL_PHASES.get(task.get("phase")))
             phase = {"accepted": "已验收", "cancelled": "已取消", "failed": "工单已结束 · 未验收"}.get(terminal) or task.get("phase")
             self._draft_json(200, {
                 "ok": True, "eventCursor": cursor,
@@ -3180,8 +3194,15 @@ def make_handler(
                     self._draft_error(503, "draft_unavailable")
                     return
                 if isinstance(result, dict) and result.get("ok") is True and result.get("state") == "cancelled":
-                    if DRAFT_ID.fullmatch(str(result.get("taskRef") or "")):
-                        _observe_draft({"requestId": result["taskRef"], "state": "cancelled"})
+                    reply_ref = result.get("taskRef")
+                    canonical = raw_base_id.lower() if DRAFT_ID.fullmatch(raw_base_id) else raw_base_id
+                    if reply_ref != canonical:
+                        self._draft_error(503, "draft_unavailable")
+                        return
+                    if DRAFT_ID.fullmatch(canonical):
+                        _observe_draft({"requestId": canonical, "state": "cancelled"})
+                    elif isinstance(state, SharedWindowState):
+                        state.refresh_now()
                     self._draft_json(200, result)
                 elif isinstance(result, dict) and result.get("code") == "cancel_stop_unconfirmed":
                     self._draft_json(409, result)
@@ -3211,6 +3232,7 @@ def make_handler(
                     self._draft_error(409, "draft_start_pending")
                     return
 
+            verified_live_ref = ""
             if action in ("delete", "archive"):
                 snapshot, online, _ = self._snapshot()
                 id_cands = _task_id_candidates(task_ref)
@@ -3229,37 +3251,31 @@ def make_handler(
                             )
                     except Exception:
                         looks_live_id = True
-                if looks_live_id and (not online or not isinstance(snapshot, dict)):
+                snap_task = snapshot.get("task") if online and isinstance(snapshot, dict) else None
+                snap_tid = str(snap_task.get("id") or "") if isinstance(snap_task, dict) else ""
+                canon_req = _canonical_task_ref(raw_base_id)
+                matches_live = bool(snap_tid and (raw_base_id == snap_tid or canon_req == _canonical_task_ref(snap_tid)))
+                if looks_live_id and production_blueprints and re.fullmatch(r"TASK-[0-9A-F]{8}", canon_req):
+                    selected, _ = self._selected_task_snapshot(canon_req)
+                    if not selected:
+                        self._draft_error(409, "live_task_status_unverified")
+                        return
+                    snap_task = selected["task"]
+                    matches_live = True
+                    verified_live_ref = canon_req
+                if looks_live_id and not matches_live and (not online or not isinstance(snapshot, dict)):
                     self._draft_error(409, "live_task_status_unverified")
                     return
-                if online and isinstance(snapshot, dict):
-                    snap_task = snapshot.get("task") if isinstance(snapshot.get("task"), dict) else {}
-                    snap_tid = str(snap_task.get("id") or "")
-                    canon_snap = _canonical_task_ref(snap_tid) if snap_tid else ""
-                    canon_req = _canonical_task_ref(raw_base_id)
-                    matches_live = bool(snap_tid and (raw_base_id == snap_tid or (canon_snap and canon_req == canon_snap)))
-                    if matches_live:
-                        stage_obj = snap_task.get("stage") if isinstance(snap_task.get("stage"), dict) else {}
-                        stage_label = str(stage_obj.get("label") or "").strip()
-                        lifecycle = str(snap_task.get("lifecycle") or snap_task.get("state") or snap_task.get("status") or "").lower()
-                        stardust = snapshot.get("stardust") if isinstance(snapshot.get("stardust"), dict) else {}
-                        q_counts = snapshot.get("queueCounts") if isinstance(snapshot.get("queueCounts"), dict) else (
-                            stardust.get("queueCounts") if isinstance(stardust.get("queueCounts"), dict) else {}
-                        )
-                        raw_pend = q_counts.get("pendingCount", q_counts.get("pending", 0))
-                        pending_cnt = int(raw_pend) if isinstance(raw_pend, int) else 0
-                        waiting = stardust.get("notification") == "pending_approval"
-                        is_terminal = (
-                            lifecycle in ("committed", "accepted", "completed", "done", "closed", "cancelled", "rejected", "expired", "failed")
-                            or stage_label in ("已验收", "已取消", "工单已结束 · 未验收")
-                        )
-                        safe_stop_archive = action == "archive" and stage_label in ("已取消", "工单已结束 · 未验收")
-                        if not is_terminal or ((pending_cnt > 0 or waiting) and not safe_stop_archive):
-                            err_code = "active_live_task_cannot_delete" if action == "delete" else "active_live_task_cannot_archive"
-                            self._draft_error(409, err_code)
-                            return
+                if matches_live:
+                    stage_obj = snap_task.get("stage") if isinstance(snap_task.get("stage"), dict) else {}
+                    stage = str(stage_obj.get("label") or "").strip()
+                    lifecycle = str(snap_task.get("lifecycle") or snap_task.get("state") or snap_task.get("status") or "").lower()
+                    if lifecycle not in _TERMINAL_TASK_STATES and stage not in _TERMINAL_PHASES:
+                        err = "active_live_task_cannot_delete" if action == "delete" else "active_live_task_cannot_archive"
+                        self._draft_error(409, err)
+                        return
 
-            manage_id = raw_base_id if is_live_ref else task_ref
+            manage_id = verified_live_ref or (raw_base_id if is_live_ref else task_ref)
             title = str(data.get("title") or "")
             proj_arg = data.get("projectId", data.get("project_id"))
             target_proj = data.get("targetProjectId", data.get("target_project_id"))
@@ -3322,6 +3338,15 @@ def make_handler(
                             state_rec = project_store.rename_workbench_task(conn, manage_id, proj_arg, data["title"])
                             conn.commit()
                         else:
+                            if verified_live_ref:
+                                candidates = tuple(dict.fromkeys((verified_live_ref, *_task_id_candidates(task_ref))))
+                                places = ",".join("?" for _ in candidates)
+                                stored = {row[0] for row in conn.execute(
+                                    f"SELECT task_id FROM workbench_task_state WHERE task_id IN ({places}) "
+                                    f"UNION SELECT task_id FROM task_projects WHERE task_id IN ({places})",
+                                    candidates * 2,
+                                )}
+                                manage_id = next((key for key in candidates if key in stored), verified_live_ref)
                             check_source_project(conn)
                         if action in ("archive", "unarchive"):
                             state_rec = project_store.set_task_archived(
@@ -6843,14 +6868,15 @@ class SharedWindowState:
         self.refresh = refresh
         self._value = (None, True, "")
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._on_snapshot = on_snapshot
 
     def snapshot(self):
         with self._lock:
             return self._value
 
-    def poll(self, stop):
-        while not stop.is_set():
+    def refresh_now(self):
+        with self._refresh_lock:
             try:
                 snapshot = self.reader()
             except (OSError, ValueError, TypeError, KeyError, RuntimeError):
@@ -6860,6 +6886,12 @@ class SharedWindowState:
             else:
                 with self._lock:
                     self._value = (snapshot, False, time.strftime("%H:%M:%S"))
+            return self.snapshot()
+
+    def poll(self, stop):
+        while not stop.is_set():
+            snapshot, offline, _ = self.refresh_now()
+            if not offline:
                 cb = getattr(self, "_on_snapshot", None)
                 if callable(cb):
                     try:

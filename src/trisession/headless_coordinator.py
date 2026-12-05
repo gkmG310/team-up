@@ -280,12 +280,16 @@ def _result_valid(result):
         "verifyRunId", "verifyWorktreeSha256",
     }
     telemetry_fields = {"reworkTurns", "sessionReusedCount", "sessionResetCount", "contextRatioMilli"}
-    optional = {"reasonCode", "win32Error", "actualModel", "cliIdentity"} | verify_fields | telemetry_fields
+    optional = {"reasonCode", "win32Error", "actualModel", "cliIdentity", "toolPermissionDeniedObserved"}
+    optional |= verify_fields | telemetry_fields
     if not required <= result.keys() <= required | optional:
         return False
     if "cliIdentity" in result and not cli_identity_is_valid(result["cliIdentity"]):
         return False
     outcome, code = result["outcome"], result["exitCode"]
+    if "toolPermissionDeniedObserved" in result and (
+            outcome != "completed" or result["toolPermissionDeniedObserved"] is not True):
+        return False
     if "actualModel" in result:
         from .model_probe import validate_model_override
         from .readable_diff import redact_secrets_only
@@ -445,13 +449,31 @@ def _active(service, deployment, attempt):
     return role in roles and mode != "strict"
 
 
+def _hold_finalized_lease(service, attempt, lease):
+    """Finish a conservative hold after the runner result was already committed."""
+    code = (lease.get("diagnostic") or {}).get("reasonCode")
+    if lease["state"] == "finished":
+        service._reconcile_uncommitted_headless_worktree(attempt)
+    if not public_reason(code):
+        code = "headless_interrupted_hold"
+        attempt = _record(service, attempt, {**lease, "diagnostic": {"reasonCode": code}},
+                          "headless.hold_recovered")
+    service._hold_manual_worktree(attempt, reason_code=code)
+    return code
+
+
 def expire(service):
+    from .task_stop_closeout import failed_before_claim
+
     now = time.time()
     for attempt in service.store.rows("attempts"):
         if attempt["state"] not in ("manual_awaiting_claim", "claimed") or not _is_headless(attempt):
             continue
         lease = _lease(attempt)
-        if lease and lease.get("deadline", 0) <= now:
+        if lease.get("state") in ("failed", "finished") and (
+                _result_valid(lease.get("result")) or failed_before_claim(service, attempt, lease)):
+            _hold_finalized_lease(service, attempt, lease)
+        elif lease and lease.get("deadline", 0) <= now:
             service._hold_manual_worktree(attempt, reason_code="headless_result_overdue")
 
 
@@ -799,6 +821,9 @@ def _finish(service, runtime, caller, attempt, lease, result):
         new = _headless_untracked_files(repo, root, directory)
         changed = sorted({item.decode("utf-8") for item in (*modified.split(b"\0"), *new) if item})
         if not changed:
+            if role == "antigravity" and result.get("toolPermissionDeniedObserved") is True:
+                stage = "headless_tool_permission_denied"
+                raise DomainError(stage, "无头执行报告工具权限被拒绝，且无已封存的工作树改动", exit_code=EXIT_BLOCKED)
             stage = "headless_no_project_changes"
             raise DomainError(
                 stage,
@@ -992,34 +1017,45 @@ def handle(service, req, caller):
                     if receipt:
                         return {"ok": True, "state": "accepted", "receiptId": receipt["receipt_id"]}
                     break
-                if attempt["state"] in ("needs_verification", "stopped") and lease["state"] in ("failed", "finished"):
+                if (attempt["state"] in ("claimed", "needs_verification", "stopped")
+                        and lease["state"] in ("failed", "finished")):
                     outcome = lease.get("result")
                     diagnostic = lease.get("diagnostic")
                     code = diagnostic.get("reasonCode") if isinstance(diagnostic, dict) else None
-                    if not _result_valid(outcome) or not public_reason(code):
+                    if not _result_valid(outcome):
                         break
                     if op == "headless_finish" and req["result"] != outcome:
                         return {"ok": False, "code": "headless_result_changed"}
+                    if attempt["state"] == "claimed":
+                        if op != "headless_finish":
+                            return {"ok": True, "active": False}
+                        code = _hold_finalized_lease(service, attempt, lease)
+                    if not public_reason(code):
+                        break
                     return {"ok": True, "state": "blocked", "code": code}
-                if (op == "headless_finish" and lease.get("state") == "issued"
-                        and (attempt["state"] == "needs_verification" or (
-                            attempt["state"] == "claimed" and _lease_remaining_sec(lease) <= 0.0))):
+                overdue = _lease_remaining_sec(lease) <= 0.0
+                stop_readback = (op == "headless_finish" and lease.get("state") == "issued"
+                                 and (attempt["state"] == "needs_verification"
+                                      or (attempt["state"] == "claimed" and overdue)))
+                if not stop_readback and (attempt["state"] != "claimed" or lease["state"] != "issued" or overdue):
+                    break
+                if op == "headless_finish":
                     result = req["result"]
                     if not _result_valid(result):
                         return {"ok": False, "code": "headless_result_unverified"}
-                    if result.get("cliIdentity") != lease.get("cliIdentity"):
+                    result_identity = result.get("cliIdentity")
+                    if ((result["outcome"] == "completed" or result_identity is not None)
+                            and result_identity != lease.get("cliIdentity")):
                         return {"ok": False, "code": "headless_cli_identity_unverified"}
+                if stop_readback:
                     # Record only the original managed runner's end result.
                     # Never pin or accept a handback after a hold or deadline.
-                    code = ("headless_result_overdue" if _lease_remaining_sec(lease) <= 0.0
+                    code = ("headless_result_overdue" if overdue
                             else "headless_coordinator_interrupted")
                     held = _record(service, attempt, {**lease, "state": "failed", "result": result,
                                                      "diagnostic": {"reasonCode": code}}, "headless.stop_readback")
                     service._hold_manual_worktree(held, reason_code=code)
                     return {"ok": True, "state": "blocked", "code": code}
-                if (attempt["state"] != "claimed" or lease["state"] != "issued"
-                        or _lease_remaining_sec(lease) <= 0.0):
-                    break
                 try:
                     active = _active(service, deployment, attempt)
                 except DomainError:
@@ -1029,20 +1065,13 @@ def handle(service, req, caller):
                         service._headless_runner_live[role] = time.monotonic()
                         _remember_models(service, role, catalog, efforts, selection_digest)
                     return {"ok": True, "active": active}
-                if not _result_valid(req["result"]):
-                    return {"ok": False, "code": "headless_result_unverified"}
-                result_identity = req["result"].get("cliIdentity")
-                if (("cliIdentity" in lease and req["result"]["outcome"] == "completed"
-                     and result_identity != lease["cliIdentity"])
-                        or (result_identity is not None and result_identity != lease.get("cliIdentity"))):
-                    return {"ok": False, "code": "headless_cli_identity_unverified"}
                 if not active:
                     code = "headless_interrupted_hold"
-                    held = _record(service, attempt, {**lease, "state": "failed", "result": req["result"],
+                    held = _record(service, attempt, {**lease, "state": "failed", "result": result,
                                                      "diagnostic": {"reasonCode": code}}, "headless.job_held")
                     service._hold_manual_worktree(held, reason_code=code)
                     return {"ok": True, "state": "blocked", "code": code}
-                return _finish(service, runtime, caller, attempt, lease, req["result"])
+                return _finish(service, runtime, caller, attempt, lease, result)
             return {"ok": False, "code": "headless_run_stale"}
     except (DomainError, EndpointError, IntentError) as error:
         return {"ok": False, "code": error.code}

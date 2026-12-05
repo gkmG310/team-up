@@ -5,9 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import time
 
-from .core import DomainError, EXIT_BLOCKED, utcnow
+from .core import TERMINAL_TASK_STATES, DomainError, EXIT_BLOCKED, utcnow
 
 
 def _unverified():
@@ -21,8 +22,17 @@ def managed_runner_finished(lease):
     return bool(
         lease.get("state") in ("finished", "failed") and _result_valid(result)
         and not (result["outcome"] == "cli_failed" and not result.get("reasonCode"))
-        and (result["outcome"], result.get("reasonCode")) != ("launch_failed", "spawn_error")
+        and not (result["outcome"] == "launch_failed" and result.get("reasonCode") in (None, "spawn_error"))
     )
+
+
+def failed_before_claim(service, attempt, lease):
+    return (lease.get("state") == "failed" and lease.get("result") is None
+            and (lease.get("diagnostic") or {}).get("reasonCode") in (
+                "headless_claim_unverified", "verify_hook_config_invalid", "verify_hook_timeout",
+            )
+            and not service._attempt_receipt(attempt["task_id"], attempt["role"], int(attempt["attempt_no"]),
+                                             "claim", "accepted"))
 
 
 def _frozen_stop(service, deployment, attempt, is_summary):
@@ -70,11 +80,7 @@ def _frozen_stop(service, deployment, attempt, is_summary):
         elif (not ordinary_stopped and not (
                 unclaimed_manual
                 or managed_runner_finished(lease)
-                or lease.get("state") == "failed"
-                and (lease.get("diagnostic") or {}).get("reasonCode") in (
-                    "headless_claim_unverified", "verify_hook_config_invalid",
-                )
-                and not service._attempt_receipt(attempt["task_id"], attempt["role"], 1, "claim", "accepted")
+                or failed_before_claim(service, attempt, lease)
         )):
             raise _unverified()
     elif not ordinary_stopped and not unclaimed_manual and attempt["state"] != "handed_back":
@@ -120,6 +126,14 @@ def close(service, deployment, task_id, card, *, reason, cancelled):
         for root, acl, frozen in checks:
             acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
         if _has_table(conn, "final_acceptance_approvals"):
+            if _has_table(conn, "approval_decision_history"):
+                now = time.time()
+                conn.execute(
+                    "UPDATE approval_decision_history SET outcome='stale',decided_at=?,sort_ts=max(sort_ts,?) "
+                    "WHERE kind='accept' AND request_id IN (SELECT request_id FROM final_acceptance_approvals "
+                    "WHERE task_id=? AND state IN ('pending','approved') AND used=0)",
+                    (now, now, task_id),
+                )
             conn.execute("UPDATE final_acceptance_approvals SET state='stale' WHERE task_id=? "
                          "AND state IN ('pending','approved') AND used=0", (task_id,))
 
@@ -163,6 +177,18 @@ def cancel(service, deployment, request, session):
     from .readable_diff import redact_secrets_only
     from .shared_task_start import DRAFT_ID, _promote, _verified_card, _record_draft_history, approved_card, ensure_tables
     from .snapshot import _public_ref
+
+    def committed_cancellation(ref):
+        response = {"ok": True, "state": "cancelled", "taskRef": ref}
+        try:
+            deferred = _promote(service, deployment, session)
+        except DomainError as exc:
+            deferred = exc.code
+        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError):
+            deferred = "task_queue_storage_unavailable"
+        if deferred:
+            response.update(promoteDeferred=True, promoteError=deferred)
+        return response
 
     ref, reason = request.get("task_ref"), request.get("reason", "")
     if (not {"op", "task_ref"} <= request.keys() <= {"op", "task_ref", "reason"} or not isinstance(ref, str)
@@ -209,13 +235,12 @@ def cancel(service, deployment, request, session):
                 raise DomainError("task_closed", "任务批准证据已变化")
             conn.commit()
     if state != "committed":
-        _promote(service, deployment, session)
-        return {"ok": True, "state": "cancelled", "taskRef": request_id}
+        return committed_cancellation(request_id)
 
     task = service.task(task_id)
     if task["status"] == "cancelled":
         return {"ok": True, "state": "cancelled", "taskRef": _public_ref("TASK", task_id)}
-    if task["status"] in ("accepted", "pool_closed"):
+    if task["status"] in TERMINAL_TASK_STATES:
         raise DomainError("task_closed", "任务已结束")
     if task["cancel_state"] != "requested":
         service._record("task.cancel_requested", rows={"tasks": service._task_put(
@@ -226,5 +251,4 @@ def cancel(service, deployment, request, session):
     except (DomainError, OSError):
         return {"ok": False, "code": "cancel_stop_unconfirmed", "state": "cancel_requested",
                 "taskRef": _public_ref("TASK", task_id)}
-    _promote(service, deployment, session)
-    return {"ok": True, "state": "cancelled", "taskRef": _public_ref("TASK", task_id)}
+    return committed_cancellation(_public_ref("TASK", task_id))

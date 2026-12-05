@@ -74,6 +74,46 @@ class SharedTaskStartTests(unittest.TestCase):
         self.assertEqual(self.decide(pending)["state"], "cancelled")
         self.assertEqual(self.service.store.rows("tasks"), [])
 
+    def test_cancel_commits_even_when_fifo_promotion_fails(self):
+        from trisession.snapshot import _public_ref
+
+        call = self.service.handle_coordinator_pipe_request
+        pending = self._submit_draft("a")
+        current = self.decide(self._submit_draft("b"))["taskId"]
+        for ref in (pending["requestId"], _public_ref("TASK", current)):
+            with self.subTest(ref=ref), patch.object(
+                    start, "_promote", side_effect=DomainError("project_base_unavailable", "fixture")):
+                result = call({"op": "cancel_managed_task", "task_ref": ref}, self.medium)
+                self.assertEqual(result, {"ok": True, "state": "cancelled", "taskRef": ref,
+                                          "promoteDeferred": True, "promoteError": "project_base_unavailable"})
+        self.assertEqual(self._draft_status(pending)["state"], "cancelled")
+        self.assertEqual(self.service.task(current)["status"], "cancelled")
+
+    def test_cancel_invalidates_unused_final_approval_and_its_history(self):
+        from trisession.approval_history import record_history_in_tx
+        from trisession.shared_final_approvals import ensure_table
+        from trisession.snapshot import _public_ref
+
+        current = self.decide(self._submit_draft("b"))["taskId"]
+        with self.service.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            ensure_table(db)
+            db.execute("INSERT INTO final_acceptance_approvals "
+                       "(request_id,task_id,deployment_id,ledger_id,evidence_sha256,summary_json,card_json,"
+                       "state,created_at,approved_at,expires_at) "
+                       "VALUES ('final-fixture',?,'test','test','test','{}','{}','approved',1,2,9999999999)",
+                       (current,))
+            record_history_in_tx(db, kind="accept", request_id="final-fixture", title="Test",
+                                 summary="", outcome="approved")
+            db.commit()
+        result = self.service.handle_coordinator_pipe_request(
+            {"op": "cancel_managed_task", "task_ref": _public_ref("TASK", current)}, self.medium)
+        self.assertTrue(result["ok"], result)
+        with self.service.store.connect() as db:
+            self.assertEqual(tuple(db.execute("SELECT state,used FROM final_acceptance_approvals").fetchone()), ("stale", 0))
+            self.assertEqual(tuple(db.execute("SELECT outcome FROM approval_decision_history "
+                                              "WHERE kind='accept' AND request_id='final-fixture'").fetchone()), ("stale",))
+
     def test_unactivated_reservation_can_close_with_or_without_its_directory(self):
         from trisession.task_stop_closeout import _frozen_stop
 
@@ -93,6 +133,15 @@ class SharedTaskStartTests(unittest.TestCase):
             acl.verify.assert_called_once_with(root, writable=False, expected_root=identity, require_no_write_handles=True)
             with self.assertRaisesRegex(DomainError, "仍有执行端未确认停止"):
                 _frozen_stop(self.service, self.deployment, {**attempt, "state": "claimed"}, False)
+
+    def test_ambiguous_launch_failure_is_not_runner_stop_proof(self):
+        from trisession.task_stop_closeout import managed_runner_finished
+
+        reported = {"outcome": "launch_failed", "exitCode": 0, "outputSha256": "a" * 64, "sessionSha256": ""}
+        for reason in (None, "spawn_error", "cli_pin"):
+            with self.subTest(reason=reason):
+                payload = {**reported, **({"reasonCode": reason} if reason else {})}
+                self.assertIs(managed_runner_finished({"state": "failed", "result": payload}), reason == "cli_pin")
 
     def test_waiting_native_desktop_closeout_gets_verified_before_release(self):
         from trisession.task_stop_closeout import _frozen_stop
@@ -469,7 +518,7 @@ class SharedTaskStartTests(unittest.TestCase):
         self.assertEqual(self._draft_status(first_submitted)["state"], "committed")
         self.assertEqual(len(self.service.store.rows("tasks")), 3)
 
-    def test_only_stale_head_retires_and_transaction_error_keeps_fifo_order(self):
+    def test_stale_head_retires_even_when_the_next_head_has_a_transaction_error(self):
         active = self.decide(self._submit_draft("c"))["taskId"]
         stale = self._submit_draft("d", plan={"codex": "Review", "kimicode": "Execute"})
         valid = self._submit_draft("e", plan={"codex": "Review", "dsh": "Execute"})
@@ -481,7 +530,8 @@ class SharedTaskStartTests(unittest.TestCase):
                          "VALUES ('kimicode','1','kimicode','kimi-code-desktop','new-binding')")
             conn.execute("CREATE TRIGGER veto_queue_start BEFORE INSERT ON task_preauthorizations "
                          "BEGIN SELECT RAISE(ABORT,'synthetic disk failure'); END")
-        start.advance(self.service, self.deployment)
+        with self.assertRaises(sqlite3.IntegrityError):
+            start.advance(self.service, self.deployment)
         self.assertEqual(self._draft_status(stale)["state"], "stale")
         self.assertEqual(self._draft_status(valid)["position"], 1)
         with self.assertRaises(sqlite3.IntegrityError):
@@ -493,6 +543,60 @@ class SharedTaskStartTests(unittest.TestCase):
             conn.execute("DROP TRIGGER veto_queue_start")
         start.advance(self.service, self.deployment)
         self.assertEqual(self._draft_status(valid)["state"], "committed")
+
+    def test_unavailable_head_is_retired_but_busy_head_keeps_its_position(self):
+        active = self.decide(self._submit_draft("c"))["taskId"]
+        first = self._submit_draft("d", plan={"codex": "Review", "dsh": "Execute"})
+        second = self._submit_draft("e", plan={"codex": "Review", "opencode": "Execute"})
+        self.assertEqual(self.decide(first)["position"], 1)
+        self.assertEqual(self.decide(second)["position"], 2)
+        with self.service.store.connect() as db:
+            db.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
+        original = start._approval_pins
+
+        def probe(code):
+            def check(service, deployment, card, sid, *, queued=False):
+                if card["requestId"] == first["requestId"]:
+                    raise DomainError(code, "fixture")
+                return original(service, deployment, card, sid, queued=queued)
+            return check
+
+        with patch.object(start, "_approval_pins", side_effect=probe("task_queue_busy")):
+            start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(first)["position"], 1)
+        self.assertEqual(self._draft_status(second)["position"], 2)
+        with patch.object(start, "_approval_pins", side_effect=probe("cli_execution_unavailable")):
+            start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(first)["state"], "stale")
+        self.assertEqual(self._draft_status(second)["state"], "committed")
+        self.assertEqual(len(self.service.store.rows("tasks")), 2)
+
+    def test_corrupted_fifo_card_is_stale_without_poisoning_scoped_history_or_next_start(self):
+        from trisession.approval_history import query_history_with_conn
+
+        active = self.decide(self._submit_draft("c"))["taskId"]
+        first, second = self._submit_draft("d"), self._submit_draft("e")
+        self.assertEqual(self.decide(first)["position"], 1)
+        self.assertEqual(self.decide(second)["position"], 2)
+        with self.service.store.connect() as db:
+            db.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
+            db.execute("UPDATE shared_task_drafts SET card_json='not-json' WHERE request_id=?", (first["requestId"],))
+        start.advance(self.service, self.deployment)
+        self.assertEqual(self._draft_status(second)["state"], "committed")
+        response = start.draft_status(self.service, {
+            "op": "draft_status", "request_id": first["requestId"], "include_project": True,
+        }, 5)
+        self.assertEqual((response["state"], response["projectId"]), ("stale", "proj-default"))
+        with self.service.store.connect() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            for draft, expected in ((first, "stale"), (second, "used")):
+                result = query_history_with_conn(db, high_detail=False, project_id="proj-default",
+                                                 desktop_session=5, task_ref=draft["requestId"])
+                item, = result["items"]
+                self.assertEqual(item["outcome"], expected)
+                self.assertEqual(item["title"], "Proof fixture")
+        self.assertEqual(len(self.service.store.rows("tasks")), 2)
 
     def test_cli_identity_required_at_proposal_and_bound_at_start_and_queue_promotion(self):
         active = self.decide(self._submit_draft("c"))["taskId"]
@@ -556,6 +660,38 @@ class SharedTaskStartTests(unittest.TestCase):
             step.reset_mock()
             start.advance(self.service, self.deployment)
             step.assert_not_called()
+
+    def test_scheduler_recovers_unknown_native_dispatch_when_closeout_is_blocked(self):
+        task_id = self.decide(self._submit_draft("c", plan={"codex": "Review", "dsh": "Execute"}))["taskId"]
+        step_id = f"run-{task_id}-dispatch-dsh"
+        self.service.store.record("fixture", rows={
+            "branches": self.service._branch_put(task_id, "dsh", status="blocked", current_attempt="1"),
+            "attempts": {"task_id": task_id, "role": "dsh", "attempt_no": "1", "state": "needs_verification",
+                         "delivery_id": "native-delivery", "worktree_json": '{"dispatch_mode":"native"}',
+                         "write_state": "unknown"},
+        })
+        with self.service.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            shared_pilot_steps.begin(db, step_id=step_id, task_id=task_id, action="dispatch", args={"roles": ["dsh"]})
+            db.commit()
+        with patch.object(self.service, "_execute_shared_pilot_step", return_value={"ok": False}) as action:
+            start.advance(self.service, self.deployment)
+            request, _ = action.call_args.args
+            self.assertEqual(request["action"], "verify_delivery")
+            self.assertEqual(request["payload"], {"role": "dsh"})
+            self.assertEqual(action.call_count, 1)
+        self.assertEqual(self.service.attempt(task_id, "dsh", 1)["write_state"], "unknown")
+
+    def test_pool_closed_cannot_send_mcp_message(self):
+        task_id = self.decide(self._submit_draft("c", plan={"codex": "Review", "dsh": "Execute"}))["taskId"]
+        with self.service.store.connect() as db:
+            db.execute("UPDATE tasks SET status='pool_closed' WHERE task_id=?", (task_id,))
+        with patch.object(self.service, "_mcp_binding", return_value={"generation": "1"}):
+            with self.assertRaises(DomainError) as rejected:
+                self.service.send_mcp_message(endpoint={"sessionKey": "dsh"}, task_id=task_id, to_role="codex",
+                                              kind="question", body="late delivery")
+        self.assertEqual(rejected.exception.code, "task_closed")
+        self.assertFalse(self.service.store.rows("messages", task_id=task_id))
 
     def test_scheduler_continues_after_one_role_fails_before_dispatch_reservation(self):
         self.assertTrue(self.propose()["ok"])

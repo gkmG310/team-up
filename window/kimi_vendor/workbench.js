@@ -312,7 +312,6 @@
   let modalMode = "high-il-pending";
   let modalStartRequestId = "";
   let modalFinalTaskRef = "";
-  let modalProjectId = "";
   let modalOpenedAt = 0;
   let modalGeneration = 0;
   let lastAutoModalFingerprint = "";
@@ -1431,15 +1430,18 @@
       const archived = archivedLiveTasks.get(liveKey);
       const wasViewingLive = activeTaskId === "live-task"
         || activeTaskId === liveId
-        || projects.some((p) => p.tasks.some((t) => t.kind === "live" && !t.archived && t.liveTaskId !== liveId && t.id === activeTaskId));
+        || projects.some((p) => p.tasks.some((t) => t.kind === "live" && !t.archived && !isTerminalTaskStatus(t)
+          && t.liveTaskId !== liveId && t.id === activeTaskId));
       for (const p of projects) {
         p.tasks = p.tasks.filter((t) => !(t.id === liveId && t.taskRef === liveId && t.status === "done"));
-        const prevLives = p.tasks.filter((t) => t.kind === "live" && t.liveTaskId !== liveId);
+        const prevLives = p.tasks.filter((t) => t.kind === "live" && t.liveTaskId !== liveId
+          && !t.archived && !serverTaskStates.has(t.liveTaskId) && !serverTaskStates.has(t.id));
         for (const prev of prevLives) {
           archivedLiveTasks.set(prev.id, prev);
         }
         if (prevLives.length) {
-          p.tasks = p.tasks.filter((t) => !(t.kind === "live" && !t.archived && t.liveTaskId !== liveId));
+          const previous = new Set(prevLives);
+          p.tasks = p.tasks.filter((t) => !previous.has(t));
         }
       }
       if (archived) {
@@ -1447,9 +1449,11 @@
         liveTask = archived;
         liveTask.projectId = destProj.id;
         liveTask.title = cleanedTitle;
-        liveTask.status = nextLiveStatus;
-        liveTask.acceptanceState = taskAcceptance?.historicalAccepted ? taskAcceptance.kind : "";
-        liveTask.statusNote = taskAcceptance?.statusNote || "";
+        liveTask.status = liveTask.confirmedTerminal || nextLiveStatus;
+        if (!liveTask.confirmedTerminal || isTerminalLabel) {
+          liveTask.acceptanceState = taskAcceptance?.historicalAccepted ? taskAcceptance.kind : "";
+          liveTask.statusNote = taskAcceptance?.statusNote || "";
+        }
         liveTask.archived = Boolean(savedState?.archived ?? liveTask.archived);
       } else {
         liveTask = {
@@ -1491,9 +1495,11 @@
       renderReviewResults();
     } else {
       liveTask.title = cleanedTitle;
-      liveTask.status = liveTask.confirmedStopped || nextLiveStatus;
-      liveTask.acceptanceState = taskAcceptance?.historicalAccepted ? taskAcceptance.kind : "";
-      if (!liveTask.confirmedStopped || isTerminalLabel) liveTask.statusNote = taskAcceptance?.statusNote || "";
+      liveTask.status = liveTask.confirmedTerminal || nextLiveStatus;
+      if (!liveTask.confirmedTerminal || isTerminalLabel) {
+        liveTask.acceptanceState = taskAcceptance?.historicalAccepted ? taskAcceptance.kind : "";
+        liveTask.statusNote = taskAcceptance?.statusNote || "";
+      }
       if (savedState?.project_id && liveOwnerProj && savedState.project_id !== liveOwnerProj.id && destProj !== liveOwnerProj) {
         liveOwnerProj.tasks = liveOwnerProj.tasks.filter((t) => t !== liveTask);
         liveTask.projectId = destProj.id;
@@ -1502,6 +1508,9 @@
       }
     }
 
+    if (isTerminalLabel && !isSnapshotStale()) {
+      liveTask.status = liveTask.confirmedTerminal = terminalStatus;
+    }
     const viewedDraft = findActiveTask();
     const submitted = viewedDraft?.kind === "draft" ? requests.get(viewedDraft.requestId) : null;
     if (!isSnapshotStale() && submitted?.task === viewedDraft && submitted.taskRef === liveId
@@ -1650,11 +1659,37 @@
   }
 
   function isTerminalTaskStatus(task) {
-    return ["done", "committed", "accepted", "completed", "cancelled", "rejected", "expired", "failed", "pool_closed"].includes(task?.status);
+    return ["done", "accepted", "completed", "cancelled", "rejected", "expired", "failed", "pool_closed"].includes(task?.status);
   }
 
   function isProtectedActiveLiveTask(task) {
     return task?.kind === "live" && !isTerminalTaskStatus(task);
+  }
+
+  function applyLiveTerminal(task, terminal, note = "") {
+    if (task?.kind !== "live") return false;
+    const statuses = { accepted: "done", cancelled: "cancelled", failed: "failed" };
+    if (!Object.hasOwn(statuses, terminal)) return false;
+    task.status = task.confirmedTerminal = statuses[terminal];
+    task.statusNote = note || { accepted: "已验收", cancelled: "任务已取消", failed: "工单已结束 · 未验收" }[terminal];
+    return true;
+  }
+
+  async function readHistoricalTaskStatus(task) {
+    const ref = resolveTaskRef(task);
+    if (!isProtectedActiveLiveTask(task) || !/^TASK-[A-F0-9]{8}$/.test(ref)) return false;
+    const result = await apiJson(`/api/snapshot?task_ref=${encodeURIComponent(ref)}`);
+    const snapshot = result.data?.snapshot;
+    if (!result.ok || result.data?.online !== true || result.data?.stale === true
+        || snapshot?.task?.id !== ref || findTaskByRef(ref) !== task) return false;
+    const phase = snapshot.task.stage?.label;
+    const acceptance = classifyTaskAcceptance(snapshot);
+    const terminal = acceptance.historicalAccepted || ["已验收", "已验收 · 当前待核"].includes(phase)
+      ? "accepted" : phase === "已取消" ? "cancelled" : phase === "工单已结束 · 未验收" ? "failed" : "";
+    if (!applyLiveTerminal(task, terminal, acceptance.statusNote || phase)) return false;
+    if (findActiveTask() === task && activeView === "task") renderActiveWorkspace();
+    renderSidebarTree();
+    return true;
   }
 
   function closeTaskContextMenu() {
@@ -1708,10 +1743,10 @@
     if (!task || task.archived) return "";
     const live = resolveTaskRef(task);
     if (task.kind === "live" || /^TASK-[A-F0-9]{8}$/.test(live)) {
-      return !isTerminalTaskStatus(task) && /^TASK-[A-F0-9]{8}$/.test(live) ? live : "";
+      return !isTerminalTaskStatus(task) && isActiveLiveSnapshotTask(task) && /^TASK-[A-F0-9]{8}$/.test(live) ? live : "";
     }
     const draft = task.requestId;
-    if (["pending", "queued"].includes(task.cliStartState) || ["approval", "queued"].includes(task.status)) {
+    if (!task.pendingStrict && ["pending", "queued"].includes(requests.get(draft)?.state ?? task.cliStartState)) {
       if (/^start-[a-f0-9]{32}$/.test(draft || "")) return draft;
     }
     return "";
@@ -1726,20 +1761,26 @@
       const result = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/manage`, {
         method: "POST", body: { action: "cancel" },
       });
-      if (result.ok && result.data?.state === "cancelled") {
+      if (result.ok && result.data?.state === "cancelled" && result.data?.taskRef === ref) {
         task.status = "cancelled";
         if (ref.startsWith("start-")) {
           task.cliStartState = "cancelled";
           report(ref, { state: "cancelled" });
           requests.delete(ref);
         } else {
-          task.confirmedStopped = "cancelled";
-          task.statusNote = "任务已取消";
+          applyLiveTerminal(task, "cancelled");
         }
-        if (modalStartRequestId === ref) closeApprovalModal();
+        if (modalStartRequestId === ref || modalFinalTaskRef === ref) closeApprovalModal();
         showToast("任务已终止", "ok");
       } else if (result.data?.code === "cancel_stop_unconfirmed") {
         showToast("已请求停止，确认停写后结束任务", "warn");
+      } else if (result.data?.code === "task_cancel_task_ref_required") {
+        showToast("任务已起跑，请打开执行中的任务后再终止", "warn");
+        await readDraftStatus();
+      } else if (result.data?.code === "task_closed") {
+        showToast("任务已结束", "warn");
+        if (ref.startsWith("start-")) await readDraftStatus();
+        else await readHistoricalTaskStatus(task);
       } else {
         showToast("暂未确认终止结果，请查看任务状态", "warn");
       }
@@ -1983,6 +2024,14 @@
     menu.style.left = x + "px";
     menu.style.top = y + "px";
     taskContextMenuEl = menu;
+    if (protectedActive && !isActiveLiveSnapshotTask(task)) {
+      void readHistoricalTaskStatus(task).then((verified) => {
+        if (!verified || taskContextMenuEl !== menu) return;
+        archBtn.disabled = delBtn.disabled = false;
+        archBtn.removeAttribute("title");
+        delBtn.removeAttribute("title");
+      });
+    }
   }
 
   document.addEventListener("pointerdown", (ev) => {
@@ -2270,21 +2319,7 @@
     clearDiff();
     if (targetTask) {
       void loadTaskMessages(targetTask);
-      const ref = resolveTaskRef(targetTask);
-      if (/^TASK-[A-F0-9]{8}$/.test(ref) && !isActiveLiveSnapshotTask(targetTask)) {
-        void apiJson(`/api/snapshot?task_ref=${encodeURIComponent(ref)}`).then((result) => {
-          if (!result.ok || result.data?.snapshot?.task?.id !== ref) return;
-          const phase = result.data.snapshot.task.stage?.label;
-          const stopped = { "已取消": "cancelled", "工单已结束 · 未验收": "failed" }[phase];
-          if (stopped) {
-            targetTask.status = stopped;
-            targetTask.confirmedStopped = stopped;
-            targetTask.statusNote = phase;
-            if (findActiveTask() === targetTask) renderActiveWorkspace();
-            renderSidebarTree();
-          }
-        });
-      }
+      if (!isActiveLiveSnapshotTask(targetTask)) void readHistoricalTaskStatus(targetTask);
     }
     if (activeView !== "task") {
       setActiveView("task");
@@ -2495,7 +2530,7 @@
           const bareRef = isLivePrefixed ? tid.slice(5) : tid;
           const looksLikeTaskRef = isLivePrefixed || bareRef.startsWith("TASK-");
           const targetProj = projects.find((p) => p.id === st.project_id) || projects[0];
-          targetProj.tasks.push({
+          const restoredTask = {
             id: looksLikeTaskRef ? "live:" + bareRef : tid,
             projectId: targetProj.id,
             kind: looksLikeTaskRef ? "live" : "draft",
@@ -2513,21 +2548,25 @@
             pinnedRoles: new Set(),
             requestId: st.request_id || "",
             cliStartState: st.start_state || "",
-          });
+          };
+          applyLiveTerminal(restoredTask, st.terminal_state);
+          targetProj.tasks.push(restoredTask);
           continue;
         }
-        const curProj = projects.find((p) => p.tasks.includes(existingTask));
-        if (!curProj && st.archived && !st.deleted) {
+        applyLiveTerminal(existingTask, st.terminal_state);
+        let curProj = projects.find((p) => p.tasks.includes(existingTask));
+        if (!curProj && !st.deleted) {
           const owner = projects.find((p) => p.id === st.project_id);
           if (owner) {
             existingTask.projectId = owner.id;
-            existingTask.archived = true;
             owner.tasks.push(existingTask);
+            archivedLiveTasks.delete(existingTask.id);
+            curProj = owner;
           }
-          continue;
         }
         if (st.deleted && !isProtectedActiveLiveTask(existingTask)) {
           if (curProj) curProj.tasks = curProj.tasks.filter((t) => t !== existingTask);
+          archivedLiveTasks.delete(existingTask.id);
           continue;
         }
         existingTask.archived = Boolean(st.archived);
@@ -2552,7 +2591,11 @@
       persistLocalTaskStates();
     }
     renderSidebarTree();
-    if (activeView === "task") renderActiveWorkspace();
+    if (activeView === "task") {
+      renderActiveWorkspace();
+      const viewedTask = findActiveTask();
+      if (!isActiveLiveSnapshotTask(viewedTask)) void readHistoricalTaskStatus(viewedTask);
+    }
     return true;
   }
 
@@ -5735,7 +5778,6 @@
     modalGeneration += 1;
     modalStartRequestId = "";
     modalFinalTaskRef = "";
-    modalProjectId = "";
     modalOpenedAt = 0;
     approvalModalFeedback.hidden = true;
     approvalModalFeedback.textContent = "";
@@ -5767,7 +5809,6 @@
     modalGeneration += 1;
     modalStartRequestId = "";
     modalFinalTaskRef = "";
-    modalProjectId = taskOwnerProjectId(targetTask || findActiveTask()) || activeProjectId;
     modalOpenedAt = Date.now();
     approvalModalConfirm.disabled = false;
     approvalModalFeedback.hidden = true;
@@ -5809,13 +5850,16 @@
         const isPendingDraft = effectiveTarget?.kind !== "live" && startRequest?.state === "pending"
           && startRequest.task === effectiveTarget;
         if (isPendingDraft) modalStartRequestId = effectiveTarget.requestId;
-        const nonCodex = active.filter((a) => a.id !== "codex");
-        const allReturned = nonCodex.length > 0 && nonCodex.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
+        const leadRole = getSnapshotLeadRole(snapshot);
+        const workers = active.filter((a) => a.id !== leadRole);
+        const allReturned = workers.length > 0 && workers.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
           || ["returned", "accepted"].includes(a.activity?.state));
-        if (targetIsLiveSnapshot && allReturned) modalFinalTaskRef = snapshot.task?.id || "";
+        const readyToReview = targetIsLiveSnapshot && (snapshot.task?.dispatchPool?.mode === "dynamic_pool"
+          ? snapshot.task.historyVerification?.collectReady === true : allReturned);
+        if (readyToReview) modalFinalTaskRef = snapshot.task?.id || "";
         approvalModalSummary.textContent = isPendingDraft
           ? "该草案已提交，请切换到桌面 Team up 确认窗批准后加入队列或开始执行："
-          : allReturned
+          : readyToReview
             ? `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后再确认放行：`
             : `「${taskLabel}」当前有待确认事项，请切换到桌面 Team up 确认窗核对后决定是否批准：`;
         const planSummary = effectiveTarget?.draft?.plan
@@ -6002,11 +6046,10 @@
     if (live && modalFinalTaskRef && modalFinalTaskRef === snapshot.task?.id && taskAcceptance.isTerminal) {
       closeApprovalModal();
     }
-    const snapshotProject = snapshot.projectId || snapshot.task?.projectId;
+    // The desktop approval queue spans projects in this desktop session.
     if (live && window.SANYUAN_WINDOW_META?.online === true && counts?.pendingCount === 0
         && stardust?.notification !== "pending_approval" && snapshot.notificationCard?.kind !== "pending_approval"
         && modalMode === "high-il-pending" && !approvalModal?.hidden
-        && modalProjectId === activeProjectId && (!snapshotProject || snapshotProject === modalProjectId)
         && Date.parse(snapshot.snapshotAt || "") > modalOpenedAt) {
       lastAutoModalFingerprint = "";
       closeApprovalModal();

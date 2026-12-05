@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .adapters import build_registry
 from datetime import datetime, timedelta, timezone
-from .core import DomainError, Service, SOURCES, parse_timestamp
+from .core import TERMINAL_TASK_STATES, DomainError, Service, SOURCES, parse_timestamp
 from .kimi_contract import to_kimi_2_2
 from .snapshot import _public_ref, build_snapshot
 
@@ -60,7 +60,7 @@ def _build_needs_you(service: Service, task_id: str | None, source: str) -> dict
     """聚合需要用户或主控立即介入的事项（严格字段白名单脱敏投影，不透出原始宿主错误文本）。"""
     items: list[dict[str, Any]] = []
     tasks = [service.task(task_id)] if task_id else list(service.store.rows("tasks"))
-    active_tasks = [t for t in tasks if t and t.get("status") not in ("accepted", "cancelled")]
+    active_tasks = [t for t in tasks if t and t.get("status") not in TERMINAL_TASK_STATES]
     for task in active_tasks:
         tid = task["task_id"]
         pub_tid = _safe_public_task_id(tid)

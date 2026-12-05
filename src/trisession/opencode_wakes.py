@@ -9,6 +9,7 @@ import sqlite3
 import sys
 
 from trisession.adapters import HostBridgeAdapter
+from trisession.core import TERMINAL_TASK_STATES
 
 
 def read_record(db, delivery_id):
@@ -27,7 +28,7 @@ def reserve(db, record):
         return {"status": "observed", "record": old}
 
     receipt = record["receipt"]
-    attempt = db.execute("""
+    attempt = db.execute(f"""
         SELECT a.state FROM attempts a
         JOIN tasks t ON t.task_id = a.task_id
         JOIN branches b ON b.task_id = a.task_id AND b.role = a.role
@@ -41,7 +42,7 @@ def reserve(db, record):
           AND COALESCE(s.revoked_at, '') = '' AND s.verified = '1'
           AND COALESCE(b.pause_state, '') != 'pending'
           AND COALESCE(t.cancel_state, '') NOT IN ('requested', 'confirmed')
-          AND t.status NOT IN ('paused', 'cancel_requested', 'cancelled', 'accepted')
+          AND t.status NOT IN {(*TERMINAL_TASK_STATES, 'paused', 'cancel_requested')}
     """, (delivery_id, receipt["dispatch_id"], receipt["task_id"],
           str(receipt["attempt_no"]), receipt["host"], receipt["session_id"],
           receipt["account"], receipt["workspace"])).fetchone()

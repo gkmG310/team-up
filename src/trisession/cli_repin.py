@@ -15,7 +15,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from .core import canonical, digest
+from .core import TERMINAL_TASK_STATES, canonical, digest
 
 _HASH = re.compile(r"[a-f0-9]{64}\Z")
 _REQUEST = re.compile(r"repin-[a-f0-9]{32}\Z")
@@ -222,7 +222,7 @@ def _idle(service, conn, role, verify_idle):
         if value.get("source") == "headless_cli_job" and value.get("state") not in ("finished", "failed"):
             raise ValueError("repin_active_lease")
     if conn.execute("SELECT 1 FROM branches b JOIN tasks t ON t.task_id=b.task_id "
-                    "WHERE (b.role=? OR b.session_key=?) AND t.status NOT IN ('accepted','cancelled') LIMIT 1",
+                    f"WHERE (b.role=? OR b.session_key=?) AND t.status NOT IN {TERMINAL_TASK_STATES} LIMIT 1",
                     (role, role)).fetchone():
         raise ValueError("repin_active_task")
     # Future approved or pending cards may freeze the old binary even before a

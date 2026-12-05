@@ -9,7 +9,7 @@ import re
 import secrets
 import time
 
-from .core import DomainError, EXIT_BLOCKED, canonical, canonical_identity, digest, utcnow
+from .core import TERMINAL_TASK_STATES, DomainError, EXIT_BLOCKED, canonical, canonical_identity, digest, utcnow
 from .shared_task_start import MANUAL_ROLES
 
 TIMEOUT = 600
@@ -78,7 +78,7 @@ def _unlocked(service, role):
         active = conn.execute(
             "SELECT 1 FROM attempts a JOIN tasks t ON t.task_id=a.task_id "
             "JOIN branches b ON b.task_id=a.task_id AND b.role=a.role "
-            "WHERE b.session_key=? AND t.status NOT IN ('accepted','cancelled') LIMIT 1", (role,)
+            f"WHERE b.session_key=? AND t.status NOT IN {TERMINAL_TASK_STATES} LIMIT 1", (role,)
         ).fetchone()
     if active:
         raise _denied("rebind_active_attempt")
