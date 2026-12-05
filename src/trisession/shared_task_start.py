@@ -15,7 +15,8 @@ MANUAL_ROLES = ("kimiwork", "kimicode", "antigravity")
 LEAD_CONTROLLERS = ("codex", "antigravity")
 BLUEPRINT_FIELDS = {"blueprintId", "blueprintDigest", "revision", "expectedRevision", "workflow"}
 EXECUTION_MODE_ROLES = frozenset(("codex", "dsh", "opencode", "kimicode", "antigravity", "zcode"))
-DRAFT_OPTIONS = {"baseCommit", "taskKind", "exclusivePaths", "leadRole", "projectId", "modelOverrides", "effortOverrides", "executionModes", *BLUEPRINT_FIELDS}
+DRAFT_OPTIONS = {"baseCommit", "taskKind", "exclusivePaths", "leadRole", "projectId", "modelOverrides", "effortOverrides",
+                 "executionModes", "expectedApprovalPolicy", *BLUEPRINT_FIELDS}
 SCOPED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TOOLS = ("trisession_claim_task", "trisession_submit_result")
 DRAFT_ID = re.compile(r"start-[A-Fa-f0-9]{32}")
@@ -416,6 +417,8 @@ def propose(service, deployment, request, session):
         ensure_tables(conn)
         _require_blueprint_revision(conn, summary, session, request_id)
         card["approvalPolicy"] = approval_policy(conn)
+        if "expectedApprovalPolicy" in request and request["expectedApprovalPolicy"] != card["approvalPolicy"]:
+            raise _denied("approval_mode_mismatch")
         if "zcode" in request["plan"]:
             if card["approvalPolicy"] == "strict" or "zcode" not in clean_ep:
                 raise _denied("bad_task_draft")

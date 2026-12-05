@@ -381,6 +381,7 @@ def query_history_with_conn(
     outcome: str = "all",
     project_id: str | None = None,
     desktop_session: int | None = None,
+    task_ref: str | None = None,
 ) -> dict[str, Any]:
     """Query approval history on a caller-provided read-only connection inside an active tx."""
     bounded_limit = max(1, min(MAX_HISTORY_LIMIT, int(limit or DEFAULT_HISTORY_LIMIT)))
@@ -454,6 +455,25 @@ def query_history_with_conn(
                 roles=[], meta={"request_id": request_id}, created_at=float(created_at),
                 decided_at=None, sort_ts=float(expires_at), high_detail=True,
             ))
+    if task_ref is not None:
+        from .snapshot import _public_ref
+
+        allowed = set()
+        if _has_table(conn, "shared_task_drafts"):
+            rows = conn.execute(
+                "SELECT request_id, task_id FROM shared_task_drafts WHERE desktop_session=? "
+                "AND coalesce(json_extract(card_json,'$.draft.projectId'),'proj-default')=?",
+                (desktop_session, project_id),
+            ).fetchall()
+            for start_id, task_id in rows:
+                if task_ref != start_id and (not task_id or task_ref != _public_ref("TASK", task_id)):
+                    continue
+                allowed.add(("task", start_id))
+                if task_id and _has_table(conn, "final_acceptance_approvals"):
+                    allowed.update(("accept", row[0]) for row in conn.execute(
+                        "SELECT request_id FROM final_acceptance_approvals WHERE task_id=?", (task_id,),
+                    ))
+        items = {key: item for key, item in items.items() if key in allowed}
     ordered = [item for item in items.values() if _outcome_matches(item["outcome"], filt)]
     ordered.sort(key=lambda it: (-float(it["sort_ts"]), it["kind"], it["request_id"]))
     truncated = len(ordered) > bounded_limit

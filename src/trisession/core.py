@@ -3148,6 +3148,7 @@ class Service:
                 if deployment is None or not self._approval_deployment_matches(deployment):
                     raise denied("approval_unavailable", "本机尚未启用该审批试点")
                 production = getattr(self, "_production_mode", False)
+                task_ref = None
                 limit_raw = req.get("limit", approval_history.DEFAULT_HISTORY_LIMIT)
                 if isinstance(limit_raw, bool) or not isinstance(limit_raw, int) or limit_raw <= 0:
                     raise denied("approval_bad_request", "历史查询数量无效")
@@ -3170,7 +3171,7 @@ class Service:
                 else:
                     if not getattr(self, "_production_task_preauth", False):
                         raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
-                    if set(req) - {"op", "limit", "outcome", "project_id"}:
+                    if set(req) - {"op", "limit", "outcome", "project_id", "task_ref"}:
                         raise denied("approval_bad_request", "历史摘要查询参数不符")
                     desktop_session = self._current_desktop_session()
                     require_medium_dsh(caller_token, self._medium_dsh_sid, desktop_session, no_ui_access=True)
@@ -3178,6 +3179,10 @@ class Service:
                     project_id = project_store.DEFAULT_PROJECT_ID if proj is None else proj
                     if not isinstance(project_id, str) or not project_store._PROJECT_ID_RE.fullmatch(project_id):
                         raise denied("bad_task_draft", "无效项目标识")
+                    task_ref = req.get("task_ref")
+                    if task_ref is not None and (not isinstance(task_ref, str)
+                            or not re.fullmatch(r"TASK-[0-9A-F]{8}|start-[0-9a-f]{32}", task_ref)):
+                        raise denied("approval_bad_request", "无效任务标识")
                     high_detail = False
                     sess_filter = desktop_session
                 ro_store = Store(self.root, source=self.store.source, create=False, read_only=True)
@@ -3194,6 +3199,7 @@ class Service:
                         outcome=outcome,
                         project_id=project_id,
                         desktop_session=sess_filter,
+                        task_ref=task_ref,
                     )
                     conn.execute("COMMIT")
                     return result

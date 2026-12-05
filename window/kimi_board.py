@@ -13,6 +13,7 @@ from contextlib import closing, contextmanager
 import hashlib
 import importlib
 import inspect
+import hmac
 import json
 import math
 import os
@@ -39,6 +40,7 @@ sys.path[:0] = [str(WINDOW_DIR.parent / "src"), str(WINDOW_DIR), str(WINDOW_DIR.
 
 from trisession import (
     cc_switch_engine,
+    cli_session,
     chat_events,
     kimi_renewal,
     lead_router,
@@ -64,7 +66,7 @@ from trisession.admin_auth import (
 from trisession.attempt_worktree import GitOutputLimitError
 from trisession.core import Service
 from trisession.kimi_contract import to_kimi_2_2
-from trisession.shared_task_start import DRAFT_ID, EXECUTION_MODE_ROLES
+from trisession.shared_task_start import APPROVAL_POLICIES, DRAFT_ID, EXECUTION_MODE_ROLES
 from trisession.shared_diff import MAX_DIFF_BYTES, validate_diff_rows, validate_unified_diff
 from trisession.snapshot import EXTENDED_SHARED_ROLE_NAMES, SHARED_ROLE_NAMES, _public_ref, build_snapshot
 
@@ -79,6 +81,9 @@ DRAFT_STATUS_PATH = "/api/drafts/status"
 DRAFT_PROPOSE_PATH = "/api/drafts/propose"
 DRAFT_CHAT_PATH = "/api/drafts/chat"
 DRAFT_PENDING_PATH = "/api/drafts/pending"
+CLI_TASKS_PATH = "/api/cli/tasks"
+CLI_DISPATCH_PATH = "/api/cli/dispatch"
+CLI_PROOF_PATH = "/api/cli/proof"
 DIFF_PATH = "/api/diff"
 PROJECTS_PATH = "/api/projects"
 TASK_MESSAGES_RE = re.compile(r"^/api/tasks/([^/]+)/messages$")
@@ -144,6 +149,7 @@ _DRAFT_ASSIGNMENT = re.compile(
 _DRAFT_REMOVE = re.compile(r"(?:移除|取消|去掉)\s*([^。！？!?]+)[。！？!?]?", re.I)
 DRAFT_STATES = {"pending", "queued", "stale", "expired", "rejected", "committed"}
 DRAFT_ERRORS = {
+    "approval_mode_mismatch": 409,
     "bad_task_draft": 400,
     "worktree_base_mismatch": 409,
     "blueprint_revision_conflict": 409,
@@ -1086,6 +1092,7 @@ def make_handler(
     quota_pools_provider=None,
     conclusions_provider=None,
     sse_heartbeat_sec: float = 5.0,
+    cli_token: str = "",
     stop_event: threading.Event | None = None,
     credential_dialog_launcher: Callable[[str, Path | None], dict[str, Any]] | None = None,
 ):
@@ -1755,7 +1762,11 @@ def make_handler(
                                              entity_id=task_id, dedup_key=f"snap_task_completed:{task_id}")
             stored_state = "completed" if accepted else "cancelled" if cancelled else state
             usage_telemetry.upsert_draft_link(conn, request_id=request_id, task_id=task_id, state=stored_state)
+            updated = project_store.observe_cli_dispatch(conn, request_id, state, task_id)
             conn.commit()
+        if updated:
+            _publish_event(project_id=updated[0], task_id=updated[1], sender_role="workbench",
+                           kind="workbench_sync", text="")
 
     def _reconcile_pending_draft_links(*, force: bool = False) -> None:
         if db_state["path"] is None or not callable(draft_call) or not reconcile_lock.acquire(blocking=force):
@@ -1777,12 +1788,16 @@ def make_handler(
                         _observe_draft(result)
                     elif isinstance(result, dict) and result.get("code") == "task_draft_not_found":
                         with db_lock, closing(_open_wb_db()) as conn:
-                            conn.execute(
+                            removed = conn.execute(
                                 "UPDATE telemetry_draft_links SET state='not_found' "
                                 "WHERE request_id=? AND state='submitting' AND created_at_ms<?",
                                 (req_id, int(time.time() * 1000) - 60_000),
                             )
+                            changed = project_store.observe_cli_dispatch(conn, req_id, "submission_unknown") if removed.rowcount else None
                             conn.commit()
+                        if changed:
+                            _publish_event(project_id=changed[0], task_id=changed[1], sender_role="workbench",
+                                           kind="workbench_sync", text="")
                 except (OSError, RuntimeError, ValueError, sqlite3.Error):
                     continue
         except (OSError, sqlite3.Error):
@@ -2036,8 +2051,17 @@ def make_handler(
             return snapshot, not offline, last_ok
 
         def _draft_json(self, status, body):
+            if self._cli_request and self.command == "POST" and status < 300 and body.get("ok") is True:
+                path = self.path.partition("?")[0]
+                if (path in (PROJECTS_PATH, MODELS_DEFAULT_PATH, HOST_MODES_PATH, QUOTA_POOLS_REFRESH_PATH)
+                        or TASK_MANAGE_RE.fullmatch(path) or TASK_MESSAGES_RE.fullmatch(path)):
+                    self._publish_cli_sync()
             self._send(status, json.dumps(body, ensure_ascii=False).encode("utf-8"),
                        "application/json; charset=utf-8")
+
+        def _publish_cli_sync(self, project_id=project_store.DEFAULT_PROJECT_ID, task_id="TASK-00000000"):
+            _publish_event(project_id=project_id, task_id=task_id, sender_role="workbench",
+                           kind="workbench_sync", text="")
 
         def _draft_error(self, status, code):
             self._draft_json(status, {"ok": False, "code": code})
@@ -2068,6 +2092,61 @@ def make_handler(
             if origins is not None:
                 return origins == [expected]
             return browser_read and site == ["same-origin"]
+
+        def _workbench_origin(self, *, browser_read=False):
+            return self._cli_request or self._draft_origin(browser_read=browser_read)
+
+        _cli_request = False
+        _cli_token = cli_token
+
+        def _check_cli_header(self, path):
+            self._cli_request = False
+            values = self.headers.get_all("X-TeamUp-CLI-Token")
+            if values is None and path not in (CLI_TASKS_PATH, CLI_DISPATCH_PATH):
+                return True
+            read = self.command == "GET" and (
+                path in (OPS_STATUS_PATH, QUOTA_POOLS_PATH, DRAFT_PENDING_PATH, PROJECTS_PATH,
+                         MODELS_PATH, HOST_MODES_PATH, DIFF_PATH, APPROVALS_HISTORY_PATH, CLI_TASKS_PATH)
+                or TASK_MESSAGES_RE.fullmatch(path) or TASK_CONCLUSIONS_RE.fullmatch(path)
+            )
+            write = self.command == "POST" and (
+                path in (PROJECTS_PATH, MODELS_DEFAULT_PATH, HOST_MODES_PATH, QUOTA_POOLS_REFRESH_PATH,
+                         CLI_DISPATCH_PATH)
+                or TASK_MESSAGES_RE.fullmatch(path) or TASK_MANAGE_RE.fullmatch(path)
+            )
+            self._cli_request = bool(
+                self._cli_token and (read or write) and self._local_host()
+                and self.headers.get_all("Origin") is None
+                and self.headers.get_all("Sec-Fetch-Site") is None
+                and values is not None and len(values) == 1
+                and re.fullmatch(r"[0-9a-f]{64}", values[0])
+                and hmac.compare_digest(values[0], self._cli_token)
+            )
+            if not self._cli_request:
+                if self.command == "POST":
+                    self._reject_post(403, "cli_access_denied")
+                else:
+                    self._draft_error(403, "cli_access_denied")
+            else:
+                self.close_connection = True
+            return self._cli_request
+
+        def _cli_proof(self, query):
+            challenge = re.fullmatch(r"challenge=([0-9a-f]{64})", query)
+            if (not self._cli_token or challenge is None or not self._local_host()
+                    or self.headers.get_all("Origin") is not None
+                    or self.headers.get_all("Sec-Fetch-Site") is not None
+                    or self.headers.get_all("X-TeamUp-CLI-Token") is not None
+                    or self.request_version != "HTTP/1.1"):
+                self._draft_error(403, "cli_access_denied")
+                return
+            proof = hmac.new(self._cli_token.encode("ascii"),
+                             ("teamup.cli_session.v1:" + challenge[1]).encode("ascii"),
+                             hashlib.sha256).hexdigest()
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = False
+            self.connection.settimeout(5)
+            self._draft_json(200, {"ok": True, "proof": proof})
 
         def _draft_result(self, result, *, submit=False):
             if not isinstance(result, dict):
@@ -2111,7 +2190,7 @@ def make_handler(
             self._draft_json(202 if submit and state in ("pending", "queued") else 200, body)
 
         def _draft_status(self, query):
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "draft_origin_denied")
                 return
             field, _, request_id = query.partition("=")
@@ -2126,7 +2205,7 @@ def make_handler(
             self._draft_result(result)
 
         def _read_json_post(self, max_bytes: int = MAX_WORKBENCH_POST_BYTES) -> dict[str, Any] | None:
-            if not self._draft_origin():
+            if not self._workbench_origin():
                 self._reject_post(403, "draft_origin_denied")
                 return None
             types = self.headers.get_all("Content-Type", [])
@@ -2184,7 +2263,7 @@ def make_handler(
             return out
 
         def _projects_get(self, query: str) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             try:
@@ -2205,6 +2284,285 @@ def make_handler(
                 projects = project_store.list_projects(conn, include_archived=include_archived)
                 task_states = project_store.list_workbench_task_states(conn)
             self._draft_json(200, {"ok": True, "projects": projects, "taskStates": task_states})
+
+        def _cli_task_lookup(self, conn, ref):
+            snap, online, _ = self._snapshot()
+            live = snap.get("task") or {} if online and isinstance(snap, dict) else {}
+            live_ref = _canonical_task_ref(str(live.get("id") or ""))
+            live_ref = live_ref if re.fullmatch(r"TASK-[0-9A-F]{8}", live_ref) and live_ref != "TASK-00000000" else ""
+            if not ref:
+                ref = live_ref
+            if not ref:
+                return None
+            candidates = _task_id_candidates(ref)
+            records = project_store.list_workbench_task_states(conn)
+            state_rec = next((records[key] for key in candidates if key in records), None)
+            if state_rec is None and DRAFT_ID.fullmatch(ref):
+                state_rec = next((row for row in records.values() if row.get("request_id") == ref), None)
+            if state_rec and state_rec["deleted"]:
+                return None
+            canon = _canonical_task_ref(state_rec["task_id"] if state_rec else candidates[0])
+            is_live = canon == live_ref
+            if not state_rec and not is_live:
+                return None
+            project = (state_rec or {}).get("project_id") or live.get("projectId") or snap.get("projectId")
+            return {
+                "taskRef": canon, "projectId": project or project_store.DEFAULT_PROJECT_ID,
+                "title": (state_rec or {}).get("display_title") or (state_rec or {}).get("title") or live.get("title") or canon,
+                "archived": bool((state_rec or {}).get("archived")),
+                "startRequestId": (state_rec or {}).get("request_id", ""),
+                "startState": (state_rec or {}).get("start_state", ""),
+                "phase": (live.get("stage") or {}).get("label") if is_live else None,
+                "status": (live.get("status") or live.get("lifecycle")) if is_live else (state_rec or {}).get("start_state") or "local_session",
+                "branches": [{"role": a.get("id"), "state": (a.get("activity") or {}).get("state"),
+                              "receipts": [r["publicRef"] for r in a.get("receipts") or []
+                                           if isinstance(r, dict) and re.fullmatch(r"RCP-[0-9A-F]{8}", str(r.get("publicRef") or ""))]}
+                             for a in (snap.get("agents") or []) if isinstance(a, dict)] if is_live else [],
+                "collectReady": (live.get("historyVerification") or {}).get("collectReady") if is_live else None,
+            }
+
+        def _cli_tasks_get(self, query):
+            try:
+                params = self._parse_query(query, max_fields=3)
+                if not set(params) <= {"list", "archived", "project_id", "task"}:
+                    raise ValueError("bad_task_query")
+                _reconcile_pending_draft_links()
+                with db_lock, closing(self._open_db()) as conn:
+                    if params.get("list") == "1":
+                        project = params.get("project_id")
+                        if project is not None and not project_store._PROJECT_ID_RE.fullmatch(project):
+                            raise ValueError("invalid_project_id")
+                        archived = params.get("archived") == "1"
+                        records = project_store.list_workbench_task_states(conn)
+                        tasks = [{
+                            "taskRef": key, "projectId": row["project_id"],
+                            "title": row.get("display_title") or row["title"],
+                            "startRequestId": row.get("request_id", ""), "startState": row.get("start_state", ""),
+                            "archived": row["archived"],
+                        } for key, row in records.items()
+                            if not row["deleted"] and row["archived"] == archived and (not project or row["project_id"] == project)]
+                        live = self._cli_task_lookup(conn, "")
+                        if (live and live["archived"] == archived and (not project or live["projectId"] == project)
+                                and all(row["taskRef"] != live["taskRef"] for row in tasks)):
+                            tasks.insert(0, live)
+                        self._draft_json(200, {"ok": True, "tasks": tasks})
+                        return
+                    ref = project_store._validate_task_id(params["task"]) if "task" in params else ""
+                    task = self._cli_task_lookup(conn, ref)
+                    if task is None:
+                        self._draft_error(404, "unknown_task")
+                        return
+                    notes = project_store.list_messages(conn, task["projectId"], task_id=task["taskRef"])
+            except (ValueError, sqlite3.Error):
+                self._draft_error(400, "bad_task_query")
+                return
+            self._draft_json(200, {"ok": True, "task": task, "messages": notes})
+
+        def _build_cli_draft(self, data, project_id, request_id):
+            lead = data.get("leadRole", "codex")
+            if not isinstance(lead, str) or lead not in lead_router.CONTROLLERS:
+                raise ValueError("bad_lead_role")
+            snap, online, _ = self._snapshot()
+            requested = data.get("approvalMode")
+            if "approvalMode" in data and (
+                requested not in APPROVAL_POLICIES or not online or not isinstance(snap, dict)
+                or snap.get("approvalPolicy") != requested
+            ):
+                raise ValueError("approval_mode_mismatch")
+            context = draft_call("blueprint_context")
+            base = context.get("baseCommit", "") if isinstance(context, dict) and context.get("ok") is True else ""
+            if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base):
+                raise RuntimeError("blueprint_context_unavailable")
+            spec = data.get("spec")
+            if "spec" in data:
+                if (not isinstance(spec, dict)
+                        or set(spec) - {"title", "goal", "scope", "participants", "modelOverrides",
+                                        "effortOverrides", "executionModes"}):
+                    raise ValueError("bad_cli_spec")
+                title = project_store._non_empty_text(spec.get("title"), "title", 160)
+                prompt = project_store._non_empty_text(spec.get("goal"), "goal", 2400, allow_newlines=True)
+                scope = project_store._non_empty_text(spec.get("scope"), "scope", 2400, allow_newlines=True)
+            else:
+                prompt = project_store._non_empty_text(data.get("prompt"), "prompt", 2400, allow_newlines=True)
+            bp = lead_router.build_blueprint(prompt, lead_role=lead, base_commit=base, project_id=project_id,
+                                              blueprint_id="bp-" + request_id[6:],
+                                              allow_zcode=context.get("zcodeCliEnrolled") is True)
+            bp["scope"] = prompt
+            if "spec" in data:
+                workers = spec.get("participants")
+                if not isinstance(workers, list) or not 1 <= len(workers) <= 7:
+                    raise ValueError("invalid_cli_participants")
+                plan, exclusive = {}, {}
+                for worker in workers:
+                    if not isinstance(worker, dict) or set(worker) != {"role", "paths", "summary"}:
+                        raise ValueError("invalid_cli_participants")
+                    role, paths = worker["role"], worker["paths"]
+                    if not isinstance(role, str) or role not in EXTENDED_SHARED_ROLE_NAMES or role in plan:
+                        raise ValueError("invalid_cli_participants")
+                    if (not isinstance(paths, list) or len(paths) > 8
+                            or any(not _is_safe_project_rel_path(path) or len(path) > 64 or path.strip() != path
+                                   for path in paths)):
+                        raise ValueError("invalid_cli_write_paths")
+                    if paths and role == lead and lead != "codex":
+                        raise ValueError("invalid_cli_write_paths")
+                    plan[role] = project_store._non_empty_text(worker["summary"], "summary", 1200)
+                    if paths:
+                        exclusive[role] = paths
+                if lead not in plan or (len(plan) == 1 and lead != "codex"):
+                    raise ValueError("invalid_cli_participants")
+                if "zcode" in plan and (context.get("zcodeCliEnrolled") is not True or "zcode" not in exclusive):
+                    raise ValueError("zcode_not_enrolled")
+                all_paths = [path.casefold() for paths in exclusive.values() for path in paths]
+                for index, path in enumerate(all_paths):
+                    if any(path == other or path.startswith(other + "/") or other.startswith(path + "/")
+                           for other in all_paths[:index]):
+                        raise ValueError("cli_write_paths_overlap")
+                wire_scope = project_store._non_empty_text(f"{prompt}\n\n范围：{scope}", "scope", 2400, allow_newlines=True)
+                bp.update(title=title, scope=wire_scope, plan=plan, exclusivePaths=exclusive)
+            with db_lock, closing(self._open_db()) as conn:
+                modes = self._execution_modes_for_draft(conn, bp)
+            overrides = spec.get("modelOverrides", {}) if spec is not None else {}
+            efforts = spec.get("effortOverrides", {}) if spec is not None else {}
+            requested_modes = spec.get("executionModes", {}) if spec is not None else {}
+            if (not all(isinstance(item, dict) for item in (overrides, efforts, requested_modes))
+                    or requested_modes.keys() - modes.keys() or efforts.keys() - overrides.keys()
+                    or any(value not in ("cli", "desktop") for value in requested_modes.values())):
+                raise ValueError("invalid_cli_execution_options")
+            modes.update(requested_modes)
+            registered_models = context.get("modelOverrideCatalog") or {}
+            registered_efforts = context.get("modelEffortCatalog") or {}
+            for role, (model, effort) in self._load_saved_role_models().items():
+                if (modes.get(role) == "cli" and role not in overrides and model in registered_models.get(role, ())
+                        and (effort in registered_efforts.get(role, {}).get(model, ()) or effort is None and role != "zcode")):
+                    overrides[role] = model
+                    if effort is not None:
+                        efforts[role] = effort
+            for role, model in overrides.items():
+                if (modes.get(role) != "cli" or not isinstance(model, str)
+                        or model not in (context.get("modelOverrideCatalog") or {}).get(role, ())
+                        or role == "zcode" and role not in efforts):
+                    raise ValueError("bad_model_override")
+                if role in efforts and (
+                    efforts[role] not in (context.get("modelEffortCatalog") or {}).get(role, {}).get(model, ())
+                ):
+                    raise ValueError("bad_effort_override")
+            bp.update(executionModes=modes, modelOverrides=overrides, effortOverrides=efforts)
+            bp["blueprintDigest"] = lead_router.compute_blueprint_digest(bp)
+            wire = {key: bp[key] for key in ("title", "scope", "plan", "exclusivePaths", "baseCommit",
+                    "projectId", "blueprintId", "revision", "blueprintDigest", "leadRole",
+                    "modelOverrides", "effortOverrides", "executionModes")}
+            wire.update(request_id=request_id, expectedRevision=bp["revision"],
+                        workflow={key: bp[key] for key in ("complexityTier", "strategyId", "gates", "maxReviewRounds")})
+            if "approvalMode" in data:
+                wire["expectedApprovalPolicy"] = requested
+            return wire, wire_scope if "spec" in data else prompt
+
+        def _cli_dispatch_post(self):
+            data = self._read_json_post(max_bytes=MAX_TASK_DRAFT_BYTES)
+            if data is None:
+                return
+            request_id, project_id = data.get("requestId"), data.get("projectId")
+            dry = data.get("dryRun", False)
+            if (set(data) - {"requestId", "projectId", "leadRole", "approvalMode", "dryRun", "spec", "prompt"}
+                    or ("spec" in data) == ("prompt" in data) or type(dry) is not bool
+                    or not isinstance(request_id, str) or not re.fullmatch(r"start-[0-9a-f]{32}", request_id)
+                    or not isinstance(project_id, str) or not project_store._PROJECT_ID_RE.fullmatch(project_id)):
+                self._draft_error(400, "bad_cli_dispatch")
+                return
+            fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            try:
+                with blueprint_lock:
+                    with db_lock, closing(self._open_db()) as conn:
+                        project = project_store.get_project(conn, project_id)
+                        saved = conn.execute(
+                            "SELECT dispatch_json, start_state FROM workbench_task_state WHERE request_id=?",
+                            (request_id,),
+                        ).fetchone()
+                    if project is None or project["archived"]:
+                        self._draft_error(404, "unknown_project")
+                        return
+                    if saved and not dry:
+                        frozen = json.loads(saved[0])
+                        if frozen["fingerprint"] != fingerprint:
+                            self._draft_error(409, "idempotency_conflict")
+                            return
+                        wire = frozen["draft"]
+                    else:
+                        wire, original = self._build_cli_draft(data, project_id, request_id)
+                        if dry:
+                            self._draft_json(200, {"ok": True, "state": "preview", "blueprint": wire,
+                                                   "blueprintDigest": wire["blueprintDigest"]})
+                            return
+                        with db_lock, closing(self._open_db()) as conn:
+                            conn.execute("BEGIN IMMEDIATE")
+                            project_store.reserve_cli_dispatch(
+                                conn, request_id=request_id, project_id=project_id, title=wire["title"], original=original,
+                                frozen={"draft": wire, "fingerprint": fingerprint},
+                            )
+                            usage_telemetry.upsert_draft_link(conn, request_id=request_id, state="submitting")
+                            conn.commit()
+                        self._publish_cli_sync(project_id, request_id)
+                    if saved:
+                        result = draft_call("task_draft_status", request_id=request_id)
+                        if isinstance(result, dict) and result.get("ok") is True and result.get("requestId") == request_id:
+                            self._cli_dispatch_reply(result, request_id)
+                            return
+                        if (saved[1] not in ("submitting", "submission_failed", "submission_unknown")
+                                or not isinstance(result, dict) or result.get("code") != "task_draft_not_found"):
+                            self._draft_error(503, "draft_status_unavailable")
+                            return
+                    if production_blueprints:
+                        confirmation = draft_call("register_blueprint_revision", projectId=project_id,
+                                                  blueprintId=wire["blueprintId"], revision=wire["revision"],
+                                                  expectedRevision=0, blueprintDigest=wire["blueprintDigest"])
+                        if (not isinstance(confirmation, dict) or confirmation.get("ok") is not True
+                                or confirmation.get("revision") != wire["revision"]
+                                or confirmation.get("blueprintDigest") != wire["blueprintDigest"]):
+                            self._cli_dispatch_reply(confirmation, request_id)
+                            return
+                    result = draft_call("propose_task", **wire)
+                    self._cli_dispatch_reply(result, request_id)
+            except ValueError as exc:
+                code = str(exc)
+                self._draft_error(400, code if re.fullmatch(r"[a-z0-9_]{1,80}", code) else "bad_cli_dispatch")
+            except (OSError, RuntimeError, sqlite3.Error):
+                if not dry:
+                    try:
+                        self._set_cli_submission_state(request_id, "submission_unknown")
+                    except sqlite3.Error:
+                        pass
+                self._draft_error(503, "draft_unavailable")
+
+        def _set_cli_submission_state(self, request_id, state):
+            with db_lock, closing(self._open_db()) as conn:
+                changed = project_store.observe_cli_dispatch(conn, request_id, state)
+                conn.commit()
+            if changed:
+                self._publish_cli_sync(*changed)
+
+        def _cli_dispatch_reply(self, result, request_id):
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                code = result.get("code") if isinstance(result, dict) else None
+                self._set_cli_submission_state(request_id,
+                    "submission_failed" if isinstance(code, str) and code in DRAFT_ERRORS else "submission_unknown")
+                self._draft_result(result)
+                return
+            state = result.get("state")
+            if state not in DRAFT_STATES or result.get("requestId") != request_id:
+                self._set_cli_submission_state(request_id, "submission_unknown")
+                self._draft_error(503, "draft_unavailable")
+                return
+            if state == "committed" and not re.fullmatch(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", str(result.get("taskId") or "")):
+                self._set_cli_submission_state(request_id, "submission_unknown")
+                self._draft_error(503, "draft_unavailable")
+                return
+            _observe_draft(result, submit=True)
+            body = {"ok": True, "requestId": request_id, "state": "pending_approval" if state == "pending" else state}
+            if state == "pending":
+                body["nextStep"] = "请提醒用户在桌面 Team up 人工确认窗口批准起跑。"
+            elif state == "committed" and isinstance(result.get("taskId"), str):
+                body["taskRef"] = _canonical_task_ref(result["taskId"])
+            self._draft_json(202 if state in ("pending", "queued") else 200, body)
 
         def _projects_post(self) -> None:
             data = self._read_json_post()
@@ -2230,7 +2588,7 @@ def make_handler(
             self._draft_json(201, {"ok": True, "project": project, "scope": "local_workbench_view_only"})
 
         def _task_messages_get(self, raw_task_ref: str, query: str) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             try:
@@ -2266,7 +2624,7 @@ def make_handler(
             try:
                 task_ref = _task_id_candidates(_safe_task_ref_segment(raw_task_ref))[0]
             except ValueError as exc:
-                if not self._draft_origin():
+                if not self._workbench_origin():
                     self._reject_post(403, "draft_origin_denied")
                     return
                 self._reject_post(400, str(exc))
@@ -2307,8 +2665,18 @@ def make_handler(
                 note_meta.pop(reserved_k, None)
             note_meta["deliveryMode"] = "local_workbench_note"
             note_meta["deliveredToHosts"] = False
+            note_meta.pop("source", None)
+            if self._cli_request:
+                note_meta["source"] = "cli_agent"
             try:
                 with db_lock, closing(self._open_db()) as conn:
+                    if self._cli_request:
+                        source = self._cli_task_lookup(conn, task_ref)
+                        if source is None:
+                            raise ValueError("unknown_task")
+                        task_ref = source["taskRef"]
+                        if source["projectId"] != project_id:
+                            raise ValueError("task_project_mismatch")
                     msg = project_store.append_message(
                         conn,
                         project_id,
@@ -2329,7 +2697,7 @@ def make_handler(
                 )
             except ValueError as exc:
                 code = str(exc)
-                status_code = 409 if code == "task_project_mismatch" else 404 if code == "unknown_project" else 400
+                status_code = 409 if code == "task_project_mismatch" else 404 if code in ("unknown_project", "unknown_task") else 400
                 self._draft_error(status_code, code)
                 return
             self._draft_json(201, {
@@ -2370,7 +2738,7 @@ def make_handler(
             return {}
 
         def _quotas_get(self) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             snapshot, _, _ = self._snapshot()
@@ -2428,7 +2796,7 @@ def make_handler(
             })
 
         def _providers_get(self) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             cc_snap = self._cc_snapshot()
@@ -2508,6 +2876,9 @@ def make_handler(
             if action not in ("move", "archive", "unarchive", "delete", "rename"):
                 self._draft_error(400, "invalid_task_manage_action")
                 return
+            if self._cli_request and action not in ("rename", "archive", "unarchive"):
+                self._draft_error(403, "cli_access_denied")
+                return
             try:
                 task_ref = _safe_task_ref_segment(raw_task_ref)
                 is_live_ref = task_ref.lower().startswith("live:")
@@ -2515,6 +2886,22 @@ def make_handler(
             except ValueError as exc:
                 self._draft_error(400, str(exc) or "invalid_task_id")
                 return
+            if self._cli_request:
+                with db_lock, closing(self._open_db()) as conn:
+                    item = self._cli_task_lookup(conn, raw_base_id)
+                if item is None:
+                    self._draft_error(404, "unknown_task")
+                    return
+                task_ref = raw_base_id = item["taskRef"]
+                is_live_ref = task_ref.startswith("TASK-")
+            if action in ("archive", "delete"):
+                with db_lock, closing(self._open_db()) as conn:
+                    start = conn.execute(
+                        "SELECT start_state FROM workbench_task_state WHERE task_id=?", (raw_base_id,),
+                    ).fetchone()
+                if start and start[0] in ("submitting", "pending", "queued"):
+                    self._draft_error(409, "draft_start_pending")
+                    return
 
             if action in ("delete", "archive"):
                 snapshot, online, _ = self._snapshot()
@@ -3911,7 +4298,7 @@ def make_handler(
             })
 
         def _drafts_pending_get(self, query: str) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             try:
@@ -4269,7 +4656,7 @@ def make_handler(
             }
 
         def _task_conclusions_get(self, raw_task_ref: str, query: str) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             try:
@@ -4440,7 +4827,7 @@ def make_handler(
             })
 
         def _models_get(self) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             data = self._get_models_snapshot()
@@ -4520,7 +4907,7 @@ def make_handler(
             })
 
         def _quota_pools_get(self) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             try:
@@ -4593,7 +4980,7 @@ def make_handler(
             return False
 
         def _events_get(self, query: str) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             try:
@@ -4742,7 +5129,7 @@ def make_handler(
             })
 
         def _approvals_history_get(self, query: str) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "draft_origin_denied")
                 return
             from urllib.parse import parse_qs
@@ -4761,7 +5148,14 @@ def make_handler(
                 self._draft_error(400, "bad_history_query")
                 return
             try:
-                result = draft_call("approval_history_summary", limit=limit, outcome=outcome, project_id=project_id)
+                arguments = {"limit": limit, "outcome": outcome, "project_id": project_id}
+                if self._cli_request and "task_ref" in params:
+                    refs = params["task_ref"]
+                    if len(refs) != 1 or not re.fullmatch(r"TASK-[0-9A-F]{8}|start-[0-9a-f]{32}", refs[0]):
+                        self._draft_error(400, "bad_history_query")
+                        return
+                    arguments["task_ref"] = refs[0]
+                result = draft_call("approval_history_summary", **arguments)
             except (OSError, ValueError, RuntimeError):
                 self._draft_error(503, "approval_history_unavailable")
                 return
@@ -4969,7 +5363,7 @@ def make_handler(
             })
 
         def _reviews_get(self, query: str) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             try:
@@ -5152,7 +5546,7 @@ def make_handler(
                 return None
 
         def _telemetry_summary_get(self, query: str) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             hours = self._parse_telemetry_window(query)
@@ -5168,7 +5562,7 @@ def make_handler(
             self._draft_json(200, {"ok": True, "summary": summary})
 
         def _telemetry_report_get(self, query: str) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             hours = self._parse_telemetry_window(query)
@@ -5185,7 +5579,7 @@ def make_handler(
             self._draft_json(200, {"ok": True, "markdown": markdown, "summary": summary})
 
         def _ops_status_get(self) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             snapshot, online, _ = self._snapshot()
@@ -5304,6 +5698,10 @@ def make_handler(
                 "credentialHosts": credential_hosts,
                 **({"cliHealth": safe_cli_health} if safe_cli_health else {}),
             }
+            if self._cli_request:
+                reg = self._resolve_registered_window()
+                registered, pid, _ = policy_bridge._validate_registered_window(reg)
+                card["approvalReady"] = policy_bridge._verify_high_il_process(pid, reg)[0] if registered else False
             self._draft_json(200, {
                 "ok": True,
                 "statusCard": card,
@@ -5315,7 +5713,7 @@ def make_handler(
             })
 
         def _ops_rewire_status_get(self) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "draft_origin_denied")
                 return
             from trisession import host_rewire
@@ -5329,7 +5727,7 @@ def make_handler(
             self._draft_json(200, {"ok": True, **status})
 
         def _ops_upgrade_status_get(self) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "draft_origin_denied")
                 return
             from trisession import upgrade_engine
@@ -5529,7 +5927,7 @@ def make_handler(
             self._draft_json(202, {"ok": True, "launched": True, "role": role, "state": "active", "loginReceipt": receipt})
 
         def _ops_credential_dialog_get(self, query: str) -> None:
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "origin_denied")
                 return
             try:
@@ -5601,10 +5999,15 @@ def make_handler(
             self._draft_json(200, {"ok": True})
 
         def do_POST(self) -> None:  # noqa: N802
+            path, _, _ = self.path.partition("?")
+            if not self._check_cli_header(path):
+                return
             if not shared or draft_call is None:
                 self.send_error(501)
                 return
-            path, _, _ = self.path.partition("?")
+            if path == CLI_DISPATCH_PATH:
+                self._cli_dispatch_post()
+                return
             if path == PROJECTS_PATH:
                 self._projects_post()
                 return
@@ -5683,7 +6086,7 @@ def make_handler(
             if self.path not in (DRAFT_PROPOSE_PATH, DRAFT_CHAT_PATH):
                 self._reject_post(404, "not_found")
                 return
-            if not self._draft_origin():
+            if not self._workbench_origin():
                 self._reject_post(403, "draft_origin_denied")
                 return
             types = self.headers.get_all("Content-Type", [])
@@ -5859,7 +6262,7 @@ def make_handler(
             return {"files": projected, "truncated": bool(result["truncated"])}
 
         def _diff(self, query):
-            if not self._draft_origin(browser_read=True):
+            if not self._workbench_origin(browser_read=True):
                 self._draft_error(403, "diff_origin_denied")
                 return
             try:
@@ -5923,6 +6326,14 @@ def make_handler(
 
         def do_GET(self) -> None:  # noqa: N802
             path, _, query = self.path.partition("?")
+            if path == CLI_PROOF_PATH:
+                self._cli_proof(query)
+                return
+            if not self._check_cli_header(path):
+                return
+            if path == CLI_TASKS_PATH and shared and draft_call is not None:
+                self._cli_tasks_get(query)
+                return
             if shared and not self._local_host():
                 if (path in (DRAFT_PENDING_PATH, MODELS_PATH, QUOTA_POOLS_PATH)
                         or TASK_CONCLUSIONS_RE.fullmatch(path)):
@@ -5970,7 +6381,7 @@ def make_handler(
                 self._ops_credential_dialog_get(query)
                 return
             if path == HOST_MODES_PATH and shared and draft_call is not None:
-                if self._draft_origin(browser_read=True):
+                if self._workbench_origin(browser_read=True):
                     self._draft_json(200, self._host_modes_body())
                 else:
                     self._draft_error(403, "origin_denied")
@@ -6209,6 +6620,7 @@ def main(argv: list[str] | None = None) -> int:
         if shared and draft_call is not None
         else None
     )
+    cli_token = secrets.token_hex(32) if draft_call is not None and os.name == "nt" else ""
     handler = make_handler(
         state,
         args.demo,
@@ -6223,9 +6635,16 @@ def main(argv: list[str] | None = None) -> int:
         cc_switch_dir=cc_switch_engine.default_cc_switch_dir() if (shared and draft_call is not None) else None,
         provider_switch_store=switch_store,
         stop_event=stop,
+        cli_token=cli_token,
     )
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
     server.daemon_threads = True
+    if cli_token:
+        try:
+            cli_session.publish(server.server_port, dep_id, cli_token, WINDOW_DIR.parent / "scripts" / "teamup_cli.py")
+        except (OSError, KeyError, ValueError):
+            handler._cli_token = ""
+            print("cli_session_publish_failed", file=sys.stderr)
     if args.detach_console and shared and os.name == "nt":
         detach_console()
     else:

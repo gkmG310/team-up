@@ -1,5 +1,28 @@
 # 统一 MCP Windows 测试候选
 
+## Team Up 本机命令行
+
+工作台启动后，在当前 Windows 桌面用户的 PowerShell 中调用固定入口。
+所有命令返回一段 UTF-8 JSON。可通过 `--help` 查看语法。
+
+```powershell
+$teamup = Join-Path $env:LOCALAPPDATA 'TeamUp\teamup.cmd'
+& $teamup status
+& $teamup projects list
+& $teamup models list --role opencode
+& $teamup task list --project proj-default
+& $teamup dispatch --project proj-default --prompt-file .\request.md --dry-run
+```
+
+使用 `dispatch --spec-file` 时，JSON 需要提供 `title`、`goal`、`scope` 和
+`participants`。每个成员指定 `role`、独占 `paths` 和 `summary`。可选传入
+`modelOverrides`、`effortOverrides` 和 `executionModes`。有多行内容时使用 UTF-8 文件。
+
+正式提交时可指定 `--idempotency-key`。结果待确认时使用同一键和同一输入读回，
+避免重复起跑请求。起跑仍需在桌面审批窗确认。项目、CLI 会话和本地备注会同步到工作台。
+`task say --task <ID> --message <文本>` 用于给会话添加工作台备注。
+`diff --task <TASK-ID> --role <角色> --text` 在 JSON 的 `text` 字段返回脱敏统一 Diff。
+
 一个协调器、一个 SQLite 账本、五项 MCP 工具。Codex 派工和终验，外部端从绑定会话领单、交回和收取消息。看板只读。宿主接入、实际唤醒、审批、真实写权和停写读回仍需单端授权与核验。
 
 本包验收 Codex、DSH、Kimi Code、Kimi Work、OpenCode、Z-Code 和 Antigravity 的合成协作，并保留四端和六端回归。真实端点须固定原生会话 ID，DSH 启动桥随包禁用。原生送达读回和 MCP 领单使用同一次尝试，队列中或投递待核期间保持封闭。接入配置见 [DSH 薄宿主插件](hosts/dsh/plugin/README.md)。

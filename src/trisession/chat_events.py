@@ -19,6 +19,7 @@ EVENT_KINDS: frozenset[str] = frozenset(
         "worker_handback",
         "user_followup",
         "lead_summary",
+        "workbench_sync",
     }
 )
 

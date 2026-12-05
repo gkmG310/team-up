@@ -71,6 +71,7 @@
     "worker_handback",
     "user_followup",
     "lead_summary",
+    "workbench_sync",
   ];
 
   const shell = document.getElementById("teamup-workbench");
@@ -886,6 +887,15 @@
 
   function ingestChatRecord(task, rec) {
     if (!task || !rec || typeof rec !== "object") return false;
+    if (rec.msg_kind === "user_followup" && rec.meta?.source === "cli_agent" && Number.isInteger(rec.id)) {
+      if (rec.meta.cliPlan?.plan && typeof rec.meta.cliPlan.plan === "object") task.cliPlan = rec.meta.cliPlan;
+      if (task.events.some((event) => event.cliMessageId === rec.id)) return false;
+      task.events.push({
+        kind: "user", text: String(rec.body || ""), timeText: formatShortTime(rec.created_at),
+        localNote: true, cliAgent: true, cliMessageId: rec.id,
+      });
+      return true;
+    }
     const recId = rec.id || (rec.seq !== undefined ? `seq-${rec.seq}` : "");
     if (typeof rec.id === "string" && seenPostEventIds.has(rec.id)) return false;
     if (rec.meta && rec.meta.msgId !== undefined && rec.meta.msgId !== null &&
@@ -914,7 +924,7 @@
     if (kind === "user_followup" || kind === "user") {
       if (!text) return false;
       const localNote = meta.deliveryMode === "local_workbench_note" || meta.deliveredToHosts === false || kind === "user_followup";
-      task.events.push({ kind: "user", text, timeText, localNote });
+      task.events.push({ kind: "user", text, timeText, localNote, cliAgent: meta.source === "cli_agent" });
       return true;
     }
 
@@ -1285,18 +1295,24 @@
     const seq = ++messageLoadSeq;
     const projId = taskOwnerProjectId(task) || activeProjectId;
     const sentTaskId = task.id;
-    const projParam = projId ? `?project_id=${encodeURIComponent(projId)}` : "";
     if (task.kind === "live" || (task.archived && taskRef.startsWith("TASK-"))) void loadTaskConclusions(task);
-    const res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/messages${projParam}`);
-    if (res.ok && res.data?.serverEpoch) syncServerEpoch(res.data.serverEpoch);
-    if (seq !== messageLoadSeq || !res.ok || !res.data || resolveTaskRef(task) !== taskRef) return;
-    const list = Array.isArray(res.data.messages) ? res.data.messages
-      : Array.isArray(res.data.items) ? res.data.items
-      : Array.isArray(res.data) ? res.data : null;
-    if (!list) return;
     let added = false;
-    for (const item of list) {
-      if (ingestChatRecord(task, item)) added = true;
+    let cursor = task.messageCursor || 0;
+    for (let page = 0; page < 20; page += 1) {
+      const query = new URLSearchParams({ project_id: projId, since_id: String(cursor), limit: "500" });
+      const res = await apiJson(`/api/tasks/${encodeURIComponent(taskRef)}/messages?${query}`);
+      if (res.ok && res.data?.serverEpoch) syncServerEpoch(res.data.serverEpoch);
+      if (seq !== messageLoadSeq || !res.ok || !res.data || resolveTaskRef(task) !== taskRef) break;
+      const list = Array.isArray(res.data.messages) ? res.data.messages
+        : Array.isArray(res.data.items) ? res.data.items
+        : Array.isArray(res.data) ? res.data : null;
+      if (!list) break;
+      for (const item of list) {
+        if (ingestChatRecord(task, item)) added = true;
+      }
+      if (!Number.isInteger(res.data.cursor) || res.data.cursor <= cursor) break;
+      cursor = task.messageCursor = res.data.cursor;
+      if (list.length < 500) break;
     }
     if (added && activeView === "task" && isCurrentlyViewing(projId, sentTaskId, taskRef)) {
       renderActiveWorkspace();
@@ -1618,7 +1634,7 @@
 
   function displayTaskTitle(task) {
     const saved = task && (serverTaskStates.get(resolveTaskRef(task)) || serverTaskStates.get(task.id));
-    return saved?.display_title || task?.title || "新任务";
+    return saved?.display_title || saved?.title || task?.title || "新任务";
   }
 
   let renameTarget = null;
@@ -2333,7 +2349,27 @@
       for (const [tid, st] of Object.entries(res.data.taskStates)) {
         if (!st || typeof st !== "object") continue;
         serverTaskStates.set(tid, st);
-        const existingTask = findTaskByRef(tid) || projects.flatMap((p) => p.tasks).find((t) => t.id === tid);
+        let existingTask = findTaskByRef(tid) || projects.flatMap((p) => p.tasks).find((t) => t.id === tid);
+        if (st.request_id && tid.startsWith("TASK-")) {
+          const pendingProject = projects.find((p) => p.tasks.some((t) => t.id === st.request_id));
+          const pendingTask = pendingProject?.tasks.find((t) => t.id === st.request_id);
+          if (pendingTask) {
+            if (existingTask) {
+              const seen = new Set(existingTask.events.map((event) => event.cliMessageId));
+              existingTask.events.unshift(...pendingTask.events.filter((event) => !seen.has(event.cliMessageId)));
+              existingTask.messageCursor = 0;
+              pendingProject.tasks = pendingProject.tasks.filter((t) => t !== pendingTask);
+            } else {
+              pendingTask.kind = "live";
+              pendingTask.status = "executing";
+              pendingTask.taskRef = pendingTask.liveTaskId = tid;
+              pendingTask.id = "live:" + tid;
+              existingTask = pendingTask;
+            }
+            if (activeTaskId === st.request_id) activeTaskId = existingTask.id;
+            serverTaskStates.delete(st.request_id);
+          }
+        }
         if (!existingTask) {
           if (st.deleted || !st.project_id || tid === "task-welcome") continue;
           const isLivePrefixed = tid.toLowerCase().startsWith("live:");
@@ -2347,7 +2383,8 @@
             taskRef: looksLikeTaskRef ? bareRef : tid,
             liveTaskId: looksLikeTaskRef ? bareRef : undefined,
             title: st.title || tid,
-            status: looksLikeTaskRef ? "done" : "draft",
+            status: looksLikeTaskRef ? (st.request_id ? "executing" : "done")
+              : cliDraftStatus(st.start_state),
             archived: Boolean(st.archived),
             events: [],
             draftTurns: [],
@@ -2355,7 +2392,8 @@
             draft: null,
             leadPlan: null,
             pinnedRoles: new Set(),
-            requestId: "",
+            requestId: st.request_id || "",
+            cliStartState: st.start_state || "",
           });
           continue;
         }
@@ -2374,6 +2412,13 @@
           continue;
         }
         existingTask.archived = Boolean(st.archived);
+        if (st.request_id) {
+          existingTask.requestId = st.request_id;
+          existingTask.cliStartState = st.start_state;
+          if (existingTask.kind !== "live") {
+            existingTask.status = cliDraftStatus(st.start_state);
+          }
+        }
         if (st.project_id && curProj && curProj.id !== st.project_id) {
           const destProj = projects.find((p) => p.id === st.project_id);
           if (destProj) {
@@ -4835,7 +4880,7 @@
         const li = node("li", "", "chat-msg is-user");
         li.append(node("p", ev.text, "chat-user-bubble"));
         if (ev.localNote) {
-          li.append(node("span", "本地备注 · 未派发宿主", "chat-msg-meta"));
+          li.append(node("span", ev.cliAgent ? "CLI Agent · 工作台记录" : "本地备注 · 未派发宿主", "chat-msg-meta"));
         }
         history.append(li);
       } else if (ev.kind === "lead-thinking") {
@@ -5366,11 +5411,12 @@
           onAction: () => openApprovalModal("high-il-pending", null, activeTask),
         }));
       }
-    } else if (activeTask?.draft) {
-      const planEntries = Object.entries(activeTask.draft.plan || {});
+    } else if (activeTask?.draft || activeTask?.cliPlan) {
+      const planView = activeTask.draft || activeTask.cliPlan;
+      const planEntries = Object.entries(planView.plan || {});
       for (const [roleId, taskText] of planEntries) {
         if (focusedRole && focusedRole !== roleId) continue;
-        const planMode = activeTask.blueprint?.executionModes?.[roleId];
+        const planMode = (activeTask.blueprint || activeTask.cliPlan)?.executionModes?.[roleId];
         const [originLabel, originIcon, originType] = hostOrigin(roleId, planMode || (activeTask.archived ? null : undefined));
         if (originFilter !== "all" && originFilter !== originType) continue;
         const roleName = humanRoleName(roleId);
@@ -5384,7 +5430,7 @@
           [originLabel, originType, originIcon],
           [statusText, chipTone],
         ];
-        const draftLead = activeTask.draft?.leadRole || "codex";
+        const draftLead = planView.leadRole || "codex";
         const canDiff = Boolean(cardState?.canDiff && shownTask && roleId !== draftLead);
         const card = buildKanbanCard({
           cardId: activeTask.id + "-" + roleId,
@@ -5393,9 +5439,9 @@
           statusKey,
           chips,
           meta: roleName,
-          actionLabel: canDiff ? "看改动" : activeTask.status === "approval" ? "去确认" : null,
+          actionLabel: canDiff ? "看改动" : activeTask.draft && activeTask.status === "approval" ? "去确认" : null,
           onAction: canDiff ? () => openDiffForRole(roleId)
-            : activeTask.status === "approval"
+            : activeTask.draft && activeTask.status === "approval"
               ? () => openApprovalModal(activeTask.pendingStrict ? "strict-dispatch" : "high-il-pending", activeTask.draft, activeTask)
               : null,
         });
@@ -5455,6 +5501,21 @@
     animateCardFlight(prevRects);
   }
 
+  const cliStartLabels = {
+    submitting: "正在提交起跑请求",
+    pending: "待人工批准起跑",
+    queued: "已批准 · 排队待起跑",
+    rejected: "起跑已拒绝",
+    stale: "起跑请求已失效",
+    expired: "起跑请求已过期",
+    submission_unknown: "提交结果待确认",
+    submission_failed: "起跑请求提交失败",
+  };
+
+  function cliDraftStatus(startState) {
+    return startState === "queued" ? "queued" : (startState === "pending" ? "approval" : "draft");
+  }
+
   function renderActiveWorkspace() {
     const proj = findActiveProject();
     const task = findActiveTask();
@@ -5466,7 +5527,8 @@
     if (chatRenameBtn) chatRenameBtn.hidden = !task;
     if (chatArchivedBadge) chatArchivedBadge.hidden = !task?.archived;
     if (draftModeHelp) draftModeHelp.hidden = !task?.hostModeError || Boolean(task.archived);
-    status.textContent = task?.archived ? "已归档 · 取消归档后可继续对话" : task?.statusNote || "";
+    status.textContent = task?.archived ? "已归档 · 取消归档后可继续对话"
+      : cliStartLabels[task?.cliStartState] || task?.statusNote || "";
     const snapLead = getSnapshotLeadRole();
     const snapshotAgents = Array.isArray(window.SANYUAN_SAMPLE?.agents)
       ? window.SANYUAN_SAMPLE.agents.filter((a) => a?.id && a.id !== snapLead)
@@ -7875,11 +7937,36 @@
     }
   }
 
+  let workbenchSyncRunning = false;
+  let workbenchSyncPending = false;
+
+  async function syncWorkbench() {
+    workbenchSyncPending = true;
+    if (workbenchSyncRunning) return;
+    workbenchSyncRunning = true;
+    try {
+      while (workbenchSyncPending) {
+        workbenchSyncPending = false;
+        await loadProjects();
+        const active = findActiveTask();
+        await Promise.all([active ? loadTaskMessages(active) : null, loadModelsCatalog(), loadHostModes()]);
+        if (activeView === "quota") void refreshQuotasApi();
+      }
+    } finally {
+      workbenchSyncRunning = false;
+    }
+  }
+
   function handleLiveChatEvent(ev, { advanceCursor = false } = {}) {
     if (!ev || typeof ev !== "object") return;
     if (advanceCursor && Number.isInteger(ev.seq) && ev.seq > lastEventSeq) {
       lastEventSeq = ev.seq;
     }
+    if (ev.kind === "workbench_sync") {
+      void syncWorkbench();
+      return;
+    }
+    if (ev.kind === "user_followup" && ev.meta?.source === "cli_agent") return;
     const evTaskId = typeof ev.taskId === "string" ? ev.taskId : "";
     const evProjectId = typeof ev.projectId === "string" ? ev.projectId : "";
     if (ev.meta?.subkind === "lead_discuss_state" && evTaskId === "TASK-00000000") {
@@ -7966,8 +8053,7 @@
       }
       const fellBehind = res.data.fellBehind ?? res.data.fell_behind;
       if (fellBehind) {
-        const active = findActiveTask();
-        if (active) void loadTaskMessages(active);
+        void syncWorkbench();
       }
       if (!list.length || !Number.isInteger(latestSeq) || lastEventSeq >= latestSeq || lastEventSeq <= prevSeq) {
         break;

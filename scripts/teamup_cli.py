@@ -1,0 +1,317 @@
+"""JSON client for the Team Up desktop user's loopback workbench."""
+
+import argparse
+import hashlib
+import hmac
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import sys
+from urllib.parse import quote, urlencode
+import uuid
+
+
+class CliError(Exception):
+    def __init__(self, code, error=None):
+        self.code = code
+        self.error = error or code
+
+
+class HelpRequested(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse can quote arbitrary argv values in its diagnostic.
+        raise CliError("invalid_arguments", "Use --help for the command syntax.")
+
+    def print_help(self, file=None):
+        raise HelpRequested(self.format_help())
+
+
+def parser():
+    root = Parser(prog="teamup")
+    cmd = root.add_subparsers(dest="command", required=True)
+    cmd.add_parser("status")
+    projects = cmd.add_parser("projects").add_subparsers(dest="action", required=True)
+    projects.add_parser("list")
+    create = projects.add_parser("create")
+    create.add_argument("--name", required=True)
+    create.add_argument("--workspace", required=True)
+    models = cmd.add_parser("models").add_subparsers(dest="action", required=True)
+    models.add_parser("list").add_argument("--role")
+    edit = models.add_parser("set")
+    edit.add_argument("--role", required=True)
+    edit.add_argument("--model")
+    edit.add_argument("--effort")
+    edit.add_argument("--mode", choices=["cli", "desktop"])
+    dispatch = cmd.add_parser("dispatch")
+    dispatch.add_argument("--project", required=True)
+    dispatch.add_argument("--lead", choices=["codex", "antigravity"], default="codex")
+    dispatch.add_argument("--approval-mode", choices=["auto", "strict", "default", "turbo"])
+    dispatch.add_argument("--idempotency-key")
+    dispatch.add_argument("--dry-run", action="store_true")
+    source = dispatch.add_mutually_exclusive_group(required=True)
+    source.add_argument("--spec-file")
+    source.add_argument("--prompt")
+    source.add_argument("--prompt-file")
+    tasks = cmd.add_parser("task").add_subparsers(dest="action", required=True)
+    ls = tasks.add_parser("list")
+    ls.add_argument("--project")
+    ls.add_argument("--archived", action="store_true")
+    tasks.add_parser("status").add_argument("--task")
+    for action in ("rename", "archive", "unarchive", "say"):
+        task = tasks.add_parser(action)
+        task.add_argument("--task", required=True)
+        if action == "rename":
+            task.add_argument("--title", required=True)
+        elif action == "say":
+            task.add_argument("--message", required=True)
+    diff = cmd.add_parser("diff")
+    diff.add_argument("--task", required=True)
+    diff.add_argument("--role", required=True)
+    diff.add_argument("--text", action="store_true")
+    cmd.add_parser("quota").add_subparsers(dest="action", required=True).add_parser("refresh")
+    return root
+
+
+def read_file(path, limit):
+    try:
+        with Path(path).open("rb") as file:
+            raw = file.read(limit + 1)
+        if len(raw) > limit:
+            raise CliError("input_too_large")
+        return raw.decode("utf-8-sig")
+    except (OSError, UnicodeError):
+        raise CliError("input_file_unreadable") from None
+
+
+def json_object(raw):
+    def unique(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("duplicate fields")
+        return data
+    try:
+        obj = json.loads(raw, object_pairs_hook=unique)
+        if not isinstance(obj, dict):
+            raise ValueError("expected object")
+        return obj
+    except (ValueError, RecursionError):
+        raise CliError("invalid_json_object") from None
+
+
+class Workbench:
+    def __init__(self):
+        try:
+            session = Path(os.environ["LOCALAPPDATA"]) / "TeamUp" / "cli-session.json"
+            if not session.is_absolute():
+                raise ValueError
+            for part in (session, *session.parents):
+                info = part.lstat()
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    raise ValueError
+            data = json_object(read_file(session, 4096))
+            port, token = data.get("port"), data.get("token")
+            if (data.get("schema") != "teamup.cli_session.v1" or type(port) is not int or not 1 <= port <= 65535
+                    or not isinstance(token, str) or not re.fullmatch("[0-9a-f]{64}", token)):
+                raise ValueError
+        except (OSError, KeyError, ValueError, CliError):
+            raise CliError("cli_session_unavailable", "Start the Team Up workbench first.") from None
+        self.port = port
+        self.token = token
+
+    def call(self, path, *, data=None, query=None):
+        method = "GET" if data is None else "POST"
+        uri = path + ("?" + urlencode(query) if query else "")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=35)
+        sent = False
+        try:
+            body = None if data is None else json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            conn.connect()
+            socket = conn.sock
+            conn.auto_open = False
+            challenge = secrets.token_hex(32)
+            conn.request("GET", "/api/cli/proof?challenge=" + challenge)
+            verification = conn.getresponse()
+            expected = hmac.new(self.token.encode("ascii"), ("teamup.cli_session.v1:" + challenge).encode("ascii"),
+                                hashlib.sha256).hexdigest()
+            if verification.status != 200:
+                raise CliError("cli_session_stale")
+            try:
+                proof = json_object(verification.read(513).decode("utf-8")).get("proof")
+            except (CliError, UnicodeError):
+                raise CliError("cli_session_stale") from None
+            if (conn.sock is not socket or not isinstance(proof, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", proof) or not hmac.compare_digest(proof, expected)):
+                raise CliError("cli_session_stale")
+            sent = True
+            conn.request(method, uri, body, headers={"X-TeamUp-CLI-Token": self.token,
+                                                    "Content-Type": "application/json"})
+            res = conn.getresponse()
+            raw = res.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise CliError("write_result_unknown" if method == "POST" else "response_too_large")
+            try:
+                parsed = json_object(raw.decode("utf-8"))
+            except CliError:
+                raise CliError("write_result_unknown" if method == "POST" else "invalid_json_object") from None
+            if res.status >= 300 or parsed.get("ok") is not True:
+                code = parsed.get("code")
+                if not isinstance(code, str) or not re.fullmatch("[a-z0-9_]{1,80}", code) or self.token in code:
+                    code = "workbench_rejected"
+                raise CliError(code)
+            return parsed
+        except (OSError, UnicodeError, http.client.HTTPException):
+            code = "write_result_unknown" if method == "POST" and sent else "workbench_unavailable"
+            raise CliError(code) from None
+        finally:
+            conn.close()
+
+
+def quota_summary(pools):
+    return {
+        "bindings": pools.get("bindings") or pools.get("roleBindings") or {},
+        "quotaSummary": {
+            pool_id: {"title": entry.get("title"), "status": entry.get("status"),
+                      "windows": [{"name": row.get("name"), "remainingPercent": row.get("pct")}
+                                  for row in entry.get("subPools", [])]}
+            for pool_id, entry in (pools.get("pools") or {}).items()
+        },
+    }
+
+
+def run(args, wb):
+    if args.command == "status":
+        card = wb.call("/api/ops/status").get("statusCard", {})
+        pending = wb.call("/api/drafts/pending")
+        hosts = card.get("hosts") or {}
+        return {
+            "ok": True, "deploymentId": card.get("deploymentId"), "servicesOk": card.get("servicesOk"),
+            "approvalReady": card.get("approvalReady"), "cli": {**((card.get("cliHealth") or {}).get("roles") or {}),
+                                           "kimiwork": hosts.get("kimiwork") if isinstance(hosts, dict) else None},
+            "pendingDraftsCount": len(pending.get("drafts") or []),
+            **quota_summary(wb.call("/api/quota-pools")),
+        }
+    if args.command == "projects":
+        return wb.call("/api/projects", data=None if args.action == "list" else {
+            "name": args.name, "workspace_path": args.workspace,
+        })
+    if args.command == "models":
+        models = wb.call("/api/models")
+        roles = models.get("roles") or {}
+        if args.role and args.role not in roles:
+            raise CliError("unknown_role")
+        if args.action == "list":
+            modes = wb.call("/api/hosts/mode").get("roles") or {}
+            selected = {args.role: roles[args.role]} if args.role else roles
+            return {**models, "roles": {
+                role: {**entry, "execution": modes.get(role)} for role, entry in selected.items()
+            }}
+        if args.model is None and args.effort is None and args.mode is None:
+            raise CliError("model_change_required")
+        result = {"ok": True}
+        if args.model is not None or args.effort is not None:
+            previous = roles[args.role]
+            model = args.model if args.model is not None else previous.get("selectedModel")
+            effort = args.effort if args.effort is not None else (
+                previous.get("workbenchEffortOverride") if args.model is None else None
+            )
+            result["model"] = wb.call("/api/models/default", data={
+                "role": args.role, "model": None if model == "default" else model,
+                "effort": None if effort == "default" else effort,
+            })
+        if args.mode is not None:
+            try:
+                result["mode"] = wb.call("/api/hosts/mode", data={"role": args.role, "mode": args.mode})
+            except CliError as exc:
+                if "model" in result:
+                    return {**result, "ok": False, "code": exc.code, "error": "Model applied. Mode unconfirmed."}
+                raise
+        return result
+    if args.command == "dispatch":
+        key = args.idempotency_key
+        if key is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", key):
+            raise CliError("invalid_idempotency_key")
+        key = key or uuid.uuid4().hex
+        digest = hashlib.sha256(("teamup.cli:" + key).encode()).hexdigest()[:32]
+        data = {"projectId": args.project, "leadRole": args.lead, "dryRun": args.dry_run,
+                "requestId": "start-" + digest}
+        if args.approval_mode:
+            data["approvalMode"] = args.approval_mode
+        if args.spec_file:
+            data["spec"] = json_object(read_file(args.spec_file, 32000))
+        else:
+            data["prompt"] = args.prompt if args.prompt is not None else read_file(args.prompt_file, 24000)
+        try:
+            return {**wb.call("/api/cli/dispatch", data=data), "idempotencyKey": key}
+        except CliError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.error, "requestId": data["requestId"],
+                    "idempotencyKey": key}
+    if args.command == "task":
+        if args.action == "list":
+            query = {"list": "1", "archived": "1" if args.archived else "0"}
+            if args.project:
+                query["project_id"] = args.project
+            return wb.call("/api/cli/tasks", query=query)
+        query = {"task": args.task} if args.task else {}
+        lookup = wb.call("/api/cli/tasks", query=query)
+        if args.action == "status":
+            task = lookup["task"]
+            if task["taskRef"].startswith(("TASK-", "start-")):
+                history = wb.call("/api/approvals/history", query={
+                    "project_id": task["projectId"], "task_ref": task["taskRef"], "limit": 50,
+                })
+                lookup["approvals"] = history.get("items", [])
+            if task["taskRef"].startswith("TASK-"):
+                try:
+                    lookup["conclusions"] = wb.call(
+                        "/api/tasks/" + quote(task["taskRef"], safe="") + "/conclusions",
+                        query={"project_id": task["projectId"]},
+                    ).get("conclusions", [])
+                except CliError as exc:
+                    if exc.code != "conclusions_not_found":
+                        raise
+            return lookup
+        task = lookup["task"]
+        path = "/api/tasks/" + quote(task["taskRef"], safe="")
+        if args.action == "say":
+            return wb.call(path + "/messages", data={"body": args.message, "project_id": task["projectId"]})
+        data = {"action": args.action, "project_id": task["projectId"]}
+        if args.action == "rename":
+            data["title"] = args.title
+        return wb.call(path + "/manage", data=data)
+    if args.command == "diff":
+        result = wb.call("/api/diff", query={"task_ref": args.task, "role": args.role, "mode": "readable"})
+        return {"ok": True, "text": "\n".join(file.get("unified", file.get("diff", ""))
+                                                   for file in result.get("files", [])),
+                "truncated": bool(result.get("truncated"))} if args.text else result
+    return {"ok": True, **quota_summary(wb.call("/api/quota-pools/refresh", data={}))}
+
+
+def main():
+    wb = None
+    try:
+        args = parser().parse_args()
+        wb = Workbench()
+        result = run(args, wb)
+    except HelpRequested as exc:
+        result = {"ok": True, "help": str(exc)}
+    except CliError as exc:
+        result = {"ok": False, "code": exc.code, "error": exc.error}
+    except (KeyError, TypeError, ValueError, RecursionError):
+        result = {"ok": False, "code": "workbench_data_invalid", "error": "Invalid workbench data."}
+    payload = json.dumps(result, ensure_ascii=False, allow_nan=False)
+    if wb is not None:
+        payload = payload.replace(wb.token, "[redacted]")
+    sys.stdout.buffer.write(payload.encode("utf-8") + b"\n")
+    return 0 if result.get("ok") is True else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

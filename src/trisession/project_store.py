@@ -286,6 +286,14 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         )
         if "display_title" not in {row[1] for row in conn.execute("PRAGMA table_info(workbench_task_state)")}:
             conn.execute("ALTER TABLE workbench_task_state ADD COLUMN display_title TEXT NOT NULL DEFAULT ''")
+        state_columns = {row[1] for row in conn.execute("PRAGMA table_info(workbench_task_state)")}
+        for column in ("request_id", "start_state", "dispatch_json"):
+            if column not in state_columns:
+                conn.execute(f"ALTER TABLE workbench_task_state ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS workbench_start_request "
+            "ON workbench_task_state(request_id) WHERE request_id != ''"
+        )
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_task_messages_proj_id
@@ -603,11 +611,77 @@ def _row_to_task_state(row: sqlite3.Row | tuple) -> dict:
 def list_workbench_task_states(conn: sqlite3.Connection) -> dict[str, dict]:
     rows = conn.execute(
         """
-        SELECT task_id, project_id, archived, deleted, title, updated_at, display_title
+        SELECT task_id, project_id, archived, deleted, title, updated_at, display_title,
+               request_id, start_state
         FROM workbench_task_state
         """
     ).fetchall()
-    return {row[0]: _row_to_task_state(row) for row in rows}
+    return {row[0]: {**_row_to_task_state(row), **({"request_id": row[7], "start_state": row[8]} if row[7] else {})}
+            for row in rows}
+
+
+def reserve_cli_dispatch(conn, *, request_id, project_id, title, original, frozen):
+    """Commit the local draft and its notes before any coordinator submission."""
+    with _write_tx(conn):
+        assign_task_project(conn, request_id, project_id)
+        conn.execute(
+            "INSERT INTO workbench_task_state "
+            "(task_id, project_id, title, updated_at, request_id, start_state, dispatch_json) "
+            "VALUES (?, ?, ?, ?, ?, 'submitting', ?)",
+            (request_id, project_id, title, _utc_now(), request_id, json.dumps(frozen, ensure_ascii=False)),
+        )
+        append_message(conn, project_id, request_id, "user", "user_followup", body=original,
+                       meta={"source": "cli_agent", "deliveredToHosts": False})
+        blueprint = frozen["draft"]
+        summary = "\n".join(f"{role} · {description}" for role, description in blueprint["plan"].items())
+        for label in ("exclusivePaths", "modelOverrides", "effortOverrides", "executionModes"):
+            if blueprint.get(label):
+                summary += "\n" + label + " " + json.dumps(blueprint[label], ensure_ascii=False)
+        append_message(conn, project_id, request_id, "user", "user_followup",
+                       body=summary[:MAX_BODY], meta={"source": "cli_agent", "deliveredToHosts": False,
+                       "cliPlan": {"plan": blueprint["plan"], "leadRole": blueprint["leadRole"],
+                                   "executionModes": blueprint["executionModes"]}})
+        append_message(conn, project_id, request_id, "user", "user_followup",
+                       body=f"CLI 起跑请求 {request_id}",
+                       meta={"source": "cli_agent", "requestId": request_id, "deliveredToHosts": False})
+
+
+def observe_cli_dispatch(conn, request_id, state, live_ref=""):
+    """Project the protected start receipt onto the same local conversation."""
+    row = conn.execute(
+        "SELECT task_id, project_id, start_state FROM workbench_task_state WHERE request_id=?", (request_id,),
+    ).fetchone()
+    if (not row or row[2] in ("committed", "expired", "stale", "rejected")
+            or row[2] == state or (row[2] == "queued" and state == "pending")):
+        return None
+    task_id, project_id, _ = row
+    if live_ref and live_ref != task_id:
+        target = conn.execute(
+            "SELECT project_id, request_id, display_title, archived, deleted, updated_at "
+            "FROM workbench_task_state WHERE task_id=?", (live_ref,),
+        ).fetchone()
+        owner = conn.execute("SELECT project_id FROM task_projects WHERE task_id=?", (live_ref,)).fetchone()
+        if (target and (target[0] != project_id or target[1] not in ("", request_id))) or (owner and owner[0] != project_id):
+            raise ValueError("task_project_mismatch")
+        if target:
+            conn.execute(
+                "UPDATE workbench_task_state SET archived=?, deleted=?, "
+                "display_title=CASE WHEN ? != '' AND (display_title='' OR updated_at<=?) "
+                "THEN ? ELSE display_title END WHERE request_id=?",
+                (target[3], target[4], target[2], target[5], target[2], request_id),
+            )
+            conn.execute("DELETE FROM workbench_task_state WHERE task_id=?", (live_ref,))
+        assign_task_project(conn, live_ref, project_id)
+        conn.execute("UPDATE task_messages SET task_id=? WHERE task_id=? AND project_id=?",
+                     (live_ref, task_id, project_id))
+        conn.execute("DELETE FROM task_projects WHERE task_id=? AND project_id=?", (task_id, project_id))
+        conn.execute(
+            "UPDATE workbench_task_state SET task_id=? WHERE request_id=?", (live_ref, request_id),
+        )
+        task_id = live_ref
+    conn.execute("UPDATE workbench_task_state SET start_state=?, updated_at=? WHERE request_id=?",
+                 (state, _utc_now(), request_id))
+    return project_id, task_id
 
 
 def rename_workbench_task(
