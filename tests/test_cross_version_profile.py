@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from contextlib import closing
@@ -65,10 +66,58 @@ class CrossVersionProfileTests(unittest.TestCase):
         db = self.open_db(path.name)
         with patch.object(user_profile, "_legacy_path_protected", return_value=False):
             self.assertEqual(user_profile.seed(db, path, self.settings), "legacy_untrusted")
-        self.assertEqual(user_profile.read(self.settings)["projects"], [])
+        self.assertFalse(self.settings.exists())
+        self.assertIsNone(db.execute("SELECT value FROM workbench_meta WHERE key='profile_seeded'").fetchone())
         project_store.create_project(db, "New", r"D:\fixture", project_id="proj-new")
         user_profile.synchronize(db, self.settings)
         self.assertEqual(user_profile.read(self.settings)["projects"][0]["projectId"], "proj-new")
+
+    @unittest.skipUnless(os.name == "nt", "requires NTFS ACLs")
+    def test_legacy_cli_preview_pin_and_apply_are_isolated(self):
+        from test_workbench_p2_api import WorkbenchP2ApiTests
+
+        legacy = self.open_db("DEP-SIX-PROD-bb000001.sqlite3")
+        legacy.execute("INSERT INTO workbench_role_models VALUES ('antigravity','claude-sonnet-5-5-high','high',1)")
+        legacy.execute("INSERT INTO workbench_host_modes VALUES ('dsh','desktop')")
+        project_store.create_project(legacy, "legacy", r"D:\fixture", project_id="proj-legacy")
+        legacy.commit()
+        source = self.root / "DEP-SIX-PROD-bb000001.sqlite3"
+        legacy.close()
+        auto_source = self.root / "legacy-auto"
+        auto_source.mkdir()
+        fixture = WorkbenchP2ApiTests()
+        self.addCleanup(fixture.doCleanups)
+        token = "b" * 64
+        server, origin, _, database = fixture._start_server(
+            cli_token=token, user_profile_path=self.settings, legacy_workbench_root=auto_source,
+        )
+        headers = {"X-TeamUp-CLI-Token": token, "Content-Type": "application/json"}
+
+        def post(payload, **extra):
+            status, body, _ = fixture._req(server.server_port, "POST", "/api/cli/profile/import-legacy",
+                                           body=payload, headers={**headers, **extra})
+            return status, json.loads(body)
+
+        self.assertEqual(post({"source": str(source)}, Origin=origin)[0], 403)
+        status, preview = post({"source": str(source)})
+        self.assertEqual(status, 200, preview)
+        self.assertFalse(preview["applied"])
+        self.assertEqual(preview["projects"][0]["projectId"], "proj-legacy")
+        self.assertEqual(preview["roleModels"]["antigravity"]["effort"], "high")
+        with closing(sqlite3.connect(database)) as conn:
+            self.assertIsNone(project_store.get_project(conn, "proj-legacy"))
+        with closing(sqlite3.connect(source)) as source_conn:
+            source_conn.execute("UPDATE workbench_host_modes SET mode='cli'")
+            source_conn.commit()
+        self.assertEqual(post({"source": str(source), "confirmation": preview["sha256"]})[0], 409)
+        self.assertEqual(post({"source": str(source), "confirmation": "\u2603"})[0], 409)
+        _, changed = post({"source": str(source)})
+        status, result = post({"source": str(source), "confirmation": changed["sha256"]})
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result["applied"])
+        with closing(sqlite3.connect(database)) as conn:
+            self.assertEqual(project_store.get_project(conn, "proj-legacy")["name"], "legacy")
+        self.assertEqual(user_profile.read(self.settings)["hostModes"]["dsh"], "cli")
 
     def test_invalid_profile_does_not_seed_or_overwrite(self):
         path = self.root / "DEP-SIX-PROD-bb000000.sqlite3"
@@ -99,6 +148,54 @@ class CrossVersionProfileTests(unittest.TestCase):
                                      "modelId": "model", "baseUrl": url,
                                      "profileDigest": digest(body) if match_digest else "bad"}), encoding="utf-8")
         return config, state
+
+    @unittest.skipUnless(os.name == "nt", "requires real Windows NTFS ACLs")
+    def test_inherited_zcode_private_acl_allows_desktop_credential_replacement(self):
+        from scripts.host_credential_dialog import _apply_private_user_acl
+        from trisession import cli_session, worktree_acl
+
+        target = self.settings.parent.parent / "zcode-profile"
+        target.mkdir()
+        # This fixture owns the destination with the Medium IL SID; production verifies the BA owner before inheritance.
+        with patch.object(zcode_profile_upgrade, "verify_protected_path", return_value=True), \
+                patch.object(zcode_profile_upgrade, "newest_verified_pair", return_value=(b"{}", b"{}")), \
+                patch.object(zcode_profile_upgrade, "_owner_is_system_or_admin", return_value=True):
+            self.assertTrue(zcode_profile_upgrade.inherit(self.root, target.parent, cli_session.paths._current_user_sid()))
+        script_path = Path(__file__).resolve().parents[1] / "scripts/Start-SixHostSharedPilot.ps1"
+        power_shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        code = """
+$ErrorActionPreference='Stop'
+$env:PSModulePath=Join-Path $PSHOME 'Modules'
+$tokens=$null
+$errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile(
+    $env:TEAMUP_FIXTURE_LAUNCHER,[ref]$tokens,[ref]$errors)
+if ($errors) { throw 'Launcher was not valid PowerShell 5.1' }
+$functionCode=$ast.Find({param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -eq 'Set-InheritedZCodeCredentialAcl'
+}, $false)
+. ([scriptblock]::Create($functionCode.Extent.Text))
+$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Set-InheritedZCodeCredentialAcl $env:TEAMUP_FIXTURE_ZCODE $sid 'S-1-5-32-544' 'S-1-5-18'
+"""
+        result = subprocess.run([str(power_shell), "-NoProfile", "-NonInteractive", "-Command", code],
+                                env=dict(os.environ, TEAMUP_FIXTURE_LAUNCHER=str(script_path),
+                                         TEAMUP_FIXTURE_ZCODE=str(target)), capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        sid = cli_session.paths._current_user_sid()
+        for relative, flags in ((".zcode", 3), (".zcode/v2", 3), (".zcode/v2/provider_config.json", 0)):
+            part = target / relative
+            cli_session.check_acl(part, sid, flags=flags)
+            _apply_private_user_acl(part)
+        cfg = target / ".zcode/v2/provider_config.json"
+        cfg.write_bytes(b'{"updated":true}')
+        self.assertEqual(json.loads(cfg.read_bytes()), {"updated": True})
+        with worktree_acl._open(target / "host-credentials-status.json", access=0x20000) as (handle, _):
+            owner, protected, entries = worktree_acl._read_acl(handle)
+        self.assertEqual(owner, sid)
+        self.assertTrue(protected)
+        self.assertEqual({entry[0] for entry in entries}, {sid, "S-1-5-18", "S-1-5-32-544"})
 
     def test_same_desktop_verified_credential_pair_skips_bad_newer_sources(self):
         self.assertIsNone(zcode_profile_upgrade.newest_verified_pair(self.root, "S-1-5-21-1-2-3-500"))

@@ -91,7 +91,7 @@ def decision_status(conn, request_id: str, displayed_digest: str, *, now: float 
     """Read a decision for a known card without approving or consuming it."""
     clock = _clock or (time.time if now is None else lambda: now)
     now = clock()
-    row = conn.execute('SELECT card_json,state,expires_at,used,task_id,summary_json,result_event_seq,result_kind,consumed_nonce '
+    row = conn.execute('SELECT card_json,state,expires_at,used,task_id,summary_json,result_event_seq,result_kind,consumed_nonce,statement_expires_at '
                        'FROM final_acceptance_approvals WHERE request_id=?',
                        (request_id,)).fetchone()
     if not row:
@@ -112,7 +112,8 @@ def decision_status(conn, request_id: str, displayed_digest: str, *, now: float 
                     pass
         # A consumed approval could have recorded artifact drift, not acceptance.
         return 'needs_verification'
-    if row[2] <= now and row[1] in ('pending', 'approved'):
+    effective_expiry = min(row[2], row[9]) if row[1] == 'approved' and row[9] is not None else row[2]
+    if effective_expiry <= now and row[1] in ('pending', 'approved'):
         return 'expired'
     if row[1] in ('pending', 'approved'):
         if not conn.in_transaction:
@@ -122,7 +123,7 @@ def decision_status(conn, request_id: str, displayed_digest: str, *, now: float 
                 return 'stale'
         except (ValueError, PermissionError):
             return 'stale'
-        if clock() >= row[2]:
+        if clock() >= effective_expiry:
             return 'expired'
     return row[1]
 
@@ -145,12 +146,15 @@ def _reapplyable(row, now):
 
 
 def _stale_for_reapply(conn, row):
+    if row[1] not in ("pending", "approved"):
+        return False
     changed = conn.execute(
         "UPDATE final_acceptance_approvals SET state='stale' WHERE request_id=? AND used=0 AND state=?",
         (row[0], row[1]),
     )
     if changed.rowcount != 1:
         raise PermissionError("final approval changed before renewal")
+    return True
 
 
 def final_approval_projection(conn, task_id, *, deploy, can_collect, now=None):
@@ -171,9 +175,21 @@ def final_approval_projection(conn, task_id, *, deploy, can_collect, now=None):
             "canReapply": bool(can_collect and _reapplyable(row, now))}
 
 
+def record_replaced_final(conn, row, replacement, *, task_id, desktop_session, draft, now):
+    from .approval_history import record_history_in_tx
+
+    record_history_in_tx(
+        conn, kind="accept", request_id=row[0], title=f"终验放行 {task_id}", outcome="stale",
+        summary="原终验单已由重新发起的待审单替换", desktop_session=desktop_session,
+        project_id=draft.get("projectId", "proj-default"),
+        roles=[{"name": draft.get("leadRole") or "codex", "is_lead": True}],
+        meta={"task_id": task_id, "previous_state": row[1], "replacement_request_id": replacement},
+        created_at=row[6], decided_at=now,
+    )
+
+
 def prepare_desktop_reapply(service, deployment, request, desktop_session):
     """Prepare a replacement card, leaving decisions and signatures to their existing principals."""
-    from .approval_history import record_history_in_tx
     from .pool_runtime import linked_run
     from .shared_task_start import approved_card
     from .snapshot import _public_ref
@@ -202,6 +218,7 @@ def prepare_desktop_reapply(service, deployment, request, desktop_session):
         if (not approved or approved.get("deploymentId") != deployment["deployment_id"]
                 or approved.get("ledgerId") != deployment["ledger_instance_id"]):
             return {"ok": False, "code": "final_approval_not_ready"}
+        ensure_table(conn)
         now = time.time()
         row = _latest(conn, task_id)
         if not row or row[4]:
@@ -211,7 +228,8 @@ def prepare_desktop_reapply(service, deployment, request, desktop_session):
             card = json.loads(row[5])
             if decision_status(conn, row[0], card["displayedDigest"], now=now) not in ("pending", "approved"):
                 return {"ok": False, "code": "final_approval_not_ready"}
-            return dict(result, requestId=row[0], reapplied=False)
+            return dict(result, requestId=row[0], reapplied=False,
+                        state="approved" if row[1] == "approved" else result["state"])
         if not _reapplyable(row, now):
             return {"ok": False, "code": "final_approval_not_ready"}
         try:
@@ -219,18 +237,14 @@ def prepare_desktop_reapply(service, deployment, request, desktop_session):
                 conn, task_id, deployment_id=deployment["deployment_id"], ledger_id=deployment["ledger_instance_id"],
                 now=now, _internal_write_transaction=True,
             )
-            _stale_for_reapply(conn, row)
+            superseded = _stale_for_reapply(conn, row)
             card = prepare(conn, summary)
         except (ValueError, PermissionError):
             conn.rollback()
             return {"ok": False, "code": "final_approval_not_ready"}
-        record_history_in_tx(
-            conn, kind="accept", request_id=row[0], title=f"终验放行 {task_id}", outcome="stale",
-            summary="原终验单已由重新发起的待审单替换", desktop_session=desktop_session,
-            project_id=approved["draft"].get("projectId", "proj-default"),
-            meta={"task_id": task_id, "previous_state": row[1], "replacement_request_id": card["requestId"]},
-            created_at=row[6], decided_at=now,
-        )
+        if superseded:
+            record_replaced_final(conn, row, card["requestId"], task_id=task_id, desktop_session=desktop_session,
+                                  draft=approved["draft"], now=now)
         conn.commit()
         return dict(result, requestId=card["requestId"], reapplied=True)
 
@@ -328,7 +342,7 @@ def decide(conn, request_id: str, displayed_digest: str, decision: str, *, now: 
         outcome=state,
         project_id=proj,
         desktop_session=sess,
-        roles=[{'name': str(summary.get('lead_role') or 'codex'), 'is_lead': True}],
+        roles=[{'name': str(summary.get('leadRole') or summary.get('lead_role') or 'codex'), 'is_lead': True}],
         meta={'request_id': request_id, 'task_id': task_id, 'digest': str(displayed_digest or '')[:24]},
         created_at=float(now),
         decided_at=float(now),
@@ -416,7 +430,7 @@ def consume(conn, request_id: str, statement: dict, *, now: float | None = None,
         outcome='used',
         project_id=proj,
         desktop_session=sess,
-        roles=[{'name': str(summary.get('lead_role') or 'codex'), 'is_lead': True}],
+        roles=[{'name': str(summary.get('leadRole') or summary.get('lead_role') or 'codex'), 'is_lead': True}],
         meta={'request_id': request_id, 'task_id': task_id},
         decided_at=float(now),
     )

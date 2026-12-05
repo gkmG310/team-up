@@ -1,11 +1,15 @@
 """Persist non-credential workbench preferences across production deployments."""
 from __future__ import annotations
 
+from contextlib import ExitStack, closing, contextmanager
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import tempfile
 import time
 
 from . import admin_auth, cc_switch_engine as paths, cli_session, model_probe, project_store
@@ -42,9 +46,11 @@ def workbench_database(profile_path, filename):
         raise ValueError("user_profile_invalid_workbench_name")
     root = profile_path.parent / "workbench"
     paths._ensure_dir_pinned(root, owner_only_dacl=True)
-    root = _verify_root(root, _sid())
+    sid = _sid()
+    root = _verify_root(root, sid)
+    cli_session.check_acl(root, sid, flags=3)
     path = root / filename
-    if os.path.lexists(path) and not verify_protected_path(path, service_sid=_sid()):
+    if os.path.lexists(path) and not verify_protected_path(path, service_sid=sid, private=True, exact_trust=True):
         raise PermissionError("user_profile_workbench_unverified")
     return path
 
@@ -67,7 +73,8 @@ def read(path):
     return data
 
 
-def _write(path, data):
+@contextmanager
+def _stage_profile(path, data):
     sid = _sid()
     raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
     if not path.is_absolute() or len(raw) > MAX_BYTES:
@@ -77,8 +84,24 @@ def _write(path, data):
     if os.path.lexists(path):
         paths._assert_no_reparse_ancestors(path)
         cli_session.check_acl(path, sid, flags=0)
-    paths._atomic_write_bytes(path, raw, expected_root=path.parent, owner_only_dacl=True)
-    cli_session.check_acl(path, sid, flags=0)
+    with paths._pinned_open_dir(path.parent):
+        with tempfile.TemporaryDirectory(prefix=".profile-stage-", dir=path.parent) as name:
+            stage = Path(name)
+            paths._set_owner_only_dacl(stage, is_dir=True)
+            cli_session.check_acl(stage, sid, flags=3)
+            staged = stage / path.name
+            paths._atomic_write_bytes(staged, raw, expected_root=stage, owner_only_dacl=True)
+            cli_session.check_acl(staged, sid, flags=0)
+            def publish():
+                os.replace(staged, path)
+                cli_session.check_acl(path, sid, flags=0)
+
+            yield publish
+
+
+def _write(path, data):
+    with _stage_profile(path, data) as publish:
+        publish()
 
 
 def _model(role, model, effort):
@@ -188,20 +211,81 @@ def _legacy(current_path):
     return _empty()
 
 
-def _import(conn, data):
+def inspect_legacy(source, *, legacy_root, current_db):
+    """Read only an inert, bounded copy from the explicitly selected legacy workbench."""
+    if source:
+        origin = Path(project_store._workspace_path(source))
+        candidates = [origin]
+    else:
+        paths._assert_no_reparse_ancestors(legacy_root)
+        candidates = sorted(
+            (entry for entry in legacy_root.iterdir()
+             if _LEGACY_NAME.fullmatch(entry.name) and entry.name != current_db.name
+             and entry.is_file()),
+            key=lambda entry: entry.stat().st_mtime_ns, reverse=True,
+        )
+    if not candidates:
+        raise FileNotFoundError("user_profile_legacy_not_found")
+    origin = candidates[0]
+    if (not origin.is_absolute() or not _LEGACY_NAME.fullmatch(origin.name)
+            or origin == current_db or any(os.path.lexists(str(origin) + suffix)
+                                          for suffix in ("-wal", "-journal"))):
+        raise ValueError("user_profile_legacy_invalid_source")
+    raw = paths._pinned_read_bytes(origin, expected_root=origin.parent, max_bytes=64 * 1024 * 1024)
+    if any(os.path.lexists(str(origin) + suffix) for suffix in ("-wal", "-journal")):
+        raise ValueError("user_profile_legacy_invalid_source")
+    with closing(sqlite3.connect(":memory:")) as snapshot:
+        snapshot.deserialize(raw)
+        snapshot.execute("PRAGMA trusted_schema=OFF")
+        snapshot.execute("PRAGMA query_only=ON")
+        data = _collect(snapshot)
+    if not any(data[key] for key in ("roleModels", "hostModes", "projects")):
+        raise ValueError("user_profile_legacy_empty")
+    digest = hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True,
+                                       separators=(",", ":")).encode("utf-8")).hexdigest()
+    data.pop("schema")
+    return data, digest
+
+
+def apply_legacy(conn, profile_path, data, digest, confirmation):
+    if (not isinstance(confirmation, str) or not re.fullmatch(r"[a-f0-9]{64}", confirmation)
+            or not hmac.compare_digest(digest, confirmation)):
+        raise ValueError("user_profile_legacy_source_changed")
+    with ExitStack() as temp:
+        with project_store._write_tx(conn):
+            _import(conn, data, explicit=True)
+            conn.execute("INSERT OR REPLACE INTO workbench_meta VALUES ('profile_seeded','1')")
+            publish = temp.enter_context(_stage_profile(profile_path, _collect(conn)))
+        try:
+            publish()
+        except OSError:
+            # The active workbench committed. A repeat with the same preview
+            # safely retries publication of the cross-version profile.
+            return False
+    return True
+
+
+def _import(conn, data, *, explicit=False):
     now = int(time.time())
     for role, item in data["roleModels"].items():
         if isinstance(item, dict) and set(item) == {"modelId", "effort"}:
             model = _model(role, item["modelId"], item["effort"])
             if model:
-                conn.execute("INSERT OR IGNORE INTO workbench_role_models VALUES (?,?,?,?)",
-                             (role, model["modelId"], model["effort"], now))
+                sql = ("INSERT INTO workbench_role_models VALUES (?,?,?,?) "
+                       "ON CONFLICT(role) DO UPDATE SET model_id=excluded.model_id, effort=excluded.effort, "
+                       "updated_at=excluded.updated_at" if explicit else
+                       "INSERT OR IGNORE INTO workbench_role_models VALUES (?,?,?,?)")
+                conn.execute(sql, (role, model["modelId"], model["effort"], now))
     for role, mode in data["hostModes"].items():
         if role in EXECUTION_MODE_ROLES and mode in ("cli", "desktop"):
-            conn.execute("INSERT OR IGNORE INTO workbench_host_modes VALUES (?,?)", (role, mode))
+            conn.execute(("INSERT OR REPLACE" if explicit else "INSERT OR IGNORE") +
+                         " INTO workbench_host_modes VALUES (?,?)", (role, mode))
     for record in data["projects"]:
         row = _project(record)
-        if row and project_store.get_project(conn, row["projectId"]) is None:
+        existing = project_store.get_project(conn, row["projectId"]) if row else None
+        if explicit and existing and os.path.normcase(existing["workspace_path"]) != os.path.normcase(row["workspacePath"]):
+            raise ValueError("project_id_conflict")
+        if row and existing is None:
             project_store.create_project(conn, row["name"], row["workspacePath"], project_id=row["projectId"],
                                          repo_branch=row["repoBranch"])
             if row["archived"]:
@@ -215,7 +299,6 @@ def seed(conn, database_path, profile_path, *, legacy_root=None):
         return
     current = _collect(conn)
     has_local = any(current[key] for key in ("roleModels", "hostModes", "projects"))
-    legacy_untrusted = False
     try:
         data = read(profile_path)
     except FileNotFoundError:
@@ -224,16 +307,17 @@ def seed(conn, database_path, profile_path, *, legacy_root=None):
             try:
                 data = _legacy(legacy_root / database_path.name if legacy_root else database_path)
             except PermissionError:
-                legacy_untrusted = True
+                return "legacy_untrusted"
         _write(profile_path, data)
     with project_store._write_tx(conn):
         if not has_local:
             _import(conn, data)
         conn.execute("INSERT OR REPLACE INTO workbench_meta VALUES ('profile_seeded','1')")
-    return "legacy_untrusted" if legacy_untrusted else "seeded"
+    return "seeded"
 
 
 def synchronize(conn, path):
-    if conn.execute("SELECT 1 FROM workbench_meta WHERE key='profile_seeded' AND value='1'").fetchone():
-        _write(path, _collect(conn))
+    _write(path, _collect(conn))
+    conn.execute("INSERT OR REPLACE INTO workbench_meta VALUES ('profile_seeded','1')")
+    conn.commit()
 

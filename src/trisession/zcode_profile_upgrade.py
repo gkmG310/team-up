@@ -80,9 +80,12 @@ def inherit(program_data, new_root, desktop_sid):
             or any(dest.iterdir())):
         raise PermissionError("unverified credential destination")
     with paths._pinned_open_dir(dest):
-        (dest / _CONFIG.parent).mkdir(parents=True)
         written = []
+        folders = []
         try:
+            for folder in (dest / ".zcode", dest / _CONFIG.parent):
+                folder.mkdir()
+                folders.append(folder)
             for relative, data in zip((_CONFIG, _STATUS), raw, strict=True):
                 target = dest / relative
                 with target.open("xb") as out:
@@ -93,6 +96,8 @@ def inherit(program_data, new_root, desktop_sid):
         except OSError:
             for target in reversed(written):
                 target.unlink(missing_ok=True)
+            for folder in reversed(folders):
+                folder.rmdir()
             raise
     return True
 

@@ -10,7 +10,11 @@ from .dispatch_spec import CARD_ID, POOL_ROLES, normalize_dispatch_pool, normali
 
 
 PASS_STATES = frozenset(("passed", "rescued_passed"))
-REWORK_CODES = frozenset((
+_ROLE_LAUNCH_FAILURES = frozenset((
+    "headless_cli_pin", "headless_bad_model_override", "headless_bad_effort_override",
+    "headless_worktree_identity", "headless_spawn_error",
+))
+REWORK_CODES = _ROLE_LAUNCH_FAILURES | frozenset((
     "verify_hook_failed", "verify_hook_timeout", "headless_write_scope_mismatch",
     "headless_no_project_changes", "headless_cli_failed", "headless_timed_out",
     "headless_output_limit", "headless_output_parse", "headless_tool_permission_denied",
@@ -19,7 +23,7 @@ REWORK_CODES = frozenset((
 _COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _RUN = re.compile(r"[a-f0-9]{64}")
 _CLI_EXIT = re.compile(r"headless_cli_exit_[1-9][0-9]{0,9}")
-_FAST_FAILURES = frozenset(("headless_cli_failed", "headless_launch_failed",
+_FAST_FAILURES = _ROLE_LAUNCH_FAILURES | frozenset(("headless_cli_failed", "headless_launch_failed",
                             "headless_tool_permission_denied", "headless_sandbox_failed"))
 _RETRY_COOLDOWN_SECONDS = (15, 60, 300)
 _EXECUTION_TASK = re.compile(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}")
@@ -146,7 +150,11 @@ def _retry_history(conn, task_id):
         streaks[role] = streaks.get(role, 0) + 1
     cooling = {role for role, count in streaks.items()
                if (now - latest[role]).total_seconds() < _RETRY_COOLDOWN_SECONDS[min(count, 3) - 1]}
-    return failed_roles, cooling
+    health = {role: {"coolingUntil": int(latest[role].timestamp() * 1000) +
+                                        _RETRY_COOLDOWN_SECONDS[min(streak, 3) - 1] * 1000,
+                     "consecutiveFastFailures": streak, "tripped": role in cooling}
+              for role, streak in streaks.items()}
+    return failed_roles, cooling, health
 
 
 def allocate(conn, task_id, approved, role, run_key, *, online_roles=()):
@@ -165,10 +173,15 @@ def allocate(conn, task_id, approved, role, run_key, *, online_roles=()):
     active = [card for card in cards if card["state"] in _ACTIVE]
     if any(card["assignedRole"] == role for card in active):
         return None
-    failed_roles, cooling = _retry_history(conn, task_id)
+    failed_roles, cooling, _ = _retry_history(conn, task_id)
     if role in cooling:
         return None
-    healthy = set(online_roles) - cooling
+    held = {row[0] for row in conn.execute(
+        "SELECT r.role FROM dispatch_pool_runs r JOIN attempts a ON a.task_id=r.execution_task_id "
+        "AND a.role=r.role AND a.attempt_no='1' WHERE r.task_id=? AND r.outcome_state IS NULL "
+        "AND a.state='needs_verification'", (task_id,),
+    )}
+    healthy = set(online_roles) - cooling - held
     eligible = []
     for card in cards:
         if card["state"] != "queued" or role not in card["eligibleRoles"]:
@@ -522,7 +535,9 @@ def public_timeline(conn, task_id, task_ref, approved=None):
     cancelled = task[1] == "cancelled"
     cards = []
     terminal = None
+    role_health = {}
     if approved and "cards" in approved:
+        _, _, role_health = _retry_history(conn, task_id)
         terminal = cancelled or projection(conn, task_id, approved)["terminal"]
         for item in _ordered_cards(conn, task_id, approved):
             rows = conn.execute(
@@ -619,4 +634,4 @@ def public_timeline(conn, task_id, task_ref, approved=None):
     return {"mode": mode, "taskRef": task_ref, "windowStartAt": created,
             "windowEndAt": max(ends, default=created) if complete else None,
             "terminal": complete, "allowPartialAcceptance": bool(approved and approved.get("allowPartialAcceptance")),
-            "counts": counts, "byRole": by_role, "cards": cards}
+            "counts": counts, "byRole": by_role, "cards": cards, "roleHealth": role_health}

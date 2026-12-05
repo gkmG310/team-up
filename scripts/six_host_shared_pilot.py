@@ -2119,7 +2119,7 @@ def main(argv: list[str] | None = None) -> int:
                 or config_dir.name != "private" or not caller.identity_complete
                 or caller.integrity_level != "High" or caller.elevated is not True
                 or caller.is_admin is not True or caller.ui_access is not False
-                or not caller.user_sid):
+                or not caller.user_sid or not isinstance(caller.session_id, int) or caller.session_id < 1):
             raise PermissionError("credential inheritance requires the original elevated desktop")
         print(json.dumps({"ok": True, "inherited": inherit(_PROGRAM_DATA, root, caller.user_sid)}))
         return 0

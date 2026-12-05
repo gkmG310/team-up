@@ -652,11 +652,13 @@ def session_id(role, output):
 
 _TOOL_DENIED = re.compile(
     r"\bpermission\s+check\s+failed\b.{0,8192}?\buser\s+denied\s+permission\b"
-    r"|\b(?:user\s+denied\s+permission|tool_permission_denied|user_denied_permission|approval request failed)\b",
+    r"|\b(?:user\s+denied\s+permission|tool_permission_denied|user_denied_permission|approval request failed)\b"
+    r"|\b(?:os error 5|access is denied|permissiondenied|eacces|eperm|read-only file system|unauthorizedaccessexception)\b",
     re.I | re.S,
 )
 _SANDBOX_FAILED = re.compile(
-    r"\b(?:setup refresh had errors|windows sandbox failed|sandbox_failed|helper_unknown_error)\b",
+    r"\b(?:setup refresh had errors|windows sandbox failed|sandbox_failed|helper_unknown_error|"
+    r"blocked by sandbox|sandbox_violation|mxc(?:[ _-]policy)?[ _-](?:denied|blocked|failed))\b",
     re.I,
 )
 STALL_TIMEOUT_SECONDS = 480
@@ -694,8 +696,12 @@ def _worker_diagnostic(result):
                 yield from messages(event)
             elif event.get("type") == "item.completed":
                 item = event.get("item")
-                if isinstance(item, dict) and item.get("type") == "command_execution" and item.get("exit_code"):
-                    yield from messages(item.get("aggregated_output"))
+                if (isinstance(item, dict)
+                        and item.get("type") in ("command_execution", "file_change", "apply_patch", "mcp_tool_call")
+                        and (item.get("exit_code") or item.get("status") in ("failed", "error", "denied", "rejected"))):
+                    yield from messages(item)
+                    for key in ("aggregated_output", "output", "stderr", "result"):
+                        yield from messages(item.get(key))
             elif event.get("type") == "tool_use":
                 part = event.get("part")
                 state = part.get("state") if isinstance(part, dict) else None
@@ -970,9 +976,10 @@ def probe_configured_clis(
                 if observations is not None:
                     paths = (held["path"], *(item["path"] for item in held["dependencies"].values()))
                     observations[role] = (identity, paths, _cli_file_state(paths))
-        except (OSError, ValueError, TypeError) as exc:
+        except Exception as exc:
             identity = None
-            err_code = _classify_cli_probe_error(exc)
+            err_code = (_classify_cli_probe_error(exc) if isinstance(exc, (OSError, ValueError, TypeError))
+                        else "cli_probe_error")
             if observations is not None:
                 observations.pop(role, None)
         pinned = bool(identity and identity["trustMode"] == "pinned_sha256")
@@ -1492,13 +1499,20 @@ def main():
 
     def probe(pins, generations):
         observed = {}
-        probe_configured_clis({"cli": pins}, deployment_id=dep_id, observations=observed, public_dir=public,
-                              repin_generations=generations)
+        report = probe_configured_clis({"cli": pins}, deployment_id=dep_id, observations=observed, public_dir=public,
+                                       repin_generations=generations)
+        transient = {role for role, health in report["roles"].items()
+                     if health.get("errorCode") == "cli_probe_error"}
+        transient.update(role for role in pins if role not in report["roles"])
         try:
-            probed = probe_host_models(public_dir=public, zcode_profile_dir=public.parent / "zcode-profile")["roles"]
-            return observed, _advertised_models(probed)
-        except (KeyError, OSError, TypeError, ValueError):
-            return observed, ({}, {}, None)
+            credential_stamp = _cli_file_state(zcode_paths)
+            probed = probe_host_models(public_dir=public, zcode_profile_dir=zcode_profile)["roles"]
+            if credential_stamp != _cli_file_state(zcode_paths):
+                probed = {role: entry for role, entry in probed.items() if role != "zcode"}
+            soft_catalog = {role for role, entry in probed.items() if entry.get("stale") and role != "zcode"}
+            return observed, transient, soft_catalog, _advertised_models(probed), credential_stamp
+        except Exception:
+            return observed, transient, set(pins), ({}, {}, None), None
 
     if "zcode" in configured_roles:
         _recover_zcode_attempts(public.parent / "zcode-profile")
@@ -1506,6 +1520,10 @@ def main():
     next_pin_check = 0
     refresh = pin_refresh = None
     catalog_at = {}
+    observation_at = {}
+    zcode_profile = public.parent / "zcode-profile"
+    zcode_paths = (zcode_profile / ".zcode/v2/provider_config.json", zcode_profile / "host-credentials-status.json")
+    zcode_version = None
     probe_pins = config["cli"].copy()
     probe_generations = repin_generations.copy()
     with (ThreadPoolExecutor(max_workers=len(configured_roles)) as workers,
@@ -1515,7 +1533,11 @@ def main():
                 now = time.monotonic()
                 pins_changed = False
                 if pin_refresh is not None and pin_refresh.done():
-                    for role, (pin, generation) in pin_refresh.result().items():
+                    try:
+                        refreshed_pins = pin_refresh.result()
+                    except Exception:
+                        refreshed_pins = {}
+                    for role, (pin, generation) in refreshed_pins.items():
                         if role not in running and (generation != repin_generations.get(role, 0)
                                                     or config["cli"][role] != pin):
                             config["cli"][role] = pin
@@ -1540,18 +1562,30 @@ def main():
                                 zcode_selection_digest = None
                 if refresh is not None and refresh.done():
                     try:
-                        observed, (models, efforts, selection) = refresh.result()
-                    except (OSError, RuntimeError, ValueError):
-                        observed, (models, efforts, selection) = {}, ({}, {}, None)
+                        observed, transient, soft_catalog, (models, efforts, selection), stamp = refresh.result()
+                    except Exception:
+                        observed, transient, soft_catalog = {}, set(configured_roles), set(configured_roles)
+                        models, efforts, selection, stamp = {}, {}, None, None
                     if probe_pins == config["cli"] and probe_generations == repin_generations:
+                        for role in observed:
+                            observation_at[role] = now
+                        for role in transient:
+                            if role in observations and now - observation_at.get(role, -float("inf")) < 300:
+                                observed[role] = observations[role]
                         for role, updated in observed.items():
                             prior = observations.get(role)
                             if models.get(role):
                                 catalog_at[role] = now
-                            elif (role != "zcode" and prior and prior == updated and catalog.get(role)
-                                  and now - catalog_at.get(role, -float("inf")) < 300):
+                                if role == "zcode":
+                                    zcode_version = stamp
+                            elif (prior and prior == updated and catalog.get(role)
+                                  and now - catalog_at.get(role, -float("inf")) < 300
+                                  and role in soft_catalog
+                                  and (role != "zcode" or _cli_file_state(zcode_paths) == zcode_version)):
                                 models[role] = catalog[role]
                                 efforts[role] = effort_catalog.get(role, {})
+                                if role == "zcode":
+                                    selection = zcode_selection_digest
                         observations = observed
                         catalog = {role: rows for role, rows in models.items() if role in observations}
                         effort_catalog = {role: rows for role, rows in efforts.items() if role in catalog}
@@ -1565,13 +1599,21 @@ def main():
                     effort_catalog.pop(changed_role, None)
                     if changed_role == "zcode":
                         zcode_selection_digest = None
-                if changed_files:
+                zcode_changed = zcode_selection_digest is not None and _cli_file_state(zcode_paths) != zcode_version
+                if zcode_changed:
+                    catalog.pop("zcode", None)
+                    effort_catalog.pop("zcode", None)
+                    zcode_selection_digest = None
+                if changed_files or zcode_changed:
                     last_health_probe = -float("inf")
                 if refresh is None and now - last_health_probe >= 60.0:
                     probe_pins = config["cli"].copy()
                     probe_generations = repin_generations.copy()
                     refresh = probes.submit(probe, probe_pins, probe_generations)
                     last_health_probe = now
+                if refresh is not None and not refresh.done() and now - last_health_probe < 2 and not observations:
+                    time.sleep(0.25)
+                    continue
                 for role in configured_roles:
                     if role in running:
                         if running[role].poll(call, role):
@@ -1604,6 +1646,9 @@ def main():
                 wake = min((idle_until.get(role, 0) for role in configured_roles if role not in running), default=0)
                 time.sleep(max(1, min(IDLE_WAIT_SECONDS, wake - time.monotonic())) if not running else 1)
         finally:
+            for probe_future in (refresh, pin_refresh):
+                if probe_future is not None:
+                    probe_future.cancel()
             for run in running.values():
                 run.stop.set()
     return 0

@@ -665,6 +665,8 @@ def _changes(git_repo: Path, base: str, commit: str, deadline: float):
         ):
             raise ValueError("invalid Git object pair")
         is_symlink = old_mode == b"120000" or new_mode == b"120000"
+        if re.fullmatch(r"teamup-headless-[a-f0-9]{20}\.json", path):
+            continue
         yield path, old_id, new_id, _STATUS[status], is_symlink
 
 

@@ -88,6 +88,7 @@ CLI_TASKS_PATH = "/api/cli/tasks"
 CLI_DISPATCH_PATH = "/api/cli/dispatch"
 CLI_EXPORT_PATH = "/api/cli/export"
 CLI_PROOF_PATH = "/api/cli/proof"
+CLI_PROFILE_IMPORT_PATH = "/api/cli/profile/import-legacy"
 DIFF_PATH = "/api/diff"
 PROJECTS_PATH = "/api/projects"
 TASK_MESSAGES_RE = re.compile(r"^/api/tasks/([^/]+)/messages$")
@@ -2234,7 +2235,7 @@ def make_handler(
         def _check_cli_header(self, path):
             self._cli_request = False
             values = self.headers.get_all("X-TeamUp-CLI-Token")
-            if values is None and path not in (CLI_TASKS_PATH, CLI_DISPATCH_PATH, CLI_EXPORT_PATH):
+            if values is None and path not in (CLI_TASKS_PATH, CLI_DISPATCH_PATH, CLI_EXPORT_PATH, CLI_PROFILE_IMPORT_PATH):
                 return True
             read = self.command == "GET" and (
                 path in (OPS_STATUS_PATH, QUOTA_POOLS_PATH, DRAFT_PENDING_PATH, PROJECTS_PATH,
@@ -2244,7 +2245,7 @@ def make_handler(
             )
             write = self.command == "POST" and (
                 path in (PROJECTS_PATH, MODELS_DEFAULT_PATH, HOST_MODES_PATH, QUOTA_POOLS_REFRESH_PATH,
-                         CLI_DISPATCH_PATH)
+                         CLI_DISPATCH_PATH, CLI_PROFILE_IMPORT_PATH)
                 or TASK_MESSAGES_RE.fullmatch(path) or TASK_MANAGE_RE.fullmatch(path)
             )
             self._cli_request = bool(
@@ -2485,7 +2486,7 @@ def make_handler(
                         branch.update(state="executing")
                         if role != lead:
                             branch["handedBack"] = False
-                    elif role == lead and branch["handedBack"]:
+                    elif role == lead:
                         continue
                     elif totals["red"]:
                         red_cards = [card for card in pool["cards"] if card["assignedRole"] == role
@@ -2840,6 +2841,8 @@ def make_handler(
                 bp.update(title=title, goal=prompt, scope=scope, plan=plan, exclusivePaths={}, **pool)
                 modes = {role: "cli" for role in sorted(roles)}
             elif "spec" in data:
+                if live_role in lead_router.CONTROLLERS and live_role != lead:
+                    readiness_issue("controller_binding_required", requested=lead, current=live_role)
                 workers = spec.get("participants")
                 if not isinstance(workers, list) or not 1 <= len(workers) <= 7:
                     raise ValueError("invalid_cli_participants")
@@ -2903,10 +2906,9 @@ def make_handler(
                                              field="modelOverrides") from None
                 if catalog_unavailable:
                     readiness_issue("model_catalog_unverified", role=role, field="modelOverrides")
-                variant = model_probe.antigravity_variant_effort(model) if role == "antigravity" else None
-                allowed = (variant,) if variant else registered_efforts.get(role, {}).get(model, ())
-                if catalog_unavailable and not variant:
-                    allowed = model_probe.REASONING_EFFORTS
+                known_efforts = (model_probe.REASONING_EFFORTS if catalog_unavailable else
+                                 registered_efforts.get(role, {}).get(model, ()))
+                allowed = model_probe.selection_efforts(role, model, known_efforts)
                 if role in efforts:
                     try:
                         model_probe.validate_effort_override(efforts[role], supported_efforts=allowed)
@@ -3040,6 +3042,39 @@ def make_handler(
             elif state == "committed" and isinstance(result.get("taskId"), str):
                 body["taskRef"] = _canonical_task_ref(result["taskId"])
             self._draft_json(202 if state in ("pending", "queued") else 200, body)
+
+        def _cli_profile_import_post(self) -> None:
+            if not self._cli_request or user_profile_path is None or legacy_workbench_root is None:
+                self._reject_post(403, "profile_import_unavailable")
+                return
+            data = self._read_json_post()
+            if data is None:
+                return
+            if not set(data) <= {"source", "confirmation"} or ("source" in data and not isinstance(data["source"], str)):
+                self._draft_error(400, "bad_profile_import")
+                return
+            try:
+                profile, digest = user_profile.inspect_legacy(data.get("source"),
+                                                               legacy_root=legacy_workbench_root,
+                                                               current_db=Path(db_state["path"]))
+                applied = "confirmation" in data
+                persisted = None
+                if applied:
+                    with db_lock, closing(self._open_db()) as conn:
+                        persisted = user_profile.apply_legacy(conn, user_profile_path, profile, digest, data["confirmation"])
+            except (OSError, sqlite3.Error):
+                self._draft_error(409, "profile_import_unavailable")
+                return
+            except ValueError as exc:
+                code = str(exc) if re.fullmatch(r"user_profile_legacy_[a-z_]+|project_id_conflict", str(exc)) else "bad_profile_import"
+                self._draft_error(409, code)
+                return
+            response = {"ok": persisted is not False, "applied": applied, "sha256": digest, **profile}
+            if applied:
+                response["profilePersisted"] = persisted
+            if persisted is False:
+                response["code"] = "profile_import_applied_persist_pending"
+            self._draft_json(200, response)
 
         def _projects_post(self) -> None:
             data = self._read_json_post()
@@ -3381,7 +3416,7 @@ def make_handler(
                     self._draft_error(503, "draft_unavailable")
                     return
                 if (isinstance(result, dict) and result.get("ok") is True and result.get("taskRef") == raw_base_id
-                        and result.get("state") == "pending_human_approval"
+                        and result.get("state") in ("pending_human_approval", "approved")
                         and re.fullmatch(r"final-[0-9a-f]{24}", str(result.get("requestId") or ""))
                         and type(result.get("reapplied")) is bool):
                     if isinstance(state, SharedWindowState):
@@ -4487,7 +4522,9 @@ def make_handler(
                     entry["workbenchOverride"] = bool(ov)
                     entry["selectedModel"] = ov or entry.get("defaultModel")
                     model = model_probe._model_entry(entry.get("availableModels") or (), entry["selectedModel"])
-                    if not ov or model.get("effortLocked") or eff not in (model.get("supportedEfforts") or ()):
+                    supported = model_probe.selection_efforts(rk, ov, model.get("supportedEfforts") or (),
+                                                               locked=model.get("effortLocked"))
+                    if not ov or eff not in supported:
                         eff = None
                     if rk == "zcode" and eff is None:
                         entry["workbenchOverride"] = False
@@ -4720,9 +4757,11 @@ def make_handler(
                         if effort is not None:
                             model = model_probe._model_entry(avail, clean_mid)
                             worker_efforts = registered_efforts.get(rk)
-                            if (model.get("effortLocked") or effort not in model.get("supportedEfforts", ())
-                                    or not isinstance(worker_efforts, Mapping)
-                                    or effort not in worker_efforts.get(clean_mid, ())):
+                            supported = model_probe.selection_efforts(rk, clean_mid, model.get("supportedEfforts", ()),
+                                                                       locked=model.get("effortLocked"))
+                            if (effort not in supported or not isinstance(worker_efforts, Mapping)
+                                    or effort not in model_probe.selection_efforts(
+                                        rk, clean_mid, worker_efforts.get(clean_mid, ()))):
                                 continue
                             bp.setdefault("effortOverrides", {})[rk] = effort
                         bp.setdefault("modelOverrides", {})[rk] = clean_mid
@@ -5443,9 +5482,11 @@ def make_handler(
             if effort is not None:
                 entry = model_probe._model_entry(avail, model_id)
                 try:
-                    if role not in model_probe.ROLE_EFFORT_OVERRIDES or entry.get("effortLocked"):
+                    if role not in model_probe.ROLE_EFFORT_OVERRIDES:
                         raise ValueError("bad_effort_override")
-                    effort = model_probe.validate_effort_override(effort, supported_efforts=entry.get("supportedEfforts", ()))
+                    supported = model_probe.selection_efforts(role, model_id, entry.get("supportedEfforts", ()),
+                                                               locked=entry.get("effortLocked"))
+                    effort = model_probe.validate_effort_override(effort, supported_efforts=supported)
                 except ValueError:
                     self._draft_error(400, "bad_effort_override")
                     return
@@ -6581,6 +6622,9 @@ def make_handler(
             if path == CLI_DISPATCH_PATH:
                 self._cli_dispatch_post()
                 return
+            if path == CLI_PROFILE_IMPORT_PATH:
+                self._cli_profile_import_post()
+                return
             if path == PROJECTS_PATH:
                 self._projects_post()
                 return
@@ -7236,7 +7280,7 @@ def main(argv: list[str] | None = None) -> int:
     safe_dep = re.sub(r"[^A-Za-z0-9._-]", "_", dep_id or "local")
     if shared and draft_call is not None and wb_db is None:
         filename = f"{safe_dep}.sqlite3"
-        if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        if os.name == "nt" and os.environ.get("LOCALAPPDATA") and re.fullmatch(r"DEP-SIX-PROD-[a-f0-9]{8}", dep_id):
             profile_path = Path(os.environ["LOCALAPPDATA"]) / "TeamUp/user-profile.json"
             wb_db = user_profile.workbench_database(profile_path, filename)
         else:

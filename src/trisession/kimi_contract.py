@@ -113,6 +113,7 @@ def to_kimi_2_2(snapshot: dict[str, Any]) -> dict[str, Any]:
         "pilot": {
             "productionOwner": pilot.get("productionOwner", "Codex 产品官"),
             "scopeAuthority": pilot.get("scopeAuthority", "codex"),
+            "controlRole": pilot.get("controlRole"),
             "nativeContextGoal": True,
             "sessions": pilot.get("sessions") or {},
         },

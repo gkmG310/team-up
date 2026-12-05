@@ -182,6 +182,11 @@ def antigravity_variant_effort(model_id: str) -> str | None:
     return None
 
 
+def selection_efforts(role: str, model_id: str | None, efforts: Iterable[str], *, locked=False) -> Iterable[str]:
+    variant = antigravity_variant_effort(model_id) if role == "antigravity" and model_id else None
+    return (variant,) if variant else () if locked else efforts
+
+
 def validate_effort_override(
     effort: object, *, supported_efforts: Iterable[str],
 ) -> str:

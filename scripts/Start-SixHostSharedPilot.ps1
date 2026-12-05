@@ -57,6 +57,46 @@ function Set-TrustedOwner([string]$Path) {
     if ($LASTEXITCODE -ne 0) { throw 'Protected tree owner could not be fixed.' }
 }
 
+function Set-InheritedZCodeCredentialAcl([string]$zcodeProfile, [string]$desktopSid,
+                                        [string]$adminSid, [string]$systemSid) {
+    foreach ($relative in @('.zcode', '.zcode\v2', '.zcode\v2\provider_config.json', 'host-credentials-status.json')) {
+        $target = Join-Path $zcodeProfile $relative
+        $item = Get-Item -LiteralPath $target -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Inherited credential path is a reparse point.' }
+        $isStatus = $relative -eq 'host-credentials-status.json'
+        $flags = if ($item.PSIsContainer) {'ContainerInherit,ObjectInherit'} else {'None'}
+        $acl = if ($item.PSIsContainer) {
+            [Security.AccessControl.DirectorySecurity]::new()
+        } else {
+            [Security.AccessControl.FileSecurity]::new()
+        }
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.SetOwner([Security.Principal.SecurityIdentifier]::new($desktopSid))
+        $rights = @{$systemSid='FullControl'; $desktopSid='FullControl'}
+        if ($isStatus) {
+            $rights[$adminSid] = 'FullControl'
+            $rights[$desktopSid] = 'Modify'
+        }
+        foreach ($sid in $rights.Keys) {
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                [Security.Principal.SecurityIdentifier]::new($sid), $rights[$sid], $flags, 'None', 'Allow'))
+        }
+        Set-Acl -LiteralPath $target -AclObject $acl
+        $actual = Get-Acl -LiteralPath $target
+        $sidType = [Security.Principal.SecurityIdentifier]
+        $expectedRules = $acl.GetAccessRules($true, $true, $sidType) |
+            ForEach-Object { '{0}:{1}:{2}:{3}:{4}' -f $_.IdentityReference, [int]$_.FileSystemRights, $_.InheritanceFlags, $_.PropagationFlags, $_.AccessControlType } |
+            Sort-Object
+        $actualRules = $actual.GetAccessRules($true, $true, $sidType) |
+            ForEach-Object { '{0}:{1}:{2}:{3}:{4}' -f $_.IdentityReference, [int]$_.FileSystemRights, $_.InheritanceFlags, $_.PropagationFlags, $_.AccessControlType } |
+            Sort-Object
+        if (-not $actual.AreAccessRulesProtected -or $actual.GetOwner($sidType).Value -cne $desktopSid -or
+            ($actualRules -join '|') -cne ($expectedRules -join '|')) {
+            throw 'Inherited credential ACL differs.'
+        }
+    }
+}
+
 function Expand-SafeArchive([string]$Archive, [string]$Destination, [string]$Prefix = '') {
     $destinationRoot = [IO.Path]::GetFullPath($Destination).TrimEnd('\') + '\'
     $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
@@ -606,10 +646,9 @@ try {
         New-ProtectedDirectory $zcodeProfile
         $inherited = Invoke-Helper @($helper,'inherit-zcode-profile','--config-dir',(Join-Path $root 'private'))
         if ($inherited.inherited -eq $true) {
-            Set-TrustedOwner $zcodeProfile
+            Set-InheritedZCodeCredentialAcl $zcodeProfile $desktopSid $adminSid $systemSid
         }
-        # Children inherit from the protected root only after the validated pair
-        # is fully installed and accessible to the same desktop SID.
+        # Keep the root under Administrators while granting its registered desktop access.
         $profileAcl = Get-Acl -LiteralPath $zcodeProfile
         $profileAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
             [Security.Principal.SecurityIdentifier]::new($desktopSid), 'Modify',

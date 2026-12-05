@@ -333,7 +333,10 @@ def propose(service, deployment, request, session):
     upgraded = bool(set(request) & (DRAFT_OPTIONS - {"baseCommit", "taskKind", "exclusivePaths"}))
     codex_headless = "codex" in getattr(service, "_headless_runner_roles", ())
     worker_roles = (*ROLES, "zcode") if service._zcode_registered() else ROLES
-    min_plan = 1 if lead == "codex" and codex_headless else 2
+    allow_solo = (lead == "codex" and codex_headless or
+                  "cards" in request and isinstance(lead, str)
+                  and lead in getattr(service, "_headless_runner_roles", ()))
+    min_plan = 1 if allow_solo else 2
     if (not required <= set(request) or not set(request) <= required | DRAFT_OPTIONS
             or not isinstance(request["request_id"], str) or not DRAFT_ID.fullmatch(request["request_id"])
             or lead not in LEAD_CONTROLLERS or not isinstance(request["plan"], dict) or lead not in request["plan"]
@@ -442,7 +445,7 @@ def propose(service, deployment, request, session):
         plan_inputs.append(item)
     plan = service.normalize_plan(plan_inputs)
     service._require_six_host_plan(plan, allow_subset=True, allow_codex_solo=codex_headless, lead_role=lead,
-                                   allow_zcode=service._zcode_registered())
+                                   allow_zcode=service._zcode_registered(), allow_pool_solo=bool(pool))
     role, generation = service._read_live_control_state()
     binding = service.binding(lead) or {}
     if role != lead or service._controller_binding_problem(lead)[0]:
@@ -968,6 +971,7 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
                 plan=card["draft"]["plan"],
                 actor=lead,
                 require_plan_confirm=True,
+                **({"_dispatch_pool": True} if "cards" in card["draft"] else {}),
             )
     finally:
         service.set_operation_grant(None)
@@ -1104,7 +1108,7 @@ def _require_approved_plan(conn, service, deployment, task_id):
         raise _denied("task_preauthorization_required")
     lead = card["draft"].get("leadRole", "codex")
     service._require_six_host_plan(plan, allow_subset=True, allow_codex_solo=codex_headless, lead_role=lead,
-                                   allow_zcode=service._zcode_registered())
+                                   allow_zcode=service._zcode_registered(), allow_pool_solo="cards" in card["draft"])
     codex_worker = card.get("codexWorker") is True
     if codex_worker and not codex_headless:
         raise _denied("task_preauthorization_required")

@@ -317,7 +317,7 @@ def read_sealed_diff(service, conn, task_ref: str, role: str | None = None, *,
             return unavailable
         task_id, role, receipt_id, commit, _ = run
         _require_handback(conn, task_id, draft, role, receipt_id, commit, pool_card["runKey"])
-    elif card_id is not None or role == "codex":
+    elif card_id is not None or (role == "codex" and not readable):
         return unavailable
     branch = conn.execute(
         "SELECT current_attempt, handback_state FROM branches WHERE task_id=? AND role=?",

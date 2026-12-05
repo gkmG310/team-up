@@ -2488,6 +2488,17 @@ class Service:
             raise DomainError('summary_root_unverified', '隔离汇总目录未通过保护校验', exit_code=EXIT_BLOCKED)
         return directory
 
+    def _committed_pool(self, task_id: str, *, conn=None) -> bool:
+        from .shared_task_start import approved_card
+
+        if not self._production_mode or not task_id:
+            return False
+        if conn is None:
+            with self.store.connect() as read_conn:
+                return self._committed_pool(task_id, conn=read_conn)
+        card = approved_card(conn, task_id)
+        return bool(card and "cards" in card["draft"])
+
     def _committed_lead(self, task_id: str) -> str:
         from .shared_task_start import approved_card
 
@@ -2666,6 +2677,7 @@ class Service:
                     return {'ok': False, 'code': 'shared_task_mismatch'}
                 self._require_six_host_plan(
                     self.plan(tasks[0]['task_id']), lead_role=self._committed_lead(tasks[0]['task_id']),
+                    allow_pool_solo=self._committed_pool(tasks[0]['task_id']),
                     allow_subset=self._production_mode,
                     allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
                     allow_zcode=self._zcode_registered(),
@@ -2675,7 +2687,7 @@ class Service:
                 if len(tasks) != 1 or tasks[0].get('task_id') != task_id or tasks[0].get('source') != 'real':
                     return {'ok': False, 'code': 'shared_task_mismatch'}
                 self._require_six_host_plan(
-                    self.plan(task_id), lead_role=lead,
+                    self.plan(task_id), lead_role=lead, allow_pool_solo=pool_parent,
                     allow_subset=self._production_mode,
                     allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
                     allow_zcode=self._zcode_registered(),
@@ -4821,16 +4833,19 @@ class Service:
                     conn.commit()
                     return {'ok': False, 'code': 'approval_task_inactive'}
                 now = time.time()
+                latest = gate._latest(conn, task_id)
+                superseded = False
                 if reapply:
-                    latest = gate._latest(conn, task_id)
                     explicit_abandon = bool(latest and abandon_request_id and latest[0] == abandon_request_id
                                             and latest[1] == 'approved' and latest[3] is not None)
                     if abandon_request_id and not explicit_abandon:
                         raise PermissionError('final approval to abandon does not match')
                     if not (gate._reapplyable(latest, now) or explicit_abandon and not latest[4]):
                         raise PermissionError('final approval cannot be explicitly renewed')
-                    if latest[1] in ('pending', 'approved'):
-                        gate._stale_for_reapply(conn, latest)
+                    superseded = gate._stale_for_reapply(conn, latest)
+                elif latest and not latest[4] and (latest[1] == 'rejected' or gate._expired(latest, now)):
+                    conn.commit()
+                    return {'ok': False, 'code': 'approval_rejected' if latest[1] == 'rejected' else 'approval_expired'}
                 active = conn.execute(
                     "SELECT request_id,summary_json,card_json,state,expires_at,statement_json "
                     "FROM final_acceptance_approvals WHERE task_id=? AND state IN ('pending','approved') "
@@ -4853,20 +4868,29 @@ class Service:
                         else:
                             statement = self._public_acceptor_intent(task_id, caller_token, _shared_internal=True,
                                                                      _conn_override=conn)['statement']
-                        statement = gate.freeze_statement(conn, request_id, statement)
+                        try:
+                            statement = gate.freeze_statement(conn, request_id, statement)
+                        except PermissionError:
+                            if min(active[0][4], statement['expires_at']) > time.time():
+                                raise
+                            conn.rollback()
+                            return {'ok': False, 'code': 'approval_expired'}
                         conn.execute('COMMIT')
                         return {'ok': True, 'state': 'approved', 'requestId': request_id, 'statement': statement,
                                 'canonical_b64': base64.b64encode(canonical(statement).encode('utf-8')).decode('ascii')}
-                elif not reapply:
-                    latest = conn.execute('SELECT state,expires_at FROM final_acceptance_approvals '
-                                          'WHERE task_id=? AND used=0 ORDER BY created_at DESC LIMIT 1', (task_id,)).fetchone()
-                    if latest and (latest[0] == 'rejected' or (latest[0] in ('pending', 'approved') and latest[1] <= now)):
-                        conn.execute('COMMIT')
-                        return {'ok': False, 'code': 'approval_rejected' if latest[0] == 'rejected' else 'approval_expired'}
                 summary = shared_final_summary_from_snapshot(conn, task_id, deployment_id=dep['deployment_id'],
                                                               ledger_id=dep['ledger_instance_id'], now=now,
                                                               _internal_write_transaction=True)
                 card = gate.prepare(conn, summary)
+                if superseded:
+                    from .shared_task_start import approved_card
+
+                    origin = approved_card(conn, task_id)
+                    desktop = conn.execute("SELECT desktop_session FROM shared_task_drafts WHERE task_id=?",
+                                           (task_id,)).fetchone()
+                    gate.record_replaced_final(conn, latest, card["requestId"], task_id=task_id,
+                                               desktop_session=desktop[0] if desktop else 0,
+                                               draft=origin["draft"] if origin else {}, now=now)
                 conn.execute('COMMIT')
                 return {'ok': True, 'state': 'pending_human_approval', 'requestId': card['requestId']}
         except (sqlite3.Error, OSError, ValueError, PermissionError, KeyError, TypeError) as exc:
@@ -4956,7 +4980,7 @@ class Service:
                 try:
                     plan_entries = self.normalize_plan(json.loads(task[3]))
                     self._require_six_host_plan(
-                        plan_entries, lead_role=lead,
+                        plan_entries, lead_role=lead, allow_pool_solo=self._committed_pool(task_id, conn=conn),
                         allow_subset=self._production_mode,
                         allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
                         allow_zcode=self._zcode_registered(),
@@ -6560,12 +6584,20 @@ class Service:
             raise DomainError("plan_unconfirmed", "任务计划尚未确认，禁止 MCP 领单",
                               exit_code=EXIT_BLOCKED)
         branch = self._mcp_branch(task_id, endpoint)
-        if self._production_mode and self._shared_ledger_test and (
-                branch.get('write_scope') == 'scope:readonly'
-                or (branch['role'] == 'antigravity' and self._committed_lead(task_id) == 'antigravity')):
-            raise DomainError('worktree_role_read_only', '该职责无执行端写权', exit_code=EXIT_BLOCKED)
         no = int(branch["current_attempt"] or 0)
         existing = self.attempt(task_id, branch["role"], no) if no else None
+        if self._production_mode and self._shared_ledger_test:
+            if branch.get('write_scope') == 'scope:readonly':
+                raise DomainError('worktree_role_read_only', '该职责无执行端写权', exit_code=EXIT_BLOCKED)
+            if branch['role'] == 'antigravity' and self._committed_lead(task_id) == 'antigravity':
+                from .headless_coordinator import _lease
+                from .pool_runtime import linked_run
+
+                with self.store.connect() as conn:
+                    child = linked_run(conn, task_id)
+                if (branch.get('write_scope') != 'scope:branch' or not child or child[2] != 'antigravity'
+                        or child[5] is not None or not existing or _lease(existing).get('run') != child[3]):
+                    raise DomainError('worktree_role_read_only', '该主控职责无独立工卡写权', exit_code=EXIT_BLOCKED)
         if existing and existing.get("worktree_json"):
             return self._claim_worktree(task_id, branch, existing, endpoint, binding)
         if self._uses_mcp_dispatch(binding) or (existing and self._native_mcp_dispatch(existing, binding)):
@@ -6807,6 +6839,7 @@ class Service:
         *,
         allow_subset: bool = False,
         allow_codex_solo: bool = False,
+        allow_pool_solo: bool = False,
         allow_zcode: bool = False,
         lead_role: str = "codex",
     ) -> None:
@@ -6816,9 +6849,9 @@ class Service:
         if allow_subset and allow_zcode:
             expected.add("zcode")
         participants = {row.get("participant") for row in entries}
-        min_len = 1 if (allow_subset and allow_codex_solo) else 2
+        allow_solo = allow_subset and (allow_pool_solo or allow_codex_solo and lead_role == "codex")
+        min_len = 1 if allow_solo else 2
         if (lead_role not in Service.ALLOWED_CONTROLLERS or lead_role not in participants
-                or (len(entries) == 1 and lead_role != "codex")
                 or len(entries) != len(participants) or len(participants) < min_len
                 or not participants <= expected or (not allow_subset and participants != expected)
                 or any(row.get("participant") != row.get("harness")
@@ -7007,7 +7040,7 @@ class Service:
     def create_task(self, *, title: str, scope: str = "", candidate: dict[str, Any] | None = None,
                     plan: Iterable[Any] | None = None,
                     actor: str | None = None, allow_multiple: bool = False,
-                    require_plan_confirm: bool = False) -> dict[str, Any]:
+                    require_plan_confirm: bool = False, _dispatch_pool: bool = False) -> dict[str, Any]:
         actor = self._resolve_controller_actor(actor, "新增任务")
         if not title.strip():
             raise DomainError("bad_task", "任务标题必填", exit_code=EXIT_USAGE)
@@ -7026,6 +7059,7 @@ class Service:
         if self._shared_ledger_test:
             self._require_six_host_plan(
                 plan_entries, lead_role=actor if protected_start else "codex",
+                allow_pool_solo=protected_start and _dispatch_pool,
                 allow_subset=self._production_mode,
                 allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
                 allow_zcode=self._zcode_registered(),
@@ -8607,6 +8641,7 @@ class Service:
         if self._shared_ledger_test:
             self._require_six_host_plan(
                 self.plan(task_id), lead_role=self._committed_lead(task_id),
+                allow_pool_solo=self._committed_pool(task_id),
                 allow_subset=self._production_mode,
                 allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
                 allow_zcode=self._zcode_registered(),
@@ -10819,7 +10854,7 @@ class Service:
             if self._shared_ledger_test:
                 try:
                     self._require_six_host_plan(
-                        entries, lead_role=lead,
+                        entries, lead_role=lead, allow_pool_solo=self._committed_pool(task_id),
                         allow_subset=self._production_mode,
                         allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
                         allow_zcode=self._zcode_registered(),
@@ -10881,7 +10916,7 @@ class Service:
                 plan_row = conn.execute("SELECT plan_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 tx_plan = self.normalize_plan(json.loads(plan_row[0])) if plan_row and plan_row[0] else []
                 self._require_six_host_plan(
-                    tx_plan, lead_role=lead,
+                    tx_plan, lead_role=lead, allow_pool_solo=self._committed_pool(task_id, conn=conn),
                     allow_subset=self._production_mode,
                     allow_codex_solo='codex' in getattr(self, '_headless_runner_roles', ()),
                     allow_zcode=self._zcode_registered(),

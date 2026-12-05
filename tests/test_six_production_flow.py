@@ -51,6 +51,9 @@ class SixProductionFlowTests(unittest.TestCase):
         self.run_flow(("dsh",), headless=True, codex_pin=True, lead="antigravity",
                       external_project=True, pool=True, final_reapply=True)
 
+    def test_solo_antigravity_pool_to_independent_acceptance(self):
+        self.run_flow(("antigravity",), headless=True, lead="antigravity", pool=True)
+
     def test_pool_retry_rescue_and_partial_signed_export(self):
         self.run_flow(("dsh", "opencode", "codex"), headless=True, codex_pin=True,
                       external_project=True, pool="partial")
@@ -162,7 +165,7 @@ class SixProductionFlowTests(unittest.TestCase):
         summary = parent / "codex-summary"
         summary.mkdir()
         codex_worker = headless and "codex" in executors and not pool
-        broker_worktrees = headless and all(role in ("codex", "dsh", "opencode", "zcode") for role in executors)
+        broker_worktrees = headless and all(role in ("codex", "dsh", "opencode", "antigravity", "zcode") for role in executors)
         zcode_worker = "zcode" in executors
         artifact_relpath = exclusive_paths["zcode"][0] if zcode_worker else "artifact.txt"
         roles = tuple(dict.fromkeys((lead, *executors) if pool else ("codex", lead, *executors)))
@@ -170,7 +173,7 @@ class SixProductionFlowTests(unittest.TestCase):
         if exclusive_paths is not None:
             fixture.draft["exclusivePaths"] = exclusive_paths
         if pool:
-            worker = "zcode" if zcode_worker else "dsh"
+            worker = executors[0]
             fixture.draft.update(exclusivePaths={}, executionModes={worker: "cli"}, rescueByLead=False,
                                  allowPartialAcceptance=False, cards=[{
                                      "cardId": "test-card", "title": "Write a marker", "eligibleRoles": [worker],
@@ -390,6 +393,11 @@ class SixProductionFlowTests(unittest.TestCase):
                 endpoint = {"sessionKey": role, "hostType": role, "endpointId": role,
                             "host": binding["host"], "account": binding["account"], "workspace": binding["workspace"],
                             "sessionId": binding["session_id"]}
+                if role == "antigravity":
+                    dep["antigravity_manual"] = {
+                        "host_version": binding["host_version"],
+                        "session_sha256": hashlib.sha256(binding["session_id"].encode()).hexdigest(),
+                    }
                 svc._verify_shared_live_binding(role, zcode_endpoint if role == "zcode" else endpoint,
                                                 method="protected-desktop-cli-broker")
                 svc._headless_runner_live[role] = monotonic()
@@ -398,13 +406,14 @@ class SixProductionFlowTests(unittest.TestCase):
             from trisession.lead_router import compute_blueprint_digest
 
             issuer["allowed_roles"] = ["codex", "antigravity"]
-            lead_workspace = parent / lead
-            lead_workspace.mkdir()
-            with svc.store.connect() as db:
-                db.execute("INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
-                           "transport,verified,verified_at,revoked_at,generation) VALUES (?,?,?,?,'fixture',?,"
-                           "'fixture','mcp-claim','1',?,'','1')",
-                           (lead, lead, lead + "-desktop", "fixture-" + lead, str(lead_workspace), utcnow()))
+            if svc.binding(lead) is None:
+                lead_workspace = parent / lead
+                lead_workspace.mkdir()
+                with svc.store.connect() as db:
+                    db.execute("INSERT INTO bindings(role,harness,host,session_id,account,workspace,host_version,"
+                               "transport,verified,verified_at,revoked_at,generation) VALUES (?,?,?,?,'fixture',?,"
+                               "'fixture','mcp-claim','1',?,'','1')",
+                               (lead, lead, lead + "-desktop", "fixture-" + lead, str(lead_workspace), utcnow()))
             workflow = {"strategyId": "dual", "complexityTier": "L1", "maxReviewRounds": 2,
                         "gates": {f"gate{i}": True for i in range(1, 5)}}
             fixture.draft.update(leadRole=lead, projectId=fixture.draft.get("projectId", "proj-default"),
@@ -542,6 +551,7 @@ class SixProductionFlowTests(unittest.TestCase):
                     "host": binding["host"], "account": binding["account"], "workspace": binding["workspace"],
                     "roots": [str(attempts_dir) if broker_worktrees else binding["workspace"]],
                     "allowedClientSids": [fixture.sid], "proofDb": str(proof),
+                    **({"expectedConvDigest": digest(role)} if broker_worktrees and role in manual else {}),
                 }), encoding="utf-8")
                 server = servers[role] = ToolServer(
                     parent, config, role, source="real", mode="native", proof_db=proof,
@@ -553,7 +563,7 @@ class SixProductionFlowTests(unittest.TestCase):
                 credential = credentials[role] = {
                     "connection_id": "fixture-" + role, "connection_proof": digest("credential-" + role),
                 }
-                if not broker_worktrees:
+                if not broker_worktrees or role in manual:
                     register_connection(server, connection_id=credential["connection_id"],
                                         credential_sha=hashlib.sha256(credential["connection_proof"].encode()).hexdigest())
 
@@ -822,9 +832,14 @@ class SixProductionFlowTests(unittest.TestCase):
                     self.assertTrue(diff["ok"], diff)
                     self.assertEqual(diff["cardId"], "test-card")
                     self.assertIn("isolated worker edit", diff["files"][0]["unified"])
+                    self.assertFalse(any(item.get("path", "").startswith("teamup-headless-") for item in diff["files"]))
                     renew = {"op": "task_final_reapply", "task_ref": ref}
                     self.assertFalse(svc.handle_coordinator_pipe_request(renew, fixture.high)["ok"])
-                    before = build_shared_snapshot(svc, production=True)["task"]["finalApproval"]
+                    audited = build_shared_snapshot(svc, production=True)
+                    from trisession.kimi_contract import to_kimi_2_2
+
+                    self.assertEqual(to_kimi_2_2(audited)["pilot"]["controlRole"], lead)
+                    before = audited["task"]["finalApproval"]
                     self.assertEqual((before["state"], before["canReapply"]), ("expired", True))
                     renewed = svc.handle_coordinator_pipe_request(renew, fixture.medium)
                     self.assertTrue(renewed.get("reapplied"), renewed)
@@ -887,6 +902,17 @@ class SixProductionFlowTests(unittest.TestCase):
                         self.assertEqual(closed.exception.code, "accept_intent_not_ready")
                         db.rollback()
                 intent = svc.handle_coordinator_pipe_request(intent_request, signer)
+                if final_reapply:
+                    from trisession.shared_final_approvals import decision_status
+
+                    statement_expiry = intent["statement"]["expires_at"]
+                    with patch("trisession.core.time.time", return_value=statement_expiry + 1):
+                        expired = svc.handle_coordinator_pipe_request(intent_request, signer)
+                    self.assertEqual(expired.get("code"), "approval_expired", expired)
+                    with svc.store.connect() as db:
+                        db.execute("BEGIN")
+                        self.assertEqual(decision_status(db, final["requestId"], final["displayedDigest"],
+                                                         now=statement_expiry + 1), "expired")
                 import base64
                 signature = signing_key.sign(base64.b64decode(intent["canonical_b64"])) if broker_worktrees else "a" * 128
                 self.assertEqual(intent["statement"]["issuer_id"], "codex-independent")

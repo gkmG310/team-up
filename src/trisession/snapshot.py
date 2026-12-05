@@ -685,7 +685,7 @@ _PUBLIC_KEYS = {
     "source", "pilot", "backendMissingForProduction", "task", "agents", "userActions",
     "messages", "contractCases", "exceptions", "extensionScenario", "publicProjection",
     "kind", "origin", "snapshotId", "connectedToNativeSessions", "testFixture",
-    "productionOwner", "scopeAuthority", "nativeContext", "sessions",
+    "productionOwner", "scopeAuthority", "controlRole", "nativeContext", "sessions",
     "id", "round", "title", "goal", "originator", "stage", "updatedAt",
     "name", "shortName", "harness", "sessionTitle", "sessionRef", "role",
     "syntheticExtension", "activity", "assignment", "receipts", "acceptances", "subagents",
@@ -1075,7 +1075,7 @@ def _build_snapshot_inner(service: Service, task_id: str | None = None, *, verif
              "synthetic": service.source == "synthetic", "scenarioId": "no-task",
              "snapshotAt": None, "source": source,
              "pilot": {"productionOwner": "Codex 产品官", "scopeAuthority": "codex",
-                       "nativeContext": True, "sessions": {}},
+                       "nativeContext": True, "sessions": {}, "controlRole": service.control_role},
              "backendMissingForProduction": BACKEND_MISSING, "task": empty_task,
              "agents": [], "userActions": [], "messages": [], "contractCases": [],
              "exceptions": [], "extensionScenario": None}

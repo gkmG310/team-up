@@ -120,7 +120,7 @@ def shared_final_summary_from_snapshot(conn, task_id, *, deployment_id, ledger_i
         Service._require_six_host_plan(
             plan_entries,
             allow_subset=deployment_id.startswith('DEP-SIX-PROD-'),
-            allow_codex_solo=codex_worker or pool_final is not None, lead_role=lead, allow_zcode=bool(zcode_pin),
+            allow_codex_solo=codex_worker, allow_pool_solo=pool_final is not None, lead_role=lead, allow_zcode=bool(zcode_pin),
         )
     except (TypeError, ValueError, KeyError, DomainError) as exc:
         raise ValueError('shared final plan is invalid') from exc

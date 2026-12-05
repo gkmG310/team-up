@@ -96,6 +96,11 @@ def parser():
     root = Parser(prog="teamup")
     cmd = root.add_subparsers(dest="command", required=True)
     cmd.add_parser("status")
+    profile = cmd.add_parser("profile").add_subparsers(dest="action", required=True)
+    legacy = profile.add_parser("import-legacy", help="预览旧工作台项目、模型和宿主模式")
+    legacy.add_argument("--source", help="旧工作台的本机 DEP-SIX-PROD-*.sqlite3 文件")
+    legacy.add_argument("--apply", action="store_true", help="将已核对的设置写入当前工作台")
+    legacy.add_argument("--confirm-sha256", help="已核对的预览所返回的 sha256，应用时必填")
     projects = cmd.add_parser("projects").add_subparsers(dest="action", required=True)
     projects.add_parser("list")
     create = projects.add_parser("create")
@@ -480,6 +485,15 @@ def run(args, wb):
             "pendingDraftsCount": len(pending.get("drafts") or []),
             **quota_summary(wb.call("/api/quota-pools")),
         }
+    if args.command == "profile":
+        payload = {} if args.source is None else {"source": args.source}
+        if args.apply:
+            if not re.fullmatch(r"[a-f0-9]{64}", args.confirm_sha256 or ""):
+                raise CliError("profile_import_confirmation_required", "Run preview and confirm its SHA-256.")
+            payload["confirmation"] = args.confirm_sha256
+        elif args.confirm_sha256:
+            raise CliError("profile_import_apply_required")
+        return wb.call("/api/cli/profile/import-legacy", data=payload)
     if args.command == "projects":
         return wb.call("/api/projects", data=None if args.action == "list" else {
             "name": args.name, "workspace_path": args.workspace,
@@ -585,7 +599,7 @@ def run(args, wb):
                 current_final = _current_final_record(task)
                 if current_final:
                     approvals = [current_final, *(item for item in approvals
-                                                  if item.get("requestId") != current_final["requestId"])]
+                                                  if (item.get("requestId") or item.get("request_id")) != current_final["requestId"])]
                 lookup["approvals"] = approvals
             if task["taskRef"].startswith("TASK-"):
                 try:

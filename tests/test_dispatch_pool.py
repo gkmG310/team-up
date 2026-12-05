@@ -111,6 +111,32 @@ class DispatchPoolTest(unittest.TestCase):
                 self.assertIsNone(allocate(self.conn, task, approved, "codex", "e" * 64))
                 self.assertTrue(projection(self.conn, task, approved)["terminal"])
 
+    def test_local_launch_failure_refunds_and_rotates_even_with_held_role(self):
+        from unittest.mock import patch
+        from datetime import datetime, timedelta, timezone
+
+        self.assertEqual(self.take("dsh", "2")["cardId"], "fast-first")
+        self.stopped_failure("dsh", "2", "headless_no_project_changes")
+        self.assertEqual(self.finish("dsh", "2", reason="headless_no_project_changes"), "queued")
+        self.assertEqual(self.take("dsh", "3")["cardId"], "fast-first")
+        self.verified_handback("dsh", "3")
+        self.finish("dsh", "3")
+        self.assertEqual(self.take("opencode", "4")["cardId"], "slow-first")
+        self.stopped_failure("opencode", "4", "headless_spawn_error", write_state="unknown")
+        self.assertEqual(self.take("dsh", "5")["cardId"], "fast-next")
+        self.stopped_failure("dsh", "5", "headless_cli_pin", runtime_ms=500)
+        self.assertEqual(self.finish("dsh", "5", reason="headless_cli_pin", unchanged=True), "queued")
+        self.conn.execute("CREATE TABLE tasks (task_id,status,created_at,updated_at)")
+        self.conn.execute("INSERT INTO tasks VALUES ('test-pool','dispatched',?,?)",
+                          ("2026-12-05T01:00:00Z", "2026-12-05T01:02:00Z"))
+        timeline = public_timeline(self.conn, "test-pool", "TASK-00112233", self.approved)
+        self.assertTrue(timeline["roleHealth"]["dsh"]["tripped"])
+        self.assertIsNone(self.take("dsh", "6", online=("dsh", "opencode")))
+        next_probe = (datetime.now(timezone.utc) + timedelta(seconds=16)).isoformat()
+        with patch("trisession.dispatch_pool.utcnow", return_value=next_probe):
+            card = self.take("dsh", "7", online=("dsh", "opencode"))
+            self.assertEqual((card["cardId"], card["attempt"]), ("fast-next", 1))
+
     def test_next_card_does_not_wait_for_other_worker_and_replay_is_exact(self):
         self.assertIsNone(self.take("kimicode", "1"))
         first = self.take("dsh", "2")

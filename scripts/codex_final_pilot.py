@@ -84,7 +84,7 @@ def journaled_shared_sign(journal_dir, request_id, statement, *, sign_once, veri
         if result.get('ok') is not True:
             return 'inactive' if result.get('code') in (
                 'approval_expired', 'approval_rejected', 'approval_task_inactive') else 'unknown'
-        if (result.get('state') in ('pending_human_approval', 'approved')
+        if (result.get('state') in ('pending_human_approval', 'approved', 'historical_committed')
                 and result.get('requestId') != request_id
                 and re.fullmatch(r'final-[a-f0-9]{24}', str(result.get('requestId', '')))):
             return 'inactive'
