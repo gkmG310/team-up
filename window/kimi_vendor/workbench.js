@@ -1857,7 +1857,22 @@
         method: "POST", body: { action: "accept" },
       });
       if (result.ok && result.data?.requestId) {
-        showToast(`已重新发起终验（${result.data.requestId}），请在系统终验窗确认`, "ok");
+        if (window.SANYUAN_SAMPLE?.task?.finalApproval) {
+          window.SANYUAN_SAMPLE.task.finalApproval = {
+            ...window.SANYUAN_SAMPLE.task.finalApproval,
+            requestId: result.data.requestId,
+            state: result.data.state === "approved" ? "approved" : "pending",
+            canReapply: false,
+          };
+        }
+        if (result.data.reapplied === false) {
+          const msg = result.data.state === "approved"
+            ? `终验单（${result.data.requestId}）已批准，等待独立签发落账`
+            : `已有进行中的终验单（${result.data.requestId}），请在系统终验窗确认`;
+          showToast(msg, "ok");
+        } else {
+          showToast(`已重新发起终验（${result.data.requestId}），请在系统终验窗确认`, "ok");
+        }
         await loadPendingDrafts();
       } else if (result.data?.code === "final_approval_already_pending") {
         showToast("已有进行中的终验单，请在系统终验窗确认", "ok");
