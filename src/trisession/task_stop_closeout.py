@@ -35,6 +35,15 @@ def failed_before_claim(service, attempt, lease):
                                              "claim", "accepted"))
 
 
+def runner_interrupted_sealed(lease):
+    return bool(
+        lease.get("state") == "failed"
+        and lease.get("result") is None
+        and lease.get("interruptedRecovery") is True
+        and (lease.get("diagnostic") or {}).get("reasonCode") == "headless_runner_interrupted"
+    )
+
+
 def _frozen_stop(service, deployment, attempt, is_summary):
     from .admin_auth import directory_physical_identity
     from .headless_coordinator import _lease, require_completed
@@ -81,6 +90,7 @@ def _frozen_stop(service, deployment, attempt, is_summary):
                 unclaimed_manual
                 or managed_runner_finished(lease)
                 or failed_before_claim(service, attempt, lease)
+                or runner_interrupted_sealed(lease)
         )):
             raise _unverified()
     elif not ordinary_stopped and not unclaimed_manual and attempt["state"] != "handed_back":

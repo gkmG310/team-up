@@ -7418,7 +7418,10 @@ def main(argv: list[str] | None = None) -> int:
         stop_event=stop,
         cli_token=cli_token,
     )
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+    class _BoardHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = os.name != "nt"
+
+    server = _BoardHTTPServer(("127.0.0.1", args.port), handler)
     server.daemon_threads = True
     if cli_token:
         try:

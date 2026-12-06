@@ -203,7 +203,7 @@ def _checkout_unchanged(service, attempt, root):
 def _settle_run(service, deployment, task_id, draft, execution, role, run):
     from .headless_coordinator import _lease, public_reason
     from .shared_task_start import _require_approved_plan
-    from .task_stop_closeout import failed_before_claim, managed_runner_finished
+    from .task_stop_closeout import failed_before_claim, managed_runner_finished, runner_interrupted_sealed
 
     lead = draft.get("leadRole", "codex")
     attempt = service.store.row("attempts", task_id=execution, role=role, attempt_no="1")
@@ -236,7 +236,8 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
         # Coordinator restart/expiry can leave a held directory with no
         # final runner receipt. Keep that slot held rather than starting a
         # fresh writer while the original caller might still be alive.
-        if not (failed_before_claim(service, attempt, lease) or managed_runner_finished(lease)):
+        if not (failed_before_claim(service, attempt, lease) or managed_runner_finished(lease)
+                or runner_interrupted_sealed(lease)):
             return False
         observed = lease.get("result") or {}
         underlying = None
@@ -247,7 +248,9 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
                 underlying = "headless_tool_permission_denied"
         result["reason"] = reason
         # Only the protected coordinator compares the sealed checkout to the approved base.
-        if underlying or reason in dispatch_pool._FAST_FAILURES or dispatch_pool._CLI_EXIT.fullmatch(reason):
+        if (underlying or reason in dispatch_pool._FAST_FAILURES
+                or reason in dispatch_pool._INTERRUPTED_REASONS
+                or dispatch_pool._CLI_EXIT.fullmatch(reason)):
             try:
                 result["verified_no_changes"] = _checkout_unchanged(service, attempt, root)
             except (DomainError, OSError, ValueError):

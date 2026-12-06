@@ -558,8 +558,8 @@ if ($InstallProduction) {
     $scheduler = New-Object -ComObject 'Schedule.Service'
     $scheduler.Connect()
     if ((Get-Service | Where-Object { $_.Name -in @('TeamUpCoordinator', 'TeamUpSigner', 'TeamUpVerifier') }) -or
-        ($scheduler.GetFolder('\').GetTasks(1) | Where-Object { $_.Name -eq 'TeamUpApproval' })) {
-        throw 'Production installation already exists (TeamUpCoordinator, TeamUpSigner, TeamUpVerifier or TeamUpApproval).'
+        ($scheduler.GetFolder('\').GetTasks(1) | Where-Object { $_.Name -in @('TeamUpApproval', 'TeamUpDesktop') })) {
+        throw 'Production installation already exists (TeamUpCoordinator, TeamUpSigner, TeamUpVerifier, TeamUpApproval or TeamUpDesktop).'
     }
 }
 if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $prep) -or
@@ -582,6 +582,7 @@ $servicePhase = ''
 $signedAccepted = $false
 $productionInstalled = $false
 $productionServices = [System.Collections.Generic.List[string]]::new()
+$registeredTasks = [System.Collections.Generic.List[string]]::new()
 $bridgeStopped = $false
 $startupError = $null
 $cleanupErrors = [System.Collections.Generic.List[string]]::new()
@@ -799,6 +800,9 @@ try {
         $prepKey = Join-Path $prep 'tls\dsh-bridge.key'
         if (Test-Path -LiteralPath $prepKey) { throw 'Staged TLS key remains' }
         New-TeamUpApprovalTask $approvalPackage $public
+        $registeredTasks.Add('TeamUpApproval')
+        New-TeamUpDesktopTask $root $public
+        $registeredTasks.Add('TeamUpDesktop')
         $productionInstalled = $true
         Write-Host "Team up installed at $root. Start TeamUpCoordinator and TeamUpSigner after the five clients are installed."
         return
@@ -905,6 +909,16 @@ try {
     $startupError = $_
 } finally {
     if (-not $productionInstalled) {
+    if ($registeredTasks) {
+        try {
+            $rbSched = New-Object -ComObject 'Schedule.Service'
+            $rbSched.Connect()
+            $rbFolder = $rbSched.GetFolder('\')
+            foreach ($tName in $registeredTasks) {
+                try { $rbFolder.DeleteTask($tName, 0) } catch { $cleanupErrors.Add("Scheduled task rollback requires review: $tName") }
+            }
+        } catch { $cleanupErrors.Add('Scheduled task rollback requires review.') }
+    }
     for ($svcIdx = $productionServices.Count - 1; $svcIdx -ge 0; $svcIdx--) {
         $name = $productionServices[$svcIdx]
         try {

@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass
 import hashlib
 import json
@@ -1557,6 +1559,23 @@ def main():
     catalog = {}
     effort_catalog = {}
     zcode_selection_digest = None
+    runner_instance_id = secrets.token_hex(16)
+    runner_mutex = None
+    if os.name == "nt":
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        k32.ReleaseMutex.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        mutex_tag = hashlib.sha256(str(public.resolve()).lower().encode("utf-8")).hexdigest()[:16]
+        runner_mutex = k32.CreateMutexW(None, True, f"Local\\TeamUpHeadlessRunner-{mutex_tag}")
+        if not runner_mutex:
+            return 1
+        if ctypes.get_last_error() == 183:
+            k32.CloseHandle(runner_mutex)
+            return 0
 
     def pipe_exchange(op, payload):
         try:
@@ -1585,10 +1604,11 @@ def main():
         observation = observations.get(role)
         if op in ("headless_take", "headless_status", "headless_finish"):
             values["cliIdentity"] = observation[0] if observation is not None else None
+            values["runnerInstanceId"] = runner_instance_id
         if op in ("headless_take", "headless_status"):
             if values.get("cliIdentity") is None and op == "headless_take":
                 # An authenticated unavailable heartbeat retires the last observed identity.
-                values = {"runId": values["runId"], "cliIdentity": None}
+                values = {"runId": values["runId"], "cliIdentity": None, "runnerInstanceId": runner_instance_id}
             if (role in catalog or role == "zcode") and (op == "headless_status" or values.get("cliIdentity") is not None):
                 values["availableModels"] = catalog.get(role, [])
                 if effort_catalog.get(role):
@@ -1652,9 +1672,19 @@ def main():
     zcode_version = None
     probe_pins = config["cli"].copy()
     probe_generations = repin_generations.copy()
-    with (ThreadPoolExecutor(max_workers=len(configured_roles)) as workers,
-          ThreadPoolExecutor(max_workers=len(configured_roles)) as exchanges,
-          ThreadPoolExecutor(max_workers=2) as probes):
+    def _release_runner_mutex():
+        if runner_mutex:
+            try:
+                k32.ReleaseMutex(runner_mutex)
+                k32.CloseHandle(runner_mutex)
+            except OSError:
+                pass
+
+    with ExitStack() as stack:
+        stack.callback(_release_runner_mutex)
+        workers = stack.enter_context(ThreadPoolExecutor(max_workers=len(configured_roles)))
+        exchanges = stack.enter_context(ThreadPoolExecutor(max_workers=len(configured_roles)))
+        probes = stack.enter_context(ThreadPoolExecutor(max_workers=2))
         try:
             while caller.session_id == active_console_session_id():
                 now = time.monotonic()

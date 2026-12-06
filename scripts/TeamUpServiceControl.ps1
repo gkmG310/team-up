@@ -118,10 +118,131 @@ if ((Test-Path -LiteralPath $headlessConfig -PathType Leaf) -or (Test-Path -Lite
 }
 $headlessArgs = '-I -S -B "' + (Join-Path $boardRoot 'scripts\headless_desktop.py') +
     '" --public "' + (Join-Path $full 'public') + '"'
-function Get-TeamUpHeadless {
+$supervisorScript = Join-Path $boardRoot 'scripts\desktop_supervisor.py'
+$supervisorArgs = '-I -S -B "' + $supervisorScript + '" --root "' + $full + '"'
+function Ensure-TeamUpDetachedLauncherType {
+    if (-not ('TeamUpDetachedLauncherV2' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class TeamUpDetachedLauncherV2 {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO {
+        public int cb;
+        public string lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION {
+        public IntPtr hProcess, hThread;
+        public int dwProcessId, dwThreadId;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(
+        string app, StringBuilder cmd, IntPtr procAttr, IntPtr threadAttr, bool inherit,
+        uint flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr h);
+    public static Process TrySpawnBreakaway(string exe, string args, string cwd) {
+        STARTUPINFO si = new STARTUPINFO();
+        si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        si.dwFlags = 1;
+        si.wShowWindow = 0;
+        PROCESS_INFORMATION pi;
+        StringBuilder cmd = new StringBuilder("\"" + exe + "\" " + args);
+        const uint FLAGS = 0x01000000u | 0x00000200u | 0x08000000u; // CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        if (!CreateProcessW(exe, cmd, IntPtr.Zero, IntPtr.Zero, false, FLAGS, IntPtr.Zero, cwd, ref si, out pi)) {
+            return null;
+        }
+        try {
+            CloseHandle(pi.hThread);
+            return Process.GetProcessById(pi.dwProcessId);
+        } finally {
+            CloseHandle(pi.hProcess);
+        }
+    }
+}
+'@
+    }
+}
+function Start-TeamUpDetachedPython([string]$ArgLine) {
+    Ensure-TeamUpDetachedLauncherType
+    $proc = [TeamUpDetachedLauncherV2]::TrySpawnBreakaway($boardPython, $ArgLine, $boardRoot)
+    if ($null -ne $proc) {
+        return $proc
+    }
+    return Start-Process -FilePath $boardPython -ArgumentList $ArgLine -WorkingDirectory $boardRoot -WindowStyle Hidden -PassThru
+}
+function Get-TeamUpDesktopTask($Scheduler) {
+    try {
+        $task = $Scheduler.GetFolder('\').GetTasks(1) | Where-Object { $_.Name -eq 'TeamUpDesktop' }
+        if (-not $task) { return $null }
+        $actions = @($task.Definition.Actions)
+        $principal = $task.Definition.Principal
+        if ($actions.Count -eq 1 -and
+            $principal.RunLevel -eq 0 -and
+            $principal.LogonType -eq 3 -and
+            [string]$actions[0].Path -ieq $boardPython -and
+            [string]$actions[0].Arguments -ceq $supervisorArgs) {
+            return $task
+        }
+    } catch {}
+    return $null
+}
+function Get-TeamUpSupervisor {
+    $normExp = ' ' + $supervisorArgs.Replace('"', '')
     Get-CimInstance Win32_Process -Filter "Name='python.exe' AND SessionId=$desktopSession" |
-        Where-Object { $_.ExecutablePath -ieq $boardPython -and $_.CommandLine -and
-            $_.CommandLine.TrimEnd().EndsWith(' ' + $headlessArgs, [StringComparison]::OrdinalIgnoreCase) }
+        Where-Object { $_.ExecutablePath -ieq $boardPython -and $_.CommandLine -and (
+            $_.CommandLine.TrimEnd().EndsWith(' ' + $supervisorArgs, [StringComparison]::OrdinalIgnoreCase) -or
+            $_.CommandLine.TrimEnd().Replace('"', '').EndsWith($normExp, [StringComparison]::OrdinalIgnoreCase)) }
+}
+function Get-TeamUpHeadless {
+    $normExp = ' ' + $headlessArgs.Replace('"', '')
+    Get-CimInstance Win32_Process -Filter "Name='python.exe' AND SessionId=$desktopSession" |
+        Where-Object { $_.ExecutablePath -ieq $boardPython -and $_.CommandLine -and (
+            $_.CommandLine.TrimEnd().EndsWith(' ' + $headlessArgs, [StringComparison]::OrdinalIgnoreCase) -or
+            $_.CommandLine.TrimEnd().Replace('"', '').EndsWith($normExp, [StringComparison]::OrdinalIgnoreCase)) }
+}
+function Stop-TeamUpProcessList($List, [string]$Label) {
+    foreach ($item in @($List)) {
+        $process = Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
+        if ($process) {
+            try {
+                if ($process.Path -ieq $boardPython -and $process.SessionId -eq $desktopSession -and
+                    [Math]::Abs(($process.StartTime - $item.CreationDate).TotalMilliseconds) -le 1) {
+                    $process | Stop-Process -ErrorAction Stop
+                    if (-not $process.WaitForExit(5000)) { throw ($Label + ' did not stop.') }
+                }
+            } finally { $process.Dispose() }
+        }
+    }
+}
+function Stop-TeamUpDesktopLayer {
+    if (Test-Path -LiteralPath $supervisorScript -PathType Leaf) {
+        try {
+            & $boardPython -I -S -B $supervisorScript --root $full --signal-stop | Out-Null
+        } catch {}
+        $global:LASTEXITCODE = 0
+    }
+    $waitSup = [Diagnostics.Stopwatch]::StartNew()
+    while ($waitSup.ElapsedMilliseconds -lt 5000 -and @(Get-TeamUpSupervisor).Count -gt 0) {
+        Start-Sleep -Milliseconds 150
+    }
+    try {
+        $stopSched = New-Object -ComObject 'Schedule.Service'
+        $stopSched.Connect()
+        $desktopTask = Get-TeamUpDesktopTask $stopSched
+        if ($desktopTask -and $desktopTask.State -in @(2, 4)) {
+            try { $desktopTask.Stop(0) } catch {}
+        }
+    } catch {}
+    Stop-TeamUpProcessList (Get-TeamUpSupervisor) 'Desktop supervisor'
+    Stop-TeamUpProcessList (Get-TeamUpBoard) 'Read-only board'
+    Stop-TeamUpProcessList (Get-TeamUpHeadless) 'Desktop CLI runner'
 }
 function Start-TeamUpHeadless {
     if (-not (Test-Path -LiteralPath $headlessConfig)) { return }
@@ -133,15 +254,17 @@ function Start-TeamUpHeadless {
     $existing = @(Get-TeamUpHeadless)
     if ($existing.Count -gt 1) { throw 'Multiple Team up desktop runners are running.' }
     if ($existing.Count -eq 1) { return }
-    $runner = Start-Process -FilePath $boardPython -ArgumentList $headlessArgs -WorkingDirectory $boardRoot -WindowStyle Hidden -PassThru
+    $runner = Start-TeamUpDetachedPython $headlessArgs
     try {
         if ($runner.WaitForExit(1200)) { throw ('Desktop CLI runner exited with code ' + $runner.ExitCode) }
     } finally { $runner.Dispose() }
 }
 function Get-TeamUpBoard {
+    $normExp = ' ' + $boardArgs.Replace('"', '')
     Get-CimInstance Win32_Process -Filter "Name='python.exe' AND SessionId=$desktopSession" |
-        Where-Object { $_.ExecutablePath -ieq $boardPython -and $_.CommandLine -and
-            $_.CommandLine.TrimEnd().EndsWith(' ' + $boardArgs, [StringComparison]::OrdinalIgnoreCase) }
+        Where-Object { $_.ExecutablePath -ieq $boardPython -and $_.CommandLine -and (
+            $_.CommandLine.TrimEnd().EndsWith(' ' + $boardArgs, [StringComparison]::OrdinalIgnoreCase) -or
+            $_.CommandLine.TrimEnd().Replace('"', '').EndsWith($normExp, [StringComparison]::OrdinalIgnoreCase)) }
 }
 function Start-TeamUpBoard {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -155,7 +278,7 @@ function Start-TeamUpBoard {
     if ($existing.Count -eq 1) {
         $board = [Diagnostics.Process]::GetProcessById($existing[0].ProcessId)
     } else {
-        $board = Start-Process -FilePath $boardPython -ArgumentList $boardArgs -WorkingDirectory $boardRoot -WindowStyle Hidden -PassThru
+        $board = Start-TeamUpDetachedPython $boardArgs
     }
     try {
         $netstat = Join-Path $env:SystemRoot 'System32\netstat.exe'
@@ -177,6 +300,7 @@ if ($Action -eq 'Board') {
     return
 } elseif ($Action -eq 'Start') {
     $startedHere = @()
+    $startedDesktopTask = $false
     try {
         foreach ($unit in $units) {
             if ((Get-Service -Name $unit.Name).Status -eq 'Stopped') {
@@ -192,8 +316,39 @@ if ($Action -eq 'Board') {
         if ($approval.State -notin @(2, 4)) {
             $null = $approval.Run($null)
         }
-        Start-TeamUpHeadless
+        $desktopTask = Get-TeamUpDesktopTask $scheduler
+        $usedDesktopTask = $false
+        if ($desktopTask) {
+            $callerId = [Security.Principal.WindowsIdentity]::GetCurrent()
+            if ($desktopSession -lt 1 -or [Security.Principal.WindowsPrincipal]::new($callerId).IsInRole(
+                    [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+                throw 'Start the desktop workbench and runner from the ordinary desktop PowerShell.'
+            }
+            if (@(Get-TeamUpSupervisor).Count -eq 0) {
+                Stop-TeamUpProcessList (Get-TeamUpBoard) 'Unmanaged board'
+                Stop-TeamUpProcessList (Get-TeamUpHeadless) 'Unmanaged desktop CLI runner'
+            }
+            if ($desktopTask.State -notin @(2, 4)) {
+                $null = $desktopTask.Run($null)
+                $startedDesktopTask = $true
+            }
+            $usedDesktopTask = $true
+            if (Test-Path -LiteralPath $headlessConfig) {
+                $waitRunner = [Diagnostics.Stopwatch]::StartNew()
+                while ($waitRunner.ElapsedMilliseconds -lt 8000 -and @(Get-TeamUpHeadless).Count -lt 1) {
+                    Start-Sleep -Milliseconds 200
+                }
+                if (@(Get-TeamUpHeadless).Count -lt 1) {
+                    throw 'Desktop CLI runner did not start under TeamUpDesktop.'
+                }
+            }
+        } else {
+            Start-TeamUpHeadless
+        }
     } catch {
+        if ($startedDesktopTask) {
+            try { Stop-TeamUpDesktopLayer } catch { Write-Warning $_.Exception.Message }
+        }
         $rollbackOrder = @($startedHere)
         if ($rollbackOrder -contains 'TeamUpCoordinator') {
             foreach ($dep in @('TeamUpVerifier', 'TeamUpSigner')) {
@@ -214,30 +369,33 @@ if ($Action -eq 'Board') {
         }
         throw
     }
-    try { Start-TeamUpBoard }
-    catch { Write-Warning ('Read-only board launch failed: ' + $_.Exception.Message) }
+    if ($usedDesktopTask) {
+        $netstat = Join-Path $env:SystemRoot 'System32\netstat.exe'
+        $waitBoard = [Diagnostics.Stopwatch]::StartNew()
+        $boardUp = $false
+        while ($waitBoard.ElapsedMilliseconds -lt 8000) {
+            $boards = @(Get-TeamUpBoard)
+            if ($boards.Count -ge 1) {
+                $listener = '^\s*TCP\s+127\.0\.0\.1:8766\s+0\.0\.0\.0:0\s+\S+\s+' + $boards[0].ProcessId + '\s*$'
+                if (& $netstat -ano -p TCP | Where-Object { $_ -match $listener }) {
+                    Write-Host 'Team up workbench: http://127.0.0.1:8766/'
+                    $boardUp = $true
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 150
+        }
+        if (-not $boardUp) {
+            Write-Warning 'Read-only board did not listen on 127.0.0.1:8766 within 8 seconds under TeamUpDesktop.'
+        }
+    } else {
+        try { Start-TeamUpBoard }
+        catch { Write-Warning ('Read-only board launch failed: ' + $_.Exception.Message) }
+    }
 } elseif ($Action -eq 'Stop') {
     $failures = @()
     try {
-        foreach ($board in @(Get-TeamUpBoard)) {
-            $process = Get-Process -Id $board.ProcessId -ErrorAction SilentlyContinue
-            if ($process -and $process.Path -ieq $boardPython -and $process.SessionId -eq $desktopSession -and
-                [Math]::Abs(($process.StartTime - $board.CreationDate).TotalMilliseconds) -le 1) {
-                $process | Stop-Process -ErrorAction Stop
-            }
-        }
-    } catch { $failures += $_.Exception.Message }
-    try {
-        foreach ($runner in @(Get-TeamUpHeadless)) {
-            $process = Get-Process -Id $runner.ProcessId -ErrorAction SilentlyContinue
-            if ($process -and $process.Path -ieq $boardPython -and $process.SessionId -eq $desktopSession -and
-                [Math]::Abs(($process.StartTime - $runner.CreationDate).TotalMilliseconds) -le 1) {
-                try {
-                    $process | Stop-Process -ErrorAction Stop
-                    if (-not $process.WaitForExit(5000)) { throw 'Desktop CLI runner did not stop.' }
-                } finally { $process.Dispose() }
-            }
-        }
+        Stop-TeamUpDesktopLayer
     } catch { $failures += $_.Exception.Message }
     foreach ($name in @($units | Sort-Object { if ($_.Worker -eq 'coordinator') { 1 } else { 0 } } | ForEach-Object { $_.Name })) {
         try {

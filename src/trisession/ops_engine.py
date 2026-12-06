@@ -203,6 +203,8 @@ def _references_root(text: str, norm_root: str, _root_name_lower: str = "") -> b
 
 def _classify_component(name_lower: str, cmd_lower: str, exe_lower: str, has_dsh_listener: bool) -> tuple[str, str]:
     """Return (component_kind, shutdown_phase) for a verified root-scoped lock holder."""
+    if "desktop_supervisor.py" in cmd_lower:
+        return "desktop_supervisor", "stop_plugin_components"
     if "headless_desktop.py" in cmd_lower:
         return "headless_desktop", "stop_plugin_components"
     if "kimi_board.py" in cmd_lower:
@@ -340,7 +342,7 @@ def plan_retirement(
             child_pid_targets.append(holder)
 
     services = ["TeamUpSigner", "TeamUpCoordinator"]
-    scheduled_tasks = ["TeamUpApproval"]
+    scheduled_tasks = ["TeamUpApproval", "TeamUpDesktop"]
 
     steps = [
         {

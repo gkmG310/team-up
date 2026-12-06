@@ -26,8 +26,11 @@ SUPPORTED_CLI_ROLES = ALL_ROLES + EXTRA_OPTIONAL_CLI_ROLES
 RUN_TIMEOUT = 1800
 IDLE_WAIT_SECONDS = 5
 RUNNER_FRESH_SECONDS = 15
+RUNNER_INSTANCE_GRACE_SECONDS = 15.0
+RUNNER_HEARTBEAT_STALE_SECONDS = 180.0
 MODEL_CATALOG_TTL = 75
 HEX = re.compile(r"[a-f0-9]{64}")
+RUNNER_INSTANCE_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 OUTCOMES = ("completed", "timed_out", "stalled", "cancelled", "output_limit", "cli_failed", "launch_failed")
 
 
@@ -379,6 +382,7 @@ _PUBLIC_DIAGNOSTIC_CODES = frozenset(
        "headless_no_project_changes", "headless_write_scope_mismatch",
        "headless_handback_unverified", "headless_result_overdue", "headless_launch_failed",
        "headless_cli_failed", "headless_coordinator_interrupted", "headless_interrupted_hold",
+       "headless_runner_interrupted",
        "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout"}
     | {f"{role}_headless_{suffix}" for role in SUPPORTED_CLI_ROLES for suffix in ("bridge_unavailable", "dispatch_unverified")}
 )
@@ -481,16 +485,135 @@ def _hold_finalized_lease(service, attempt, lease):
     return code
 
 
-def expire(service):
-    from .task_stop_closeout import failed_before_claim
+def _heartbeats(service) -> dict[str, float]:
+    table = getattr(service, "_headless_run_heartbeats", None)
+    if not isinstance(table, dict):
+        table = {}
+        service._headless_run_heartbeats = table
+    return table
 
+
+def _touch_heartbeat(service, run_id: str) -> None:
+    if isinstance(run_id, str) and run_id:
+        _heartbeats(service)[run_id] = time.monotonic()
+
+
+def reclaim_orphaned_leases(
+    service,
+    deployment: dict[str, Any] | None = None,
+    *,
+    role: str | None = None,
+    runner_instance_id: str | None = None,
+    desktop_session: int | None = None,
+) -> int:
+    """Safely reclaim pool leases whose heartbeating runner died or restarted.
+
+    Never reclaims unless acl.seal + acl.verify(require_no_write_handles=True)
+    proves zero open writers on the old worktree.
+    """
+    from . import pool_runtime
+    from .shared_task_start import approved_card
+
+    if deployment is None:
+        try:
+            deployment, _ = service._load_deployment()
+        except (DomainError, OSError, ValueError, TypeError):
+            deployment = None
+    heartbeats = _heartbeats(service)
+    now_mono = time.monotonic()
+    now_wall = time.time()
+    reclaimed = 0
+    attempts = service.store.rows("attempts", role=role) if role else service.store.rows("attempts")
+    for attempt in attempts:
+        if not _is_headless(attempt):
+            continue
+        phase = attempt["state"]
+        if phase not in ("claimed", "needs_verification"):
+            continue
+        lease = _lease(attempt)
+        if lease.get("state") != "issued" or not lease.get("poolCardId"):
+            continue
+        lease_runner = lease.get("runnerInstanceId")
+        if not isinstance(lease_runner, str) or not RUNNER_INSTANCE_ID_RE.fullmatch(lease_runner):
+            continue
+        if phase == "needs_verification":
+            branch = service.branch(attempt["task_id"], attempt["role"])
+            if branch.get("blocker") != "headless_coordinator_interrupted":
+                continue
+        run_id = str(lease.get("run") or "")
+        if not HEX.fullmatch(run_id):
+            continue
+        last_hb = heartbeats.get(run_id)
+        if last_hb is not None:
+            hb_age = max(0.0, now_mono - last_hb)
+        else:
+            issued_at = lease.get("issuedAt")
+            hb_age = (
+                max(0.0, now_wall - float(issued_at))
+                if isinstance(issued_at, (int, float)) and not isinstance(issued_at, bool)
+                else RUNNER_HEARTBEAT_STALE_SECONDS
+            )
+        different_runner = bool(runner_instance_id and lease_runner != runner_instance_id)
+        orphaned = (
+            (phase == "needs_verification" and different_runner)
+            or (phase == "claimed" and different_runner and hb_age >= RUNNER_INSTANCE_GRACE_SECONDS)
+            or (phase in ("claimed", "needs_verification") and hb_age >= RUNNER_HEARTBEAT_STALE_SECONDS)
+        )
+        if not orphaned:
+            continue
+        try:
+            root, acl, frozen = service._manual_worktree_acl(attempt)
+            acl.seal(root, require_no_write_handles=True, expected_root=frozen)
+            acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
+        except (DomainError, OSError, ValueError):
+            # Fail closed: an open handle remains or worktree identity could not be verified.
+            continue
+        failed_lease = {
+            **lease,
+            "state": "failed",
+            "diagnostic": {"reasonCode": "headless_runner_interrupted"},
+            "interruptedRecovery": True,
+        }
+        held = _record(service, attempt, failed_lease, "headless.runner_interrupted")
+        service._hold_manual_worktree(held, reason_code="headless_runner_interrupted")
+        heartbeats.pop(run_id, None)
+        _emit_event(
+            service,
+            task_id=attempt["task_id"],
+            role=attempt["role"],
+            kind="worker_blocked",
+            text=f"{attempt['role']} headless runner interrupted; worktree sealed and requeued",
+            meta={"reasonCode": "headless_runner_interrupted", "poolCardId": lease.get("poolCardId")},
+        )
+        if deployment:
+            try:
+                with service.store.connect() as conn:
+                    link = pool_runtime.linked_run(conn, attempt["task_id"])
+                    parent_card = approved_card(conn, link[0]) if link else None
+                if link and parent_card and "cards" in parent_card.get("draft", {}):
+                    pool_runtime._settle_run(
+                        service, deployment, link[0], parent_card["draft"],
+                        attempt["task_id"], attempt["role"], run_id,
+                    )
+            except (DomainError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                pass
+        reclaimed += 1
+    return reclaimed
+
+
+def expire(service):
+    from .task_stop_closeout import failed_before_claim, runner_interrupted_sealed
+
+    reclaim_orphaned_leases(service)
     now = time.time()
     for attempt in service.store.rows("attempts"):
         if attempt["state"] not in ("manual_awaiting_claim", "claimed") or not _is_headless(attempt):
             continue
         lease = _lease(attempt)
         if lease.get("state") in ("failed", "finished") and (
-                _result_valid(lease.get("result")) or failed_before_claim(service, attempt, lease)):
+                _result_valid(lease.get("result"))
+                or failed_before_claim(service, attempt, lease)
+                or runner_interrupted_sealed(lease)):
             _hold_finalized_lease(service, attempt, lease)
         elif lease and lease.get("deadline", 0) <= now:
             service._hold_manual_worktree(attempt, reason_code="headless_result_overdue")
@@ -645,7 +768,7 @@ def _headless_runtime_for(service, role: str):
     return None
 
 
-def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=None):
+def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=None, runner_instance_id=None):
     binding = service.binding(role) or {}
     if role == "codex" and service._controller_binding_problem("codex")[0]:
         return {"ok": False, "code": "controller_binding_required"}
@@ -661,6 +784,10 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
     request_id = run_id
     production = getattr(service, "_production_mode", False) is True
     if production:
+        reclaim_orphaned_leases(
+            service, deployment, role=None,
+            runner_instance_id=runner_instance_id, desktop_session=caller.session_id,
+        )
         from .pool_runtime import prepare_take
 
         run_id = prepare_take(service, deployment, role, request_id, cli_identity)
@@ -673,6 +800,7 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
                 and lease.get("desktopSession") == caller.session_id and lease["deadline"] > time.time()
                 and _active(service, deployment, attempt)):
             if lease.get("cliIdentity") == cli_identity and lease.get("poolTakeRequest", request_id) == request_id:
+                _touch_heartbeat(service, run_id)
                 return _payload(service, attempt, lease)
             return {"ok": False, "code": "headless_cli_identity_changed"}
         return {"ok": False, "code": "headless_run_stale"}
@@ -684,6 +812,9 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
         task_id = attempt["task_id"]
         lease = {"source": "headless_cli_job", "state": "issued", "run": run_id,
                  "desktopSession": caller.session_id, "deadline": time.time() + RUN_TIMEOUT + 60}
+        if runner_instance_id:
+            lease["runnerInstanceId"] = runner_instance_id
+            lease["issuedAt"] = time.time()
         from .pool_runtime import linked_run
         from .shared_task_start import approved_card
 
@@ -697,7 +828,9 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
                 if pool_run:
                     old = conn.execute(
                         "SELECT reason FROM dispatch_pool_runs WHERE task_id=? AND card_id=? AND reason IS NOT NULL "
-                        "AND rescue=0 ORDER BY attempt DESC LIMIT 1", (pool_run[0], pool_run[1]),
+                        "AND reason NOT IN ('headless_runner_interrupted','headless_coordinator_interrupted') "
+                        "AND rescue=0 ORDER BY attempt DESC LIMIT 1",
+                        (pool_run[0], pool_run[1]),
                     ).fetchone()
                     if old and public_reason(old[0]):
                         pool_feedback = old[0]
@@ -930,6 +1063,8 @@ def handle(service, req, caller):
         fields.add("result")
     if op in ("headless_take", "headless_status", "headless_finish") and "cliIdentity" in req:
         fields.add("cliIdentity")
+    if op in ("headless_take", "headless_status", "headless_finish") and "runnerInstanceId" in req:
+        fields.add("runnerInstanceId")
     if op in ("headless_take", "headless_status") and "availableModels" in req:
         fields.add("availableModels")
         if "availableEfforts" in req:
@@ -937,8 +1072,13 @@ def handle(service, req, caller):
         if req.get("role") == "zcode" and "zcodeSelectionDigest" in req:
             fields.add("zcodeSelectionDigest")
     role, proof = req.get("role"), req.get("runnerProof")
+    runner_instance_id = req.get("runnerInstanceId")
     if (set(req) != fields or not isinstance(role, str) or role not in getattr(service, "_headless_runner_roles", ())
             or (role == "zcode" and not zcode_registered(service))
+            or (runner_instance_id is not None and (
+                not isinstance(runner_instance_id, str)
+                or not RUNNER_INSTANCE_ID_RE.fullmatch(runner_instance_id)
+            ))
             or not isinstance(proof, str) or not HEX.fullmatch(proof)
             or not hmac.compare_digest(hashlib.sha256(proof.encode()).hexdigest(),
                                        service._headless_runner_credential_sha)):
@@ -963,8 +1103,9 @@ def handle(service, req, caller):
                 return {"ok": True, "cliPin": current["pin"], "generation": current["generation"]}
             cli_identity = req.get("cliIdentity")
             observed_at = time.monotonic()
-            if (op == "headless_take" and set(req) == {"op", "role", "runnerProof", "runId", "cliIdentity"}
-                    and cli_identity is None):
+            if (op == "headless_take"
+                    and set(req) <= {"op", "role", "runnerProof", "runId", "cliIdentity", "runnerInstanceId"}
+                    and "cliIdentity" in req and cli_identity is None):
                 getattr(service, "_headless_cli_identities", {}).pop(role, None)
                 getattr(service, "_headless_model_catalogs", {}).pop(role, None)
                 service._headless_runner_live.pop(role, None)
@@ -1033,11 +1174,15 @@ def handle(service, req, caller):
                     if prior and prior[1] != cli_identity:
                         getattr(service, "_headless_model_catalogs", {}).pop(role, None)
                     service._headless_cli_identities[role] = time.monotonic(), dict(cli_identity)
-                    response = _take(service, deployment, role, runtime, caller, run_id, cli_identity=cli_identity)
+                    response = _take(service, deployment, role, runtime, caller, run_id,
+                                     cli_identity=cli_identity, runner_instance_id=runner_instance_id)
                 else:
-                    response = _take(service, deployment, role, runtime, caller, run_id)
+                    response = _take(service, deployment, role, runtime, caller, run_id,
+                                     runner_instance_id=runner_instance_id)
                 if response.get("ok") is True:
                     _remember_models(service, role, catalog, efforts, selection_digest)
+                    if isinstance(response.get("run"), dict) and response["run"].get("id"):
+                        _touch_heartbeat(service, response["run"]["id"])
                 return response
             for attempt in service.store.rows("attempts", role=role):
                 lease = _lease(attempt)
@@ -1097,6 +1242,9 @@ def handle(service, req, caller):
                     except DomainError:
                         active = False
                     if active:
+                        lease_runner = lease.get("runnerInstanceId")
+                        if not (lease_runner and runner_instance_id and lease_runner != runner_instance_id):
+                            _touch_heartbeat(service, run_id)
                         _remember_runner_report(service, role, cli_identity, advertised=identity_advertised,
                                                 observed_at=observed_at)
                         _remember_models(service, role, catalog, efforts, selection_digest)

@@ -136,3 +136,35 @@ function New-TeamUpApprovalTask([string]$InstallRoot, [string]$Public) {
     # TASK_CREATE and TASK_DONT_ADD_PRINCIPAL_ACE. The desktop cannot change the action.
     $null = $folder.RegisterTaskDefinition('TeamUpApproval', $definition, 18, $desktopSid, $null, 3, $dacl)
 }
+
+function New-TeamUpDesktopTask([string]$InstallRoot, [string]$Public) {
+    $scheduler = New-Object -ComObject 'Schedule.Service'
+    $scheduler.Connect()
+    $folder = $scheduler.GetFolder('\')
+    $definition = $scheduler.NewTask(0)
+    $definition.Principal.UserId = $desktopSid
+    $definition.Principal.LogonType = 3
+    # Medium-IL strictly: desktop board and headless runner never run elevated.
+    $definition.Principal.RunLevel = 0
+    $definition.Settings.MultipleInstances = 2
+    $definition.Settings.ExecutionTimeLimit = 'PT0S'
+    $definition.Settings.DisallowStartIfOnBatteries = $false
+    $definition.Settings.StopIfGoingOnBatteries = $false
+    $definition.Settings.AllowDemandStart = $true
+    $definition.Settings.RestartCount = 3
+    $definition.Settings.RestartInterval = 'PT1M'
+    $trigger = $definition.Triggers.Create(9)
+    $trigger.UserId = $desktopSid
+    $trigger.Delay = 'PT5S'
+    $clientRoot = Join-Path $Public 'client'
+    $action = $definition.Actions.Create(0)
+    $action.Path = Join-Path $clientRoot 'runtime\python.exe'
+    $supervisor = Join-Path $clientRoot 'scripts\desktop_supervisor.py'
+    if (-not (Test-Path -LiteralPath $action.Path -PathType Leaf)) { throw 'Desktop client runtime is missing' }
+    if (-not (Test-Path -LiteralPath $supervisor -PathType Leaf)) { throw 'Desktop supervisor script is missing' }
+    $action.WorkingDirectory = $clientRoot
+    $action.Arguments = '-I -S -B "' + $supervisor + '" --root "' + $InstallRoot + '"'
+    $dacl = 'O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;' + $desktopSid + ')'
+    # TASK_CREATE and TASK_DONT_ADD_PRINCIPAL_ACE. The desktop can start it but cannot alter the action.
+    $null = $folder.RegisterTaskDefinition('TeamUpDesktop', $definition, 18, $desktopSid, $null, 3, $dacl)
+}

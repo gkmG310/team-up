@@ -587,7 +587,10 @@ function Get-TeamUpLockHolders {
         $phase = 'stop_child_pids'
         $cmdLower = $cmd.ToLowerInvariant()
         $nameLower = $procName.ToLowerInvariant()
-        if ($cmdLower.Contains('headless_desktop.py')) {
+        if ($cmdLower.Contains('desktop_supervisor.py')) {
+            $component = 'desktop_supervisor'
+            $phase = 'stop_plugin_components'
+        } elseif ($cmdLower.Contains('headless_desktop.py')) {
             $component = 'headless_desktop'
             $phase = 'stop_plugin_components'
         } elseif ($cmdLower.Contains('kimi_board.py')) {
@@ -811,7 +814,7 @@ function Get-TeamUpStatusCard {
     $runnerConfigured = $DeploymentRoot -and
         (Test-Path -LiteralPath (Join-Path $DeploymentRoot 'public\headless-runner.json') -PathType Leaf)
     $hostProcs = @($observed | Where-Object { $_.Component -in @('dsh_bridge', 'dsh_mcp', 'opencode_pipe', 'opencode_cli') })
-    $healthyRuntimeComponents = @('service_worker', 'kimi_board', 'headless_desktop', 'approval_window', 'dsh_bridge', 'dsh_mcp', 'opencode_pipe')
+    $healthyRuntimeComponents = @('service_worker', 'desktop_supervisor', 'kimi_board', 'headless_desktop', 'approval_window', 'dsh_bridge', 'dsh_mcp', 'opencode_pipe')
     $residualLocks = @(if ($allRunning) {
         $observed | Where-Object { $_.Component -notin $healthyRuntimeComponents }
     } else {
@@ -1011,6 +1014,22 @@ function Assert-ProductionDeploymentIdentity {
         }
     }
 
+    $desktopTask = $taskFolder.GetTasks(1) | Where-Object { $_.Name -eq 'TeamUpDesktop' }
+    if ($desktopTask) {
+        $dActions = @($desktopTask.Definition.Actions)
+        $dPrincipal = $desktopTask.Definition.Principal
+        $expectedDesktopArgs = '-I -S -B "' + (Join-Path (Join-Path $publicDir 'client') 'scripts\desktop_supervisor.py') +
+            '" --root "' + $rootFull + '"'
+        if ($dActions.Count -ne 1 -or
+            $dPrincipal.RunLevel -ne 0 -or
+            $dPrincipal.LogonType -ne 3 -or
+            [string]$dPrincipal.UserId -cne [string]$d.approval_client_sid -or
+            [string]$dActions[0].Path -ine $clientPython -or
+            [string]$dActions[0].Arguments -cne $expectedDesktopArgs) {
+            throw 'TeamUpDesktop task does not match protected deployment root.'
+        }
+    }
+
     $acctSpecs = @(
         @{ Name='teamup_coord'; ExpectedSid=[string]$d.service_sid },
         @{ Name='teamup_signer'; ExpectedSid=[string]$d.acceptor_client_sid }
@@ -1045,6 +1064,7 @@ function Assert-ProductionDeploymentIdentity {
         ExistingServices   = $existingServices
         TaskFolder         = $taskFolder
         ApprovalTask       = $approvalTask
+        DesktopTask        = $desktopTask
         LocalAccounts      = $localAccounts
         AllowedExePaths    = @($clientPython, $pythonExe, $signerPython, $approvalPython)
         AllowedOwnerSids   = @([string]$d.approval_client_sid, [string]$d.service_sid, [string]$d.acceptor_client_sid)
@@ -1169,7 +1189,16 @@ function Invoke-TeamUpRetire {
         }
     }
 
-    # Phase 1: stop verified deployment plugin/desktop components
+    # Phase 1: stop desktop supervisor/task first so children cannot respawn, then stop plugin/desktop components
+    $supScript = Join-Path (Join-Path $publicDir 'client') 'scripts\desktop_supervisor.py'
+    $cliPy = Join-Path (Join-Path $publicDir 'client') 'runtime\python.exe'
+    if ((Test-Path -LiteralPath $supScript -PathType Leaf) -and (Test-Path -LiteralPath $cliPy -PathType Leaf)) {
+        try { & $cliPy -I -S -B $supScript --root $rootFull --signal-stop | Out-Null } catch {}
+        $global:LASTEXITCODE = 0
+    }
+    if ($id.DesktopTask -and $id.DesktopTask.State -in @(2, 4)) {
+        try { $id.DesktopTask.Stop(0) } catch {}
+    }
     $bridgeRuntimeDir = Join-Path $publicDir 'dsh-runtime'
     $bridgeStopSignal = Join-Path $bridgeRuntimeDir 'stop'
     Assert-NotReparsePoint -Path $bridgeRuntimeDir -Label 'public\dsh-runtime'
@@ -1228,6 +1257,10 @@ function Invoke-TeamUpRetire {
     # Phase 5: unregister task, delete verified SCM services, delete accounts strictly by SID, and archive root
     if ($id.ApprovalTask) {
         $id.TaskFolder.DeleteTask('TeamUpApproval', 0)
+    }
+    if ($id.DesktopTask) {
+        try { $id.DesktopTask.Stop(0) } catch {}
+        $id.TaskFolder.DeleteTask('TeamUpDesktop', 0)
     }
     $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
     foreach ($svcName in @('TeamUpVerifier', 'TeamUpSigner', 'TeamUpCoordinator')) {
