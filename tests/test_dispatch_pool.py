@@ -397,3 +397,29 @@ class DispatchPoolTest(unittest.TestCase):
         self.assertFalse(result["canCollect"])
         with self.assertRaisesRegex(ValueError, "pool_approval_changed"):
             projection(self.conn, "test-pool", {**self.approved, "baseCommit": "a" * 40})
+
+    def test_headless_prompt_invalid_rotates_refunds_and_cools_down_role(self):
+        from trisession.dispatch_pool import _retry_history
+
+        first = self.take("dsh", "0")
+        self.assertEqual(first["cardId"], "fast-first")
+        self.verified_handback("dsh", "0")
+        self.assertEqual(self.finish("dsh", "0"), "passed")
+
+        card = self.take("dsh", "1")
+        self.assertEqual(card["cardId"], "fast-next")
+        self.stopped_failure("dsh", "1", "headless_prompt_invalid")
+        outcome = self.finish("dsh", "1", reason="headless_prompt_invalid", unchanged=True)
+        self.assertEqual(outcome, "queued")
+        # Attempt refunded, role enters cooldown, healthy peer immediately prioritizes the failed card.
+        cards = {c["cardId"]: c for c in projection(self.conn, "test-pool", self.approved)["cards"]}
+        self.assertEqual(cards["fast-next"]["state"], "queued")
+        self.assertEqual(cards["fast-next"]["attempt"], 0)
+        _, cooling, health = _retry_history(self.conn, "test-pool")
+        self.assertIn("dsh", cooling)
+        self.assertEqual(health["dsh"]["consecutiveFastFailures"], 1)
+        self.assertTrue(health["dsh"]["tripped"])
+        self.assertIsNone(self.take("dsh", "2", online=("dsh", "opencode")))
+        rotated = self.take("opencode", "3", online=("dsh", "opencode"))
+        self.assertIsNotNone(rotated)
+        self.assertEqual(rotated["cardId"], "fast-next")

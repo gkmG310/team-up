@@ -304,6 +304,7 @@ $user=$definition.Principal.UserId
 $sid=if($user -match '^S-1-'){$user}else{
   [Security.Principal.NTAccount]::new($user).Translate([Security.Principal.SecurityIdentifier]).Value
 }
+$running=@($t.GetInstances(0) | ForEach-Object { @{pid=[int]$_.EnginePID; state=[int]$_.State} })
 @{
   state=$t.State
   level=$definition.Principal.RunLevel
@@ -313,7 +314,8 @@ $sid=if($user -match '^S-1-'){$user}else{
   executable=$definition.Actions.Item(1).Path
   principal=$sid
   current=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-} | ConvertTo-Json -Compress
+  instances=$running
+} | ConvertTo-Json -Compress -Depth 4
 """
     try:
         powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -325,8 +327,19 @@ $sid=if($user -match '^S-1-'){$user}else{
         )
         task = json.loads(result.stdout)
         age = registered_window["creation_time"] - task["started"]
+        raw_instances = task.get("instances")
+        instances = (
+            [raw_instances]
+            if isinstance(raw_instances, dict)
+            else (raw_instances if isinstance(raw_instances, list) else [])
+        )
+        running_pid_match = any(
+            isinstance(inst, dict) and inst.get("state") == 4 and inst.get("pid") == pid
+            for inst in instances
+        )
+        fresh_start_match = task["result"] == 0x41301 and abs(age) < 30 * 10_000_000
         if (task["state"] == 4 and task["level"] == 1 and task["logon"] == 3
-                and task["result"] == 0x41301 and abs(age) < 30 * 10_000_000
+                and (fresh_start_match or running_pid_match)
                 and task["principal"] == task["current"]
                 and _normalize_exe_path(task["executable"]) == _normalize_exe_path(str(exe))):
             return "verified_scheduled_task"

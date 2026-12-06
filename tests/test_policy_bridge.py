@@ -351,6 +351,48 @@ class PolicyBridgeTest(unittest.TestCase):
         self.assertFalse(crashed["ok"])
         self.assertEqual(crashed["reason"], "focus_failed")
 
+    def test_approval_readiness_verifies_running_instance_pid_despite_duplicate_run_result(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pub = root / "public"
+            pub.mkdir()
+            exe = root / "approval-package" / "runtime" / "python.exe"
+            reg_file = pub / "approval-window.json"
+            reg = {
+                "protected": True,
+                "pid": 12268,
+                "hwnd": 132144,
+                "title": policy_bridge.WINDOW_TITLE,
+                "creation_time": 134409901714971547,
+                "executable_path": str(exe),
+                "registration_path": str(reg_file),
+            }
+            dup_payload = {
+                "state": 4,
+                "level": 1,
+                "logon": 3,
+                "result": -2147020576,  # 0x800710E0 from duplicate Run() while already running
+                "started": reg["creation_time"] + 167 * 10_000_000,
+                "executable": str(exe),
+                "principal": "S-1-5-21-1-2-3-500",
+                "current": "S-1-5-21-1-2-3-500",
+                "instances": {"pid": 12268, "state": 4},
+            }
+            wrong_pid_payload = {**dup_payload, "instances": {"pid": 99999, "state": 4}}
+            with patch.object(policy_bridge, "_verify_high_il_process", return_value=(False, "identity_unverified")), \
+                 patch.object(policy_bridge, "verify_protected_path", return_value=True), \
+                 patch.object(policy_bridge.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(dup_payload))):
+                self.assertEqual(policy_bridge.approval_readiness(reg, pub), "verified_scheduled_task")
+            with patch.object(policy_bridge, "_verify_high_il_process", return_value=(False, "identity_unverified")), \
+                 patch.object(policy_bridge, "verify_protected_path", return_value=True), \
+                 patch.object(policy_bridge.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(wrong_pid_payload))):
+                self.assertEqual(policy_bridge.approval_readiness(reg, pub), "unverified")
+        ctl = (Path(__file__).resolve().parents[1] / "scripts" / "TeamUpServiceControl.ps1").read_text(encoding="utf-8")
+        self.assertIn("if ($approval.State -notin @(2, 4))", ctl)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,9 +9,11 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import sys
 import tempfile
+import threading
 import time
 from uuid import uuid4
 
@@ -1204,6 +1206,8 @@ def run_window(
     poll_error_active = False
     render_error_active = False
     history_error_active = False
+    decision_in_flight = False
+    decision_queue: queue.SimpleQueue = queue.SimpleQueue()
     mouse = MouseApproval()
     reject_mouse = MouseApproval()
     presenter = IdlePresentationController(auto_hide_when_idle=auto_hide_when_idle)
@@ -1545,6 +1549,11 @@ def run_window(
         item = _active_item()
         if item is None:
             return
+        if decision_in_flight:
+            approve_btn.configure(bg="#93C5FD", cursor="arrow")
+            reject_btn.configure(cursor="arrow")
+            return
+        reject_btn.configure(cursor="hand2")
         req_details = details_required_for_card(item)
         viewed = approval_details_viewed(
             item,
@@ -1833,6 +1842,8 @@ def run_window(
 
     def _prev_card(_e=None):
         nonlocal pending_index
+        if decision_in_flight:
+            return
         if pending_index > 0:
             _cancel_gestures()
             pending_index -= 1
@@ -1840,6 +1851,8 @@ def run_window(
 
     def _next_card(_e=None):
         nonlocal pending_index
+        if decision_in_flight:
+            return
         items = _unified_pending_items()
         if pending_index < len(items) - 1:
             _cancel_gestures()
@@ -1861,6 +1874,10 @@ def run_window(
 
     def _refresh_history():
         nonlocal history_items, history_error_active
+        if decision_in_flight:
+            if active_tab == "history":
+                _render_history()
+            return
         merged: list[dict] = []
         fetch_ok = False
         try:
@@ -1881,7 +1898,7 @@ def run_window(
             _render_history()
 
     def _switch_tab(next_tab: str) -> None:
-        nonlocal active_tab, selected_history
+        nonlocal active_tab, selected_history, history_error_active
         if active_tab == next_tab:
             return
         _cancel_gestures()
@@ -1891,6 +1908,10 @@ def run_window(
             _refresh_history()
             _render_history()
         else:
+            if history_error_active:
+                history_error_active = False
+                if not render_error_active and not poll_error_active and not decision_in_flight:
+                    _set_feedback("")
             _render_pending()
 
     pending_tab_btn.bind("<Button-1>", lambda _e: _switch_tab("pending"))
@@ -1952,8 +1973,42 @@ def run_window(
         finally:
             _apply_presentation(delay_ms=hide_delay_ms)
 
+    def _finish_coordinator_decision(result, comm_error: bool) -> None:
+        nonlocal decision_in_flight, challenge_text, challenge_expires, history_error_active
+        decision_in_flight = False
+        history_error_active = False
+        try:
+            if not app.winfo_exists():
+                return
+            approve_btn.configure(text="批准")
+            reject_btn.configure(text="拒绝", cursor="hand2")
+        except tk.TclError:
+            return
+        if comm_error:
+            _set_feedback("连接中断，结果待核对，请查看历史记录", fg=fg_danger)
+            _sync_approve_visual()
+            return
+        if isinstance(result, dict) and result.get("challenge") and result.get("expiresAt"):
+            challenge_text = str(result["challenge"])
+            challenge_expires = float(result["expiresAt"])
+        st = result.get("state") if isinstance(result, dict) else ""
+        if st == "queued":
+            pos = result.get("position")
+            _set_feedback(f"已批准并排队（第 {pos} 位）" if isinstance(pos, int) and pos > 0 else "已批准并排队")
+        elif st == "rejected":
+            _set_feedback("已拒绝并记入历史")
+        elif st in ("approved", "committed", "issued", "used"):
+            _set_feedback("已批准并记入历史")
+        elif isinstance(result, dict) and result.get("code"):
+            _set_feedback(f"未生效：{result.get('code')}")
+        else:
+            _set_feedback("")
+        refresh(hide_delay_ms=1800)
+
     def _decide_item(item: dict, decision: str) -> None:
-        nonlocal active_policy_request, active_switch_request, challenge_text, challenge_expires
+        nonlocal active_policy_request, active_switch_request, decision_in_flight
+        if decision_in_flight:
+            return
         if decision == "approve":
             viewed = approval_details_viewed(
                 item,
@@ -1991,34 +2046,55 @@ def run_window(
             return
 
         binding = {"request_id": item["requestId"], "displayed_digest": item["displayedDigest"]}
-        try:
-            result = call("approval_decide", **binding, decision=decision)
-        except (OSError, ValueError):
-            try:
-                result = call("approval_decide", **binding, decision="status")
-            except (OSError, ValueError):
-                _set_feedback("连接中断，结果待核对，请查看历史记录")
-                return
-        if isinstance(result, dict) and result.get("challenge") and result.get("expiresAt"):
-            challenge_text = str(result["challenge"])
-            challenge_expires = float(result["expiresAt"])
-        st = result.get("state") if isinstance(result, dict) else ""
-        if st == "queued":
-            pos = result.get("position")
-            _set_feedback(f"已批准并排队（第 {pos} 位）" if isinstance(pos, int) and pos > 0 else "已批准并排队")
-        elif st == "rejected":
-            _set_feedback("已拒绝并记入历史")
-        elif st in ("approved", "committed", "issued", "used"):
-            _set_feedback("已批准并记入历史")
-        elif isinstance(result, dict) and result.get("code"):
-            _set_feedback(f"未生效：{result.get('code')}")
+        decision_in_flight = True
+        _cancel_gestures()
+        if decision == "approve":
+            approve_btn.configure(text="处理中…", bg="#93C5FD", cursor="arrow")
+            reject_btn.configure(cursor="arrow")
+            _set_feedback("正在提交审批并准备工作区，请稍候…")
         else:
-            _set_feedback("")
-        refresh(hide_delay_ms=1800)
+            reject_btn.configure(text="处理中…", cursor="arrow")
+            approve_btn.configure(bg="#93C5FD", cursor="arrow")
+            _set_feedback("正在提交拒绝记录…")
+
+        def _worker() -> None:
+            res = None
+            comm_err = False
+            try:
+                res = call("approval_decide", **binding, decision=decision)
+            except (OSError, ValueError):
+                try:
+                    res = call("approval_decide", **binding, decision="status")
+                except Exception:
+                    comm_err = True
+            except Exception:
+                comm_err = True
+            finally:
+                decision_queue.put((res, comm_err))
+
+        def _poll_decision_result() -> None:
+            try:
+                res, comm_err = decision_queue.get_nowait()
+            except queue.Empty:
+                if decision_in_flight:
+                    try:
+                        app.after(50, _poll_decision_result)
+                    except tk.TclError:
+                        pass
+                return
+            _finish_coordinator_decision(res, comm_err)
+
+        try:
+            threading.Thread(target=_worker, name="teamup-approval-decide", daemon=True).start()
+        except Exception:
+            _finish_coordinator_decision(None, True)
+            return
+        app.after(50, _poll_decision_result)
 
     def _matches_displayed(item: dict | None) -> bool:
         return (
-            displayed_key is not None
+            not decision_in_flight
+            and displayed_key is not None
             and item is not None
             and _gesture_lock_token(item, "approve") == displayed_key
         )
@@ -2090,11 +2166,12 @@ def run_window(
     def poll():
         nonlocal poll_error_active
         try:
-            refresh()
-            if poll_error_active:
-                poll_error_active = False
-                if not render_error_active and not history_error_active:
-                    _set_feedback("")
+            if not decision_in_flight:
+                refresh()
+                if poll_error_active:
+                    poll_error_active = False
+                    if not render_error_active and not history_error_active:
+                        _set_feedback("")
         except tk.TclError:
             return
         except Exception as exc:

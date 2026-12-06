@@ -1094,7 +1094,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     or directory_physical_identity(str(zcode_profile)).get("hasReparseAncestor")
                     or (zcode_profile / ".zcode").resolve() != zcode_profile / ".zcode"):
                 raise ValueError("Z-Code CLI profile does not use the isolated deployment directory")
-        reason = "prompt_invalid"
+        reason = "spawn_error"
         if role == "zcode" and "requestedEffort" in effective_run:
             zcode_config = run_resources.enter_context(_zcode_effort_config(zcode_profile, held["pin"], effective_run))
         if role == "dsh":
@@ -1108,6 +1108,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 patch_dir = tempfile.TemporaryDirectory(prefix="teamup-dsh-model-", ignore_cleanup_errors=True)
                 dsh_patch = Path(patch_dir.name) / "selected-model.json"
                 dsh_patch.write_text(json.dumps(patch, ensure_ascii=True), encoding="utf-8")
+        reason = "prompt_invalid"
         _ = command(role, cli, workspace, effective_run, dsh_patch=dsh_patch, zcode_config=zcode_config)
         reason = "spawn_error"
         verify_material = effective_run.get("verifyMaterial") if isinstance(effective_run, dict) else None

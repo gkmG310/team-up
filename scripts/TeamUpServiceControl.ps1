@@ -166,7 +166,9 @@ if ($Action -eq 'Board') {
         $scheduler = New-Object -ComObject 'Schedule.Service'
         $scheduler.Connect()
         $approval = $scheduler.GetFolder('\').GetTask('TeamUpApproval')
-        $null = $approval.Run($null)
+        if ($approval.State -notin @(2, 4)) {
+            $null = $approval.Run($null)
+        }
         Start-TeamUpHeadless
     } catch {
         $rollbackOrder = @($startedHere)

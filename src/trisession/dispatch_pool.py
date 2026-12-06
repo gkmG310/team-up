@@ -12,7 +12,7 @@ from .dispatch_spec import CARD_ID, POOL_ROLES, normalize_dispatch_pool, normali
 PASS_STATES = frozenset(("passed", "rescued_passed"))
 _ROLE_LAUNCH_FAILURES = frozenset((
     "headless_cli_pin", "headless_bad_model_override", "headless_bad_effort_override",
-    "headless_worktree_identity", "headless_spawn_error",
+    "headless_worktree_identity", "headless_spawn_error", "headless_prompt_invalid",
 ))
 REWORK_CODES = _ROLE_LAUNCH_FAILURES | frozenset((
     "verify_hook_failed", "verify_hook_timeout", "headless_write_scope_mismatch",
@@ -34,6 +34,7 @@ _REASON_ZH = {
     "verify_hook_config_invalid": "验证配置无效", "headless_write_scope_mismatch": "改动超出独占写域",
     "headless_no_project_changes": "未产生有效改动", "headless_timed_out": "执行超时",
     "headless_launch_failed": "执行启动失败", "headless_bad_model_override": "模型或档位未通过校验",
+    "headless_prompt_invalid": "执行参数或提示词校验失败",
     "headless_tool_permission_denied": "宿主拒绝执行工具命令",
     "headless_sandbox_failed": "宿主沙箱启动失败", "headless_stalled": "执行长时间无活动",
     "headless_result_overdue": "执行租约已过期", "headless_interrupted_hold": "执行中断，仍待核",

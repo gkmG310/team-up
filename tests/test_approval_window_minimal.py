@@ -224,6 +224,9 @@ class ApprovalWindowMinimalTests(unittest.TestCase):
         self.assertIn("def _matches_displayed(", run_section)
         self.assertIn("hist_list_row.pack_forget()", run_section)
         self.assertIn("isinstance(result, dict) and result.get(\"code\")", run_section)
+        self.assertIn("decision_in_flight", run_section)
+        self.assertIn("threading.Thread(target=_worker", run_section)
+        self.assertIn("if history_error_active:", run_section)
 
     def test_poisoned_local_provider_switch_cannot_spoof_admin_or_bypass_gesture_lock(self):
         from trisession import policy_bridge

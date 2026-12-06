@@ -462,9 +462,71 @@ def _pinned_open_dir(dir_path: Path, expected_root: Path | None = None):
         kernel32.CloseHandle(handle)
 
 
+def _win32_long_path(path_str: str) -> str:
+    if os.name != "nt" or "~" not in path_str:
+        return path_str
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetLongPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    kernel32.GetLongPathNameW.restype = wintypes.DWORD
+    cur = Path(path_str)
+    tail: list[str] = []
+    while not os.path.lexists(str(cur)):
+        parent = cur.parent
+        if parent == cur:
+            return path_str
+        tail.append(cur.name)
+        cur = parent
+    existing = str(cur)
+    needed = kernel32.GetLongPathNameW(existing, None, 0)
+    if not needed:
+        return path_str
+    buf = ctypes.create_unicode_buffer(needed + 2)
+    written = kernel32.GetLongPathNameW(existing, buf, len(buf))
+    if not written or written >= len(buf):
+        return path_str
+    expanded = Path(str(buf.value))
+    for part in reversed(tail):
+        expanded = expanded / part
+    return str(expanded)
+
+
 def _ensure_dir_pinned(dir_path: Path, *, expected_root: Path | None = None, owner_only_dacl: bool = False) -> None:
     _assert_no_reparse_ancestors(dir_path)
-    resolved = Path(os.path.abspath(str(dir_path)))
+    resolved = Path(_win32_long_path(os.path.abspath(str(dir_path))))
+    if expected_root is not None:
+        root_abs = Path(_win32_long_path(os.path.abspath(str(expected_root))))
+        res_parts = resolved.parts
+        root_parts = root_abs.parts
+        if (
+            os.path.lexists(str(root_abs))
+            and len(res_parts) >= len(root_parts)
+            and tuple(os.path.normcase(p) for p in res_parts[:len(root_parts)])
+            == tuple(os.path.normcase(p) for p in root_parts)
+        ):
+            # Hold root_abs pinned (share=0x3, no delete/rename) while verifying its
+            # kernel-resolved final path matches lexical root_abs (catches any ancestor
+            # junction/symlink even when intermediate ancestors are traverse-only).
+            with _pinned_open_dir(root_abs, expected_root=root_abs) as root_h:
+                if os.name == "nt" and root_h is not None:
+                    actual_root = os.path.normcase(os.path.normpath(_strip_win32_ns(_win32_final_path(root_h))))
+                    expected_lexical = os.path.normcase(os.path.normpath(str(root_abs)))
+                    if actual_root != expected_lexical:
+                        raise PermissionError("reparse_point_forbidden")
+                cur = root_abs
+                for part in res_parts[len(root_parts):]:
+                    cur = cur / part
+                    _assert_no_reparse_ancestors(cur)
+                    created = False
+                    if not os.path.lexists(str(cur)):
+                        cur.mkdir(exist_ok=True)
+                        created = True
+                    with _pinned_open_dir(cur, expected_root=root_abs):
+                        pass
+                    if owner_only_dacl and created:
+                        _set_owner_only_dacl(cur, is_dir=True)
+                with _pinned_open_dir(resolved, expected_root=root_abs):
+                    pass
+            return
     cur = Path(resolved.anchor)
     for part in resolved.parts[len(cur.parts):]:
         cur = cur / part

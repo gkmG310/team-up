@@ -642,6 +642,38 @@ class CCSwitchEngineTests(unittest.TestCase):
             q_path.write_bytes(b"x" * (cc_switch_engine._MAX_QUEUE_BYTES + 16))
             self.assertEqual(store.list_items(), [])
 
+    def test_ensure_dir_pinned_starts_handle_pinning_at_expected_root(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            traverse_parent = Path(tmp) / "protected-root"
+            expected_root = traverse_parent / "zcode-profile" / "attempt-1"
+            expected_root.mkdir(parents=True, exist_ok=True)
+            child = expected_root / "nested"
+            opened: list[Path] = []
+            orig_open = cc_switch_engine._pinned_open_dir
+
+            @contextmanager
+            def guard_open(dir_path: Path, expected_root=None):
+                opened.append(Path(dir_path))
+                if Path(dir_path).resolve() == traverse_parent.resolve():
+                    raise PermissionError(str(dir_path))
+                with orig_open(dir_path, expected_root=expected_root) as h:
+                    yield h
+
+            with patch.object(cc_switch_engine, "_pinned_open_dir", side_effect=guard_open):
+                cc_switch_engine._ensure_dir_pinned(child, expected_root=expected_root, owner_only_dacl=False)
+            resolved_opened = {p.resolve() for p in opened}
+            self.assertTrue(child.is_dir())
+            self.assertNotIn(traverse_parent.resolve(), resolved_opened)
+            self.assertIn(expected_root.resolve(), resolved_opened)
+            self.assertIn(child.resolve(), resolved_opened)
+            if os.name == "nt":
+                with patch.object(cc_switch_engine, "_win32_final_path", return_value=r"\\?\C:\EvilRedirect\attempt-1"):
+                    with self.assertRaisesRegex(PermissionError, "reparse_point_forbidden"):
+                        cc_switch_engine._ensure_dir_pinned(expected_root / "sub", expected_root=expected_root)
+
 
 if __name__ == "__main__":
     unittest.main()
