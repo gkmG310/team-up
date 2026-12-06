@@ -168,6 +168,16 @@ def parser():
     selection.add_argument("--card", help="仅导出已签终验且通过的指定批次工单")
     export.add_argument("--out", required=True, help="本机 Git bundle 输出路径")
     cmd.add_parser("quota").add_subparsers(dest="action", required=True).add_parser("refresh")
+    pol = cmd.add_parser("policy", help="申请切换审批策略（须经桌面人工确认窗批准）").add_subparsers(dest="action", required=True)
+    pol_set = pol.add_parser("set", help="提交审批策略切换申请至桌面确认窗")
+    pol_set.add_argument("--policy", required=True, type=lambda s: s.strip().lower(), choices=["auto", "strict", "default", "turbo"])
+    pol_set.add_argument("--reason", default="CLI 申请切换审批策略")
+    pol_set.add_argument("--idempotency-key")
+    ctrl = cmd.add_parser("controller", help="申请切换唯一主控端（须经桌面人工确认窗批准）").add_subparsers(dest="action", required=True)
+    ctrl_set = ctrl.add_parser("set", help="提交唯一主控切换申请至桌面确认窗")
+    ctrl_set.add_argument("--role", required=True, type=lambda s: s.strip().lower(), choices=["codex", "antigravity"])
+    ctrl_set.add_argument("--project", default="proj-default")
+    ctrl_set.add_argument("--idempotency-key")
     return root
 
 
@@ -349,13 +359,15 @@ class Workbench:
             raise CliError("cli_session_stale")
         return identity
 
-    def call(self, path, *, data=None, query=None, timeout=None):
+    def call(self, path, *, data=None, query=None, timeout=None, idempotency_key=None):
         method = "GET" if data is None else "POST"
         uri = path + ("?" + urlencode(query) if query else "")
         deadline = None if timeout is None else time.monotonic() + timeout
         # A protected export can spend up to 120 seconds verifying sealed worktrees.
         if timeout is None:
             timeout = 135 if path == "/api/cli/export" and method == "GET" else 35
+        if idempotency_key is not None and (not isinstance(idempotency_key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{4,128}", idempotency_key)):
+            raise CliError("invalid_idempotency_key")
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         sent = False
         try:
@@ -363,8 +375,10 @@ class Workbench:
             identity = self._prove_connection(conn, deadline)
             self._limit_socket(identity, deadline)
             sent = True
-            conn.request(method, uri, body, headers={"X-TeamUp-CLI-Token": self.token,
-                                                    "Content-Type": "application/json"})
+            headers = {"X-TeamUp-CLI-Token": self.token, "Content-Type": "application/json"}
+            if idempotency_key:
+                headers["Idempotency-Key"] = str(idempotency_key)
+            conn.request(method, uri, body, headers=headers)
             self._limit_socket(identity, deadline)
             with conn.getresponse() as res:
                 self._limit_socket(identity, deadline)
@@ -571,6 +585,46 @@ def run(args, wb):
             "pendingDraftsCount": len(pending.get("drafts") or []),
             **quota_summary(wb.call("/api/quota-pools")),
         }
+    if args.command == "policy":
+        target = "auto" if args.policy == "default" else args.policy
+        reason = str(args.reason or "").strip()[:240]
+        key = args.idempotency_key
+        if key is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,112}", key):
+            raise CliError("invalid_idempotency_key")
+        status_resp = wb.call("/api/ops/status")
+        card = status_resp.get("statusCard") if isinstance(status_resp.get("statusCard"), dict) else {}
+        current = card.get("approvalPolicy")
+        if key is None and current == target:
+            return {"ok": True, "alreadyCurrent": True, "approvalPolicy": target, "targetPolicy": target, "state": "current"}
+        raw_key = key or uuid.uuid4().hex
+        idem = f"cli-policy-{raw_key}"
+        res = wb.call(
+            "/api/policy/request",
+            data={"target_policy": target, "requested_by": "cli", "reason": reason},
+            idempotency_key=idem,
+        )
+        return {**res, "currentPolicy": current, "targetPolicy": target, "requiresHighIl": True, "idempotencyKey": raw_key}
+    if args.command == "controller":
+        target = args.role
+        project_id = str(args.project).strip()
+        if not re.fullmatch(r"proj-[a-zA-Z0-9_-]{1,64}", project_id):
+            raise CliError("bad_project_id")
+        key = args.idempotency_key
+        if key is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,112}", key):
+            raise CliError("invalid_idempotency_key")
+        status_resp = wb.call("/api/ops/status")
+        card = status_resp.get("statusCard") if isinstance(status_resp.get("statusCard"), dict) else {}
+        current = card.get("controlRole")
+        if key is None and current == target:
+            return {"ok": True, "alreadyCurrent": True, "controlRole": target, "targetRole": target, "state": "current"}
+        raw_key = key or uuid.uuid4().hex
+        idem = f"cli-ctrl-{raw_key}"
+        res = wb.call(
+            "/api/lead/controller/request",
+            data={"target_role": target, "project_id": project_id},
+            idempotency_key=idem,
+        )
+        return {**res, "currentRole": current, "targetRole": target, "requiresHighIl": True, "idempotencyKey": raw_key}
     if args.command == "profile":
         payload = {} if args.source is None else {"source": args.source}
         if args.apply:

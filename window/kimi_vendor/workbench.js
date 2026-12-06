@@ -101,19 +101,37 @@
   })();
   let approvalTier = normalizePolicyKey(storedTier) || "";
   let confirmedPolicy = "";
+  let policyRequestSeq = 0;
   let pendingPolicy = (() => {
     try {
       const saved = window.sessionStorage.getItem("teamup_v4_pending_policy");
       const parsed = saved ? JSON.parse(saved) : null;
       const norm = normalizePolicyKey(parsed?.policy);
-      return norm ? { policy: norm, label: String(parsed?.label || tierLabels[norm] || norm) } : null;
+      const expiresAt = Number(parsed?.expiresAt);
+      if (Number.isFinite(expiresAt) && Date.now() >= expiresAt) {
+        window.sessionStorage.removeItem("teamup_v4_pending_policy");
+        return null;
+      }
+      return norm
+        ? {
+            policy: norm,
+            label: String(parsed?.label || tierLabels[norm] || norm),
+            expiresAt: Number.isFinite(expiresAt) ? expiresAt : Date.now() + 600000,
+          }
+        : null;
     } catch { return null; }
   })();
 
   function setPendingPolicy(next) {
-    pendingPolicy = next;
+    pendingPolicy = next
+      ? {
+          policy: next.policy,
+          label: next.label,
+          expiresAt: Number.isFinite(Number(next.expiresAt)) ? Number(next.expiresAt) : Date.now() + 600000,
+        }
+      : null;
     try {
-      if (next) window.sessionStorage.setItem("teamup_v4_pending_policy", JSON.stringify(next));
+      if (pendingPolicy) window.sessionStorage.setItem("teamup_v4_pending_policy", JSON.stringify(pendingPolicy));
       else window.sessionStorage.removeItem("teamup_v4_pending_policy");
     } catch {}
   }
@@ -382,6 +400,9 @@
       return saved === "antigravity" ? "antigravity" : "codex";
     } catch { return "codex"; }
   })();
+  let confirmedControlRole = "";
+  let pendingControlRole = null;
+  let leadRequestSeq = 0;
 
   let eventSource = null;
   let eventPollTimer = null;
@@ -3858,7 +3879,6 @@
     setComposerModelPopoverOpen(false);
     setActiveView("quota");
   });
-  leadSelect?.addEventListener("change", () => updateComposerModelUi());
   document.addEventListener("click", (e) => {
     if (!composerModelPopover || composerModelPopover.hidden || !composerModelWrap) return;
     const path = typeof e.composedPath === "function" ? e.composedPath() : [];
@@ -3908,16 +3928,62 @@
 
   if (leadSelect) {
     leadSelect.value = currentLeadRole;
-    leadSelect.addEventListener("change", () => {
-      currentLeadRole = leadSelect.value === "codex" ? "codex" : "antigravity";
-      try { window.localStorage.setItem("teamup_v4_lead_role", currentLeadRole); } catch {}
-      const task = findActiveTask();
-      if (task?.blueprint) {
-        void reviseBlueprint(task, { leadRole: currentLeadRole });
-      } else if (activeView === "task") {
-        renderActiveWorkspace();
+    leadSelect.addEventListener("change", async () => {
+      const nextLead = leadSelect.value === "codex" ? "codex" : "antigravity";
+      const baseLead = confirmedControlRole || currentLeadRole || "antigravity";
+      if (nextLead === baseLead) {
+        leadSelect.value = baseLead;
+        updateComposerModelUi();
+        return;
       }
-      showToast(`草案总负责已选 ${humanRoleName(currentLeadRole)}。主控切换须在人工确认窗完成。`, "ok");
+      leadSelect.value = baseLead;
+      currentLeadRole = baseLead;
+      updateComposerModelUi();
+      const seq = ++leadRequestSeq;
+      const res = await postAdminRequest("/api/lead/controller/request", {
+        target_role: nextLead,
+        project_id: activeProjectId || "proj-default",
+      });
+      if (seq !== leadRequestSeq) return;
+      if (res.unavailable) {
+        currentLeadRole = nextLead;
+        leadSelect.value = nextLead;
+        try { window.localStorage.setItem("teamup_v4_lead_role", currentLeadRole); } catch {}
+        updateComposerModelUi();
+        const task = findActiveTask();
+        if (task?.blueprint) {
+          void reviseBlueprint(task, { leadRole: currentLeadRole });
+        } else if (activeView === "task") {
+          renderActiveWorkspace();
+        }
+        status.textContent = `离线预览模式：已调整总负责为「${humanRoleName(currentLeadRole)}」（仅本地生效）`;
+        showToast(`离线预览模式：当前总负责：${humanRoleName(currentLeadRole)}`, "ok");
+        return;
+      }
+      if (res.networkError || res.status >= 500) {
+        status.textContent = "主控切换申请结果待核对，可查看确认窗，或重试同一请求";
+        showToast("主控切换申请结果待核对，请查看确认窗", "warn");
+        return;
+      }
+      if (res.ok && res.data?.requestId) {
+        if (res.data.state === "pending") {
+          pendingControlRole = { role: nextLead, expiresAt: Date.now() + 600000 };
+          status.textContent = `已提交主控切换申请：${humanRoleName(nextLead)}（单号 ${res.data.requestId}，待桌面确认窗批准生效）`;
+          showToast(`已提交主控切换申请：${humanRoleName(nextLead)}，请在桌面确认窗批准`, "ok");
+        } else if (["expired", "rejected", "stale"].includes(res.data.state)) {
+          pendingControlRole = null;
+          status.textContent = `原主控切换申请 ${res.data.requestId} 已失效或被拒绝，请重新提交`;
+          showToast("原主控切换申请已失效，请重新提交", "warn");
+        } else {
+          pendingControlRole = null;
+          status.textContent = `原主控切换申请 ${res.data.requestId} 已处理，当前主控以工作台状态为准`;
+        }
+        return;
+      }
+      const reasonCode = res.data?.code || "请求未受理";
+      const activeLead = confirmedControlRole || baseLead;
+      status.textContent = `主控切换申请未受理（${reasonCode}），已保留当前主控 ${humanRoleName(activeLead)}`;
+      showToast(`主控切换未受理（${reasonCode}）`, "warn");
     });
   }
 
@@ -4031,6 +4097,9 @@
   });
 
   function syncPolicyUI() {
+    if (pendingPolicy?.expiresAt && Date.now() >= pendingPolicy.expiresAt) {
+      setPendingPolicy(null);
+    }
     if (approvalTierSelect && approvalTier) {
       approvalTierSelect.value = approvalTier;
     }
@@ -4049,17 +4118,22 @@
     approvalTierSelect.addEventListener("change", async () => {
       const nextTier = normalizePolicyKey(approvalTierSelect.value);
       if (!nextTier) return;
-      const previousTier = approvalTier || confirmedPolicy || "auto";
-      approvalTier = nextTier;
-
+      const baseTier = confirmedPolicy || approvalTier || "auto";
+      approvalTierSelect.value = baseTier;
+      if (confirmedPolicy && nextTier === confirmedPolicy) {
+        syncPolicyUI();
+        return;
+      }
+      const seq = ++policyRequestSeq;
       const res = await postAdminRequest("/api/policy/request", {
         target_policy: nextTier,
         requested_by: "workbench",
         reason: "用户从工作台切换确认方式",
       });
+      if (seq !== policyRequestSeq) return;
+      const activeTier = confirmedPolicy || baseTier;
       if (res.networkError || res.status >= 500) {
-        approvalTier = previousTier;
-        try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
+        approvalTier = activeTier;
         status.textContent = "改档结果待核对，可查看确认窗，或重试同一请求";
         syncPolicyUI();
         return;
@@ -4071,28 +4145,30 @@
         const statusVal = payload.status;
         const label = payload.target_label || tierLabels[nextTier] || nextTier;
         if (["expired", "rejected", "stale"].includes(payload.state)) {
-          approvalTier = previousTier;
+          approvalTier = activeTier;
           setPendingPolicy(null);
-          try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
           status.textContent = "原改档请求已失效，请重新提交";
           syncPolicyUI();
           return;
         }
         if (["approved", "committed", "used"].includes(payload.state)) {
-          approvalTier = confirmedPolicy || previousTier;
+          approvalTier = activeTier;
           setPendingPolicy(null);
           status.textContent = "原改档请求已处理，当前挡位以工作台状态为准";
           syncPolicyUI();
           return;
         }
         if (!applied || statusVal === "pending_approval") {
-          setPendingPolicy({ policy: payload.target_policy || nextTier, label });
+          approvalTier = activeTier;
+          setPendingPolicy({ policy: payload.target_policy || nextTier, label, expiresAt: Date.now() + 600000 });
           status.textContent = `已提交改档请求：${label}（待系统确认窗批准生效）`;
           syncPolicyUI();
           return;
         }
         setPendingPolicy(null);
         confirmedPolicy = nextTier;
+        approvalTier = nextTier;
+        try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
         status.textContent = "已调整为：" + label;
         syncPolicyUI();
         return;
@@ -4100,14 +4176,14 @@
 
       if (res.unavailable) {
         setPendingPolicy(null);
+        approvalTier = nextTier;
+        try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
         status.textContent = `离线预览模式：已调整为「${tierLabels[nextTier]}」（仅本地生效）`;
         syncPolicyUI();
         return;
       }
 
-      approvalTier = previousTier;
-      approvalTierSelect.value = previousTier;
-      try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
+      approvalTier = activeTier;
       status.textContent = "切换确认方式请求未受理，已保留当前档位。";
       syncPolicyUI();
     });
@@ -5635,8 +5711,13 @@
     const draft = task?.draft || { title: "", scope: "", plan: {} };
     const work = activeDisplayRoles([draft.plan]).filter(([role]) => draft.plan?.[role])
       .map(([role, name]) => name + " · " + draft.plan[role]).join("\n");
-    const policyText = pendingPolicy
-      ? `${tierLabels[confirmedPolicy || "auto"]}（待系统确认切换为：${pendingPolicy.label}）`
+    const activePending = pendingPolicy
+      && pendingPolicy.policy !== confirmedPolicy
+      && (!pendingPolicy.expiresAt || Date.now() < pendingPolicy.expiresAt)
+      ? pendingPolicy
+      : null;
+    const policyText = activePending
+      ? `${tierLabels[confirmedPolicy || "auto"]}（待系统确认切换为：${activePending.label}）`
       : (tierLabels[approvalTier || "auto"] || "常规自动 · 关键确认");
     preview.textContent = [
       "目标\n" + (draft.title || task?.title || "暂无"),
@@ -7075,20 +7156,48 @@
     notification.hidden = !notice;
 
     const snapPolicy = normalizePolicyKey(snapshot.approvalPolicy);
-    if (snapPolicy) {
+    if (live && snapPolicy) {
       confirmedPolicy = snapPolicy;
       if (pendingPolicy && pendingPolicy.policy === snapPolicy) {
         setPendingPolicy(null);
         approvalTier = snapPolicy;
         try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
         showToast("确认方式已生效：" + (tierLabels[snapPolicy] || snapPolicy), "ok");
-      } else if (!approvalTier) {
+      } else {
         approvalTier = snapPolicy;
+        try { window.localStorage.setItem("teamup_v4_tier", approvalTier); } catch {}
       }
     } else if (!approvalTier) {
-      approvalTier = "auto";
+      approvalTier = snapPolicy || "auto";
     }
     syncPolicyUI();
+
+    if (pendingControlRole?.expiresAt && Date.now() >= pendingControlRole.expiresAt) {
+      pendingControlRole = null;
+    }
+    const snapLeadRaw = String(snapshot?.pilot?.controlRole || snapshot?.controlRole || "").trim().toLowerCase();
+    const snapLead = snapLeadRaw === "antigravity" || snapLeadRaw === "codex" ? snapLeadRaw : "";
+    let leadUiChanged = false;
+    if (live && snapLead) {
+      const prevConfirmedControlRole = confirmedControlRole;
+      confirmedControlRole = snapLead;
+      if (pendingControlRole && pendingControlRole.role === snapLead) {
+        pendingControlRole = null;
+        showToast("唯一主控已切换为：" + humanRoleName(snapLead), "ok");
+      }
+      if (currentLeadRole !== snapLead) {
+        currentLeadRole = snapLead;
+        leadUiChanged = true;
+        try { window.localStorage.setItem("teamup_v4_lead_role", currentLeadRole); } catch {}
+      }
+      if (leadSelect && leadSelect.value !== snapLead) {
+        leadSelect.value = snapLead;
+        leadUiChanged = true;
+      }
+      if (opsLeadTargetSelect && prevConfirmedControlRole !== snapLead) {
+        opsLeadTargetSelect.value = snapLead === "codex" ? "antigravity" : "codex";
+      }
+    }
 
     const counts = live ? snapshot.taskQueue : null;
     queueCounts = live ? {
@@ -7150,6 +7259,8 @@
     }
     if (addedSessionRow) {
       applyFilter();
+    }
+    if (addedSessionRow || leadUiChanged) {
       updateComposerModelUi();
     }
     if (active.some((item) => item?.id === "zcode")) {
@@ -7897,9 +8008,13 @@
       return;
     }
     if (res.ok && res.data?.requestId) {
-      opsAdminFeedback.textContent = res.data.state === "pending"
-        ? `已入队切换主控至 ${targetRole}（单号 ${res.data.requestId}），请前往桌面确认窗批准。`
-        : `原申请 ${res.data.requestId} 已处理，请查看确认窗历史。`;
+      if (res.data.state === "pending") {
+        pendingControlRole = { role: targetRole, expiresAt: Date.now() + 600000 };
+        opsAdminFeedback.textContent = `已入队切换主控至 ${targetRole}（单号 ${res.data.requestId}），请前往桌面确认窗批准。`;
+      } else {
+        pendingControlRole = null;
+        opsAdminFeedback.textContent = `原申请 ${res.data.requestId} 已处理，请查看确认窗历史。`;
+      }
       return;
     }
     opsAdminFeedback.textContent = `未受理：${res.data?.code || "请核对当前主控绑定与在途任务"}`;

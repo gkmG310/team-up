@@ -2185,7 +2185,8 @@ def make_handler(
         def _draft_json(self, status, body):
             if self._cli_request and self.command == "POST" and status < 300 and body.get("ok") is True:
                 path = self.path.partition("?")[0]
-                if (path in (PROJECTS_PATH, MODELS_DEFAULT_PATH, HOST_MODES_PATH, QUOTA_POOLS_REFRESH_PATH)
+                if (path in (PROJECTS_PATH, MODELS_DEFAULT_PATH, HOST_MODES_PATH, QUOTA_POOLS_REFRESH_PATH,
+                             POLICY_REQUEST_PATH, LEAD_CONTROLLER_REQUEST_PATH)
                         or TASK_MANAGE_RE.fullmatch(path) or TASK_MESSAGES_RE.fullmatch(path)):
                     self._publish_cli_sync()
             self._send(status, json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -2245,7 +2246,7 @@ def make_handler(
             )
             write = self.command == "POST" and (
                 path in (PROJECTS_PATH, MODELS_DEFAULT_PATH, HOST_MODES_PATH, QUOTA_POOLS_REFRESH_PATH,
-                         CLI_DISPATCH_PATH, CLI_PROFILE_IMPORT_PATH)
+                         CLI_DISPATCH_PATH, CLI_PROFILE_IMPORT_PATH, POLICY_REQUEST_PATH, LEAD_CONTROLLER_REQUEST_PATH)
                 or TASK_MESSAGES_RE.fullmatch(path) or TASK_MANAGE_RE.fullmatch(path)
             )
             self._cli_request = bool(
@@ -5691,6 +5692,30 @@ def make_handler(
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ValueError):
                 return
 
+        def _read_idempotency_key(self, data: dict[str, Any] | None = None, *, prefix: str) -> str | None:
+            hdrs = self.headers.get_all("Idempotency-Key") or []
+            if len(hdrs) > 1:
+                self._draft_error(400, "invalid_idempotency_key")
+                return None
+            if hdrs:
+                cleaned = hdrs[0].strip()
+                if not re.fullmatch(r"[A-Za-z0-9._:-]{4,128}", cleaned):
+                    self._draft_error(400, "invalid_idempotency_key")
+                    return None
+                return cleaned
+            body_key = data.get("idempotency_key") if isinstance(data, dict) else None
+            if body_key is not None:
+                if not isinstance(body_key, str):
+                    self._draft_error(400, "invalid_idempotency_key")
+                    return None
+                cleaned = body_key.strip()
+                if cleaned:
+                    if not re.fullmatch(r"[A-Za-z0-9._:-]{4,128}", cleaned):
+                        self._draft_error(400, "invalid_idempotency_key")
+                        return None
+                    return cleaned
+            return f"{prefix}-{uuid.uuid4().hex}"
+
         def _policy_request_post(self) -> None:
             data = self._read_json_post()
             if data is None:
@@ -5700,7 +5725,7 @@ def make_handler(
                 self._draft_error(400, "bad_policy_request")
                 return
             target = data.get("target_policy", data.get("policy"))
-            requested_by = data.get("requested_by", "workbench")
+            requested_by = "cli" if self._cli_request else "workbench"
             reason = data.get("reason", "")
             try:
                 pending = policy_bridge.queue_policy_change(
@@ -5711,7 +5736,9 @@ def make_handler(
             except ValueError as exc:
                 self._draft_error(400, str(exc) or "invalid_policy")
                 return
-            idem = (self.headers.get("Idempotency-Key") or "").strip() or f"policy-{uuid.uuid4().hex}"
+            idem = self._read_idempotency_key(prefix="policy")
+            if idem is None:
+                return
             if shared:
                 if draft_call is None:
                     self._draft_error(503, "approval_unavailable")
@@ -5725,19 +5752,34 @@ def make_handler(
                         idempotency_key=idem,
                     )
                     if isinstance(coord_res, dict) and coord_res.get("ok") is True:
+                        req_state = str(coord_res.get("state") or "pending")
+                        applied = req_state == "approved"
+                        status_val = "pending_approval" if req_state == "pending" else req_state
                         self._draft_json(202, {
                             "ok": True,
                             **pending,
+                            "applied": applied,
+                            "status": status_val,
+                            "targetPolicy": pending["target_policy"],
+                            "requiresHighIl": True,
                             "requestId": coord_res["requestId"],
-                            "state": coord_res.get("state", "pending"),
+                            "state": req_state,
                             "replayed": bool(coord_res.get("replayed")),
                             "source": "coordinator_durable_queue",
                             "hint": policy_bridge.MANUAL_SWITCH_HINT,
                         })
                         return
-                    if isinstance(coord_res, dict) and coord_res.get("code") == "idempotency_conflict":
-                        self._draft_error(409, "idempotency_conflict")
-                        return
+                    if isinstance(coord_res, dict):
+                        code = str(coord_res.get("code") or "")
+                        if code == "idempotency_conflict":
+                            self._draft_error(409, "idempotency_conflict")
+                            return
+                        if code in ("approval_bad_request", "approval_policy_invalid", "invalid_policy"):
+                            self._draft_error(400, code)
+                            return
+                        if "denied" in code:
+                            self._draft_error(403, code)
+                            return
                 except (OSError, ValueError, RuntimeError, TypeError):
                     pass
                 self._draft_error(503, "approval_unavailable")
@@ -5806,7 +5848,7 @@ def make_handler(
                 return
             if not isinstance(result, dict) or result.get("ok") is not True:
                 code = str((result or {}).get("code") or "admin_enqueue_rejected")
-                status = 409 if code in ("idempotency_conflict", "rebind_in_progress", "rebind_write_locked", "rebind_active_attempt") else 400 if code in ("bad_role", "rebind_bad_request", "approval_bad_request", "bad_task_draft") else 403 if "denied" in code else 503
+                status = 409 if code in ("idempotency_conflict", "rebind_in_progress", "rebind_write_locked", "rebind_active_attempt", "target_binding_required", "target_binding_expired", "target_binding_unverified") else 400 if code in ("bad_role", "rebind_bad_request", "approval_bad_request", "bad_task_draft") else 403 if "denied" in code else 503
                 self._draft_error(status, code)
                 return
             self._draft_json(202, {
@@ -5825,12 +5867,18 @@ def make_handler(
             if not set(data) <= allowed or not isinstance(data.get("target_role"), str):
                 self._draft_error(400, "bad_role")
                 return
-            idem = (self.headers.get("Idempotency-Key") or data.get("idempotency_key") or "").strip() or f"ctrl-{uuid.uuid4().hex}"
+            project_raw = data.get("project_id")
+            if project_raw is not None and not isinstance(project_raw, str):
+                self._draft_error(400, "approval_bad_request")
+                return
+            idem = self._read_idempotency_key(data, prefix="ctrl")
+            if idem is None:
+                return
             self._enqueue_admin_post(
                 "enqueue_controller_switch",
                 payload={
                     "target_role": data["target_role"].strip().lower(),
-                    "project_id": data.get("project_id") or project_store.DEFAULT_PROJECT_ID,
+                    "project_id": (project_raw or "").strip() or project_store.DEFAULT_PROJECT_ID,
                     "idempotency_key": idem,
                 },
             )
@@ -6328,7 +6376,11 @@ def make_handler(
                 source = policy_bridge.approval_readiness(reg, shared_config_dir)
                 card["approvalReady"] = source != "unverified"
                 card["approvalReadinessSource"] = source
-                snap, online, _ = self._snapshot()
+                if not demo and state is not None and hasattr(state, "refresh_now"):
+                    snap, offline, _ = state.refresh_now()
+                    online = not offline
+                else:
+                    snap, online, _ = self._snapshot()
                 if online and isinstance(snap, dict):
                     card.update(approvalPolicy=snap.get("approvalPolicy"),
                                 controlRole=(snap.get("pilot") or {}).get("controlRole"))

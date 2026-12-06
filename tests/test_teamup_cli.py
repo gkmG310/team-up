@@ -31,9 +31,14 @@ class TeamUpCliTests(unittest.TestCase):
         self.pool_context = {}
         self.quota_snapshot = {"pools": {}, "bindings": {}}
         self.export_reply = {"ok": False, "code": "project_export_not_ready"}
+        self.admin_reply = {}
 
         def call(operation, **args):
             self.requests.append((operation, args))
+            if operation in ("enqueue_policy_request", "enqueue_controller_switch"):
+                if operation in self.admin_reply:
+                    return self.admin_reply[operation]
+                return {"ok": True, "requestId": f"req-{len(self.requests)}", "state": "pending", "replayed": False}
             if operation == "blueprint_context":
                 output = {"ok": True, "baseCommit": "1" * 40, "projectWorkspace": args.get("projectWorkspace")}
                 if args.get("includePool"):
@@ -836,6 +841,151 @@ class TeamUpCliTests(unittest.TestCase):
             self.assertFalse(invoke("diff", "--task", "wrong", "--role", "dsh", "--text", expected=1)["ok"])
             self.assertTrue(invoke("quota", "refresh")["ok"])
             self.assertFalse(invoke(self.token, expected=1)["ok"])
+
+    def test_cli_policy_set_and_controller_set_queue_high_il_and_reject_bad_tokens(self):
+        # 1. Forged CLI token and mixed Origin/Sec-Fetch-Site rejected on both admin endpoints
+        for path, body in (
+            ("/api/policy/request", {"target_policy": "turbo"}),
+            ("/api/lead/controller/request", {"target_role": "antigravity"}),
+        ):
+            self.assertEqual(
+                self.request("POST", path, body,
+                             headers={"X-TeamUp-CLI-Token": "b" * 64, "Content-Type": "application/json"})[0],
+                403,
+            )
+            for extra in ({"Origin": self.origin}, {"Sec-Fetch-Site": "same-origin"}):
+                self.assertEqual(
+                    self.request("POST", path, body, headers={**self.headers, **extra})[0],
+                    403,
+                )
+
+        # 2. Real HTTP integration with valid CLI token against self.server
+        st, body = self.request(
+            "POST", "/api/policy/request",
+            {"target_policy": "turbo", "requested_by": "workbench", "reason": "from cli"},
+            headers={**self.headers, "Idempotency-Key": "cli-policy-real-1"},
+        )
+        self.assertEqual(st, 202, body)
+        self.assertEqual(body["targetPolicy"], "turbo")
+        self.assertTrue(body["requiresHighIl"])
+        op, kwargs = self.requests[-1]
+        self.assertEqual(op, "enqueue_policy_request")
+        self.assertEqual(kwargs["requested_by"], "cli")
+        self.assertEqual(kwargs["idempotency_key"], "cli-policy-real-1")
+
+        # Invalid Idempotency-Key header & non-string body idempotency_key -> 400 (never 500/503)
+        self.assertEqual(
+            self.request("POST", "/api/policy/request", {"target_policy": "turbo"},
+                         headers={**self.headers, "Idempotency-Key": "bad key!"})[0],
+            400,
+        )
+        self.assertEqual(
+            self.request("POST", "/api/lead/controller/request",
+                         {"target_role": "antigravity", "idempotency_key": 123})[0],
+            400,
+        )
+
+        # Coordinator error mapping: approval_bad_request -> 400, target_binding_required -> 409, replay approved -> applied=True
+        self.admin_reply["enqueue_policy_request"] = {"ok": False, "code": "approval_bad_request"}
+        self.assertEqual(self.request("POST", "/api/policy/request", {"target_policy": "turbo"})[0], 400)
+        self.admin_reply["enqueue_policy_request"] = {"ok": True, "requestId": "pol-done", "state": "approved", "replayed": True}
+        st_rep, body_rep = self.request("POST", "/api/policy/request", {"target_policy": "turbo"})
+        self.assertEqual(st_rep, 202)
+        self.assertTrue(body_rep["applied"])
+        self.assertEqual(body_rep["status"], "approved")
+        del self.admin_reply["enqueue_policy_request"]
+
+        self.admin_reply["enqueue_controller_switch"] = {"ok": False, "code": "target_binding_required"}
+        self.assertEqual(
+            self.request("POST", "/api/lead/controller/request", {"target_role": "antigravity"})[0],
+            409,
+        )
+        del self.admin_reply["enqueue_controller_switch"]
+
+        # 3. Real CLI Workbench end-to-end (case normalization, unprefixed retry key without double-prefixing)
+        with tempfile.TemporaryDirectory() as raw:
+            local = Path(raw)
+            (local / "TeamUp").mkdir()
+            (local / "TeamUp/cli-session.json").write_text(json.dumps({
+                "schema": "teamup.cli_session.v1", "port": self.server.server_port, "token": self.token,
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"LOCALAPPDATA": raw}):
+                live_wb = teamup_cli.Workbench()
+            res_pol_auto = teamup_cli.run(teamup_cli.parser().parse_args(["policy", "set", "--policy", "TURBO"]), live_wb)
+            self.assertFalse(res_pol_auto["idempotencyKey"].startswith("cli-policy-"))
+            first_pol_idem = self.requests[-1][1]["idempotency_key"]
+            teamup_cli.run(
+                teamup_cli.parser().parse_args(["policy", "set", "--policy", "turbo", "--idempotency-key", res_pol_auto["idempotencyKey"]]),
+                live_wb,
+            )
+            self.assertEqual(self.requests[-1][1]["idempotency_key"], first_pol_idem)
+
+            res_ctrl_auto = teamup_cli.run(
+                teamup_cli.parser().parse_args(["controller", "set", "--role", "ANTIGRAVITY", "--project", "proj-demo"]),
+                live_wb,
+            )
+            self.assertEqual(res_ctrl_auto["targetRole"], "antigravity")
+            self.assertFalse(res_ctrl_auto["idempotencyKey"].startswith("cli-ctrl-"))
+            first_ctrl_idem = self.requests[-1][1]["idempotency_key"]
+            teamup_cli.run(
+                teamup_cli.parser().parse_args([
+                    "controller", "set", "--role", "antigravity", "--project", "proj-demo",
+                    "--idempotency-key", res_ctrl_auto["idempotencyKey"],
+                ]),
+                live_wb,
+            )
+            self.assertEqual(self.requests[-1][1]["idempotency_key"], first_ctrl_idem)
+
+            # Boundary: 112-char key passes, 113-char and CRLF rejected, --project "" rejected
+            teamup_cli.run(
+                teamup_cli.parser().parse_args(["policy", "set", "--policy", "strict", "--idempotency-key", "a" * 112]),
+                live_wb,
+            )
+            self.assertEqual(len(self.requests[-1][1]["idempotency_key"]), len("cli-policy-") + 112)
+            with self.assertRaises(teamup_cli.CliError) as too_long:
+                teamup_cli.run(
+                    teamup_cli.parser().parse_args(["policy", "set", "--policy", "strict", "--idempotency-key", "a" * 113]),
+                    live_wb,
+                )
+            self.assertEqual(too_long.exception.code, "invalid_idempotency_key")
+            with self.assertRaises(teamup_cli.CliError) as crlf:
+                live_wb.call("/api/policy/request", data={"target_policy": "strict"}, idempotency_key="abc1\r\nX-Bad: 1")
+            self.assertEqual(crlf.exception.code, "invalid_idempotency_key")
+            with self.assertRaises(teamup_cli.CliError) as empty_proj:
+                teamup_cli.run(
+                    teamup_cli.parser().parse_args(["controller", "set", "--role", "antigravity", "--project", ""]),
+                    live_wb,
+                )
+            self.assertEqual(empty_proj.exception.code, "bad_project_id")
+
+        # 4. alreadyCurrent short-circuit (only when --idempotency-key omitted) and null statusCard guard
+        wb = Mock()
+        wb.call.side_effect = [
+            {"statusCard": {"approvalPolicy": "auto", "controlRole": "codex"}},
+            {"statusCard": {"approvalPolicy": "auto", "controlRole": "codex"}},
+            {"statusCard": None},
+            {"ok": True, "requestId": "pol-null", "state": "pending", "target_policy": "turbo"},
+        ]
+        res_same = teamup_cli.run(teamup_cli.parser().parse_args(["policy", "set", "--policy", "default"]), wb)
+        self.assertTrue(res_same["alreadyCurrent"])
+        res_ctrl_same = teamup_cli.run(teamup_cli.parser().parse_args(["controller", "set", "--role", "codex"]), wb)
+        self.assertTrue(res_ctrl_same["alreadyCurrent"])
+        res_null = teamup_cli.run(teamup_cli.parser().parse_args(["policy", "set", "--policy", "turbo"]), wb)
+        self.assertEqual(res_null["requestId"], "pol-null")
+
+    def test_workbench_js_syncs_server_policy_and_controller_over_stale_localstorage(self):
+        wb_js = Path(teamup_cli.__file__).resolve().parents[1] / "window" / "kimi_vendor" / "workbench.js"
+        src = wb_js.read_text(encoding="utf-8")
+        self.assertNotIn("else if (!approvalTier) {\n        approvalTier = snapPolicy;", src)
+        self.assertIn("if (live && snapPolicy)", src)
+        self.assertIn("confirmedControlRole = snapLead;", src)
+        self.assertIn('postAdminRequest("/api/lead/controller/request"', src)
+        self.assertIn('opsLeadTargetSelect.value = snapLead === "codex" ? "antigravity" : "codex"', src)
+        self.assertIn("const seq = ++policyRequestSeq;", src)
+        self.assertIn("const seq = ++leadRequestSeq;", src)
+        self.assertNotIn('leadSelect?.addEventListener("change", () => updateComposerModelUi())', src)
+        chk = subprocess.run(["node", "--check", str(wb_js)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
 
 
 @unittest.skipUnless(os.name == "nt", "Windows NTFS ACL contract")
