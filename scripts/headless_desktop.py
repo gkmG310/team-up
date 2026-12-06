@@ -872,6 +872,167 @@ def _worker_outcome(role, result):
     return "cli_failed", _worker_diagnostic(result) or "output_parse", None
 
 
+import unicodedata
+
+
+_LOCAL_PATH_SCRUB_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:[a-z]:[\\/]|\\\\)(?:[^\s\"'<>|`]+(?:\s+[^\s\"'<>|`]+(?=[\\/]|(?:\.[a-z0-9]{1,8}\b)))*)"
+)
+
+
+def _strip_unicode_controls(text: str) -> str:
+    return "".join(" " if unicodedata.category(ch).startswith("C") else ch for ch in text)
+
+
+def _truncate_idempotent_summary(text: str, max_chars: int) -> str:
+    """Truncate text to <= max_chars without slicing mid-[SECRET_REDACTED] or breaking redaction idempotency."""
+    if not text:
+        return ""
+    if len(text) <= max_chars:
+        return text if redact_secrets_only(text) == text else ""
+    limit = max(1, max_chars - 1)
+    cut = text[:limit]
+    # Avoid slicing mid-[SECRET_REDACTED] or [本机路径] placeholder
+    open_br = cut.rfind("[")
+    close_br = cut.rfind("]")
+    if open_br > close_br:
+        cut = cut[:open_br]
+    cut = cut.rstrip()
+    if not cut:
+        return ""
+    candidate = cut + "…"
+    # If truncation created a partial sensitive token that redact_secrets_only would re-expand, trim back by token.
+    while candidate and redact_secrets_only(candidate) != candidate:
+        cut = re.sub(r"\s*\S+$", "", cut).rstrip()
+        if not cut:
+            return ""
+        candidate = cut + "…"
+    return candidate if len(candidate) <= max_chars and redact_secrets_only(candidate) == candidate else ""
+
+
+def _clean_natural_summary(raw_text: str, *, max_chars: int = 220) -> str:
+    """Clean and redact a CLI's natural final assistant output into a concise 1-2 line summary."""
+    text = str(raw_text or "")
+    if not text.strip():
+        return ""
+    # 1. Strip fenced code blocks, markdown formatting, and Unicode control/format chars FIRST
+    # so markdown splitters (e.g. sk-**proj**-) or zero-width chars cannot hide secrets from redaction.
+    text = re.sub(r"```[\s\S]*?```", " ", text)
+    lines = []
+    for raw_line in text.splitlines():
+        line = _strip_unicode_controls(raw_line).strip()
+        line = re.sub(r"^(?:#{1,6}\s+|[-*•]\s+|\d+\.\s+)", "", line).strip()
+        line = line.replace("`", "").replace("**", "")
+        if line:
+            lines.append(line)
+    compact = re.sub(r"\s+", " ", " ".join(lines)).strip()
+    if not compact:
+        return ""
+    # 2. Redact secrets and scrub local Windows/UNC paths BEFORE truncation.
+    compact = redact_secrets_only(compact)
+    compact = _LOCAL_PATH_SCRUB_RE.sub("[本机路径]", compact)
+    compact = re.sub(r"\s+", " ", compact).strip()
+    # 3. Idempotent truncation guaranteed to pass coordinator _result_valid.
+    return _truncate_idempotent_summary(compact, max_chars)
+
+
+def _extract_content_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str) and item.strip():
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in (None, "text", "output_text"):
+                val = item.get("text") or item.get("content")
+                if isinstance(val, str) and val.strip():
+                    parts.append(val)
+        return "\n".join(parts)
+    return ""
+
+
+def _extract_natural_summary(role: str, stdout: bytes) -> str:
+    """Extract the final natural assistant summary from native CLI stdout without changing prompts."""
+    if not stdout:
+        return ""
+    output = stdout.decode("utf-8-sig", errors="replace")
+    candidate = ""
+    if role == "antigravity":
+        for event in reversed(_antigravity_result_events(output)):
+            for key in ("response", "result", "text", "message"):
+                val = _extract_content_text(event.get(key))
+                if val.strip():
+                    candidate = val
+                    break
+            if candidate:
+                break
+        if not candidate:
+            deltas = []
+            for ev in _parse_jsonl_events(output):
+                step = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else None
+                if step and isinstance(step.get("text_delta"), str):
+                    deltas.append(step["text_delta"])
+            candidate = "".join(deltas)
+    else:
+        events = _parse_jsonl_events(output)
+        if role == "codex":
+            for ev in reversed(events):
+                item = ev.get("item") if isinstance(ev.get("item"), dict) else None
+                if item and item.get("type") in ("agent_message", "message"):
+                    val = _extract_content_text(item.get("text") or item.get("content"))
+                    if val.strip():
+                        candidate = val
+                        break
+                if ev.get("role") == "assistant":
+                    val = _extract_content_text(ev.get("content") or ev.get("text"))
+                    if val.strip():
+                        candidate = val
+                        break
+        elif role == "dsh":
+            for ev in reversed(events):
+                if ev.get("type") in ("final", "result", "assistant"):
+                    msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+                    for raw_val in (ev.get("result"), ev.get("response"), ev.get("text"),
+                                    ev.get("content"), msg.get("content")):
+                        val = _extract_content_text(raw_val)
+                        if val.strip():
+                            candidate = val
+                            break
+                    if candidate:
+                        break
+        elif role == "opencode":
+            text_chunks = []
+            for ev in events:
+                part = ev.get("part") if isinstance(ev.get("part"), dict) else None
+                if ev.get("type") == "text" and part and isinstance(part.get("text"), str):
+                    text_chunks.append(part["text"])
+                elif ev.get("role") == "assistant":
+                    val = _extract_content_text(ev.get("content") or ev.get("text"))
+                    if val.strip():
+                        text_chunks = [val]
+            if text_chunks:
+                candidate = "\n".join(text_chunks[-3:])
+        elif role == "zcode":
+            for ev in reversed(events):
+                if ev.get("type") in ("result", "final", "assistant"):
+                    for raw_val in (ev.get("response"), ev.get("result"), ev.get("text"), ev.get("content")):
+                        val = _extract_content_text(raw_val)
+                        if val.strip():
+                            candidate = val
+                            break
+                    if candidate:
+                        break
+        else:  # kimicode and fallback JSONL
+            for ev in reversed(events):
+                if ev.get("role") == "assistant" and not ev.get("tool_calls"):
+                    val = _extract_content_text(ev.get("content") or ev.get("text"))
+                    if val.strip():
+                        candidate = val
+                        break
+    return _clean_natural_summary(candidate, max_chars=220)
+
+
 def _actual_model(role, stdout, native_id):
     """Read only protocol metadata. Assistant text, CLI arguments and defaults are not receipts."""
     output = stdout.decode("utf-8-sig", errors="replace")
@@ -1666,6 +1827,9 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         actual = _actual_model(role, stdout, native_id)
         if actual:
             receipt["actualModel"] = actual
+        natural_summary = _extract_natural_summary(role, stdout)
+        if natural_summary and len(natural_summary) <= 240 and redact_secrets_only(natural_summary) == natural_summary:
+            receipt["finalSummary"] = natural_summary
         _emit_desktop_event(on_event, task_id=task_id, role=role, kind="worker_handback",
                             text=f"{role} headless CLI job finished",
                             meta={"exitCode": code, **verify_extra})

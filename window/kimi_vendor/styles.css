@@ -1451,7 +1451,14 @@ main { padding: 16px 0 32px; }
   background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
   padding: 11px 13px; display: grid; gap: 8px; box-shadow: var(--shadow-card);
 }
+.conc-title { font-size: 13px; font-weight: 600; color: var(--ink); line-height: 1.45; overflow-wrap: anywhere; }
 .conc-line { font-size: 13px; color: var(--ink); line-height: 1.5; overflow-wrap: anywhere; }
+.chat-live-strip {
+  margin-top: 4px; padding: 5px 9px; border-radius: 8px;
+  background: var(--surface-subtle); border: 1px solid var(--line);
+  font-size: 11.5px; line-height: 1.45; color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
 .conc-meta-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--ink-secondary); }
 .conc-pill {
   display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;

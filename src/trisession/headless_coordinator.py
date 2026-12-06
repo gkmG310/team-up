@@ -10,7 +10,9 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import stat
 import time
+import unicodedata
 
 from .approval import require_medium_dsh
 from .core import DomainError, EXIT_BLOCKED, canonical, digest, utcnow
@@ -300,7 +302,7 @@ def _result_valid(result):
     }
     telemetry_fields = {"reworkTurns", "sessionReusedCount", "sessionResetCount", "contextRatioMilli", "runtimeMs"}
     observed = {"toolPermissionDeniedObserved", "sandboxFailureObserved"}
-    optional = {"reasonCode", "win32Error", "actualModel", "cliIdentity"} | observed
+    optional = {"reasonCode", "win32Error", "actualModel", "cliIdentity", "finalSummary"} | observed
     optional |= verify_fields | telemetry_fields
     if not required <= result.keys() <= required | optional:
         return False
@@ -319,6 +321,14 @@ def _result_valid(result):
         except ValueError:
             return False
         if outcome != "completed" or redact_secrets_only(result["actualModel"]) != result["actualModel"]:
+            return False
+    if "finalSummary" in result:
+        from .readable_diff import redact_secrets_only
+        fs = result["finalSummary"]
+        if (outcome != "completed" or not isinstance(fs, str) or fs != fs.strip()
+                or not 0 < len(fs) <= 240
+                or any(unicodedata.category(ch).startswith("C") for ch in fs)
+                or redact_secrets_only(fs) != fs):
             return False
     if (not isinstance(outcome, str) or outcome not in OUTCOMES
             or type(code) is not int or not 0 <= code < 2**32
@@ -993,6 +1003,64 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
     return {"ok": True, "run": None, "waitSeconds": IDLE_WAIT_SECONDS}
 
 
+def _compute_sealed_diff_stats(git_fn, repo: Path, root: Path, base: str, directory: Path,
+                               changed: list[str], untracked: list[bytes]) -> dict[str, int]:
+    """Compute bounded objective file/line diff stats from the already-sealed worktree."""
+    insertions = 0
+    deletions = 0
+    seen_tracked: set[str] = set()
+    deadline = time.monotonic() + 5.0
+    max_untracked_files = 256
+    max_total_bytes = 8 * 1024 * 1024
+    total_read = 0
+    try:
+        raw_numstat = git_fn(
+            repo, "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--numstat", "-z",
+            base, "--", ".", worktree=root, metadata=directory,
+            output_limit=256 * 1024, deadline=deadline,
+        )
+        for rec in raw_numstat.split(b"\0"):
+            if not rec:
+                continue
+            parts = rec.split(b"\t", 2)
+            if len(parts) < 3:
+                continue
+            rel = parts[2].decode("utf-8", errors="replace")
+            seen_tracked.add(rel)
+            if parts[0].isdigit() and parts[1].isdigit():
+                insertions += int(parts[0])
+                deletions += int(parts[1])
+        scanned = 0
+        for raw_rel in untracked:
+            if scanned >= max_untracked_files or total_read >= max_total_bytes or time.monotonic() >= deadline:
+                break
+            if not raw_rel:
+                continue
+            rel = raw_rel.decode("utf-8", errors="replace")
+            if rel in seen_tracked:
+                continue
+            path = root / rel
+            try:
+                st = path.lstat()
+                if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size <= 0 or st.st_size > 1_048_576:
+                    continue
+                if total_read + st.st_size > max_total_bytes:
+                    continue
+                scanned += 1
+                data = path.read_bytes()
+                total_read += len(data)
+                if b"\x00" in data:
+                    continue
+                insertions += data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+            except OSError:
+                continue
+    except Exception:
+        return {"files": len(changed), "insertions": 0, "deletions": 0}
+    return {"files": len(changed), "insertions": insertions, "deletions": deletions}
+
+
 def _finish(service, runtime, caller, attempt, lease, result):
     from .attempt_worktree import _git, _headless_untracked_files, _verify_tree_paths, _worktree_metadata
     from .verify_hooks import (
@@ -1086,8 +1154,10 @@ def _finish(service, runtime, caller, attempt, lease, result):
         if has_deadline:
             _require_lease_active(lease)
         completion_kind = "code_changes"
+        diff_stats = _compute_sealed_diff_stats(_git, repo, root, meta["base"], directory, changed, new)
         sealed = {**lease, "state": "finished", "result": result, "pathsSha256": digest(changed),
-                  "completionKind": completion_kind, "changedPaths": changed[:20]}
+                  "completionKind": completion_kind, "changedPaths": changed[:20],
+                  "changedCount": len(changed), "diffStats": diff_stats}
         evidence = canonical({
             "origin": "headless_cli_job", "taskId": task_id, "role": role,
             "base": meta["base"], "changedPaths": changed, "completionKind": completion_kind,

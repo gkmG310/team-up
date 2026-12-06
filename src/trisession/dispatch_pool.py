@@ -637,6 +637,85 @@ def _reason(value):
     return value, _REASON_ZH.get(value, "执行待核" if not _CLI_EXIT.fullmatch(value) else "CLI 异常退出")
 
 
+_LOCAL_PATH_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:[a-z]:[\\/]|\\\\)(?:[^\s\"'<>|`]+(?:\s+[^\s\"'<>|`]+(?=[\\/]|(?:\.[a-z0-9]{1,8}\b)))*)"
+)
+
+
+def _public_card_delivery(delivery_obj, sanitize_draft_text, redact_secrets_only, _publicize):
+    """Project sanitized, objective delivery facts from a sealed attempt without touching Agent flow."""
+    import unicodedata
+
+    if not isinstance(delivery_obj, dict):
+        return None
+    out = {}
+    raw_paths = delivery_obj.get("changedPaths")
+    if isinstance(raw_paths, list):
+        safe_files = []
+        for item in raw_paths[:20]:
+            if not isinstance(item, str):
+                continue
+            if any(unicodedata.category(ch).startswith("C") for ch in item):
+                continue
+            rel = item.strip().replace("\\", "/")
+            if not rel or rel.startswith("/") or ".." in rel.split("/") or re.match(r"^[A-Za-z]:", rel):
+                continue
+            cleaned_rel = _publicize(redact_secrets_only(rel), {})
+            if isinstance(cleaned_rel, str) and cleaned_rel and len(cleaned_rel) <= 180:
+                safe_files.append(cleaned_rel)
+        if safe_files:
+            out["changedFiles"] = safe_files[:8]
+            out["changedFileCount"] = len(safe_files)
+    raw_count = delivery_obj.get("changedCount")
+    if type(raw_count) is int and 0 < raw_count <= 100_000:
+        out["changedFileCount"] = raw_count
+    raw_stats = delivery_obj.get("diffStats")
+    if isinstance(raw_stats, dict):
+        f_cnt = raw_stats.get("files")
+        ins = raw_stats.get("insertions")
+        dels = raw_stats.get("deletions")
+        if (type(f_cnt) is int and 0 <= f_cnt <= 100_000
+                and type(ins) is int and 0 <= ins <= 10_000_000
+                and type(dels) is int and 0 <= dels <= 10_000_000):
+            out["diffStats"] = {"files": f_cnt, "insertions": ins, "deletions": dels}
+    res = delivery_obj.get("result")
+    if isinstance(res, dict):
+        raw_model = res.get("actualModel")
+        if (isinstance(raw_model, str) and 0 < len(raw_model.strip()) <= 120
+                and not any(unicodedata.category(ch).startswith("C") for ch in raw_model)):
+            pub_model = _publicize(redact_secrets_only(raw_model.strip()), {})
+            if isinstance(pub_model, str) and pub_model.strip():
+                out["actualModel"] = pub_model.strip()
+        vp = res.get("verifyPassedCount")
+        vr = res.get("verifyRequiredPassed")
+        if type(vp) is int and 0 <= vp <= 32:
+            out["verifyPassedCount"] = vp
+        if type(vr) is int and 0 <= vr <= 32:
+            out["verifyRequiredPassed"] = vr
+        raw_summary = res.get("finalSummary")
+        if isinstance(raw_summary, str) and raw_summary.strip():
+            # Strip controls, redact secrets, scrub paths, and _publicize BEFORE truncating to 220 chars.
+            normalized = re.sub(
+                r"\s+", " ",
+                "".join(" " if unicodedata.category(ch).startswith("C") else ch for ch in raw_summary),
+            ).strip()
+            cleaned = redact_secrets_only(normalized)
+            cleaned = _LOCAL_PATH_RE.sub("[本机路径]", cleaned)
+            cleaned = _publicize(cleaned, {})
+            if isinstance(cleaned, str) and cleaned.strip():
+                cleaned = re.sub(r"\s+", " ", cleaned).strip()
+                if len(cleaned) > 220:
+                    cut = cleaned[:219]
+                    open_br = cut.rfind("[")
+                    close_br = cut.rfind("]")
+                    if open_br > close_br:
+                        cut = cut[:open_br]
+                    cleaned = cut.rstrip() + "…" if cut.rstrip() else ""
+                if cleaned and redact_secrets_only(cleaned) == cleaned:
+                    out["deliverySummary"] = cleaned
+    return out or None
+
+
 def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=None):
     """Public per-card timeline for a current or historical protected task."""
     from .core import ROLE_TITLES, parse_timestamp
@@ -673,6 +752,7 @@ def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=Non
             ).fetchall()
             runs = []
             card_live_progress = None
+            card_delivery = None
             for role, number, rescue, reason, commit, outcome, allocated, ended, phase, delivery, claim in rows:
                 delivery_obj = {}
                 try:
@@ -692,6 +772,10 @@ def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=Non
                     lease_run_id = delivery_obj.get("run")
                     if isinstance(lease_run_id, str) and lease_run_id in progress_map:
                         card_live_progress = progress_map[lease_run_id]
+                if run_status in PASS_STATES:
+                    card_delivery = _public_card_delivery(
+                        delivery_obj, sanitize_draft_text, redact_secrets_only, _publicize
+                    )
                 runs.append({
                     "attempt": number, "kind": "rescue" if rescue else "worker", "role": role,
                     "status": run_status,
@@ -718,6 +802,7 @@ def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=Non
                 "commitSha": rows[-1][4] if rows and status in PASS_STATES else None,
                 "pathCount": len(item["paths"]), "runs": runs,
                 **({"liveProgress": card_live_progress} if card_live_progress and status in _ACTIVE else {}),
+                **({"delivery": card_delivery} if card_delivery and status in PASS_STATES else {}),
             })
         mode = "dynamic_pool"
     else:

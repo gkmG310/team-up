@@ -874,7 +874,8 @@
     };
   }
 
-  function humanDeliverable(roleId, agent, latestReceipt, taskAcceptance = null) {
+  function humanDeliverable(roleId, agent, latestReceipt, taskAcceptance = null, snapshot = window.SANYUAN_SAMPLE) {
+    const leadRole = getSnapshotLeadRole(snapshot);
     const raw = latestReceipt?.summary || agent?.assignment?.title || agent?.assignment?.summary || "";
     if (taskAcceptance?.historicalAccepted) {
       if (taskAcceptance.kind === "accepted_drift" && (agentHasEvidencedDrift(agent) || latestReceipt?.kind === "returned")) {
@@ -889,22 +890,292 @@
       if (taskAcceptance.kind === "accepted_unchecked") {
         return cleanText(raw, "已完成历史终验，当前核验状态未知或未核");
       }
-      if (roleId === "codex") return cleanText(raw, "已完成统筹汇总与最终验收");
+      if (roleId === leadRole) return cleanText(raw, "已完成统筹汇总与最终验收");
       return cleanText(raw, "已完成改动并已终验");
     }
     if (agent?.activity?.state === "needs-verification") return "本次执行待核验";
-    if (roleId === "codex") return cleanText(raw, "负责统筹各端结果与最终把关");
+    if (roleId === leadRole) return cleanText(raw, "负责统筹各端结果与最终把关");
     if (agent?.activity?.state === "returned" || latestReceipt?.kind === "returned") {
       return cleanText(raw, "已完成改动，待你核对结果");
     }
     return cleanText(raw, "正在推进这项开发改动");
   }
 
-  function formatShortTime(iso) {
-    if (!iso || typeof iso !== "string") return "";
-    const parsed = Date.parse(iso);
+  function formatShortTime(ts) {
+    if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+      return new Date(ts).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
+    }
+    if (!ts || typeof ts !== "string") return "";
+    const parsed = Date.parse(ts);
     if (!Number.isFinite(parsed)) return "";
     return new Date(parsed).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
+  }
+
+  function formatElapsedSec(sec) {
+    if (typeof sec !== "number" || !Number.isFinite(sec) || sec < 0) return "";
+    const total = Math.floor(sec);
+    if (total < 60) return `${total}秒`;
+    const mins = Math.floor(total / 60);
+    const rem = total % 60;
+    return rem > 0 ? `${mins}分${rem}秒` : `${mins}分`;
+  }
+
+  function formatDeliveryDiffStats(delivery) {
+    if (!delivery || typeof delivery !== "object") return "";
+    const ds = delivery.diffStats;
+    const files = Number(ds?.files || delivery.changedFileCount || (Array.isArray(delivery.changedFiles) ? delivery.changedFiles.length : 0));
+    if (!Number.isFinite(files) || files <= 0) return "";
+    const ins = Number(ds?.insertions || 0);
+    const dels = Number(ds?.deletions || 0);
+    if (ins > 0 || dels > 0) {
+      return `改动 ${files} 个文件 (+${ins} / -${dels})`;
+    }
+    return `改动 ${files} 个文件`;
+  }
+
+  function formatLiveProgressLine(lp) {
+    if (!lp || typeof lp !== "object") return "";
+    const parts = [];
+    const elapsed = formatElapsedSec(lp.elapsedSec);
+    if (elapsed) parts.push(`已运行 ${elapsed}`);
+    if (typeof lp.fsChanges === "number" && lp.fsChanges > 0) {
+      parts.push(`改动 ${lp.fsChanges} 处`);
+    }
+    const tail = Array.isArray(lp.tailLines) && lp.tailLines.length
+      ? String(lp.tailLines[lp.tailLines.length - 1] || "").trim()
+      : "";
+    const activity = String(lp.lastTool || tail || "").trim();
+    if (activity) parts.push(activity);
+    return parts.join(" · ");
+  }
+
+  function buildDynamicPoolPlan(active, pool, leadRole, taskAcceptance) {
+    const cards = Array.isArray(pool?.cards) ? pool.cards : [];
+    const total = Number(pool?.counts?.total || cards.length || 0);
+    const green = Number(pool?.counts?.green || 0);
+    const planMap = {};
+    const subtaskStates = {};
+    for (const agent of active) {
+      const roleId = agent.id;
+      const cls = classifyLiveAgentState(agent, taskAcceptance);
+      subtaskStates[roleId] = cls.planState;
+      if (roleId === leadRole) {
+        planMap[roleId] = taskAcceptance?.historicalAccepted
+          ? `已完成统筹汇总与最终验收（${green}/${total} 绿灯）`
+          : `统筹本轮 ${total} 张卡片（已交付 ${green}/${total}）`;
+        continue;
+      }
+      const owned = cards.filter((c) => c?.assignedRole === roleId);
+      if (owned.length === 1) {
+        const c = owned[0];
+        const st = c.status === "passed" || c.status === "rescued_passed"
+          ? "已交付"
+          : c.status === "executing" || c.status === "rescuing"
+            ? "执行中"
+            : c.status === "blocked_non_retryable" || c.status === "failed_exhausted" || c.status === "rescue_failed"
+              ? "已受阻"
+              : "已分配";
+        planMap[roleId] = `${st}「${c.title || c.cardId}」`;
+      } else if (owned.length > 1) {
+        const names = owned.slice(0, 2).map((c) => c.title || c.cardId).join("、");
+        planMap[roleId] = `负责 ${owned.length} 张卡：${names}${owned.length > 2 ? " 等" : ""}`;
+      } else {
+        planMap[roleId] = "动态任务池待命";
+      }
+    }
+    return { planMap, subtaskStates };
+  }
+
+  function syncDynamicPoolChatEvents(liveTask, snapshot, pool, taskAcceptance) {
+    liveTask._isDynamicPool = true;
+    liveTask._poolEventsByKey = liveTask._poolEventsByKey || new Map();
+    const byKey = liveTask._poolEventsByKey;
+    const leadRole = getSnapshotLeadRole(snapshot);
+    const cards = [...(Array.isArray(pool?.cards) ? pool.cards : [])].sort((a, b) => {
+      const ta = Number(a?.claimedAt || a?.startedAt || a?.createdAt || 0);
+      const tb = Number(b?.claimedAt || b?.startedAt || b?.createdAt || 0);
+      return ta - tb;
+    });
+    const passedCountByRole = new Map();
+    for (const c of cards) {
+      if (c && (c.status === "passed" || c.status === "rescued_passed") && c.assignedRole) {
+        passedCountByRole.set(c.assignedRole, (passedCountByRole.get(c.assignedRole) || 0) + 1);
+      }
+    }
+
+    const removePoolEvent = (key) => {
+      const existing = byKey.get(key);
+      if (!existing) return;
+      const idx = liveTask.events.indexOf(existing);
+      if (idx >= 0) liveTask.events.splice(idx, 1);
+      byKey.delete(key);
+    };
+
+    const upsertPoolEvent = (key, payload, { moveToEnd = false } = {}) => {
+      const existing = byKey.get(key);
+      const nextEv = { ...payload, _poolKey: key };
+      if (existing) {
+        const idx = liveTask.events.indexOf(existing);
+        if (idx >= 0) {
+          if (moveToEnd) {
+            liveTask.events.splice(idx, 1);
+            liveTask.events.push(nextEv);
+          } else {
+            liveTask.events[idx] = nextEv;
+          }
+          byKey.set(key, nextEv);
+          return nextEv;
+        }
+      }
+      byKey.set(key, nextEv);
+      liveTask.events.push(nextEv);
+      return nextEv;
+    };
+
+    for (const card of cards) {
+      if (!card || !card.cardId) continue;
+      const cardId = String(card.cardId);
+      const cardTitle = String(card.title || cardId);
+      const runs = Array.isArray(card.runs) ? card.runs : [];
+      let addedNewRun = false;
+
+      for (let i = 0; i < runs.length; i += 1) {
+        const run = runs[i];
+        if (!run || !run.role) continue;
+        const nextRun = runs[i + 1] || null;
+        const isRetryOrHandoffFailure = run.status === "rework_failed"
+          || ((run.status === "blocked_non_retryable" || run.status === "failed_exhausted") && Boolean(nextRun));
+        if (isRetryOrHandoffFailure) {
+          const runKey = `pool-run:${cardId}:${run.attempt || i + 1}:${run.kind || "worker"}`;
+          if (!byKey.has(runKey)) addedNewRun = true;
+          const reason = run.reasonZh || blockReasonText(run.reasonCode) || "执行未通过";
+          const handoff = nextRun && nextRun.role
+            ? `，已转交 ${humanRoleName(nextRun.role)} ${nextRun.kind === "rescue" ? "兜底接手" : "接手重试"}`
+            : "";
+          upsertPoolEvent(runKey, {
+            kind: "worker-report",
+            roleId: run.role,
+            roleName: humanRoleName(run.role),
+            executionMode: "cli",
+            tone: "blocked",
+            badgeText: `${run.kind === "rescue" ? "兜底" : `第 ${run.attempt || i + 1} 轮`}未通过 · ${cardId}`,
+            summaryText: `「${cardTitle}」${reason}${handoff}。`,
+            timeText: formatShortTime(run.endedAt || run.startedAt || snapshot.snapshotAt),
+            liveProgress: null,
+            canDiff: false,
+          });
+        }
+      }
+
+      const lastRun = runs[runs.length - 1] || null;
+      const cardKey = `pool-card:${cardId}`;
+      const roleId = card.assignedRole || lastRun?.role || "";
+      if (!roleId) {
+        removePoolEvent(cardKey);
+        continue;
+      }
+
+      if (card.status === "executing" || card.status === "rescuing") {
+        const badgePrefix = card.status === "rescuing" ? "兜底执行中" : "执行中";
+        upsertPoolEvent(cardKey, {
+          kind: "worker-report",
+          roleId,
+          roleName: humanRoleName(roleId),
+          executionMode: "cli",
+          tone: "executing",
+          badgeText: `${badgePrefix} · ${cardId}`,
+          summaryText: `正在推进「${cardTitle}」`,
+          liveProgress: card.liveProgress || null,
+          timeText: formatShortTime(card.startedAt || card.claimedAt || snapshot.snapshotAt),
+          canDiff: false,
+        }, { moveToEnd: addedNewRun });
+      } else if (card.status === "passed" || card.status === "rescued_passed") {
+        const delivery = card.delivery && typeof card.delivery === "object" ? card.delivery : {};
+        const files = Array.isArray(delivery.changedFiles)
+          ? delivery.changedFiles.slice(0, 6).map((p) => {
+            const pathStr = String(p || "");
+            const parts = pathStr.split("/");
+            return { path: pathStr, label: parts[parts.length - 1] || pathStr };
+          }).filter((f) => f.path)
+          : [];
+        const diffStatsText = formatDeliveryDiffStats(delivery);
+        const verifyPassed = Number(delivery.verifyPassedCount || 0);
+        const checkText = verifyPassed > 0 ? `验证通过 (${verifyPassed} 项)` : "封存核验通过";
+        const citations = typeof card.commitSha === "string" && card.commitSha.length >= 7
+          ? [card.commitSha.slice(0, 8)]
+          : [];
+        const deliverySummary = typeof delivery.deliverySummary === "string" ? delivery.deliverySummary.trim() : "";
+        const prevCard = byKey.get(cardKey);
+        const upgraded = Boolean(addedNewRun || (prevCard && prevCard.kind !== "conclusion"));
+        const canOpenRoleDiff = roleId !== leadRole && (passedCountByRole.get(roleId) || 0) <= 1;
+        upsertPoolEvent(cardKey, {
+          kind: "conclusion",
+          roleId,
+          roleName: humanRoleName(roleId),
+          badgeText: `${card.status === "rescued_passed" ? "兜底交付" : "已交付"} · ${cardId}`,
+          cardTitle: `完成「${cardTitle}」`,
+          summaryText: deliverySummary || "已完成改动并通过封存核验",
+          files,
+          diffStatsText,
+          checkText,
+          checkPassed: true,
+          modelLabel: typeof delivery.actualModel === "string" ? delivery.actualModel : "",
+          citations,
+          timeText: formatShortTime(card.endedAt || snapshot.snapshotAt),
+          canDiff: canOpenRoleDiff,
+        }, { moveToEnd: upgraded });
+      } else if (card.status === "blocked_non_retryable" || card.status === "failed_exhausted" || card.status === "rescue_failed") {
+        const reason = card.reasonZh || blockReasonText(card.reasonCode) || "需要处理";
+        upsertPoolEvent(cardKey, {
+          kind: "worker-report",
+          roleId,
+          roleName: humanRoleName(roleId),
+          executionMode: "cli",
+          tone: "blocked",
+          badgeText: `${card.status === "rescue_failed" ? "兜底受阻" : "已受阻"} · ${cardId}`,
+          summaryText: `「${cardTitle}」受阻：${reason}`,
+          liveProgress: null,
+          timeText: formatShortTime(card.endedAt || card.startedAt || snapshot.snapshotAt),
+          canDiff: false,
+        }, { moveToEnd: addedNewRun });
+      } else {
+        // Card transitioned back to queued (retry backoff) -> remove stale executing bubble.
+        removePoolEvent(cardKey);
+      }
+    }
+
+    const leadKey = `pool-lead:${snapshot.task.id}`;
+    const stageLabel = String(snapshot.task?.stage?.label || "");
+    const taskClosedWithoutAcceptance = stageLabel === "已取消" || stageLabel === "工单已结束 · 未验收";
+    if (!taskAcceptance?.historicalAccepted) {
+      const counts = pool?.counts || {};
+      const total = Number(counts.total || cards.length || 0);
+      const green = Number(counts.green || 0);
+      const running = Number(counts.running || 0);
+      const unclaimed = Number(counts.unclaimed || 0);
+      const red = Number(counts.red || 0);
+      const leadSummary = taskClosedWithoutAcceptance
+        ? `本轮任务已结束（${stageLabel}，${green} 绿${red ? ` / ${red} 红` : ""}）。`
+        : pool?.terminal
+          ? (green > 0
+            ? `本轮 ${total} 张卡片已收尾（${green} 绿${red ? ` / ${red} 红` : ""}），待确认最终验收。`
+            : `本轮 ${total} 张卡片已结束，无绿灯交付（${red} 红）。`)
+          : `正在统筹 ${total} 张卡片：已绿灯交付 ${green} 张，执行中 ${running} 张${unclaimed ? `，待领 ${unclaimed} 张` : ""}${red ? `，受阻 ${red} 张` : ""}。`;
+      upsertPoolEvent(leadKey, {
+        kind: "worker-report",
+        roleId: leadRole,
+        roleName: humanRoleName(leadRole),
+        executionMode: "cli",
+        tone: taskClosedWithoutAcceptance ? "blocked" : (pool?.terminal ? (green > 0 ? "returned" : "blocked") : "executing"),
+        badgeText: `主控统筹 · ${green}/${total} 绿灯`,
+        summaryText: leadSummary,
+        liveProgress: null,
+        timeText: formatShortTime(snapshot.snapshotAt),
+        canDiff: false,
+      }, { moveToEnd: true });
+    } else {
+      removePoolEvent(leadKey);
+    }
   }
 
   function findActiveProject() {
@@ -1408,8 +1679,10 @@
       task.gateStates = { ...(task.gateStates || {}), ...res.data.gateStates };
       changed = true;
     }
-    for (const item of res.data.conclusions) {
-      if (ingestConclusionRecord(task, item)) changed = true;
+    if (!task._isDynamicPool) {
+      for (const item of res.data.conclusions) {
+        if (ingestConclusionRecord(task, item)) changed = true;
+      }
     }
     if (changed && activeView === "task" && isCurrentlyViewing(projId, sentTaskId, taskRef)) {
       renderActiveWorkspace();
@@ -1602,14 +1875,30 @@
     }
 
     const stardust = !isSnapshotStale() ? snapshot.stardust : null;
-    const planMap = Object.fromEntries(active.map((a) => [
-      a.id,
-      humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1], taskAcceptance),
-    ]));
-    const subtaskStates = Object.fromEntries(active.map((a) => [
-      a.id,
-      classifyLiveAgentState(a, taskAcceptance).planState,
-    ]));
+    const snapPool = snapshot.task?.dispatchPool;
+    const isDynamicPoolTask = Boolean(
+      snapPool?.mode === "dynamic_pool" && Array.isArray(snapPool.cards) && snapPool.cards.length > 0
+    );
+    const snapLeadRole = getSnapshotLeadRole(snapshot);
+    let planMap;
+    let subtaskStates;
+    if (isDynamicPoolTask) {
+      const builtPoolPlan = buildDynamicPoolPlan(active, snapPool, snapLeadRole, taskAcceptance);
+      planMap = builtPoolPlan.planMap;
+      subtaskStates = builtPoolPlan.subtaskStates;
+    } else {
+      planMap = Object.fromEntries(active.map((a) => [
+        a.id,
+        humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1], taskAcceptance, snapshot),
+      ]));
+      subtaskStates = Object.fromEntries(active.map((a) => [
+        a.id,
+        classifyLiveAgentState(a, taskAcceptance).planState,
+      ]));
+    }
+    const headlineText = isDynamicPoolTask
+      ? `已拆解为 ${snapPool.cards.length} 张动态任务卡（主控：${humanRoleName(snapLeadRole)}）`
+      : `已拆解为 ${active.length} 项并行分工`;
     if (!liveTask._seeded) {
       liveTask._seeded = true;
       liveTask.events.push(
@@ -1617,69 +1906,75 @@
         {
           kind: "lead-thinking",
           done: true,
-          headline: `已拆解为 ${active.length} 项并行分工`,
+          headline: headlineText,
           steps: buildLeadReasoning(cleanedTitle, planMap),
         },
         { kind: "routing", draft: { title: cleanedTitle, plan: planMap }, state: "committed", subtaskStates },
       );
+      liveTask._thinkingEvent = liveTask.events[liveTask.events.length - 2];
       liveTask._routingEvent = liveTask.events[liveTask.events.length - 1];
       void loadTaskMessages(liveTask);
     } else if (liveTask._routingEvent) {
+      if (liveTask._thinkingEvent) liveTask._thinkingEvent.headline = headlineText;
       liveTask._routingEvent.draft = { title: cleanedTitle, plan: planMap };
       liveTask._routingEvent.subtaskStates = subtaskStates;
     }
 
-    for (const agent of active) {
-      const roleId = agent.id;
-      const roleName = humanRoleName(roleId, agent.name);
-      const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
-      const cls = classifyLiveAgentState(agent, taskAcceptance);
-      const latestReceipt = receipts[receipts.length - 1];
-      const runtime = stardust?.sessions?.[roleId];
-      const reasonCode = branchBlockReason(snapshot, agent);
-      const sig = [
-        snapshot.task.id,
-        taskAcceptance?.kind || "none",
-        cls.statusKey,
-        cls.statusText,
-        reasonCode,
-        runtime?.hooks || "",
-        latestReceipt?.receiptId || latestReceipt?.id || latestReceipt?.summary || "",
-      ].join("|");
-      if (seenLiveEventSigs.get(roleId) === sig) continue;
-      seenLiveEventSigs.set(roleId, sig);
+    if (isDynamicPoolTask) {
+      syncDynamicPoolChatEvents(liveTask, snapshot, snapPool, taskAcceptance);
+    } else {
+      for (const agent of active) {
+        const roleId = agent.id;
+        const roleName = humanRoleName(roleId, agent.name);
+        const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
+        const cls = classifyLiveAgentState(agent, taskAcceptance);
+        const latestReceipt = receipts[receipts.length - 1];
+        const runtime = stardust?.sessions?.[roleId];
+        const reasonCode = branchBlockReason(snapshot, agent);
+        const sig = [
+          snapshot.task.id,
+          taskAcceptance?.kind || "none",
+          cls.statusKey,
+          cls.statusText,
+          reasonCode,
+          runtime?.hooks || "",
+          latestReceipt?.receiptId || latestReceipt?.id || latestReceipt?.summary || "",
+        ].join("|");
+        if (seenLiveEventSigs.get(roleId) === sig) continue;
+        seenLiveEventSigs.set(roleId, sig);
 
-      const hookText = runtime?.hooks === "passed" ? " · 检查通过" : runtime?.hooks === "failed" ? " · 检查未通过" : "";
-      const summary = blockReasonText(reasonCode) || humanDeliverable(roleId, agent, latestReceipt, taskAcceptance);
-      const rcpId = String(latestReceipt?.publicRef || latestReceipt?.receiptId || latestReceipt?.id || "").trim();
-      if (!reasonCode && (latestReceipt?.kind === "returned" || cls.statusKey === "returned")) {
-        const hookPassed = runtime?.hooks === "failed" ? false : true;
-        ingestConclusionRecord(liveTask, {
-          receiptId: rcpId,
-          role: roleId,
-          summary,
-          files: Array.isArray(latestReceipt?.artifacts)
-            ? latestReceipt.artifacts
-              .filter((art) => typeof art?.path === "string" || typeof art?.name === "string")
-              .map((art) => ({ path: art.path || art.name, label: art.name || "" }))
-            : [],
-          checks: runtime?.hooks === "passed" ? "检查通过" : runtime?.hooks === "failed" ? "检查未通过" : "",
-          checkPassed: hookPassed,
-          ts: latestReceipt?.time || snapshot.snapshotAt,
-          badgeText: cls.statusText + hookText,
-        });
-      } else {
-        liveTask.events.push({
-          kind: "worker-report",
-          roleId,
-          roleName,
-          executionMode: agent.executionMode,
-          tone: cls.statusKey,
-          badgeText: cls.statusText + hookText,
-          summaryText: summary,
-          timeText: formatShortTime(latestReceipt?.time || snapshot.snapshotAt),
-          canDiff: roleId !== getSnapshotLeadRole(snapshot),
-        });
+        const hookText = runtime?.hooks === "passed" ? " · 检查通过" : runtime?.hooks === "failed" ? " · 检查未通过" : "";
+        const summary = blockReasonText(reasonCode) || humanDeliverable(roleId, agent, latestReceipt, taskAcceptance, snapshot);
+        const rcpId = String(latestReceipt?.publicRef || latestReceipt?.receiptId || latestReceipt?.id || "").trim();
+        if (!reasonCode && (latestReceipt?.kind === "returned" || cls.statusKey === "returned")) {
+          const hookPassed = runtime?.hooks === "failed" ? false : true;
+          ingestConclusionRecord(liveTask, {
+            receiptId: rcpId,
+            role: roleId,
+            summary,
+            files: Array.isArray(latestReceipt?.artifacts)
+              ? latestReceipt.artifacts
+                .filter((art) => typeof art?.path === "string" || typeof art?.name === "string")
+                .map((art) => ({ path: art.path || art.name, label: art.name || "" }))
+              : [],
+            checks: runtime?.hooks === "passed" ? "检查通过" : runtime?.hooks === "failed" ? "检查未通过" : "",
+            checkPassed: hookPassed,
+            ts: latestReceipt?.time || snapshot.snapshotAt,
+            badgeText: cls.statusText + hookText,
+          });
+        } else {
+          liveTask.events.push({
+            kind: "worker-report",
+            roleId,
+            roleName,
+            executionMode: agent.executionMode,
+            tone: cls.statusKey,
+            badgeText: cls.statusText + hookText,
+            summaryText: summary,
+            timeText: formatShortTime(latestReceipt?.time || snapshot.snapshotAt),
+            canDiff: roleId !== getSnapshotLeadRole(snapshot),
+          });
+        }
       }
     }
 
@@ -2464,9 +2759,12 @@
     }
     renderSidebarTree();
     if (isQuota) {
-      void refreshQuotasApi();
+      lastRenderedChatTaskId = "";
+      void triggerAutoQuotaRefresh({ minIntervalMs: 3000 });
       renderQuotaDashboard();
+      syncQuotaAutoRefreshTimer();
     } else {
+      syncQuotaAutoRefreshTimer();
       renderActiveWorkspace();
     }
   }
@@ -4420,12 +4718,92 @@
     return { pct: null, label: roleId === "dsh" ? "暂不可查" : "未上报" };
   }
 
-  async function refreshQuotasApi(forcePoolRefresh = false, afterLogin = false) {
-    if (!forcePoolRefresh && !afterLogin && quotaManualRefreshActive) return;
+  const QUOTA_AUTO_REFRESH_INTERVAL_MS = 60000;
+  const KIMI_AUTO_RENEW_COOLDOWN_MS = 180000;
+  const NON_KIMI_QUOTA_ROLES = ["codex", "antigravity", "opencode", "dsh", "zcode", "kimiwork"];
+  let quotaAutoRefreshTimer = null;
+  let quotaAutoRefreshInFlight = false;
+  let lastQuotaForceRefreshAt = 0;
+  let lastKimiAutoRenewAt = 0;
+
+  function shouldExcludeKimiFromAutoRefresh() {
+    const pools = normalizeQuotaPoolsArray(liveQuotaPoolsData?.pools);
+    const kimiPool = pools.find(
+      (item) => item && item.provider === "kimi_official" && item.reauthRole === "kimicode",
+    );
+    if (!kimiPool) return false;
+    const current = poolLoginActivity.get(kimiPool.id);
+    if (current?.busy || current?.confirmation || current?.error) return true;
+    const now = Date.now();
+    return lastKimiAutoRenewAt > 0 && (now - lastKimiAutoRenewAt) < KIMI_AUTO_RENEW_COOLDOWN_MS;
+  }
+
+  function maybeAutoRenewKimiPool(data) {
+    if (quotaManualRefreshActive || quotaAutoRefreshInFlight) return false;
+    const now = Date.now();
+    if (lastQuotaForceRefreshAt > 0 && (now - lastQuotaForceRefreshAt) < 5000) return false;
+    const pools = normalizeQuotaPoolsArray(data?.pools);
+    const kimiPool = pools.find(
+      (item) => item && item.provider === "kimi_official" && item.reauthRole === "kimicode" && item.status === "refresh_pending",
+    );
+    if (!kimiPool) return false;
+    const current = poolLoginActivity.get(kimiPool.id);
+    if (current?.busy || current?.confirmation || current?.error) return false;
+    if (lastKimiAutoRenewAt > 0 && (now - lastKimiAutoRenewAt) < KIMI_AUTO_RENEW_COOLDOWN_MS) return false;
+    lastKimiAutoRenewAt = now;
+    void triggerAutoQuotaRefresh({ minIntervalMs: 0, allowKimiAutoRenew: true });
+    return true;
+  }
+
+  async function triggerAutoQuotaRefresh({ minIntervalMs = 0, allowKimiAutoRenew = false } = {}) {
+    if (quotaManualRefreshActive || quotaAutoRefreshInFlight) return null;
+    if (minIntervalMs > 0 && lastQuotaForceRefreshAt > 0 && (Date.now() - lastQuotaForceRefreshAt) < minIntervalMs) {
+      return null;
+    }
+    const excludeKimi = !allowKimiAutoRenew && shouldExcludeKimiFromAutoRefresh();
+    quotaAutoRefreshInFlight = true;
+    try {
+      return await refreshQuotasApi(true, false, {
+        silent: true,
+        roles: excludeKimi ? NON_KIMI_QUOTA_ROLES : null,
+      });
+    } finally {
+      quotaAutoRefreshInFlight = false;
+    }
+  }
+
+  function syncQuotaAutoRefreshTimer() {
+    if (quotaAutoRefreshTimer !== null && typeof window.clearInterval === "function") {
+      window.clearInterval(quotaAutoRefreshTimer);
+      quotaAutoRefreshTimer = null;
+    }
+    if (activeView === "quota" && typeof window.setInterval === "function") {
+      quotaAutoRefreshTimer = window.setInterval(() => {
+        if (activeView === "quota" && !document.hidden) {
+          void triggerAutoQuotaRefresh({ minIntervalMs: 55000 });
+        }
+      }, QUOTA_AUTO_REFRESH_INTERVAL_MS);
+    }
+  }
+
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && activeView === "quota") {
+        void triggerAutoQuotaRefresh({ minIntervalMs: QUOTA_AUTO_REFRESH_INTERVAL_MS });
+      }
+    });
+  }
+
+  async function refreshQuotasApi(forcePoolRefresh = false, afterLogin = false, options = {}) {
+    const silent = Boolean(options?.silent);
+    const refreshRoles = Array.isArray(options?.roles) ? options.roles : null;
+    if (!forcePoolRefresh && !afterLogin && (quotaManualRefreshActive || quotaAutoRefreshInFlight)) return;
+    if (forcePoolRefresh) lastQuotaForceRefreshAt = Date.now();
     const revision = ++quotaReadRevision;
     const loginRevision = kimiLoginRevision;
+    const refreshBody = refreshRoles ? { roles: refreshRoles } : {};
     const poolReq = forcePoolRefresh
-      ? apiJson("/api/quota-pools/refresh", { method: "POST", body: {}, timeoutMs: 20000 })
+      ? apiJson("/api/quota-pools/refresh", { method: "POST", body: refreshBody, timeoutMs: 20000 })
       : apiJson("/api/quota-pools");
     const [qpRes, qRes, pRes] = await Promise.all([
       poolReq,
@@ -4435,7 +4813,9 @@
     const hasPools = qpRes.ok && normalizeQuotaPoolsArray(qpRes.data?.pools).length > 0;
     const freshPools = hasPools && !qpRes.data.cache?.stale ? qpRes.data : null;
     if (revision !== quotaReadRevision) {
-      if (forcePoolRefresh && loginRevision === kimiLoginRevision) observeKimiRenewal(qpRes.data, hasPools);
+      if (forcePoolRefresh && loginRevision === kimiLoginRevision) {
+        if (observeKimiRenewal(qpRes.data, hasPools)) lastKimiAutoRenewAt = Date.now();
+      }
       return freshPools;
     }
     let changed = false;
@@ -4463,9 +4843,15 @@
       pendingProviderSwitches = Array.isArray(pRes.data.pendingSwitches) ? pRes.data.pendingSwitches : [];
       if (typeof pRes.data.dbAvailable === "boolean") ccSwitchAvailable = pRes.data.dbAvailable;
     }
-    if (forcePoolRefresh && loginRevision === kimiLoginRevision && !observeKimiRenewal(qpRes.data, hasPools)) {
-      if (hasPools && !qpRes.data.cache?.stale) showToast("额度数据已更新", "ok");
-      else showToast(liveQuotaPoolsData ? "额度刷新未确认，显示上次数据" : "暂时无法刷新额度", "warn");
+    if (forcePoolRefresh && loginRevision === kimiLoginRevision) {
+      const renewalObserved = observeKimiRenewal(qpRes.data, hasPools);
+      if (renewalObserved) lastKimiAutoRenewAt = Date.now();
+      if (!renewalObserved && !silent) {
+        if (hasPools && !qpRes.data.cache?.stale) showToast("额度数据已更新", "ok");
+        else showToast(liveQuotaPoolsData ? "额度刷新未确认，显示上次数据" : "暂时无法刷新额度", "warn");
+      }
+    } else if (!forcePoolRefresh && !afterLogin && hasPools) {
+      maybeAutoRenewKimiPool(qpRes.data);
     }
     if (changed) {
       updateComposerModelUi();
@@ -5327,7 +5713,14 @@
     return planList;
   }
 
+  let lastRenderedChatTaskId = "";
+
   function renderTaskChatHistory(task) {
+    const switchingTask = (task?.id || "") !== lastRenderedChatTaskId;
+    const prevScrollTop = stream ? stream.scrollTop : 0;
+    const wasNearBottom = switchingTask || !stream
+      || (stream.scrollHeight - stream.scrollTop - stream.clientHeight) < 80;
+    lastRenderedChatTaskId = task?.id || "";
     history.replaceChildren();
     if (taskEmptyHalo) {
       taskEmptyHalo.hidden = !(task?.kind === "draft" && task.status === "draft" && !task.archived
@@ -5400,6 +5793,10 @@
         const metaParts = [originLabel, ev.badgeText, ev.timeText].filter(Boolean).join(" · ");
         head.append(node("strong", ev.roleName), node("span", metaParts, "chat-msg-meta"));
         body.append(head, node("p", ev.summaryText, "chat-text"));
+        const liveLine = formatLiveProgressLine(ev.liveProgress);
+        if (liveLine) {
+          body.append(node("p", liveLine, "chat-live-strip"));
+        }
         if (ev.canDiff && isActiveLiveSnapshotTask(task)) {
           const acts = node("div", "", "chat-msg-actions");
           const diffBtn = node("button", "看改动 →", "chat-link-btn");
@@ -5661,26 +6058,39 @@
         body.append(head);
 
         const bubble = node("div", "", "conclusion-bubble");
+        if (ev.cardTitle) {
+          bubble.append(node("p", ev.cardTitle, "conc-title"));
+        }
         bubble.append(node("p", ev.summaryText || "已完成本阶段工作", "conc-line"));
 
         if (Array.isArray(ev.files) && ev.files.length) {
           const filesRow = node("div", "", "conc-meta-row");
+          const filesClickable = ev.canDiff !== false && isActiveLiveSnapshotTask(task);
           for (const f of ev.files.slice(0, 6)) {
-            const fBtn = node("button", "", "conc-file-btn");
-            fBtn.type = "button";
-            fBtn.title = f.path;
-            fBtn.append(svgIcon("icon-git-compare"), node("span", f.label || f.path));
-            fBtn.addEventListener("click", () => {
-              diffPendingFilePath = f.path;
-              openDiffForRole(ev.roleId);
-            });
-            filesRow.append(fBtn);
+            if (filesClickable) {
+              const fBtn = node("button", "", "conc-file-btn");
+              fBtn.type = "button";
+              fBtn.title = f.path;
+              fBtn.append(svgIcon("icon-git-compare"), node("span", f.label || f.path));
+              fBtn.addEventListener("click", () => {
+                diffPendingFilePath = f.path;
+                openDiffForRole(ev.roleId);
+              });
+              filesRow.append(fBtn);
+            } else {
+              const fChip = node("span", f.label || f.path, "conc-pill");
+              fChip.title = f.path;
+              filesRow.append(fChip);
+            }
           }
           bubble.append(filesRow);
         }
 
-        if (ev.checkText || ev.modelLabel) {
+        if (ev.diffStatsText || ev.checkText || ev.modelLabel) {
           const pillsRow = node("div", "", "conc-meta-row");
+          if (ev.diffStatsText) {
+            pillsRow.append(node("span", ev.diffStatsText, "conc-pill"));
+          }
           if (ev.checkText) {
             pillsRow.append(node("span", ev.checkText, "conc-pill" + (ev.checkPassed === false ? " is-danger" : " is-ok")));
           }
@@ -5698,12 +6108,24 @@
           bubble.append(citeRow);
         }
 
+        if (ev.canDiff && (!Array.isArray(ev.files) || !ev.files.length) && isActiveLiveSnapshotTask(task)) {
+          const acts = node("div", "", "chat-msg-actions");
+          const diffBtn = node("button", "看改动 →", "chat-link-btn");
+          diffBtn.type = "button";
+          diffBtn.addEventListener("click", () => openDiffForRole(ev.roleId));
+          acts.append(diffBtn);
+          bubble.append(acts);
+        }
+
         body.append(bubble);
         li.append(body);
         history.append(li);
       }
     }
-    if (stream) stream.scrollTop = stream.scrollHeight;
+    if (stream) {
+      if (wasNearBottom) stream.scrollTop = stream.scrollHeight;
+      else stream.scrollTop = prevScrollTop;
+    }
   }
 
   function updatePreview() {
@@ -7469,6 +7891,7 @@
     const safeRole = typeof roleId === "string" ? roleId : "";
     trackUiEvent("ui", "diff_open", { role: safeRole });
     if (!isActiveLiveSnapshotTask()) {
+      diffPendingFilePath = "";
       clearDiff();
       if (activeDrawer !== "review") setDrawer("review");
       setDiffStatus("当前为本地草案，暂无已保存改动。");
@@ -7476,6 +7899,7 @@
     }
     if (activeDrawer !== "review") setDrawer("review");
     if (![...diffRole.options].some((opt) => opt.value === safeRole)) {
+      diffPendingFilePath = "";
       diffRole.selectedIndex = -1;
       clearDiff();
       setDiffStatus("该成员暂无已保存改动。");

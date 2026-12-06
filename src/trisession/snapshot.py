@@ -719,6 +719,9 @@ _PUBLIC_KEYS = {
     "responseReceiptId", "acceptedId", "acceptanceId", "answer", "bodyText",
     "liveProgress", "elapsedSec", "cpuSeconds", "outputBytes", "fsChanges",
     "lastActivityAt", "lastTool", "tailLines",
+    "delivery", "deliverySummary", "changedFiles", "changedFileCount",
+    "diffStats", "files", "insertions", "deletions", "actualModel",
+    "verifyPassedCount", "verifyRequiredPassed",
 }
 
 
