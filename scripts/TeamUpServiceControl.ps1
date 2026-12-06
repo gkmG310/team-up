@@ -208,7 +208,9 @@ function Get-TeamUpHeadless {
             $_.CommandLine.TrimEnd().Replace('"', '').EndsWith($normExp, [StringComparison]::OrdinalIgnoreCase)) }
 }
 function Stop-TeamUpProcessList($List, [string]$Label) {
+    if ($null -eq $List) { return }
     foreach ($item in @($List)) {
+        if ($null -eq $item -or $null -eq $item.ProcessId) { continue }
         $process = Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
         if ($process) {
             try {

@@ -338,6 +338,7 @@ class OrphanReclamationUnitTests(unittest.TestCase):
         ctl_ps = (REPO_ROOT / "scripts" / "TeamUpServiceControl.ps1").read_text(encoding="utf-8")
         self.assertIn("$normExp = ' ' + $headlessArgs.Replace('\"', '')", ctl_ps)
         self.assertIn("$principal.RunLevel -eq 0", ctl_ps)
+        self.assertIn("if ($null -eq $item -or $null -eq $item.ProcessId) { continue }", ctl_ps)
 
         for rel in (
             "scripts/TeamUpProductionInstall.ps1",
