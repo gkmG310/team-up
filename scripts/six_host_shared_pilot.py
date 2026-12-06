@@ -1960,6 +1960,9 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
     if not verify_protected_path(root, service_sid=shared["service_sid"], private=False):
         raise PermissionError("shared closeout root is not protected")
     rows, ledger_error = [], None
+    has_summary_proof_schema = False
+    approved_summary_leads: dict[str, str] = {}
+    claimed_attempts: set[tuple[str, str, str]] = set()
     if ledger.exists():
         try:
             if not verify_protected_path(ledger, service_sid=shared["service_sid"], private=True, exact_trust=True):
@@ -1972,11 +1975,45 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
                 if not meta or tuple(meta) != (shared["deployment_id"], shared["ledger_instance_id"]):
                     raise ValueError("shared closeout ledger identity changed")
                 cols = {col[1] for col in db.execute("PRAGMA table_info(attempts)")}
-                wt_col = ",worktree_json" if "worktree_json" in cols else ""
+                extra_cols = [c for c in ("worktree_json", "native_delivery_json", "detail", "delivery_id") if c in cols]
+                extra_sql = ("," + ",".join(extra_cols)) if extra_cols else ""
                 rows = [dict(row) for row in db.execute(
                     "SELECT task_id,role,attempt_no,state,write_state,target_workspace,target_workspace_real,"
-                    f"target_workspace_dev,target_workspace_ino{wt_col} FROM attempts WHERE role IN "
+                    f"target_workspace_dev,target_workspace_ino{extra_sql} FROM attempts WHERE role IN "
                     "('dsh','opencode','kimiwork','kimicode','antigravity','zcode','codex')")]
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                has_summary_proof_schema = (
+                    {"worktree_json", "native_delivery_json", "detail", "delivery_id"} <= cols
+                    and {"shared_task_drafts", "task_preauthorizations", "receipts"} <= tables
+                )
+                if has_summary_proof_schema:
+                    from trisession.core import DomainError
+                    from trisession.shared_task_start import approved_card, card_execution_roles
+
+                    summary_task_ids = {
+                        row["task_id"] for row in rows
+                        if row["role"] in ("codex", "antigravity")
+                        and Path(str(row["target_workspace"] or "")) == Path(shared["state_root"]) / "codex-summary"
+                    }
+                    for tid in summary_task_ids:
+                        try:
+                            card = approved_card(db, tid)
+                        except (DomainError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                            card = None
+                        if (isinstance(card, dict)
+                                and card.get("deploymentId") == shared["deployment_id"]
+                                and card.get("ledgerId") == shared["ledger_instance_id"]
+                                and isinstance(card.get("draft"), dict)):
+                            lead = card["draft"].get("leadRole", "codex")
+                            if lead in ("codex", "antigravity") and (
+                                    "cards" in card["draft"] or lead not in card_execution_roles(card)):
+                                approved_summary_leads[tid] = lead
+                    if summary_task_ids:
+                        for r_tid, r_role, r_att in db.execute(
+                            "SELECT task_id,role,attempt_no FROM receipts WHERE kind='claim'"
+                        ):
+                            if r_tid in summary_task_ids:
+                                claimed_attempts.add((str(r_tid), str(r_role), str(r_att)))
         except (OSError, ValueError, sqlite3.Error) as exc:
             ledger_error = type(exc).__name__
     parent_ok = attempts.exists() and verify_protected_path(attempts, service_sid=shared["service_sid"], private=False)
@@ -1986,18 +2023,49 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
     seen = set()
     summary_root = Path(shared["state_root"]) / "codex-summary"
     summary_ok = None
+    summary_ident = None
     for row in rows:
         value = str(row["target_workspace"] or "")
         path = Path(value)
         if row["role"] in ("codex", "antigravity") and path == summary_root:
-            raw_wt = str(row.get("worktree_json") or "").strip()
-            if not raw_wt or raw_wt == "{}":
-                if summary_ok is None:
-                    summary_ok = summary_root.exists() and verify_protected_path(
-                        summary_root, service_sid=shared["service_sid"], private=True, exact_trust=True
-                    )
-                if summary_ok:
-                    continue
+            if has_summary_proof_schema:
+                raw_wt = str(row.get("worktree_json") or "").strip()
+                raw_nd = str(row.get("native_delivery_json") or "").strip()
+                if (approved_summary_leads.get(row["task_id"]) == row["role"]
+                        and row.get("detail") == "coordinator_aggregate"
+                        and not str(row.get("delivery_id") or "")
+                        and row.get("write_state") in ("not_delivered", "stopped", "closed")
+                        and (not raw_wt or raw_wt == "{}")
+                        and (not raw_nd or raw_nd == "{}")
+                        and (str(row["task_id"]), str(row["role"]), str(row["attempt_no"])) not in claimed_attempts):
+                    if summary_ok is None:
+                        summary_ok = summary_root.exists() and verify_protected_path(
+                            summary_root, service_sid=shared["service_sid"], private=True, exact_trust=True
+                        )
+                        if summary_ok:
+                            ident = directory_physical_identity(str(summary_root))
+                            if (ident.get("ok") and not ident.get("hasReparseAncestor")
+                                    and os.path.normcase(str(ident.get("realPath") or ""))
+                                    == os.path.normcase(os.path.abspath(summary_root))
+                                    and ident.get("device") and ident.get("inode")):
+                                summary_ident = ident
+                            else:
+                                summary_ok = False
+                    if (summary_ok and summary_ident is not None
+                            and os.path.normcase(str(row.get("target_workspace_real") or ""))
+                            == os.path.normcase(str(summary_ident["realPath"]))
+                            and str(row.get("target_workspace_dev") or "") == str(int(summary_ident["device"]))
+                            and str(row.get("target_workspace_ino") or "") == str(int(summary_ident["inode"]))):
+                        continue
+            elif row["role"] == "codex":
+                raw_wt = str(row.get("worktree_json") or "").strip()
+                if not raw_wt or raw_wt == "{}":
+                    if summary_ok is None:
+                        summary_ok = summary_root.exists() and verify_protected_path(
+                            summary_root, service_sid=shared["service_sid"], private=True, exact_trust=True
+                        )
+                    if summary_ok:
+                        continue
         entry = {"taskId": row["task_id"], "role": row["role"], "attempt": row["attempt_no"],
                  "state": row["state"], "writeState": row["write_state"], "orphan": False,
                  "workspace": value, "newWritesRevoked": False, "noOpenWriteHandles": False,

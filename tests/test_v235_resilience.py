@@ -614,6 +614,7 @@ class SingleCardRetryPoolTests(unittest.TestCase):
         import tempfile
         from contextlib import closing
         import scripts.six_host_shared_pilot as shp
+        from trisession.core import canonical, digest
 
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)
@@ -638,25 +639,60 @@ class SingleCardRetryPoolTests(unittest.TestCase):
             ledger = state / "real" / "hub.sqlite3"
             summary = str(state / "codex-summary")
             wt_a = str(attempts / "A")
+            ag_card = {
+                "requestId": "start-" + "1" * 32,
+                "deploymentId": policy["deployment_id"],
+                "ledgerId": policy["ledger_instance_id"],
+                "draft": {
+                    "leadRole": "antigravity",
+                    "cards": [{"cardId": "c1", "eligibleRoles": ["dsh"]}],
+                    "executionModes": {"dsh": "cli"},
+                },
+            }
+            codex_card = {
+                "requestId": "start-" + "2" * 32,
+                "deploymentId": policy["deployment_id"],
+                "ledgerId": policy["ledger_instance_id"],
+                "draft": {
+                    "leadRole": "codex",
+                    "cards": [{"cardId": "c1", "eligibleRoles": ["dsh"]}],
+                    "executionModes": {"dsh": "cli"},
+                },
+            }
             with closing(sqlite3.connect(ledger)) as db:
                 db.execute("CREATE TABLE ledger_meta(id INTEGER, deployment_id TEXT, ledger_instance_id TEXT)")
                 db.execute("INSERT INTO ledger_meta VALUES(1,?,?)", (policy["deployment_id"], policy["ledger_instance_id"]))
                 db.execute(
+                    "CREATE TABLE shared_task_drafts(request_id TEXT, state TEXT, task_id TEXT, card_json TEXT, args_sha TEXT)"
+                )
+                db.execute(
+                    "CREATE TABLE task_preauthorizations(request_id TEXT, task_id TEXT, revoked INTEGER, displayed_digest TEXT)"
+                )
+                for tid, card_obj in (("T-pool-1", ag_card), ("T-pool-2", codex_card)):
+                    args_sha = digest(card_obj["draft"])
+                    card_obj["argsSha"] = args_sha
+                    disp = digest({k: v for k, v in card_obj.items() if k != "displayedDigest"})
+                    card_obj["displayedDigest"] = disp
+                    raw_c = canonical(card_obj)
+                    db.execute("INSERT INTO shared_task_drafts VALUES(?,?,?,?,?)", (card_obj["requestId"], "committed", tid, raw_c, args_sha))
+                    db.execute("INSERT INTO task_preauthorizations VALUES(?,?,0,?)", (card_obj["requestId"], tid, disp))
+                db.execute("CREATE TABLE receipts(task_id TEXT, role TEXT, attempt_no TEXT, kind TEXT)")
+                db.execute(
                     "CREATE TABLE attempts(task_id TEXT,role TEXT,attempt_no TEXT,state TEXT,write_state TEXT,"
                     "target_workspace TEXT,target_workspace_real TEXT,target_workspace_dev TEXT,"
-                    "target_workspace_ino TEXT,worktree_json TEXT)"
+                    "target_workspace_ino TEXT,worktree_json TEXT,native_delivery_json TEXT,detail TEXT,delivery_id TEXT)"
                 )
                 db.execute(
-                    "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    ("T-pool-1", "antigravity", "1", "handed_back", "closed", summary, summary, "42", "9", "{}"),
+                    "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("T-pool-1", "antigravity", "1", "handed_back", "not_delivered", summary, summary, "42", "9", "{}", "", "coordinator_aggregate", ""),
                 )
                 db.execute(
-                    "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    ("T-pool-2", "codex", "1", "handed_back", "closed", summary, summary, "42", "9", ""),
+                    "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("T-pool-2", "codex", "1", "handed_back", "not_delivered", summary, summary, "42", "9", "", "", "coordinator_aggregate", ""),
                 )
                 db.execute(
-                    "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    ("T-leaf-1", "dsh", "1", "handed_back", "stopped", wt_a, wt_a, "42", "1", '{"branch":"b"}'),
+                    "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("T-leaf-1", "dsh", "1", "handed_back", "stopped", wt_a, wt_a, "42", "1", '{"branch":"b"}', "", "", "DEL-1"),
                 )
                 db.commit()
 
@@ -672,7 +708,14 @@ class SingleCardRetryPoolTests(unittest.TestCase):
                         raise AssertionError("writable")
 
             def identity(path):
-                return {"ok": True, "hasReparseAncestor": False, "realPath": str(Path(path)), "device": 42, "inode": 1}
+                p = Path(path)
+                return {
+                    "ok": True,
+                    "hasReparseAncestor": False,
+                    "realPath": str(p),
+                    "device": 42,
+                    "inode": 9 if p.name == "codex-summary" else 1,
+                }
 
             with mock.patch.object(shp, "_PROGRAM_DATA", data), \
                  mock.patch("trisession.admin_auth.verify_protected_path", return_value=True), \
@@ -682,12 +725,31 @@ class SingleCardRetryPoolTests(unittest.TestCase):
                 self.assertTrue(res["writeAccessRevoked"])
                 self.assertEqual([w["role"] for w in res["worktrees"]], ["dsh"])
 
-                # Non-controller worker pointing to codex-summary MUST fail closed!
+                # Failure case 1: write_state='writing' MUST fail closed
                 with closing(sqlite3.connect(ledger)) as db:
+                    db.execute("UPDATE attempts SET write_state='writing' WHERE task_id='T-pool-1'")
+                    db.commit()
+                self.assertFalse(shp._seal_shared_worktrees_after_stopped(policy)["writeAccessRevoked"])
+
+                # Failure case 2: drifted frozen inode MUST fail closed
+                with closing(sqlite3.connect(ledger)) as db:
+                    db.execute("UPDATE attempts SET write_state='not_delivered', target_workspace_ino='999' WHERE task_id='T-pool-1'")
+                    db.commit()
+                self.assertFalse(shp._seal_shared_worktrees_after_stopped(policy)["writeAccessRevoked"])
+
+                # Failure case 3: worker claim receipt present MUST fail closed
+                with closing(sqlite3.connect(ledger)) as db:
+                    db.execute("UPDATE attempts SET target_workspace_ino='9' WHERE task_id='T-pool-1'")
+                    db.execute("INSERT INTO receipts VALUES('T-pool-1','antigravity','1','claim')")
+                    db.commit()
+                self.assertFalse(shp._seal_shared_worktrees_after_stopped(policy)["writeAccessRevoked"])
+
+                # Failure case 4: unapproved leadRole mismatch (antigravity on codex-led task) MUST fail closed
+                with closing(sqlite3.connect(ledger)) as db:
+                    db.execute("DELETE FROM receipts")
                     db.execute(
-                        "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        ("T-bad", "dsh", "1", "claimed", "writing", summary, summary, "42", "9", "{}"),
+                        "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        ("T-pool-2", "antigravity", "1", "handed_back", "not_delivered", summary, summary, "42", "9", "{}", "", "coordinator_aggregate", ""),
                     )
                     db.commit()
-                res_bad = shp._seal_shared_worktrees_after_stopped(policy)
-                self.assertFalse(res_bad["writeAccessRevoked"])
+                self.assertFalse(shp._seal_shared_worktrees_after_stopped(policy)["writeAccessRevoked"])
