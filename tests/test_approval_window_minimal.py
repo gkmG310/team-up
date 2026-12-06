@@ -383,3 +383,89 @@ class ApprovalWindowMinimalTests(unittest.TestCase):
         self.assertNotIn("play_arrival_chime", show_fn)
         self.assertNotIn("play_arrival_chime", focus_fn)
         self.assertIn('if action == "show":\n            _show_window_now()\n            play_arrival_chime()', apply_fn)
+
+    def test_unified_batch_approval_ordering_gesture_lock_and_scroll_gate(self):
+        pol = {"_ui_source": "local_policy", "_ui_kind": "local_policy", "requestId": "pol-1", "target_policy": "turbo"}
+        sw_lead = {
+            "_ui_source": "coordinator",
+            "_ui_kind": "switch_lead",
+            "tool": "switch_lead",
+            "requestId": "adminreq-" + "1" * 32,
+            "displayedDigest": "dig-lead",
+            "adminRequest": {"kind": "switch_lead"},
+        }
+        prov = {
+            "_ui_source": "local_provider_switch",
+            "_ui_kind": "local_provider_switch",
+            "requestId": "sw-1",
+            "role": "dsh",
+            "appType": "opencode",
+            "providerId": "p1",
+            "providerName": "P1",
+            "settingsDigest": "a" * 64,
+            "targetFiles": [r"C:\Users\Test\config.json"],
+        }
+        start = {
+            "_ui_source": "coordinator",
+            "_ui_kind": "propose_task",
+            "tool": "propose_task",
+            "requestId": "start-" + "2" * 32,
+            "displayedDigest": "dig-start",
+            "draft": {"title": "T", "scope": "S", "plan": []},
+        }
+        accept = {
+            "_ui_source": "coordinator",
+            "_ui_kind": "accept_task",
+            "tool": "accept_task",
+            "requestId": "final-" + "3" * 32,
+            "displayedDigest": "dig-accept",
+            "branches": [{"role": "dsh"}],
+        }
+
+        ordered = approval_window._batch_ordered_items([accept, start, prov, sw_lead, pol])
+        self.assertEqual([it["requestId"] for it in ordered], [
+            pol["requestId"], accept["requestId"], sw_lead["requestId"], start["requestId"], prov["requestId"],
+        ])
+
+        # Batch gesture lock is order-independent for same set, fails closed on missing digest,
+        # and mismatches immediately if any card sneaks in or mutates
+        tok_ab = approval_window._batch_gesture_lock_token([sw_lead, pol], "approve")
+        tok_ba = approval_window._batch_gesture_lock_token([pol, sw_lead], "approve")
+        self.assertIsNotNone(tok_ab)
+        self.assertEqual(tok_ab, tok_ba)
+        self.assertNotEqual(tok_ab, approval_window._batch_gesture_lock_token([sw_lead, pol, start], "approve"))
+        self.assertNotEqual(tok_ab, approval_window._batch_gesture_lock_token([sw_lead, pol], "reject"))
+        mutated_lead = dict(sw_lead, displayedDigest="dig-tampered")
+        self.assertNotEqual(tok_ab, approval_window._batch_gesture_lock_token([mutated_lead, pol], "approve"))
+        self.assertIsNone(approval_window._batch_gesture_lock_token([], "approve"))
+        self.assertIsNone(approval_window._batch_gesture_lock_token([{"_ui_source": "coordinator", "requestId": "bad"}], "approve"))
+
+        # Low-risk-only batch needs no scroll; mixed batch with start/accept requires single scroll to bottom
+        self.assertFalse(approval_window._batch_requires_details([pol, sw_lead, prov]))
+        self.assertTrue(approval_window._batch_details_viewed([pol, sw_lead, prov], 0.0, details_open=False))
+        self.assertTrue(approval_window._batch_requires_details([sw_lead, start]))
+        self.assertFalse(approval_window._batch_details_viewed([sw_lead, start], 0.5, details_open=True))
+        self.assertFalse(approval_window._batch_details_viewed([sw_lead, start], 1.0, details_open=False))
+        self.assertTrue(approval_window._batch_details_viewed([sw_lead, start], 1.0, details_open=True))
+
+        # Summary formatting
+        self.assertEqual(
+            approval_window._summarize_batch_outcomes([("切主控", "approved", ""), ("改策略", "approved", "")], "approve"),
+            "已一次性批准 2 项并记入历史",
+        )
+        partial = approval_window._summarize_batch_outcomes(
+            [("切主控", "approved", ""), ("起跑", "error", "expired")], "approve"
+        )
+        self.assertIn("1/2", partial)
+        self.assertIn("expired", partial)
+
+    def test_approval_decided_event_kind_and_standby_label_contract(self):
+        from trisession import chat_events
+
+        self.assertIn("approval_decided", chat_events.EVENT_KINDS)
+        wb = (Path(__file__).resolve().parents[1] / "window" / "kimi_vendor" / "workbench.js").read_text(encoding="utf-8")
+        sse_block = wb[wb.index("const sseEventKinds = ["):wb.index("];", wb.index("const sseEventKinds = ["))]
+        self.assertIn('"approval_decided"', sse_block)
+        self.assertIn('ev.kind === "approval_decided"', wb)
+        self.assertIn('actionKind === "approval-receipt"', wb)
+        self.assertIn("候补待命 (0卡)", wb)

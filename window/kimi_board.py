@@ -2002,9 +2002,240 @@ def make_handler(
                 dedup_key=f"snap_task_completed:{canon_tid}",
             )
 
+    approval_reply_lock = threading.Lock()
+    approval_reply_state: dict[str, Any] = {
+        "initialized": False,
+        "in_flight": False,
+        "seen": set(),
+        "order": deque(),
+        "tracked_admin": {},
+        "last_poll": 0.0,
+        "last_hint": None,
+    }
+
+    def _track_admin_request(request_id: Any, *, kind: str, title: str, project_id: str = "") -> None:
+        if not isinstance(request_id, str) or not re.fullmatch(r"adminreq-[0-9a-f]{32}", request_id):
+            return
+        with approval_reply_lock:
+            tracked = approval_reply_state["tracked_admin"]
+            tracked[request_id] = {
+                "kind": kind,
+                "title": str(title or kind).strip()[:160],
+                "project_id": project_id if project_store._PROJECT_ID_RE.fullmatch(project_id) else "",
+            }
+            while len(tracked) > 64:
+                tracked.pop(next(iter(tracked)), None)
+
+    def _collect_decided_approvals(snapshot: dict[str, Any] | None) -> tuple[list[dict[str, str]], bool]:
+        rows: list[dict[str, str]] = []
+        any_coord_ok = False
+        if callable(draft_call):
+            project_ids: list[str] = []
+            snap_proj = ""
+            if isinstance(snapshot, dict):
+                snap_task = snapshot.get("task") if isinstance(snapshot.get("task"), dict) else {}
+                snap_proj = str(snapshot.get("projectId") or snap_task.get("projectId") or "").strip()
+            if project_store._PROJECT_ID_RE.fullmatch(snap_proj):
+                project_ids.append(snap_proj)
+            if shared or db_state["path"] is not None:
+                try:
+                    with db_lock, closing(_open_wb_db()) as conn:
+                        for p in project_store.list_projects(conn):
+                            pid = str(p.get("id") or "")
+                            if not p.get("archived") and project_store._PROJECT_ID_RE.fullmatch(pid) and pid not in project_ids:
+                                project_ids.append(pid)
+                except (sqlite3.Error, OSError):
+                    pass
+            if project_store.DEFAULT_PROJECT_ID not in project_ids:
+                project_ids.append(project_store.DEFAULT_PROJECT_ID)
+            for pid in project_ids[:8]:
+                try:
+                    res = draft_call("approval_history_summary", limit=25, project_id=pid)
+                    if isinstance(res, dict) and res.get("ok") is True and isinstance(res.get("items"), list):
+                        any_coord_ok = True
+                        for item in res["items"]:
+                            if not isinstance(item, dict):
+                                continue
+                            outcome = str(item.get("outcome") or "").strip().lower()
+                            if outcome not in ("approved", "used", "rejected", "expired", "stale"):
+                                continue
+                            req_id = str(item.get("request_id") or item.get("id") or "").strip()
+                            kind = str(item.get("kind") or "approval").strip()
+                            if not req_id:
+                                continue
+                            meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+                            raw_tid = str(item.get("task_id") or meta.get("task_id") or "").strip()
+                            rows.append({
+                                "kind": kind,
+                                "request_id": req_id,
+                                "outcome": outcome,
+                                "outcome_label": str(item.get("outcome_label") or ("已批准" if outcome in ("approved", "used") else "已拒绝" if outcome == "rejected" else "已失效")).strip(),
+                                "title": str(item.get("title") or item.get("kind_label") or req_id).strip()[:160],
+                                "project_id": str(item.get("project_id") or pid).strip(),
+                                "task_id": raw_tid,
+                            })
+                except Exception:
+                    pass
+            with approval_reply_lock:
+                tracked_copy = list(approval_reply_state["tracked_admin"].items())
+            resolved_admin_ids: list[str] = []
+            for admin_req_id, info in tracked_copy:
+                try:
+                    res = draft_call("approval_history_summary", limit=1, project_id=info["project_id"] or project_store.DEFAULT_PROJECT_ID, task_ref=admin_req_id)
+                    if isinstance(res, dict) and res.get("ok") is True and isinstance(res.get("items"), list):
+                        any_coord_ok = True
+                        if not res["items"]:
+                            continue
+                        item = res["items"][0]
+                        outcome = str(item.get("outcome") or "").strip().lower()
+                        if outcome in ("approved", "used", "rejected", "expired", "stale"):
+                            resolved_admin_ids.append(admin_req_id)
+                            rows.append({
+                                "kind": info["kind"] or str(item.get("kind") or "policy"),
+                                "request_id": admin_req_id,
+                                "outcome": outcome,
+                                "outcome_label": str(item.get("outcome_label") or ("已批准" if outcome in ("approved", "used") else "已拒绝" if outcome == "rejected" else "已失效")).strip(),
+                                "title": info["title"] or str(item.get("title") or admin_req_id).strip()[:160],
+                                "project_id": info["project_id"],
+                                "task_id": "",
+                            })
+                except Exception:
+                    continue
+            if resolved_admin_ids:
+                with approval_reply_lock:
+                    for rid in resolved_admin_ids:
+                        approval_reply_state["tracked_admin"].pop(rid, None)
+        sw_store = switch_queue
+        if sw_store is not None:
+            for st_name, out_k, out_lbl in (("applied", "used", "已批准"), ("rejected", "rejected", "已拒绝")):
+                try:
+                    sw_rows = sw_store.list_items(status=st_name) or []
+                except Exception:
+                    sw_rows = []
+                for req in sw_rows[-15:]:
+                    if not isinstance(req, dict):
+                        continue
+                    req_id = str(req.get("requestId") or "").strip()
+                    if not req_id:
+                        continue
+                    role = str(req.get("role") or "").strip()
+                    prov = str(req.get("providerName") or req.get("providerId") or "").strip()
+                    rows.append({
+                        "kind": "provider_switch",
+                        "request_id": req_id,
+                        "outcome": out_k,
+                        "outcome_label": out_lbl,
+                        "title": f"切换 {role} 配置至「{prov}」" if role or prov else "配置切换",
+                        "project_id": "",
+                        "task_id": "",
+                    })
+        return rows, any_coord_ok
+
+    def _sync_approval_decided_events(snapshot: dict[str, Any] | None) -> None:
+        """Automatically push SSE reply notifications whenever any manual approval reaches a terminal decision."""
+        if not callable(draft_call) and switch_queue is None:
+            return
+        now = time.monotonic()
+        snap_task = snapshot.get("task") if isinstance(snapshot, dict) and isinstance(snapshot.get("task"), dict) else {}
+        sd = snapshot.get("stardust") if isinstance(snapshot, dict) and isinstance(snapshot.get("stardust"), dict) else {}
+        q_counts = sd.get("queueCounts") if isinstance(sd.get("queueCounts"), dict) else {}
+        hint = (
+            q_counts.get("pending"),
+            snapshot.get("controlRole") if isinstance(snapshot, dict) else None,
+            snapshot.get("approvalPolicy") if isinstance(snapshot, dict) else None,
+            len(approval_reply_state["tracked_admin"]),
+        )
+        with approval_reply_lock:
+            if approval_reply_state["in_flight"]:
+                return
+            initialized = approval_reply_state["initialized"]
+            changed_hint = hint != approval_reply_state["last_hint"]
+            if initialized and not changed_hint and (now - approval_reply_state["last_poll"]) < 2.0:
+                return
+            approval_reply_state["in_flight"] = True
+            approval_reply_state["last_poll"] = now
+            approval_reply_state["last_hint"] = hint
+        try:
+            decided, any_coord_ok = _collect_decided_approvals(snapshot)
+        finally:
+            with approval_reply_lock:
+                approval_reply_state["in_flight"] = False
+        new_items: list[dict[str, str]] = []
+        with approval_reply_lock:
+            seen = approval_reply_state["seen"]
+            order = approval_reply_state["order"]
+            if not approval_reply_state["initialized"]:
+                if callable(draft_call) and not any_coord_ok:
+                    return
+                for row in decided:
+                    dedup_out = "approved" if row["outcome"] in ("approved", "used") else row["outcome"]
+                    key = f"{row['kind']}:{row['request_id']}:{dedup_out}"
+                    if key not in seen:
+                        seen.add(key)
+                        order.append(key)
+                approval_reply_state["initialized"] = True
+                return
+            for row in decided:
+                dedup_out = "approved" if row["outcome"] in ("approved", "used") else row["outcome"]
+                key = f"{row['kind']}:{row['request_id']}:{dedup_out}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                order.append(key)
+                while len(order) > 500:
+                    old = order.popleft()
+                    seen.discard(old)
+                new_items.append(row)
+        if not new_items:
+            return
+        snap_proj = str(
+            (snapshot.get("projectId") if isinstance(snapshot, dict) else "")
+            or snap_task.get("projectId")
+            or project_store.DEFAULT_PROJECT_ID
+        )
+        if not project_store._PROJECT_ID_RE.match(snap_proj):
+            snap_proj = project_store.DEFAULT_PROJECT_ID
+        for row in new_items:
+            proj = row["project_id"] if project_store._PROJECT_ID_RE.match(row["project_id"]) else snap_proj
+            tid = row["task_id"] or "TASK-00000000"
+            dedup_out = "approved" if row["outcome"] in ("approved", "used") else row["outcome"]
+            reply_text = f"审批结果 · {row['outcome_label']}：{row['title']}"
+            ev_id = f"approval:{row['kind']}:{row['request_id']}:{dedup_out}"
+            try:
+                _publish_event(
+                    project_id=proj,
+                    task_id=tid,
+                    sender_role="workbench",
+                    kind="approval_decided",
+                    text=reply_text,
+                    event_id=ev_id,
+                    meta={
+                        "approvalKind": row["kind"],
+                        "requestId": row["request_id"],
+                        "outcome": row["outcome"],
+                        "outcomeLabel": row["outcome_label"],
+                        "title": row["title"],
+                    },
+                )
+                if row["kind"] in ("switch_lead", "policy", "provider_switch", "rebind_session"):
+                    _publish_event(
+                        project_id=proj,
+                        task_id=tid,
+                        sender_role="workbench",
+                        kind="workbench_sync",
+                        text="",
+                        event_id=f"approval-sync:{row['kind']}:{row['request_id']}:{dedup_out}",
+                    )
+            except ValueError:
+                pass
+
     def _project_protected_snapshot_events(snapshot: dict[str, Any] | None) -> None:
         """Project verified member claim/handback/block events strictly from protected coordinator snapshots."""
         _reconcile_pending_draft_links()
+        try:
+            _sync_approval_decided_events(snapshot)
+        except Exception:
+            pass
         for item in _collect_snapshot_events(snapshot):
             if item["event_id"] in baseline_coord_ids:
                 continue
@@ -5784,6 +6015,11 @@ def make_handler(
                         req_state = str(coord_res.get("state") or "pending")
                         applied = req_state == "approved"
                         status_val = "pending_approval" if req_state == "pending" else req_state
+                        _track_admin_request(
+                            coord_res.get("requestId"),
+                            kind="policy",
+                            title=f"调整审批策略为「{pending.get('target_label') or pending['target_policy']}」",
+                        )
                         self._draft_json(202, {
                             "ok": True,
                             **pending,
@@ -5880,6 +6116,20 @@ def make_handler(
                 status = 409 if code in ("idempotency_conflict", "rebind_in_progress", "rebind_write_locked", "rebind_active_attempt", "target_binding_required", "target_binding_expired", "target_binding_unverified") else 400 if code in ("bad_role", "rebind_bad_request", "approval_bad_request", "bad_task_draft") else 403 if "denied" in code else 503
                 self._draft_error(status, code)
                 return
+            admin_kind = "switch_lead" if op == "enqueue_controller_switch" else "rebind_session" if op == "enqueue_rebind_request" else op
+            admin_title = (
+                f"切换总负责为 {payload.get('target_role', '')}"
+                if admin_kind == "switch_lead"
+                else f"重新绑定 {payload.get('role', '')} 会话"
+                if admin_kind == "rebind_session"
+                else admin_kind
+            )
+            _track_admin_request(
+                result.get("requestId"),
+                kind=admin_kind,
+                title=admin_title,
+                project_id=str(payload.get("project_id") or ""),
+            )
             self._draft_json(202, {
                 "ok": True,
                 "requestId": result["requestId"],

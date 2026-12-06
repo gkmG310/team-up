@@ -984,6 +984,75 @@ def _gesture_lock_token(item: dict | None, decision: str) -> tuple | None:
     return ("coordinator", kind, req_id, digest_val, decision)
 
 
+def _batch_sort_priority(item: dict) -> int:
+    """Dependency-safe order: policy -> rebind -> accept -> switch_lead -> cli_repin -> start -> local_provider_switch."""
+    if _is_local_policy_item(item):
+        return 0
+    if _is_local_provider_switch_item(item):
+        return 6
+    adm = item.get("adminRequest") if isinstance(item.get("adminRequest"), dict) else {}
+    akind = str(adm.get("kind") or item.get("tool") or "")
+    if akind == "policy":
+        return 0
+    if akind == "rebind_session":
+        return 1
+    if akind == "accept_task":
+        return 2
+    if akind == "switch_lead":
+        return 3
+    if akind == "cli_repin":
+        return 4
+    if akind in ("propose_task", "start_task"):
+        return 5
+    return 7
+
+
+def _batch_ordered_items(items: list[dict]) -> list[dict]:
+    return sorted(items, key=lambda it: (_batch_sort_priority(it), str(it.get("requestId") or "")))
+
+
+def _batch_gesture_lock_token(items: list[dict], decision: str) -> tuple | None:
+    if not items or decision not in ("approve", "reject"):
+        return None
+    tokens = []
+    for item in items:
+        tok = _gesture_lock_token(item, decision)
+        if tok is None:
+            return None
+        tokens.append(tok)
+    return ("batch", decision, tuple(sorted(tokens, key=repr)))
+
+
+def _batch_requires_details(items: list[dict]) -> bool:
+    return any(details_required_for_card(it) for it in items)
+
+
+def _batch_details_viewed(items: list[dict], visible_end: float, *, details_open: bool) -> bool:
+    if not items:
+        return False
+    if not _batch_requires_details(items):
+        return True
+    return bool(details_open) and float(visible_end) >= 0.999
+
+
+def _summarize_batch_outcomes(outcomes: list[tuple[str, str, str]], decision: str) -> str:
+    total = len(outcomes)
+    if total == 0:
+        return ""
+    ok_items = [o for o in outcomes if o[1] in ("approved", "rejected")]
+    failed_items = [o for o in outcomes if o[1] not in ("approved", "rejected")]
+    if not failed_items:
+        verb = "批准" if decision == "approve" else "拒绝"
+        if total == 1:
+            detail = ok_items[0][2]
+            return detail or f"已{verb}并记入历史"
+        return f"已一次性{verb} {total} 项并记入历史"
+    fail_desc = "；".join(f"{t}: {d or st}" for t, st, d in failed_items[:2])
+    if len(failed_items) > 2:
+        fail_desc += f" 等 {len(failed_items)} 项"
+    return f"批量处理完成：成功 {len(ok_items)}/{total} 项（未生效：{fail_desc}）"
+
+
 def _approval_preview(value: str, limit: int) -> str:
     compact = " ".join(value.split())
     return compact if len(compact) <= limit else compact[:limit - 1] + "…"
@@ -1294,6 +1363,8 @@ def run_window(
     displayed_key: tuple | None = None
     last_rendered_key: tuple | None = None
     last_rendered_details: list[tuple[str, str]] | None = None
+    unselected_keys: set[tuple] = set()
+    last_batch_list_sig: tuple | None = None
     poll_error_active = False
     render_error_active = False
     history_error_active = False
@@ -1405,6 +1476,32 @@ def run_window(
 
     roles_row = tk.Frame(card_box, bg=bg_card)
     roles_row.pack(fill=tk.X, pady=(0, _px(6)))
+
+    # Height-capped scrollable container for batch checklist so 10+ pending items never squish the details body to 0px.
+    batch_list_wrap = tk.Frame(card_box, bg=bg_card)
+    batch_list_canvas = tk.Canvas(
+        batch_list_wrap, bg=bg_card, highlightthickness=0, borderwidth=0, height=_px(136)
+    )
+    batch_list_scroll = ttk.Scrollbar(batch_list_wrap, orient=tk.VERTICAL, command=batch_list_canvas.yview)
+    batch_list_box = tk.Frame(batch_list_canvas, bg=bg_card)
+    batch_list_win = batch_list_canvas.create_window((0, 0), window=batch_list_box, anchor="nw")
+
+    def _on_batch_box_configure(_e=None):
+        batch_list_canvas.configure(scrollregion=batch_list_canvas.bbox("all"))
+        req_h = max(_px(44), min(_px(160), batch_list_box.winfo_reqheight()))
+        batch_list_canvas.configure(height=req_h)
+        if batch_list_box.winfo_reqheight() > _px(160):
+            if not batch_list_scroll.winfo_manager():
+                batch_list_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        elif batch_list_scroll.winfo_manager():
+            batch_list_scroll.pack_forget()
+
+    batch_list_box.bind("<Configure>", _on_batch_box_configure)
+    batch_list_canvas.bind(
+        "<Configure>", lambda e: batch_list_canvas.itemconfigure(batch_list_win, width=max(1, e.width))
+    )
+    batch_list_canvas.configure(yscrollcommand=batch_list_scroll.set)
+    batch_list_canvas.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     challenge_copy_btn = tk.Label(
         card_box, text="复制挑战码", bg=bg_soft, fg=fg_accent, font=font_small, padx=_px(10), pady=_px(4), cursor="hand2"
@@ -1637,13 +1734,52 @@ def run_window(
             return 0.0
         return body.yview()[1]
 
+    def _selected_pending_items() -> list[dict]:
+        items = _unified_pending_items()
+        if len(items) <= 1:
+            return items
+        selected = []
+        for it in items:
+            tok = _gesture_lock_token(it, "approve")
+            if tok is not None and tok not in unselected_keys:
+                selected.append(it)
+        return selected
+
     def _sync_approve_visual() -> None:
-        item = _active_item()
-        if item is None:
+        items = _unified_pending_items()
+        if not items:
             return
         if decision_in_flight:
             approve_btn.configure(bg="#93C5FD", cursor="arrow")
             reject_btn.configure(cursor="arrow")
+            return
+        if len(items) > 1:
+            selected = _selected_pending_items()
+            sel_cnt = len(selected)
+            approve_btn.configure(text=f"批准已选 ({sel_cnt})" if sel_cnt else "请先勾选审批项")
+            reject_btn.configure(text=f"拒绝已选 ({sel_cnt})" if sel_cnt else "拒绝")
+            if sel_cnt == 0:
+                approve_btn.configure(bg="#93C5FD", cursor="arrow")
+                reject_btn.configure(cursor="arrow")
+                details_hint_lbl.configure(text="请至少勾选 1 项待确认单", fg=fg_muted)
+                return
+            reject_btn.configure(cursor="hand2")
+            req_details = _batch_requires_details(selected)
+            viewed = _batch_details_viewed(selected, _details_visible_end(), details_open=details_open)
+            if req_details and not viewed:
+                approve_btn.configure(bg="#93C5FD", cursor="arrow")
+                details_hint_lbl.configure(text="滑到底部核对完所有勾选单后可一次批准", fg="#B45309")
+            else:
+                approve_btn.configure(bg=fg_accent, cursor="hand2")
+                details_hint_lbl.configure(
+                    text=f"已选 {sel_cnt} 项核对明细已完整展示" if (req_details and details_open) else f"已选 {sel_cnt} 项，点击一次即可合并提交",
+                    fg=fg_muted,
+                )
+            return
+        approve_btn.configure(text="批准")
+        reject_btn.configure(text="拒绝")
+        item = _active_item()
+        if item is None:
             return
         reject_btn.configure(cursor="hand2")
         req_details = details_required_for_card(item)
@@ -1717,7 +1853,7 @@ def run_window(
             label.pack(side=tk.LEFT, padx=(0, 6), pady=(0, 6))
 
     def _render_pending() -> None:
-        nonlocal pending_index, displayed_key, details_open, last_rendered_key, last_rendered_details, render_error_active
+        nonlocal pending_index, displayed_key, details_open, last_rendered_key, last_rendered_details, last_batch_list_sig, render_error_active
         _render_challenges()
         items = _unified_pending_items()
         challenge_active = len(items) == 0 and bool(challenge_text and challenge_expires > time.time())
@@ -1725,11 +1861,14 @@ def run_window(
         if not items and not challenge_active:
             _cancel_gestures()
             pager_row.pack_forget()
+            batch_list_wrap.pack_forget()
             card_box.pack_forget()
             empty_box.pack(expand=True, fill=tk.BOTH)
             displayed_key = None
             last_rendered_key = None
             last_rendered_details = None
+            last_batch_list_sig = None
+            unselected_keys.clear()
             if render_error_active:
                 render_error_active = False
                 _set_feedback("")
@@ -1740,6 +1879,7 @@ def run_window(
         if challenge_active:
             _cancel_gestures()
             pager_row.pack_forget()
+            batch_list_wrap.pack_forget()
             card_box.pack(fill=tk.BOTH, expand=True)
             card_badge.configure(text="一次性绑定码", bg="#DBEAFE", fg=fg_accent)
             card_time.configure(text="")
@@ -1759,6 +1899,7 @@ def run_window(
             displayed_key = None
             last_rendered_key = None
             last_rendered_details = None
+            last_batch_list_sig = None
             if render_error_active:
                 render_error_active = False
                 _set_feedback("")
@@ -1766,6 +1907,191 @@ def run_window(
             return
 
         challenge_copy_btn.pack_forget()
+        if len(items) > 1:
+            # Unified checklist batch mode: inspect all concurrent pending approvals in one scrollable list and approve in one click.
+            try:
+                ordered_items = _batch_ordered_items(items)
+                live_tokens = [_gesture_lock_token(it, "approve") for it in ordered_items]
+                if any(tok is None for tok in live_tokens):
+                    raise ValueError("invalid_approval_gesture_token")
+                unselected_keys.intersection_update({t for t in live_tokens if t is not None})
+                selected_items = [
+                    it for it, tok in zip(ordered_items, live_tokens)
+                    if tok is not None and tok not in unselected_keys
+                ]
+                new_key = _batch_gesture_lock_token(selected_items, "approve") if selected_items else ("batch", "empty", len(ordered_items))
+                if new_key != displayed_key:
+                    _cancel_gestures()
+                    details_open = True
+                card_box.pack(fill=tk.BOTH, expand=True)
+                pager_row.pack_forget()
+                card_badge.configure(text=f"合并审批 ({len(ordered_items)} 项)", bg="#DBEAFE", fg=fg_accent)
+                card_time.configure(text=f"已选 {len(selected_items)}/{len(ordered_items)}")
+                card_title.configure(text=f"当前有 {len(ordered_items)} 项待确认，核对后可一次全部批准")
+                card_summary.configure(text="默认全选，可点击下方条目勾选或取消单项；下方汇总列出全部核对明细。")
+                for w in roles_row.winfo_children():
+                    w.destroy()
+
+                list_sig = tuple(
+                    (_gesture_lock_token(it, "approve"), _gesture_lock_token(it, "approve") not in unselected_keys)
+                    for it in ordered_items
+                )
+                if list_sig != last_batch_list_sig:
+                    last_batch_list_sig = list_sig
+                    for w in batch_list_box.winfo_children():
+                        w.destroy()
+                    ctrl_row = tk.Frame(batch_list_box, bg=bg_card)
+                    ctrl_row.pack(fill=tk.X, pady=(0, _px(4)))
+                    all_selected = len(selected_items) == len(ordered_items)
+                    toggle_all_btn = tk.Label(
+                        ctrl_row,
+                        text="取消全选" if all_selected else "全选全部",
+                        bg=bg_soft,
+                        fg=fg_accent,
+                        font=font_small,
+                        padx=_px(8),
+                        pady=_px(2),
+                        cursor="hand2",
+                    )
+
+                    def _toggle_all(_e=None, currently_all=all_selected, all_toks=[_gesture_lock_token(it, "approve") for it in ordered_items]):
+                        if decision_in_flight:
+                            return
+                        _cancel_gestures()
+                        if currently_all:
+                            for t in all_toks:
+                                if t is not None:
+                                    unselected_keys.add(t)
+                        else:
+                            unselected_keys.clear()
+                        _render_pending()
+
+                    toggle_all_btn.bind("<Button-1>", _toggle_all)
+                    toggle_all_btn.pack(side=tk.LEFT)
+
+                    for it in ordered_items:
+                        vm_i = _card_kind_and_copy(it, policies)
+                        tok_i = _gesture_lock_token(it, "approve")
+                        is_sel = tok_i is not None and tok_i not in unselected_keys
+                        row_bg = "#EFF6FF" if is_sel else bg_soft
+                        row_f = tk.Frame(
+                            batch_list_box,
+                            bg=row_bg,
+                            highlightthickness=1,
+                            highlightbackground="#BFDBFE" if is_sel else border_subtle,
+                            padx=_px(8),
+                            pady=_px(4),
+                            cursor="hand2",
+                        )
+                        row_f.pack(fill=tk.X, pady=(0, _px(4)))
+                        chk_lbl = tk.Label(
+                            row_f,
+                            text="☑" if is_sel else "☐",
+                            bg=row_bg,
+                            fg=fg_accent if is_sel else fg_muted,
+                            font=font_body,
+                        )
+                        chk_lbl.pack(side=tk.LEFT, padx=(0, _px(6)))
+                        bdg_lbl = tk.Label(
+                            row_f,
+                            text=str(vm_i["badge"]),
+                            bg="#DBEAFE" if is_sel else bg_card,
+                            fg=fg_accent if is_sel else fg_secondary,
+                            font=font_small,
+                            padx=_px(6),
+                            pady=_px(1),
+                        )
+                        bdg_lbl.pack(side=tk.LEFT, padx=(0, _px(6)))
+                        ttl_txt = _approval_preview(str(vm_i["title"] or ""), 34)
+                        ttl_lbl = tk.Label(
+                            row_f,
+                            text=ttl_txt,
+                            bg=row_bg,
+                            fg=fg_primary if is_sel else fg_muted,
+                            font=font_small,
+                            anchor="w",
+                        )
+                        ttl_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+                        def _toggle_one(_e=None, target_tok=tok_i):
+                            if decision_in_flight or target_tok is None:
+                                return
+                            _cancel_gestures()
+                            if target_tok in unselected_keys:
+                                unselected_keys.remove(target_tok)
+                            else:
+                                unselected_keys.add(target_tok)
+                            _render_pending()
+
+                        for widget in (row_f, chk_lbl, bdg_lbl, ttl_lbl):
+                            widget.bind("<Button-1>", _toggle_one)
+
+                if not batch_list_wrap.winfo_manager():
+                    batch_list_wrap.pack(fill=tk.X, pady=(0, _px(6)), before=details_toggle_row)
+                _on_batch_box_configure()
+
+                combined_details: list[tuple[str, str]] = []
+                for idx_s, it in enumerate(selected_items, start=1):
+                    vm_s = _card_kind_and_copy(it, policies)
+                    combined_details.append((f"[{idx_s}/{len(selected_items)}] {vm_s['badge']}", str(vm_s["title"] or "")))
+                    if vm_s.get("summary"):
+                        combined_details.append(("说明", str(vm_s["summary"])))
+                    for k_d, v_d in vm_s["details"]:
+                        combined_details.append((k_d, v_d))
+                    if idx_s < len(selected_items):
+                        combined_details.append(("────────", "────────────────"))
+
+                if (last_rendered_key != new_key) or (last_rendered_details != combined_details):
+                    body.configure(state=tk.NORMAL)
+                    body.delete("1.0", tk.END)
+                    if not combined_details:
+                        body.insert(tk.END, "请先在上方勾选至少一项待确认单。")
+                    else:
+                        for idx_d, (k_d, v_d) in enumerate(combined_details):
+                            if idx_d > 0:
+                                body.insert(tk.END, "\n")
+                            body.insert(tk.END, f"{k_d}  ", "key")
+                            body.insert(tk.END, f"{v_d}")
+                    body.configure(state=tk.DISABLED)
+                    body.yview_moveto(0)
+                    last_rendered_key = new_key
+                    last_rendered_details = list(combined_details)
+
+                details_toggle_btn.configure(text="收起合并核对明细 ▴" if details_open else "查看合并核对明细 ▾")
+                if details_open:
+                    if not details_wrap.winfo_manager():
+                        details_wrap.pack(fill=tk.BOTH, expand=True, pady=(_px(6), 0))
+                else:
+                    if details_wrap.winfo_manager():
+                        details_wrap.pack_forget()
+                _render_chrome()
+                if details_open:
+                    app.update_idletasks()
+                    _sync_visible_scroll()
+                _sync_approve_visual()
+                displayed_key = new_key
+                if render_error_active:
+                    render_error_active = False
+                    _set_feedback("")
+            except Exception as exc:
+                _cancel_gestures()
+                displayed_key = None
+                last_rendered_key = None
+                last_rendered_details = None
+                last_batch_list_sig = None
+                render_error_active = True
+                batch_list_wrap.pack_forget()
+                card_box.pack_forget()
+                if footer.winfo_manager():
+                    footer.pack_forget()
+                    footer_sep.pack_forget()
+                safe_err = re.sub(r"[\r\n\t]+", " ", ops_engine._redact_text(str(exc))).strip()[:140]
+                _set_feedback(f"审批卡片渲染异常：{safe_err or type(exc).__name__}", fg=fg_danger)
+            return
+
+        batch_list_wrap.pack_forget()
+        last_batch_list_sig = None
+        unselected_keys.clear()
         pending_index = min(max(0, pending_index), len(items) - 1)
         item = items[pending_index]
         try:
@@ -2149,6 +2475,8 @@ def run_window(
             approve_btn.configure(bg="#93C5FD", cursor="arrow")
             _set_feedback("正在提交拒绝记录…")
 
+        local_q: queue.SimpleQueue = queue.SimpleQueue()
+
         def _worker() -> None:
             res = None
             comm_err = False
@@ -2162,11 +2490,11 @@ def run_window(
             except Exception:
                 comm_err = True
             finally:
-                decision_queue.put((res, comm_err))
+                local_q.put((res, comm_err))
 
         def _poll_decision_result() -> None:
             try:
-                res, comm_err = decision_queue.get_nowait()
+                res, comm_err = local_q.get_nowait()
             except queue.Empty:
                 if decision_in_flight:
                     try:
@@ -2183,6 +2511,148 @@ def run_window(
             return
         app.after(50, _poll_decision_result)
 
+    def _finish_batch_decision(outcomes: list[tuple[str, str, str]], decision: str, clear_policy: bool, clear_switch: bool, new_challenge: tuple[str, float] | None) -> None:
+        nonlocal active_policy_request, active_switch_request, decision_in_flight, challenge_text, challenge_expires, history_error_active
+        decision_in_flight = False
+        history_error_active = False
+        if clear_policy:
+            active_policy_request = None
+        if clear_switch:
+            active_switch_request = None
+        if new_challenge is not None:
+            challenge_text, challenge_expires = new_challenge
+        try:
+            if not app.winfo_exists():
+                return
+            approve_btn.configure(text="批准")
+            reject_btn.configure(text="拒绝", cursor="hand2")
+        except tk.TclError:
+            return
+        summary_msg = _summarize_batch_outcomes(outcomes, decision)
+        has_err = any(st not in ("approved", "rejected") for _, st, _ in outcomes)
+        _set_feedback(summary_msg, fg=fg_danger if has_err else fg_accent)
+        refresh(hide_delay_ms=1800)
+
+    def _decide_batch(selected_items: list[dict], decision: str) -> None:
+        nonlocal decision_in_flight
+        if decision_in_flight or not selected_items:
+            return
+        if decision == "approve":
+            if not _batch_details_viewed(selected_items, _details_visible_end(), details_open=details_open):
+                _set_feedback("请先滚动查看完整合并核对明细后再一次批准")
+                return
+        ordered = _batch_ordered_items(selected_items)
+        decision_in_flight = True
+        _cancel_gestures()
+        verb = "批准" if decision == "approve" else "拒绝"
+        approve_btn.configure(text=f"批量处理中 ({len(ordered)})…", bg="#93C5FD", cursor="arrow")
+        reject_btn.configure(cursor="arrow")
+        _set_feedback(f"正在一次性{verb} {len(ordered)} 项待确认单，请稍候…")
+
+        batch_q: queue.SimpleQueue = queue.SimpleQueue()
+
+        def _worker() -> None:
+            outcomes: list[tuple[str, str, str]] = []
+            clear_pol = False
+            clear_sw = False
+            got_challenge: tuple[str, float] | None = None
+            try:
+                for it in ordered:
+                    try:
+                        vm_i = _card_kind_and_copy(it, policies)
+                        short_t = _approval_preview(str(vm_i.get("title") or it.get("requestId") or ""), 24)
+                    except Exception:
+                        short_t = str(it.get("requestId") or "待确认单")[:24]
+                    if _is_local_policy_item(it):
+                        if decision == "approve":
+                            try:
+                                reply = activate_policy_change(call, it.get("target_policy"))
+                                if isinstance(reply, dict) and reply.get("ok"):
+                                    clear_pol = True
+                                    outcomes.append((short_t, "approved", "审批策略已生效"))
+                                else:
+                                    outcomes.append((short_t, "error", "策略切换未生效"))
+                            except Exception as exc:
+                                outcomes.append((short_t, "error", type(exc).__name__))
+                        else:
+                            clear_pol = True
+                            outcomes.append((short_t, "rejected", "已拒绝本次策略调整"))
+                        continue
+                    if _is_local_provider_switch_item(it):
+                        try:
+                            decide_provider_switch(
+                                provider_switch_store,
+                                it,
+                                decision,
+                                cc_switch_dir=cc_switch_dir,
+                                home_dir=home_dir,
+                                require_high_il=True,
+                            )
+                            clear_sw = True
+                            outcomes.append((
+                                short_t,
+                                "approved" if decision == "approve" else "rejected",
+                                "已确认配置切换" if decision == "approve" else "已拒绝配置切换",
+                            ))
+                        except Exception as exc:
+                            safe_e = re.sub(r"[\r\n\t]+", " ", ops_engine._redact_text(str(exc))).strip()[:60]
+                            outcomes.append((short_t, "error", safe_e or type(exc).__name__))
+                        continue
+                    req_id = it.get("requestId")
+                    disp_dig = it.get("displayedDigest")
+                    if not req_id or not disp_dig:
+                        outcomes.append((short_t, "error", "卡片字段无效"))
+                        continue
+                    binding = {"request_id": req_id, "displayed_digest": disp_dig}
+                    res = None
+                    try:
+                        res = call("approval_decide", **binding, decision=decision)
+                    except (OSError, ValueError):
+                        try:
+                            res = call("approval_decide", **binding, decision="status")
+                        except Exception:
+                            outcomes.append((short_t, "error", "连接中断"))
+                            continue
+                    except Exception:
+                        outcomes.append((short_t, "error", "提交异常"))
+                        continue
+                    if isinstance(res, dict) and res.get("challenge") and res.get("expiresAt"):
+                        try:
+                            got_challenge = (str(res["challenge"]), float(res["expiresAt"]))
+                        except (TypeError, ValueError):
+                            pass
+                    st = res.get("state") if isinstance(res, dict) else ""
+                    if st in ("approved", "committed", "issued", "used", "queued"):
+                        outcomes.append((short_t, "approved", "已批准并记入历史"))
+                    elif st == "rejected":
+                        outcomes.append((short_t, "rejected", "已拒绝并记入历史"))
+                    else:
+                        code = str(res.get("code") or st or "未生效") if isinstance(res, dict) else "未生效"
+                        outcomes.append((short_t, "error", code))
+            except Exception as exc:
+                outcomes.append(("批量提交", "error", type(exc).__name__))
+            finally:
+                batch_q.put((outcomes, decision, clear_pol, clear_sw, got_challenge))
+
+        def _poll_batch_result() -> None:
+            try:
+                outs, dec, cp, cs, ch = batch_q.get_nowait()
+            except queue.Empty:
+                if decision_in_flight:
+                    try:
+                        app.after(50, _poll_batch_result)
+                    except tk.TclError:
+                        pass
+                return
+            _finish_batch_decision(outs, dec, cp, cs, ch)
+
+        try:
+            threading.Thread(target=_worker, name="teamup-approval-batch-decide", daemon=True).start()
+        except Exception:
+            _finish_batch_decision([("批量提交", "error", "线程启动失败")], decision, False, False, None)
+            return
+        app.after(50, _poll_batch_result)
+
     def _matches_displayed(item: dict | None) -> bool:
         return (
             not decision_in_flight
@@ -2191,7 +2661,23 @@ def run_window(
             and _gesture_lock_token(item, "approve") == displayed_key
         )
 
+    def _matches_displayed_batch(selected: list[dict]) -> bool:
+        return (
+            not decision_in_flight
+            and displayed_key is not None
+            and bool(selected)
+            and _batch_gesture_lock_token(selected, "approve") == displayed_key
+        )
+
     def _on_press_approve(_event):
+        items = _unified_pending_items()
+        if len(items) > 1:
+            selected = _selected_pending_items()
+            if not _matches_displayed_batch(selected):
+                mouse.cancel()
+                return
+            mouse.press(_batch_gesture_lock_token(selected, "approve"))
+            return
         item = _active_item()
         if not _matches_displayed(item):
             mouse.cancel()
@@ -2200,12 +2686,27 @@ def run_window(
 
     def _on_release_approve(event):
         inside = 0 <= event.x < approve_btn.winfo_width() and 0 <= event.y < approve_btn.winfo_height()
+        items = _unified_pending_items()
+        if len(items) > 1:
+            selected = _selected_pending_items()
+            tok = _batch_gesture_lock_token(selected, "approve") if (inside and _matches_displayed_batch(selected)) else None
+            if mouse.release(tok) and selected:
+                _decide_batch(selected, "approve")
+            return
         item = _active_item()
         tok = _gesture_lock_token(item, "approve") if (inside and _matches_displayed(item)) else None
         if mouse.release(tok) and item is not None:
             _decide_item(item, "approve")
 
     def _on_press_reject(_event):
+        items = _unified_pending_items()
+        if len(items) > 1:
+            selected = _selected_pending_items()
+            if not _matches_displayed_batch(selected):
+                reject_mouse.cancel()
+                return
+            reject_mouse.press(_batch_gesture_lock_token(selected, "reject"))
+            return
         item = _active_item()
         if not _matches_displayed(item):
             reject_mouse.cancel()
@@ -2214,6 +2715,13 @@ def run_window(
 
     def _on_release_reject(event):
         inside = 0 <= event.x < reject_btn.winfo_width() and 0 <= event.y < reject_btn.winfo_height()
+        items = _unified_pending_items()
+        if len(items) > 1:
+            selected = _selected_pending_items()
+            tok = _batch_gesture_lock_token(selected, "reject") if (inside and _matches_displayed_batch(selected)) else None
+            if reject_mouse.release(tok) and selected:
+                _decide_batch(selected, "reject")
+            return
         item = _active_item()
         tok = _gesture_lock_token(item, "reject") if (inside and _matches_displayed(item)) else None
         if reject_mouse.release(tok) and item is not None:

@@ -72,6 +72,7 @@
     "user_followup",
     "lead_summary",
     "workbench_sync",
+    "approval_decided",
   ];
 
   const shell = document.getElementById("teamup-workbench");
@@ -815,6 +816,20 @@
             chipTone: "executing",
             col: "executing",
             planState: "executing",
+          };
+        }
+        const isStandbyEligible = roleId !== leadRole
+          && !pool.terminal
+          && !(roleRow && Number(roleRow.claimed || 0) > 0)
+          && Number(pool.counts?.claimed || 0) > 0
+          && pool.cards.some((c) => Array.isArray(c?.eligibleRoles) && c.eligibleRoles.includes(roleId));
+        if (isStandbyEligible) {
+          return {
+            statusKey: "pending",
+            statusText: "候补待命 (0卡)",
+            chipTone: "pending",
+            col: "backlog",
+            planState: "standby",
           };
         }
       }
@@ -5666,6 +5681,7 @@
     const warnLabel = task?.acceptanceState === "accepted_unchecked" ? "当前未核" : "已验收 · 待核";
     const subtaskStatusMap = {
       backlog: ["待开始", "is-backlog"],
+      standby: ["候补待命 (0卡)", "is-backlog"],
       queued: ["排队中", "is-backlog"],
       pending: ["待批准", "is-backlog"],
       executing: ["进行中", "is-executing"],
@@ -5944,6 +5960,9 @@
           statusText = ev.statusLabel || "历史已验收 · 当前待核";
         } else if (ev.actionKind === "unchecked") {
           statusText = ev.statusLabel || "历史已验收 · 当前未核";
+        } else if (ev.actionKind === "approval-receipt") {
+          statusText = ev.statusLabel || "审批回执";
+          statusCls = ev.approved ? "chat-msg-status-dot is-ok" : "chat-msg-status-dot is-muted";
         } else if (ev.actionKind === "confirm" && taskAccepted) {
           statusText = "历史说明";
           statusCls = "chat-msg-status-dot is-muted";
@@ -5952,7 +5971,7 @@
         head.append(node("strong", "主控"), node("span", statusText, statusCls));
         body.append(head, node("p", summaryBody, "chat-text"));
         const acts = node("div", "", "chat-msg-actions");
-        if (isActiveLiveSnapshotTask(task)) {
+        if (ev.actionKind !== "approval-receipt" && isActiveLiveSnapshotTask(task)) {
           const snapLead = getSnapshotLeadRole();
           const diffTarget = [...(diffRole?.options || [])].map((o) => o.value).find(Boolean)
             || (Array.isArray(window.SANYUAN_SAMPLE?.agents) ? window.SANYUAN_SAMPLE.agents.find((a) => a?.id && a.id !== snapLead)?.id : "")
@@ -9801,6 +9820,47 @@
     }
     if (ev.kind === "workbench_sync") {
       void syncWorkbench();
+      return;
+    }
+    if (ev.kind === "approval_decided") {
+      const evId = typeof ev.id === "string" && ev.id ? ev.id : "";
+      if (evId && seenPostEventIds.has(evId)) return;
+      if (evId) seenPostEventIds.add(evId);
+      const outcome = String(ev.meta?.outcome || "").toLowerCase();
+      const approved = outcome === "approved" || outcome === "used";
+      const replyText = String(ev.text || "").trim() || (approved ? "人工审批已通过" : "人工审批未通过");
+      const approvalKind = String(ev.meta?.approvalKind || "");
+      showToast(replyText, approved ? "ok" : "warn");
+      void loadOpsStatus();
+      void loadPendingDrafts();
+      if (approvalKind === "provider_switch") void refreshQuotasApi(false);
+      if (approvalKind === "switch_lead" || approvalKind === "policy") void syncWorkbench();
+      const evTid = typeof ev.taskId === "string" ? ev.taskId : "";
+      const evPid = typeof ev.projectId === "string" ? ev.projectId : "";
+      let target = (evTid && evTid !== "TASK-00000000")
+        ? (findTaskByRef(evTid, evPid) || findTaskByRef(evTid))
+        : null;
+      if (!target) {
+        const active = findActiveTask();
+        if (active && !active.archived && (!evPid || taskOwnerProjectId(active) === evPid)) {
+          target = active;
+        }
+      }
+      if (target && !target.archived && Array.isArray(target.events)) {
+        if (!evId || !target.events.some((e) => e._approvalEventId === evId)) {
+          target.events.push({
+            kind: "lead-summary",
+            actionKind: "approval-receipt",
+            _approvalEventId: evId,
+            approved,
+            statusLabel: String(ev.meta?.outcomeLabel || (approved ? "已批准" : "已拒绝")),
+            text: replyText,
+          });
+          if (activeView === "task" && findActiveTask() === target) {
+            renderActiveWorkspace();
+          }
+        }
+      }
       return;
     }
     if (ev.kind === "user_followup" && ev.meta?.source === "cli_agent") return;
