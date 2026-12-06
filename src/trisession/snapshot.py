@@ -717,6 +717,8 @@ _PUBLIC_KEYS = {
     "pause", "pauseActive", "pauseRole", "pauseRoleName", "pauseReason",
     "pauseNextStep", "label",
     "responseReceiptId", "acceptedId", "acceptanceId", "answer", "bodyText",
+    "liveProgress", "elapsedSec", "cpuSeconds", "outputBytes", "fsChanges",
+    "lastActivityAt", "lastTool", "tailLines",
 }
 
 
@@ -866,7 +868,11 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
             except DomainError:
                 pass
             approved = card["draft"] if card else None
-            timeline = dispatch_pool.public_timeline(conn, snapshot["scenarioId"], _public_ref("TASK", snapshot["scenarioId"]), approved)
+            from .headless_coordinator import public_live_progress
+            timeline = dispatch_pool.public_timeline(
+                conn, snapshot["scenarioId"], _public_ref("TASK", snapshot["scenarioId"]), approved,
+                live_progress=public_live_progress(runtime),
+            )
             if approved and "cards" in approved:
                 pool_ready = False
                 if timeline["terminal"]:
@@ -911,6 +917,8 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
                                    writeScope="scope:merge" if role == "codex" else "scope:branch")
         if not production:
             continue
+        if card and "cards" in card["draft"] and role in SUPPORTED_CLI_ROLES and not agent.get("executionMode"):
+            agent["executionMode"] = "cli"
         branch = service.branch(snapshot["scenarioId"], role)
         number = int(branch.get("current_attempt") or 0)
         attempt = service.attempt(snapshot["scenarioId"], role, number) if number else None

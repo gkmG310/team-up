@@ -393,6 +393,8 @@ main { padding: 16px 0 32px; }
 .task-nav-dot.is-executing { background: var(--executing); }
 .task-nav-dot.is-approval { background: var(--warn); }
 .task-nav-dot.is-done { background: var(--ok); }
+.task-nav-dot.is-cancelled { background: var(--ink-tertiary); opacity: 0.65; }
+.task-nav-dot.is-failed { background: var(--danger); }
 .task-nav-label { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .sidebar-foot {
@@ -738,6 +740,8 @@ main { padding: 16px 0 32px; }
 .col-dot.is-executing { background: var(--executing); }
 .col-dot.is-review { background: var(--warn); }
 .col-dot.is-done { background: var(--ok); }
+.col-dot.is-cancelled { background: var(--ink-tertiary); }
+.col-dot.is-failed { background: var(--danger); }
 .col-count { margin-left: auto; font-size: 11px; color: var(--ink-tertiary); font-variant-numeric: tabular-nums; }
 .kanban-col-body {
   flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 10px;

@@ -559,7 +559,7 @@ class HeadlessDesktopTests(unittest.TestCase):
                    "taskRole": "edit", "workspace": str(worktree),
                    "workspaceIdentity": [str(identity["dev"]), str(identity["ino"])]}
             for role, readback, mode, output in (
-                ("antigravity", {"status": "SUCCESS", "conversation_id": "ag-session"}, "--sandbox", "json"),
+                ("antigravity", {"status": "SUCCESS", "conversation_id": "ag-session"}, "--sandbox", "stream-json"),
                 ("kimicode", [{"role": "assistant", "content": "Done"},
                              {"type": "session.resume_hint", "session_id": "kc-session"}], "--prompt", "stream-json"),
             ):

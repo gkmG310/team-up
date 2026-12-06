@@ -637,12 +637,14 @@ def _reason(value):
     return value, _REASON_ZH.get(value, "执行待核" if not _CLI_EXIT.fullmatch(value) else "CLI 异常退出")
 
 
-def public_timeline(conn, task_id, task_ref, approved=None):
+def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=None):
     """Public per-card timeline for a current or historical protected task."""
     from .core import ROLE_TITLES, parse_timestamp
     from .lead_router import sanitize_draft_text
     from .readable_diff import redact_secrets_only
     from .snapshot import _publicize
+
+    progress_map = live_progress if isinstance(live_progress, dict) else {}
 
     task = conn.execute("SELECT created_at,status,updated_at FROM tasks WHERE task_id=?", (task_id,)).fetchone()
     if not task:
@@ -670,16 +672,29 @@ def public_timeline(conn, task_id, task_ref, approved=None):
                 "ORDER BY r.rescue,r.attempt", (task_id, item["cardId"]),
             ).fetchall()
             runs = []
+            card_live_progress = None
             for role, number, rescue, reason, commit, outcome, allocated, ended, phase, delivery, claim in rows:
+                delivery_obj = {}
+                try:
+                    parsed_delivery = json.loads(delivery or "{}")
+                    if isinstance(parsed_delivery, dict):
+                        delivery_obj = parsed_delivery
+                except ValueError:
+                    delivery_obj = {}
                 blocked = not outcome and phase == "needs_verification"
                 if blocked:
-                    reason = (json.loads(delivery or "{}").get("diagnostic") or {}).get("reasonCode")
+                    reason = (delivery_obj.get("diagnostic") or {}).get("reasonCode")
                 code, label = _reason(reason)
                 stopped = cancelled and not outcome
+                run_status = ("blocked_non_retryable" if blocked or stopped else "rework_failed" if outcome == "queued" else outcome or
+                              ("rescuing" if rescue else "executing"))
+                if run_status in ("executing", "rescuing"):
+                    lease_run_id = delivery_obj.get("run")
+                    if isinstance(lease_run_id, str) and lease_run_id in progress_map:
+                        card_live_progress = progress_map[lease_run_id]
                 runs.append({
                     "attempt": number, "kind": "rescue" if rescue else "worker", "role": role,
-                    "status": ("blocked_non_retryable" if blocked or stopped else "rework_failed" if outcome == "queued" else outcome or
-                               ("rescuing" if rescue else "executing")),
+                    "status": run_status,
                     "claimedAt": timestamp(allocated), "startedAt": timestamp(claim),
                     "endedAt": timestamp(task[2] if stopped else ended),
                     "reasonCode": "task_cancelled" if stopped else code, "reasonZh": "已取消" if stopped else label,
@@ -702,6 +717,7 @@ def public_timeline(conn, task_id, task_ref, approved=None):
                 "endedAt": last.get("endedAt"),
                 "commitSha": rows[-1][4] if rows and status in PASS_STATES else None,
                 "pathCount": len(item["paths"]), "runs": runs,
+                **({"liveProgress": card_live_progress} if card_live_progress and status in _ACTIVE else {}),
             })
         mode = "dynamic_pool"
     else:

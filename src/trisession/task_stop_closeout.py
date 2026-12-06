@@ -11,8 +11,11 @@ import time
 from .core import TERMINAL_TASK_STATES, DomainError, EXIT_BLOCKED, utcnow
 
 
-def _unverified():
-    return DomainError("cancel_stop_unconfirmed", "仍有执行端未确认停止，任务保留写锁", exit_code=EXIT_BLOCKED)
+def _unverified(pending_workers=None):
+    err = DomainError("cancel_stop_unconfirmed", "仍有执行端未确认停止，任务保留写锁", exit_code=EXIT_BLOCKED)
+    if pending_workers:
+        err.pending_workers = list(pending_workers)
+    return err
 
 
 def managed_runner_finished(lease):
@@ -42,6 +45,45 @@ def runner_interrupted_sealed(lease):
         and lease.get("interruptedRecovery") is True
         and (lease.get("diagnostic") or {}).get("reasonCode") == "headless_runner_interrupted"
     )
+
+
+def _safe_pending_reason(exc: BaseException) -> str:
+    if isinstance(exc, DomainError):
+        code = str(getattr(exc, "code", "") or "")
+        if re.fullmatch(r"[a-z0-9_]{1,48}", code):
+            return code
+    if isinstance(exc, OSError):
+        return "worktree_locked"
+    return "stop_unverified"
+
+
+def _quick_stop_readiness(service, attempt, is_summary) -> str | None:
+    """Cheap metadata-only precheck (zero NTFS ACL/handle scans) so cancel polling never starves workers."""
+    from .headless_coordinator import _lease
+
+    meta = json.loads(attempt.get("worktree_json") or "{}")
+    if not meta:
+        if is_summary or (attempt["state"] == "failed" and attempt["write_state"] == "not_delivered"):
+            return None
+        return "stop_unverified"
+    ordinary_stopped = (attempt["write_state"] == "stopped" and attempt["stop_state"] == "confirmed"
+                        and attempt["children_stop_state"] == "confirmed"
+                        and attempt["host_stop_evidence"] and attempt["children_evidence"])
+    lease = _lease(attempt)
+    if (attempt["state"] == "worktree_reserved" and attempt["write_state"] == "not_delivered"
+            and not lease and not attempt.get("target_workspace_real")):
+        return None
+    unclaimed_manual = (meta.get("dispatch_mode") == "manual_wake" and attempt["state"] == "manual_awaiting_claim"
+                        and attempt["write_state"] == "not_delivered" and not lease)
+    if meta.get("execution_origin") == "headless_cli":
+        if attempt["state"] == "handed_back":
+            return None
+        if not (ordinary_stopped or unclaimed_manual or managed_runner_finished(lease)
+                or failed_before_claim(service, attempt, lease) or runner_interrupted_sealed(lease)):
+            return "worker_active" if lease.get("state") == "issued" else "stop_unverified"
+    elif not ordinary_stopped and not unclaimed_manual and attempt["state"] != "handed_back":
+        return "worker_active"
+    return None
 
 
 def _frozen_stop(service, deployment, attempt, is_summary):
@@ -113,22 +155,56 @@ def close(service, deployment, task_id, card, *, reason, cancelled):
     tasks = [task_id, *leaves]
     lead = card["draft"].get("leadRole", "codex")
     has_summary = "cards" in card["draft"] or lead not in card_execution_roles(card)
+    from .headless_coordinator import _lease, clear_live_progress
+
+    all_items: list[tuple[dict, bool]] = []
+    for execution in tasks:
+        for attempt in service.store.rows("attempts", task_id=execution):
+            all_items.append((attempt, execution == task_id and has_summary and attempt["role"] == lead))
+
+    # Pass 1: cheap metadata/lease check before any NTFS ACL or handle scans.
+    pending = []
+    for attempt, is_summary in all_items:
+        quick_err = _quick_stop_readiness(service, attempt, is_summary)
+        if quick_err:
+            lease = _lease(attempt)
+            pending.append({
+                "role": str(attempt.get("role") or ""),
+                "attempt": int(attempt.get("attempt_no") or 0),
+                "state": str(attempt.get("state") or ""),
+                "leaseState": str(lease.get("state") or ""),
+                "reason": quick_err,
+            })
+    if pending:
+        raise _unverified(pending[:32])
+
+    # Pass 2: verify/seal NTFS worktree ACLs once all workers are known finished/stopped.
     attempts, checks = [], []
-    try:
-        for execution in tasks:
-            for attempt in service.store.rows("attempts", task_id=execution):
-                evidence = _frozen_stop(service, deployment, attempt, execution == task_id
-                                        and has_summary and attempt["role"] == lead)
-                if evidence:
-                    checks.append(evidence)
-                    root, _, frozen = evidence
-                    attempt = {**attempt, "target_workspace_real": str(root),
-                               "target_workspace_dev": str(frozen[0]), "target_workspace_ino": str(frozen[1])}
-                attempts.append({**attempt, "write_state": "closed" if attempt["write_state"] == "closed" else "stopped",
-                                 **({"state": "stopped"} if attempt["state"] != "handed_back" else {}),
-                                 "updated_at": utcnow()})
-    except (DomainError, OSError, TypeError, ValueError, KeyError):
-        raise _unverified() from None
+    for attempt, is_summary in all_items:
+        try:
+            evidence = _frozen_stop(service, deployment, attempt, is_summary)
+        except (DomainError, OSError, TypeError, ValueError, KeyError) as exc:
+            lease = _lease(attempt)
+            pending.append({
+                "role": str(attempt.get("role") or ""),
+                "attempt": int(attempt.get("attempt_no") or 0),
+                "state": str(attempt.get("state") or ""),
+                "leaseState": str(lease.get("state") or ""),
+                "reason": _safe_pending_reason(exc),
+            })
+            continue
+        if evidence:
+            checks.append(evidence)
+            root, _, frozen = evidence
+            attempt = {**attempt, "target_workspace_real": str(root),
+                       "target_workspace_dev": str(frozen[0]), "target_workspace_ino": str(frozen[1])}
+        attempts.append({**attempt, "write_state": "closed" if attempt["write_state"] == "closed" else "stopped",
+                         **({"state": "stopped"} if attempt["state"] != "handed_back" else {}),
+                         "updated_at": utcnow()})
+    if pending:
+        raise _unverified(pending[:32])
+    for attempt, _ in all_items:
+        clear_live_progress(service, _lease(attempt).get("run"))
 
     def commit_guard(conn):
         if approved_card(conn, task_id) != card:
@@ -258,7 +334,11 @@ def cancel(service, deployment, request, session):
         )}, task_id=task_id, actor="desktop", consume_proof=False)
     try:
         close(service, deployment, task_id, card, reason=reason, cancelled=True)
-    except (DomainError, OSError):
-        return {"ok": False, "code": "cancel_stop_unconfirmed", "state": "cancel_requested",
-                "taskRef": _public_ref("TASK", task_id)}
+    except (DomainError, OSError) as exc:
+        pending = getattr(exc, "pending_workers", None) if isinstance(exc, DomainError) else None
+        payload = {"ok": False, "code": "cancel_stop_unconfirmed", "state": "cancel_requested",
+                   "taskRef": _public_ref("TASK", task_id)}
+        if isinstance(pending, list) and pending:
+            payload["pendingWorkers"] = pending
+        return payload
     return committed_cancellation(_public_ref("TASK", task_id))

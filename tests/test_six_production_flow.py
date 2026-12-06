@@ -1007,9 +1007,10 @@ class SixProductionFlowTests(unittest.TestCase):
                         bundle_all = svc.handle_coordinator_pipe_request(
                             {"op": "export_project_bundle", "task_id": task_ref}, fixture.medium,
                         )
-                        self.assertEqual(set(bundle_all["refs"].values()), {
+                        self.assertEqual(set(bundle_all["signedCommits"].values()), {
                             item["commit"] for item in final["poolFinal"]["cards"] if "commit" in item
                         })
+                        self.assertEqual(set(bundle_all["refs"].keys()), set(bundle_all["signedCommits"].keys()))
                         with svc.store.connect() as db:
                             dropped = db.execute(
                                 "SELECT * FROM dispatch_pool_runs WHERE task_id=? AND card_id='retry-card' "

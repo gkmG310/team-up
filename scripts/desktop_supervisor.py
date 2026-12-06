@@ -204,6 +204,155 @@ class _ManagedChild:
             pass
 
 
+def _relaunch_with_lua_medium_token(root: Path, tag: str) -> int | None:
+    """When Task Scheduler launches an admin user's LeastPrivilege task elevated,
+    strictly de-escalate via CreateRestrictedToken(LUA_TOKEN) + Medium IL and wait on child."""
+    if os.name != "nt":
+        return None
+    token = get_current_windows_token_identity()
+    if (
+        token.source != "windows_process_token"
+        or not token.identity_complete
+        or token.session_id is None
+        or token.session_id < 1
+        or token.ui_access is not False
+        or not (token.elevated is True or token.is_admin is True or token.integrity_level == "High")
+    ):
+        return None
+    client_dir = root / "public" / "client"
+    python_exe = client_dir / "runtime" / "python.exe"
+    script_path = client_dir / "scripts" / "desktop_supervisor.py"
+    for candidate in (root / "public", client_dir, python_exe, script_path):
+        try:
+            st = os.lstat(candidate)
+            if getattr(st, "st_file_attributes", 0) & 0x400:
+                return None
+        except OSError:
+            return None
+    if not python_exe.is_file() or not script_path.is_file():
+        return None
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    TOKEN_QUERY = 0x0008
+    TOKEN_DUPLICATE = 0x0002
+    TOKEN_ASSIGN_PRIMARY = 0x0001
+    TOKEN_ADJUST_DEFAULT = 0x0080
+    TOKEN_ADJUST_SESSIONID = 0x0100
+    LUA_TOKEN = 0x0004
+    TokenIntegrityLevel = 25
+    SE_GROUP_INTEGRITY = 0x00000020
+    INFINITE = 0xFFFFFFFF
+
+    class _SID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+    class _TOKEN_MANDATORY_LABEL(ctypes.Structure):
+        _fields_ = [("Label", _SID_AND_ATTRIBUTES)]
+
+    class _STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD), ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE),
+        ]
+
+    class _PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD),
+        ]
+
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    k32.LocalFree.restype = ctypes.c_void_p
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
+    advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi.OpenProcessToken.restype = wintypes.BOOL
+    advapi.CreateRestrictedToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi.CreateRestrictedToken.restype = wintypes.BOOL
+    advapi.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    advapi.ConvertStringSidToSidW.restype = wintypes.BOOL
+    advapi.GetLengthSid.argtypes = [ctypes.c_void_p]
+    advapi.GetLengthSid.restype = wintypes.DWORD
+    advapi.SetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    advapi.SetTokenInformation.restype = wintypes.BOOL
+    advapi.CreateProcessWithTokenW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(_STARTUPINFOW), ctypes.POINTER(_PROCESS_INFORMATION),
+    ]
+    advapi.CreateProcessWithTokenW.restype = wintypes.BOOL
+
+    h_proc_tok = wintypes.HANDLE()
+    h_restricted = wintypes.HANDLE()
+    p_med_sid = ctypes.c_void_p()
+    pi = _PROCESS_INFORMATION()
+    try:
+        access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID
+        if not advapi.OpenProcessToken(k32.GetCurrentProcess(), access, ctypes.byref(h_proc_tok)):
+            return None
+        if not advapi.CreateRestrictedToken(h_proc_tok, LUA_TOKEN, 0, None, 0, None, 0, None, ctypes.byref(h_restricted)):
+            return None
+        if not advapi.ConvertStringSidToSidW("S-1-16-8192", ctypes.byref(p_med_sid)) or not p_med_sid.value:
+            return None
+        tml = _TOKEN_MANDATORY_LABEL(_SID_AND_ATTRIBUTES(p_med_sid, SE_GROUP_INTEGRITY))
+        if not advapi.SetTokenInformation(
+            h_restricted, TokenIntegrityLevel, ctypes.byref(tml),
+            ctypes.sizeof(tml) + advapi.GetLengthSid(p_med_sid),
+        ):
+            return None
+        cmdline = subprocess.list2cmdline([
+            str(python_exe), "-I", "-S", "-B", str(script_path), "--root", str(root), "--deescalated",
+        ])
+        cmd_buf = ctypes.create_unicode_buffer(cmdline)
+        si = _STARTUPINFOW()
+        si.cb = ctypes.sizeof(si)
+        ok = advapi.CreateProcessWithTokenW(
+            h_restricted, 0, str(python_exe), cmd_buf,
+            _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP,
+            None, str(client_dir), ctypes.byref(si), ctypes.byref(pi),
+        )
+        if not ok:
+            return None
+        # Hold parent alive waiting on child so Task Scheduler MultipleInstances/Stop/Restart remain faithful.
+        def _forward_stop(_signum, _frame):
+            signal_stop(tag)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, _forward_stop)
+            except (ValueError, OSError):
+                pass
+        try:
+            k32.WaitForSingleObject(pi.hProcess, INFINITE)
+        except KeyboardInterrupt:
+            signal_stop(tag)
+            if k32.WaitForSingleObject(pi.hProcess, 5000) != _WAIT_OBJECT_0:
+                k32.TerminateProcess(pi.hProcess, 1)
+        code = wintypes.DWORD(1)
+        k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
+        return int(code.value)
+    finally:
+        if p_med_sid.value:
+            k32.LocalFree(p_med_sid)
+        for h in (pi.hThread, pi.hProcess, h_restricted, h_proc_tok):
+            if getattr(h, "value", h):
+                k32.CloseHandle(h)
+
+
 def _require_medium_desktop_session() -> int:
     token = get_current_windows_token_identity()
     if (
@@ -213,6 +362,7 @@ def _require_medium_desktop_session() -> int:
         or token.elevated is not False
         or token.is_admin is not False
         or token.ui_access is not False
+        or token.session_id is None
         or token.session_id < 1
     ):
         raise ValueError("Desktop supervisor must run at Medium IL in an interactive desktop session.")
@@ -276,11 +426,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Team up Medium-IL desktop supervisor")
     parser.add_argument("--root", required=True, help="Installed TeamUpR9SixProd-<tag> root directory")
     parser.add_argument("--signal-stop", action="store_true", help="Signal running supervisor for this root to stop")
+    parser.add_argument("--deescalated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     root, tag = _validate_production_root(args.root)
     if args.signal_stop:
         signal_stop(tag)
         return 0
+    if not args.deescalated:
+        rc = _relaunch_with_lua_medium_token(root, tag)
+        if rc is not None:
+            return rc
     return run_supervisor(root, tag)
 
 

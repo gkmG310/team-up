@@ -395,8 +395,41 @@ def query_history_with_conn(
     if not high_detail and not project_id:
         raise ValueError("medium_history_requires_project_scope")
 
-    items: dict[tuple[str, str], dict[str, Any]] = {}
     now = time.time()
+    # Narrow exact lookup for a caller-known adminreq-<32hex> in the same desktop session (no history browsing).
+    if (not high_detail and isinstance(task_ref, str)
+            and re.fullmatch(r"adminreq-[0-9a-f]{32}", task_ref)
+            and desktop_session is not None
+            and _has_table(conn, "pending_admin_requests")):
+        row = conn.execute(
+            "SELECT request_id, kind, project_id, desktop_session, state, created_at, decided_at, expires_at "
+            "FROM pending_admin_requests WHERE request_id=? AND desktop_session=?",
+            (task_ref, int(desktop_session)),
+        ).fetchone()
+        matched_items: list[dict[str, Any]] = []
+        if row is not None:
+            state = str(row["state"] or "stale")
+            if state == "pending" and float(row["expires_at"] or 0.0) <= now:
+                state = "expired"
+            sort_ts = float(row["decided_at"] or row["created_at"] or 0.0)
+            matched_items.append(_format_row(
+                kind=str(row["kind"] or "policy"),
+                request_id=str(row["request_id"]),
+                title=_KIND_LABELS.get(str(row["kind"] or ""), "管理审批"),
+                summary="",
+                outcome=state,
+                project_id=str(row["project_id"] or ""),
+                desktop_session=int(row["desktop_session"] or 0),
+                roles=[],
+                meta={"request_id": str(row["request_id"])},
+                created_at=float(row["created_at"]) if row["created_at"] is not None else None,
+                decided_at=float(row["decided_at"]) if row["decided_at"] is not None else None,
+                sort_ts=sort_ts,
+                high_detail=False,
+            ))
+        return {"ok": True, "items": matched_items, "total": len(matched_items), "highDetail": False}
+
+    items: dict[tuple[str, str], dict[str, Any]] = {}
     if _has_table(conn, "approval_decision_history"):
         sql = (
             "SELECT kind, request_id, project_id, desktop_session, title, summary, outcome, "

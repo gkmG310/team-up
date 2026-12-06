@@ -1485,7 +1485,7 @@
     const liveId = snapshot.task.id;
     const liveKey = "live:" + liveId;
     const savedState = serverTaskStates.get(liveId) || serverTaskStates.get(liveKey) || null;
-    const isTerminalLabel = Boolean(taskAcceptance?.isTerminal || ["已验收", "已取消"].includes(snapshot.task?.stage?.label || ""));
+    const isTerminalLabel = Boolean(taskAcceptance?.isTerminal || ["已验收", "已取消", "工单已结束 · 未验收"].includes(snapshot.task?.stage?.label || ""));
     const effectiveWaitingApproval = !isTerminalLabel && waitingApproval;
     const terminalStatus = snapshot.task?.stage?.label === "已取消" ? "cancelled"
       : snapshot.task?.stage?.label === "工单已结束 · 未验收" ? "failed" : "done";
@@ -2228,7 +2228,7 @@
     );
     item.type = "button";
     item.dataset.taskId = task.id;
-    const dot = node("span", "", "task-nav-dot" + (task.status === "approval" ? " is-approval" : task.status === "executing" || task.status === "queued" ? " is-executing" : task.status === "done" ? " is-done" : ""));
+    const dot = node("span", "", "task-nav-dot" + (task.status === "approval" ? " is-approval" : task.status === "executing" || task.status === "queued" ? " is-executing" : task.status === "done" ? " is-done" : task.status === "cancelled" ? " is-cancelled" : task.status === "failed" ? " is-failed" : ""));
     item.append(dot, node("span", displayTaskTitle(task), "task-nav-label"));
     item.addEventListener("click", () => selectTask(proj.id, task.id));
     item.addEventListener("contextmenu", (ev) => {
@@ -6629,7 +6629,8 @@
       for (const agent of active) {
         const roleId = agent.id;
         if (focusedRole && focusedRole !== roleId) continue;
-        const [originLabel, originIcon, originType] = hostOrigin(roleId, agent.executionMode || null);
+        const fallbackPoolMode = snapshot?.task?.dispatchPool?.mode === "dynamic_pool" ? "cli" : null;
+        const [originLabel, originIcon, originType] = hostOrigin(roleId, agent.executionMode || fallbackPoolMode);
         if (originFilter !== "all" && originFilter !== originType) continue;
 
         const roleName = humanRoleName(roleId, agent.name);
@@ -6746,6 +6747,9 @@
     let reviewHeadingText = "待确认";
     let reviewDotClass = "col-dot is-review";
     let reviewEmptyHint = "暂无待确认事项";
+    const stageLabel = hasSnapshotView ? (snapshot?.task?.stage?.label || "") : "";
+    const taskIsCancelled = activeTask?.status === "cancelled" || activeTask?.confirmedTerminal === "cancelled" || stageLabel === "已取消";
+    const taskIsFailed = activeTask?.status === "failed" || activeTask?.confirmedTerminal === "failed" || stageLabel === "工单已结束 · 未验收";
     const allAgentsAccepted = reviewCards.length > 0 && reviewCards.every((el) => el?.dataset?.state === "accepted");
     const poolAcceptedClean = isDynamicPoolView
       && (taskAcceptance.kind === "accepted_verified" || taskAcceptance.kind === "accepted_historical")
@@ -6754,7 +6758,15 @@
       (typeof dispatchPool.counts?.red === "number" && dispatchPool.counts.red > 0)
       || dispatchPool.cards.some((c) => classifyPoolGroup(c.status) === "red")
     );
-    if (poolAcceptedClean) {
+    if (taskIsCancelled) {
+      reviewHeadingText = "已取消";
+      reviewDotClass = "col-dot is-cancelled";
+      reviewEmptyHint = "暂无已取消记录";
+    } else if (taskIsFailed) {
+      reviewHeadingText = "已结束 · 未验收";
+      reviewDotClass = "col-dot is-failed";
+      reviewEmptyHint = "暂无未验收记录";
+    } else if (poolAcceptedClean) {
       reviewHeadingText = poolHasRedCards ? "已验收 · 部分通过" : "已验收";
       reviewDotClass = "col-dot is-done";
       reviewEmptyHint = "暂无已验收记录";
@@ -7679,6 +7691,7 @@
     cli_permission_denied: "无法读取 CLI 以完成校验",
     signature_invalid: "官方签名校验未通过",
     cli_incompatible_flags: "缺少 Team up 所需参数",
+    sandbox_unhealthy: "宿主沙箱预检未通过（已自动摘除）",
   };
 
   function cliHealthLine(item) {

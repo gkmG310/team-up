@@ -1755,7 +1755,14 @@ def make_handler(
         items: list[dict[str, Any]] = []
         pool = task_obj.get("dispatchPool")
         if isinstance(pool, dict) and pool.get("mode") == "dynamic_pool":
-            pool_digest = hashlib.sha256(json.dumps(pool, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+            # Exclude high-frequency liveProgress telemetry from pool_digest to avoid DB/SSE spam.
+            stable_pool = dict(pool)
+            if isinstance(pool.get("cards"), list):
+                stable_pool["cards"] = [
+                    {k: v for k, v in card.items() if k != "liveProgress"} if isinstance(card, dict) else card
+                    for card in pool["cards"]
+                ]
+            pool_digest = hashlib.sha256(json.dumps(stable_pool, sort_keys=True, ensure_ascii=False).encode("utf-8"))
             items.append({
                 "project_id": project_id,
                 "task_id": raw_task_id,
@@ -2712,7 +2719,7 @@ def make_handler(
                     code = "project_export_unavailable"
                 self._draft_error(409 if code != "project_export_unavailable" else 503, code)
                 return
-            self._draft_json(200, {key: result[key] for key in ("ok", "bundleBase64", "sha256", "refs") if key in result})
+            self._draft_json(200, {key: result[key] for key in ("ok", "bundleBase64", "sha256", "refs", "signedCommits") if key in result})
 
         def _blueprint_context(self, project_id, *, include_pool=False):
             args = {"includePool": True} if include_pool else {}
@@ -3452,15 +3459,27 @@ def make_handler(
                     self._draft_error(403, "origin_denied")
                     return
                 reason = data.get("reason", "")
-                if (not data.keys() <= {"action", "reason"} or not isinstance(reason, str) or len(reason) > 240
+                wait_timeout = data.get("wait_timeout", 15.0 if re.fullmatch(r"TASK-[0-9A-F]{8}", raw_base_id) else 0.0)
+                if (not data.keys() <= {"action", "reason", "wait_timeout"} or not isinstance(reason, str) or len(reason) > 240
+                        or type(wait_timeout) not in (int, float) or not 0.0 <= float(wait_timeout) <= 30.0
                         or not (DRAFT_ID.fullmatch(raw_base_id) or re.fullmatch(r"TASK-[0-9A-F]{8}", raw_base_id))):
                     self._draft_error(400, "bad_task_cancel")
                     return
-                try:
-                    result = draft_call("cancel_managed_task", task_ref=raw_base_id, reason=reason)
-                except (RuntimeError, OSError, ValueError):
-                    self._draft_error(503, "draft_unavailable")
-                    return
+                deadline = time.monotonic() + float(wait_timeout)
+                poll_interval = 1.0
+                while True:
+                    try:
+                        result = draft_call("cancel_managed_task", task_ref=raw_base_id, reason=reason)
+                    except (RuntimeError, OSError, ValueError):
+                        self._draft_error(503, "draft_unavailable")
+                        return
+                    if not (isinstance(result, dict) and result.get("code") == "cancel_stop_unconfirmed"):
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or sse_stop.is_set():
+                        break
+                    sse_stop.wait(min(poll_interval, rem))
+                    poll_interval = min(2.0, poll_interval + 0.25)
                 if isinstance(result, dict) and result.get("ok") is True and result.get("state") == "cancelled":
                     reply_ref = result.get("taskRef")
                     canonical = raw_base_id.lower() if DRAFT_ID.fullmatch(raw_base_id) else raw_base_id
@@ -3473,7 +3492,17 @@ def make_handler(
                         state.refresh_now()
                     self._draft_json(200, result)
                 elif isinstance(result, dict) and result.get("code") == "cancel_stop_unconfirmed":
-                    self._draft_json(409, result)
+                    if isinstance(state, SharedWindowState):
+                        state.refresh_now()
+                    safe_body = {
+                        "ok": False,
+                        "code": "cancel_stop_unconfirmed",
+                        "state": "cancel_requested",
+                        "taskRef": str(result.get("taskRef") or raw_base_id),
+                    }
+                    if isinstance(result.get("pendingWorkers"), list):
+                        safe_body["pendingWorkers"] = result["pendingWorkers"][:32]
+                    self._draft_json(409, safe_body)
                 elif isinstance(result, dict) and result.get("code") in (
                         "task_closed", "task_cancel_not_found", "task_cancel_task_ref_required"):
                     self._draft_error(404 if result["code"] == "task_cancel_not_found" else 409, result["code"])
@@ -5818,7 +5847,7 @@ def make_handler(
                 arguments = {"limit": limit, "outcome": outcome, "project_id": project_id}
                 if self._cli_request and "task_ref" in params:
                     refs = params["task_ref"]
-                    if len(refs) != 1 or not re.fullmatch(r"TASK-[0-9A-F]{8}|start-[0-9a-f]{32}", refs[0]):
+                    if len(refs) != 1 or not re.fullmatch(r"TASK-[0-9A-F]{8}|start-[0-9a-f]{32}|adminreq-[0-9a-f]{32}", refs[0]):
                         self._draft_error(400, "bad_history_query")
                         return
                     arguments["task_ref"] = refs[0]

@@ -612,6 +612,7 @@ _CLI_ERROR_LABELS = {
     "signature_invalid": "CLI 官方签名校验未通过",
     "cli_incompatible_flags": "CLI 缺少 Team up 所需参数",
     "repin_required": "CLI 伴随文件已变化，待确认信任",
+    "sandbox_unhealthy": "宿主沙箱预检未通过（已自动摘除）",
 }
 _CLI_TRUST_MODES = frozenset({"pinned_sha256", "authenticode_publisher", "re_pinned_high_il"})
 

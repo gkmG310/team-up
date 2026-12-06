@@ -3247,7 +3247,7 @@ class Service:
                         raise denied("bad_task_draft", "无效项目标识")
                     task_ref = req.get("task_ref")
                     if task_ref is not None and (not isinstance(task_ref, str)
-                            or not re.fullmatch(r"TASK-[0-9A-F]{8}|start-[0-9a-f]{32}", task_ref)):
+                            or not re.fullmatch(r"TASK-[0-9A-F]{8}|start-[0-9a-f]{32}|adminreq-[0-9a-f]{32}", task_ref)):
                         raise denied("approval_bad_request", "无效任务标识")
                     high_detail = False
                     sess_filter = desktop_session

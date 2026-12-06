@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import stat
 import sys
 import tempfile
@@ -48,10 +49,15 @@ WORKER_STATIC_PREFIX = (
     "Modify files only in this working directory. "
     "Leave the changes in the worktree for Team up to seal and commit. Do not commit, push, "
     "change the main repository, or act on any other task. "
+    "Never fabricate global type declarations (such as shims.d.ts or declare namespace/module stubs) "
+    "or mock away required checks to bypass missing dependencies like node_modules; if a required "
+    "dependency or toolchain is unavailable in this isolated worktree, stop and report dependency_missing clearly. "
 )
 OPENCODE_STATIC_PREFIX = (
     "Non-interactive zero-context OpenCode CLI job approved for direct execution. "
     "Do not inherit prior desktop sessions or ask clarifying questions. "
+    "Never fabricate global shims.d.ts/declare namespace stubs to bypass missing dependencies; "
+    "report dependency_missing clearly if required toolchains are absent. "
 )
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._:-]{3,127}$")
 _BASE_OID_RE = re.compile(r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")
@@ -282,6 +288,8 @@ def _measure_worker_context_ratio(stdout_bytes: bytes, cumulative_chars: int, in
             if type(val) in (int, float) and 0.0 <= float(val) <= 1.0:
                 ratio = max(ratio, float(val))
         usage = obj.get("usage")
+        if not isinstance(usage, dict) and obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+            usage = obj["result"].get("usage")
         if isinstance(usage, dict):
             u_ratio = usage.get("context_ratio", usage.get("contextRatio"))
             if type(u_ratio) in (int, float) and 0.0 <= float(u_ratio) <= 1.0:
@@ -525,7 +533,7 @@ def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=No
                 *ephemeral, *config, "-C", str(workspace), prompt]
     if role == "antigravity":
         argv = [str(executable), *model_args, "--print", prompt, "--mode", "auto", "--sandbox",
-                "--disable-slash-commands", "--output-format", "json"]
+                "--disable-slash-commands", "--output-format", "stream-json"]
         if resume_sid:
             argv.extend(["--conversation", resume_sid])
         argv.extend(["--add-dir", str(workspace)])
@@ -567,10 +575,39 @@ def _parse_jsonl_events(output: str) -> list[dict]:
     return events
 
 
+def _antigravity_result_events(output):
+    events = _parse_jsonl_events(output)
+    if events:
+        unwrapped = []
+        for event in events:
+            if event.get("event") == "result" and isinstance(event.get("result"), dict):
+                unwrapped.append(event["result"])
+            elif "status" in event and "conversation_id" in event:
+                unwrapped.append(event)
+        if unwrapped:
+            return unwrapped
+    try:
+        obj = json.loads(output)
+        if isinstance(obj, dict):
+            if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+                return [obj["result"]]
+            return [obj]
+    except ValueError:
+        pass
+    return []
+
+
 def session_id(role, output):
     if role == "antigravity":
-        obj = json.loads(output)
-        return obj.get("conversation_id") if isinstance(obj, dict) and obj.get("status") == "SUCCESS" else None
+        results = _antigravity_result_events(output)
+        if not results:
+            return None
+        terminal = results[-1]
+        if isinstance(terminal, dict) and terminal.get("status") == "SUCCESS":
+            sid = terminal.get("conversation_id")
+            if isinstance(sid, str) and sid.strip():
+                return sid.strip()
+        return None
     if role == "codex":
         events = _parse_jsonl_events(output)
         if not events:
@@ -789,6 +826,21 @@ def _worker_diagnostic(result):
                 state = part.get("state") if isinstance(part, dict) else None
                 if isinstance(state, dict) and state.get("status") == "error":
                     yield from messages(state.get("error"))
+            elif event.get("event") == "step_update" and isinstance(event.get("step_update"), dict):
+                step = event["step_update"]
+                if step.get("state") in ("ERROR", "FAILED"):
+                    tinfo = step.get("tool_info")
+                    if isinstance(tinfo, dict):
+                        yield from messages(tinfo.get("error"))
+                    yield from messages(step)
+            elif event.get("event") == "result" and isinstance(event.get("result"), dict):
+                res_obj = event["result"]
+                if res_obj.get("denied_actions"):
+                    yield "tool_permission_denied"
+                if str(res_obj.get("status", "")).lower() in ("error", "failed", "failure", "denied", "rejected"):
+                    yield from messages(res_obj)
+                for key in ("error", "errors", "errorMessage", "diagnostic", "diagnostics"):
+                    yield from messages(res_obj.get(key))
             elif (str(event.get("status", "")).lower() in ("error", "failed", "failure", "denied", "rejected")
                   or result.exit_code and not event.get("type")
                   and str(event.get("status", "")).lower() not in ("ok", "success", "completed")):
@@ -824,9 +876,8 @@ def _actual_model(role, stdout, native_id):
     """Read only protocol metadata. Assistant text, CLI arguments and defaults are not receipts."""
     output = stdout.decode("utf-8-sig", errors="replace")
     if role == "antigravity":
-        try:
-            events = [json.loads(output)]
-        except ValueError:
+        events = _antigravity_result_events(output)
+        if not events:
             return None
     else:
         events = _parse_jsonl_events(output)
@@ -974,6 +1025,157 @@ def _cli_health_file_path(deployment_id: str) -> Path:
     return Path(tempfile.gettempdir()) / "teamup-workbench" / f"cli-health-{safe_dep}.json"
 
 
+class _LiveProgressTracker:
+    """Thread-safe bounded progress observer for a single headless worker execution."""
+
+    def __init__(self, *, started_at_ms: int | None = None):
+        self._lock = threading.Lock()
+        self._started_at_ms = started_at_ms if started_at_ms is not None else int(time.time() * 1000)
+        self._last_activity_at = self._started_at_ms
+        self._prior_cpu_seconds = 0.0
+        self._turn_cpu_seconds = 0.0
+        self._prior_fs_changes = 0
+        self._turn_fs_changes = 0
+        self._output_bytes = 0
+        self._last_tool = ""
+        self._tail: list[str] = []
+        self._buffers = {"stdout": bytearray(), "stderr": bytearray()}
+
+    def begin_turn(self) -> None:
+        with self._lock:
+            self._prior_cpu_seconds += self._turn_cpu_seconds
+            self._turn_cpu_seconds = 0.0
+            self._prior_fs_changes += self._turn_fs_changes
+            self._turn_fs_changes = 0
+
+    def _extract_tool_and_line(self, stream: str, text: str) -> tuple[str, str]:
+        if stream == "stdout" and text.startswith("{"):
+            try:
+                ev = json.loads(text)
+            except (ValueError, RecursionError):
+                ev = None
+            if isinstance(ev, dict):
+                step = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else None
+                if step and step.get("step_type") == "tool" and step.get("tool_name"):
+                    tname = str(step.get("tool_name") or "")
+                    params = (step.get("tool_info") or {}).get("parameters") if isinstance(step.get("tool_info"), dict) else {}
+                    hint = ""
+                    if isinstance(params, dict):
+                        hint = str(params.get("CommandLine") or params.get("Path") or "")
+                    label = f"{tname}: {hint}".strip(": ") if hint else tname
+                    return label, f"[tool] {label}"
+                item = ev.get("item") if isinstance(ev.get("item"), dict) else None
+                if item and item.get("type") == "command_execution":
+                    cmd = str(item.get("command") or "")
+                    return f"cmd: {cmd}", f"[cmd] {cmd}"
+                if ev.get("type") in ("tool_use", "tool_call") and ev.get("name"):
+                    return str(ev.get("name")), f"[tool] {ev.get('name')}"
+                part = ev.get("part") if isinstance(ev.get("part"), dict) else None
+                if part and part.get("type") == "tool" and part.get("tool"):
+                    return str(part.get("tool")), f"[tool] {part.get('tool')}"
+                if step and step.get("text_delta"):
+                    return "", str(step.get("text_delta"))
+        return "", text
+
+    def observe_output(self, stream: str, chunk: bytes) -> None:
+        if stream not in self._buffers or not chunk:
+            return
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            self._output_bytes += len(chunk)
+            self._last_activity_at = now_ms
+            buf = self._buffers[stream]
+            buf.extend(chunk)
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    if len(buf) > 65536:
+                        del buf[:len(buf) - 65536]
+                    break
+                raw = bytes(buf[:nl])
+                del buf[:nl + 1]
+                text = raw.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                tool, line = self._extract_tool_and_line(stream, text)
+                if tool:
+                    self._last_tool = redact_secrets_only(_sanitize_cli_text(tool))[:120]
+                clean = redact_secrets_only(_sanitize_cli_text(line))[:160]
+                if clean:
+                    self._tail.append(clean)
+                    if len(self._tail) > 10:
+                        del self._tail[:-10]
+
+    def observe_progress(self, stats: dict) -> None:
+        if not isinstance(stats, dict):
+            return
+        with self._lock:
+            if "cpuSeconds" in stats:
+                self._turn_cpu_seconds = max(self._turn_cpu_seconds, float(stats["cpuSeconds"]))
+            if "outputBytes" in stats:
+                self._output_bytes = max(self._output_bytes, int(stats["outputBytes"]))
+            if "fsChanges" in stats:
+                fs_now = int(stats["fsChanges"])
+                if fs_now > self._turn_fs_changes:
+                    self._last_activity_at = int(time.time() * 1000)
+                self._turn_fs_changes = max(self._turn_fs_changes, fs_now)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            elapsed = max(0.0, round((int(time.time() * 1000) - self._started_at_ms) / 1000.0, 1))
+            out = {
+                "elapsedSec": round(elapsed, 2),
+                "cpuSeconds": round(self._prior_cpu_seconds + self._turn_cpu_seconds, 2),
+                "outputBytes": int(self._output_bytes),
+                "fsChanges": int(self._prior_fs_changes + self._turn_fs_changes),
+                "lastActivityAt": int(self._last_activity_at),
+                "tailLines": list(self._tail[-10:]),
+            }
+            if self._last_tool:
+                out["lastTool"] = self._last_tool
+            return out
+
+
+_CODEX_SANDBOX_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
+_CODEX_SANDBOX_CACHE_TTL_SECONDS = 300.0
+
+
+def _probe_codex_mxc_sandbox(cli_path: Path, *, cache_key: tuple[str, str] | None = None) -> bool:
+    """Zero-token preflight verifying Codex MXC can launch Windows PowerShell without 0xC0000142."""
+    if os.name != "nt":
+        return True
+    now = time.monotonic()
+    if cache_key is not None:
+        cached = _CODEX_SANDBOX_CACHE.get(cache_key)
+        if cached and now - cached[0] < _CODEX_SANDBOX_CACHE_TTL_SECONDS:
+            return cached[1]
+    ps_exe = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if not ps_exe.is_file():
+        return True
+    tmp_dir = Path(tempfile.mkdtemp(prefix="teamup-codex-mxc-probe-"))
+    ok = False
+    try:
+        argv = [
+            str(cli_path), "sandbox",
+            "-c", 'windows.sandbox="mxc"',
+            "-c", 'sandbox_mode="workspace-write"',
+            "--", str(ps_exe), "-NoProfile", "-Command", "Write-Output TEAMUP_MXC_OK",
+        ]
+        res = run_headless_process(argv, tmp_dir, timeout=8.0, output_limit=65536)
+        ok = (
+            res.status == "exited"
+            and res.exit_code == 0
+            and b"TEAMUP_MXC_OK" in res.stdout
+        )
+    except OSError:
+        ok = False
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    if cache_key is not None:
+        _CODEX_SANDBOX_CACHE[cache_key] = (now, ok)
+    return ok
+
+
 _ALLOWED_CLI_ERROR_CODES = frozenset({
     "binary_missing",
     "pin_mismatch",
@@ -984,6 +1186,7 @@ _ALLOWED_CLI_ERROR_CODES = frozenset({
     "signature_invalid",
     "cli_incompatible_flags",
     "repin_required",
+    "sandbox_unhealthy",
 })
 
 
@@ -992,6 +1195,8 @@ def _classify_cli_probe_error(exc: BaseException) -> str:
     msg = (str(exc) or "").lower()
     if msg == "publisher_mismatch":
         return "signature_invalid"
+    if "sandbox_unhealthy" in msg:
+        return "sandbox_unhealthy"
     if msg in _ALLOWED_CLI_ERROR_CODES:
         return msg
     if isinstance(exc, FileNotFoundError) or any(tok in msg for tok in ("missing", "not found", "does not exist")):
@@ -1057,6 +1262,11 @@ def probe_configured_clis(
             proof = {"public_dir": public_dir} if role == "codex" and public_dir else {}
             with verified_cli(role, pin, allow_opt_in=allow_opt, **proof) as held:
                 identity = _execution_identity(role, held, (repin_generations or {}).get(role, 0))
+                if role == "codex" and public_dir is not None:
+                    if not _probe_codex_mxc_sandbox(
+                        held["path"], cache_key=(identity["cliSha256"], identity["cliVersion"])
+                    ):
+                        raise ValueError("sandbox_unhealthy")
                 if observations is not None:
                     paths = (held["path"], *(item["path"] for item in held["dependencies"].values()))
                     observations[role] = (identity, paths, _cli_file_state(paths))
@@ -1106,7 +1316,7 @@ def probe_configured_clis(
 
 
 def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = False, session_cache=None,
-            enrollment_pin=None, repin_generation=0):
+            enrollment_pin=None, repin_generation=0, progress_tracker: _LiveProgressTracker | None = None):
     cli_elapsed = 0.0
     stdout, stderr, code, native_id = b"", b"", 0, None
     reason, win_error = "worktree_identity", None
@@ -1237,8 +1447,19 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             launched_at = time.monotonic()
             sandbox_abort = threading.Event() if role == "codex" else None
             kwargs = {"env": env, "stall_timeout": STALL_TIMEOUT_SECONDS}
-            if sandbox_abort is not None:
-                kwargs["on_output"] = _codex_sandbox_watcher(sandbox_abort)
+            codex_obs = _codex_sandbox_watcher(sandbox_abort) if sandbox_abort is not None else None
+            if codex_obs is not None and progress_tracker is not None:
+                def _combined_output(stream, chunk):
+                    progress_tracker.observe_output(stream, chunk)
+                    codex_obs(stream, chunk)
+                kwargs["on_output"] = _combined_output
+            elif codex_obs is not None:
+                kwargs["on_output"] = codex_obs
+            elif progress_tracker is not None:
+                kwargs["on_output"] = progress_tracker.observe_output
+            if progress_tracker is not None:
+                progress_tracker.begin_turn()
+                kwargs["on_progress"] = progress_tracker.observe_progress
             is_cancelled = (lambda: stop.is_set() or sandbox_abort.is_set()) if sandbox_abort is not None else stop.is_set
             try:
                 res = run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), remaining),
@@ -1497,6 +1718,7 @@ class _WorkerRun:
     run_id: str
     future: Future
     stop: threading.Event
+    progress: _LiveProgressTracker | None = None
     finish_result: dict | None = None
     finish_retry_at: float = 0.0
     finish_retry_delay: int = 1
@@ -1504,7 +1726,8 @@ class _WorkerRun:
     def poll(self, call, role):
         """Return true once the finish request has a definitive response."""
         if not self.future.done():
-            response = call(role, "headless_status", runId=self.run_id)
+            extra = {"liveProgress": self.progress.snapshot()} if self.progress is not None else {}
+            response = call(role, "headless_status", runId=self.run_id, **extra)
             if response and ((response.get("ok") is True and response.get("active") is False)
                              or response.get("code") == "headless_run_stale"):
                 self.stop.set()
@@ -1791,12 +2014,14 @@ def main():
                             run.get("poolTakeRequest") == requests[role] and
                             HEX.fullmatch(str(run.get("id") or ""))):
                         stop = threading.Event()
+                        tracker = _LiveProgressTracker()
                         result = workers.submit(
                             run_job, role, config["cli"][role], public.parent, run, stop,
                             allow_opt_in=True, session_cache=session_cache,
                             enrollment_pin=enrollment_pins[role], repin_generation=repin_generations.get(role, 0),
+                            progress_tracker=tracker,
                         )
-                        running[role] = _WorkerRun(run["id"], result, stop)
+                        running[role] = _WorkerRun(run["id"], result, stop, progress=tracker)
                     elif response:
                         del requests[role]
                         wait = response.get("waitSeconds")

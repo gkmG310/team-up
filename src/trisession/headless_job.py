@@ -175,10 +175,15 @@ def _create_suspended(api, job, argv, workspace, streams, process, env=None, app
         api.DeleteProcThreadAttributeList(attributes)
 
 
-def _active_processes(api, job):
+def _job_accounting(api, job):
     counters = _Accounting()
     _checked(api.QueryInformationJobObject(job, 1, ctypes.byref(counters), ctypes.sizeof(counters), None))
-    return counters.active
+    cpu_seconds = max(0.0, (int(counters.times[0]) + int(counters.times[1])) / 10_000_000.0)
+    return counters.active, cpu_seconds
+
+
+def _active_processes(api, job):
+    return _job_accounting(api, job)[0]
 
 
 def job_has_exited(name: str) -> bool:
@@ -258,12 +263,14 @@ def _stop_and_wait(api, job, process):
 def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                          output_limit: int = 8 * 1024 * 1024, cancelled=None,
                          env: Mapping[str, str] | None = None, appcontainer=None, job_name: str | None = None,
-                         on_output=None, stall_timeout: float | None = None) -> HeadlessProcessResult:
+                         on_output=None, stall_timeout: float | None = None,
+                         on_progress=None) -> HeadlessProcessResult:
     """Run an approved command after enrolling it in a non-breakaway job."""
     if (os.name != "nt" or not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
             or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024
             or (env is not None and not isinstance(env, Mapping))
             or (on_output is not None and not callable(on_output))
+            or (on_progress is not None and not callable(on_progress))
             or (stall_timeout is not None and not 0 < stall_timeout <= 3600)):
         raise ValueError("invalid Windows headless process inputs")
     deadline = time.monotonic() + timeout
@@ -307,8 +314,13 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             if api.ResumeThread(process.thread) == 0xFFFFFFFF:
                 raise ctypes.WinError(ctypes.get_last_error())
             status = "exited"
-            last_activity = time.monotonic()
+            loop_started = time.monotonic()
+            last_io_activity = loop_started
+            last_cpu_activity = loop_started
             last_output_size = 0
+            last_cpu_seconds = 0.0
+            last_progress_report = loop_started
+            fs_changes = 0
             while True:
                 wait = api.WaitForSingleObject(process.process, 100)
                 if readers:
@@ -332,16 +344,47 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                 if now >= deadline:
                     status = "timeout"
                     break
+                changed_fs = False
                 if change_watch:
                     changed = api.WaitForSingleObject(change_watch, 0)
                     if changed == 0:
                         _checked(api.FindNextChangeNotification(change_watch))
+                        fs_changes += 1
+                        changed_fs = True
                     elif changed != 258:
                         raise ctypes.WinError(ctypes.get_last_error())
-                    if changed == 0 or output_size != last_output_size:
-                        last_activity = now
-                        last_output_size = output_size
-                    elif now - last_activity >= stall_timeout:
+                io_changed = changed_fs or output_size != last_output_size
+                if io_changed:
+                    last_io_activity = now
+                    last_output_size = output_size
+                need_cpu = (on_progress is not None and (changed_fs or now - last_progress_report >= 2.0)) or (
+                    change_watch and not io_changed and now - last_progress_report >= 2.0
+                )
+                if need_cpu:
+                    try:
+                        _, cpu_seconds = _job_accounting(api, job)
+                    except OSError:
+                        cpu_seconds = last_cpu_seconds
+                    if cpu_seconds - last_cpu_seconds >= 0.25:
+                        last_cpu_seconds = cpu_seconds
+                        last_cpu_activity = now
+                    last_progress_report = now
+                    if on_progress is not None:
+                        try:
+                            on_progress({
+                                "cpuSeconds": round(cpu_seconds, 2),
+                                "fsChanges": fs_changes,
+                                "outputBytes": output_size,
+                                "elapsedSec": round(now - loop_started, 1),
+                            })
+                        except Exception:
+                            pass
+                if change_watch:
+                    silent_for = now - last_io_activity
+                    # Silent CPU bursts extend stall limit up to an exact 1.5x ceiling (capped at 900s).
+                    cpu_grace_active = (now - last_cpu_activity) <= 10.0 and last_cpu_seconds >= 0.25
+                    effective_stall = min(stall_timeout * 1.5, 900.0) if cpu_grace_active else stall_timeout
+                    if silent_for >= effective_stall:
                         status = "stalled"
                         break
             stop_attempted = True

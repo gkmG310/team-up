@@ -498,6 +498,94 @@ def _touch_heartbeat(service, run_id: str) -> None:
         _heartbeats(service)[run_id] = time.monotonic()
 
 
+_LIVE_PROGRESS_MAX_ENTRIES = 64
+_WIN_PATH_RE = re.compile(r"(?i)(?<![a-z0-9])(?:[a-z]:[\\/]|\\\\)[^\s\"'`<>|]+")
+_INTERNAL_ID_RE = re.compile(r"\b(?:T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}|[a-f0-9]{40,64})\b", re.I)
+
+
+def _live_progress_table(service) -> dict[str, dict[str, Any]]:
+    table = getattr(service, "_headless_live_progress", None)
+    if not isinstance(table, dict):
+        table = {}
+        service._headless_live_progress = table
+    return table
+
+
+def clear_live_progress(service, run_id: str | None) -> None:
+    if isinstance(run_id, str) and run_id:
+        table = getattr(service, "_headless_live_progress", None)
+        if isinstance(table, dict):
+            table.pop(run_id, None)
+
+
+def _clean_progress_text(value: str, *, max_chars: int) -> str:
+    from .readable_diff import redact_secrets_only
+
+    # Pre-cap raw text before regex/redaction (prevents lock-hold CPU DoS),
+    # then REDACT FIRST and truncate AFTER so boundary-straddling secrets never leak.
+    bounded = value[:2048]
+    single = re.sub(r"[\r\n\t]+", " ", bounded)
+    single = "".join(ch if ch >= " " else " " for ch in single)
+    redacted = redact_secrets_only(single)
+    redacted = _WIN_PATH_RE.sub("[本机路径]", redacted)
+    redacted = _INTERNAL_ID_RE.sub("[REF]", redacted)
+    redacted = re.sub(r" {2,}", " ", redacted).strip()
+    if len(redacted) > max_chars:
+        return redacted[: max_chars - 1].rstrip() + "…"
+    return redacted
+
+
+def _sanitize_live_progress(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    allowed = {"elapsedSec", "cpuSeconds", "outputBytes", "fsChanges", "lastActivityAt", "lastTool", "tailLines"}
+    if not set(raw) <= allowed:
+        return None
+    out: dict[str, Any] = {}
+    for key in ("elapsedSec", "cpuSeconds"):
+        val = raw.get(key)
+        if type(val) in (int, float) and math.isfinite(float(val)) and 0.0 <= float(val) <= 86400.0:
+            out[key] = round(float(val), 2)
+    for key, cap in (("outputBytes", 64 * 1024 * 1024), ("fsChanges", 10_000_000), ("lastActivityAt", 10**14)):
+        val = raw.get(key)
+        if type(val) is int and 0 <= val <= cap:
+            out[key] = val
+    last_tool = raw.get("lastTool")
+    if isinstance(last_tool, str) and last_tool.strip():
+        clean_tool = _clean_progress_text(last_tool, max_chars=120)
+        if clean_tool:
+            out["lastTool"] = clean_tool
+    tail = raw.get("tailLines")
+    if isinstance(tail, list):
+        cleaned_lines = []
+        for line in tail[-10:]:
+            if not isinstance(line, str):
+                continue
+            item = _clean_progress_text(line, max_chars=160)
+            if item:
+                cleaned_lines.append(item)
+        out["tailLines"] = cleaned_lines
+    return out or None
+
+
+def _store_live_progress(service, run_id: str, progress: dict[str, Any]) -> None:
+    table = _live_progress_table(service)
+    if run_id in table:
+        table.pop(run_id, None)
+    table[run_id] = progress
+    while len(table) > _LIVE_PROGRESS_MAX_ENTRIES:
+        oldest = next(iter(table))
+        table.pop(oldest, None)
+
+
+def public_live_progress(service) -> dict[str, dict[str, Any]]:
+    """Return a shallow copy of current sanitized per-run live progress snapshots."""
+    table = getattr(service, "_headless_live_progress", None)
+    if not isinstance(table, dict):
+        return {}
+    return {run_id: dict(info) for run_id, info in table.items() if isinstance(info, dict)}
+
+
 def reclaim_orphaned_leases(
     service,
     deployment: dict[str, Any] | None = None,
@@ -577,6 +665,7 @@ def reclaim_orphaned_leases(
         held = _record(service, attempt, failed_lease, "headless.runner_interrupted")
         service._hold_manual_worktree(held, reason_code="headless_runner_interrupted")
         heartbeats.pop(run_id, None)
+        clear_live_progress(service, run_id)
         _emit_event(
             service,
             task_id=attempt["task_id"],
@@ -615,8 +704,10 @@ def expire(service):
                 or failed_before_claim(service, attempt, lease)
                 or runner_interrupted_sealed(lease)):
             _hold_finalized_lease(service, attempt, lease)
+            clear_live_progress(service, lease.get("run"))
         elif lease and lease.get("deadline", 0) <= now:
             service._hold_manual_worktree(attempt, reason_code="headless_result_overdue")
+            clear_live_progress(service, lease.get("run"))
 
 
 _UNSET = object()
@@ -1065,6 +1156,8 @@ def handle(service, req, caller):
         fields.add("cliIdentity")
     if op in ("headless_take", "headless_status", "headless_finish") and "runnerInstanceId" in req:
         fields.add("runnerInstanceId")
+    if op == "headless_status" and "liveProgress" in req:
+        fields.add("liveProgress")
     if op in ("headless_take", "headless_status") and "availableModels" in req:
         fields.add("availableModels")
         if "availableEfforts" in req:
@@ -1190,6 +1283,7 @@ def handle(service, req, caller):
                         or lease.get("desktopSession") != caller.session_id):
                     continue
                 if attempt["state"] == "handed_back":
+                    clear_live_progress(service, run_id)
                     require_completed(attempt)
                     if op == "headless_finish" and req["result"] != lease["result"]:
                         return {"ok": False, "code": "headless_result_changed"}
@@ -1199,6 +1293,7 @@ def handle(service, req, caller):
                     break
                 if (attempt["state"] in ("claimed", "needs_verification", "stopped")
                         and lease["state"] in ("failed", "finished")):
+                    clear_live_progress(service, run_id)
                     outcome = lease.get("result")
                     diagnostic = lease.get("diagnostic")
                     code = diagnostic.get("reasonCode") if isinstance(diagnostic, dict) else None
@@ -1245,9 +1340,15 @@ def handle(service, req, caller):
                         lease_runner = lease.get("runnerInstanceId")
                         if not (lease_runner and runner_instance_id and lease_runner != runner_instance_id):
                             _touch_heartbeat(service, run_id)
+                            if "liveProgress" in req:
+                                clean_progress = _sanitize_live_progress(req.get("liveProgress"))
+                                if clean_progress is not None:
+                                    _store_live_progress(service, run_id, clean_progress)
                         _remember_runner_report(service, role, cli_identity, advertised=identity_advertised,
                                                 observed_at=observed_at)
                         _remember_models(service, role, catalog, efforts, selection_digest)
+                    else:
+                        clear_live_progress(service, run_id)
                     return {"ok": True, "active": active}
                 try:
                     if stop_readback:
@@ -1269,6 +1370,7 @@ def handle(service, req, caller):
                 finally:
                     # Renew liveness after a slow finish; identity ages from receipt,
                     # and replaying an already finalized lease never renews it.
+                    _live_progress_table(service).pop(run_id, None)
                     _remember_runner_report(service, role, cli_identity, advertised=identity_advertised,
                                             observed_at=observed_at)
             return {"ok": False, "code": "headless_run_stale"}

@@ -128,7 +128,12 @@ def parser():
     ls = tasks.add_parser("list")
     ls.add_argument("--project")
     ls.add_argument("--archived", action="store_true")
-    tasks.add_parser("status").add_argument("--task")
+    st = tasks.add_parser("status")
+    st.add_argument("--task")
+    st.add_argument("--compact", action="store_true", help="精简输出（省略原始 prompt、历史消息与冗长记录，适合主控高频轮询）")
+    tail = tasks.add_parser("tail", help="只读查看运行中卡片的实时进度摘要与尾部输出")
+    tail.add_argument("--task", required=True)
+    tail.add_argument("--card", help="可选指定单张卡片 ID")
     for action in ("rename", "archive", "unarchive", "say", "cancel", "accept"):
         task = tasks.add_parser(action)
         task.add_argument("--task", required=True)
@@ -138,17 +143,21 @@ def parser():
             task.add_argument("--message", required=True)
         elif action == "cancel":
             task.add_argument("--reason", default="", help="可选终止原因，最多 240 字")
+            task.add_argument("--timeout", type=int, default=15, help="同步等待执行端停写收口的秒数（0-30，默认 15）")
     retry = tasks.add_parser("retry-failed", help="从已结束批次读取失败卡草案")
     retry.add_argument("--task", required=True)
     retry.add_argument("--out", help="将 spec 写入尚不存在的 JSON 文件")
     retry.add_argument("--dry-run", action="store_true", help="同时执行只读派工预检")
     wait = cmd.add_parser(
-        "wait", description="只读等待任务状态变化，适合在后台运行。命中即输出一行 JSON 并退出。",
+        "wait", description="只读等待任务或策略/主控审批单状态变化，适合在后台运行。命中即输出一行 JSON 并退出。",
         epilog=("在 Agent 的后台命令工具中运行，或在 PowerShell 使用："
                 'Start-Job { & "$env:LOCALAPPDATA\\TeamUp\\teamup.cmd" wait '
-                "--task start-0123456789abcdef0123456789abcdef --until approved --timeout 600 }"),
+                "--task start-0123456789abcdef0123456789abcdef --until approved --timeout 600 }；"
+                "策略/主控审批单支持 --request adminreq-<32hex> --until approved。"),
     )
-    wait.add_argument("--task", required=True, help="起跑申请 start-* 或看板任务 TASK-*")
+    wait_target = wait.add_mutually_exclusive_group(required=True)
+    wait_target.add_argument("--task", help="起跑申请 start-*、看板任务 TASK-* 或管理审批单 adminreq-*")
+    wait_target.add_argument("--request", dest="request_id", help="--task 的别名，支持 start-* / adminreq-* / TASK-*")
     wait.add_argument("--until", required=True, choices=["approved", "collect_ready", "accepted", "terminal"],
                       help="approved 含已批准排队，collect_ready 为可进入验收或已验收，"
                            "accepted 为已验收，terminal 含验收、取消、拒绝、过期和失效")
@@ -159,9 +168,10 @@ def parser():
     selection.add_argument("--role")
     selection.add_argument("--card", help="查看已通过且封存的单张批次工单")
     diff.add_argument("--text", action="store_true")
-    export = cmd.add_parser("export", description="将已验收任务的固定提交导出为增量 Git bundle（压缩后最大 2 MiB）。目标文件须尚不存在。",
-                            epilog="总量超限可用 --role 分端导出。单端超限返回 project_export_too_large。"
-                                   "在已有审批基线的业务仓库运行 git bundle verify <bundle>，再按返回的 refs 执行 git fetch <bundle> <ref>。")
+    export = cmd.add_parser("export", description="将已验收任务的固定提交导出为增量 Git bundle（压缩后最大 2 MiB，自动剥离内部 teamup-headless-*.json 回执）。目标文件须尚不存在。",
+                            epilog='输出示例：{"ok": true, "out": "D:/path/card.bundle", "sha256": "<64hex>", '
+                                   '"refs": {"refs/heads/teamup/<exec>/<role>/a1": "<commit_sha>"}}（注意 refs 为对象字典而非数组）。'
+                                   "总量超限可用 --role 或 --card 分端/分卡导出；在业务仓运行 git bundle verify <bundle> 后按 refs key 执行 git fetch <bundle> <ref>。")
     export.add_argument("--task", required=True, help="看板 TASK-短号或原生任务 ID")
     selection = export.add_mutually_exclusive_group()
     selection.add_argument("--role", help="仅导出指定端，省略则导出全部已验收写入端")
@@ -422,6 +432,21 @@ class Workbench:
                 if (code == "diff_card_selector_required" and isinstance(cards, list) and 1 < len(cards) <= 16
                         and all(isinstance(card, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,47}", card) for card in cards)):
                     details["cards"] = cards
+                pending = parsed.get("pendingWorkers")
+                if code == "cancel_stop_unconfirmed" and isinstance(pending, list) and len(pending) <= 32:
+                    safe_pending = []
+                    for item in pending:
+                        if not isinstance(item, dict):
+                            continue
+                        safe_pending.append({
+                            "role": str(item.get("role") or "")[:32],
+                            "attempt": int(item.get("attempt") or 0) if type(item.get("attempt")) is int else 0,
+                            "state": str(item.get("state") or "")[:32],
+                            "leaseState": str(item.get("leaseState") or "")[:32],
+                            "reason": str(item.get("reason") or "stop_unverified")[:48],
+                        })
+                    if safe_pending:
+                        details["pendingWorkers"] = safe_pending
                 raise CliError(code, hints.get(code), details)
             return parsed
         except (OSError, UnicodeError, http.client.HTTPException):
@@ -472,11 +497,56 @@ WAIT_RECHECK_SECONDS = 4.0
 _DRAFT_FAILURES = {"rejected", "expired", "stale"}
 
 
+def _wait_admin_request(req_id, args, wb):
+    if args.until not in ("approved", "terminal"):
+        raise CliError("invalid_wait_until", "策略/主控审批单仅支持 --until approved 或 terminal")
+    started = time.monotonic()
+    deadline = started + args.timeout
+    last_state = "pending"
+
+    def output(ok, event, **extra):
+        return {
+            "ok": ok, "event": event, "requestId": req_id, "taskRef": req_id,
+            "elapsedSeconds": round(time.monotonic() - started, 3), **extra,
+        }
+
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            history = wb.call("/api/approvals/history", query={"task_ref": req_id, "limit": 5},
+                              timeout=min(WAIT_RECHECK_SECONDS, left))
+        except CliError as exc:
+            if exc.code not in ("workbench_unavailable", "draft_unavailable", "draft_status_unavailable"):
+                raise
+        else:
+            items = history.get("items") or []
+            matched = next(
+                (item for item in items if isinstance(item, dict)
+                 and (item.get("request_id") == req_id or item.get("requestId") == req_id or item.get("id") == req_id)),
+                None,
+            )
+            if matched is not None:
+                outcome = str(matched.get("outcome") or "").lower()
+                if outcome in ("approved", "used"):
+                    return output(True, "approved", outcome=outcome, kind=matched.get("kind"))
+                if outcome in ("rejected", "expired", "stale", "cancelled"):
+                    if args.until == "terminal":
+                        return output(True, outcome, outcome=outcome, kind=matched.get("kind"))
+                    return output(False, outcome, code="approval_" + outcome, outcome=outcome, kind=matched.get("kind"))
+                if outcome:
+                    last_state = outcome
+        time.sleep(min(WAIT_RECHECK_SECONDS, max(0.0, deadline - time.monotonic())))
+    return output(False, "timeout", code="wait_timeout", lastState=last_state)
+
+
 def wait_task(args, wb):
     if not 1 <= args.timeout <= 3600:
         raise CliError("invalid_wait_timeout", "timeout 须为 1 至 3600 秒")
-    if not re.fullmatch(r"start-[0-9a-fA-F]{32}|TASK-[0-9A-F]{8}", args.task):
+    target = getattr(args, "task", None) or getattr(args, "request_id", None) or ""
+    if re.fullmatch(r"adminreq-[0-9a-fA-F]{32}", target):
+        return _wait_admin_request(target.lower(), args, wb)
+    if not re.fullmatch(r"start-[0-9a-fA-F]{32}|TASK-[0-9A-F]{8}", target):
         raise CliError("invalid_wait_task")
+    args.task = target
     started = time.monotonic()
     deadline = started + args.timeout
     fields = ("taskRef", "projectId", "startRequestId", "startState", "phase", "collectReady", "branches")
@@ -725,12 +795,101 @@ def run(args, wb):
         if args.action == "cancel":
             if not re.fullmatch(r"start-[A-Fa-f0-9]{32}|TASK-[A-F0-9]{8}", args.task) or len(args.reason) > 240:
                 raise CliError("bad_task_cancel")
+            timeout_sec = getattr(args, "timeout", 15)
+            if type(timeout_sec) is not int or not 0 <= timeout_sec <= 30:
+                raise CliError("bad_task_cancel", "timeout 须为 0 至 30 秒")
             return wb.call("/api/tasks/" + quote(args.task, safe="") + "/manage",
-                           data={"action": "cancel", "reason": args.reason})
+                           data={"action": "cancel", "reason": args.reason, "wait_timeout": timeout_sec},
+                           timeout=max(35, timeout_sec + 15))
         query = {"task": args.task} if args.task else {}
         lookup = wb.call("/api/cli/tasks", query=query)
+        if args.action == "tail":
+            task = lookup["task"]
+            pool = task.get("dispatchPool") if isinstance(task.get("dispatchPool"), dict) else {}
+            raw_cards = pool.get("cards") if isinstance(pool.get("cards"), list) else (task.get("cards") or [])
+            card_filter = getattr(args, "card", None)
+            now_ms = int(time.time() * 1000)
+            items = []
+            for card in raw_cards:
+                if not isinstance(card, dict):
+                    continue
+                if card_filter and card.get("cardId") != card_filter:
+                    continue
+                lp = card.get("liveProgress") if isinstance(card.get("liveProgress"), dict) else {}
+                started_at = card.get("startedAt")
+                ended_at = card.get("endedAt")
+                elapsed = lp.get("elapsedSec")
+                if elapsed is None and isinstance(started_at, int):
+                    elapsed = round(max(0, ((ended_at or now_ms) - started_at)) / 1000.0, 1)
+                items.append({
+                    "cardId": card.get("cardId"),
+                    "status": card.get("status"),
+                    "assignedRole": card.get("assignedRole"),
+                    "attempt": card.get("attempt"),
+                    "maxAttempts": card.get("maxAttempts"),
+                    "elapsedSec": elapsed,
+                    "reasonCode": card.get("reasonCode"),
+                    "reasonZh": card.get("reasonZh"),
+                    "liveProgress": lp or None,
+                })
+            if card_filter and not items:
+                raise CliError("card_not_found")
+            return {
+                "ok": True,
+                "taskRef": task.get("taskRef"),
+                "phase": task.get("phase"),
+                "collectReady": task.get("collectReady"),
+                "counts": pool.get("counts"),
+                "roleHealth": pool.get("roleHealth") or {},
+                "cards": items,
+            }
         if args.action == "status":
             task = lookup["task"]
+            if getattr(args, "compact", False):
+                pool = task.get("dispatchPool") if isinstance(task.get("dispatchPool"), dict) else {}
+                raw_cards = pool.get("cards") if isinstance(pool.get("cards"), list) else (task.get("cards") or [])
+                now_ms = int(time.time() * 1000)
+                compact_cards = []
+                for card in raw_cards:
+                    if not isinstance(card, dict):
+                        continue
+                    lp = card.get("liveProgress") if isinstance(card.get("liveProgress"), dict) else {}
+                    started_at = card.get("startedAt")
+                    ended_at = card.get("endedAt")
+                    elapsed = lp.get("elapsedSec")
+                    if elapsed is None and isinstance(started_at, int):
+                        elapsed = round(max(0, ((ended_at or now_ms) - started_at)) / 1000.0, 1)
+                    entry = {
+                        "cardId": card.get("cardId"),
+                        "status": card.get("status"),
+                        "assignedRole": card.get("assignedRole"),
+                        "attempt": card.get("attempt"),
+                        "maxAttempts": card.get("maxAttempts"),
+                        "elapsedSec": elapsed,
+                        "reasonCode": card.get("reasonCode"),
+                        "reasonZh": card.get("reasonZh"),
+                        "commitSha": card.get("commitSha"),
+                    }
+                    if lp:
+                        entry["liveProgress"] = {
+                            k: lp[k] for k in ("elapsedSec", "cpuSeconds", "outputBytes", "fsChanges", "lastActivityAt", "lastTool")
+                            if k in lp
+                        }
+                    compact_cards.append(entry)
+                return {
+                    "ok": True,
+                    "compact": True,
+                    "taskRef": task.get("taskRef"),
+                    "projectId": task.get("projectId"),
+                    "title": task.get("title"),
+                    "phase": task.get("phase"),
+                    "startState": task.get("startState"),
+                    "collectReady": task.get("collectReady"),
+                    "poolTerminal": task.get("poolTerminal"),
+                    "counts": pool.get("counts"),
+                    "roleHealth": pool.get("roleHealth") or {},
+                    "cards": compact_cards,
+                }
             if task["taskRef"].startswith(("TASK-", "start-")):
                 history = wb.call("/api/approvals/history", query={
                     "project_id": task["projectId"], "task_ref": task["taskRef"], "limit": 50,
