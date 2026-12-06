@@ -609,3 +609,85 @@ class SingleCardRetryPoolTests(unittest.TestCase):
         self.assertEqual(ns.card, "b3-asr-fallback")
         self.assertEqual(ns.exclude_role, "dsh")
         self.assertEqual(ns.timeout, 10)
+
+    def test_seal_shared_worktrees_skips_antigravity_and_codex_summary_only(self):
+        import tempfile
+        from contextlib import closing
+        import scripts.six_host_shared_pilot as shp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            root = data / "TeamUpR9SixTest-01234567"
+            state = root / "six-test-01234567"
+            attempts = root / "attempts"
+            (state / "real").mkdir(parents=True)
+            (state / "codex-summary").mkdir(parents=True)
+            (attempts / "A").mkdir(parents=True)
+            policy = {
+                "deployment_id": "DEP-SIX-TEST-01234567",
+                "ledger_instance_id": "LEDGER-SIX-TEST-01234567",
+                "state_root": str(state),
+                "service_sid": "S-1-5-21-1000-1000-1000-1002",
+                "dsh_medium_client_sid": "S-1-5-21-1000-1000-1000-1001",
+                "service_sid_mode": "token_user",
+                "shared_ledger_test": True,
+                "coordinator_pipe": r"\\.\pipe\teamup-r9-six-01234567",
+                "pipe_io_timeout_sec": 5,
+                "attempt_worktree": {"worktree_parent": str(attempts)},
+            }
+            ledger = state / "real" / "hub.sqlite3"
+            summary = str(state / "codex-summary")
+            wt_a = str(attempts / "A")
+            with closing(sqlite3.connect(ledger)) as db:
+                db.execute("CREATE TABLE ledger_meta(id INTEGER, deployment_id TEXT, ledger_instance_id TEXT)")
+                db.execute("INSERT INTO ledger_meta VALUES(1,?,?)", (policy["deployment_id"], policy["ledger_instance_id"]))
+                db.execute(
+                    "CREATE TABLE attempts(task_id TEXT,role TEXT,attempt_no TEXT,state TEXT,write_state TEXT,"
+                    "target_workspace TEXT,target_workspace_real TEXT,target_workspace_dev TEXT,"
+                    "target_workspace_ino TEXT,worktree_json TEXT)"
+                )
+                db.execute(
+                    "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    ("T-pool-1", "antigravity", "1", "handed_back", "closed", summary, summary, "42", "9", "{}"),
+                )
+                db.execute(
+                    "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    ("T-pool-2", "codex", "1", "handed_back", "closed", summary, summary, "42", "9", ""),
+                )
+                db.execute(
+                    "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    ("T-leaf-1", "dsh", "1", "handed_back", "stopped", wt_a, wt_a, "42", "1", '{"branch":"b"}'),
+                )
+                db.commit()
+
+            class FakeAcl:
+                def __init__(self, *args):
+                    pass
+                def seal(self, path, *, require_no_write_handles, expected_root):
+                    pass
+                def _check_no_writers(self, path, *, expected_root):
+                    pass
+                def verify(self, path, *, writable, expected_root):
+                    if writable:
+                        raise AssertionError("writable")
+
+            def identity(path):
+                return {"ok": True, "hasReparseAncestor": False, "realPath": str(Path(path)), "device": 42, "inode": 1}
+
+            with mock.patch.object(shp, "_PROGRAM_DATA", data), \
+                 mock.patch("trisession.admin_auth.verify_protected_path", return_value=True), \
+                 mock.patch("trisession.admin_auth.directory_physical_identity", side_effect=identity), \
+                 mock.patch("trisession.worktree_acl.WindowsWorktreeAcl", FakeAcl):
+                res = shp._seal_shared_worktrees_after_stopped(policy)
+                self.assertTrue(res["writeAccessRevoked"])
+                self.assertEqual([w["role"] for w in res["worktrees"]], ["dsh"])
+
+                # Non-controller worker pointing to codex-summary MUST fail closed!
+                with closing(sqlite3.connect(ledger)) as db:
+                    db.execute(
+                        "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        ("T-bad", "dsh", "1", "claimed", "writing", summary, summary, "42", "9", "{}"),
+                    )
+                    db.commit()
+                res_bad = shp._seal_shared_worktrees_after_stopped(policy)
+                self.assertFalse(res_bad["writeAccessRevoked"])

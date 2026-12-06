@@ -1971,9 +1971,11 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
                 meta = db.execute("SELECT deployment_id,ledger_instance_id FROM ledger_meta WHERE id=1").fetchone()
                 if not meta or tuple(meta) != (shared["deployment_id"], shared["ledger_instance_id"]):
                     raise ValueError("shared closeout ledger identity changed")
+                cols = {col[1] for col in db.execute("PRAGMA table_info(attempts)")}
+                wt_col = ",worktree_json" if "worktree_json" in cols else ""
                 rows = [dict(row) for row in db.execute(
                     "SELECT task_id,role,attempt_no,state,write_state,target_workspace,target_workspace_real,"
-                    "target_workspace_dev,target_workspace_ino FROM attempts WHERE role IN "
+                    f"target_workspace_dev,target_workspace_ino{wt_col} FROM attempts WHERE role IN "
                     "('dsh','opencode','kimiwork','kimicode','antigravity','zcode','codex')")]
         except (OSError, ValueError, sqlite3.Error) as exc:
             ledger_error = type(exc).__name__
@@ -1983,11 +1985,19 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
     pending = []
     seen = set()
     summary_root = Path(shared["state_root"]) / "codex-summary"
+    summary_ok = None
     for row in rows:
         value = str(row["target_workspace"] or "")
         path = Path(value)
-        if row["role"] == "codex" and path == summary_root:
-            continue
+        if row["role"] in ("codex", "antigravity") and path == summary_root:
+            raw_wt = str(row.get("worktree_json") or "").strip()
+            if not raw_wt or raw_wt == "{}":
+                if summary_ok is None:
+                    summary_ok = summary_root.exists() and verify_protected_path(
+                        summary_root, service_sid=shared["service_sid"], private=True, exact_trust=True
+                    )
+                if summary_ok:
+                    continue
         entry = {"taskId": row["task_id"], "role": row["role"], "attempt": row["attempt_no"],
                  "state": row["state"], "writeState": row["write_state"], "orphan": False,
                  "workspace": value, "newWritesRevoked": False, "noOpenWriteHandles": False,
