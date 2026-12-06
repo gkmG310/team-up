@@ -1789,3 +1789,49 @@ class HeadlessDesktopTests(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertIn("resume", calls[0])
             self.assertNotIn("resume", calls[1])
+
+    def test_codex_0xc0000142_detection_live_abort_and_job_error_mode(self):
+        from trisession import headless_job
+
+        # 1. Direct exit code 0xC0000142 and JSONL command_execution exit_code -1073741502 -> sandbox_failed
+        self.assertEqual(desktop._worker_diagnostic(HeadlessProcessResult("exited", 0xC0000142, b"", b"")), "sandbox_failed")
+        jsonl_neg = json.dumps({
+            "type": "item.completed",
+            "item": {"type": "command_execution", "exit_code": -1073741502, "aggregated_output": ""},
+        }).encode("utf-8")
+        self.assertEqual(desktop._worker_diagnostic(HeadlessProcessResult("exited", 1, jsonl_neg, b"")), "sandbox_failed")
+        self.assertEqual(
+            desktop._worker_diagnostic(HeadlessProcessResult("exited", 1, b"", "应用程序无法正常启动(0xc0000142)".encode("utf-8"))),
+            "sandbox_failed",
+        )
+
+        # 2. Live watcher ignores assistant prose, normal test stdout, and unhashable exit_code;
+        #    aborts only on 2 structured sandbox/DLL-init failures
+        abort = threading.Event()
+        watch = desktop._codex_sandbox_watcher(abort, threshold=2)
+        prose = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "0xc0000142 STATUS_DLL_INIT_FAILED"}}) + "\n"
+        test_fail = json.dumps({"type": "item.completed", "item": {"type": "command_execution", "exit_code": 1, "aggregated_output": "AssertionError: sandbox_failed"}}) + "\n"
+        bad_ec = json.dumps({"type": "item.completed", "item": {"type": "command_execution", "exit_code": {"nested": 1}}}) + "\n"
+        for line in (prose, prose, test_fail, test_fail, bad_ec):
+            watch("stdout", line.encode("utf-8"))
+        self.assertFalse(abort.is_set())
+        self.assertIsNone(desktop._worker_diagnostic(HeadlessProcessResult("exited", 0, bad_ec.encode("utf-8"), b"")))
+        fail_line = json.dumps({"type": "item.completed", "item": {"type": "command_execution", "exit_code": -1073741502}}) + "\n"
+        watch("stdout", fail_line[:20].encode("utf-8"))
+        watch("stdout", fail_line[20:].encode("utf-8"))
+        self.assertFalse(abort.is_set())
+        watch("stderr", b"MXC failed: 0xc0000142\n")
+        self.assertTrue(abort.is_set())
+
+        # 3. Real Windows child process inherits SEM_NOGPFAULTERRORBOX (0x0002) via process-wide SetErrorMode
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                res = headless_job.run_headless_process(
+                    [sys.executable, "-c", "import ctypes; print(ctypes.windll.kernel32.GetErrorMode())"],
+                    Path(tmp),
+                    timeout=10,
+                )
+            self.assertEqual(res.status, "exited")
+            self.assertEqual(res.exit_code, 0)
+            child_mode = int(res.stdout.decode("utf-8").strip())
+            self.assertTrue(child_mode & 0x0002, f"Expected SEM_NOGPFAULTERRORBOX in child mode, got {hex(child_mode)}")

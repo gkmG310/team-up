@@ -423,3 +423,111 @@ class DispatchPoolTest(unittest.TestCase):
         rotated = self.take("opencode", "3", online=("dsh", "opencode"))
         self.assertIsNotNone(rotated)
         self.assertEqual(rotated["cardId"], "fast-next")
+
+    def test_sandbox_failed_trips_cooldown_after_60s_and_circuits_rescue_loop(self):
+        from datetime import datetime, timedelta, timezone
+        from trisession.dispatch_pool import _retry_history, _rescue_circuit_tripped
+
+        pool = normalize_dispatch_pool({
+            "rescueByLead": True,
+            "allowPartialAcceptance": True,
+            "cards": [
+                definition("ok-card", ["dsh"], "ok.py", limit=1),
+                definition("fail-a", ["dsh"], "a.py", limit=1),
+                definition("fail-b", ["dsh"], "b.py", limit=1),
+                definition("fail-c", ["dsh"], "c.py", limit=1),
+            ],
+        }) | {"baseCommit": "a" * 40, "projectWorkspace": r"D:\fixture"}
+        self.conn.execute("BEGIN IMMEDIATE")
+        initialize(self.conn, "rescue-cb", pool)
+        self.conn.commit()
+        old_approved = self.approved
+        self.approved = pool
+        try:
+            def take_in(role, ch):
+                self.conn.execute("BEGIN IMMEDIATE")
+                item = allocate(self.conn, "rescue-cb", pool, role, ch * 64, online_roles=("dsh", "codex"))
+                if item:
+                    bind_execution(self.conn, "rescue-cb", pool, role, ch * 64, f"T-20260417-130000-{ch * 6}")
+                self.conn.commit()
+                return item
+
+            def finish_in(role, ch, *, reason=None, duration_sec=180, age_sec=0):
+                ex = f"T-20260417-130000-{ch * 6}"
+                if reason is None:
+                    self.conn.execute(
+                        "INSERT INTO attempts (task_id,role,attempt_no,state,write_state,worktree_json,native_delivery_json) "
+                        "VALUES (?,?,'1','handed_back','stopped',?,?)",
+                        (ex, role, json.dumps({"base": "a" * 40, "commit": "b" * 40, "execution_origin": "headless_cli"}),
+                         json.dumps({"run": ch * 64, "state": "finished"})),
+                    )
+                    self.conn.execute("INSERT INTO branches VALUES (?,?,'1','reviewed','accepted','final')", (ex, role))
+                    self.conn.execute(
+                        "INSERT INTO receipts (task_id,role,attempt_no,kind,state,source,receipt_id,handback_id,"
+                        "artifacts_json,content_sha256) VALUES (?,?,'1','handback','accepted','real','R-0000000000000001','',?,?)",
+                        (ex, role, json.dumps([{"sha256": "d" * 64}]), "e" * 64),
+                    )
+                    self.conn.execute(
+                        "INSERT INTO receipts (task_id,role,attempt_no,kind,state,source,receipt_id,handback_id) "
+                        "VALUES (?,?,'1','review','accepted','real','R-0000000000000002','R-0000000000000001')",
+                        (ex, role),
+                    )
+                    self.conn.commit()
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    st = record_outcome(self.conn, "rescue-cb", pool, role, ch * 64, verified_sealed=True,
+                                        commit="b" * 40, receipt_id="R-0000000000000001")
+                else:
+                    self.conn.execute(
+                        "INSERT INTO attempts (task_id,role,attempt_no,state,write_state,worktree_json,native_delivery_json) "
+                        "VALUES (?,?,'1','stopped','stopped',?,?)",
+                        (ex, role, json.dumps({"base": "a" * 40, "execution_origin": "headless_cli"}),
+                         json.dumps({"run": ch * 64, "state": "failed", "diagnostic": {"reasonCode": reason}})),
+                    )
+                    self.conn.commit()
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    st = record_outcome(self.conn, "rescue-cb", pool, role, ch * 64, verified_sealed=True, reason=reason)
+                end_dt = datetime.now(timezone.utc) - timedelta(seconds=age_sec)
+                start_dt = end_dt - timedelta(seconds=duration_sec)
+                self.conn.execute(
+                    "UPDATE dispatch_pool_runs SET started_at=?, ended_at=? WHERE task_id=? AND run_key=?",
+                    (start_dt.isoformat(), end_dt.isoformat(), "rescue-cb", ch * 64),
+                )
+                self.conn.commit()
+                return st
+
+            self.assertEqual(take_in("dsh", "1")["cardId"], "ok-card")
+            self.assertEqual(finish_in("dsh", "1"), "passed")
+            for ch, cid in (("2", "fail-a"), ("3", "fail-b"), ("4", "fail-c")):
+                self.assertEqual(take_in("dsh", ch)["cardId"], cid)
+                self.assertEqual(finish_in("dsh", ch, reason="verify_hook_failed", duration_sec=180), "failed_exhausted")
+
+            # Rescue #1 fails with headless_sandbox_failed taking 180s (>60s) -> STILL enters cooldown!
+            r1 = take_in("codex", "a")
+            self.assertEqual(r1["cardId"], "fail-a")
+            self.assertEqual(finish_in("codex", "a", reason="headless_sandbox_failed", duration_sec=180, age_sec=0), "rescue_failed")
+            _, cooling, _ = _retry_history(self.conn, "rescue-cb")
+            self.assertIn("codex", cooling)
+            self.assertFalse(_rescue_circuit_tripped(self.conn, "rescue-cb", "codex"))
+            self.assertIsNone(take_in("codex", "b"))
+
+            # Expire cooldown, Rescue #2 also fails with headless_sandbox_failed -> circuit trips permanently for batch!
+            past = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
+            self.conn.execute("UPDATE dispatch_pool_runs SET ended_at=? WHERE task_id='rescue-cb' AND run_key=?", (past, "a" * 64))
+            self.conn.commit()
+            r2 = take_in("codex", "b")
+            self.assertEqual(r2["cardId"], "fail-b")
+            self.assertEqual(finish_in("codex", "b", reason="headless_sandbox_failed", duration_sec=180, age_sec=600), "rescue_failed")
+            self.assertTrue(_rescue_circuit_tripped(self.conn, "rescue-cb", "codex"))
+            # Even with cooldown expired, Rescue #3 (fail-c) is NOT allocated and batch becomes terminal + collectable!
+            self.assertIsNone(take_in("codex", "c"))
+            proj = projection(self.conn, "rescue-cb", pool)
+            self.assertTrue(proj["terminal"])
+            self.assertTrue(proj["canCollect"])
+            self.assertTrue(proj["partialSuccess"])
+            self.conn.execute("BEGIN")
+            mat = final_material(self.conn, "rescue-cb", pool)
+            self.conn.rollback()
+            self.assertEqual(sum(c["state"] == "passed" for c in mat["cards"]), 1)
+            self.assertEqual(len(mat["cards"]), 4)
+        finally:
+            self.approved = old_approved

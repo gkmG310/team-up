@@ -4,8 +4,48 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from enum import IntEnum
+import re
 from threading import Event, Lock
 from typing import Callable
+
+
+_EVENTLOG_INIT = False
+
+
+def report_service_error(service_name: str, code: str, exit_code: int) -> None:
+    """Best-effort sanitized diagnostic to Windows Application Event Log (no paths/secrets)."""
+    global _EVENTLOG_INIT
+    try:
+        from .admin_auth import _ADVAPI32
+
+        if _ADVAPI32 is None:
+            return
+        safe_svc = re.sub(r"[^A-Za-z0-9_-]+", "_", str(service_name or "TeamUpService"))[:64]
+        safe_code = re.sub(r"[^A-Za-z0-9_.:-]+", "_", str(code or "unknown"))[:96]
+        msg = f"TeamUp service startup/runtime error: service={safe_svc} code={safe_code} exit_code={int(exit_code)}"
+        api = _ADVAPI32
+        if not _EVENTLOG_INIT:
+            api.RegisterEventSourceW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            api.RegisterEventSourceW.restype = wintypes.HANDLE
+            api.DeregisterEventSource.argtypes = [wintypes.HANDLE]
+            api.DeregisterEventSource.restype = wintypes.BOOL
+            api.ReportEventW.argtypes = [
+                wintypes.HANDLE, wintypes.WORD, wintypes.WORD, wintypes.DWORD,
+                ctypes.c_void_p, wintypes.WORD, wintypes.DWORD,
+                ctypes.POINTER(wintypes.LPCWSTR), ctypes.c_void_p,
+            ]
+            api.ReportEventW.restype = wintypes.BOOL
+            _EVENTLOG_INIT = True
+        handle = api.RegisterEventSourceW(None, safe_svc)
+        if not handle:
+            return
+        try:
+            strings = (wintypes.LPCWSTR * 1)(msg)
+            api.ReportEventW(handle, 1, 0, int(exit_code) & 0xFFFF, None, 1, 0, strings, None)
+        finally:
+            api.DeregisterEventSource(handle)
+    except Exception:
+        return
 
 
 class ServiceExit(IntEnum):
@@ -92,12 +132,17 @@ def run_service(name: str, worker: Callable[[Event, Callable[[], None]], int]) -
             if argument_count != 1:
                 # SCM start permissions do not authorize overriding service arguments.
                 result = 5
+                report_service_error(name, "unexpected_scm_arguments", int(result))
             else:
                 result = worker(stop, ready)
-        except PermissionError:
+                if result and name != "TeamUpCoordinator":
+                    report_service_error(name, f"worker_exit_{int(result)}", int(result))
+        except PermissionError as exc:
             result = ServiceExit.DRIVER_ACCESS_DENIED
-        except Exception:
+            report_service_error(name, type(exc).__name__, int(result))
+        except Exception as exc:
             result = 1
+            report_service_error(name, type(exc).__name__, int(result))
         finally:
             with lock:
                 try:

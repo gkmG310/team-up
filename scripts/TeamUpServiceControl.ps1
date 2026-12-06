@@ -34,23 +34,13 @@ foreach ($unit in $units) {
 }
 $units = $activeUnits
 $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
-function Set-TeamUpState([string]$Verb, [string]$Name, [ServiceProcess.ServiceControllerStatus]$State) {
-    $instance = Get-Service -Name $Name
-    try {
-        if ($instance.Status -ne $State) {
-            & $sc $Verb $Name
-            if ($LASTEXITCODE -ne 0) { throw ('SCM rejected ' + $Verb + ' with Win32 code ' + $LASTEXITCODE) }
-            $instance.WaitForStatus($State, [TimeSpan]::FromSeconds(45))
-        }
-    } finally { $instance.Dispose() }
-}
-function Confirm-TeamUpStopped([string]$Name) {
-    if (-not ('TeamUpServiceStatus' -as [type])) {
+function Ensure-TeamUpServiceStatusType {
+    if (-not ('TeamUpServiceStatusV2' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-public static class TeamUpServiceStatus {
+public static class TeamUpServiceStatusV2 {
     [StructLayout(LayoutKind.Sequential)]
     private struct Status {
         public uint Type, State, Controls, ExitCode, ServiceExitCode, CheckPoint, WaitHint;
@@ -63,7 +53,7 @@ public static class TeamUpServiceStatus {
     private static extern bool QueryServiceStatus(IntPtr service, out Status status);
     [DllImport("advapi32")]
     private static extern bool CloseServiceHandle(IntPtr handle);
-    public static bool CleanStop(string name) {
+    public static uint[] Query(string name) {
         IntPtr manager = OpenSCManager(null, null, 1);
         if (manager == IntPtr.Zero) throw new Win32Exception();
         try {
@@ -72,14 +62,47 @@ public static class TeamUpServiceStatus {
             try {
                 Status status;
                 if (!QueryServiceStatus(service, out status)) throw new Win32Exception();
-                return status.State == 1 && status.ExitCode == 0 && status.ServiceExitCode == 0;
+                return new uint[] { status.State, status.ExitCode, status.ServiceExitCode };
             } finally { CloseServiceHandle(service); }
         } finally { CloseServiceHandle(manager); }
+    }
+    public static bool CleanStop(string name) {
+        uint[] st = Query(name);
+        return st[0] == 1 && st[1] == 0 && st[2] == 0;
     }
 }
 '@
     }
-    if (-not [TeamUpServiceStatus]::CleanStop($Name)) {
+}
+function Set-TeamUpState([string]$Verb, [string]$Name, [ServiceProcess.ServiceControllerStatus]$State) {
+    $instance = Get-Service -Name $Name
+    try {
+        if ($instance.Status -ne $State) {
+            & $sc $Verb $Name
+            if ($LASTEXITCODE -ne 0) { throw ('SCM rejected ' + $Verb + ' with Win32 code ' + $LASTEXITCODE) }
+            if ($Verb -eq 'start' -and $State -eq [ServiceProcess.ServiceControllerStatus]::Running) {
+                Ensure-TeamUpServiceStatusType
+                $watch = [Diagnostics.Stopwatch]::StartNew()
+                $sawPending = $false
+                while ($watch.Elapsed.TotalSeconds -lt 45) {
+                    $st = [TeamUpServiceStatusV2]::Query($Name)
+                    if ($st[0] -eq 4) { return }
+                    if ($st[0] -eq 2) { $sawPending = $true }
+                    if ($st[0] -eq 1 -and ($st[1] -ne 0 -or $st[2] -ne 0 -or $sawPending -or $watch.Elapsed.TotalSeconds -ge 2)) {
+                        throw ($Name + ' exited during startup (Win32ExitCode=' + $st[1] + ', ServiceExitCode=' + $st[2] + ').')
+                    }
+                    Start-Sleep -Milliseconds 250
+                }
+                throw ('Timed out waiting for ' + $Name + ' to reach Running.')
+            } else {
+                $instance.WaitForStatus($State, [TimeSpan]::FromSeconds(45))
+            }
+        }
+    } finally { $instance.Dispose() }
+}
+function Confirm-TeamUpStopped([string]$Name) {
+    Ensure-TeamUpServiceStatusType
+    if (-not [TeamUpServiceStatusV2]::CleanStop($Name)) {
         throw ('Shutdown or worktree revocation is unverified for ' + $Name)
     }
 }
@@ -157,8 +180,8 @@ if ($Action -eq 'Board') {
     try {
         foreach ($unit in $units) {
             if ((Get-Service -Name $unit.Name).Status -eq 'Stopped') {
-                $startedHere = @($unit.Name) + $startedHere
                 Set-TeamUpState 'start' $unit.Name 'Running'
+                $startedHere = @($unit.Name) + $startedHere
             } elseif ((Get-Service -Name $unit.Name).Status -ne 'Running') {
                 throw ('An SCM state change is already in progress for ' + $unit.Name)
             }

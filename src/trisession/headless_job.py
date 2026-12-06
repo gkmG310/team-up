@@ -10,7 +10,11 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
+
+_ERROR_MODE_LOCK = threading.Lock()
+_CHILD_ERROR_MODE = 0x0001 | 0x0002 | 0x8000  # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX
 
 
 class JobLaunchUnstarted(OSError):
@@ -96,6 +100,8 @@ def _kernel():
         "FindFirstChangeNotificationW": (handle, win.LPCWSTR, win.BOOL, word),
         "FindNextChangeNotification": (win.BOOL, handle),
         "FindCloseChangeNotification": (win.BOOL, handle),
+        "SetErrorMode": (word, word),
+        "PeekNamedPipe": (win.BOOL, handle, pointer, word, pointer, ctypes.POINTER(word), pointer),
     }
     for name, (result, *parameters) in signatures.items():
         call = getattr(api, name)
@@ -153,8 +159,16 @@ def _create_suspended(api, job, argv, workspace, streams, process, env=None, app
         flags = 0x4 | 0x08000000 | 0x00080000  # SUSPENDED, NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT
         if env_block is not None:
             flags |= 0x00000400  # CREATE_UNICODE_ENVIRONMENT
-        _checked(api.CreateProcessW(argv[0], command, None, None, True, flags, env_block,
-                                    str(workspace), ctypes.byref(startup), ctypes.byref(process)))
+        # Windows CreateProcessW inherits the process-wide error mode (SetErrorMode),
+        # NOT SetThreadErrorMode. Serialize SetErrorMode around CreateProcessW so every
+        # child inherits SEM_NOGPFAULTERRORBOX without racing sibling worker threads.
+        with _ERROR_MODE_LOCK:
+            prev_error_mode = api.SetErrorMode(_CHILD_ERROR_MODE)
+            try:
+                _checked(api.CreateProcessW(argv[0], command, None, None, True, flags, env_block,
+                                            str(workspace), ctypes.byref(startup), ctypes.byref(process)))
+            finally:
+                api.SetErrorMode(prev_error_mode)
     finally:
         for handle in handles:
             os.set_handle_inheritable(handle, False)
@@ -194,18 +208,17 @@ def _output_streams(observer):
         yield writers, readers
 
 
-def _drain_observed_output(readers, captured, limit, observer):
+def _drain_observed_output(readers, captured, limit, observer, *, api=None, cancelled=None):
     """Read only already-available bytes and never exceed the caller's cap."""
     import msvcrt
 
-    peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
-    peek.argtypes = (win.HANDLE, ctypes.c_void_p, win.DWORD, ctypes.c_void_p,
-                     ctypes.POINTER(win.DWORD), ctypes.c_void_p)
-    peek.restype = win.BOOL
+    peek = api.PeekNamedPipe if api is not None else _kernel().PeekNamedPipe
     remaining = limit - sum(map(len, captured))
     for index, (label, reader) in enumerate(zip(("stdout", "stderr"), readers)):
         handle = msvcrt.get_osfhandle(reader.fileno())
         while True:
+            if cancelled is not None and cancelled():
+                return True
             count = win.DWORD()
             if not peek(handle, None, 0, None, ctypes.byref(count), None):
                 if ctypes.get_last_error() in (109, 233):  # Child closed its pipe.
@@ -299,7 +312,8 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             while True:
                 wait = api.WaitForSingleObject(process.process, 100)
                 if readers:
-                    within_limit = _drain_observed_output(readers, captured, output_limit, on_output)
+                    within_limit = _drain_observed_output(readers, captured, output_limit, on_output,
+                                                          api=api, cancelled=cancelled)
                     output_size = sum(map(len, captured))
                 else:
                     output_size = sum(os.fstat(stream.fileno()).st_size for stream in (stdout, stderr))
@@ -336,7 +350,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             _checked(api.GetExitCodeProcess(process.process, ctypes.byref(code)))
             if readers:
                 if (status == "exited"
-                        and not _drain_observed_output(readers, captured, output_limit, on_output)):
+                        and not _drain_observed_output(readers, captured, output_limit, on_output, api=api)):
                     status = "output_limit"
                 return HeadlessProcessResult(status, code.value, bytes(captured[0]), bytes(captured[1]))
             stdout.seek(0)

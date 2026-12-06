@@ -1330,14 +1330,26 @@ def main(argv: list[str] | None = None, *, _expected_shared_deployment=None,
     except DomainError as exc:
         if _service_control is None:
             emit(exc.as_dict())
+        else:
+            from .windows_service import report_service_error
+
+            report_service_error("TeamUpCoordinator", exc.code, exc.exit_code)
         return exc.exit_code
     except FileNotFoundError as exc:
         if _service_control is None:
             emit({"ok": False, "code": "file_not_found", "error": str(exc)})
+        else:
+            from .windows_service import report_service_error
+
+            report_service_error("TeamUpCoordinator", "file_not_found", EXIT_USAGE)
         return EXIT_USAGE
     except Exception as exc:
         if _service_control is None:
             emit({"ok": False, "code": "internal_error", "error": f"{type(exc).__name__}: {exc}"})
+        else:
+            from .windows_service import report_service_error
+
+            report_service_error("TeamUpCoordinator", type(exc).__name__, EXIT_ERROR)
         return EXIT_ERROR
 
 

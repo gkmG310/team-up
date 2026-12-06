@@ -25,6 +25,8 @@ _RUN = re.compile(r"[a-f0-9]{64}")
 _CLI_EXIT = re.compile(r"headless_cli_exit_[1-9][0-9]{0,9}")
 _FAST_FAILURES = _ROLE_LAUNCH_FAILURES | frozenset(("headless_cli_failed", "headless_launch_failed",
                             "headless_tool_permission_denied", "headless_sandbox_failed"))
+_DETERMINISTIC_COOLDOWN_REASONS = _ROLE_LAUNCH_FAILURES | frozenset(("headless_sandbox_failed",))
+_RESCUE_SANDBOX_CIRCUIT_THRESHOLD = 2
 _RETRY_COOLDOWN_SECONDS = (15, 60, 300)
 _EXECUTION_TASK = re.compile(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}")
 _ACTIVE = ("executing", "rescuing")
@@ -172,7 +174,11 @@ def _retry_history(conn, task_id):
         if role in stopped:
             continue
         ended_at = datetime.fromisoformat(ended)
-        if outcome in PASS_STATES or not (classification or _quick_infra_failure(reason, started, ended)):
+        if outcome in PASS_STATES or not (
+            classification
+            or reason in _DETERMINISTIC_COOLDOWN_REASONS
+            or _quick_infra_failure(reason, started, ended)
+        ):
             stopped.add(role)
             continue
         latest.setdefault(role, ended_at)
@@ -184,6 +190,20 @@ def _retry_history(conn, task_id):
                      "consecutiveFastFailures": streak, "tripped": role in cooling}
               for role, streak in streaks.items()}
     return failed_roles, cooling, health
+
+
+def _rescue_circuit_tripped(conn, task_id, lead):
+    """Trip lead rescue circuit after consecutive sandbox failures (worker or rescue) to prevent crash loops."""
+    rows = conn.execute(
+        "SELECT outcome_state,reason FROM dispatch_pool_runs "
+        "WHERE task_id=? AND role=? AND ended_at IS NOT NULL "
+        "ORDER BY ended_at DESC, rowid DESC LIMIT ?",
+        (task_id, lead, _RESCUE_SANDBOX_CIRCUIT_THRESHOLD),
+    ).fetchall()
+    return (
+        len(rows) >= _RESCUE_SANDBOX_CIRCUIT_THRESHOLD
+        and all(outcome not in PASS_STATES and reason == "headless_sandbox_failed" for outcome, reason in rows)
+    )
 
 
 def allocate(conn, task_id, approved, role, run_key, *, online_roles=()):
@@ -223,8 +243,9 @@ def allocate(conn, task_id, approved, role, run_key, *, online_roles=()):
     eligible.sort(key=lambda card: (card["runKey"] is None, card["eligibleRoles"][0] != role))
     rescue = False
     lead = approved.get("leadRole", "codex")
-    if not eligible and approved["rescueByLead"] and role == lead and not active and not any(
-            card["state"] == "queued" for card in cards):
+    if (not eligible and approved["rescueByLead"] and role == lead and not active
+            and not any(card["state"] == "queued" for card in cards)
+            and not _rescue_circuit_tripped(conn, task_id, lead)):
         eligible = [card for card in cards if _rescue_eligible(card, lead)]
         rescue = True
     if not eligible:
@@ -381,7 +402,11 @@ def projection(conn, task_id, approved):
     passed = sum(card["state"] in PASS_STATES for card in cards)
     failed = sum(card["state"] in ("failed_exhausted", "rescue_failed") for card in cards)
     lead = approved.get("leadRole", "codex")
-    awaiting_rescue = approved["rescueByLead"] and any(_rescue_eligible(card, lead) for card in cards)
+    awaiting_rescue = (
+        approved["rescueByLead"]
+        and not _rescue_circuit_tripped(conn, task_id, lead)
+        and any(_rescue_eligible(card, lead) for card in cards)
+    )
     terminal = passed + failed == len(cards) and not awaiting_rescue
     runs = {row[0]: (row[1], row[2]) for row in conn.execute(
         "SELECT run_key,started_at,ended_at FROM dispatch_pool_runs WHERE task_id=?", (task_id,)

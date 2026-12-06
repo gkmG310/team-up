@@ -1118,10 +1118,11 @@ def _read_shared_preflight(shared: dict, config_dir: Path, *, ledger_path: Path 
     targets = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     _validate_shared_targets(shared, targets)
     production = shared.get("production_mode") is True
+    headless_roles = ()
     if production:
         from trisession.headless_coordinator import read_registration, zcode_endpoint
 
-        _, _, zcode_pin = read_registration(shared, config_dir)
+        _, headless_roles, zcode_pin = read_registration(shared, config_dir)
         if zcode_pin:
             endpoint = zcode_endpoint(shared, zcode_pin)
             targets["zcode"] = {
@@ -1140,6 +1141,29 @@ def _read_shared_preflight(shared: dict, config_dir: Path, *, ledger_path: Path 
         tasks = [dict(row) for row in db.execute("SELECT task_id,source,plan_json FROM tasks")]
         bindings = [dict(row) for row in db.execute("SELECT * FROM bindings")]
         rebound_roles = {row["role"] for row in bindings if committed(db, shared, row["role"], row)}
+        table_names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        pool_parents = set()
+        pool_children = {}
+        if production:
+            try:
+                if "dispatch_pool_approvals" in table_names:
+                    for (ptask,) in db.execute("SELECT task_id FROM dispatch_pool_approvals"):
+                        if not isinstance(ptask, str) or not ptask:
+                            raise RuntimeError("shared pool approval task id is invalid")
+                        pool_parents.add(ptask)
+                if "dispatch_pool_runs" in table_names:
+                    for exec_tid, parent_tid, child_role in db.execute(
+                        "SELECT execution_task_id, task_id, role FROM dispatch_pool_runs "
+                        "WHERE execution_task_id IS NOT NULL"
+                    ):
+                        if (not isinstance(exec_tid, str) or not exec_tid
+                                or not isinstance(parent_tid, str) or not parent_tid
+                                or not isinstance(child_role, str) or not child_role
+                                or exec_tid in pool_children):
+                            raise RuntimeError("shared pool execution mapping is invalid or duplicated")
+                        pool_children[exec_tid] = (parent_tid, child_role)
+            except sqlite3.Error as exc:
+                raise RuntimeError("shared pool ledger schema is invalid") from exc
         if not tasks and not bindings:
             _assert_no_orphan_business_state(db)
     if not tasks and not bindings:
@@ -1148,11 +1172,52 @@ def _read_shared_preflight(shared: dict, config_dir: Path, *, ledger_path: Path 
             or len(bindings) != len(targets)
             or {row.get("role") for row in bindings} != targets.keys()):
         raise RuntimeError("shared ledger initialization is partial; preserve state")
+    plans_by_task = {
+        task["task_id"]: Service.normalize_plan(json.loads(task["plan_json"]))
+        for task in tasks
+    }
+    if pool_parents - plans_by_task.keys():
+        raise RuntimeError("shared pool approval references missing parent task")
+
+    def _single_merge_lead(entries):
+        merges = [entry["participant"] for entry in entries if entry["write_scope"] == "scope:merge"]
+        if len(merges) != 1:
+            raise RuntimeError("shared task plan must define exactly one scope:merge controller")
+        return merges[0]
+
     for task in tasks:
-        plan = Service.normalize_plan(json.loads(task["plan_json"]))
-        lead = next((entry["participant"] for entry in plan if entry["write_scope"] == "scope:merge"), "codex")
-        Service._require_six_host_plan(plan, allow_subset=production,
-                                       allow_zcode="zcode" in targets, lead_role=lead)
+        tid = task["task_id"]
+        plan = plans_by_task[tid]
+        child_info = pool_children.get(tid)
+        if child_info is not None:
+            parent_tid, child_role = child_info
+            if (tid in pool_parents or parent_tid == tid or parent_tid in pool_children
+                    or parent_tid not in pool_parents or parent_tid not in plans_by_task):
+                raise RuntimeError("shared pool execution task has invalid parent graph")
+            lead = _single_merge_lead(plans_by_task[parent_tid])
+            if any(entry["write_scope"] == "scope:merge" for entry in plan):
+                raise RuntimeError("shared pool child plan must not include scope:merge")
+            branch_roles = [entry["participant"] for entry in plan if entry["write_scope"] == "scope:branch"]
+            if branch_roles != [child_role]:
+                raise RuntimeError("shared pool child plan worker does not match run role")
+            Service._require_six_host_plan(
+                plan,
+                allow_subset=production,
+                allow_codex_solo=(lead == "codex" and child_role == "codex"),
+                allow_pool_solo=(lead == "codex" and child_role == "codex"),
+                allow_zcode="zcode" in targets,
+                lead_role=lead,
+            )
+        else:
+            lead = _single_merge_lead(plan) if production else "codex"
+            Service._require_six_host_plan(
+                plan,
+                allow_subset=production,
+                allow_codex_solo=(production and lead == "codex" and ("codex" in headless_roles or len(plan) == 1)),
+                allow_pool_solo=(tid in pool_parents),
+                allow_zcode="zcode" in targets,
+                lead_role=lead,
+            )
     for row in bindings:
         role = row["role"]
         target = targets[role]

@@ -1771,3 +1771,91 @@ with patch('trisession.lifecycle.transition_lifecycle',side_effect=lock), \
             self.assertFalse(s._approval_deployment_matches({**dep, key: "replaced"}), key)
         del s._manual_runtimes["kimicode"]
         self.assertFalse(s._approval_deployment_matches(dep))
+
+    def test_preflight_allows_pool_codex_solo_rescue_and_antigravity_lead_children(self):
+        from scripts.six_host_shared_pilot import _read_shared_preflight
+        from trisession.core import DomainError
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "TeamUpR9SixProd-01234567"
+            cfg = root / "private"
+            state = root / "six-prod-01234567" / "real"
+            cfg.mkdir(parents=True)
+            state.mkdir(parents=True)
+            targets = {
+                role: {"sessionId": f"s-{role}", "host": f"h-{role}", "workspace": str(root),
+                       "account": "acct", "hostVersion": "1.0"}
+                for role in ("codex", "dsh", "opencode", "kimiwork", "kimicode", "antigravity")
+            }
+            (cfg / "six-targets.json").write_text(json.dumps(targets), encoding="utf-8")
+            ledger = state / "hub.sqlite3"
+            shared = {
+                "deployment_id": "DEP-SIX-PROD-01234567",
+                "ledger_instance_id": "LEDGER-SIX-PROD-01234567",
+                "shared_ledger_test": True,
+                "production_mode": True,
+                "protected_config_root": str(cfg),
+                "state_root": str(root / "six-prod-01234567"),
+                "service_sid": "S-1-5-21-1000-1000-1000-1002",
+                "service_sid_mode": "token_user",
+                "coordinator_pipe": r"\\.\pipe\teamup-r9-six-01234567",
+                "pipe_io_timeout_sec": 10.0,
+            }
+            with closing(sqlite3.connect(ledger)) as db:
+                db.execute("CREATE TABLE tasks (task_id TEXT PRIMARY KEY, source TEXT, plan_json TEXT)")
+                db.execute("CREATE TABLE bindings (role TEXT PRIMARY KEY, harness TEXT, transport TEXT, host TEXT, "
+                           "workspace TEXT, account TEXT, host_version TEXT, session_id TEXT, revoked_at TEXT)")
+                db.execute("CREATE TABLE dispatch_pool_approvals (task_id TEXT PRIMARY KEY, digest TEXT NOT NULL)")
+                db.execute("CREATE TABLE dispatch_pool_runs (task_id TEXT NOT NULL, run_key TEXT NOT NULL, "
+                           "role TEXT NOT NULL, execution_task_id TEXT)")
+                for role, t in targets.items():
+                    db.execute("INSERT INTO bindings VALUES (?,?,?,?,?,?,?,?,NULL)", (
+                        role, role, "self" if role == "codex" else "mcp-claim",
+                        t["host"], t["workspace"], t["account"], t["hostVersion"], t["sessionId"],
+                    ))
+                parent_codex_plan = Service.normalize_plan([
+                    {"participant": "codex", "task_role": "lead", "write_scope": "scope:merge"},
+                    {"participant": "dsh", "task_role": "worker", "write_scope": "scope:branch"},
+                ])
+                child_codex_solo = Service.normalize_plan([
+                    {"participant": "codex", "task_role": "rescue", "write_scope": "scope:branch"},
+                ])
+                parent_ag_plan = Service.normalize_plan([
+                    {"participant": "antigravity", "task_role": "lead", "write_scope": "scope:merge"},
+                    {"participant": "dsh", "task_role": "worker", "write_scope": "scope:branch"},
+                ])
+                child_ag_worker = Service.normalize_plan([
+                    {"participant": "antigravity", "task_role": "obs", "write_scope": "scope:readonly"},
+                    {"participant": "dsh", "task_role": "worker", "write_scope": "scope:branch"},
+                ])
+                db.execute("INSERT INTO tasks VALUES ('T-PARENT-CDX','real',?)", (json.dumps(parent_codex_plan),))
+                db.execute("INSERT INTO tasks VALUES ('T-CHILD-CDX','real',?)", (json.dumps(child_codex_solo),))
+                db.execute("INSERT INTO tasks VALUES ('T-PARENT-AG','real',?)", (json.dumps(parent_ag_plan),))
+                db.execute("INSERT INTO tasks VALUES ('T-CHILD-AG','real',?)", (json.dumps(child_ag_worker),))
+                db.execute("INSERT INTO dispatch_pool_approvals VALUES ('T-PARENT-CDX','d1')")
+                db.execute("INSERT INTO dispatch_pool_approvals VALUES ('T-PARENT-AG','d2')")
+                db.execute("INSERT INTO dispatch_pool_runs VALUES ('T-PARENT-CDX','r1','codex','T-CHILD-CDX')")
+                db.execute("INSERT INTO dispatch_pool_runs VALUES ('T-PARENT-AG','r2','dsh','T-CHILD-AG')")
+                db.commit()
+
+            with patch("trisession.admin_auth.verify_protected_path", return_value=True), \
+                 patch("scripts.six_host_shared_pilot._validate_shared_targets"), \
+                 patch("trisession.headless_coordinator.read_registration", return_value=("sha", ("codex", "dsh"), None)), \
+                 patch("trisession.shared_rebind.committed", return_value=False):
+                _, status = _read_shared_preflight(shared, cfg, ledger_path=ledger)
+                self.assertEqual(status["state"], "existing")
+
+                # Negative checks: orphan non-merge task and self-cycle pool row are both rejected!
+                with closing(sqlite3.connect(ledger)) as db:
+                    db.execute("INSERT INTO tasks VALUES ('T-ORPHAN','real',?)", (json.dumps(
+                        Service.normalize_plan([{"participant": "dsh", "task_role": "bad", "write_scope": "scope:branch"}])
+                    ),))
+                    db.commit()
+                with self.assertRaises((DomainError, RuntimeError)):
+                    _read_shared_preflight(shared, cfg, ledger_path=ledger)
+                with closing(sqlite3.connect(ledger)) as db:
+                    db.execute("DELETE FROM tasks WHERE task_id='T-ORPHAN'")
+                    db.execute("INSERT INTO dispatch_pool_runs VALUES ('T-PARENT-CDX','r-cyc','codex','T-PARENT-CDX')")
+                    db.commit()
+                with self.assertRaises((DomainError, RuntimeError)):
+                    _read_shared_preflight(shared, cfg, ledger_path=ledger)

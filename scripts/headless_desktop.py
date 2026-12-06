@@ -657,11 +657,89 @@ _TOOL_DENIED = re.compile(
     re.I | re.S,
 )
 _SANDBOX_FAILED = re.compile(
-    r"\b(?:setup refresh had errors|windows sandbox failed|sandbox_failed|helper_unknown_error|"
-    r"blocked by sandbox|sandbox_violation|mxc(?:[ _-]policy)?[ _-](?:denied|blocked|failed))\b",
+    r"(?:\b(?:setup refresh had errors|windows sandbox failed|sandbox_failed|helper_unknown_error|"
+    r"blocked by sandbox|sandbox_violation|mxc(?:[ _-]policy)?[ _-](?:denied|blocked|failed)|"
+    r"status_dll_init_failed|0xc0000142|3221225794)\b|(?<![0-9])-1073741502\b|应用程序无法正常启动)",
     re.I,
 )
+_DLL_INIT_FAILED_CODES = frozenset((0xC0000142, -1073741502))
+_CODEX_LIVE_SANDBOX_ABORT_HITS = 2
 STALL_TIMEOUT_SECONDS = 480
+
+
+def _is_dll_init_exit(code):
+    return type(code) is int and code in _DLL_INIT_FAILED_CODES
+
+
+def _iter_nested_strings(value, depth=3):
+    if isinstance(value, str):
+        yield value
+    elif depth > 0 and isinstance(value, list):
+        for item in value:
+            yield from _iter_nested_strings(item, depth - 1)
+    elif depth > 0 and isinstance(value, dict):
+        for key in ("code", "message", "reason", "detail", "details", "error", "data"):
+            yield from _iter_nested_strings(value.get(key), depth - 1)
+
+
+def _codex_sandbox_event_failed(event):
+    """Inspect only structured host/sandbox errors (never assistant prose or normal test output)."""
+    if not isinstance(event, dict):
+        return False
+    etype = event.get("type")
+    if etype in ("error", "turn.failed", "run.failed", "tool.error", "tool_error"):
+        return any(_SANDBOX_FAILED.search(text) for text in _iter_nested_strings(event))
+    if etype == "item.completed":
+        item = event.get("item")
+        if (isinstance(item, dict)
+                and item.get("type") in ("command_execution", "file_change", "apply_patch", "mcp_tool_call")):
+            if _is_dll_init_exit(item.get("exit_code")):
+                return True
+            if item.get("status") in ("failed", "error", "denied", "rejected"):
+                for key in ("error", "message", "code", "reason"):
+                    if any(_SANDBOX_FAILED.search(text) for text in _iter_nested_strings(item.get(key))):
+                        return True
+    return False
+
+
+def _codex_sandbox_watcher(abort_event, *, threshold=_CODEX_LIVE_SANDBOX_ABORT_HITS):
+    """Abort a Codex headless run early if MXC/DLL-init sandbox crashes repeat live."""
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+    hits = 0
+
+    def observe(stream, chunk):
+        nonlocal hits
+        if abort_event.is_set() or stream not in buffers or not chunk:
+            return
+        buf = buffers[stream]
+        buf.extend(chunk)
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                if len(buf) > 131072:
+                    del buf[:len(buf) - 131072]
+                break
+            raw_line = bytes(buf[:nl])
+            del buf[:nl + 1]
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            matched = False
+            if stream == "stderr":
+                matched = _SANDBOX_FAILED.search(text) is not None
+            elif text.startswith("{"):
+                try:
+                    event = json.loads(text)
+                except (ValueError, RecursionError):
+                    event = None
+                matched = _codex_sandbox_event_failed(event)
+            if matched:
+                hits += 1
+                if hits >= threshold:
+                    abort_event.set()
+                    return
+
+    return observe
 
 
 def _worker_diagnostic(result):
@@ -699,6 +777,8 @@ def _worker_diagnostic(result):
                 if (isinstance(item, dict)
                         and item.get("type") in ("command_execution", "file_change", "apply_patch", "mcp_tool_call")
                         and (item.get("exit_code") or item.get("status") in ("failed", "error", "denied", "rejected"))):
+                    if _is_dll_init_exit(item.get("exit_code")):
+                        yield "0xc0000142"
                     yield from messages(item)
                     for key in ("aggregated_output", "output", "stderr", "result"):
                         yield from messages(item.get(key))
@@ -712,6 +792,8 @@ def _worker_diagnostic(result):
                   and str(event.get("status", "")).lower() not in ("ok", "success", "completed")):
                 yield from messages(event)
 
+    if _is_dll_init_exit(getattr(result, "exit_code", None)):
+        return "sandbox_failed"
     denied = False
     for message in diagnostic_messages():
         if _SANDBOX_FAILED.search(message):
@@ -1151,9 +1233,18 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                              kimi_effort=effective_run.get("requestedEffort"))
             nonlocal cli_elapsed
             launched_at = time.monotonic()
+            sandbox_abort = threading.Event() if role == "codex" else None
+            kwargs = {"env": env, "stall_timeout": STALL_TIMEOUT_SECONDS}
+            if sandbox_abort is not None:
+                kwargs["on_output"] = _codex_sandbox_watcher(sandbox_abort)
+            is_cancelled = (lambda: stop.is_set() or sandbox_abort.is_set()) if sandbox_abort is not None else stop.is_set
             try:
-                return run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), remaining),
-                                            cancelled=stop.is_set, env=env, stall_timeout=STALL_TIMEOUT_SECONDS)
+                res = run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), remaining),
+                                           cancelled=is_cancelled, **kwargs)
+                if (sandbox_abort is not None and sandbox_abort.is_set() and not stop.is_set()
+                        and (res.status == "cancelled" or res.exit_code != 0)):
+                    return HeadlessProcessResult("exited", 0xC0000142, res.stdout, res.stderr)
+                return res
             finally:
                 cli_elapsed += time.monotonic() - launched_at
 
