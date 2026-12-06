@@ -90,6 +90,7 @@ def verifier(root: Path, stop, ready) -> int:
     from trisession.admin_auth import call_admin_pipe
     from trisession.verifier_sandbox import probe_runtime
     import os
+    import time
 
     desc_dir = root / "verifier-config"
     try:
@@ -101,9 +102,9 @@ def verifier(root: Path, stop, ready) -> int:
     pipe_name = str(desc["pipeName"])
     coord_sid = str(desc["coordinatorSid"])
     worker_id = f"TeamUpVerifier-{desc.get('deploymentId', '')}"
-    def rpc(payload):
+    def rpc(payload, *, timeout_sec: float = 10.0):
         return call_admin_pipe(
-            pipe_name, payload, timeout_sec=10.0, expected_server_sid=coord_sid,
+            pipe_name, payload, timeout_sec=timeout_sec, expected_server_sid=coord_sid,
             expected_server_mode="token_user", require_server_identity=True,
         )
 
@@ -113,12 +114,24 @@ def verifier(root: Path, stop, ready) -> int:
                 probe_runtime(Path(sys.executable).resolve(strict=True), Path(os.environ["SystemRoot"]))
             except (OSError, ValueError, KeyError):
                 return ServiceExit.VERIFIER_RUNTIME_UNAVAILABLE
-            try:
-                status = rpc({"op": "verify_status"})
-            except PermissionError:
-                return ServiceExit.WORKER_IDENTITY_REJECTED
-            except (OSError, ValueError, KeyError):
-                return ServiceExit.VERIFIER_COORDINATOR_UNAVAILABLE
+            deadline = time.monotonic() + 15.0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return ServiceExit.VERIFIER_COORDINATOR_UNAVAILABLE
+                try:
+                    status = rpc({"op": "verify_status"}, timeout_sec=min(2.0, max(0.2, remaining)))
+                    break
+                except PermissionError:
+                    return ServiceExit.WORKER_IDENTITY_REJECTED
+                except (ValueError, KeyError):
+                    return ServiceExit.VERIFIER_COORDINATOR_UNAVAILABLE
+                except OSError:
+                    if stop.is_set():
+                        return ServiceExit.VERIFIER_COORDINATOR_UNAVAILABLE
+                    left = deadline - time.monotonic()
+                    if left <= 0 or stop.wait(min(0.5, left)):
+                        return ServiceExit.VERIFIER_COORDINATOR_UNAVAILABLE
             if not isinstance(status, dict):
                 return ServiceExit.VERIFIER_COORDINATOR_UNAVAILABLE
             if status.get("ok") is not True:

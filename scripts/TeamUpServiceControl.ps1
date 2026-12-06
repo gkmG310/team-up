@@ -169,7 +169,19 @@ if ($Action -eq 'Board') {
         $null = $approval.Run($null)
         Start-TeamUpHeadless
     } catch {
-        foreach ($name in $startedHere) {
+        $rollbackOrder = @($startedHere)
+        if ($rollbackOrder -contains 'TeamUpCoordinator') {
+            foreach ($dep in @('TeamUpVerifier', 'TeamUpSigner')) {
+                if (($units | Where-Object { $_.Name -eq $dep }) -and ($rollbackOrder -notcontains $dep)) {
+                    $depSvc = Get-Service -Name $dep -ErrorAction SilentlyContinue
+                    if ($depSvc -and $depSvc.Status -ne 'Stopped') {
+                        $rollbackOrder = @($dep) + $rollbackOrder
+                    }
+                }
+            }
+        }
+        $rollbackOrder = @($rollbackOrder | Sort-Object { if ($_ -eq 'TeamUpCoordinator') { 1 } else { 0 } })
+        foreach ($name in $rollbackOrder) {
             try {
                 Set-TeamUpState 'stop' $name 'Stopped'
                 Confirm-TeamUpStopped $name

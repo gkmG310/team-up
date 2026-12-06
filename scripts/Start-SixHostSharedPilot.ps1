@@ -905,7 +905,8 @@ try {
     $startupError = $_
 } finally {
     if (-not $productionInstalled) {
-    foreach ($name in $productionServices) {
+    for ($svcIdx = $productionServices.Count - 1; $svcIdx -ge 0; $svcIdx--) {
+        $name = $productionServices[$svcIdx]
         try {
             $controller = Get-Service -Name $name
             try { $running = $controller.Status -ne 'Stopped' }

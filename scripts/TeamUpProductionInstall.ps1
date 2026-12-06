@@ -72,7 +72,17 @@ function New-TeamUpWindowsService([string]$Name, [string]$PackagePath, [string]$
     $workerScript = Join-Path $PackagePath 'scripts\shared_service.py'
     $image = '"' + $pythonExe + '" -I -S -B "' + $workerScript + '" ' + $Worker + ' --root "' + $root + '"'
     $qualified = [PSCredential]::new(('.\' + $Account.Account.Name), $Account.Credential.Password)
-    $null = New-Service -Name $Name -DisplayName $Name -BinaryPathName $image -Credential $qualified -StartupType Manual
+    $serviceParams = @{
+        Name = $Name
+        DisplayName = $Name
+        BinaryPathName = $image
+        Credential = $qualified
+        StartupType = 'Automatic'
+    }
+    if ($Worker -ne 'coordinator') {
+        $serviceParams.DependsOn = @('TeamUpCoordinator')
+    }
+    $null = New-Service @serviceParams
     $productionServices.Add($Name)
     # LC = query status, RP = start, WP = stop. Only the fixed service is delegated.
     $dacl = 'O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRPWP;;;' + $desktopSid + ')'

@@ -722,6 +722,8 @@ def details_required_for_card(card: dict | None) -> bool:
     """Return True when Gate 1 / Gate 4 / Rebind evidence must be expanded and scrolled to bottom."""
     if not isinstance(card, dict):
         return False
+    if _is_local_policy_item(card) or _is_local_provider_switch_item(card):
+        return False
     admin_req = card.get("adminRequest")
     return bool(
         card.get("branches")
@@ -831,15 +833,62 @@ def _should_show_footer(*, active_tab: str, pending_count: int, challenge_active
     return active_tab == "pending" and pending_count > 0 and not challenge_active
 
 
-def _gesture_lock_token(item: dict | None, decision: str) -> tuple[str, str, str, str] | None:
-    if not isinstance(item, dict):
+_PROVIDER_SWITCH_ALLOWLIST = (
+    "requestId",
+    "role",
+    "appType",
+    "providerId",
+    "providerName",
+    "settingsDigest",
+    "targetFiles",
+    "requestedBy",
+    "reason",
+    "requestedAt",
+    "status",
+)
+
+
+def _is_local_policy_item(item: dict) -> bool:
+    src = str(item.get("_ui_source") or "")
+    if src == "local_policy":
+        return True
+    if src in ("coordinator", "local_provider_switch") or isinstance(item.get("adminRequest"), dict):
+        return False
+    return str(item.get("_ui_kind") or "") in ("local_policy", "policy")
+
+
+def _is_local_provider_switch_item(item: dict) -> bool:
+    src = str(item.get("_ui_source") or "")
+    if src == "local_provider_switch":
+        return True
+    if src in ("coordinator", "local_policy") or isinstance(item.get("adminRequest"), dict):
+        return False
+    return str(item.get("_ui_kind") or "") in (
+        "local_provider_switch",
+        "provider_switch",
+    )
+
+
+def _gesture_lock_token(item: dict | None, decision: str) -> tuple | None:
+    if not isinstance(item, dict) or decision not in ("approve", "reject"):
         return None
+    if _is_local_provider_switch_item(item):
+        sw_key = _switch_gesture_key(item)
+        if sw_key is None or not str(item.get("settingsDigest") or ""):
+            return None
+        return ("local_provider_switch", sw_key, decision)
+    if _is_local_policy_item(item):
+        req_id = str(item.get("requestId") or item.get("target_policy") or "")
+        target_pol = str(item.get("target_policy") or "")
+        if not req_id or not target_pol:
+            return None
+        return ("local_policy", req_id, target_pol, decision)
     kind = str(item.get("_ui_kind") or item.get("tool") or "card")
-    req_id = str(item.get("requestId") or item.get("target_policy") or "")
-    digest_val = str(item.get("displayedDigest") or item.get("settingsDigest") or item.get("target_policy") or "")
-    if not req_id or decision not in ("approve", "reject"):
+    req_id = str(item.get("requestId") or "")
+    digest_val = str(item.get("displayedDigest") or "")
+    if not req_id or not digest_val:
         return None
-    return (kind, req_id, digest_val, decision)
+    return ("coordinator", kind, req_id, digest_val, decision)
 
 
 def _approval_preview(value: str, limit: int) -> str:
@@ -849,8 +898,7 @@ def _approval_preview(value: str, limit: int) -> str:
 
 def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
     """Project raw card dicts into structured plain-Chinese view model plus technical details."""
-    ui_kind = str(card.get("_ui_kind") or "")
-    if ui_kind == "policy":
+    if _is_local_policy_item(card):
         norm = normalize_policy_request(card) or {}
         label = norm.get("target_label") or str(card.get("target_policy") or "")
         return {
@@ -865,7 +913,7 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
             ],
             "requires_details": False,
         }
-    if ui_kind == "provider_switch":
+    if _is_local_provider_switch_item(card):
         prov = str(card.get("providerName") or card.get("providerId") or "")
         role = str(card.get("role") or "")
         return {
@@ -881,10 +929,16 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
             ],
             "requires_details": False,
         }
-    if card.get("adminRequest"):
+    if isinstance(card.get("adminRequest"), dict):
         adm = card["adminRequest"]
         akind = str(adm.get("kind") or "")
         target = adm.get("target") or {}
+        admin_details = [
+            ("请求编号", str(card.get("requestId") or "")),
+            ("当前代次", str(card.get("controlGeneration") or "")),
+            ("绑定摘要", str(adm.get("digest") or "")[:32]),
+            ("到期时间", datetime.fromtimestamp(card["expiresAt"]).strftime("%H:%M:%S")),
+        ]
         if akind == "switch_lead":
             title = f"把当前主控切换为 {target.get('target_role', '')}"
             summary = "确认后后续任务拆解与验收调度由新主控接管，旧代次待起跑授权将失效。"
@@ -894,9 +948,11 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
             ]
         elif akind == "policy":
             pol = str(target.get("policy") or "")
-            title = f"调整审批策略为「{policies.get(pol, pol)}」"
+            pol_label = policies.get(pol, pol)
+            title = f"调整审批策略为「{pol_label}」"
             summary = str(target.get("reason") or "工作台发起的审批档位切换请求，物理点击后即时生效。")
             roles = [{"name": str(target.get("requested_by") or "工作台"), "is_lead": True}]
+            admin_details.insert(0, ("目标策略", f"{pol_label} ({pol})" if pol_label != pol else pol))
         else:
             title = f"授权发起 {target.get('role', '')} 会话换绑"
             summary = "批准后将生成安全换绑引导并核验目标会话空闲状态。"
@@ -907,12 +963,7 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
             "title": title,
             "summary": summary,
             "roles": roles,
-            "details": [
-                ("请求编号", str(card.get("requestId") or "")),
-                ("当前代次", str(card.get("controlGeneration") or "")),
-                ("绑定摘要", str(adm.get("digest") or "")[:32]),
-                ("到期时间", datetime.fromtimestamp(card["expiresAt"]).strftime("%H:%M:%S")),
-            ],
+            "details": admin_details,
             "requires_details": akind == "rebind_session",
         }
 
@@ -1147,9 +1198,12 @@ def run_window(
     history_items: list[dict] = []
     history_filter = "all"
     selected_history: dict | None = None
-    displayed_key: tuple[str, str, str, str] | None = None
-    last_rendered_key: tuple[str, str, str, str] | None = None
+    displayed_key: tuple | None = None
+    last_rendered_key: tuple | None = None
     last_rendered_details: list[tuple[str, str]] | None = None
+    poll_error_active = False
+    render_error_active = False
+    history_error_active = False
     mouse = MouseApproval()
     reject_mouse = MouseApproval()
     presenter = IdlePresentationController(auto_hide_when_idle=auto_hide_when_idle)
@@ -1367,16 +1421,18 @@ def run_window(
     hist_detail_text.pack(expand=True, fill=tk.BOTH)
 
     def _unified_pending_items() -> list[dict]:
-        items: list[dict] = [dict(c, _ui_kind=c.get("tool") or "card") for c in cards]
+        items: list[dict] = [dict(c, _ui_kind=c.get("tool") or "card", _ui_source="coordinator") for c in cards]
         if active_policy_request is not None:
             norm = normalize_policy_request(active_policy_request)
             if norm:
-                norm["_ui_kind"] = "policy"
+                norm["_ui_kind"] = "local_policy"
+                norm["_ui_source"] = "local_policy"
                 norm["requestId"] = f"policy-{norm.get('target_policy', 'auto')}"
                 items.append(norm)
         if active_switch_request is not None:
-            sw = dict(active_switch_request)
-            sw["_ui_kind"] = "provider_switch"
+            sw = {k: active_switch_request[k] for k in _PROVIDER_SWITCH_ALLOWLIST if k in active_switch_request}
+            sw["_ui_kind"] = "local_provider_switch"
+            sw["_ui_source"] = "local_provider_switch"
             items.append(sw)
         return items
 
@@ -1391,8 +1447,9 @@ def run_window(
         mouse.cancel()
         reject_mouse.cancel()
 
-    def _set_feedback(msg: str) -> None:
+    def _set_feedback(msg: str, *, fg: str | None = None) -> None:
         feedback_var.set(msg)
+        feedback_lbl.configure(fg=fg or fg_accent)
         if msg:
             if not feedback_lbl.winfo_manager():
                 feedback_lbl.pack(fill=tk.X, before=content_area)
@@ -1559,23 +1616,28 @@ def run_window(
             label.pack(side=tk.LEFT, padx=(0, 6), pady=(0, 6))
 
     def _render_pending() -> None:
-        nonlocal pending_index, displayed_key, details_open, last_rendered_key, last_rendered_details
+        nonlocal pending_index, displayed_key, details_open, last_rendered_key, last_rendered_details, render_error_active
         _render_challenges()
         items = _unified_pending_items()
         challenge_active = len(items) == 0 and bool(challenge_text and challenge_expires > time.time())
 
         if not items and not challenge_active:
+            _cancel_gestures()
             pager_row.pack_forget()
             card_box.pack_forget()
             empty_box.pack(expand=True, fill=tk.BOTH)
             displayed_key = None
             last_rendered_key = None
             last_rendered_details = None
+            if render_error_active:
+                render_error_active = False
+                _set_feedback("")
             _render_chrome()
             return
 
         empty_box.pack_forget()
         if challenge_active:
+            _cancel_gestures()
             pager_row.pack_forget()
             card_box.pack(fill=tk.BOTH, expand=True)
             card_badge.configure(text="一次性绑定码", bg="#DBEAFE", fg=fg_accent)
@@ -1594,81 +1656,111 @@ def run_window(
             body.insert(tk.END, challenge_text)
             body.configure(state=tk.DISABLED)
             displayed_key = None
+            last_rendered_key = None
+            last_rendered_details = None
+            if render_error_active:
+                render_error_active = False
+                _set_feedback("")
             _render_chrome()
             return
 
         challenge_copy_btn.pack_forget()
         pending_index = min(max(0, pending_index), len(items) - 1)
         item = items[pending_index]
-        new_key = _gesture_lock_token(item, "approve")
-        if new_key != displayed_key:
+        try:
+            vm = _card_kind_and_copy(item, policies)
+            new_key = _gesture_lock_token(item, "approve")
+            if new_key is None:
+                raise ValueError("invalid_approval_gesture_token")
+            if new_key != displayed_key:
+                _cancel_gestures()
+                details_open = details_required_for_card(item)
+
+            card_box.pack(fill=tk.BOTH, expand=True)
+            if len(items) > 1:
+                pager_lbl.configure(text=f"第 {pending_index + 1} / {len(items)} 条待确认")
+                pager_row.pack(fill=tk.X, pady=(0, _px(8)), before=card_box)
+            else:
+                pager_row.pack_forget()
+
+            badge_colors = {
+                "accept": ("#DCFCE7", fg_success),
+                "switch_lead": ("#FEF3C7", "#B45309"),
+                "rebind_session": ("#FEF3C7", "#B45309"),
+                "provider_switch": ("#FEF3C7", "#B45309"),
+            }
+            b_bg, b_fg = badge_colors.get(vm["kind"], ("#DBEAFE", fg_accent))
+            card_badge.configure(text=vm["badge"], bg=b_bg, fg=b_fg)
+            exp_text = ""
+            if item.get("_ui_source") == "coordinator" and "expiresAt" in item:
+                try:
+                    exp_text = datetime.fromtimestamp(float(item["expiresAt"])).strftime("%H:%M")
+                except (TypeError, ValueError, OSError, OverflowError):
+                    exp_text = ""
+            card_time.configure(text=exp_text)
+            title = str(vm["title"] or "")
+            summary = str(vm["summary"] or "")
+            if item.get("draft"):
+                title = _approval_preview(title, 24)
+                summary = _approval_preview(summary, 26)
+            card_title.configure(text=title)
+            card_summary.configure(text=summary)
+
+            for w in roles_row.winfo_children():
+                w.destroy()
+            for r in vm["roles"]:
+                is_lead = bool(r.get("is_lead"))
+                tk.Label(
+                    roles_row,
+                    text=str(r.get("name") or ""),
+                    bg="#DBEAFE" if is_lead else bg_soft,
+                    fg=fg_accent if is_lead else fg_secondary,
+                    font=font_small,
+                    padx=8,
+                    pady=2,
+                ).pack(side=tk.LEFT, padx=(0, 6))
+
+            if (last_rendered_key != new_key) or (last_rendered_details != vm["details"]):
+                body.configure(state=tk.NORMAL)
+                body.delete("1.0", tk.END)
+                for idx_d, (k_d, v_d) in enumerate(vm["details"]):
+                    if idx_d > 0:
+                        body.insert(tk.END, "\n")
+                    body.insert(tk.END, f"{k_d}  ", "key")
+                    body.insert(tk.END, f"{v_d}")
+                body.configure(state=tk.DISABLED)
+                body.yview_moveto(0)
+                last_rendered_key = new_key
+                last_rendered_details = list(vm["details"])
+            details_toggle_btn.configure(text="收起核对细节 ▴" if details_open else "查看核对细节 ▾")
+            if details_open:
+                if not details_wrap.winfo_manager():
+                    details_wrap.pack(fill=tk.BOTH, expand=True, pady=(_px(6), 0))
+            else:
+                if details_wrap.winfo_manager():
+                    details_wrap.pack_forget()
+            _render_chrome()
+            if details_open:
+                app.update_idletasks()
+                _sync_visible_scroll()
+            _sync_approve_visual()
+            displayed_key = new_key
+            if render_error_active:
+                render_error_active = False
+                _set_feedback("")
+        except Exception as exc:
             _cancel_gestures()
-            details_open = details_required_for_card(item)
-        displayed_key = new_key
-
-        card_box.pack(fill=tk.BOTH, expand=True)
-        if len(items) > 1:
-            pager_lbl.configure(text=f"第 {pending_index + 1} / {len(items)} 条待确认")
-            pager_row.pack(fill=tk.X, pady=(0, _px(8)), before=card_box)
-        else:
+            displayed_key = None
+            last_rendered_key = None
+            last_rendered_details = None
             pager_row.pack_forget()
-
-        vm = _card_kind_and_copy(item, policies)
-        badge_colors = {
-            "accept": ("#DCFCE7", fg_success),
-            "switch_lead": ("#FEF3C7", "#B45309"),
-            "rebind_session": ("#FEF3C7", "#B45309"),
-            "provider_switch": ("#FEF3C7", "#B45309"),
-        }
-        b_bg, b_fg = badge_colors.get(vm["kind"], ("#DBEAFE", fg_accent))
-        card_badge.configure(text=vm["badge"], bg=b_bg, fg=b_fg)
-        card_time.configure(text=datetime.fromtimestamp(item["expiresAt"]).strftime("%H:%M") if "expiresAt" in item else "")
-        title = str(vm["title"] or "")
-        summary = str(vm["summary"] or "")
-        if item.get("draft"):
-            title = _approval_preview(title, 24)
-            summary = _approval_preview(summary, 26)
-        card_title.configure(text=title)
-        card_summary.configure(text=summary)
-
-        for w in roles_row.winfo_children():
-            w.destroy()
-        for r in vm["roles"]:
-            is_lead = bool(r.get("is_lead"))
-            tk.Label(
-                roles_row,
-                text=str(r.get("name") or ""),
-                bg="#DBEAFE" if is_lead else bg_soft,
-                fg=fg_accent if is_lead else fg_secondary,
-                font=font_small,
-                padx=8,
-                pady=2,
-            ).pack(side=tk.LEFT, padx=(0, 6))
-
-        if (last_rendered_key != new_key) or (last_rendered_details != vm["details"]):
-            body.configure(state=tk.NORMAL)
-            body.delete("1.0", tk.END)
-            for idx_d, (k_d, v_d) in enumerate(vm["details"]):
-                if idx_d > 0:
-                    body.insert(tk.END, "\n")
-                body.insert(tk.END, f"{k_d}  ", "key")
-                body.insert(tk.END, f"{v_d}")
-            body.configure(state=tk.DISABLED)
-            body.yview_moveto(0)
-            last_rendered_key = new_key
-            last_rendered_details = list(vm["details"])
-        details_toggle_btn.configure(text="收起核对细节 ▴" if details_open else "查看核对细节 ▾")
-        if details_open:
-            if not details_wrap.winfo_manager():
-                details_wrap.pack(fill=tk.BOTH, expand=True, pady=(_px(6), 0))
-        else:
-            if details_wrap.winfo_manager():
-                details_wrap.pack_forget()
-        _render_chrome()
-        if details_open:
-            app.update_idletasks()
-            _sync_visible_scroll()
-        _sync_approve_visual()
+            card_box.pack_forget()
+            if footer.winfo_manager():
+                footer.pack_forget()
+                footer_sep.pack_forget()
+            render_error_active = True
+            safe_err = re.sub(r"[\r\n\t]+", " ", ops_engine._redact_text(str(exc))).strip()[:140]
+            _set_feedback(f"审批卡片渲染异常：{safe_err or type(exc).__name__}", fg=fg_danger)
 
     def _render_history() -> None:
         for fk, fbtn in filter_buttons.items():
@@ -1679,7 +1771,7 @@ def run_window(
             )
         if selected_history is not None:
             filter_row.pack_forget()
-            hist_list_canvas.pack_forget()
+            hist_list_row.pack_forget()
             hist_detail_frame.pack(expand=True, fill=tk.BOTH)
             hist_detail_text.configure(state=tk.NORMAL)
             hist_detail_text.delete("1.0", tk.END)
@@ -1697,7 +1789,7 @@ def run_window(
 
         hist_detail_frame.pack_forget()
         filter_row.pack(fill=tk.X, pady=(0, 10))
-        hist_list_canvas.pack(expand=True, fill=tk.BOTH)
+        hist_list_row.pack(expand=True, fill=tk.BOTH)
         for child in hist_list_inner.winfo_children():
             child.destroy()
 
@@ -1768,7 +1860,7 @@ def run_window(
     )
 
     def _refresh_history():
-        nonlocal history_items
+        nonlocal history_items, history_error_active
         merged: list[dict] = []
         fetch_ok = False
         try:
@@ -1780,7 +1872,11 @@ def run_window(
             merged = []
         history_items = _merge_local_provider_history(merged, provider_switch_store)
         if not fetch_ok and active_tab == "history":
+            history_error_active = True
             _set_feedback("暂时无法读取服务端审批历史", fg=fg_danger)
+        elif fetch_ok and history_error_active:
+            history_error_active = False
+            _set_feedback("")
         if active_tab == "history":
             _render_history()
 
@@ -1848,15 +1944,16 @@ def run_window(
                 cards.clear()
         except (OSError, ValueError, TypeError, KeyError, OverflowError):
             cards.clear()
-        if active_tab == "pending":
-            _render_pending()
-        else:
-            _refresh_history()
-        _apply_presentation(delay_ms=hide_delay_ms)
+        try:
+            if active_tab == "pending":
+                _render_pending()
+            else:
+                _refresh_history()
+        finally:
+            _apply_presentation(delay_ms=hide_delay_ms)
 
     def _decide_item(item: dict, decision: str) -> None:
         nonlocal active_policy_request, active_switch_request, challenge_text, challenge_expires
-        ui_kind = item.get("_ui_kind")
         if decision == "approve":
             viewed = approval_details_viewed(
                 item,
@@ -1866,7 +1963,7 @@ def run_window(
             if not viewed:
                 _set_feedback("请先展开并滚动查看核对细节后再批准")
                 return
-        if ui_kind == "policy":
+        if _is_local_policy_item(item):
             if decision == "approve":
                 reply = activate_policy_change(call, item.get("target_policy"))
                 _set_feedback("审批策略已生效" if reply.get("ok") else "策略切换未生效")
@@ -1875,7 +1972,7 @@ def run_window(
             active_policy_request = None
             refresh(hide_delay_ms=1500)
             return
-        if ui_kind == "provider_switch":
+        if _is_local_provider_switch_item(item):
             try:
                 decide_provider_switch(
                     provider_switch_store,
@@ -1913,31 +2010,44 @@ def run_window(
             _set_feedback("已拒绝并记入历史")
         elif st in ("approved", "committed", "issued", "used"):
             _set_feedback("已批准并记入历史")
-        elif result.get("code"):
+        elif isinstance(result, dict) and result.get("code"):
             _set_feedback(f"未生效：{result.get('code')}")
         else:
             _set_feedback("")
         refresh(hide_delay_ms=1800)
 
+    def _matches_displayed(item: dict | None) -> bool:
+        return (
+            displayed_key is not None
+            and item is not None
+            and _gesture_lock_token(item, "approve") == displayed_key
+        )
+
     def _on_press_approve(_event):
         item = _active_item()
+        if not _matches_displayed(item):
+            mouse.cancel()
+            return
         mouse.press(_gesture_lock_token(item, "approve"))
 
     def _on_release_approve(event):
         inside = 0 <= event.x < approve_btn.winfo_width() and 0 <= event.y < approve_btn.winfo_height()
         item = _active_item()
-        tok = _gesture_lock_token(item, "approve") if inside else None
+        tok = _gesture_lock_token(item, "approve") if (inside and _matches_displayed(item)) else None
         if mouse.release(tok) and item is not None:
             _decide_item(item, "approve")
 
     def _on_press_reject(_event):
         item = _active_item()
+        if not _matches_displayed(item):
+            reject_mouse.cancel()
+            return
         reject_mouse.press(_gesture_lock_token(item, "reject"))
 
     def _on_release_reject(event):
         inside = 0 <= event.x < reject_btn.winfo_width() and 0 <= event.y < reject_btn.winfo_height()
         item = _active_item()
-        tok = _gesture_lock_token(item, "reject") if inside else None
+        tok = _gesture_lock_token(item, "reject") if (inside and _matches_displayed(item)) else None
         if reject_mouse.release(tok) and item is not None:
             _decide_item(item, "reject")
 
@@ -1978,8 +2088,27 @@ def run_window(
     app.bind("<<TeamUpFocus>>", _handle_focus_event, add="+")
 
     def poll():
-        refresh()
-        app.after(1500, poll)
+        nonlocal poll_error_active
+        try:
+            refresh()
+            if poll_error_active:
+                poll_error_active = False
+                if not render_error_active and not history_error_active:
+                    _set_feedback("")
+        except tk.TclError:
+            return
+        except Exception as exc:
+            poll_error_active = True
+            safe_err = re.sub(r"[\r\n\t]+", " ", ops_engine._redact_text(str(exc))).strip()[:140]
+            try:
+                _set_feedback(f"审批刷新异常：{safe_err or type(exc).__name__}", fg=fg_danger)
+            except tk.TclError:
+                return
+        finally:
+            try:
+                app.after(1500, poll)
+            except tk.TclError:
+                pass
 
     app.update_idletasks()
     hwnd = _top_level_hwnd(app)

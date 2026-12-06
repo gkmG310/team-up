@@ -71,6 +71,48 @@ class ProductionSessionTests(unittest.TestCase):
                     self.assertEqual(shared_service.verifier(Path.cwd(), stop, ready), expected)
                 self.assertEqual(ready.call_count, int(failure == "ready"))
 
+    def test_verifier_retries_transient_coordinator_pipe_on_boot(self):
+        from types import SimpleNamespace
+
+        from scripts import shared_service, verifier_service
+        from trisession import admin_auth, verifier_sandbox
+
+        descriptor = {"verifierSid": "S-1-5-21-100-100-100-1002",
+                      "pipeName": "test", "coordinatorSid": "S-1-5-21-100-100-100-1003"}
+        ready = Mock()
+        stop = Mock()
+        calls = {"n": 0, "timeouts": []}
+
+        def pipe_side_effect(*_args, **kwargs):
+            calls["n"] += 1
+            calls["timeouts"].append(kwargs.get("timeout_sec"))
+            if calls["n"] < 3:
+                raise OSError("pipe not ready")
+            return {"ok": True}
+
+        stop.is_set.side_effect = [False, False, True]
+        stop.wait.return_value = False
+        with patch.dict(os.environ, {"SystemRoot": str(Path.cwd())}), \
+             patch.object(verifier_service, "_load_verifier_descriptor", return_value=descriptor), \
+             patch.object(verifier_service, "verifier_worker_lock", return_value=nullcontext()), \
+             patch.object(shared_service, "get_current_windows_token_identity",
+                          return_value=SimpleNamespace(user_sid=descriptor["verifierSid"])), \
+             patch.object(verifier_sandbox, "probe_runtime"), \
+             patch.object(admin_auth, "call_admin_pipe", side_effect=pipe_side_effect):
+            self.assertEqual(shared_service.verifier(Path.cwd(), stop, ready), 0)
+        self.assertEqual(calls["n"], 3)
+        self.assertTrue(all(isinstance(t, float) and 0.2 <= t <= 2.0 for t in calls["timeouts"]), calls["timeouts"])
+        self.assertEqual(ready.call_count, 1)
+
+    def test_production_install_registers_automatic_services_with_coordinator_dependency(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        script = (repo_root / "scripts" / "TeamUpProductionInstall.ps1").read_text(encoding="utf-8")
+        self.assertIn("StartupType = 'Automatic'", script)
+        self.assertNotIn("-StartupType Manual", script)
+        self.assertIn("DependsOn = @('TeamUpCoordinator')", script)
+        launcher = (repo_root / "scripts" / "Start-SixHostSharedPilot.ps1").read_text(encoding="utf-8")
+        self.assertIn("for ($svcIdx = $productionServices.Count - 1; $svcIdx -ge 0; $svcIdx--)", launcher)
+
     def test_scm_rejects_unknown_name_before_dispatch(self):
         from trisession.windows_service import run_service
 

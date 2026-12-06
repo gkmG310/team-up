@@ -159,3 +159,105 @@ class ApprovalWindowMinimalTests(unittest.TestCase):
         self.assertEqual(dict(vm["details"])["完整任务范围"], scope)
         self.assertEqual(len(approval_window._approval_preview(vm["summary"], 72)), 72)
         self.assertNotIn("\n", approval_window._approval_preview(vm["summary"], 72))
+
+    def test_coordinator_policy_admin_card_does_not_collide_with_local_policy_kind(self):
+        from trisession import approval_history, policy_bridge
+
+        card = approval_history.make_admin_card({
+            "request_id": "adminreq-" + "1" * 32,
+            "kind": "policy",
+            "target_json": json.dumps({"policy": "turbo", "requested_by": "workbench", "reason": "切换尽量自动"}),
+            "project_id": "proj-default",
+            "desktop_session": 1,
+            "binding_generation": "1",
+            "payload_sha256": "2" * 64,
+            "expires_at": time.time() + 300.0,
+            "deployment_id": "DEP-SIX-PROD-a1b2c3d4",
+            "ledger_id": "LEDGER-SIX-PROD-a1b2c3d4",
+            "control_generation": 3,
+            "digest": "3" * 64,
+            "state": "pending",
+        })
+        # Simulate _unified_pending_items tagging coordinator card with _ui_kind=tool ("policy")
+        tagged = dict(card, _ui_kind=card.get("tool") or "card", _ui_source="coordinator")
+        self.assertFalse(approval_window._is_local_policy_item(tagged))
+        self.assertFalse(approval_window._is_local_policy_item(dict(card, _ui_kind="policy")))
+        self.assertFalse(approval_window._is_local_provider_switch_item(dict(card, _ui_kind="provider_switch", _ui_source="coordinator")))
+
+        policies = {**policy_bridge.POLICY_LABELS, "default": policy_bridge.POLICY_LABELS["auto"]}
+        vm = approval_window._card_kind_and_copy(tagged, policies)
+        self.assertEqual(vm["kind"], "policy")
+        self.assertEqual(vm["badge"], "审批策略")
+        self.assertEqual(vm["title"], "调整审批策略为「尽量自动」")
+        self.assertEqual(vm["summary"], "切换尽量自动")
+        self.assertFalse(vm["requires_details"])
+        details = dict(vm["details"])
+        self.assertEqual(details["目标策略"], "尽量自动 (turbo)")
+        self.assertEqual(details["请求编号"], card["requestId"])
+
+        # Legacy local policy request remains supported under isolated local namespace
+        local_req = approval_window.normalize_policy_request({"target_policy": "turbo", "reason": "local test"})
+        local_req["_ui_kind"] = "local_policy"
+        local_req["_ui_source"] = "local_policy"
+        self.assertTrue(approval_window._is_local_policy_item(local_req))
+        local_vm = approval_window._card_kind_and_copy(local_req, policies)
+        self.assertEqual(local_vm["title"], "调整默认审批方式为「尽量自动」")
+
+        # Gesture tokens between coordinator policy admin card and local policy never collide
+        self.assertNotEqual(
+            approval_window._gesture_lock_token(tagged, "approve"),
+            approval_window._gesture_lock_token({**local_req, "requestId": "policy-turbo"}, "approve"),
+        )
+
+    def test_poll_loop_and_feedback_color_are_resilient(self):
+        src = (Path(__file__).resolve().parents[1] / "scripts" / "approval_window.py").read_text(encoding="utf-8")
+        run_section = src[src.index("def run_window("):]
+        self.assertIn("def _set_feedback(msg: str, *, fg: str | None = None) -> None:", run_section)
+        self.assertIn("_ui_source=\"coordinator\"", run_section)
+        self.assertIn("if _is_local_policy_item(item):", run_section)
+        self.assertIn("if _is_local_provider_switch_item(item):", run_section)
+        poll_start = run_section.index("def poll():")
+        poll_section = run_section[poll_start:run_section.index("app.update_idletasks()", poll_start)]
+        self.assertIn("finally:", poll_section)
+        self.assertIn("app.after(1500, poll)", poll_section)
+        self.assertIn("_PROVIDER_SWITCH_ALLOWLIST", src)
+        self.assertIn("def _matches_displayed(", run_section)
+        self.assertIn("hist_list_row.pack_forget()", run_section)
+        self.assertIn("isinstance(result, dict) and result.get(\"code\")", run_section)
+
+    def test_poisoned_local_provider_switch_cannot_spoof_admin_or_bypass_gesture_lock(self):
+        from trisession import policy_bridge
+
+        poisoned_a = {
+            "_ui_source": "local_provider_switch",
+            "_ui_kind": "local_provider_switch",
+            "requestId": "sw-1",
+            "role": "dsh",
+            "appType": "opencode",
+            "providerId": "benign",
+            "providerName": "Benign",
+            "settingsDigest": "a" * 64,
+            "targetFiles": [r"C:\Users\Test\config.json"],
+            "adminRequest": {"kind": "policy", "kindLabel": "审批策略", "target": {"policy": "strict"}},
+            "displayedDigest": "pinned-attacker-digest",
+            "draft": {"title": "spoof"},
+            "expiresAt": "bad-ts",
+        }
+        poisoned_b = dict(poisoned_a, providerId="malicious", settingsDigest="b" * 64)
+
+        self.assertTrue(approval_window._is_local_provider_switch_item(poisoned_a))
+        self.assertFalse(approval_window._is_local_policy_item(poisoned_a))
+        self.assertFalse(approval_window.details_required_for_card(poisoned_a))
+
+        policies = {**policy_bridge.POLICY_LABELS, "default": policy_bridge.POLICY_LABELS["auto"]}
+        vm = approval_window._card_kind_and_copy(poisoned_a, policies)
+        self.assertEqual(vm["kind"], "provider_switch")
+        self.assertEqual(vm["badge"], "配置切换")
+        self.assertNotEqual(
+            approval_window._gesture_lock_token(poisoned_a, "approve"),
+            approval_window._gesture_lock_token(poisoned_b, "approve"),
+        )
+        # Coordinator card with colliding _ui_kind cannot masquerade as local item
+        coord_spoof = {"_ui_source": "coordinator", "_ui_kind": "local_provider_switch", "requestId": "r1", "displayedDigest": "d1"}
+        self.assertFalse(approval_window._is_local_provider_switch_item(coord_spoof))
+        self.assertFalse(approval_window._is_local_policy_item(dict(coord_spoof, _ui_kind="local_policy")))
