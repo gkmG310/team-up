@@ -1053,6 +1053,115 @@ def _summarize_batch_outcomes(outcomes: list[tuple[str, str, str]], decision: st
     return f"批量处理完成：成功 {len(ok_items)}/{total} 项（未生效：{fail_desc}）"
 
 
+_SLEEP_FAILURE_COOLDOWN_SEC = 60.0
+_SLEEP_MAX_FAILURES_PER_TOKEN = 3
+
+
+class SleepModeController:
+    """In-memory High-IL auto-approve controller for unattended overnight runs.
+
+    Never persisted to disk and never enabled at startup; only toggled by a physical
+    mouse gesture inside the High-IL approval console. Deduplicates and backs off
+    repeatedly failing items so a broken/stale request cannot tight-loop the coordinator.
+    """
+
+    def __init__(
+        self,
+        *,
+        failure_cooldown_sec: float = _SLEEP_FAILURE_COOLDOWN_SEC,
+        max_failures_per_token: int = _SLEEP_MAX_FAILURES_PER_TOKEN,
+    ) -> None:
+        self.enabled: bool = False
+        self.auto_approved_count: int = 0
+        self.epoch: int = 0
+        self.cancel_event: threading.Event = threading.Event()
+        self.cancel_event.set()
+        self._failure_cooldown_sec = max(1.0, float(failure_cooldown_sec))
+        self._max_failures = max(1, int(max_failures_per_token))
+        # token -> (failure_count, next_retry_monotonic)
+        self._failures: dict[tuple, tuple[int, float]] = {}
+
+    def set_enabled(self, on: bool) -> bool:
+        target = bool(on)
+        if target and not self.enabled:
+            self.enabled = True
+            self.epoch += 1
+            self.cancel_event = threading.Event()
+            self.auto_approved_count = 0
+            self._failures.clear()
+        elif not target and self.enabled:
+            self.enabled = False
+            self.epoch += 1
+            self.cancel_event.set()
+            self._failures.clear()
+        return self.enabled
+
+    def toggle(self) -> bool:
+        return self.set_enabled(not self.enabled)
+
+    def prune(self, live_tokens: set[tuple]) -> None:
+        if self._failures:
+            stale = [tok for tok in self._failures if tok not in live_tokens]
+            for tok in stale:
+                self._failures.pop(tok, None)
+
+    def is_suppressed(self, item: dict, *, now: float | None = None) -> bool:
+        tok = _gesture_lock_token(item, "approve")
+        if tok is None:
+            return True
+        rec = self._failures.get(tok)
+        if rec is None:
+            return False
+        ts = time.monotonic() if now is None else float(now)
+        cnt, retry_at = rec
+        return cnt >= self._max_failures or ts < retry_at
+
+    def filter_actionable(self, items: list[dict], *, now: float | None = None) -> list[dict]:
+        if not self.enabled:
+            return []
+        if not items:
+            self.prune(set())
+            return []
+        ts = time.monotonic() if now is None else float(now)
+        live_tokens: set[tuple] = set()
+        actionable: list[dict] = []
+        for it in items:
+            tok = _gesture_lock_token(it, "approve")
+            if tok is None:
+                continue
+            live_tokens.add(tok)
+            rec = self._failures.get(tok)
+            if rec is not None:
+                cnt, retry_at = rec
+                if cnt >= self._max_failures or ts < retry_at:
+                    continue
+            actionable.append(it)
+        self.prune(live_tokens)
+        return actionable
+
+    def record_outcomes(
+        self,
+        token_outcomes: list[tuple[tuple | None, str]],
+        *,
+        now: float | None = None,
+    ) -> tuple[int, int]:
+        ts = time.monotonic() if now is None else float(now)
+        approved_now = 0
+        failed_now = 0
+        for tok, status in token_outcomes:
+            if status == "approved":
+                approved_now += 1
+                self.auto_approved_count += 1
+                if tok is not None:
+                    self._failures.pop(tok, None)
+            else:
+                failed_now += 1
+                if tok is not None:
+                    prev_cnt = self._failures.get(tok, (0, 0.0))[0]
+                    self._failures[tok] = (prev_cnt + 1, ts + self._failure_cooldown_sec)
+        return approved_now, failed_now
+
+
 def _approval_preview(value: str, limit: int) -> str:
     compact = " ".join(value.split())
     return compact if len(compact) <= limit else compact[:limit - 1] + "…"
@@ -1379,6 +1488,8 @@ def run_window(
     decision_queue: queue.SimpleQueue = queue.SimpleQueue()
     mouse = MouseApproval()
     reject_mouse = MouseApproval()
+    sleep_mouse = MouseApproval()
+    sleep_ctrl = SleepModeController()
     presenter = IdlePresentationController(auto_hide_when_idle=auto_hide_when_idle)
     hide_timer = None
     clear_prog_timer = None
@@ -1395,21 +1506,57 @@ def run_window(
     tk.Label(header, text="Team up", bg=bg_page, fg=fg_primary, font=font_title).pack(side=tk.LEFT)
 
     seg_wrap = tk.Frame(header, bg=bg_seg, padx=_px(3), pady=_px(3))
-    seg_wrap.pack(side=tk.LEFT, padx=(_px(20), 0))
+    seg_wrap.pack(side=tk.LEFT, padx=(_px(10), 0))
     pending_tab_btn = tk.Label(
-        seg_wrap, text="待确认", bg=bg_card, fg=fg_primary, font=font_body, padx=_px(14), pady=_px(4), cursor="hand2"
+        seg_wrap, text="待确认", bg=bg_card, fg=fg_primary, font=font_body, padx=_px(10), pady=_px(4), cursor="hand2"
     )
     pending_tab_btn.pack(side=tk.LEFT)
     history_tab_btn = tk.Label(
-        seg_wrap, text="历史", bg=bg_seg, fg=fg_muted, font=font_body, padx=_px(14), pady=_px(4), cursor="hand2"
+        seg_wrap, text="历史", bg=bg_seg, fg=fg_muted, font=font_body, padx=_px(10), pady=_px(4), cursor="hand2"
     )
     history_tab_btn.pack(side=tk.LEFT)
 
     if auto_hide_when_idle:
         collapse_btn = tk.Label(
-            header, text="收起", bg=bg_page, fg=fg_muted, font=font_small, padx=_px(8), pady=_px(4), cursor="hand2"
+            header, text="收起", bg=bg_page, fg=fg_muted, font=font_small, padx=_px(6), pady=_px(4), cursor="hand2"
         )
         collapse_btn.pack(side=tk.RIGHT)
+
+    sleep_btn = tk.Label(
+        header,
+        text="睡觉模式",
+        bg=bg_soft,
+        fg=fg_secondary,
+        font=font_small,
+        padx=_px(8),
+        pady=_px(4),
+        cursor="hand2",
+        takefocus=False,
+    )
+    sleep_btn.pack(side=tk.RIGHT, padx=(0, _px(4)))
+
+    sleep_banner = tk.Frame(shell, bg="#EEF2FF", padx=_px(16), pady=_px(5))
+    sleep_off_btn = tk.Label(
+        sleep_banner,
+        text="关闭",
+        bg="#E0E7FF",
+        fg="#3730A3",
+        font=font_small,
+        padx=_px(8),
+        pady=_px(2),
+        cursor="hand2",
+        takefocus=False,
+    )
+    sleep_off_btn.pack(side=tk.RIGHT, padx=(_px(8), 0))
+    sleep_banner_lbl = tk.Label(
+        sleep_banner,
+        text="🌙 睡觉模式已开启 · 自动批复全部审核单 · 已批复 0 单",
+        bg="#EEF2FF",
+        fg="#3730A3",
+        font=font_small,
+        anchor="w",
+    )
+    sleep_banner_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     feedback_var = tk.StringVar(value="")
     feedback_lbl = tk.Label(
@@ -1645,6 +1792,23 @@ def run_window(
     def _cancel_gestures():
         mouse.cancel()
         reject_mouse.cancel()
+        sleep_mouse.cancel()
+
+    def _sync_sleep_ui() -> None:
+        # Never mutate app.title(): policy_bridge verifies exact HWND title == WINDOW_TITLE.
+        if sleep_ctrl.enabled:
+            cnt = sleep_ctrl.auto_approved_count
+            sleep_btn.configure(text="🌙 睡觉中", bg="#EEF2FF", fg="#3730A3")
+            sleep_banner_lbl.configure(
+                text=f"🌙 睡觉模式已开启 · 自动批复全部审核单 · 已批复 {cnt} 单"
+            )
+            if not sleep_banner.winfo_manager():
+                anchor = feedback_lbl if feedback_lbl.winfo_manager() else content_area
+                sleep_banner.pack(fill=tk.X, before=anchor)
+        else:
+            sleep_btn.configure(text="睡觉模式", bg=bg_soft, fg=fg_secondary)
+            if sleep_banner.winfo_manager():
+                sleep_banner.pack_forget()
 
     def _set_feedback(msg: str, *, fg: str | None = None) -> None:
         feedback_var.set(msg)
@@ -1707,6 +1871,7 @@ def run_window(
             and not (challenge_text and challenge_expires > time.time())
             and active_tab == "pending"
             and not presenter._manual_pinned
+            and not sleep_ctrl.enabled
         ):
             try:
                 app.iconify()
@@ -1725,6 +1890,10 @@ def run_window(
             drawer_open=False,
             switch_request_id=switch_req_id,
         )
+        if sleep_ctrl.enabled:
+            # Silent unattended mode: never pop window to front, steal focus, or play chime.
+            _cancel_hide_timer()
+            return
         if action == "show":
             _show_window_now()
             play_arrival_chime()
@@ -2362,13 +2531,23 @@ def run_window(
             try:
                 pending_sw = provider_switch_store.list_items(status="pending_approval")
                 verified_sw = None
+                fallback_sw = None
                 for cand in pending_sw:
-                    verified_sw = cc_switch_engine.verify_switch_request_against_db(
+                    cand_ok = cc_switch_engine.verify_switch_request_against_db(
                         cand, cc_switch_dir=cc_switch_dir, home_dir=home_dir,
                     )
-                    if verified_sw is not None:
-                        break
-                active_switch_request = verified_sw
+                    if cand_ok is None:
+                        continue
+                    if fallback_sw is None:
+                        fallback_sw = cand_ok
+                    if sleep_ctrl.enabled:
+                        probe_sw = {k: cand_ok[k] for k in _PROVIDER_SWITCH_ALLOWLIST if k in cand_ok}
+                        probe_sw["_ui_source"] = "local_provider_switch"
+                        if sleep_ctrl.is_suppressed(probe_sw):
+                            continue
+                    verified_sw = cand_ok
+                    break
+                active_switch_request = verified_sw if verified_sw is not None else fallback_sw
             except Exception:
                 active_switch_request = None
         active_challenges.clear()
@@ -2397,6 +2576,8 @@ def run_window(
                 _refresh_history()
         finally:
             _apply_presentation(delay_ms=hide_delay_ms)
+        if sleep_ctrl.enabled and not decision_in_flight:
+            _maybe_auto_approve_sleep()
 
     def _finish_coordinator_decision(result, comm_error: bool) -> None:
         nonlocal decision_in_flight, challenge_text, challenge_expires, history_error_active
@@ -2518,7 +2699,17 @@ def run_window(
             return
         app.after(50, _poll_decision_result)
 
-    def _finish_batch_decision(outcomes: list[tuple[str, str, str]], decision: str, clear_policy: bool, clear_switch: bool, new_challenge: tuple[str, float] | None) -> None:
+    def _finish_batch_decision(
+        outcomes: list[tuple[str, str, str]],
+        decision: str,
+        clear_policy: bool,
+        clear_switch: bool,
+        new_challenge: tuple[str, float] | None,
+        *,
+        auto_sleep: bool = False,
+        sleep_epoch: int | None = None,
+        token_outcomes: list[tuple[tuple | None, str]] | None = None,
+    ) -> None:
         nonlocal active_policy_request, active_switch_request, decision_in_flight, challenge_text, challenge_expires, history_error_active
         decision_in_flight = False
         history_error_active = False
@@ -2528,43 +2719,77 @@ def run_window(
             active_switch_request = None
         if new_challenge is not None:
             challenge_text, challenge_expires = new_challenge
+        same_sleep_session = bool(
+            auto_sleep and sleep_ctrl.enabled and sleep_epoch is not None and sleep_epoch == sleep_ctrl.epoch
+        )
+        if same_sleep_session and token_outcomes:
+            approved_now, failed_now = sleep_ctrl.record_outcomes(token_outcomes)
+        else:
+            approved_now = sum(1 for _, st, _ in outcomes if st == "approved")
+            failed_now = sum(1 for _, st, _ in outcomes if st not in ("approved", "rejected"))
         try:
             if not app.winfo_exists():
                 return
             approve_btn.configure(text="批准")
             reject_btn.configure(text="拒绝", cursor="hand2")
+            _sync_sleep_ui()
         except tk.TclError:
             return
-        summary_msg = _summarize_batch_outcomes(outcomes, decision)
-        has_err = any(st not in ("approved", "rejected") for _, st, _ in outcomes)
-        _set_feedback(summary_msg, fg=fg_danger if has_err else fg_accent)
+        if auto_sleep and not same_sleep_session:
+            if approved_now > 0:
+                _set_feedback(f"已关闭睡觉模式（中止前已完成 {approved_now} 项）")
+        elif same_sleep_session and failed_now == 0 and approved_now > 0:
+            summary_msg = f"🌙 睡觉模式已自动批复 {approved_now} 项（累计 {sleep_ctrl.auto_approved_count} 单）"
+            _set_feedback(summary_msg, fg="#3730A3")
+        else:
+            summary_msg = _summarize_batch_outcomes(outcomes, decision)
+            has_err = any(st not in ("approved", "rejected") for _, st, _ in outcomes)
+            _set_feedback(summary_msg, fg=fg_danger if has_err else fg_accent)
         refresh(hide_delay_ms=1800)
 
-    def _decide_batch(selected_items: list[dict], decision: str) -> None:
+    def _decide_batch(selected_items: list[dict], decision: str, *, auto_sleep: bool = False) -> None:
         nonlocal decision_in_flight
         if decision_in_flight or not selected_items:
             return
-        if decision == "approve":
+        sleep_epoch: int | None = None
+        sleep_cancel: threading.Event | None = None
+        if auto_sleep:
+            if decision != "approve" or not sleep_ctrl.enabled:
+                return
+            sleep_epoch = sleep_ctrl.epoch
+            sleep_cancel = sleep_ctrl.cancel_event
+        elif decision == "approve":
             if not _batch_details_viewed(selected_items, _details_visible_end(), details_open=details_open):
                 _set_feedback("请先滚动查看完整合并核对明细后再一次批准")
                 return
         ordered = _batch_ordered_items(selected_items)
+        ordered_tokens = [_gesture_lock_token(it, "approve") for it in ordered]
         decision_in_flight = True
         _cancel_gestures()
         verb = "批准" if decision == "approve" else "拒绝"
-        approve_btn.configure(text=f"批量处理中 ({len(ordered)})…", bg="#93C5FD", cursor="arrow")
+        approve_btn.configure(
+            text=f"自动批复中 ({len(ordered)})…" if auto_sleep else f"批量处理中 ({len(ordered)})…",
+            bg="#93C5FD",
+            cursor="arrow",
+        )
         reject_btn.configure(cursor="arrow")
-        _set_feedback(f"正在一次性{verb} {len(ordered)} 项待确认单，请稍候…")
+        _set_feedback(
+            f"🌙 睡觉模式：正在自动批复 {len(ordered)} 项待审单…" if auto_sleep
+            else f"正在一次性{verb} {len(ordered)} 项待确认单，请稍候…"
+        )
 
         batch_q: queue.SimpleQueue = queue.SimpleQueue()
 
         def _worker() -> None:
             outcomes: list[tuple[str, str, str]] = []
+            tok_outcomes: list[tuple[tuple | None, str]] = []
             clear_pol = False
             clear_sw = False
             got_challenge: tuple[str, float] | None = None
             try:
-                for it in ordered:
+                for it, tok_i in zip(ordered, ordered_tokens):
+                    if auto_sleep and sleep_cancel is not None and sleep_cancel.is_set():
+                        break
                     try:
                         vm_i = _card_kind_and_copy(it, policies)
                         short_t = _approval_preview(str(vm_i.get("title") or it.get("requestId") or ""), 24)
@@ -2577,13 +2802,17 @@ def run_window(
                                 if isinstance(reply, dict) and reply.get("ok"):
                                     clear_pol = True
                                     outcomes.append((short_t, "approved", "审批策略已生效"))
+                                    tok_outcomes.append((tok_i, "approved"))
                                 else:
                                     outcomes.append((short_t, "error", "策略切换未生效"))
+                                    tok_outcomes.append((tok_i, "error"))
                             except Exception as exc:
                                 outcomes.append((short_t, "error", type(exc).__name__))
+                                tok_outcomes.append((tok_i, "error"))
                         else:
                             clear_pol = True
                             outcomes.append((short_t, "rejected", "已拒绝本次策略调整"))
+                            tok_outcomes.append((tok_i, "rejected"))
                         continue
                     if _is_local_provider_switch_item(it):
                         try:
@@ -2596,19 +2825,23 @@ def run_window(
                                 require_high_il=True,
                             )
                             clear_sw = True
+                            st_val = "approved" if decision == "approve" else "rejected"
                             outcomes.append((
                                 short_t,
-                                "approved" if decision == "approve" else "rejected",
+                                st_val,
                                 "已确认配置切换" if decision == "approve" else "已拒绝配置切换",
                             ))
+                            tok_outcomes.append((tok_i, st_val))
                         except Exception as exc:
                             safe_e = re.sub(r"[\r\n\t]+", " ", ops_engine._redact_text(str(exc))).strip()[:60]
                             outcomes.append((short_t, "error", safe_e or type(exc).__name__))
+                            tok_outcomes.append((tok_i, "error"))
                         continue
                     req_id = it.get("requestId")
                     disp_dig = it.get("displayedDigest")
                     if not req_id or not disp_dig:
                         outcomes.append((short_t, "error", "卡片字段无效"))
+                        tok_outcomes.append((tok_i, "error"))
                         continue
                     binding = {"request_id": req_id, "displayed_digest": disp_dig}
                     res = None
@@ -2619,9 +2852,11 @@ def run_window(
                             res = call("approval_decide", **binding, decision="status")
                         except Exception:
                             outcomes.append((short_t, "error", "连接中断"))
+                            tok_outcomes.append((tok_i, "error"))
                             continue
                     except Exception:
                         outcomes.append((short_t, "error", "提交异常"))
+                        tok_outcomes.append((tok_i, "error"))
                         continue
                     if isinstance(res, dict) and res.get("challenge") and res.get("expiresAt"):
                         try:
@@ -2631,19 +2866,24 @@ def run_window(
                     st = res.get("state") if isinstance(res, dict) else ""
                     if st in ("approved", "committed", "issued", "used", "queued"):
                         outcomes.append((short_t, "approved", "已批准并记入历史"))
+                        tok_outcomes.append((tok_i, "approved"))
                     elif st == "rejected":
                         outcomes.append((short_t, "rejected", "已拒绝并记入历史"))
+                        tok_outcomes.append((tok_i, "rejected"))
                     else:
                         code = str(res.get("code") or st or "未生效") if isinstance(res, dict) else "未生效"
                         outcomes.append((short_t, "error", code))
+                        tok_outcomes.append((tok_i, "error"))
             except Exception as exc:
                 outcomes.append(("批量提交", "error", type(exc).__name__))
+                for rem_tok in ordered_tokens[len(tok_outcomes):]:
+                    tok_outcomes.append((rem_tok, "error"))
             finally:
-                batch_q.put((outcomes, decision, clear_pol, clear_sw, got_challenge))
+                batch_q.put((outcomes, decision, clear_pol, clear_sw, got_challenge, tok_outcomes))
 
         def _poll_batch_result() -> None:
             try:
-                outs, dec, cp, cs, ch = batch_q.get_nowait()
+                outs, dec, cp, cs, ch, tok_outs = batch_q.get_nowait()
             except queue.Empty:
                 if decision_in_flight:
                     try:
@@ -2651,14 +2891,56 @@ def run_window(
                     except tk.TclError:
                         pass
                 return
-            _finish_batch_decision(outs, dec, cp, cs, ch)
+            _finish_batch_decision(
+                outs, dec, cp, cs, ch,
+                auto_sleep=auto_sleep, sleep_epoch=sleep_epoch, token_outcomes=tok_outs,
+            )
 
         try:
             threading.Thread(target=_worker, name="teamup-approval-batch-decide", daemon=True).start()
         except Exception:
-            _finish_batch_decision([("批量提交", "error", "线程启动失败")], decision, False, False, None)
+            _finish_batch_decision(
+                [("批量提交", "error", "线程启动失败")],
+                decision,
+                False,
+                False,
+                None,
+                auto_sleep=auto_sleep,
+                sleep_epoch=sleep_epoch,
+                token_outcomes=[(t, "error") for t in ordered_tokens],
+            )
             return
         app.after(50, _poll_batch_result)
+
+    def _maybe_auto_approve_sleep() -> None:
+        if not sleep_ctrl.enabled or decision_in_flight:
+            return
+        items = _unified_pending_items()
+        actionable = sleep_ctrl.filter_actionable(items)
+        if not actionable:
+            return
+        _decide_batch(actionable, "approve", auto_sleep=True)
+
+    def _toggle_sleep_mode(target: bool | None = None) -> None:
+        _cancel_gestures()
+        if target is None:
+            sleep_ctrl.toggle()
+        else:
+            sleep_ctrl.set_enabled(target)
+        _sync_sleep_ui()
+        if sleep_ctrl.enabled:
+            _set_feedback("🌙 已开启睡觉模式：自动批复全部审核单（手动关闭或重启审批台退出）", fg="#3730A3")
+            _maybe_auto_approve_sleep()
+        else:
+            if decision_in_flight:
+                try:
+                    approve_btn.configure(text="正在中止自动批复…")
+                except tk.TclError:
+                    pass
+                _set_feedback("已关闭睡觉模式，正在中止剩余自动批复…")
+            else:
+                _set_feedback("已关闭睡觉模式，恢复人工逐项审批")
+                _sync_approve_visual()
 
     def _matches_displayed(item: dict | None) -> bool:
         return (
@@ -2743,6 +3025,34 @@ def run_window(
     reject_btn.bind("<ButtonRelease-1>", _on_release_reject)
     reject_btn.bind("<Leave>", lambda _e: reject_mouse.cancel())
     reject_btn.bind("<KeyPress>", lambda _e: "break")
+
+    def _on_press_sleep(_event):
+        sleep_mouse.press(("sleep_mode", "toggle", sleep_ctrl.enabled))
+
+    def _on_release_sleep(event):
+        inside = 0 <= event.x < sleep_btn.winfo_width() and 0 <= event.y < sleep_btn.winfo_height()
+        tok = ("sleep_mode", "toggle", sleep_ctrl.enabled) if inside else None
+        if sleep_mouse.release(tok):
+            _toggle_sleep_mode()
+
+    def _on_press_sleep_off(_event):
+        sleep_mouse.press(("sleep_mode", "off"))
+
+    def _on_release_sleep_off(event):
+        inside = 0 <= event.x < sleep_off_btn.winfo_width() and 0 <= event.y < sleep_off_btn.winfo_height()
+        tok = ("sleep_mode", "off") if inside else None
+        if sleep_mouse.release(tok):
+            _toggle_sleep_mode(False)
+
+    sleep_btn.bind("<ButtonPress-1>", _on_press_sleep)
+    sleep_btn.bind("<ButtonRelease-1>", _on_release_sleep)
+    sleep_btn.bind("<Leave>", lambda _e: sleep_mouse.cancel())
+    sleep_btn.bind("<KeyPress>", lambda _e: "break")
+
+    sleep_off_btn.bind("<ButtonPress-1>", _on_press_sleep_off)
+    sleep_off_btn.bind("<ButtonRelease-1>", _on_release_sleep_off)
+    sleep_off_btn.bind("<Leave>", lambda _e: sleep_mouse.cancel())
+    sleep_off_btn.bind("<KeyPress>", lambda _e: "break")
 
     app.bind("<FocusOut>", lambda _e: _cancel_gestures(), add="+")
     app.bind("<Unmap>", lambda _e: _cancel_gestures(), add="+")

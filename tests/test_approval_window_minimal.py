@@ -469,3 +469,91 @@ class ApprovalWindowMinimalTests(unittest.TestCase):
         self.assertIn('ev.kind === "approval_decided"', wb)
         self.assertIn('actionKind === "approval-receipt"', wb)
         self.assertIn("候补待命 (0卡)", wb)
+
+    def test_sleep_mode_controller_all_kinds_backoff_and_boundaries(self):
+        ctrl = approval_window.SleepModeController(failure_cooldown_sec=60.0, max_failures_per_token=3)
+        # Never armed on startup
+        self.assertFalse(ctrl.enabled)
+        self.assertEqual(ctrl.auto_approved_count, 0)
+
+        pol = {"_ui_source": "local_policy", "requestId": "policy-turbo", "target_policy": "turbo"}
+        prov = {
+            "_ui_source": "local_provider_switch",
+            "requestId": "sw-1",
+            "role": "codex",
+            "providerId": "p1",
+            "providerName": "P1",
+            "settingsDigest": "a" * 64,
+            "targetFiles": ["a.toml"],
+        }
+        start = {"_ui_source": "coordinator", "requestId": "start-1", "displayedDigest": "dig-s", "draft": {"title": "T"}}
+        repin = {"_ui_source": "coordinator", "requestId": "repin-1", "displayedDigest": "dig-r", "cliRepin": {"role": "codex"}}
+        rebind = {"_ui_source": "coordinator", "requestId": "rebind-1", "displayedDigest": "dig-rb", "rebind": {"role": "kimicode"}}
+        malformed = {"_ui_source": "coordinator", "requestId": "bad-no-digest"}
+        all_items = [pol, prov, start, repin, rebind, malformed]
+
+        # Disabled -> zero actionable items
+        self.assertEqual(ctrl.filter_actionable(all_items, now=100.0), [])
+
+        # Enabled -> all valid kinds (including cliRepin & rebind) actionable, malformed skipped
+        self.assertTrue(ctrl.toggle())
+        act = ctrl.filter_actionable(all_items, now=100.0)
+        self.assertEqual([it["requestId"] for it in act], ["policy-turbo", "sw-1", "start-1", "repin-1", "rebind-1"])
+
+        # Record 4 approved + 1 error on start-1
+        tok_start = approval_window._gesture_lock_token(start, "approve")
+        tok_pol = approval_window._gesture_lock_token(pol, "approve")
+        tok_repin = approval_window._gesture_lock_token(repin, "approve")
+        ok_cnt, err_cnt = ctrl.record_outcomes([
+            (tok_pol, "approved"),
+            (tok_repin, "approved"),
+            (tok_start, "error"),
+        ], now=100.0)
+        self.assertEqual((ok_cnt, err_cnt), (2, 1))
+        self.assertEqual(ctrl.auto_approved_count, 2)
+
+        # During 60s cooldown, start-1 is suppressed while other items stay actionable
+        act_cool = ctrl.filter_actionable([start, rebind], now=120.0)
+        self.assertEqual([it["requestId"] for it in act_cool], ["rebind-1"])
+
+        # After 60s cooldown, start-1 retries (failure 2 and 3), then permanently stops at max_failures=3
+        self.assertEqual([it["requestId"] for it in ctrl.filter_actionable([start], now=161.0)], ["start-1"])
+        ctrl.record_outcomes([(tok_start, "error")], now=161.0)
+        self.assertEqual(ctrl.filter_actionable([start], now=200.0), [])
+        self.assertEqual([it["requestId"] for it in ctrl.filter_actionable([start], now=222.0)], ["start-1"])
+        ctrl.record_outcomes([(tok_start, "error")], now=222.0)
+        # 3rd failure reached -> suppressed even far in the future
+        self.assertEqual(ctrl.filter_actionable([start], now=9999.0), [])
+
+        # Pruning removes tokens even when queue drains to empty
+        ctrl.filter_actionable([], now=10000.0)
+        self.assertNotIn(tok_start, ctrl._failures)
+
+        # Any non-"approved" status (including unexpected "rejected") triggers backoff
+        tok_rebind = approval_window._gesture_lock_token(rebind, "approve")
+        ctrl.record_outcomes([(tok_rebind, "rejected")], now=10000.0)
+        self.assertTrue(ctrl.is_suppressed(rebind, now=10010.0))
+
+        # Epoch increments and cancel_event sets on OFF, fresh unset cancel_event on ON
+        ep_before = ctrl.epoch
+        ev_before = ctrl.cancel_event
+        self.assertFalse(ev_before.is_set())
+        self.assertFalse(ctrl.toggle())
+        self.assertTrue(ev_before.is_set())
+        self.assertGreater(ctrl.epoch, ep_before)
+        self.assertTrue(ctrl.toggle())
+        self.assertFalse(ctrl.cancel_event.is_set())
+        self.assertEqual(ctrl.auto_approved_count, 0)
+        self.assertEqual([it["requestId"] for it in ctrl.filter_actionable([start], now=10001.0)], ["start-1"])
+
+    def test_sleep_mode_ui_security_and_silent_contracts(self):
+        src = (Path(__file__).resolve().parents[1] / "scripts" / "approval_window.py").read_text(encoding="utf-8")
+        self.assertIn("sleep_mouse = MouseApproval()", src)
+        self.assertIn('sleep_btn.bind("<KeyPress>", lambda _e: "break")', src)
+        self.assertIn('sleep_off_btn.bind("<KeyPress>", lambda _e: "break")', src)
+        self.assertIn("if sleep_ctrl.enabled:\n            # Silent unattended mode", src)
+        self.assertIn("and not sleep_ctrl.enabled", src)
+        # Never mutate HWND title (preserves policy_bridge exact WINDOW_TITLE verification)
+        self.assertNotIn("app.title(f\"{policy_bridge.WINDOW_TITLE}", src)
+        # Mid-batch cancellation guard when user turns Sleep Mode OFF
+        self.assertIn("if auto_sleep and sleep_cancel is not None and sleep_cancel.is_set():", src)
