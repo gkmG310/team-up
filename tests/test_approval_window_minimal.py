@@ -1,10 +1,14 @@
 """Minimalist High IL approval window layout, safety gesture, and history tests."""
 import json
+import os
 from pathlib import Path
+import struct
 import sys
+import threading
 import time
+import types
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -264,3 +268,118 @@ class ApprovalWindowMinimalTests(unittest.TestCase):
         coord_spoof = {"_ui_source": "coordinator", "_ui_kind": "local_provider_switch", "requestId": "r1", "displayedDigest": "d1"}
         self.assertFalse(approval_window._is_local_provider_switch_item(coord_spoof))
         self.assertFalse(approval_window._is_local_policy_item(dict(coord_spoof, _ui_kind="local_policy")))
+
+    def test_arrival_chime_wav_format_and_bounds(self):
+        wav = approval_window._build_arrival_chime_wav()
+        self.assertGreater(len(wav), 44)
+        riff, riff_size, wave_tag, fmt_tag, fmt_len, audio_fmt, channels, rate, byte_rate, block_align, bits, data_tag, data_size = struct.unpack_from(
+            "<4sI4s4sIHHIIHH4sI", wav, 0
+        )
+        self.assertEqual((riff, wave_tag, fmt_tag, data_tag), (b"RIFF", b"WAVE", b"fmt ", b"data"))
+        self.assertEqual((fmt_len, audio_fmt, channels, rate, byte_rate, block_align, bits), (16, 1, 1, 22050, 44100, 2, 16))
+        self.assertEqual(riff_size, len(wav) - 8)
+        self.assertEqual(data_size, len(wav) - 44)
+        pcm_samples = struct.unpack_from(f"<{data_size // 2}h", wav, 44)
+        peak = max(abs(s) for s in pcm_samples)
+        self.assertGreater(peak, 4000)
+        self.assertLess(peak, 32767)
+
+    def test_arrival_chime_suppress_dedup_fallback_and_lock_recovery(self):
+        # 1. Environment guard and non-Windows suppression
+        with patch.dict(os.environ, {"TEAMUP_DISABLE_SOUND": "1"}, clear=False):
+            with patch.object(approval_window, "_play_arrival_chime_sync") as play_mock:
+                self.assertFalse(approval_window.play_arrival_chime())
+                play_mock.assert_not_called()
+
+        with patch.object(approval_window.os, "name", "posix"):
+            with patch.object(approval_window, "_play_arrival_chime_sync") as play_mock:
+                self.assertFalse(approval_window.play_arrival_chime())
+                play_mock.assert_not_called()
+
+        # 2. Concurrent burst deduplication and clean lock release
+        entered = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+        calls: list[int] = []
+
+        def fake_sync(wav_bytes: bytes) -> None:
+            calls.append(len(wav_bytes))
+            entered.set()
+            release.wait(timeout=2.0)
+            done.set()
+
+        env_clean = {k: v for k, v in os.environ.items() if k != "TEAMUP_DISABLE_SOUND"}
+        with patch.dict(os.environ, env_clean, clear=True), patch.object(approval_window.os, "name", "nt"):
+            with patch.object(approval_window, "_play_arrival_chime_sync", side_effect=fake_sync):
+                self.assertTrue(approval_window.play_arrival_chime())
+                self.assertTrue(entered.wait(timeout=2.0))
+                # Second call while first is still playing must be deduplicated without blocking
+                self.assertFalse(approval_window.play_arrival_chime())
+                release.set()
+                self.assertTrue(done.wait(timeout=2.0))
+                # Wait briefly for finally: _CHIME_LOCK.release()
+                deadline = time.monotonic() + 2.0
+                while approval_window._CHIME_LOCK.locked() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertFalse(approval_window._CHIME_LOCK.locked())
+                self.assertEqual(len(calls), 1)
+
+            # 3. Thread-start failure must release _CHIME_LOCK so future chimes still work
+            with patch.object(approval_window.threading.Thread, "start", side_effect=RuntimeError("thread limit")):
+                self.assertFalse(approval_window.play_arrival_chime())
+            self.assertFalse(approval_window._CHIME_LOCK.locked())
+
+        # 4. winsound.PlaySound failure falls back to MessageBeep; double failure never raises
+        fake_winsound = types.SimpleNamespace(
+            SND_MEMORY=4,
+            SND_NODEFAULT=2,
+            MB_ICONASTERISK=64,
+            PlaySound=Mock(side_effect=RuntimeError("no audio device")),
+            MessageBeep=Mock(),
+        )
+        with patch.dict(sys.modules, {"winsound": fake_winsound}):
+            approval_window._play_arrival_chime_sync(b"RIFF")
+        fake_winsound.PlaySound.assert_called_once_with(b"RIFF", 6)
+        fake_winsound.MessageBeep.assert_called_once_with(64)
+
+        fake_winsound.MessageBeep.side_effect = OSError("audio service stopped")
+        with patch.dict(sys.modules, {"winsound": fake_winsound}):
+            approval_window._play_arrival_chime_sync(b"RIFF")
+
+    def test_arrival_chime_only_triggers_on_new_arrival_not_repeat_poll_or_manual_focus(self):
+        ctrl = approval_window.IdlePresentationController(auto_hide_when_idle=True)
+        # First arrival -> show (chimes once)
+        self.assertEqual(
+            ctrl.evaluate(card_keys={("req-1", "dig-1")}, policy_target=None, challenge_active=False, drawer_open=False),
+            "show",
+        )
+        # Steady-state repeat poll -> keep (no repeat chime)
+        self.assertEqual(
+            ctrl.evaluate(card_keys={("req-1", "dig-1")}, policy_target=None, challenge_active=False, drawer_open=False),
+            "keep",
+        )
+        # Brand new second card arrives -> show (chimes once for the new card)
+        self.assertEqual(
+            ctrl.evaluate(
+                card_keys={("req-1", "dig-1"), ("req-2", "dig-2")},
+                policy_target=None,
+                challenge_active=False,
+                drawer_open=False,
+            ),
+            "show",
+        )
+        # First card approved, second remains -> keep (no chime)
+        self.assertEqual(
+            ctrl.evaluate(card_keys={("req-2", "dig-2")}, policy_target=None, challenge_active=False, drawer_open=False),
+            "keep",
+        )
+
+        # Verify source wiring: chime fires only in action == "show", never inside _show_window_now or _handle_focus_event
+        src = (Path(__file__).resolve().parents[1] / "scripts" / "approval_window.py").read_text(encoding="utf-8")
+        run_section = src[src.index("def run_window("):]
+        show_fn = run_section[run_section.index("def _show_window_now("):run_section.index("def dismiss_to_taskbar(")]
+        focus_fn = run_section[run_section.index("def _handle_focus_event("):run_section.index("def poll():")]
+        apply_fn = run_section[run_section.index("def _apply_presentation("):run_section.index("def _details_visible_end(")]
+        self.assertNotIn("play_arrival_chime", show_fn)
+        self.assertNotIn("play_arrival_chime", focus_fn)
+        self.assertIn('if action == "show":\n            _show_window_now()\n            play_arrival_chime()', apply_fn)

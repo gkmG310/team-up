@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import struct
 import sys
 import tempfile
 import threading
@@ -530,6 +531,96 @@ def bring_window_to_front(app) -> bool:
         app.focus_force()
         return True
     except Exception:
+        return False
+
+
+_CHIME_LOCK = threading.Lock()
+_CHIME_WAV_CACHE: bytes | None = None
+
+
+def _build_arrival_chime_wav() -> bytes:
+    """Synthesize a crisp ascending two-note bell chime (A5 -> D6) as in-memory 16-bit PCM WAV."""
+    sample_rate = 22050
+    total_samples = int(sample_rate * 0.42)
+    notes = ((0.0, 0.19, 880.0), (0.13, 0.29, 1174.66))
+    samples: list[int] = []
+    two_pi = 2.0 * math.pi
+    for idx in range(total_samples):
+        t = idx / sample_rate
+        mixed = 0.0
+        for start_s, dur_s, freq in notes:
+            rel = t - start_s
+            if 0.0 <= rel < dur_s:
+                attack = min(1.0, rel / 0.005)
+                decay = math.exp(-rel * 11.0)
+                tail = min(1.0, (dur_s - rel) / 0.015)
+                wave = 0.78 * math.sin(two_pi * freq * rel) + 0.22 * math.sin(two_pi * (freq * 2.0) * rel)
+                mixed += attack * decay * tail * wave
+        clamped = max(-1.0, min(1.0, mixed))
+        samples.append(int(clamped * 16000))
+    pcm = struct.pack(f"<{len(samples)}h", *samples)
+    data_size = len(pcm)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        sample_rate,
+        sample_rate * 2,
+        2,
+        16,
+        b"data",
+        data_size,
+    )
+    return header + pcm
+
+
+def _play_arrival_chime_sync(wav_bytes: bytes) -> None:
+    try:
+        import winsound
+    except ImportError:
+        return
+    try:
+        winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+        return
+    except (RuntimeError, OSError):
+        pass
+    try:
+        winsound.MessageBeep(winsound.MB_ICONASTERISK)
+    except (RuntimeError, OSError):
+        pass
+
+
+def play_arrival_chime() -> bool:
+    """Play a single non-blocking double-tone alert on new approval arrival (Windows only)."""
+    if os.name != "nt":
+        return False
+    if os.environ.get("TEAMUP_DISABLE_SOUND", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if not _CHIME_LOCK.acquire(blocking=False):
+        return False
+    try:
+        global _CHIME_WAV_CACHE
+        if _CHIME_WAV_CACHE is None:
+            _CHIME_WAV_CACHE = _build_arrival_chime_wav()
+        wav = _CHIME_WAV_CACHE
+
+        def _worker() -> None:
+            try:
+                _play_arrival_chime_sync(wav)
+            except Exception:
+                pass
+            finally:
+                _CHIME_LOCK.release()
+
+        threading.Thread(target=_worker, name="teamup-approval-chime", daemon=True).start()
+        return True
+    except Exception:
+        _CHIME_LOCK.release()
         return False
 
 
@@ -1532,6 +1623,7 @@ def run_window(
         )
         if action == "show":
             _show_window_now()
+            play_arrival_chime()
         elif action == "hide":
             _cancel_hide_timer()
             if not any((card_keys, policy_target, switch_req_id, challenge_active)):
