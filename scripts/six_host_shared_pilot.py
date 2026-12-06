@@ -1963,6 +1963,8 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
     has_summary_proof_schema = False
     approved_summary_leads: dict[str, str] = {}
     claimed_attempts: set[tuple[str, str, str]] = set()
+    verified_summary_handbacks: set[tuple[str, str, str]] = set()
+    summary_root = Path(shared["state_root"]) / "codex-summary"
     if ledger.exists():
         try:
             if not verify_protected_path(ledger, service_sid=shared["service_sid"], private=True, exact_trust=True):
@@ -1993,7 +1995,7 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
                     summary_task_ids = {
                         row["task_id"] for row in rows
                         if row["role"] in ("codex", "antigravity")
-                        and Path(str(row["target_workspace"] or "")) == Path(shared["state_root"]) / "codex-summary"
+                        and Path(str(row["target_workspace"] or "")) == summary_root
                     }
                     for tid in summary_task_ids:
                         try:
@@ -2014,6 +2016,43 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
                         ):
                             if r_tid in summary_task_ids:
                                 claimed_attempts.add((str(r_tid), str(r_role), str(r_att)))
+                        coord_hb_events: set[tuple[str, str]] = set()
+                        if "events" in tables:
+                            for e_tid, e_role in db.execute(
+                                "SELECT task_id,role FROM events WHERE type='handback.received' AND actor='coordinator'"
+                            ):
+                                if e_tid in summary_task_ids:
+                                    coord_hb_events.add((str(e_tid), str(e_role)))
+                        committed_hb_steps: set[str] = set()
+                        if "shared_pilot_steps" in tables:
+                            for (s_tid,) in db.execute(
+                                "SELECT task_id FROM shared_pilot_steps WHERE action='codex_handback' AND state='committed'"
+                            ):
+                                if s_tid in summary_task_ids:
+                                    committed_hb_steps.add(str(s_tid))
+                        receipt_cols = {col[1] for col in db.execute("PRAGMA table_info(receipts)")}
+                        if {"artifacts_json", "state", "source"} <= receipt_cols:
+                            for r_tid, r_role, r_att, r_art in db.execute(
+                                "SELECT task_id,role,attempt_no,artifacts_json FROM receipts "
+                                "WHERE kind='handback' AND state='accepted' AND source='real'"
+                            ):
+                                if r_tid not in summary_task_ids:
+                                    continue
+                                if (str(r_tid), str(r_role)) not in coord_hb_events and str(r_tid) not in committed_hb_steps:
+                                    continue
+                                try:
+                                    arts = json.loads(r_art or "[]")
+                                except (ValueError, TypeError):
+                                    continue
+                                art_path = Path(str(arts[0].get("path") or "")) if (isinstance(arts, list) and len(arts) == 1 and isinstance(arts[0], dict)) else None
+                                if (art_path is not None
+                                        and arts[0].get("name") == "coordinator_summary"
+                                        and art_path.is_absolute()
+                                        and ".." not in art_path.parts
+                                        and os.path.normcase(os.path.abspath(art_path.parent))
+                                        == os.path.normcase(os.path.abspath(summary_root))
+                                        and re.fullmatch(r"[a-f0-9]{64}", str(arts[0].get("sha256") or ""))):
+                                    verified_summary_handbacks.add((str(r_tid), str(r_role), str(r_att)))
         except (OSError, ValueError, sqlite3.Error) as exc:
             ledger_error = type(exc).__name__
     parent_ok = attempts.exists() and verify_protected_path(attempts, service_sid=shared["service_sid"], private=False)
@@ -2021,7 +2060,6 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
     acl = WindowsWorktreeAcl(shared["service_sid"], shared["dsh_medium_client_sid"])
     pending = []
     seen = set()
-    summary_root = Path(shared["state_root"]) / "codex-summary"
     summary_ok = None
     summary_ident = None
     for row in rows:
@@ -2031,13 +2069,21 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
             if has_summary_proof_schema:
                 raw_wt = str(row.get("worktree_json") or "").strip()
                 raw_nd = str(row.get("native_delivery_json") or "").strip()
+                att_key = (str(row["task_id"]), str(row["role"]), str(row["attempt_no"]))
+                if row.get("state") == "handed_back":
+                    origin_ok = (
+                        row.get("detail") in ("交回：final", "coordinator_aggregate")
+                        and att_key in verified_summary_handbacks
+                    )
+                else:
+                    origin_ok = row.get("detail") == "coordinator_aggregate"
                 if (approved_summary_leads.get(row["task_id"]) == row["role"]
-                        and row.get("detail") == "coordinator_aggregate"
+                        and origin_ok
                         and not str(row.get("delivery_id") or "")
                         and row.get("write_state") in ("not_delivered", "stopped", "closed")
                         and (not raw_wt or raw_wt == "{}")
                         and (not raw_nd or raw_nd == "{}")
-                        and (str(row["task_id"]), str(row["role"]), str(row["attempt_no"])) not in claimed_attempts):
+                        and att_key not in claimed_attempts):
                     if summary_ok is None:
                         summary_ok = summary_root.exists() and verify_protected_path(
                             summary_root, service_sid=shared["service_sid"], private=True, exact_trust=True

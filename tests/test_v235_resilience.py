@@ -676,19 +676,36 @@ class SingleCardRetryPoolTests(unittest.TestCase):
                     raw_c = canonical(card_obj)
                     db.execute("INSERT INTO shared_task_drafts VALUES(?,?,?,?,?)", (card_obj["requestId"], "committed", tid, raw_c, args_sha))
                     db.execute("INSERT INTO task_preauthorizations VALUES(?,?,0,?)", (card_obj["requestId"], tid, disp))
-                db.execute("CREATE TABLE receipts(task_id TEXT, role TEXT, attempt_no TEXT, kind TEXT)")
+                db.execute(
+                    "CREATE TABLE receipts(task_id TEXT, role TEXT, attempt_no TEXT, kind TEXT, state TEXT, source TEXT, artifacts_json TEXT)"
+                )
+                db.execute("CREATE TABLE events(type TEXT, task_id TEXT, role TEXT, actor TEXT)")
+                db.execute("CREATE TABLE shared_pilot_steps(step_id TEXT, task_id TEXT, action TEXT, state TEXT)")
                 db.execute(
                     "CREATE TABLE attempts(task_id TEXT,role TEXT,attempt_no TEXT,state TEXT,write_state TEXT,"
                     "target_workspace TEXT,target_workspace_real TEXT,target_workspace_dev TEXT,"
                     "target_workspace_ino TEXT,worktree_json TEXT,native_delivery_json TEXT,detail TEXT,delivery_id TEXT)"
                 )
+                # Real legacy ledger shape: handed_back overwrites detail='交回：final', proved via coordinator_summary receipt + event/step
+                ag_art = json.dumps([{"name": "coordinator_summary", "path": str(Path(summary) / "T-pool-1-step.json"), "sha256": "a" * 64}])
+                codex_art = json.dumps([{"name": "coordinator_summary", "path": str(Path(summary) / "T-pool-2-step.json"), "sha256": "b" * 64}])
+                db.execute(
+                    "INSERT INTO receipts VALUES(?,?,?,?,?,?,?)",
+                    ("T-pool-1", "antigravity", "1", "handback", "accepted", "real", ag_art),
+                )
+                db.execute("INSERT INTO events VALUES('handback.received','T-pool-1','antigravity','coordinator')")
+                db.execute(
+                    "INSERT INTO receipts VALUES(?,?,?,?,?,?,?)",
+                    ("T-pool-2", "codex", "1", "handback", "accepted", "real", codex_art),
+                )
+                db.execute("INSERT INTO shared_pilot_steps VALUES('step-2','T-pool-2','codex_handback','committed')")
                 db.execute(
                     "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    ("T-pool-1", "antigravity", "1", "handed_back", "not_delivered", summary, summary, "42", "9", "{}", "", "coordinator_aggregate", ""),
+                    ("T-pool-1", "antigravity", "1", "handed_back", "not_delivered", summary, summary, "42", "9", "{}", "", "交回：final", ""),
                 )
                 db.execute(
                     "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    ("T-pool-2", "codex", "1", "handed_back", "not_delivered", summary, summary, "42", "9", "", "", "coordinator_aggregate", ""),
+                    ("T-pool-2", "codex", "1", "handed_back", "not_delivered", summary, summary, "42", "9", "", "", "交回：final", ""),
                 )
                 db.execute(
                     "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -725,31 +742,58 @@ class SingleCardRetryPoolTests(unittest.TestCase):
                 self.assertTrue(res["writeAccessRevoked"])
                 self.assertEqual([w["role"] for w in res["worktrees"]], ["dsh"])
 
-                # Failure case 1: write_state='writing' MUST fail closed
+                # Unhanded-back summary attempt (state='delivered', detail='coordinator_aggregate') also passes
+                with closing(sqlite3.connect(ledger)) as db:
+                    db.execute("UPDATE attempts SET state='delivered', detail='coordinator_aggregate' WHERE task_id='T-pool-1'")
+                    db.commit()
+                self.assertTrue(shp._seal_shared_worktrees_after_stopped(policy)["writeAccessRevoked"])
+                with closing(sqlite3.connect(ledger)) as db:
+                    db.execute("UPDATE attempts SET state='handed_back', detail='交回：final' WHERE task_id='T-pool-1'")
+                    db.commit()
+
+                # Failure case 1: handed_back without coordinator provenance (no event and no committed step) MUST fail closed
+                with closing(sqlite3.connect(ledger)) as db:
+                    db.execute("DELETE FROM events WHERE task_id='T-pool-1'")
+                    db.commit()
+                self.assertFalse(shp._seal_shared_worktrees_after_stopped(policy)["writeAccessRevoked"])
+                with closing(sqlite3.connect(ledger)) as db:
+                    db.execute("INSERT INTO events VALUES('handback.received','T-pool-1','antigravity','coordinator')")
+                    db.commit()
+
+                # Failure case 2: handed_back without coordinator_summary artifact MUST fail closed
+                with closing(sqlite3.connect(ledger)) as db:
+                    db.execute("UPDATE receipts SET artifacts_json='[]' WHERE task_id='T-pool-1' AND kind='handback'")
+                    db.commit()
+                self.assertFalse(shp._seal_shared_worktrees_after_stopped(policy)["writeAccessRevoked"])
+                with closing(sqlite3.connect(ledger)) as db:
+                    db.execute("UPDATE receipts SET artifacts_json=? WHERE task_id='T-pool-1' AND kind='handback'", (ag_art,))
+                    db.commit()
+
+                # Failure case 3: write_state='writing' MUST fail closed
                 with closing(sqlite3.connect(ledger)) as db:
                     db.execute("UPDATE attempts SET write_state='writing' WHERE task_id='T-pool-1'")
                     db.commit()
                 self.assertFalse(shp._seal_shared_worktrees_after_stopped(policy)["writeAccessRevoked"])
 
-                # Failure case 2: drifted frozen inode MUST fail closed
+                # Failure case 4: drifted frozen inode MUST fail closed
                 with closing(sqlite3.connect(ledger)) as db:
                     db.execute("UPDATE attempts SET write_state='not_delivered', target_workspace_ino='999' WHERE task_id='T-pool-1'")
                     db.commit()
                 self.assertFalse(shp._seal_shared_worktrees_after_stopped(policy)["writeAccessRevoked"])
 
-                # Failure case 3: worker claim receipt present MUST fail closed
+                # Failure case 5: worker claim receipt present MUST fail closed
                 with closing(sqlite3.connect(ledger)) as db:
                     db.execute("UPDATE attempts SET target_workspace_ino='9' WHERE task_id='T-pool-1'")
-                    db.execute("INSERT INTO receipts VALUES('T-pool-1','antigravity','1','claim')")
+                    db.execute("INSERT INTO receipts VALUES('T-pool-1','antigravity','1','claim','accepted','real','[]')")
                     db.commit()
                 self.assertFalse(shp._seal_shared_worktrees_after_stopped(policy)["writeAccessRevoked"])
 
-                # Failure case 4: unapproved leadRole mismatch (antigravity on codex-led task) MUST fail closed
+                # Failure case 6: unapproved leadRole mismatch (antigravity on codex-led task) MUST fail closed
                 with closing(sqlite3.connect(ledger)) as db:
-                    db.execute("DELETE FROM receipts")
+                    db.execute("DELETE FROM receipts WHERE kind='claim'")
                     db.execute(
                         "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        ("T-pool-2", "antigravity", "1", "handed_back", "not_delivered", summary, summary, "42", "9", "{}", "", "coordinator_aggregate", ""),
+                        ("T-pool-2", "antigravity", "1", "handed_back", "not_delivered", summary, summary, "42", "9", "{}", "", "交回：final", ""),
                     )
                     db.commit()
                 self.assertFalse(shp._seal_shared_worktrees_after_stopped(policy)["writeAccessRevoked"])
