@@ -392,7 +392,7 @@ _PUBLIC_DIAGNOSTIC_CODES = frozenset(
        "headless_no_project_changes", "headless_write_scope_mismatch",
        "headless_handback_unverified", "headless_result_overdue", "headless_launch_failed",
        "headless_cli_failed", "headless_coordinator_interrupted", "headless_interrupted_hold",
-       "headless_runner_interrupted",
+       "headless_runner_interrupted", "pool_card_retry_requested",
        "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout"}
     | {f"{role}_headless_{suffix}" for role in SUPPORTED_CLI_ROLES for suffix in ("bridge_unavailable", "dispatch_unverified")}
 )
@@ -723,8 +723,8 @@ def expire(service):
 _UNSET = object()
 
 
-def _export_attempt_verify_material(attempt) -> dict[str, Any] | None:
-    from .verify_hooks import export_frozen_declarative_material
+def _export_attempt_verify_material(attempt, *, card_verify_commands=None) -> dict[str, Any] | None:
+    from .verify_hooks import export_frozen_declarative_material, merge_verify_material
 
     try:
         wt_meta = json.loads(attempt.get("worktree_json") or "{}")
@@ -732,9 +732,12 @@ def _export_attempt_verify_material(attempt) -> dict[str, Any] | None:
         wt_meta = {}
     base = str(wt_meta.get("base") or "") if isinstance(wt_meta, dict) else ""
     staging_repo = str(wt_meta.get("staging_repo") or "") if isinstance(wt_meta, dict) else ""
-    if staging_repo and base and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", base) and set(base) != {"0"}:
-        return export_frozen_declarative_material(Path(staging_repo), base)
-    return None
+    repo_material = (
+        export_frozen_declarative_material(Path(staging_repo), base)
+        if (staging_repo and base and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", base) and set(base) != {"0"})
+        else None
+    )
+    return merge_verify_material(repo_material, card_verify_commands)
 
 
 def _payload(service, attempt, lease, *, verify_material=_UNSET):
@@ -752,7 +755,9 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
     base = str(wt_meta.get("base") or "") if isinstance(wt_meta, dict) else ""
     if verify_material is _UNSET:
         try:
-            verify_material = _export_attempt_verify_material(attempt)
+            verify_material = _export_attempt_verify_material(
+                attempt, card_verify_commands=lease.get("poolVerifyCommands")
+            )
         except VerifyHookError as exc:
             diagnostic = {"reasonCode": exc.code}
             live = service.attempt(task_id, role, 1) or attempt
@@ -926,6 +931,7 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
                 if pool_run and (pool_run[2] != role or pool_run[3] != run_id):
                     continue
                 pool_feedback = None
+                pool_verify_commands = None
                 if pool_run:
                     old = conn.execute(
                         "SELECT reason FROM dispatch_pool_runs WHERE task_id=? AND card_id=? AND reason IS NOT NULL "
@@ -935,13 +941,24 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
                     ).fetchone()
                     if old and public_reason(old[0]):
                         pool_feedback = old[0]
+                    parent_card = approved_card(conn, pool_run[0])
+                    if isinstance(parent_card, dict):
+                        p_cards = (parent_card.get("draft") or {}).get("cards") or []
+                        for c_def in p_cards:
+                            if isinstance(c_def, dict) and c_def.get("cardId") == pool_run[1] and c_def.get("verifyCommands"):
+                                pool_verify_commands = c_def["verifyCommands"]
+                                break
             if pool_run:
                 lease["poolTakeRequest"] = request_id
                 lease["poolCardId"] = pool_run[1]
                 if pool_feedback:
                     lease["poolFeedback"] = pool_feedback
+                if pool_verify_commands:
+                    lease["poolVerifyCommands"] = pool_verify_commands
         try:
-            verify_material = _export_attempt_verify_material(attempt)
+            verify_material = _export_attempt_verify_material(
+                attempt, card_verify_commands=lease.get("poolVerifyCommands")
+            )
         except Exception as exc:
             from .verify_hooks import VerifyHookError
             if isinstance(exc, VerifyHookError):
@@ -1067,6 +1084,7 @@ def _finish(service, runtime, caller, attempt, lease, result):
         VerifyHookError,
         compute_worktree_content_sha256,
         declarative_config_info,
+        merge_verify_material_info,
     )
 
     task_id, role = attempt["task_id"], attempt["role"]
@@ -1100,6 +1118,7 @@ def _finish(service, runtime, caller, attempt, lease, result):
                     raise DomainError("headless_result_overdue", "项目冻结基线核验期间租约已过期", exit_code=EXIT_BLOCKED) from None
                 stage = exc.code
                 raise DomainError(exc.code, "项目冻结基线验证声明无效", exit_code=EXIT_BLOCKED) from None
+        decl_info = merge_verify_material_info(decl_info, lease.get("poolVerifyCommands"))
         if decl_info is not None:
             decl_sha, min_required = decl_info
             if has_deadline:
@@ -1131,6 +1150,9 @@ def _finish(service, runtime, caller, attempt, lease, result):
         modified = _git(repo, "diff", "--no-renames", "--name-only", "-z", meta["base"], "--", ".", worktree=root, metadata=directory)
         new = _headless_untracked_files(repo, root, directory)
         changed = sorted({item.decode("utf-8") for item in (*modified.split(b"\0"), *new) if item})
+        if role == "dsh" and result.get("sandboxFailureObserved") is True:
+            stage = "headless_sandbox_failed"
+            raise DomainError(stage, "DSH 本地沙箱 ACL 授权失败，未通过受控命令验证，拒绝标绿", exit_code=EXIT_BLOCKED)
         if not changed:
             if result.get("sandboxFailureObserved") is True:
                 stage = "headless_sandbox_failed"
@@ -1432,7 +1454,13 @@ def handle(service, req, caller):
                             active = False
                         if active:
                             return _finish(service, runtime, caller, attempt, lease, result)
-                        code, event = "headless_interrupted_hold", "headless.job_held"
+                        leaf_task = service.store.row("tasks", task_id=attempt["task_id"])
+                        if (isinstance(leaf_task, dict)
+                                and leaf_task.get("cancel_state") == "requested"
+                                and leaf_task.get("cancel_reason") == "pool_card_retry_requested"):
+                            code, event = "pool_card_retry_requested", "headless.card_retry_stopped"
+                        else:
+                            code, event = "headless_interrupted_hold", "headless.job_held"
                     held = _record(service, attempt, {**lease, "state": "failed", "result": result,
                                                      "diagnostic": {"reasonCode": code}}, event)
                     service._hold_manual_worktree(held, reason_code=code)

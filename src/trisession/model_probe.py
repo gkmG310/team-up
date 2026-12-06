@@ -866,12 +866,16 @@ def _probe_dsh_headless(home: Path) -> dict[str, Any] | None:
     active = catalog.get(key)
     if not active:
         return None
+    # DeepSeek v4 models support both "high" and "max" reasoning efforts in DSH
+    # whenever the provider omits an explicit capability table. An explicit table takes precedence.
+    active_had_explicit_table = bool(active["supportedEfforts"])
+    for row in catalog.values():
+        if not row["supportedEfforts"] and str(row.get("model") or "").lower().startswith("deepseek-v4"):
+            row["supportedEfforts"].extend(("high", "max"))
     default_effort = settings.get("reasoningEffort")
     if default_effort in REASONING_EFFORTS:
-        # A configured current effort can establish the single observed value if the
-        # provider omits a capability table. An explicit table takes precedence.
         supported = active["supportedEfforts"]
-        if not supported:
+        if not active_had_explicit_table and default_effort not in supported:
             supported.append(default_effort)
         if default_effort in supported:
             active["defaultEffort"] = default_effort

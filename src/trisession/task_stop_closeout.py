@@ -33,6 +33,7 @@ def failed_before_claim(service, attempt, lease):
     return (lease.get("state") == "failed" and lease.get("result") is None
             and (lease.get("diagnostic") or {}).get("reasonCode") in (
                 "headless_claim_unverified", "verify_hook_config_invalid", "verify_hook_timeout",
+                "pool_card_retry_requested",
             )
             and not service._attempt_receipt(attempt["task_id"], attempt["role"], int(attempt["attempt_no"]),
                                              "claim", "accepted"))
@@ -342,3 +343,202 @@ def cancel(service, deployment, request, session):
             payload["pendingWorkers"] = pending
         return payload
     return committed_cancellation(_public_ref("TASK", task_id))
+
+
+def retry_card(service, deployment, request, session):
+    """Stop-loss a single active/queued dynamic-pool card and reroute it to another role."""
+    from . import dispatch_pool, pool_runtime
+    from .dispatch_spec import CARD_ID, POOL_ROLES
+    from .headless_coordinator import HEX, _lease, _record as _record_lease
+    from .lead_router import sanitize_draft_text
+    from .readable_diff import redact_secrets_only
+    from .shared_task_start import _verified_card, approved_card, ensure_tables
+    from .snapshot import _public_ref
+
+    ref = request.get("task_ref")
+    card_id = request.get("card_id")
+    exclude_role = request.get("exclude_role")
+    reason = request.get("reason", "")
+    expected_run_key = request.get("expected_run_key")
+    allowed_keys = {"op", "task_ref", "card_id", "exclude_role", "reason", "expected_run_key"}
+    if (not {"op", "task_ref", "card_id"} <= request.keys() <= allowed_keys
+            or not isinstance(ref, str) or not re.fullmatch(r"TASK-[A-F0-9]{8}", ref)
+            or not isinstance(card_id, str) or not CARD_ID.fullmatch(card_id)
+            or (exclude_role is not None and (not isinstance(exclude_role, str) or exclude_role not in POOL_ROLES))
+            or (expected_run_key is not None and (not isinstance(expected_run_key, str) or not HEX.fullmatch(expected_run_key)))
+            or not isinstance(reason, str) or len(reason) > 240):
+        raise DomainError("bad_card_retry", "单卡止损切池参数无效")
+    reason = redact_secrets_only(sanitize_draft_text(reason, max_chars=240)) or "人工单卡止损切池"
+
+    handed_back_to_settle = None
+    with service.store.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ensure_tables(conn)
+        conn.create_function("task_public_ref", 1, lambda key: _public_ref("TASK", key))
+        matches = conn.execute(
+            "SELECT request_id,state,task_id,card_json,args_sha FROM shared_task_drafts "
+            "WHERE desktop_session=? AND task_id IS NOT NULL AND task_public_ref(task_id)=? LIMIT 2",
+            (session, ref),
+        ).fetchall()
+        if len(matches) != 1:
+            raise DomainError("task_cancel_not_found", "找不到本桌面的任务")
+        _, state, task_id, raw_card, args_sha = matches[0]
+        card = _verified_card(raw_card, args_sha)
+        if card["deploymentId"] != deployment["deployment_id"] or card["ledgerId"] != deployment["ledger_instance_id"]:
+            raise DomainError("task_closed", "任务不属于当前部署")
+        if state != "committed" or approved_card(conn, task_id) != card:
+            raise DomainError("task_closed", "任务未处于可调度状态")
+        draft = card["draft"]
+        if "cards" not in draft:
+            raise DomainError("pool_task_required", "仅动态任务池批次支持单卡切池")
+        task_row = conn.execute("SELECT status,cancel_state FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if (not task_row or task_row[0] in (*TERMINAL_TASK_STATES, "cancel_requested")
+                or (task_row[1] or "none") not in ("", "none")):
+            raise DomainError("task_closed", "任务已结束或正在取消")
+        cards = dispatch_pool._ordered_cards(conn, task_id, draft)
+        target = next((item for item in cards if item["cardId"] == card_id), None)
+        if target is None:
+            raise DomainError("pool_card_not_found", "批次中找不到该卡片")
+        excluded = sorted(dispatch_pool.excluded_roles_map(conn, task_id).get(card_id, set()))
+        # Poll continuation guard: if the originally targeted run already settled/moved on,
+        # never cancel a freshly allocated replacement run!
+        if expected_run_key is not None and (
+            target["state"] in ("queued", "failed_exhausted") or target["runKey"] != expected_run_key
+        ):
+            conn.commit()
+            return {
+                "ok": True,
+                "state": target["state"],
+                "taskRef": ref,
+                "cardId": card_id,
+                "excludedRoles": excluded,
+            }
+        if target["state"] in dispatch_pool.PASS_STATES:
+            raise DomainError("pool_card_already_passed", "该卡片已通过验收，不可重置")
+        if target["state"] in ("failed_exhausted", "rescue_failed"):
+            raise DomainError("pool_card_not_retryable", "该卡片已用尽轮次或处于失败态，请等待兜底或返工")
+        # Check for already-handed-back active attempt BEFORE recording exclusion or cancelling!
+        run_key = target["runKey"]
+        active_role = target["assignedRole"]
+        run_row = None
+        if target["state"] in ("executing", "rescuing"):
+            is_rescue = 1 if target["state"] == "rescuing" else 0
+            manual_used = conn.execute(
+                "SELECT count(*) FROM dispatch_pool_runs WHERE task_id=? AND card_id=? AND rescue=? "
+                "AND reason='pool_card_retry_requested' AND outcome_state='queued'",
+                (task_id, card_id, is_rescue),
+            ).fetchone()[0]
+            if manual_used >= dispatch_pool._MAX_MANUAL_RETRIES:
+                raise DomainError("pool_card_retry_limit_reached", "该卡片已达到单卡止损切池上限")
+            run_row = conn.execute(
+                "SELECT execution_task_id,role,outcome_state FROM dispatch_pool_runs WHERE task_id=? AND run_key=?",
+                (task_id, run_key),
+            ).fetchone()
+            if run_row and run_row[0] and run_row[2] is None:
+                att_row = conn.execute(
+                    "SELECT state FROM attempts WHERE task_id=? AND role=? AND attempt_no='1'",
+                    (run_row[0], run_row[1]),
+                ).fetchone()
+                if att_row and att_row[0] == "handed_back":
+                    handed_back_to_settle = (run_row[0], run_row[1], run_key)
+        if handed_back_to_settle is not None:
+            conn.commit()
+        else:
+            if exclude_role is not None:
+                try:
+                    excluded = dispatch_pool.exclude_role(conn, task_id, draft, card_id, exclude_role)
+                except ValueError as exc:
+                    raise DomainError(str(exc), "排除角色无效或排除后无剩余可执行端") from None
+            if target["state"] == "queued":
+                conn.commit()
+                return {"ok": True, "state": "queued", "taskRef": ref, "cardId": card_id, "excludedRoles": excluded}
+            conn.commit()
+
+    if handed_back_to_settle is not None:
+        exec_id, h_role, h_run = handed_back_to_settle
+        try:
+            pool_runtime._settle_run(service, deployment, task_id, draft, exec_id, h_role, h_run)
+        except (DomainError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            pass
+        raise DomainError("pool_card_already_passed", "该卡片已完成交付验收，不可重置")
+
+    if not run_row or not run_row[0] or run_row[2] is not None:
+        return {
+            "ok": False, "code": "card_retry_pending_drain", "state": "draining",
+            "taskRef": ref, "cardId": card_id, "activeRole": str(active_role or ""),
+            "targetRunKey": str(run_key or ""), "excludedRoles": excluded,
+        }
+    execution_task_id, active_role = run_row[0], run_row[1]
+    attempt = service.store.row("attempts", task_id=execution_task_id, role=active_role, attempt_no="1")
+    # Never cancel or corrupt an attempt whose worktree has not yet finished initializing.
+    if attempt is None or attempt["state"] == "worktree_reserved":
+        return {
+            "ok": False, "code": "card_retry_pending_drain", "state": "draining",
+            "taskRef": ref, "cardId": card_id, "activeRole": str(active_role or ""),
+            "targetRunKey": str(run_key or ""), "excludedRoles": excluded,
+        }
+    if attempt["state"] == "handed_back":
+        try:
+            pool_runtime._settle_run(service, deployment, task_id, draft, execution_task_id, active_role, run_key)
+        except (DomainError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            pass
+        raise DomainError("pool_card_already_passed", "该卡片已完成交付验收，不可重置")
+
+    leaf_task = service.store.row("tasks", task_id=execution_task_id)
+    if (isinstance(leaf_task, dict)
+            and leaf_task.get("status") not in (*TERMINAL_TASK_STATES, "cancel_requested")
+            and leaf_task.get("cancel_state") != "requested"):
+        service._record(
+            "task.card_retry_requested",
+            rows={"tasks": service._task_put(
+                execution_task_id,
+                status="cancel_requested",
+                cancel_state="requested",
+                cancel_reason="pool_card_retry_requested",
+            )},
+            task_id=execution_task_id,
+            role=active_role,
+            actor="desktop",
+            consume_proof=False,
+        )
+    if (attempt["state"] == "manual_awaiting_claim"
+            and attempt.get("target_workspace_real")
+            and attempt.get("target_workspace_dev")
+            and attempt.get("target_workspace_ino")):
+        lease = _lease(attempt)
+        if not lease and not service._attempt_receipt(execution_task_id, active_role, 1, "claim", "accepted"):
+            held = _record_lease(
+                service,
+                attempt,
+                {"run": run_key, "state": "failed", "result": None,
+                 "diagnostic": {"reasonCode": "pool_card_retry_requested"}},
+                "headless.card_retry_stopped",
+            )
+            service._hold_manual_worktree(held, reason_code="pool_card_retry_requested")
+    try:
+        pool_runtime._settle_run(service, deployment, task_id, draft, execution_task_id, active_role, run_key)
+    except (DomainError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        pass
+    with service.store.connect() as conn:
+        now_cards = dispatch_pool._ordered_cards(conn, task_id, draft)
+        cur = next((item for item in now_cards if item["cardId"] == card_id), None)
+        excluded = sorted(dispatch_pool.excluded_roles_map(conn, task_id).get(card_id, set()))
+    if cur and (cur["state"] in ("queued", "failed_exhausted") or cur["runKey"] != run_key):
+        return {
+            "ok": True,
+            "state": cur["state"],
+            "taskRef": ref,
+            "cardId": card_id,
+            "previousRole": active_role,
+            "excludedRoles": excluded,
+        }
+    return {
+        "ok": False,
+        "code": "card_retry_pending_drain",
+        "state": "draining",
+        "taskRef": ref,
+        "cardId": card_id,
+        "activeRole": str(active_role or ""),
+        "targetRunKey": str(run_key or ""),
+        "excludedRoles": excluded,
+    }

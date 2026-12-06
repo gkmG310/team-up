@@ -1227,6 +1227,13 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
                     ("独占写域", "\n".join(item["paths"])),
                     ("交付要求", item["summary"]),
                 ])
+                vcmds = item.get("verifyCommands")
+                if isinstance(vcmds, list) and vcmds:
+                    import shlex
+                    details.append((
+                        "强验证命令",
+                        "\n".join(shlex.join(str(part) for part in cmd) if isinstance(cmd, list) else str(cmd) for cmd in vcmds),
+                    ))
         return {
             "kind": "task",
             "badge": "开启任务",

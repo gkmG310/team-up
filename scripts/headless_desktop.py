@@ -698,7 +698,16 @@ _TOOL_DENIED = re.compile(
 _SANDBOX_FAILED = re.compile(
     r"(?:\b(?:setup refresh had errors|windows sandbox failed|sandbox_failed|helper_unknown_error|"
     r"blocked by sandbox|sandbox_violation|mxc(?:[ _-]policy)?[ _-](?:denied|blocked|failed)|"
+    r"windows-acl\s+workspace\s+grant\s+failed|sandbox-local:\s*windows-acl|"
     r"status_dll_init_failed|0xc0000142|3221225794)\b|(?<![0-9])-1073741502\b|应用程序无法正常启动)",
+    re.I,
+)
+_DSH_SANDBOX_ACL_RE = re.compile(
+    r"(?:windows-acl\s+workspace\s+grant\s+failed|sandbox-local:\s*windows-acl)",
+    re.I,
+)
+_WAITING_BG_RE = re.compile(
+    r"(?:\bwaiting\s+for\s+(?:\d+\s+)?background\s+task|\broot\s+agent\s+idle\b)",
     re.I,
 )
 _DLL_INIT_FAILED_CODES = frozenset((0xC0000142, -1073741502))
@@ -741,8 +750,26 @@ def _codex_sandbox_event_failed(event):
     return False
 
 
-def _codex_sandbox_watcher(abort_event, *, threshold=_CODEX_LIVE_SANDBOX_ABORT_HITS):
-    """Abort a Codex headless run early if MXC/DLL-init sandbox crashes repeat live."""
+def _dsh_sandbox_event_failed(event) -> bool:
+    if not isinstance(event, dict):
+        return False
+    etype = str(event.get("type") or event.get("event") or "").lower()
+    is_err = (
+        bool(event.get("is_error"))
+        or bool(event.get("error"))
+        or etype in ("error", "tool_error", "tool.error", "tool_result", "result")
+        or str(event.get("status") or "").lower() in ("error", "failed", "failure", "denied")
+    )
+    if not is_err:
+        return False
+    for key in ("error", "errors", "message", "reason", "detail", "details", "output", "stderr", "content", "result"):
+        if any(_DSH_SANDBOX_ACL_RE.search(text) for text in _iter_nested_strings(event.get(key))):
+            return True
+    return False
+
+
+def _live_sandbox_watcher(role, abort_event, *, threshold=_CODEX_LIVE_SANDBOX_ABORT_HITS):
+    """Abort a Codex or DSH headless run early if hard sandbox crashes repeat live."""
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     hits = 0
 
@@ -764,7 +791,16 @@ def _codex_sandbox_watcher(abort_event, *, threshold=_CODEX_LIVE_SANDBOX_ABORT_H
             if not text:
                 continue
             matched = False
-            if stream == "stderr":
+            if role == "dsh":
+                if stream == "stderr":
+                    matched = _DSH_SANDBOX_ACL_RE.search(text) is not None
+                elif text.startswith("{"):
+                    try:
+                        event = json.loads(text)
+                    except (ValueError, RecursionError):
+                        event = None
+                    matched = _dsh_sandbox_event_failed(event)
+            elif stream == "stderr":
                 matched = _SANDBOX_FAILED.search(text) is not None
             elif text.startswith("{"):
                 try:
@@ -779,6 +815,11 @@ def _codex_sandbox_watcher(abort_event, *, threshold=_CODEX_LIVE_SANDBOX_ABORT_H
                     return
 
     return observe
+
+
+def _codex_sandbox_watcher(abort_event, *, threshold=_CODEX_LIVE_SANDBOX_ABORT_HITS):
+    """Backwards-compatible Codex live sandbox abort watcher."""
+    return _live_sandbox_watcher("codex", abort_event, threshold=threshold)
 
 
 def _worker_diagnostic(result):
@@ -811,6 +852,10 @@ def _worker_diagnostic(result):
                 yield from messages(event.get(key))
             if event.get("type") in ("error", "turn.failed", "run.failed", "tool.error", "tool_error"):
                 yield from messages(event)
+            elif event.get("type") == "tool_result" and (event.get("is_error") or event.get("error")):
+                yield from messages(event)
+                for key in ("content", "output", "stderr", "result"):
+                    yield from messages(event.get(key))
             elif event.get("type") == "item.completed":
                 item = event.get("item")
                 if (isinstance(item, dict)
@@ -1189,8 +1234,9 @@ def _cli_health_file_path(deployment_id: str) -> Path:
 class _LiveProgressTracker:
     """Thread-safe bounded progress observer for a single headless worker execution."""
 
-    def __init__(self, *, started_at_ms: int | None = None):
+    def __init__(self, *, started_at_ms: int | None = None, role: str = ""):
         self._lock = threading.Lock()
+        self._role = str(role or "")
         self._started_at_ms = started_at_ms if started_at_ms is not None else int(time.time() * 1000)
         self._last_activity_at = self._started_at_ms
         self._prior_cpu_seconds = 0.0
@@ -1200,6 +1246,7 @@ class _LiveProgressTracker:
         self._output_bytes = 0
         self._last_tool = ""
         self._tail: list[str] = []
+        self._waiting_bg = False
         self._buffers = {"stdout": bytearray(), "stderr": bytearray()}
 
     def begin_turn(self) -> None:
@@ -1208,6 +1255,13 @@ class _LiveProgressTracker:
             self._turn_cpu_seconds = 0.0
             self._prior_fs_changes += self._turn_fs_changes
             self._turn_fs_changes = 0
+            self._waiting_bg = False
+            self._buffers["stdout"].clear()
+            self._buffers["stderr"].clear()
+
+    def is_waiting_background(self) -> bool:
+        with self._lock:
+            return self._waiting_bg
 
     def _extract_tool_and_line(self, stream: str, text: str) -> tuple[str, str]:
         if stream == "stdout" and text.startswith("{"):
@@ -1259,9 +1313,28 @@ class _LiveProgressTracker:
                 if not text:
                     continue
                 tool, line = self._extract_tool_and_line(stream, text)
+                clean = redact_secrets_only(_sanitize_cli_text(line))[:160]
+                if self._role in ("", "antigravity"):
+                    is_status_only_json = False
+                    if not tool and stream == "stdout" and text.startswith("{"):
+                        try:
+                            ev = json.loads(text)
+                        except (ValueError, RecursionError):
+                            ev = None
+                        if isinstance(ev, dict):
+                            ev_kind = str(ev.get("event") or ev.get("type") or "").lower()
+                            if ev_kind in ("heartbeat", "ping", "keepalive", "status"):
+                                is_status_only_json = True
+                            elif ev_kind == "step_update" and isinstance(ev.get("step_update"), dict):
+                                step_u = ev["step_update"]
+                                if not step_u.get("text_delta") and not step_u.get("tool_name"):
+                                    is_status_only_json = True
+                    if not tool and clean and _WAITING_BG_RE.search(clean):
+                        self._waiting_bg = True
+                    elif tool or (clean and not is_status_only_json):
+                        self._waiting_bg = False
                 if tool:
                     self._last_tool = redact_secrets_only(_sanitize_cli_text(tool))[:120]
-                clean = redact_secrets_only(_sanitize_cli_text(line))[:160]
                 if clean:
                     self._tail.append(clean)
                     if len(self._tail) > 10:
@@ -1279,6 +1352,7 @@ class _LiveProgressTracker:
                 fs_now = int(stats["fsChanges"])
                 if fs_now > self._turn_fs_changes:
                     self._last_activity_at = int(time.time() * 1000)
+                    self._waiting_bg = False
                 self._turn_fs_changes = max(self._turn_fs_changes, fs_now)
 
     def snapshot(self) -> dict:
@@ -1606,9 +1680,9 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                              kimi_effort=effective_run.get("requestedEffort"))
             nonlocal cli_elapsed
             launched_at = time.monotonic()
-            sandbox_abort = threading.Event() if role == "codex" else None
+            sandbox_abort = threading.Event() if role in ("codex", "dsh") else None
             kwargs = {"env": env, "stall_timeout": STALL_TIMEOUT_SECONDS}
-            codex_obs = _codex_sandbox_watcher(sandbox_abort) if sandbox_abort is not None else None
+            codex_obs = _live_sandbox_watcher(role, sandbox_abort) if sandbox_abort is not None else None
             if codex_obs is not None and progress_tracker is not None:
                 def _combined_output(stream, chunk):
                     progress_tracker.observe_output(stream, chunk)
@@ -1621,6 +1695,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             if progress_tracker is not None:
                 progress_tracker.begin_turn()
                 kwargs["on_progress"] = progress_tracker.observe_progress
+                kwargs["is_waiting_background"] = progress_tracker.is_waiting_background
             is_cancelled = (lambda: stop.is_set() or sandbox_abort.is_set()) if sandbox_abort is not None else stop.is_set
             try:
                 res = run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), remaining),
@@ -2178,7 +2253,7 @@ def main():
                             run.get("poolTakeRequest") == requests[role] and
                             HEX.fullmatch(str(run.get("id") or ""))):
                         stop = threading.Event()
-                        tracker = _LiveProgressTracker()
+                        tracker = _LiveProgressTracker(role=role)
                         result = workers.submit(
                             run_job, role, config["cli"][role], public.parent, run, stop,
                             allow_opt_in=True, session_cache=session_cache,

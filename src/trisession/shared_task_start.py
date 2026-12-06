@@ -672,7 +672,11 @@ def _retry_pool_draft(conn, task_id, status, approved):
             continue
         reason, _ = dispatch_pool._reason(red[card["cardId"]])
         suffix = "\n上轮失败：" + (reason or "执行待核")
-        if any(value != redact_secrets_only(value) for value in [card["cardId"], *card["paths"]]):
+        vcmd_tokens = [
+            tok for cmd in (card.get("verifyCommands") or ())
+            for tok in (cmd if isinstance(cmd, list) else [cmd])
+        ]
+        if any(value != redact_secrets_only(value) for value in [card["cardId"], *card["paths"], *vcmd_tokens]):
             raise _denied("retry_spec_unavailable")
         cards.append({**card, "title": redact_secrets_only(card["title"])[:160].rstrip(),
                       "summary": redact_secrets_only(card["summary"])[:1200 - len(suffix)] + suffix})
@@ -1071,10 +1075,12 @@ def _require_approved_plan(conn, service, deployment, task_id):
         parent_roles, policy = _require_approved_plan(conn, service, deployment, run[0])
         child_card(conn, task_id, run)
         leaf = conn.execute(
-            "SELECT t.status,t.scope,t.plan_json,p.plan_digest,p.confirmed FROM tasks t "
+            "SELECT t.status,t.scope,t.plan_json,p.plan_digest,p.confirmed,t.cancel_state FROM tasks t "
             "JOIN plan_confirmations p ON p.task_id=t.task_id WHERE t.task_id=?", (task_id,),
         ).fetchone()
-        if (run[2] not in parent_roles or not leaf or leaf[0] in (*TERMINAL_TASK_STATES, "paused")
+        if (run[2] not in parent_roles or not leaf
+                or leaf[0] in (*TERMINAL_TASK_STATES, "paused", "cancel_requested")
+                or (leaf[5] or "none") not in ("", "none")
                 or leaf[4] != 1 or service._task_plan_digest({"scope": leaf[1], "plan_json": leaf[2]}) != leaf[3]):
             raise _denied("task_preauthorization_required")
         return (run[2],), policy

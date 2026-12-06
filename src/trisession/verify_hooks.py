@@ -1516,6 +1516,154 @@ def run_lease_verify_hooks(
     )
 
 
+_CARD_VERIFY_MAX_COMMANDS = 4
+_CARD_VERIFY_MAX_ARGS = 24
+_CARD_VERIFY_MAX_ARG_LEN = 240
+_CARD_VERIFY_TIMEOUT_SEC = 180
+_SHELL_META_RE = re.compile(r"[;&|`$<>()%^]|\r|\n|\x00")
+_PYTHON_FORBIDDEN_FLAGS = frozenset({"-c", "--command"})
+_NODE_FORBIDDEN_FLAGS = frozenset({"-e", "--eval", "-p", "--print", "-r", "--require", "--import"})
+_GIT_FORBIDDEN_FLAGS = frozenset({"-c", "--config-env", "--exec-path", "--git-dir", "--work-tree"})
+
+
+def _has_control_or_bidi(text: str) -> bool:
+    import unicodedata
+
+    for ch in text:
+        if ord(ch) < 32 or ord(ch) == 127:
+            return True
+        if unicodedata.category(ch) in ("Cc", "Cf"):
+            return True
+    return False
+
+
+def _validate_card_argv_safety(argv: list[str]) -> None:
+    exe = argv[0].casefold()
+    args = argv[1:]
+    if exe in ("python", "python.exe", "python3", "python3.exe"):
+        for arg in args:
+            low = arg.casefold()
+            if (low in _PYTHON_FORBIDDEN_FLAGS
+                    or (low.startswith("-") and not low.startswith("--") and "c" in low[1:])
+                    or low.startswith("--command=")):
+                raise ValueError("invalid_cli_card_verify_commands")
+    elif exe in ("node", "node.exe"):
+        for arg in args:
+            low = arg.casefold()
+            if (low in _NODE_FORBIDDEN_FLAGS
+                    or any(low.startswith(flag + "=") for flag in ("--eval", "--print", "--require", "--import"))):
+                raise ValueError("invalid_cli_card_verify_commands")
+    elif exe in ("git", "git.exe"):
+        for arg in args:
+            low = arg.casefold()
+            if (low in _GIT_FORBIDDEN_FLAGS
+                    or any(low.startswith(flag + "=") for flag in _GIT_FORBIDDEN_FLAGS)):
+                raise ValueError("invalid_cli_card_verify_commands")
+
+
+def normalize_card_verify_commands(raw_commands: Any) -> list[list[str]]:
+    """Validate and normalize per-card verifyCommands into allowlisted argv lists (no shell interpreters)."""
+    import shlex
+
+    if not isinstance(raw_commands, list) or not 1 <= len(raw_commands) <= _CARD_VERIFY_MAX_COMMANDS:
+        raise ValueError("invalid_cli_card_verify_commands")
+    normalized: list[list[str]] = []
+    for entry in raw_commands:
+        if isinstance(entry, str):
+            text = entry.strip()
+            if not text or len(text) > 512 or "\\" in text or _SHELL_META_RE.search(text) or _has_control_or_bidi(text):
+                raise ValueError("invalid_cli_card_verify_commands")
+            try:
+                argv = shlex.split(text, posix=True)
+            except ValueError:
+                raise ValueError("invalid_cli_card_verify_commands") from None
+        elif isinstance(entry, list):
+            argv = entry
+        else:
+            raise ValueError("invalid_cli_card_verify_commands")
+        if (not isinstance(argv, list) or not 1 <= len(argv) <= _CARD_VERIFY_MAX_ARGS
+                or any(not isinstance(a, str) or not a.strip() or len(a) > _CARD_VERIFY_MAX_ARG_LEN
+                       or _SHELL_META_RE.search(a) or _has_control_or_bidi(a) for a in argv)
+                or "/" in argv[0] or "\\" in argv[0] or ":" in argv[0]):
+            raise ValueError("invalid_cli_card_verify_commands")
+        try:
+            cleaned = _validate_command(argv, None)
+        except VerifyHookError:
+            raise ValueError("invalid_cli_card_verify_commands") from None
+        _validate_card_argv_safety(cleaned)
+        normalized.append(cleaned)
+    return normalized
+
+
+def merge_verify_material(
+    repo_material: dict[str, Any] | None,
+    card_verify_commands: list[list[str]] | None,
+) -> dict[str, Any] | None:
+    """Merge frozen repo declarative verifyMaterial with High-IL approved per-card verifyCommands."""
+    if not card_verify_commands:
+        return repo_material
+    checks: list[dict[str, Any]] = []
+    existing_names: set[str] = set()
+    if isinstance(repo_material, dict) and isinstance(repo_material.get("checks"), list):
+        for c in repo_material["checks"]:
+            if isinstance(c, dict):
+                checks.append(dict(c))
+                if isinstance(c.get("name"), str):
+                    existing_names.add(c["name"])
+    seq = 1
+    for argv in card_verify_commands:
+        while f"card-verify-{seq}" in existing_names:
+            seq += 1
+        name = f"card-verify-{seq}"
+        existing_names.add(name)
+        seq += 1
+        checks.append({
+            "name": name,
+            "command": list(argv),
+            "timeoutSec": _CARD_VERIFY_TIMEOUT_SEC,
+            "required": True,
+        })
+    if len(checks) > _MAX_DECL_CHECKS:
+        raise VerifyHookError("verify_hook_config_invalid")
+    min_req = sum(1 for item in checks if item.get("required", True))
+    canonical_payload = json.dumps(
+        {
+            "repoConfigSha256": (repo_material or {}).get("configSha256", "") if isinstance(repo_material, dict) else "",
+            "cardVerifyCommands": [list(cmd) for cmd in card_verify_commands],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    merged_sha = hashlib.sha256(canonical_payload).hexdigest()
+    return {
+        "configSha256": merged_sha,
+        "minRequired": min_req,
+        "checks": checks,
+    }
+
+
+def merge_verify_material_info(
+    repo_decl_info: tuple[str, int] | None,
+    card_verify_commands: list[list[str]] | None,
+) -> tuple[str, int] | None:
+    """Compute the exact (configSha256, minRequired) pair matching merge_verify_material."""
+    if not card_verify_commands:
+        return repo_decl_info
+    repo_sha = repo_decl_info[0] if repo_decl_info is not None else ""
+    repo_req = repo_decl_info[1] if repo_decl_info is not None else 0
+    canonical_payload = json.dumps(
+        {
+            "repoConfigSha256": repo_sha,
+            "cardVerifyCommands": [list(cmd) for cmd in card_verify_commands],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical_payload).hexdigest(), repo_req + len(card_verify_commands)
+
+
 def run_frozen_verify_hooks(
     worktree_root: str | Path,
     base_commit: str,

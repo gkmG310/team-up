@@ -144,6 +144,14 @@ def parser():
         elif action == "cancel":
             task.add_argument("--reason", default="", help="可选终止原因，最多 240 字")
             task.add_argument("--timeout", type=int, default=15, help="同步等待执行端停写收口的秒数（0-30，默认 15）")
+    retry_card_p = tasks.add_parser("retry-card", help="单卡止损切池：中止指定卡当前执行端并重新入队")
+    retry_card_p.add_argument("--task", required=True)
+    retry_card_p.add_argument("--card", required=True, help="要止损切池的卡片 ID")
+    retry_card_p.add_argument("--exclude-role", dest="exclude_role",
+                              choices=("codex", "antigravity", "kimicode", "dsh", "opencode", "zcode"),
+                              help="可选将该端加入此卡排除列表")
+    retry_card_p.add_argument("--reason", default="", help="可选止损原因，最多 240 字")
+    retry_card_p.add_argument("--timeout", type=int, default=15, help="同步等待旧执行端停写收口的秒数（0-30，默认 15）")
     retry = tasks.add_parser("retry-failed", help="从已结束批次读取失败卡草案")
     retry.add_argument("--task", required=True)
     retry.add_argument("--out", help="将 spec 写入尚不存在的 JSON 文件")
@@ -412,9 +420,15 @@ class Workbench:
                 }
                 roles = {"codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode"}
                 choices = roles | {"auto", "strict", "default", "turbo"}
+                allowed_fields = {
+                    "modelOverrides", "effortOverrides", "executionModes",
+                    "cards", "cardId", "title", "summary", "paths",
+                    "eligibleRoles", "maxAttempts", "verifyCommands",
+                }
                 details = {}
-                for field, accepted in (("role", roles), ("field", {"modelOverrides", "effortOverrides"}),
-                                        ("requested", choices), ("current", choices)):
+                for field, accepted in (("role", roles), ("field", allowed_fields),
+                                        ("requested", choices), ("current", choices),
+                                        ("activeRole", roles)):
                     value = parsed.get(field)
                     if field in parsed and (value is None or isinstance(value, str) and value in accepted):
                         details[field] = value
@@ -422,6 +436,32 @@ class Workbench:
                 if isinstance(missing, list) and len(missing) <= len(roles) and all(
                         isinstance(role, str) and role in roles for role in missing):
                     details["missingRoles"] = missing
+                excluded_roles = parsed.get("excludedRoles")
+                if isinstance(excluded_roles, list) and len(excluded_roles) <= len(roles) and all(
+                        isinstance(role, str) and role in roles for role in excluded_roles):
+                    details["excludedRoles"] = excluded_roles
+                card_id = parsed.get("cardId")
+                if isinstance(card_id, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,47}", card_id):
+                    details["cardId"] = card_id
+                for int_key, hi in (("cardIndex", 16), ("length", 1_000_000), ("maxLength", 1_000_000)):
+                    ival = parsed.get(int_key)
+                    if type(ival) is int and 0 <= ival <= hi:
+                        details[int_key] = ival
+                raw_value = parsed.get("value")
+                if isinstance(raw_value, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", raw_value):
+                    details["value"] = raw_value
+                raw_reason = parsed.get("reason")
+                if isinstance(raw_reason, str) and re.fullmatch(r"[a-z0-9_]{1,64}", raw_reason):
+                    details["reason"] = raw_reason
+                for list_key, pat, limit in (
+                    ("allowed", r"[A-Za-z0-9._:/-]{1,128}", 32),
+                    ("allowedExecutables", r"[A-Za-z0-9._-]{1,64}", 32),
+                    ("unexpectedFields", r"[A-Za-z0-9_.-]{1,64}", 16),
+                ):
+                    items = parsed.get(list_key)
+                    if (isinstance(items, list) and len(items) <= limit
+                            and all(isinstance(item, str) and re.fullmatch(pat, item) for item in items)):
+                        details[list_key] = items
                 if path == "/api/cli/profile/import-legacy" and code == "profile_import_applied_persist_pending":
                     if parsed.get("applied") is True and parsed.get("profilePersisted") is False:
                         details.update(applied=True, profilePersisted=False)
@@ -432,6 +472,12 @@ class Workbench:
                 if (code == "diff_card_selector_required" and isinstance(cards, list) and 1 < len(cards) <= 16
                         and all(isinstance(card, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,47}", card) for card in cards)):
                     details["cards"] = cards
+                if code == "card_retry_pending_drain":
+                    if parsed.get("state") == "draining":
+                        details["state"] = "draining"
+                    tref = parsed.get("taskRef")
+                    if isinstance(tref, str) and re.fullmatch(r"TASK-[0-9A-F]{8}", tref):
+                        details["taskRef"] = tref
                 pending = parsed.get("pendingWorkers")
                 if code == "cancel_stop_unconfirmed" and isinstance(pending, list) and len(pending) <= 32:
                     safe_pending = []
@@ -792,6 +838,19 @@ def run(args, wb):
             if not re.fullmatch(r"TASK-[A-F0-9]{8}", args.task):
                 raise CliError("bad_final_reapply")
             return wb.call("/api/tasks/" + quote(args.task, safe="") + "/manage", data={"action": "accept"})
+        if args.action == "retry-card":
+            if (not re.fullmatch(r"TASK-[A-F0-9]{8}", args.task)
+                    or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,47}", args.card)
+                    or len(args.reason) > 240):
+                raise CliError("bad_card_retry")
+            timeout_sec = getattr(args, "timeout", 15)
+            if type(timeout_sec) is not int or not 0 <= timeout_sec <= 30:
+                raise CliError("bad_card_retry", "timeout 须为 0 至 30 秒")
+            payload = {"action": "retry_card", "card_id": args.card, "reason": args.reason, "wait_timeout": timeout_sec}
+            if getattr(args, "exclude_role", None):
+                payload["exclude_role"] = args.exclude_role
+            return wb.call("/api/tasks/" + quote(args.task, safe="") + "/manage",
+                           data=payload, timeout=max(35, timeout_sec + 15))
         if args.action == "cancel":
             if not re.fullmatch(r"start-[A-Fa-f0-9]{32}|TASK-[A-F0-9]{8}", args.task) or len(args.reason) > 240:
                 raise CliError("bad_task_cancel")

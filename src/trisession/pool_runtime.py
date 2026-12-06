@@ -255,7 +255,10 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
                 result["verified_no_changes"] = _checkout_unchanged(service, attempt, root)
             except (DomainError, OSError, ValueError):
                 result["verified_no_changes"] = False
-        if underlying and result.get("verified_no_changes") is True:
+        if underlying and (
+            result.get("verified_no_changes") is True
+            or (role == "dsh" and underlying == "headless_sandbox_failed")
+        ):
             reason = result["reason"] = underlying
         lease = {**lease, "state": "failed", "diagnostic": {"reasonCode": reason}}
 

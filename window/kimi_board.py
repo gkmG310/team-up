@@ -66,7 +66,14 @@ from trisession.admin_auth import (
 )
 from trisession.attempt_worktree import GitOutputLimitError
 from trisession.core import Service
-from trisession.dispatch_spec import MAX_DISPATCH_TEXT, normalize_dispatch_pool, normalize_exclusive_path
+from trisession.dispatch_spec import (
+    CARD_ID,
+    DispatchSpecError,
+    MAX_DISPATCH_TEXT,
+    POOL_ROLES,
+    normalize_dispatch_pool,
+    normalize_exclusive_path,
+)
 from trisession.headless_coordinator import public_reason
 from trisession.kimi_contract import to_kimi_2_2
 from trisession.shared_task_start import APPROVAL_POLICIES, DRAFT_ID, EXECUTION_MODE_ROLES
@@ -185,6 +192,9 @@ DRAFT_ERRORS = {
     "bad_model_override": 400,
     "bad_effort_override": 400,
     "bad_execution_mode": 400,
+    "invalid_cli_card_text": 400,
+    "invalid_cli_execution_options": 400,
+    "invalid_cli_card_verify_commands": 400,
     "cli_execution_unavailable": 409,
     "desktop_execution_unavailable": 409,
     "task_draft_changed": 409,
@@ -286,10 +296,17 @@ def _launch_host_credential_dialog(role: str, shared_config_dir: Path | None) ->
 # contain credentials, usernames or full URLs. Continue draining both pipes even
 # after a long line, so a noisy child cannot block on a full pipe.
 def _dispatch_details(result):
+    from trisession.readable_diff import redact_secrets_only
+
     roles = set(EXTENDED_SHARED_ROLE_NAMES)
     choices = roles | set(APPROVAL_POLICIES)
+    allowed_fields = {
+        "modelOverrides", "effortOverrides", "executionModes",
+        "cards", "cardId", "title", "summary", "paths",
+        "eligibleRoles", "maxAttempts", "verifyCommands",
+    }
     details = {}
-    for key, allowed in (("role", roles), ("field", {"modelOverrides", "effortOverrides"}),
+    for key, allowed in (("role", roles), ("field", allowed_fields),
                          ("requested", choices), ("current", choices)):
         value = result.get(key)
         if key in result and (value is None or isinstance(value, str) and value in allowed):
@@ -302,6 +319,37 @@ def _dispatch_details(result):
     if isinstance(cards, list) and 1 <= len(cards) <= 16 and all(
             isinstance(card, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,47}", card) for card in cards):
         details["cards"] = cards
+    card_id = result.get("cardId")
+    if isinstance(card_id, str) and CARD_ID.fullmatch(card_id):
+        details["cardId"] = card_id
+    for int_key, hi in (("cardIndex", 16), ("length", 1_000_000), ("maxLength", 1_000_000)):
+        ival = result.get(int_key)
+        if type(ival) is int and 0 <= ival <= hi:
+            details[int_key] = ival
+    raw_value = result.get("value")
+    if (isinstance(raw_value, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", raw_value)
+            and redact_secrets_only(raw_value) == raw_value):
+        details["value"] = raw_value
+    raw_reason = result.get("reason")
+    if isinstance(raw_reason, str) and re.fullmatch(r"[a-z0-9_]{1,64}", raw_reason):
+        details["reason"] = raw_reason
+    for list_key, pat, limit in (
+        ("allowed", r"[A-Za-z0-9._:/-]{1,128}", 32),
+        ("allowedExecutables", r"[A-Za-z0-9._-]{1,64}", 32),
+    ):
+        items = result.get(list_key)
+        if (isinstance(items, list) and len(items) <= limit
+                and all(isinstance(item, str) and re.fullmatch(pat, item) for item in items)):
+            details[list_key] = items
+    raw_unexpected = result.get("unexpectedFields")
+    if isinstance(raw_unexpected, list):
+        safe_unexpected = [
+            item for item in raw_unexpected
+            if isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", item)
+            and redact_secrets_only(item) == item
+        ][:16]
+        if safe_unexpected:
+            details["unexpectedFields"] = safe_unexpected
     return details
 
 
@@ -3129,18 +3177,79 @@ def make_handler(
             if not pool:
                 with db_lock, closing(self._open_db()) as conn:
                     modes = self._execution_modes_for_draft(conn, bp)
-            overrides = spec.get("modelOverrides", {}) if spec is not None else {}
-            efforts = spec.get("effortOverrides", {}) if spec is not None else {}
+            raw_overrides = spec.get("modelOverrides", {}) if spec is not None else {}
+            raw_efforts = spec.get("effortOverrides", {}) if spec is not None else {}
             requested_modes = spec.get("executionModes", {}) if spec is not None else {}
-            if (not all(isinstance(item, dict) for item in (overrides, efforts, requested_modes))
-                    or requested_modes.keys() - modes.keys() or efforts.keys() - overrides.keys()
-                    or any(value not in (("cli",) if pool else ("cli", "desktop"))
-                           for value in requested_modes.values())):
-                raise ValueError("invalid_cli_execution_options")
+            for opt_field, opt_val in (("modelOverrides", raw_overrides),
+                                       ("effortOverrides", raw_efforts),
+                                       ("executionModes", requested_modes)):
+                if not isinstance(opt_val, dict):
+                    raise _DispatchRejection("invalid_cli_execution_options", field=opt_field, reason="must_be_object")
+            unknown_mode_roles = sorted(requested_modes.keys() - modes.keys())
+            if unknown_mode_roles:
+                bad_role = unknown_mode_roles[0]
+                raise _DispatchRejection(
+                    "invalid_cli_execution_options",
+                    field="executionModes",
+                    role=bad_role if bad_role in EXTENDED_SHARED_ROLE_NAMES else None,
+                    value=str(bad_role)[:128],
+                    allowed=sorted(modes.keys()),
+                )
+            allowed_modes = ["cli"] if pool else ["cli", "desktop"]
+            for m_role, m_val in requested_modes.items():
+                if m_val not in allowed_modes:
+                    raise _DispatchRejection(
+                        "invalid_cli_execution_options",
+                        field="executionModes",
+                        role=m_role if m_role in EXTENDED_SHARED_ROLE_NAMES else None,
+                        value=m_val if isinstance(m_val, str) else None,
+                        allowed=allowed_modes,
+                    )
             modes.update(requested_modes)
+            overrides = dict(raw_overrides)
+            efforts = dict(raw_efforts)
             registered_models = context.get("modelOverrideCatalog") or {}
             registered_efforts = context.get("modelEffortCatalog") or {}
-            for role, (model, effort) in self._load_saved_role_models().items():
+            saved_role_models = self._load_saved_role_models()
+            for role in sorted(efforts.keys() - overrides.keys()):
+                if modes.get(role) != "cli":
+                    raise _DispatchRejection(
+                        "invalid_cli_execution_options",
+                        field="effortOverrides",
+                        role=role if role in EXTENDED_SHARED_ROLE_NAMES else None,
+                        reason="role_not_cli",
+                        allowed=sorted(r for r, m in modes.items() if m == "cli"),
+                    )
+                role_models = list(registered_models.get(role) or ())
+                role_efforts_map = registered_efforts.get(role) or {}
+                saved_entry = saved_role_models.get(role)
+                req_effort = efforts[role]
+                if not role_models:
+                    if dry:
+                        if saved_entry:
+                            overrides[role] = saved_entry[0]
+                        else:
+                            readiness_issue("model_catalog_unverified", role=role, field="effortOverrides")
+                        continue
+                    raise _DispatchRejection(
+                        "invalid_cli_execution_options",
+                        field="effortOverrides",
+                        role=role if role in EXTENDED_SHARED_ROLE_NAMES else None,
+                        reason="model_override_required",
+                    )
+
+                def _supports_effort(mid):
+                    return req_effort in model_probe.selection_efforts(role, mid, role_efforts_map.get(mid, ()))
+
+                auto_model = None
+                if saved_entry and saved_entry[0] in role_models and _supports_effort(saved_entry[0]):
+                    auto_model = saved_entry[0]
+                else:
+                    auto_model = next((mid for mid in role_models if _supports_effort(mid)), None)
+                if auto_model is None:
+                    auto_model = saved_entry[0] if (saved_entry and saved_entry[0] in role_models) else role_models[0]
+                overrides[role] = auto_model
+            for role, (model, effort) in saved_role_models.items():
                 if modes.get(role) != "cli" or role in overrides or model not in registered_models.get(role, ()):
                     continue
                 role_efforts = registered_efforts.get(role) or {}
@@ -3157,8 +3266,13 @@ def make_handler(
                         raise ValueError("bad_model_override")
                     model_probe.validate_model_override(model, allowed_models=None if catalog_unavailable else models)
                 except ValueError:
-                    raise _DispatchRejection("bad_model_override", role=role if role in EXTENDED_SHARED_ROLE_NAMES else None,
-                                             field="modelOverrides") from None
+                    raise _DispatchRejection(
+                        "bad_model_override",
+                        role=role if role in EXTENDED_SHARED_ROLE_NAMES else None,
+                        field="modelOverrides",
+                        value=model if isinstance(model, str) else None,
+                        allowed=list(models)[:32],
+                    ) from None
                 if catalog_unavailable:
                     readiness_issue("model_catalog_unverified", role=role, field="modelOverrides")
                 known_efforts = (model_probe.REASONING_EFFORTS if catalog_unavailable else
@@ -3168,7 +3282,13 @@ def make_handler(
                     try:
                         model_probe.validate_effort_override(efforts[role], supported_efforts=allowed)
                     except ValueError:
-                        raise _DispatchRejection("bad_effort_override", role=role, field="effortOverrides") from None
+                        raise _DispatchRejection(
+                            "bad_effort_override",
+                            role=role,
+                            field="effortOverrides",
+                            value=efforts[role] if isinstance(efforts[role], str) else None,
+                            allowed=list(allowed)[:32],
+                        ) from None
             bp.update(executionModes=modes, modelOverrides=overrides, effortOverrides=efforts)
             bp["blueprintDigest"] = lead_router.compute_blueprint_digest(bp)
             wire = {key: bp[key] for key in ("title", "scope", "plan", "exclusivePaths", "baseCommit",
@@ -3251,6 +3371,9 @@ def make_handler(
                             return
                     result = draft_call("propose_task", **wire)
                     self._cli_dispatch_reply(result, request_id)
+            except DispatchSpecError as exc:
+                self._draft_json(DRAFT_ERRORS.get(exc.code, 400),
+                                 {"ok": False, "code": exc.code, **_dispatch_details(exc.details)})
             except _DispatchRejection as exc:
                 self._draft_json(DRAFT_ERRORS.get(str(exc), 400),
                                  {"ok": False, "code": str(exc), **_dispatch_details(exc.details)})
@@ -3637,15 +3760,18 @@ def make_handler(
             data = self._read_json_post()
             if data is None:
                 return
-            allowed = {"action", "targetProjectId", "target_project_id", "projectId", "project_id", "title", "reason"}
+            allowed = {
+                "action", "targetProjectId", "target_project_id", "projectId", "project_id",
+                "title", "reason", "card_id", "exclude_role", "wait_timeout",
+            }
             if not set(data) <= allowed or "action" not in data:
                 self._draft_error(400, "bad_task_manage_request")
                 return
             action = str(data.get("action") or "").strip().lower()
-            if action not in ("move", "archive", "unarchive", "delete", "rename", "cancel", "accept"):
+            if action not in ("move", "archive", "unarchive", "delete", "rename", "cancel", "accept", "retry_card"):
                 self._draft_error(400, "invalid_task_manage_action")
                 return
-            if self._cli_request and action not in ("rename", "archive", "unarchive", "cancel", "accept"):
+            if self._cli_request and action not in ("rename", "archive", "unarchive", "cancel", "accept", "retry_card"):
                 self._draft_error(403, "cli_access_denied")
                 return
             try:
@@ -3696,6 +3822,9 @@ def make_handler(
                         or not (DRAFT_ID.fullmatch(raw_base_id) or re.fullmatch(r"TASK-[0-9A-F]{8}", raw_base_id))):
                     self._draft_error(400, "bad_task_cancel")
                     return
+                if draft_call is None:
+                    self._draft_error(503, "draft_unavailable")
+                    return
                 deadline = time.monotonic() + float(wait_timeout)
                 poll_interval = 1.0
                 while True:
@@ -3740,7 +3869,96 @@ def make_handler(
                 else:
                     self._draft_error(503, "draft_unavailable")
                 return
-            if "reason" in data:
+            if action == "retry_card":
+                if not self._workbench_origin():
+                    self._draft_error(403, "origin_denied")
+                    return
+                card_id = data.get("card_id")
+                exclude_role = data.get("exclude_role")
+                reason = data.get("reason", "")
+                wait_timeout = data.get("wait_timeout", 15.0)
+                if (not data.keys() <= {"action", "card_id", "exclude_role", "reason", "wait_timeout"}
+                        or not re.fullmatch(r"TASK-[0-9A-F]{8}", raw_base_id)
+                        or not isinstance(card_id, str) or not CARD_ID.fullmatch(card_id)
+                        or (exclude_role is not None and (not isinstance(exclude_role, str) or exclude_role not in POOL_ROLES))
+                        or not isinstance(reason, str) or len(reason) > 240
+                        or type(wait_timeout) not in (int, float) or not 0.0 <= float(wait_timeout) <= 30.0):
+                    self._draft_error(400, "bad_card_retry")
+                    return
+                if draft_call is None:
+                    self._draft_error(503, "draft_unavailable")
+                    return
+                deadline = time.monotonic() + float(wait_timeout)
+                poll_interval = 1.0
+                req_kwargs = {"task_ref": raw_base_id, "card_id": card_id, "reason": reason}
+                if exclude_role is not None:
+                    req_kwargs["exclude_role"] = exclude_role
+                target_run_key = None
+                while True:
+                    call_kwargs = dict(req_kwargs)
+                    if target_run_key is not None:
+                        call_kwargs["expected_run_key"] = target_run_key
+                    try:
+                        result = draft_call("retry_pool_card", **call_kwargs)
+                    except (RuntimeError, OSError, ValueError):
+                        self._draft_error(503, "draft_unavailable")
+                        return
+                    if not (isinstance(result, dict) and result.get("code") == "card_retry_pending_drain"):
+                        break
+                    rk = result.get("targetRunKey")
+                    if target_run_key is None and isinstance(rk, str) and re.fullmatch(r"[a-f0-9]{64}", rk):
+                        target_run_key = rk
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or sse_stop.is_set():
+                        break
+                    sse_stop.wait(min(poll_interval, rem))
+                    poll_interval = min(2.0, poll_interval + 0.25)
+                if (isinstance(result, dict) and result.get("ok") is True
+                        and result.get("taskRef") == raw_base_id
+                        and result.get("cardId") == card_id
+                        and result.get("state") in ("queued", "executing", "rescuing", "failed_exhausted")):
+                    if isinstance(state, SharedWindowState):
+                        state.refresh_now()
+                    safe_ok = {
+                        "ok": True,
+                        "state": result["state"],
+                        "taskRef": raw_base_id,
+                        "cardId": card_id,
+                    }
+                    if isinstance(result.get("previousRole"), str) and result["previousRole"] in POOL_ROLES:
+                        safe_ok["previousRole"] = result["previousRole"]
+                    if isinstance(result.get("excludedRoles"), list):
+                        safe_ok["excludedRoles"] = [r for r in result["excludedRoles"] if r in POOL_ROLES][:8]
+                    self._draft_json(200, safe_ok)
+                elif isinstance(result, dict) and result.get("code") == "card_retry_pending_drain":
+                    if isinstance(state, SharedWindowState):
+                        state.refresh_now()
+                    safe_body = {
+                        "ok": False,
+                        "code": "card_retry_pending_drain",
+                        "state": "draining",
+                        "taskRef": str(result.get("taskRef") or raw_base_id),
+                        "cardId": str(result.get("cardId") or card_id),
+                    }
+                    if isinstance(result.get("activeRole"), str) and result["activeRole"] in POOL_ROLES:
+                        safe_body["activeRole"] = result["activeRole"]
+                    if isinstance(result.get("excludedRoles"), list):
+                        safe_body["excludedRoles"] = [r for r in result["excludedRoles"] if r in POOL_ROLES][:8]
+                    self._draft_json(409, safe_body)
+                elif isinstance(result, dict) and result.get("code") in (
+                        "task_closed", "task_cancel_not_found", "pool_task_required",
+                        "pool_card_not_found", "pool_card_already_passed", "pool_card_not_retryable",
+                        "pool_bad_exclude_role", "pool_no_remaining_eligible_role",
+                        "pool_card_retry_limit_reached", "bad_card_retry"):
+                    code = result["code"]
+                    status_code = 404 if code in ("task_cancel_not_found", "pool_card_not_found") else (
+                        400 if code in ("bad_card_retry", "pool_task_required", "pool_bad_exclude_role") else 409
+                    )
+                    self._draft_error(status_code, code)
+                else:
+                    self._draft_error(503, "draft_unavailable")
+                return
+            if {"reason", "card_id", "exclude_role", "wait_timeout"} & data.keys():
                 self._draft_error(400, "bad_task_manage_request")
                 return
             if self._cli_request:

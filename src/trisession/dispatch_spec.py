@@ -31,44 +31,85 @@ def paths_overlap(first: str, second: str) -> bool:
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
+class DispatchSpecError(ValueError):
+    """Validation error with fixed machine code and safe structured diagnostic details."""
+
+    def __init__(self, code: str, **details):
+        super().__init__(code)
+        self.code = code
+        self.details = {k: v for k, v in details.items() if v is not None}
+
+
 def normalize_dispatch_pool(spec: Mapping) -> dict:
     """Normalize every field that contributes to the approved pool digest."""
     if not POOL_FIELDS.intersection(spec):
         return {}
     cards = spec.get("cards")
     if "participants" in spec or not isinstance(cards, list) or not 1 <= len(cards) <= 16:
-        raise ValueError("invalid_cli_cards")
+        raise DispatchSpecError("invalid_cli_cards", field="cards")
     options = {key: spec.get(key, True) for key in sorted(POOL_FIELDS - {"cards"})}
     if any(type(value) is not bool for value in options.values()):
-        raise ValueError("invalid_cli_card_policy")
+        raise DispatchSpecError("invalid_cli_card_policy", field="cards")
     seen_ids, all_paths, normalized = set(), [], []
     required = {"cardId", "title", "eligibleRoles", "paths", "summary"}
-    for card in cards:
-        if not isinstance(card, dict) or not required <= card.keys() <= required | {"maxAttempts"}:
-            raise ValueError("invalid_cli_card")
+    optional = {"maxAttempts", "verifyCommands"}
+    for idx, card in enumerate(cards):
+        if not isinstance(card, dict) or not required <= card.keys() <= required | optional:
+            bad_keys = sorted(set(card.keys()) - (required | optional))[:16] if isinstance(card, dict) else []
+            raise DispatchSpecError("invalid_cli_card", cardIndex=idx, unexpectedFields=bad_keys or None)
         cid, title, roles, paths, summary = (card[name] for name in ("cardId", "title", "eligibleRoles", "paths", "summary"))
         limit = card.get("maxAttempts", 3)
         if not isinstance(cid, str) or not CARD_ID.fullmatch(cid) or cid in seen_ids:
-            raise ValueError("invalid_cli_card_id")
+            raise DispatchSpecError("invalid_cli_card_id", cardIndex=idx, field="cardId")
         if not isinstance(roles, list) or not 1 <= len(roles) <= 6 or any(
                 not isinstance(role, str) or role not in POOL_ROLES for role in roles) or len(set(roles)) != len(roles):
-            raise ValueError("invalid_cli_card_roles")
+            raise DispatchSpecError("invalid_cli_card_roles", cardId=cid, field="eligibleRoles", allowed=sorted(POOL_ROLES))
         if type(limit) is not int or not 1 <= limit <= 3:
-            raise ValueError("invalid_cli_card_max_attempts")
-        if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 160
-                or any(ord(c) < 32 for c in title) or not isinstance(summary, str)
-                or not 1 <= len(summary.strip()) <= 1200
+            raise DispatchSpecError("invalid_cli_card_max_attempts", cardId=cid, field="maxAttempts")
+        if not isinstance(title, str) or not 1 <= len(title.strip()) <= 160 or any(ord(c) < 32 for c in title):
+            raise DispatchSpecError(
+                "invalid_cli_card_text",
+                cardId=cid,
+                field="title",
+                length=len(title.strip()) if isinstance(title, str) else 0,
+                maxLength=160,
+            )
+        if (not isinstance(summary, str) or not 1 <= len(summary.strip()) <= 1200
                 or any(ord(c) < 32 and c not in "\t\n\r" for c in summary)):
-            raise ValueError("invalid_cli_card_text")
+            raise DispatchSpecError(
+                "invalid_cli_card_text",
+                cardId=cid,
+                field="summary",
+                length=len(summary.strip()) if isinstance(summary, str) else 0,
+                maxLength=1200,
+            )
         if not isinstance(paths, list) or not 1 <= len(paths) <= 8:
-            raise ValueError("invalid_cli_write_paths")
-        clean = [normalize_exclusive_path(path) for path in paths]
+            raise DispatchSpecError("invalid_cli_write_paths", cardId=cid, field="paths")
+        try:
+            clean = [normalize_exclusive_path(path) for path in paths]
+        except ValueError as exc:
+            raise DispatchSpecError(str(exc) or "invalid_cli_write_paths", cardId=cid, field="paths") from None
         if len({path.casefold() for path in clean}) != len(clean):
-            raise ValueError("invalid_cli_write_paths")
+            raise DispatchSpecError("invalid_cli_write_paths", cardId=cid, field="paths")
         if any(paths_overlap(path, other) for path in clean for other in all_paths):
-            raise ValueError("cli_write_paths_overlap")
+            raise DispatchSpecError("cli_write_paths_overlap", cardId=cid, field="paths")
+        verify_cmds = None
+        if "verifyCommands" in card and card["verifyCommands"] is not None:
+            from .verify_hooks import ALLOWED_EXECUTABLES, normalize_card_verify_commands
+            try:
+                verify_cmds = normalize_card_verify_commands(card["verifyCommands"])
+            except ValueError:
+                raise DispatchSpecError(
+                    "invalid_cli_card_verify_commands",
+                    cardId=cid,
+                    field="verifyCommands",
+                    allowedExecutables=sorted(ALLOWED_EXECUTABLES),
+                ) from None
         seen_ids.add(cid)
         all_paths.extend(clean)
-        normalized.append({"cardId": cid, "title": title.strip(), "eligibleRoles": roles.copy(),
-                           "paths": clean, "summary": summary.strip(), "maxAttempts": limit})
+        entry = {"cardId": cid, "title": title.strip(), "eligibleRoles": roles.copy(),
+                 "paths": clean, "summary": summary.strip(), "maxAttempts": limit}
+        if verify_cmds:
+            entry["verifyCommands"] = verify_cmds
+        normalized.append(entry)
     return {"cards": normalized, **options}

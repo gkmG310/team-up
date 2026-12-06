@@ -1827,6 +1827,7 @@ class Service:
         "task_conclusions_summary": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
         "export_project_bundle": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
         "cancel_managed_task": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
+        "retry_pool_card": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
         "task_final_reapply": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": True},
         "blueprint_context": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
         "register_blueprint_revision": {"category": "approval", "enabled": True, "auth": "windows_desktop_medium_draft", "task_scoped": False},
@@ -3658,7 +3659,7 @@ class Service:
                     return {"ok": True, "approvalPolicy": req["policy"]}
                 if op in ("propose_task", "task_draft_status", "pending_drafts_summary", "task_conclusions_summary",
                           "blueprint_context", "export_project_bundle", "register_blueprint_revision", "cancel_managed_task",
-                          "task_final_reapply"):
+                          "retry_pool_card", "task_final_reapply"):
                     if not starts_enabled:
                         raise denied("task_start_disabled", "当前部署未启用任务起跑审批")
                     session = self._current_desktop_session()
@@ -3675,6 +3676,10 @@ class Service:
                         from .task_stop_closeout import cancel
 
                         return cancel(self, deployment, req, session)
+                    if op == "retry_pool_card":
+                        from .task_stop_closeout import retry_card
+
+                        return retry_card(self, deployment, req, session)
                     if op == "task_final_reapply":
                         from .shared_final_approvals import prepare_desktop_reapply
 
@@ -4127,7 +4132,7 @@ class Service:
                 if getattr(self, "_production_task_preauth", False):
                     allowed += ("propose_task", "task_draft_status", "pending_drafts_summary", "task_conclusions_summary",
                                 "blueprint_context", "export_project_bundle", "register_blueprint_revision", "cancel_managed_task",
-                                "task_final_reapply", "approval_history_summary", "enqueue_controller_switch",
+                                "retry_pool_card", "task_final_reapply", "approval_history_summary", "enqueue_controller_switch",
                                 "enqueue_rebind_request", "enqueue_policy_request", "enqueue_cli_repin")
                 high_decision_path = (
                     getattr(self, "_approval_desktop_mode", "separate_session") == "same_desktop_high"
@@ -7853,7 +7858,7 @@ class Service:
             acl.seal(root, require_no_write_handles=True, expected_root=frozen)
             acl.verify(root, writable=False, expected_root=frozen)
             sealed = True
-        except (DomainError, OSError, ValueError):
+        except (DomainError, OSError, ValueError, TypeError):
             sealed = False
         task_id, role = attempt["task_id"], attempt["role"]
         reason = "手动领取中断，目录已封存并保锁" if sealed else "手动领取中断，目录或写权未核实，保锁"

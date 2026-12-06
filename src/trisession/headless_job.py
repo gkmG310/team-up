@@ -264,13 +264,14 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                          output_limit: int = 8 * 1024 * 1024, cancelled=None,
                          env: Mapping[str, str] | None = None, appcontainer=None, job_name: str | None = None,
                          on_output=None, stall_timeout: float | None = None,
-                         on_progress=None) -> HeadlessProcessResult:
+                         on_progress=None, is_waiting_background=None) -> HeadlessProcessResult:
     """Run an approved command after enrolling it in a non-breakaway job."""
     if (os.name != "nt" or not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
             or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024
             or (env is not None and not isinstance(env, Mapping))
             or (on_output is not None and not callable(on_output))
             or (on_progress is not None and not callable(on_progress))
+            or (is_waiting_background is not None and not callable(is_waiting_background))
             or (stall_timeout is not None and not 0 < stall_timeout <= 3600)):
         raise ValueError("invalid Windows headless process inputs")
     deadline = time.monotonic() + timeout
@@ -321,6 +322,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             last_cpu_seconds = 0.0
             last_progress_report = loop_started
             fs_changes = 0
+            waiting_bg_since: float | None = None
             while True:
                 wait = api.WaitForSingleObject(process.process, 100)
                 if readers:
@@ -381,12 +383,31 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                             pass
                 if change_watch:
                     silent_for = now - last_io_activity
-                    # Silent CPU bursts extend stall limit up to an exact 1.5x ceiling (capped at 900s).
-                    cpu_grace_active = (now - last_cpu_activity) <= 10.0 and last_cpu_seconds >= 0.25
-                    effective_stall = min(stall_timeout * 1.5, 900.0) if cpu_grace_active else stall_timeout
-                    if silent_for >= effective_stall:
-                        status = "stalled"
-                        break
+                    waiting_bg = False
+                    if is_waiting_background is not None:
+                        try:
+                            waiting_bg = bool(is_waiting_background())
+                        except Exception:
+                            waiting_bg = False
+                    if changed_fs or not waiting_bg:
+                        waiting_bg_since = None
+                    elif waiting_bg_since is None:
+                        waiting_bg_since = last_io_activity
+                    # If the root agent explicitly reported waiting on background tasks
+                    # while worktree FS is frozen, do not let repeated idle heartbeats or a
+                    # spinning child process extend the stall window past min(stall_timeout, 300s).
+                    if waiting_bg and waiting_bg_since is not None:
+                        effective_stall = min(float(stall_timeout), 300.0)
+                        if (now - waiting_bg_since) >= effective_stall:
+                            status = "stalled"
+                            break
+                    else:
+                        # Silent CPU bursts extend stall limit up to an exact 1.5x ceiling (capped at 900s).
+                        cpu_grace_active = (now - last_cpu_activity) <= 10.0 and last_cpu_seconds >= 0.25
+                        effective_stall = min(stall_timeout * 1.5, 900.0) if cpu_grace_active else stall_timeout
+                        if silent_for >= effective_stall:
+                            status = "stalled"
+                            break
             stop_attempted = True
             _stop_and_wait(api, job, process.process)
             code = win.DWORD()
