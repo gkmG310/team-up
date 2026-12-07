@@ -3707,7 +3707,9 @@ class Service:
         from .mcp_server import EndpointError
         from . import cli_repin, shared_rebind, shared_task_start
 
-        serialized_store = self._production_mode or self._kimiwork_runtime is not None or self._manual_runtimes
+        serialized_store = (getattr(self, "_production_mode", False)
+                            or getattr(self, "_kimiwork_runtime", None) is not None
+                            or bool(getattr(self, "_manual_runtimes", None)))
         try:
             with (self.store.lock() if serialized_store else nullcontext()), self.op_lock:
                 queue = self._approval_queue
