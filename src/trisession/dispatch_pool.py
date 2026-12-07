@@ -61,8 +61,12 @@ def _rescue_eligible(card, attempted):
 
 
 def _rescue_attempted(conn, task_id):
+    # Protected stop evidence is recorded before an interrupted rescue receives
+    # a refund. Active runs and all substantive outcomes consume the slot.
     return {row[0] for row in conn.execute(
-        "SELECT card_id FROM dispatch_pool_runs WHERE task_id=? AND rescue=1", (task_id,),
+        "SELECT card_id FROM dispatch_pool_runs WHERE task_id=? AND rescue=1 "
+        "AND NOT (coalesce(outcome_state,'')='queued' AND coalesce(reason,'') IN (?,?))",
+        (task_id, "headless_runner_interrupted", "headless_coordinator_interrupted"),
     )}
 
 
@@ -504,7 +508,15 @@ def record_outcome(conn, task_id, approved, role, run_key, *,
             (task_id, card["cardId"]),
         ).fetchone()[0]
         if rescue:
-            run_state = card_state = "rescue_failed"
+            refunded_rescues = conn.execute(
+                "SELECT count(*) FROM dispatch_pool_runs WHERE task_id=? AND card_id=? AND rescue=1 "
+                "AND outcome_state='queued' AND reason IN (?,?)",
+                (task_id, card["cardId"], "headless_runner_interrupted", "headless_coordinator_interrupted"),
+            ).fetchone()[0]
+            if reason in _INTERRUPTED_REASONS and refunded_rescues < _MAX_INTERRUPTED_RECOVERIES:
+                run_state, card_state = "queued", "failed_exhausted"
+            else:
+                run_state = card_state = "rescue_failed"
         elif reason == "pool_card_retry_requested":
             manual_used = conn.execute(
                 "SELECT count(*) FROM dispatch_pool_runs WHERE task_id=? AND card_id=? AND rescue=0 "
@@ -540,6 +552,14 @@ def record_outcome(conn, task_id, approved, role, run_key, *,
             run_state = card_state = "queued" if can_requeue else "failed_exhausted"
     card_role = role
     card_reason = reason
+    if rescue and run_state == "queued":
+        prior = conn.execute(
+            "SELECT role,reason FROM dispatch_pool_runs WHERE task_id=? AND card_id=? AND rescue=0 "
+            "ORDER BY attempt DESC LIMIT 1",
+            (task_id, card["cardId"]),
+        ).fetchone()
+        if prior:
+            card_role, card_reason = prior
     if infra == 1 or interrupted_refund or manual_retry_refund:
         next_attempt = max(0, int(card["attempt"]) - 1)
     else:

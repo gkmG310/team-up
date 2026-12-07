@@ -982,7 +982,8 @@ def _run_bounded_check(
                     with tempfile.TemporaryDirectory(prefix="teamup-node-check-") as temp:
                         node_env = {key: value for key, value in check_env.items()
                                     if key.upper() not in ("NODE_OPTIONS", "NODE_PATH")}
-                        node_env.update(TEMP=temp, TMP=temp, NPM_CONFIG_CACHE=str(Path(temp) / "npm-cache"))
+                        node_env.update(TEMP=temp, TMP=temp, NPM_CONFIG_CACHE=str(Path(temp) / "npm-cache"),
+                                        NODE_DISABLE_COMPILE_CACHE="1")
                         node_args = [resolved_cmd[0], "--preserve-symlinks", "--preserve-symlinks-main",
                                      *(temp if arg == "<temp>" else arg for arg in resolved_cmd[1:])]
                         job_res = runner(node_args, cwd, env=node_env, **run_kwargs)
