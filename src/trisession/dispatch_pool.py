@@ -302,13 +302,17 @@ def allocate(conn, task_id, approved, role, run_key, *, online_roles=(), global_
         cooling |= _retry_history(conn, None)[1]
     if role in cooling:
         return None
-    held_scope = f"t.status NOT IN {TERMINAL_TASK_STATES}" if global_role_slot else "r.task_id=?"
-    held = {row[0] for row in conn.execute(
+    held_query = (
         "SELECT r.role FROM dispatch_pool_runs r JOIN attempts a ON a.task_id=r.execution_task_id "
-        "AND a.role=r.role AND a.attempt_no='1' JOIN tasks t ON t.task_id=r.task_id "
-        f"WHERE {held_scope} AND r.outcome_state IS NULL AND a.state='needs_verification'",
-        () if global_role_slot else (task_id,),
-    )}
+        "AND a.role=r.role AND a.attempt_no='1' "
+    )
+    held_condition = "r.outcome_state IS NULL AND a.state='needs_verification'"
+    if global_role_slot:
+        rows = conn.execute(held_query + "JOIN tasks t ON t.task_id=r.task_id "
+                            f"WHERE {held_condition} AND t.status NOT IN {TERMINAL_TASK_STATES}")
+    else:
+        rows = conn.execute(held_query + f"WHERE {held_condition} AND r.task_id=?", (task_id,))
+    held = {row[0] for row in rows}
     healthy = set(online_roles) - cooling - held
     exclusions = excluded_roles_map(conn, task_id)
     eligible = []
