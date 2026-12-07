@@ -315,6 +315,21 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
         file, = json.loads(data)["files"]
         self.assertEqual((file["path"], file["unified"], file["rows"]), ("marker.py", "+print(1)\n", []))
 
+    def test_browser_diff_prompts_for_an_explicit_card_and_rejects_untrusted_ids(self):
+        reply = {"ok": False, "code": "diff_card_selector_required", "cards": ["first-card", "second-card"]}
+        coordinator = Mock(return_value=reply)
+        with tempfile.TemporaryDirectory() as config:
+            server, origin, _, _ = self._start_server(shared_config_dir=Path(config), draft_call=coordinator)
+            path = "/api/diff?task_ref=TASK-AABB1234&role=dsh&mode=readable"
+            headers = self._get_headers(origin)
+            status, data, _ = self._req(server.server_port, "GET", path, headers=headers)
+            self.assertEqual((status, json.loads(data)), (409, reply))
+            coordinator.assert_called_with("board_diff", deployment_id="DEP-SIX-PROD-test",
+                                           task_ref="TASK-AABB1234", role="dsh", readable=True)
+            reply["cards"] = ["first-card", "untrusted/value"]
+            status, data, _ = self._req(server.server_port, "GET", path, headers=headers)
+            self.assertEqual((status, json.loads(data)), (404, {"ok": False, "code": "readable_diff_unavailable"}))
+
     def test_origin_host_and_fetch_metadata_enforced_across_all_new_endpoints(self):
         fake_models = lambda: {
             "schema": "teamup.model_probe.v1",

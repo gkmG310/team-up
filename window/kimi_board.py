@@ -7676,11 +7676,8 @@ def make_handler(
             }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self._send(200, wire, "application/json; charset=utf-8")
 
-        def _validated_sealed_diff(self, task_ref: str, role: str | None, *, card_id: str | None = None,
+        def _validated_sealed_diff(self, result, task_ref: str, role: str | None, *, card_id: str | None = None,
                                    readable: bool = False) -> dict[str, Any]:
-            selector = {"card": card_id} if card_id else {"role": role}
-            result = draft_call("board_diff", deployment_id=deployment_id, task_ref=task_ref, **selector,
-                                **({"readable": True} if readable else {}))
             if not isinstance(result, dict) or result.get("ok") is not True:
                 code = result.get("code") if isinstance(result, dict) else None
                 raise RuntimeError("board_diff_not_ready" if code == "board_diff_not_ready" else "diff_unavailable")
@@ -7717,9 +7714,18 @@ def make_handler(
             ]
             return {**identity, "files": projected, "truncated": result["truncated"]}
 
-        def _cli_diff(self, query):
-            from trisession.dispatch_spec import CARD_ID
+        def _reply_if_diff_selection_required(self, result):
+            if not isinstance(result, dict) or result.get("code") != "diff_card_selector_required":
+                return False
+            cards = result.get("cards")
+            if (not isinstance(cards, list) or not 2 <= len(cards) <= 16
+                    or not all(isinstance(item, str) and CARD_ID.fullmatch(item) for item in cards)
+                    or len(set(cards)) != len(cards)):
+                return False
+            self._draft_json(409, {"ok": False, "code": "diff_card_selector_required", "cards": cards})
+            return True
 
+        def _cli_diff(self, query):
             try:
                 pairs = parse_qsl(query, strict_parsing=True, max_num_fields=3)
                 values = dict(pairs)
@@ -7741,13 +7747,8 @@ def make_handler(
                 self._draft_error(503, "diff_unavailable")
                 return
             if not isinstance(result, dict) or result.get("ok") is not True:
-                if isinstance(result, dict) and result.get("code") == "diff_card_selector_required":
-                    cards = result.get("cards")
-                    if (isinstance(cards, list) and 1 < len(cards) <= 16
-                            and all(isinstance(item, str) and CARD_ID.fullmatch(item) for item in cards)):
-                        self._draft_json(409, {"ok": False, "code": "diff_card_selector_required", "cards": cards})
-                        return
-                self._draft_error(404, "readable_diff_unavailable")
+                if not self._reply_if_diff_selection_required(result):
+                    self._draft_error(404, "readable_diff_unavailable")
                 return
             if result.get("taskRef") != values["task_ref"] or not isinstance(result.get("files"), list):
                 self._draft_error(503, "diff_unavailable")
@@ -7805,7 +7806,12 @@ def make_handler(
                 return
             try:
                 source_view = bool(readable and production_blueprints)
-                validated = self._validated_sealed_diff(values["task_ref"], values.get("role"),
+                result = draft_call("board_diff", deployment_id=deployment_id, task_ref=values["task_ref"],
+                                    **{key: values[key] for key in selector},
+                                    **({"readable": True} if source_view else {}))
+                if "role" in values and self._reply_if_diff_selection_required(result):
+                    return
+                validated = self._validated_sealed_diff(result, values["task_ref"], values.get("role"),
                                                        card_id=values.get("card"), readable=source_view)
             except RuntimeError as exc:
                 if readable:
