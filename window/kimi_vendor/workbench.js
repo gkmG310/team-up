@@ -7035,6 +7035,15 @@
             inner.append(reasonBox);
           }
 
+          const formatVerifyFailure = (vf) => {
+            if (!vf || typeof vf !== "object") return "";
+            const name = typeof vf.checkName === "string" && vf.checkName.trim() ? vf.checkName.trim() : "verify";
+            const exitPart = Number.isInteger(vf.exitCode) ? ` (exit ${vf.exitCode})` : "";
+            const mutPart = vf.mutatedWorktree === true ? " · 工作树被写入" : "";
+            const toPart = vf.timedOut === true ? " · 超时" : "";
+            const prev = typeof vf.outputPreview === "string" ? vf.outputPreview.replace(/\s+/g, " ").trim().slice(0, 180) : "";
+            return `${name}${exitPart}${mutPart}${toPart}${prev ? `: ${prev}` : ""}`;
+          };
           const runsWrap = node("div", "", "gantt-detail-runs");
           if (runs.length) {
             for (const r of runs) {
@@ -7059,6 +7068,12 @@
               rRight.append(node("span", validTs(rStart) ? formatGanttDuration(rEnd - rStart) : "—"));
               rItem.append(rLeft, rRight);
               runsWrap.append(rItem);
+              const vfText = formatVerifyFailure(r.verifyFailure);
+              if (vfText) {
+                const vfRow = node("div", vfText, "gantt-detail-reason");
+                vfRow.title = typeof r.verifyFailure?.outputPreview === "string" ? r.verifyFailure.outputPreview : vfText;
+                runsWrap.append(vfRow);
+              }
             }
           } else {
             const waitItem = node("div", "", "gantt-detail-run");
@@ -7441,7 +7456,11 @@
         for (const c of pool.cards) {
           if (classifyPoolGroup(c.status) === "red") {
             const msg = c.reasonZh || (c.reasonCode ? blockReasonText(c.reasonCode) : "子卡受阻");
-            lines.add(`${c.cardId} · ${msg}`);
+            const vf = c.verifyFailure && typeof c.verifyFailure === "object" ? c.verifyFailure : null;
+            const vfBrief = vf
+              ? ` · ${vf.checkName || "verify"}${Number.isInteger(vf.exitCode) ? `(exit=${vf.exitCode})` : ""}${vf.mutatedWorktree ? " 工作树被写入" : ""}`
+              : "";
+            lines.add(`${c.cardId} · ${msg}${vfBrief}`);
           }
         }
       }
