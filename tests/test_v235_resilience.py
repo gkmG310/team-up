@@ -814,14 +814,19 @@ $me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $me.User.Value
 $shortAcct = ($me.Name -split '\\\\')[-1]
 $xmlOk = '<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Principals><Principal id="Author"><UserId>' + $sid + '</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals></Task>'
+$xmlOmittedRl = '<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Principals><Principal id="Author"><UserId>' + $sid + '</UserId><LogonType>InteractiveToken</LogonType></Principal></Principals></Task>'
 $xmlHigh = $xmlOk -replace 'LeastPrivilege','HighestAvailable'
-$tSid = [pscustomobject]@{{ Xml=$xmlOk; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$sid }} }} }}
-$tAcct = [pscustomobject]@{{ Xml=$xmlOk; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$shortAcct }} }} }}
-$tBadXml = [pscustomobject]@{{ Xml=$xmlHigh; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$shortAcct }} }} }}
-$tBadCom = [pscustomobject]@{{ Xml=$xmlOk; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId='Guest' }} }} }}
-$tDtd = [pscustomobject]@{{ Xml='<!DOCTYPE x><Task/>'; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$sid }} }} }}
+$tSid = [pscustomobject]@{{ Xml=$xmlOk; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$sid; RunLevel=0; LogonType=3 }} }} }}
+$tAcct = [pscustomobject]@{{ Xml=$xmlOk; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$shortAcct; RunLevel=0; LogonType=3 }} }} }}
+$tOmitOk = [pscustomobject]@{{ Xml=$xmlOmittedRl; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$shortAcct; RunLevel=0; LogonType=3 }} }} }}
+$tOmitHighCom = [pscustomobject]@{{ Xml=$xmlOmittedRl; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$shortAcct; RunLevel=1; LogonType=3 }} }} }}
+$tBadXml = [pscustomobject]@{{ Xml=$xmlHigh; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$shortAcct; RunLevel=0; LogonType=3 }} }} }}
+$tBadCom = [pscustomobject]@{{ Xml=$xmlOk; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId='Guest'; RunLevel=0; LogonType=3 }} }} }}
+$tDtd = [pscustomobject]@{{ Xml='<!DOCTYPE x><Task/>'; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$sid; RunLevel=0; LogonType=3 }} }} }}
 if (-not (Test-TeamUpDesktopPrincipalSid -Task $tSid -ExpectedSid $sid)) {{ exit 21 }}
 if (-not (Test-TeamUpDesktopPrincipalSid -Task $tAcct -ExpectedSid $sid)) {{ exit 22 }}
+if (-not (Test-TeamUpDesktopPrincipalSid -Task $tOmitOk -ExpectedSid $sid)) {{ exit 26 }}
+if (Test-TeamUpDesktopPrincipalSid -Task $tOmitHighCom -ExpectedSid $sid) {{ exit 27 }}
 if (Test-TeamUpDesktopPrincipalSid -Task $tBadXml -ExpectedSid $sid) {{ exit 23 }}
 if (Test-TeamUpDesktopPrincipalSid -Task $tBadCom -ExpectedSid $sid) {{ exit 24 }}
 if (Test-TeamUpDesktopPrincipalSid -Task $tDtd -ExpectedSid $sid) {{ exit 25 }}

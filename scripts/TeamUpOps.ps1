@@ -945,15 +945,21 @@ function Test-TeamUpDesktopPrincipalSid {
         $uNode = $pNode.SelectSingleNode('t:UserId', $nsm)
         $lNode = $pNode.SelectSingleNode('t:LogonType', $nsm)
         $rNode = $pNode.SelectSingleNode('t:RunLevel', $nsm)
-        if ($null -eq $uNode -or $null -eq $lNode -or $null -eq $rNode) {
+        if ($null -eq $uNode -or $null -eq $lNode) {
             return $false
         }
         if ([string]$uNode.InnerText -cne $ExpectedSid -or
-            [string]$lNode.InnerText -cne 'InteractiveToken' -or
-            [string]$rNode.InnerText -cne 'LeastPrivilege') {
+            [string]$lNode.InnerText -cne 'InteractiveToken') {
+            return $false
+        }
+        # Windows Task Scheduler omits optional <RunLevel> when default LeastPrivilege (0).
+        if ($null -ne $rNode -and [string]$rNode.InnerText -cne 'LeastPrivilege') {
             return $false
         }
     } catch {
+        return $false
+    }
+    if ($Task.Definition.Principal.RunLevel -ne 0 -or $Task.Definition.Principal.LogonType -ne 3) {
         return $false
     }
     $comUserId = [string]$Task.Definition.Principal.UserId
