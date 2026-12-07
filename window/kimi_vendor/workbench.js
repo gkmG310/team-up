@@ -592,11 +592,14 @@
     headless_bad_model_override: "模型或档位校验未通过",
     headless_write_scope_mismatch: "改动超出独占写域（含未忽略的临时/缓存文件）",
     headless_timed_out: "单次执行超时（达到 30 分钟上限，建议拆分任务）",
+    headless_stalled: "执行长时间无活动",
+    headless_zero_progress_stalled: "360s 零文件进展早退",
     headless_no_project_changes: "未产生有效工作树改动",
     headless_tool_permission_denied: "宿主拒绝执行工具命令",
     headless_cli_failed: "无头 CLI 执行异常退出",
     headless_launch_failed: "无头 CLI 启动失败",
     headless_result_overdue: "执行租约已过期",
+    readonly_mount_tampered: "只读依赖挂载目录异常",
     verify_hook_failed: "验证钩子执行失败",
     verify_hook_timeout: "验证钩子执行超时",
     verify_hook_config_invalid: "验证钩子配置无效",
@@ -7025,12 +7028,24 @@
           }
           inner.append(topBar);
 
+          const RESCUE_SKIP_LABELS = {
+            lead_rescue_circuit_tripped: "主控沙箱熔断",
+            lead_excluded_by_card: "主控已被该卡排除",
+            verify_hook_config_invalid: "验证配置无效",
+            lead_offline_or_unconfigured: "主控未就绪",
+          };
           const cardReason = card.reasonZh || (card.reasonCode ? blockReasonText(card.reasonCode) : "");
-          if (cardReason) {
+          const rescueSkipText = typeof card.rescueSkippedReason === "string" && card.rescueSkippedReason.trim()
+            ? (RESCUE_SKIP_LABELS[card.rescueSkippedReason.trim()] || card.rescueSkippedReason.trim())
+            : "";
+          if (cardReason || rescueSkipText) {
             const reasonBox = node("div", "", "gantt-detail-reason");
+            const parts = [];
+            if (cardReason) parts.push(card.reasonCode ? `${cardReason} (${card.reasonCode})` : cardReason);
+            if (rescueSkipText) parts.push(`未兜底：${rescueSkipText}`);
             reasonBox.append(
               svgIcon("icon-alert-triangle"),
-              node("span", card.reasonCode ? `${cardReason} (${card.reasonCode})` : cardReason),
+              node("span", parts.join(" · ")),
             );
             inner.append(reasonBox);
           }
@@ -7041,7 +7056,7 @@
             const exitPart = Number.isInteger(vf.exitCode) ? ` (exit ${vf.exitCode})` : "";
             const mutPart = vf.mutatedWorktree === true ? " · 工作树被写入" : "";
             const toPart = vf.timedOut === true ? " · 超时" : "";
-            const prev = typeof vf.outputPreview === "string" ? vf.outputPreview.replace(/\s+/g, " ").trim().slice(0, 180) : "";
+            const prev = typeof vf.outputPreview === "string" ? vf.outputPreview.replace(/\s+/g, " ").trim().slice(0, 360) : "";
             return `${name}${exitPart}${mutPart}${toPart}${prev ? `: ${prev}` : ""}`;
           };
           const runsWrap = node("div", "", "gantt-detail-runs");
@@ -7051,7 +7066,7 @@
               const rLeft = node("div", "", "gantt-detail-run-left");
               rLeft.append(
                 agentAvatar(r.role, "is-xs"),
-                node("strong", r.kind === "rescue" ? "Codex 兜底" : `第 ${r.attempt} 次`),
+                node("strong", r.kind === "rescue" ? `${humanRoleName(r.role)} 兜底` : `第 ${r.attempt} 次`),
                 node("span", humanRoleName(r.role)),
                 node("span", poolStatusLabel(r.status, r.attempt, card.maxAttempts), "gantt-micro-badge " + (
                   r.status === "passed" || r.status === "rescued_passed" ? "is-green"
@@ -7060,6 +7075,9 @@
                         : "is-red"
                 )),
               );
+              if (r.warmHandoff === true) {
+                rLeft.append(node("span", "热接棒", "gantt-micro-badge is-rework"));
+              }
               const rRight = node("div", "", "gantt-detail-run-right");
               const rReason = r.reasonZh || (r.reasonCode ? blockReasonText(r.reasonCode) : "");
               if (rReason) rRight.append(node("span", rReason));
@@ -8085,11 +8103,59 @@
         diffPendingFilePath = "";
       }
       const sum = document.createElement("summary");
-      renderRedactedText(sum, (state ? state + " · " : "") + file.path);
+      const statSuffix = (Number.isInteger(file.additions) && Number.isInteger(file.deletions))
+        ? ` (+${file.additions}/-${file.deletions})`
+        : "";
+      renderRedactedText(sum, (state ? state + " · " : "") + file.path + statSuffix);
       entry.append(sum);
       const patchText = typeof file.unified === "string" && file.unified ? file.unified : (file.diff || "");
       if (file.truncated === true) {
-        entry.append(node("p", "该文件内容较大或含未闭合敏感结构，已按安全策略截断。", "diff-truncated-note"));
+        const truncNote = node("p", "该文件内容较大或已按预算截断。", "diff-truncated-note");
+        if (!file._singleLoaded && isActiveLiveSnapshotTask() && typeof file.path === "string" && file.path) {
+          const loadOneBtn = node("button", "加载此文件", "kanban-card-action");
+          loadOneBtn.type = "button";
+          loadOneBtn.style.marginLeft = "8px";
+          loadOneBtn.addEventListener("click", async (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const activeTask = findActiveTask();
+            const taskRef = resolveTaskRef(activeTask);
+            const sentTaskId = activeTask?.id;
+            const sentProjectId = taskOwnerProjectId(activeTask) || activeProjectId;
+            const cardId = activeDiffCardId;
+            const role = diffRole.value;
+            if (!taskRef || (!cardId && !role)) return;
+            const seq = diffSequence;
+            loadOneBtn.disabled = true;
+            loadOneBtn.textContent = "加载中…";
+            try {
+              const q = new URLSearchParams({ task_ref: taskRef, mode: "readable", file: file.path });
+              if (cardId) q.set("card", cardId);
+              else q.set("role", role);
+              const resp = await fetch("/api/diff?" + q, { cache: "no-store", signal: AbortSignal.timeout(8000) });
+              if (seq !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
+              const val = await resp.json();
+              const matchTarget = cardId ? (val?.cardId === cardId) : (val?.role === role);
+              if (!resp.ok || val?.ok !== true || val?.taskRef !== taskRef || !matchTarget
+                  || !Array.isArray(val.files) || !val.files.length || val.files[0]?.path !== file.path) {
+                loadOneBtn.textContent = "加载失败";
+                loadOneBtn.disabled = false;
+                return;
+              }
+              const updated = { ...val.files[0], _singleLoaded: true };
+              diffFiles = diffFiles.map((item) => (item.path === file.path ? updated : item));
+              diffPendingFilePath = file.path;
+              renderDiff();
+            } catch (_) {
+              if (seq === diffSequence && isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) {
+                loadOneBtn.textContent = "加载失败";
+                loadOneBtn.disabled = false;
+              }
+            }
+          });
+          truncNote.append(loadOneBtn);
+        }
+        entry.append(truncNote);
       }
       if (file.content === "omitted") {
         entry.append(node("p", "暂无法预览此文件内容。"));
@@ -8111,7 +8177,7 @@
         scroll.append(renderUnifiedDiff(file));
         entry.append(scroll);
       } else {
-        entry.append(node("p", "暂无变化内容。"));
+        entry.append(node("p", file.omittedReason ? `已省略预览（${file.omittedReason}）。` : "暂无变化内容。"));
       }
       diffResults.append(entry);
       if (focused === file.path) entry.querySelector("summary").focus({ preventScroll: true });
