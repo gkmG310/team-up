@@ -7069,7 +7069,12 @@
 
           const actRow = node("div", "", "gantt-detail-actions");
           actRow.append(node("span", pool.mode === "legacy" ? "旧静态分工兼容视图" : "按卡隔离执行 · 核验通过纳入终验"));
-          if (card.assignedRole && card.assignedRole !== snapLead && isViewingLive && resolveTaskRef(activeTask)) {
+          const canGanttDiff = Boolean(
+            card.assignedRole && isViewingLive && resolveTaskRef(activeTask)
+            && (card.assignedRole !== snapLead
+              || (pool.mode === "dynamic_pool" && (card.status === "rescued_passed" || card.rescueAttempted === true)))
+          );
+          if (canGanttDiff) {
             const diffBtn = node("button", "看改动", "kanban-card-action");
             diffBtn.type = "button";
             diffBtn.addEventListener("click", (event) => {
@@ -7188,7 +7193,10 @@
         const metaText = poolCard.assignedRole
           ? humanRoleName(poolCard.assignedRole)
           : `待领 · ${(poolCard.eligibleRoles || []).map((r) => humanRoleName(r)).join(" / ")}`;
-        const canDiff = Boolean(isViewingLive && resolveTaskRef(activeTask) && poolCard.assignedRole && poolCard.assignedRole !== snapLead);
+        const canDiff = Boolean(
+          isViewingLive && resolveTaskRef(activeTask) && poolCard.assignedRole
+          && (poolCard.assignedRole !== snapLead || poolCard.status === "rescued_passed" || poolCard.rescueAttempted === true)
+        );
         const card = buildKanbanCard({
           cardId: `pool-${poolTaskScope}-${poolCard.cardId}`,
           title: `${poolCard.cardId} · ${poolCard.title || poolCard.cardId}`,
@@ -7977,13 +7985,14 @@
     diffStatus.textContent = [message, diagnosis].filter(Boolean).join(" · ");
   }
 
-  function clearDiff() {
+  function clearDiff(resetCard = true) {
+    if (resetCard) activeDiffCardId = "";
     diffSequence += 1;
     diffFiles = [];
     diffTruncated = false;
     diffResults.replaceChildren();
     setDiffStatus("");
-    diffLoad.disabled = !isActiveLiveSnapshotTask() || !diffRole.value;
+    diffLoad.disabled = !isActiveLiveSnapshotTask() || (!diffRole.value && !activeDiffCardId);
     split.disabled = true;
     unified.disabled = true;
   }
@@ -8135,28 +8144,28 @@
       return;
     }
     if (activeDrawer !== "review") setDrawer("review");
-    if (![...diffRole.options].some((opt) => opt.value === safeRole)) {
-      activeDiffCardId = "";
+    const hasRoleOpt = [...diffRole.options].some((opt) => opt.value === safeRole);
+    if (!hasRoleOpt && !safeCard) {
       diffPendingFilePath = "";
       diffRole.selectedIndex = -1;
-      clearDiff();
+      clearDiff(true);
       setDiffStatus("该成员暂无已保存改动。");
       return;
     }
-    diffRole.value = safeRole;
+    if (hasRoleOpt) diffRole.value = safeRole;
+    else diffRole.selectedIndex = -1;
     activeDiffCardId = safeCard;
-    clearDiff();
+    clearDiff(false);
     if (!diffLoad.disabled) diffLoad.click();
   }
 
   diffRole.addEventListener("change", () => {
-    activeDiffCardId = "";
-    clearDiff();
+    clearDiff(true);
   });
   diffLoad.addEventListener("click", async () => {
     const activeTask = findActiveTask();
     if (!isActiveLiveSnapshotTask(activeTask)) {
-      clearDiff();
+      clearDiff(true);
       setDiffStatus("当前为本地草案，暂无已保存改动。");
       return;
     }
@@ -8166,7 +8175,7 @@
     const role = diffRole.value;
     const cardId = activeDiffCardId;
     if (!taskRef || (!role && !cardId)) return;
-    clearDiff();
+    clearDiff(false);
     const sequence = diffSequence;
     diffLoad.disabled = true;
     setDiffStatus(cardId ? `正在读取卡片 ${cardId} 改动…` : "正在读取改动…");
@@ -8194,7 +8203,7 @@
           : "该成员交付了多张卡，请直接点击对应卡片的「看改动」。");
         return;
       }
-      const matchTarget = cardId ? (value.cardId === cardId || value.role === role) : value.role === role;
+      const matchTarget = cardId ? (value.cardId === cardId) : value.role === role;
       if (!response.ok || value.ok !== true || value.taskRef !== taskRef || !matchTarget || !Array.isArray(value.files)) {
         throw new Error("diff unavailable");
       }
@@ -8212,7 +8221,7 @@
       }
     } finally {
       if (sequence === diffSequence && isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) {
-        diffLoad.disabled = !isActiveLiveSnapshotTask() || !diffRole.value;
+        diffLoad.disabled = !isActiveLiveSnapshotTask() || (!diffRole.value && !activeDiffCardId);
       }
     }
   });
