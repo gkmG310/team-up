@@ -196,10 +196,21 @@ class DispatchPoolInterruptedRecoveryTests(unittest.TestCase):
         # Dirty interrupt #3 on attempt 3/3 -> exceeds _MAX_INTERRUPTED_RECOVERIES (2), fails exhausted
         self.assertEqual(self._run_attempt(conn, approved, "opencode", 6, reason="headless_runner_interrupted", verified_no_changes=False), "failed_exhausted")
 
-        # Now lead (antigravity) rescues: rescue #1 interrupted by host restart -> re-eligible (failed_exhausted)
-        self.assertEqual(self._run_attempt(conn, approved, "antigravity", 7, reason="headless_runner_interrupted", verified_no_changes=False), "failed_exhausted")
-        # Rescue #2 succeeds -> final_material() MUST pass without pool_run_history_changed!
-        self.assertEqual(self._run_attempt(conn, approved, "antigravity", 8, reason=None), "rescued_passed")
+        # A new pool never launches a second rescue after a stopped rescue round.
+        self.assertEqual(self._run_attempt(conn, approved, "antigravity", 7, reason="headless_runner_interrupted",
+                                           verified_no_changes=False), "rescue_failed")
+        conn.execute("BEGIN IMMEDIATE")
+        self.assertIsNone(dispatch_pool.allocate(conn, "T-parent", approved, "antigravity", "a" * 64))
+        self.assertTrue(dispatch_pool.projection(conn, "T-parent", approved)["terminal"])
+        conn.rollback()
+
+        # Older releases refunded an interrupted rescue. Seed that historical
+        # state and complete its second rescue to verify legacy final readback.
+        conn.execute("UPDATE dispatch_pool_runs SET outcome_state='queued' WHERE rescue=1")
+        conn.execute("UPDATE dispatch_pool_cards SET state='failed_exhausted',role='opencode' WHERE card_id='card-1'")
+        conn.commit()
+        with patch.object(dispatch_pool, "_rescue_attempted", return_value=set()):
+            self.assertEqual(self._run_attempt(conn, approved, "antigravity", 8, reason=None), "rescued_passed")
         conn.execute("BEGIN")
         material = dispatch_pool.final_material(conn, "T-parent", approved)
         conn.rollback()

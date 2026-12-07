@@ -77,10 +77,24 @@ class ReliabilityV242Tests(unittest.TestCase):
             bare = root / "staging.git"
             git(root, "clone", "--bare", str(upstream), str(bare))
             git(bare, "config", "--remove-section", "remote.origin")
+            attempt_worktree.enable_worktree_config(bare)
             first, second = root / "attempt1", root / "attempt2"
             one, two = "teamup/fixture/codex/a1", "teamup/fixture/opencode/a1"
             attempt_worktree.create_worktree(bare, first, one, base)
             attempt_worktree.create_worktree(bare, second, two, base)
+            attempt_worktree.install_mount_excludes(bare, first, one, base, ["src/node_modules"])
+            self.assertEqual(git(first, "status", "--porcelain"), "")
+            self.assertEqual(git(second, "status", "--porcelain"), "")
+            if os.name == "nt":
+                mirror = root / "mount-fixture"
+                mirror.mkdir()
+                (mirror / "readme.txt").write_text("dependency")
+                junction = first / "src" / "node_modules"
+                attach_junction(junction, mirror)
+                try:
+                    self.assertEqual(git(first, "status", "--porcelain"), "")
+                finally:
+                    detach_junction(junction, mirror)
             (first / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
             (first / "src" / "removed.py").unlink()
             (first / "src" / "created.py").write_text("new = True\n", encoding="utf-8")
@@ -250,7 +264,7 @@ class ReliabilityV242Tests(unittest.TestCase):
             acl.readonly_mounts = mirror_paths(pool, "proj-fixture", config)
             mirror = Path(acl.readonly_mounts["node_modules"])
             with _open(mirror / "marker.txt", access=0x20000) as (handle, _):
-                self.assertIn((desktop, _READ_EXECUTE, 0), _read_acl(handle)[2])
+                self.assertIn((desktop, _READ_EXECUTE, 0x10), _read_acl(handle)[2])
             acl.activate(worktree, expected_root=expected)
             acl.verify(worktree, writable=True, expected_root=expected)
             self.assertTrue(os.path.isjunction(worktree / "node_modules"))
@@ -281,8 +295,9 @@ class ReliabilityV242Tests(unittest.TestCase):
                     self.assertNotEqual(run(r"rmdir node_modules").exit_code, 0)
                 finally:
                     acl.revoke_sid(worktree, verifier, expected_root=expected, package_sid=sandbox.sid)
-                with _open(mirror, access=0x20000) as (handle, _):
-                    self.assertFalse(any(sid == sandbox.sid for sid, _, _ in _read_acl(handle)[2]))
+                for path in (mirror, mirror / "marker.txt"):
+                    with _open(path, access=0x20000) as (handle, _):
+                        self.assertFalse(any(sid == sandbox.sid for sid, _, _ in _read_acl(handle)[2]))
             acl.verify(worktree, writable=False, expected_root=expected, require_no_write_handles=True)
 
     @unittest.skipUnless(os.name == "nt", "requires NTFS junctions")

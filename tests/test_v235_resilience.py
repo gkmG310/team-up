@@ -156,7 +156,7 @@ class VerifyCommandsTests(unittest.TestCase):
 
 class DispatchSpecDetailsTests(unittest.TestCase):
     def test_summary_too_long_returns_structured_details(self):
-        long_summary = "x" * 1217
+        long_summary = "x" * 3017
         spec = {
             "cards": [
                 {
@@ -173,8 +173,8 @@ class DispatchSpecDetailsTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "invalid_cli_card_text")
         self.assertEqual(ctx.exception.details["cardId"], "b3-asr-fallback")
         self.assertEqual(ctx.exception.details["field"], "summary")
-        self.assertEqual(ctx.exception.details["length"], 1217)
-        self.assertEqual(ctx.exception.details["maxLength"], 1200)
+        self.assertEqual(ctx.exception.details["length"], 3017)
+        self.assertEqual(ctx.exception.details["maxLength"], 3000)
 
     def test_invalid_verify_commands_returns_allowed_executables(self):
         spec = {

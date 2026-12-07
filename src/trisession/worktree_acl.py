@@ -237,7 +237,29 @@ class WindowsWorktreeAcl:
 
     def set_mirror_access(self, path: Path, *, read_only_sids: tuple[str, ...] = ()) -> None:
         self._prepare(path)
-        self._walk_apply(path, writable=False, root=True, extra_read_only_sids=read_only_sids)
+        # The published mirror is verified once to use inherited ACLs on all
+        # descendants. NTFS propagates the inheritable ACEs from this root.
+        with _open(path, access=_READ_CONTROL | _WRITE_DAC) as (handle, directory):
+            if not directory:
+                _fail("readonly_mount_acl_unverified", path)
+            self._apply_open(handle, directory, writable=False, root=True, extra_read_only_sids=read_only_sids)
+
+    def verify_mirror_inheritance(self, root: Path) -> None:
+        self._prepare(root)
+
+        def verify(path, *, first=False):
+            with _open(path, access=_READ_CONTROL) as (handle, directory):
+                owner, protected, entries = _read_acl(handle)
+                expected = self._expected_entries(directory, writable=False, root=first)
+                if not first:
+                    expected = sorted((sid, rights, flags | 0x10) for sid, rights, flags in expected)
+                if owner not in self.trusted or protected != first or entries != expected:
+                    _fail("readonly_mount_acl_unverified", path)
+                if directory:
+                    for child in path.iterdir():
+                        verify(child)
+
+        verify(root, first=True)
 
     def _mirror_lease_access(self, mirror, verifier_sid, package_sid, *, revoke=False):
         self._prepare(mirror)
@@ -330,10 +352,12 @@ class WindowsWorktreeAcl:
         mounts = {location: mirror for location, mirror in present.items()
                   if getattr(location.lstat(), "st_file_attributes", 0) & _REPARSE}
         tampered = bool(set(present) - set(mounts) or self.expect_mounted and len(mounts) != len(configured))
-        self._walk_apply(path, writable=False, root=True, expected_root=expected_root, mounts=mounts)
+        options = {**({"expected_root": expected_root} if expected_root is not None else {}),
+                   **({"mounts": mounts} if mounts else {})}
+        self._walk_apply(path, writable=False, root=True, **options)
         if require_no_write_handles or mounts:
             # Deny new writers before checking existing handles or removing a Junction.
-            self._check_no_writers(path, expected_root=expected_root, mounts=mounts)
+            self._check_no_writers(path, **options)
         self._remove_mounts(path, mounts)
         expected_mounts = self.expect_mounted
         self.expect_mounted = False

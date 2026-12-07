@@ -139,11 +139,16 @@ def _repo(repo: Path) -> Path:
            or name.startswith((b"filter.", b"include.", b"includeif.", b"remote."))
            for name in config):
         raise ValueError("staging Git repository has external configuration")
+    bare_config = repo / "config.worktree"
     if b"extensions.worktreeconfig" in config:
+        _plain(bare_config, directory=False)
         enabled = _git(repo, "config", "--file", str(repo / "config"), "--no-includes",
                        "--bool", "--get-all", "extensions.worktreeConfig")
-        if enabled != b"true\n" or os.path.lexists(repo / "config.worktree"):
+        bare = _git(repo, "config", "--file", str(bare_config), "--no-includes", "--null", "--list")
+        if enabled != b"true\n" or bare != b"core.bare\ntrue\0" or b"core.bare" in config:
             raise ValueError("staging Git repository has external configuration")
+    elif os.path.lexists(bare_config):
+        raise ValueError("staging Git repository has external configuration")
     for path in (repo / "objects" / "info" / "alternates",
                  repo / "objects" / "info" / "http-alternates", repo / "teamup-no-hooks"):
         if os.path.lexists(path):
@@ -235,13 +240,14 @@ def _worktree_metadata(repo: Path, root: Path, branch: str, base: str,
         raise ValueError("invalid common Git directory")
     config = metadata / "config.worktree"
     if os.path.lexists(config):
-        exclude = metadata / "teamup-mount-excludes"
         _plain(config, directory=False)
-        _plain(exclude, directory=False)
         declared = _git(repo, "config", "--file", str(config), "--no-includes", "--null", "--list")
-        expected = b"core.excludesfile\n" + str(exclude).encode("utf-8") + b"\0"
-        if declared != expected:
-            raise ValueError("worktree Git configuration has unexpected settings")
+        if declared:
+            exclude = metadata / "teamup-mount-excludes"
+            _plain(exclude, directory=False)
+            expected = b"core.excludesfile\n" + str(exclude).encode("utf-8") + b"\0"
+            if declared != expected:
+                raise ValueError("worktree Git configuration has unexpected settings")
     if _git(repo, "symbolic-ref", "HEAD", worktree=root, metadata=metadata).decode("ascii").strip() != ref:
         raise ValueError("worktree is no longer on its registered branch")
     current = _git(repo, "rev-parse", "--verify", ref).decode("ascii").strip()
@@ -252,12 +258,25 @@ def _worktree_metadata(repo: Path, root: Path, branch: str, base: str,
     return metadata
 
 
+def enable_worktree_config(repo: Path) -> None:
+    """Prepare a fresh bare staging repo before any linked checkout exists."""
+    repo = _repo(repo)
+    worktrees = repo / "worktrees"
+    if worktrees.exists() and any(worktrees.iterdir()):
+        raise ValueError("staging Git configuration cannot change while worktrees exist")
+    _git(repo, "config", "--file", str(repo / "config.worktree"), "core.bare", "true")
+    _git(repo, "config", "--unset-all", "core.bare")
+    _git(repo, "config", "extensions.worktreeConfig", "true")
+    _repo(repo)
+
+
 def install_mount_excludes(repo: Path, root: Path, branch: str, base: str, targets: list[str]) -> None:
     metadata = _worktree_metadata(repo, root, branch, base, base)
     for target in targets:
         if os.path.lexists(root / target):
             raise ValueError("readonly_mount_target_in_base")
-    _git(repo, "config", "extensions.worktreeConfig", "true")
+    if _git(repo, "config", "--bool", "--get", "extensions.worktreeConfig") != b"true\n":
+        raise ValueError("worktree configuration must be enabled before checkout")
     exclude = metadata / "teamup-mount-excludes"
     if os.path.lexists(exclude):
         _plain(exclude, directory=False)

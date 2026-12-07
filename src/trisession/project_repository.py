@@ -345,7 +345,10 @@ def import_project_repository(workspace: str, base_commit: str, staging_repo: Pa
             # Windows. The protected service desktop supports bundle plumbing.
             destination = staging_repo if exists else tmp / "staging.git"
             if not exists:
+                from .attempt_worktree import enable_worktree_config
+
                 _init_bare(destination, base_commit)
+                enable_worktree_config(destination)
             _git(destination, "-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true",
                  "bundle", "unbundle", str(bundle))
             _commit(destination, base_commit)

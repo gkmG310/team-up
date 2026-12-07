@@ -2653,7 +2653,9 @@ def run_window(
 
     def _confirm_decision(binding, decision, cancel=None):
         # Each poll releases the coordinator's single pipe listener between requests.
-        until = time.monotonic() + 90
+        from trisession.readonly_mounts import SYNC_SECONDS
+
+        until = time.monotonic() + SYNC_SECONDS + 15
         while True:
             result = call("approval_decide", **binding, decision=decision)
             if not isinstance(result, dict) or result.get("state") != "readonly_mount_preparing":

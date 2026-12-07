@@ -1,7 +1,9 @@
 """Frozen project dependencies served from coordinator-owned directories."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -23,7 +25,7 @@ _LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock")
 _MAX_ENTRIES = 60_000
 _MAX_BYTES = 512 * 1024**2
 _MAX_FILE_BYTES = 128 * 1024**2
-SYNC_SECONDS = 80
+SYNC_SECONDS = 180
 _REPARSE_TAG_MOUNT_POINT = 0xA0000003
 
 
@@ -121,6 +123,39 @@ def freeze_mounts(workspace: str, mounts) -> list[dict]:
 
 
 def _copy_source(source: Path, destination: Path | None = None, *, deadline=None):
+    from .cc_switch_engine import _strip_win32_ns, _win32_final_path
+    from .worktree_acl import _K32, _open
+
+    @contextmanager
+    def hold(path, *, directory, share=1):
+        if os.name != "nt":
+            yield None
+            return
+        with _open(path, access=0x80000000, share=share) as (handle, actual_directory):
+            if (directory != actual_directory
+                    or Path(_strip_win32_ns(_win32_final_path(handle))) != path):
+                raise MountError("readonly_mount_source_unverified")
+            yield handle
+
+    scratch = threading.local()
+
+    def chunks(path):
+        if os.name != "nt":
+            with path.open("rb") as stream:
+                yield from iter(lambda: stream.read(128 * 1024), b"")
+            return
+        if not hasattr(scratch, "buffer"):
+            scratch.buffer = ctypes.create_string_buffer(128 * 1024)
+            scratch.received = wintypes.DWORD()
+        buffer, received = scratch.buffer, scratch.received
+        with hold(path, directory=False) as handle:
+            while True:
+                if not _K32.ReadFile(handle, buffer, len(buffer), ctypes.byref(received), None):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if not received.value:
+                    break
+                yield buffer.raw[:received.value]
+
     entries = 0
     copied = 0
     proof = hashlib.sha256()
@@ -129,11 +164,34 @@ def _copy_source(source: Path, destination: Path | None = None, *, deadline=None
     with _pinned_open_dir(source, expected_root=source):
         canonical = source.resolve(strict=True)
 
+    pending = deque()
+
+    def consume():
+        name, content = pending.popleft()
+        proof.update(name + (b"D" if content is None else b"F" + content.result()))
+
+    def copy_file(source_path, output, size):
+        file_digest = hashlib.sha256()
+        received_total = 0
+        with output.open("xb") if output is not None else nullcontext() as stream:
+            for chunk in chunks(source_path):
+                received_total += len(chunk)
+                if received_total > size:
+                    raise MountError("readonly_mount_source_changed")
+                if time.monotonic() >= deadline:
+                    raise MountError("readonly_mount_sync_timeout")
+                file_digest.update(chunk)
+                if stream is not None:
+                    stream.write(chunk)
+        if received_total != size:
+            raise MountError("readonly_mount_source_changed")
+        return file_digest.digest()
+
     def copy_dir(current, target, relative, ancestors, link_depth):
         nonlocal entries, copied
         if current in ancestors or len(ancestors) > 64 or link_depth > 8:
             raise MountError("readonly_mount_source_unverified")
-        with _pinned_open_dir(current, expected_root=canonical):
+        with hold(current, directory=True, share=3):
             for child in sorted(current.iterdir(), key=lambda path: path.name):
                 if time.monotonic() >= deadline:
                     raise MountError("readonly_mount_sync_timeout")
@@ -144,9 +202,11 @@ def _copy_source(source: Path, destination: Path | None = None, *, deadline=None
                 path = relative / child.name
                 name = path.as_posix().encode("utf-8")
                 output = target / child.name if target is not None else None
-                proof.update(len(name).to_bytes(4, "big") + name)
+                encoded_name = len(name).to_bytes(4, "big") + name
+                if len(pending) >= 32:
+                    consume()
                 if stat.S_ISDIR(info.st_mode):
-                    proof.update(b"D")
+                    pending.append((encoded_name, None))
                     if output is not None:
                         output.mkdir()
                     copy_dir(resolved, output, path, (*ancestors, current), link_depth + int(linked))
@@ -154,17 +214,15 @@ def _copy_source(source: Path, destination: Path | None = None, *, deadline=None
                     remaining = min(_MAX_FILE_BYTES, _MAX_BYTES - copied)
                     if info.st_size > remaining:
                         raise MountError("readonly_mount_source_too_large")
-                    data = _pinned_read_bytes(resolved, expected_root=canonical, max_bytes=remaining)
-                    proof.update(b"F" + hashlib.sha256(data).digest())
-                    copied += len(data)
-                    if output is not None:
-                        with output.open("xb") as stream:
-                            stream.write(data)
+                    copied += info.st_size
+                    pending.append((encoded_name, readers.submit(copy_file, resolved, output, info.st_size)))
                 else:
                     raise MountError("readonly_mount_source_unverified")
 
-    with _pinned_open_dir(source, expected_root=canonical):
+    with hold(canonical, directory=True, share=3), ThreadPoolExecutor(max_workers=8) as readers:
         copy_dir(canonical, destination, Path(), (), 0)
+        while pending:
+            consume()
     return proof.hexdigest()
 
 
@@ -181,11 +239,25 @@ def prepare_mirrors(private_pool: Path, project_id: str, workspace: str, mounts,
     pins = {}
     for item in mounts:
         mirror = Path(mirrors[item["target"]])
+        proof_path = mirror.with_suffix(".proof.json")
         source = _source_path(root, item["source"])
         shape = _source_shape(root, source)
+        if hashlib.sha256((shape + item["contentSha256"]).encode("ascii")).hexdigest() != item["fingerprint"]:
+            raise MountError("readonly_mount_source_changed")
         if os.path.lexists(mirror):
-            acl.require_protected(mirror, tree=True)
-            source_content = _copy_source(source, deadline=deadline)
+            acl.require_protected(mirror)
+            st = mirror.lstat()
+            expected_proof = {"device": st.st_dev, "inode": st.st_ino, "contentSha256": item["contentSha256"]}
+            if os.path.lexists(proof_path):
+                acl.require_protected(proof_path)
+                proof = json.loads(_pinned_read_bytes(proof_path, expected_root=project, max_bytes=2048))
+                if proof != expected_proof:
+                    raise MountError("readonly_mount_digest_mismatch")
+                pins[item["target"]] = st.st_dev, st.st_ino
+                continue
+            # Only incomplete publications and manifests created before this
+            # proof format need to pay for a full mirror read on cache reuse.
+            acl.verify_mirror_inheritance(mirror)
             if _copy_source(mirror, deadline=deadline) != item["contentSha256"]:
                 raise MountError("readonly_mount_digest_mismatch")
         else:
@@ -194,18 +266,20 @@ def prepare_mirrors(private_pool: Path, project_id: str, workspace: str, mounts,
             try:
                 acl.require_protected(stage)
                 source_content = _copy_source(source, stage, deadline=deadline)
-                if source_content != item["contentSha256"]:
+                if (source_content != item["contentSha256"]
+                        or shape != _source_shape(root, _source_path(root, item["source"]))):
                     raise MountError("readonly_mount_digest_mismatch")
                 acl.set_mirror_access(stage)
-                acl.require_protected(stage, tree=True)
+                acl.verify_mirror_inheritance(stage)
                 stage.rename(mirror)
             finally:
                 if stage.exists():
                     shutil.rmtree(stage)
-        fingerprint = hashlib.sha256((shape + source_content).encode("ascii")).hexdigest()
-        if fingerprint != item["fingerprint"] or shape != _source_shape(root, _source_path(root, item["source"])):
-            raise MountError("readonly_mount_source_changed")
         st = mirror.lstat()
+        expected_proof = {"device": st.st_dev, "inode": st.st_ino, "contentSha256": item["contentSha256"]}
+        with proof_path.open("x", encoding="utf-8") as stream:
+            json.dump(expected_proof, stream, separators=(",", ":"))
+        acl.require_protected(proof_path)
         pins[item["target"]] = st.st_dev, st.st_ino
     return pins
 

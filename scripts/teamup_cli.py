@@ -401,7 +401,7 @@ class Workbench:
         # A protected export can spend up to 120 seconds verifying sealed worktrees.
         if timeout is None:
             timeout = (135 if path == "/api/cli/export" and method == "GET" else
-                       100 if path in ("/api/cli/dispatch", "/api/projects", "/api/projects/readonly-mounts")
+                       200 if path in ("/api/cli/dispatch", "/api/projects", "/api/projects/readonly-mounts")
                        and method == "POST" else 35)
         if idempotency_key is not None and (not isinstance(idempotency_key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{4,128}", idempotency_key)):
             raise CliError("invalid_idempotency_key")
