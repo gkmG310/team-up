@@ -850,6 +850,7 @@ def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=Non
     from .lead_router import sanitize_draft_text
     from .readable_diff import redact_secrets_only
     from .snapshot import _publicize
+    from .verify_hooks import stored_verify_failure
 
     progress_map = live_progress if isinstance(live_progress, dict) else {}
 
@@ -904,7 +905,9 @@ def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=Non
                     card_delivery = _public_card_delivery(
                         delivery_obj, sanitize_draft_text, redact_secrets_only, _publicize
                     )
+                failure = stored_verify_failure(delivery_obj, code)
                 runs.append({
+                    **({"verifyFailure": failure} if failure and not stopped else {}),
                     "attempt": number, "kind": "rescue" if rescue else "worker", "role": role,
                     "status": run_status,
                     "claimedAt": timestamp(allocated), "startedAt": timestamp(claim),
@@ -929,6 +932,7 @@ def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=Non
                 "endedAt": last.get("endedAt"),
                 "commitSha": rows[-1][4] if rows and status in PASS_STATES else None,
                 "pathCount": len(item["paths"]), "runs": runs,
+                **({"verifyFailure": last["verifyFailure"]} if "verifyFailure" in last else {}),
                 **({"liveProgress": card_live_progress} if card_live_progress and status in _ACTIVE else {}),
                 **({"delivery": card_delivery} if card_delivery and status in PASS_STATES else {}),
             })

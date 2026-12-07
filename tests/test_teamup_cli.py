@@ -520,6 +520,26 @@ class TeamUpCliTests(unittest.TestCase):
             "pool_cli_policy_required", "zcode_not_enrolled", "pool_cli_role_unavailable", "model_catalog_unverified",
         })
 
+    def test_dsh_sandbox_degradation_is_reported_in_pool_preview(self):
+        self.pool_context = {"controlRole": "codex", "approvalPolicy": "auto",
+                             "cliReadyRoles": ["opencode", "dsh"], "dshSandboxDegraded": True}
+        data = self.spec(self.project())
+        del data["spec"]["participants"]
+        card = {"cardId": "fixture-card", "title": "Fixture", "summary": "Fixture",
+                "eligibleRoles": ["opencode", "dsh"], "paths": ["one.py"], "timeoutSeconds": 2700}
+        data["spec"].update(cards=[card], rescueByLead=False)
+        status, preview = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": True})
+        self.assertEqual(status, 200, preview)
+        ready = preview["readiness"]
+        self.assertIn({"code": "dsh_windows_sandbox_degraded", "role": "dsh"}, ready["warnings"])
+        self.assertEqual({role["role"]: role["cliReady"] for role in ready["roles"]},
+                         {"opencode": True, "dsh": False})
+        self.assertNotIn("propose_task", [op for op, _ in self.requests])
+        card["timeoutSeconds"] = 2701
+        status, response = self.request("POST", "/api/cli/dispatch", {**data, "dryRun": True})
+        self.assertEqual(status, 400)
+        self.assertEqual((response["code"], response["field"]), ("bad_card_timeout", "timeoutSeconds"))
+
     def test_retry_failed_writes_exclusive_spec_and_only_previews(self):
         project = self.project()
         request = self.seed_wait_draft(project)

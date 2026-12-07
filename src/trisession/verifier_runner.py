@@ -17,6 +17,7 @@ _SID_RE = re.compile(r"S-1-(?:\d+-)*\d+")
 _HEX64_RE = re.compile(r"[a-f0-9]{64}")
 LEASE_SECONDS = 300
 STOP_GRACE = 10
+SALVAGE_CLOSEOUT_GRACE = 60
 
 
 def _time_epoch(value: str) -> float:
@@ -108,8 +109,16 @@ def recover_pin(service, attempt):
         raise PermissionError("native verifier pin has conflicting handback state")
     root, acl, frozen = service._manual_worktree_acl(latest)
     acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
+    broker_receipt = ""
+    if meta.get("execution_origin") == "headless_cli":
+        from .headless_coordinator import _lease
+
+        run_id = _lease(latest).get("run")
+        if not isinstance(run_id, str) or not _HEX64_RE.fullmatch(run_id):
+            raise PermissionError("native verifier pin has no bound broker lease")
+        broker_receipt = "teamup-headless-" + run_id[:20] + ".json"
     unpin_worktree_ref(Path(meta["staging_repo"]), root, meta["branch"], meta["base"],
-                       expected_commit=intent[1], broker_receipt="")
+                       expected_commit=intent[1], broker_receipt=broker_receipt)
     with service.store.connect() as conn:
         conn.execute(
             "DELETE FROM native_verify_pin_intents WHERE lease_id=? AND commit_sha=?",
@@ -268,6 +277,18 @@ def enqueue_pending_lease(
     return {"lease_id": lease_id, "run_id": run_id, "state": "pending"}
 
 
+def _verify_deadline(conn, lease_id, updated, task_id, role, attempt_no):
+    deadline = _time_epoch(updated) + LEASE_SECONDS
+    link = conn.execute(
+        "SELECT native_delivery_json FROM attempts WHERE task_id=? AND role=? AND attempt_no=?",
+        (task_id, role, attempt_no),
+    ).fetchone()
+    delivery = json.loads(link[0] or "{}") if link else {}
+    if isinstance(delivery, dict) and delivery.get("salvageVerifierLeaseId") == lease_id:
+        return min(deadline, delivery["deadline"] - STOP_GRACE - SALVAGE_CLOSEOUT_GRACE)
+    return deadline
+
+
 def recover_expired_leases(service, verifier_sid, *, stopped_lease=None):
     """Revoke every expired lease before a new grant can reuse its attempt."""
     from .core import DomainError, utcnow
@@ -278,13 +299,16 @@ def recover_expired_leases(service, verifier_sid, *, stopped_lease=None):
             "SELECT lease_id,task_id,role,attempt_no,worktree_root,expected_dev,expected_ino,state,updated_at,run_id,result_json "
             "FROM native_verify_leases WHERE state IN ('preparing','pending','claimed')",
         ).fetchall()
+        deadlines = {
+            row[0]: _verify_deadline(conn, row[0], row[8], row[1], row[2], row[3]) for row in rows
+        }
     for row in rows:
         lease_id, task_id, role, number, worktree, dev, ino, state, updated, run_id, result_json = row
         if state == "claimed" and (
             stopped_lease != (lease_id, run_id) or json.loads(result_json).get("namedJob") is not True
         ):
             continue
-        if time.time() < _time_epoch(updated) + LEASE_SECONDS + STOP_GRACE:
+        if time.time() < deadlines[lease_id] + STOP_GRACE:
             continue
         try:
             attempt = service.attempt(task_id, role, int(number))
@@ -331,7 +355,7 @@ def _verify_caller_is_verifier(service: Any, caller_token: Any) -> tuple[dict[st
 def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str, Any]:
     """Handle verify_take / verify_status / verify_finish from TeamUpVerifier."""
     from .core import canonical, utcnow
-    from .verify_hooks import VerifyHookError, compute_worktree_content_sha256
+    from .verify_hooks import VerifyHookError, compute_worktree_content_sha256, valid_verify_failure
 
     dep, auth_err = _verify_caller_is_verifier(service, caller_token)
     if dep is None:
@@ -349,13 +373,14 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
             try:
                 ensure_table(conn)
                 active = conn.execute(
-                    "SELECT lease_id,run_id,updated_at,result_json FROM native_verify_leases "
+                    "SELECT lease_id,run_id,updated_at,result_json,task_id,role,attempt_no FROM native_verify_leases "
                     "WHERE state='claimed' ORDER BY created_at LIMIT 1"
                 ).fetchone()
                 if active is not None:
+                    deadline = _verify_deadline(conn, active[0], active[2], *active[4:])
                     conn.execute("COMMIT")
                     response = {"ok": True, "lease": None}
-                    if time.time() >= _time_epoch(active[2]) + LEASE_SECONDS + STOP_GRACE:
+                    if time.time() >= deadline + STOP_GRACE:
                         if json.loads(active[3]).get("namedJob") is True:
                             response["expiredLease"] = {"leaseId": active[0], "runId": active[1]}
                         else:
@@ -370,7 +395,8 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
                     conn.execute("COMMIT")
                     return {"ok": True, "lease": None}
                 lease = _row_to_dict(row)
-                if time.time() >= _time_epoch(lease["updated_at"]) + LEASE_SECONDS:
+                scope = (lease["task_id"], lease["role"], lease["attempt_no"])
+                if time.time() >= _verify_deadline(conn, lease["lease_id"], lease["updated_at"], *scope):
                     conn.execute("COMMIT")
                     return {"ok": True, "lease": None}
                 cur = conn.execute(
@@ -381,6 +407,7 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
                 if cur.rowcount != 1:
                     conn.execute("ROLLBACK")
                     return {"ok": True, "lease": None}
+                deadline = _verify_deadline(conn, lease["lease_id"], now, *scope)
                 conn.execute("COMMIT")
                 return {
                     "ok": True,
@@ -396,7 +423,7 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
                         "expectedIno": int(lease["expected_ino"]),
                         "runId": lease["run_id"],
                         "verifyMaterial": json.loads(lease["material_json"]),
-                        "deadline": _time_epoch(now) + LEASE_SECONDS,
+                        "deadline": deadline,
                     },
                 }
             except Exception:
@@ -439,11 +466,12 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
                 "FROM native_verify_leases WHERE lease_id=?",
                 (lease_id,),
             ).fetchone()
-        if row is None:
-            return {"ok": False, "code": "verify_lease_unknown"}
-        lease = _row_to_dict(row)
-        if (lease["state"] != "claimed" or lease["run_id"] != run_id
-                or time.time() >= _time_epoch(lease["updated_at"]) + LEASE_SECONDS):
+            if row is None:
+                return {"ok": False, "code": "verify_lease_unknown"}
+            lease = _row_to_dict(row)
+            cutoff = _verify_deadline(conn, lease_id, lease["updated_at"],
+                                      lease["task_id"], lease["role"], lease["attempt_no"])
+        if lease["state"] != "claimed" or lease["run_id"] != run_id or time.time() >= cutoff:
             return {"ok": False, "code": "verify_lease_stale"}
 
         wt_root = Path(lease["worktree_root"])
@@ -464,7 +492,6 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
         except Exception:
             acl_err = "verify_worktree_acl_violation"
 
-        cutoff = _time_epoch(lease["updated_at"]) + LEASE_SECONDS
         actual_wt_sha = ""
         if not acl_err:
             try:
@@ -511,6 +538,8 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
             "verifyRequiredPassed": vreq if type(vreq) is int else 0,
             "verifyPassedCount": vcnt if type(vcnt) is int else 0,
             "sandboxSid": result.get("sandboxSid") if isolated else "",
+            **({"verifyFailure": result["verifyFailure"]} if isolated
+               and valid_verify_failure(result.get("verifyFailure")) else {}),
         }
         now = utcnow()
         new_state = "finished" if accepted else "rejected"
@@ -548,8 +577,8 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
                 raise
 
         if not accepted:
-            attempt = service.attempt(lease["task_id"], lease["role"], int(lease["attempt_no"]))
-            if attempt is not None:
+            if (attempt["state"] in ("claimed", "delivered", "needs_verification")
+                    and attempt.get("write_state") not in ("stopped", "closed")):
                 service._hold_manual_worktree(attempt, reason_code=reason_code)
             return {"ok": True, "state": "rejected", "leaseId": lease_id, "reasonCode": reason_code}
         return {"ok": True, "state": "finished", "leaseId": lease_id}
@@ -576,7 +605,7 @@ def execute_lease(
     """Execute declarative verifyMaterial inside sealed worktree under isolated temp/PYTHONDONTWRITEBYTECODE=1."""
     from .admin_auth import directory_physical_identity
     from .readable_diff import redact_secrets_only
-    from .verify_hooks import VerifyHookError, _is_reparse_or_symlink, run_lease_verify_hooks
+    from .verify_hooks import VerifyHookError, _is_reparse_or_symlink, run_lease_verify_hooks, verify_failure_from_checks
 
     wt_root = Path(str(lease.get("worktreeRoot") or ""))
     run_id = str(lease.get("runId") or "")
@@ -631,7 +660,9 @@ def execute_lease(
     except (OSError, ValueError, KeyError):
         return {**fail_base, "reasonCode": "verifier_isolation_unavailable", "failedSummary": ""}
 
+    failure = verify_failure_from_checks(raw, require_all=True)
     return {
+        **({"verifyFailure": failure} if failure else {}),
         "ok": bool(raw.get("ok")),
         "passed": bool(raw.get("passed")),
         "reasonCode": str(raw.get("reasonCode") or ""),

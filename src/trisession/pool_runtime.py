@@ -116,11 +116,13 @@ def _materialize(service, task_id, parent, draft, definition, role, run):
 
 def prepare_take(service, deployment, role, request, cli_identity):
     """Reserve before any launch. An already issued lease is never reassigned."""
-    from .headless_coordinator import registered_cli_identity, runner_online
+    from .headless_coordinator import dsh_sandbox_degraded, registered_cli_identity, runner_online
     from .shared_task_start import _require_approved_plan, approved_card
 
     with service.store.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if role == "dsh" and dsh_sandbox_degraded(service, cli_identity):
+            return request
         if role in dispatch_pool.occupied_attempt_roles(conn):
             return request
         parents = active_parent_tasks(conn)
@@ -154,7 +156,8 @@ def prepare_take(service, deployment, role, request, cli_identity):
             pinned_identities = card.get("cliExecutionIdentities", {})
             online_roles = {candidate for candidate in roles if candidate in pinned_identities
                             and runner_online(service, candidate)
-                            and registered_cli_identity(service, candidate) == pinned_identities[candidate]}
+                            and registered_cli_identity(service, candidate) == pinned_identities[candidate]
+                            and (candidate != "dsh" or not dsh_sandbox_degraded(service))}
             conn.execute("SAVEPOINT allocate_card")
             try:
                 item = dispatch_pool.allocate(conn, parent, draft, role, run, online_roles=online_roles,
@@ -231,14 +234,17 @@ def _checkout_unchanged(service, attempt, root):
 def _settle_run(service, deployment, task_id, draft, execution, role, run):
     from .headless_coordinator import _lease, public_reason
     from .shared_task_start import _require_approved_plan
+    from .headless_coordinator import _remember_dsh_sandbox_failure
     from .task_stop_closeout import failed_before_claim, managed_runner_finished, runner_interrupted_sealed
 
     lead = draft.get("leadRole", "codex")
     attempt = service.store.row("attempts", task_id=execution, role=role, attempt_no="1")
-    if not attempt or attempt["state"] not in ("needs_verification", "handed_back"):
+    if not attempt:
         return False
     lease = _lease(attempt)
     if lease.get("run") != run:
+        return False
+    if attempt["state"] not in ("needs_verification", "handed_back"):
         return False
     root, acl, frozen = service._manual_worktree_acl(attempt)
     # Never reopen the failed directory or trust the runner to seal it.
@@ -288,7 +294,12 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
             or (role == "dsh" and underlying == "headless_sandbox_failed")
         ):
             reason = result["reason"] = underlying
-        lease = {**lease, "state": "failed", "diagnostic": {"reasonCode": reason}}
+            _remember_dsh_sandbox_failure(service, role, lease, observed, reason)
+        from .verify_hooks import stored_verify_failure
+
+        failure = stored_verify_failure(lease, reason)
+        lease = {**lease, "state": "failed", "diagnostic": {"reasonCode": reason,
+                 **({"verifyFailure": failure} if failure else {})}}
 
     def completed(conn):
         _require_approved_plan(conn, service, deployment, task_id)

@@ -703,7 +703,7 @@ _SANDBOX_FAILED = re.compile(
     re.I,
 )
 _DSH_SANDBOX_ACL_RE = re.compile(
-    r"(?:windows-acl\s+workspace\s+grant\s+failed|sandbox-local:\s*windows-acl)",
+    r"\bwindows-acl\s+workspace\s+grant\s+failed\b",
     re.I,
 )
 _WAITING_BG_RE = re.compile(
@@ -755,9 +755,9 @@ def _dsh_sandbox_event_failed(event) -> bool:
         return False
     etype = str(event.get("type") or event.get("event") or "").lower()
     is_err = (
-        bool(event.get("is_error"))
+        event.get("is_error") is True
         or bool(event.get("error"))
-        or etype in ("error", "tool_error", "tool.error", "tool_result", "result")
+        or etype in ("error", "tool_error", "tool.error")
         or str(event.get("status") or "").lower() in ("error", "failed", "failure", "denied")
     )
     if not is_err:
@@ -766,6 +766,13 @@ def _dsh_sandbox_event_failed(event) -> bool:
         if any(_DSH_SANDBOX_ACL_RE.search(text) for text in _iter_nested_strings(event.get(key))):
             return True
     return False
+
+
+def _dsh_acl_failure(result):
+    if _DSH_SANDBOX_ACL_RE.search(result.stderr.decode("utf-8", errors="replace")):
+        return True
+    return any(_dsh_sandbox_event_failed(event)
+               for event in _parse_jsonl_events(result.stdout.decode("utf-8-sig", errors="replace")))
 
 
 def _live_sandbox_watcher(role, abort_event, *, threshold=_CODEX_LIVE_SANDBOX_ABORT_HITS):
@@ -1556,6 +1563,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
     stdout, stderr, code, native_id = b"", b"", 0, None
     reason, win_error = "worktree_identity", None
     verify_extra: dict[str, object] = {}
+    verify_failure = None
+    salvaged_session_override = False
     patch_dir = None
     run_resources = ExitStack()
     receipt_identity = {}
@@ -1642,15 +1651,21 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         reason = "spawn_error"
         verify_material = effective_run.get("verifyMaterial") if isinstance(effective_run, dict) else None
         raw_deadline = effective_run.get("deadline") if isinstance(effective_run, dict) else None
-        if raw_deadline is not None and type(raw_deadline) in (int, float) and math.isfinite(float(raw_deadline)):
+        card_timeout = effective_run.get("timeoutSeconds", RUN_TIMEOUT)
+        if "timeoutSeconds" in effective_run and (type(card_timeout) is not int or not 300 <= card_timeout <= 2700):
+            raise ValueError("bad_card_timeout")
+        if type(raw_deadline) in (int, float) and math.isfinite(float(raw_deadline)):
             raw_rem = float(raw_deadline) - time.time()
-            job_budget = 0.0 if raw_rem <= 0.0 else min(float(RUN_TIMEOUT), float(raw_rem))
+            job_budget = 0.0 if raw_rem <= 0.0 else min(float(card_timeout), float(raw_rem))
         else:
             raw_rem = effective_run.get("remainingSeconds", RUN_TIMEOUT) if isinstance(effective_run, dict) else RUN_TIMEOUT
             if type(raw_rem) in (int, float) and math.isfinite(float(raw_rem)):
-                job_budget = 0.0 if float(raw_rem) <= 0.0 else min(float(RUN_TIMEOUT), float(raw_rem))
+                job_budget = 0.0 if float(raw_rem) <= 0.0 else min(float(card_timeout), float(raw_rem))
             else:
-                job_budget = float(RUN_TIMEOUT)
+                job_budget = float(card_timeout)
+        can_salvage = (verify_material is not None and effective_run.get("allowTimeoutSalvage") is True
+                       and "poolCardId" in effective_run and type(raw_deadline) in (int, float)
+                       and math.isfinite(raw_deadline))
         job_deadline = time.monotonic() + job_budget
         prior_turns = int(effective_run.get("resumeTurns") or 0) if _valid_resume_session_id(role, effective_run) else 0
         raw_max_rework = effective_run.get("maxReworkTurns", 1) if verify_material is not None else 1
@@ -1682,6 +1697,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             launched_at = time.monotonic()
             sandbox_abort = threading.Event() if role in ("codex", "dsh") else None
             kwargs = {"env": env, "stall_timeout": STALL_TIMEOUT_SECONDS}
+            if role in ("zcode", "kimicode", "antigravity"):
+                kwargs["output_limit"] = 64 * 1024 * 1024
             codex_obs = _live_sandbox_watcher(role, sandbox_abort) if sandbox_abort is not None else None
             if codex_obs is not None and progress_tracker is not None:
                 def _combined_output(stream, chunk):
@@ -1698,7 +1715,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 kwargs["is_waiting_background"] = progress_tracker.is_waiting_background
             is_cancelled = (lambda: stop.is_set() or sandbox_abort.is_set()) if sandbox_abort is not None else stop.is_set
             try:
-                res = run_headless_process(argv, workspace, timeout=min(float(RUN_TIMEOUT), remaining),
+                res = run_headless_process(argv, workspace, timeout=remaining,
                                            cancelled=is_cancelled, **kwargs)
                 if (sandbox_abort is not None and sandbox_abort.is_set() and not stop.is_set()
                         and (res.status == "cancelled" or res.exit_code != 0)):
@@ -1745,8 +1762,9 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             reused = bool(_valid_resume_session_id(role, turn_run))
             session_turns = session_turns + 1 if reused else 1
             rework_turns = turn_idx
+            verify_failure = None
             pre_turn_tree_sig = (_snapshot_worktree_state(workspace, job_deadline, stop.is_set)
-                                 if turn_idx == 1 and used_cached_session and reused else None)
+                                 if can_salvage or (turn_idx == 1 and used_cached_session and reused) else None)
             _emit_desktop_event(on_event, task_id=task_id, role=role, kind="worker_progress",
                                 text=f"{role} headless CLI job started (turn {turn_idx})",
                                 meta={"runId": effective_run.get("id"),
@@ -1788,7 +1806,45 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     stdout, stderr, code = result.stdout, result.stderr, result.exit_code
                     cur_ctx_ratio = _measure_worker_context_ratio(stdout, sum(map(len, argv)) + len(stdout))
                     outcome, reason, native_id = _worker_outcome(role, result)
-                if outcome != "completed":
+                if outcome == "timed_out" and can_salvage and not stop.is_set() and pre_turn_tree_sig is not None:
+                    salvage_deadline = time.monotonic() + min(120.0, raw_deadline - time.time() - 60.0)
+                    post_turn_tree_sig = _snapshot_worktree_state(workspace, salvage_deadline, stop.is_set)
+                    if (post_turn_tree_sig is not None and post_turn_tree_sig != pre_turn_tree_sig
+                            and not stop.is_set() and _worker_diagnostic(result) is None):
+                        try:
+                            salvage = verify_hooks.run_lease_verify_hooks(
+                                workspace, verify_material, deadline_mono=salvage_deadline, cancelled=stop.is_set,
+                            )
+                        except verify_hooks.VerifyHookError:
+                            salvage = {}
+                        checks = salvage.get("checks") or []
+                        if (salvage.get("configured") is True and salvage.get("ok") is True
+                                and not salvage.get("blockedHandback") and salvage.get("worktreeSha256")
+                                and checks and all(check.get("ok") is True for check in checks)
+                                and not stop.is_set() and time.monotonic() < salvage_deadline):
+                            try:
+                                native_id = session_id(role, stdout.decode("utf-8-sig"))
+                            except (UnicodeError, ValueError):
+                                native_id = None
+                            if not isinstance(native_id, str) or not 0 < len(native_id) <= 256:
+                                native_id = "salvaged:" + str(effective_run["id"])
+                                salvaged_session_override = True
+                            outcome, reason, code = "completed", "completed", 0
+                            verify_extra = {
+                                "verifyConfigSha256": salvage["configSha256"],
+                                "verifyPassedCount": salvage["passedCount"],
+                                "verifyRequiredPassed": salvage["requiredPassedCount"],
+                                "verifyRunId": str(effective_run["id"]),
+                                "verifyWorktreeSha256": salvage["worktreeSha256"],
+                                "salvagedAfterTimeout": True,
+                            }
+                        else:
+                            verify_failure = verify_hooks.verify_failure_from_checks(salvage, require_all=True)
+                if stop.is_set():
+                    outcome, reason, native_id = "cancelled", "cancelled", None
+                    verify_failure = None
+                    verify_extra.clear()
+                if outcome != "completed" or verify_extra.get("salvagedAfterTimeout"):
                     break
 
             last_turn_sid = native_id.strip()
@@ -1806,7 +1862,12 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 if v_res.get("configured"):
                     if v_res.get("blockedHandback"):
                         r_code = str(v_res.get("reasonCode") or "verify_hook_failed")
-                        rework_feedback = str(v_res.get("failedSummary") or r_code)
+                        verify_failure = verify_hooks.verify_failure_from_checks(v_res)
+                        if verify_failure:
+                            name, check_exit = verify_failure["checkName"], verify_failure["exitCode"]
+                            rework_feedback = f"{name}(exit={check_exit}): {verify_failure['outputPreview'][:400]}"
+                        else:
+                            rework_feedback = r_code
                         if r_code == "cancelled" or stop.is_set():
                             outcome, reason, native_id = "cancelled", "cancelled", None
                             break
@@ -1865,7 +1926,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         if patch_dir is not None:
             patch_dir.cleanup()
     if isinstance(session_cache, dict):
-        if (outcome == "completed" and role in _SESSION_REUSE_ROLES
+        if (outcome == "completed" and not salvaged_session_override and role in _SESSION_REUSE_ROLES
                 and isinstance(native_id, str) and _SAFE_SESSION_ID_RE.fullmatch(native_id.strip())):
             if session_turns >= SESSION_REUSE_MAX_TURNS or cur_ctx_ratio >= SESSION_REUSE_CONTEXT_CAP:
                 session_cache.pop(role, None)
@@ -1892,12 +1953,18 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                "sessionSha256": hashlib.sha256(native_id.encode()).hexdigest() if outcome == "completed" else "",
                **verify_extra, **receipt_identity,
                **({"win32Error": win_error} if type(win_error) is int and 0 < win_error < 2**32 else {})}
+    if verify_failure and (outcome == "timed_out" or outcome == "cli_failed"
+                           and reason in ("verify_hook_failed", "verify_hook_timeout")):
+        receipt["verifyFailure"] = verify_failure
     if outcome == "completed" or reason in ("verify_hook_failed", "verify_hook_timeout"):
         observed = _worker_diagnostic(result)
         if observed:
             # A successful turn can include a refused tool. Resolve it against the sealed diff.
             field = "sandboxFailureObserved" if observed == "sandbox_failed" else "toolPermissionDeniedObserved"
             receipt[field] = True
+    if (role == "dsh" and (reason == "sandbox_failed" or receipt.get("sandboxFailureObserved"))
+            and _dsh_acl_failure(result)):
+        receipt["dshSandboxAclFailed"] = True
     if outcome == "completed":
         actual = _actual_model(role, stdout, native_id)
         if actual:
@@ -1978,7 +2045,8 @@ class _WorkerRun:
         response = call(role, "headless_finish", runId=self.run_id, result=self.finish_result)
         if response is None:
             return False
-        if not response or response.get("code") in ("headless_storage_unavailable", "pipe_handler_error"):
+        if (not response or response.get("state") == "verifying"
+                or response.get("code") in ("headless_storage_unavailable", "pipe_handler_error")):
             # Retain the exact stop evidence and keep this role occupied while the ledger recovers.
             self.finish_retry_at = time.monotonic() + self.finish_retry_delay
             self.finish_retry_delay = min(2 * self.finish_retry_delay, IDLE_WAIT_SECONDS)

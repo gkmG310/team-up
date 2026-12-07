@@ -70,6 +70,7 @@ def dispatch_help():
                               "items": {"type": "string", "maxLength": 131}},
                     "summary": {"type": "string", "minLength": 1, "maxLength": 1200},
                     "maxAttempts": {"type": "integer", "minimum": 1, "maximum": 3, "default": 3},
+                    "timeoutSeconds": {"type": "integer", "minimum": 300, "maximum": 2700, "default": 1800},
                 },
             }},
             "rescueByLead": {"type": "boolean", "default": True},
@@ -418,13 +419,14 @@ class Workbench:
                     "invalid_exclusive_path": "participants[].paths 仅支持安全相对路径、目录前缀及末尾 / 或 /**。",
                     "external_write_paths_required": "外部项目至少有一名写入端的 participants[].paths 需要包含文件或目录。",
                     "cli_write_paths_overlap": "participants[].paths 中存在重复或包含关系。",
+                    "bad_card_timeout": "cards[].timeoutSeconds 须为 300 到 2700 秒的整数。",
                 }
                 roles = {"codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode"}
                 choices = roles | {"auto", "strict", "default", "turbo"}
                 allowed_fields = {
                     "modelOverrides", "effortOverrides", "executionModes",
                     "cards", "cardId", "title", "summary", "paths",
-                    "eligibleRoles", "maxAttempts", "verifyCommands",
+                    "eligibleRoles", "maxAttempts", "verifyCommands", "timeoutSeconds",
                 }
                 details = {}
                 for field, accepted in (("role", roles), ("field", allowed_fields),
@@ -947,6 +949,7 @@ def run(args, wb):
                         "reasonCode": card.get("reasonCode"),
                         "reasonZh": card.get("reasonZh"),
                         "commitSha": card.get("commitSha"),
+                        **({"verifyFailure": card["verifyFailure"]} if "verifyFailure" in card else {}),
                     }
                     if lp:
                         entry["liveProgress"] = {

@@ -96,6 +96,10 @@ class SixProductionFlowTests(unittest.TestCase):
         self.run_flow(("zcode",), headless=True, pool=True,
                       exclusive_paths={"zcode": ["src/worktrees/zcode_slice_1.py"]})
 
+    def test_timed_out_pool_card_requires_independent_verification_before_signed_handback(self):
+        self.run_flow(("zcode",), headless=True, pool="salvage",
+                      exclusive_paths={"zcode": ["src/worktrees/zcode_slice_1.py"]})
+
     def test_antigravity_summary_and_isolated_codex_writer_to_independent_signature(self):
         self.run_flow(("codex",), headless=True, lead="antigravity", exclusive_paths={"codex": ["artifact.txt"]})
 
@@ -181,6 +185,8 @@ class SixProductionFlowTests(unittest.TestCase):
                                      "cardId": "test-card", "title": "Write a marker", "eligibleRoles": [worker],
                                      "paths": [artifact_relpath], "summary": "Write a marker", "maxAttempts": 1,
                                  }])
+        if pool == "salvage":
+            fixture.draft["cards"][0].update(timeoutSeconds=300, verifyCommands=[["python", "-V"]], maxAttempts=2)
         if pool == "partial":
             fixture.draft.update(executionModes={role: "cli" for role in executors}, rescueByLead=True,
                                  allowPartialAcceptance=True, cards=[
@@ -209,6 +215,10 @@ class SixProductionFlowTests(unittest.TestCase):
         dep = fixture.deployment
         dep.update(production_mode=True, state_root=str(parent), service_sid="fixture-coordinator",
                    acceptor_client_sid=signer_sid, attempt_worktree={"pilot_base": live.base if live else "0" * 40})
+        if pool == "salvage":
+            verifier_sid = "S-1-5-21-1000-1000-1000-2999"
+            dep["verifier_client_sid"] = verifier_sid
+            verifier = replace(signer, user_sid=verifier_sid, app_container=False)
         if broker_worktrees:
             def git(*args):
                 return subprocess.run(["git", *map(str, args)], check=True, capture_output=True,
@@ -218,7 +228,7 @@ class SixProductionFlowTests(unittest.TestCase):
             main, staging, attempts_dir = repo_parent / "main", repo_parent / "staging.git", repo_parent / "attempts"
             git("init", main)
             (main / "source.txt").write_text("base", encoding="utf-8")
-            if zcode_worker:
+            if zcode_worker and pool != "salvage":
                 import sys
 
                 verify_config = {"version": 1, "checks": [{
@@ -735,7 +745,7 @@ class SixProductionFlowTests(unittest.TestCase):
                         self.assertTrue(take.get("run"), take)
                         if pool:
                             self.assertEqual(take["run"]["poolCardId"], "test-card")
-                            self.assertEqual(take["run"]["maxReworkTurns"], 1)
+                            self.assertEqual(take["run"]["maxReworkTurns"], 2 if take["run"]["verifyMaterial"] else 1)
                             wave_id = task_b if parallel_wave and role == "opencode" else task
                             marker_path = "wave-b.txt" if wave_id != task else artifact_relpath
                             artifact = Path(take["run"]["workspace"]) / marker_path
@@ -780,8 +790,44 @@ class SixProductionFlowTests(unittest.TestCase):
                             import threading
                             from scripts import headless_desktop
 
+                            if pool == "salvage":
+                                from trisession.headless_coordinator import _lease
+
+                                run_spec = take["run"]
+                                self.assertEqual(run_spec["maxReworkTurns"], 2)
+                                self.assertEqual(run_spec["timeoutSeconds"], 300)
+                                failure = {"checkName": "card-verify-1", "exitCode": 1, "mutatedWorktree": False,
+                                           "timedOut": False, "outputPreview": "expected fixture marker"}
+                                refused = {**readback, "outcome": "cli_failed", "reasonCode": "verify_hook_failed",
+                                           "sessionSha256": "", "verifyFailure": failure}
+                                blocked = broker("headless_finish", runId=run_id, result=refused)
+                                self.assertEqual(blocked["code"], "verify_hook_failed", blocked)
+                                start.advance(svc, dep)
+                                from trisession.snapshot import build_shared_snapshot
+
+                                card, = build_shared_snapshot(svc, production=True, task_id=task, zcode_enrolled=True)[
+                                    "task"]["dispatchPool"]["cards"]
+                                self.assertEqual(card["verifyFailure"], failure)
+                                self.assertEqual(card["runs"][0]["verifyFailure"], failure)
+                                self.assertEqual(card["status"], "queued")
+                                take = broker("headless_take", runId=digest("salvage-retry"))
+                                self.assertIn("expected fixture marker", take["run"]["reworkFeedback"])
+                                self.assertNotEqual(run_spec["workspace"], take["run"]["workspace"])
+                                self.assertEqual(_lease(svc.attempt(run_spec["taskId"], role, 1))["state"], "failed")
+                                run_id = take["run"]["id"]
+                                artifact = Path(take["run"]["workspace"]) / artifact_relpath
+
+                            from trisession.headless_job import HeadlessProcessResult
+
+                            def write_then_timeout(*args, **kwargs):
+                                artifact.parent.mkdir(parents=True, exist_ok=True)
+                                artifact.write_text("zcode isolated CLI edit", encoding="utf-8")
+                                return HeadlessProcessResult("timeout", 1, b"", b"")
+
                             with patch("trisession.cli_trust._expected_path", return_value=zcode_exe), \
-                                    patch.object(headless_desktop, "_zcode_expected_exe", return_value=zcode_exe):
+                                    patch.object(headless_desktop, "_zcode_expected_exe", return_value=zcode_exe), \
+                                    (patch.object(headless_desktop, "run_headless_process", side_effect=write_then_timeout)
+                                     if pool == "salvage" else nullcontext()):
                                 tampered = headless_desktop.run_job(
                                     role, {**zcode_pin, "entrySha256": "0" * 64}, repo_parent, take["run"],
                                     threading.Event(), allow_opt_in=True,
@@ -795,6 +841,43 @@ class SixProductionFlowTests(unittest.TestCase):
                             self.assertEqual(readback["verifyRequiredPassed"], 1)
                             self.assertEqual(readback["verifyRunId"], run_id)
                             finish = broker("headless_finish", runId=run_id, result=readback)
+                            if pool == "salvage":
+                                from trisession import verifier_runner, verify_hooks
+                                from trisession.verifier_sandbox import lease_package_sid
+
+                                self.assertIs(readback["salvagedAfterTimeout"], True)
+                                self.assertEqual(finish, {"ok": True, "state": "verifying"})
+                                self.assertEqual(broker("headless_finish", runId=run_id, result=readback), finish)
+                                self.assertEqual(broker("headless_finish", runId=run_id,
+                                                       result={**readback, "outputSha256": "f" * 64})["code"],
+                                                 "headless_result_changed")
+                                execution_id = take["run"]["taskId"]
+                                self.assertIsNone(svc._attempt_receipt(execution_id, role, 1, "handback", "accepted"))
+
+                                def independent_check(lease, **kwargs):
+                                    self.assertEqual(lease["verifyMaterial"]["checks"][0]["command"], ["python", "-V"])
+                                    checked = verify_hooks.run_lease_verify_hooks(
+                                        lease["worktreeRoot"], lease["verifyMaterial"],
+                                    )
+                                    return {"ok": checked["ok"], "passed": checked["passed"], "verifyRunId": lease["runId"],
+                                            "verifyConfigSha256": checked["configSha256"],
+                                            "verifyWorktreeSha256": checked["worktreeSha256"],
+                                            "verifyPassedCount": checked["passedCount"],
+                                            "verifyRequiredPassed": checked["requiredPassedCount"],
+                                            "sandboxSid": lease_package_sid(lease["runId"])}
+
+                                self.assertFalse(svc.handle_coordinator_pipe_request({"op": "verify_take"}, fixture.medium)["ok"])
+                                with patch.object(verifier_runner, "execute_lease", side_effect=independent_check):
+                                    verified = verifier_runner.run_once(
+                                        lambda req: svc.handle_coordinator_pipe_request(req, verifier))
+                                self.assertEqual(verified.get("state"), "finished", verified)
+                                start.advance(svc, dep)
+                                with svc.store.connect() as conn:
+                                    states = conn.execute("SELECT state FROM native_verify_leases").fetchall()
+                                    self.assertEqual([row[0] for row in states], ["consumed"])
+                                hooks = json.loads(svc.attempt(execution_id, role, 1)["worktree_json"])["verificationHooks"]
+                                self.assertEqual(hooks["declarativeAttestation"], "independent_low_priv_verifier_bound")
+                                finish = broker("headless_status", runId=run_id)
                         elif broker_worktrees:
                             artifact.write_text("isolated worker edit", encoding="utf-8")
                             finish = broker("headless_finish", runId=run_id, result=readback)

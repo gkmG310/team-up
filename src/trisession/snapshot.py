@@ -680,6 +680,8 @@ _ID_FIELDS = {"id", "taskId", "attemptId", "receiptId", "messageId", "currentAtt
 _DYNAMIC_MAPS = {"artifactRefs", "artifactVerifications", "evidenceVerifications",
                  "sessions", "expectedSubtaskIds", "artifactHashes"}
 _PUBLIC_KEYS = {
+    "verifyFailure", "checkName", "exitCode", "mutatedWorktree", "timedOut", "outputPreview",
+    "sandboxDegraded", "degradedReason",
     "approvalPolicy", "wakeDiagnostic", "reasonCode", "win32Error", "writeRequired", "handedBack",
     "bindingSessions", "generation", "verifiedUntil", "bindingMode", "executionMode", "cliReady", "desktopReady",
     "contractVersion", "contractStatus", "synthetic", "scenarioId", "snapshotAt",
@@ -897,7 +899,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
     snapshot["snapshotAt"] = utcnow()
     role_names = EXTENDED_SHARED_ROLE_NAMES if production and zcode_enrolled else SHARED_ROLE_NAMES
     if production:
-        from .headless_coordinator import SUPPORTED_CLI_ROLES, public_diagnostic
+        from .headless_coordinator import SUPPORTED_CLI_ROLES, dsh_sandbox_status, public_diagnostic
         from .shared_task_start import EXECUTION_MODE_ROLES, approval_policy, execution_capabilities
 
         with service.store.connect() as conn:
@@ -926,6 +928,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
                              "sessionRef": _public_ref("SN", identity) if identity else "",
                              "generation": str(binding.get("generation") or ""),
                              "verifiedUntil": expiry.isoformat(timespec="seconds") if expiry else "",
+                             **dsh_sandbox_status(runtime, role),
                              **(execution_capabilities(runtime, role, snapshot["approvalPolicy"],
                                                        binding=binding, read_store=service.store)
                                 if role in EXECUTION_MODE_ROLES else {})})

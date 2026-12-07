@@ -31,6 +31,8 @@ RUNNER_FRESH_SECONDS = 15
 RUNNER_INSTANCE_GRACE_SECONDS = 15.0
 RUNNER_HEARTBEAT_STALE_SECONDS = 180.0
 MODEL_CATALOG_TTL = 75
+DSH_SANDBOX_COOLDOWN_SECONDS = 1800
+DSH_SANDBOX_DEGRADED = "dsh_windows_sandbox_degraded"
 HEX = re.compile(r"[a-f0-9]{64}")
 RUNNER_INSTANCE_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 OUTCOMES = ("completed", "timed_out", "stalled", "cancelled", "output_limit", "cli_failed", "launch_failed")
@@ -172,6 +174,7 @@ def initialize(service, deployment, config_dir):
     service._headless_runner_live = {}
     service._headless_model_catalogs = {}
     service._headless_cli_identities = {}
+    service._headless_salvage_callers = {}
 
 
 def runner_online(service, role):
@@ -215,6 +218,31 @@ def registered_cli_identity(service, role):
     if item and time.monotonic() - item[0] < MODEL_CATALOG_TTL:
         return dict(item[1])
     return None
+
+
+def dsh_sandbox_degraded(service, identity=None):
+    failure = getattr(service, "_dsh_sandbox_failure", None)
+    current = identity if identity is not None else registered_cli_identity(service, "dsh")
+    return bool(failure and current and (current["cliSha256"], current["cliVersion"]) == failure[0]
+                and time.monotonic() < failure[1])
+
+
+def dsh_sandbox_status(service, role):
+    return ({"sandboxDegraded": True, "degradedReason": DSH_SANDBOX_DEGRADED}
+            if role == "dsh" and dsh_sandbox_degraded(service) else {})
+
+
+def _remember_dsh_sandbox_failure(service, role, lease, result, code):
+    # Only an authenticated DSH receipt bound to the granted CLI identity can trip this cooldown.
+    identity = result.get("cliIdentity")
+    if (role == "dsh" and getattr(service, "_production_mode", False)
+            and code == "headless_sandbox_failed" and result.get("dshSandboxAclFailed") is True
+            and cli_identity_is_valid(identity)
+            and identity == lease.get("cliIdentity")):
+        service._dsh_sandbox_failure = (
+            (identity["cliSha256"], identity["cliVersion"]),
+            time.monotonic() + DSH_SANDBOX_COOLDOWN_SECONDS,
+        )
 
 
 def _remember_models(service, role, catalog, efforts=None, selection_digest=None):
@@ -303,7 +331,7 @@ def _result_valid(result):
     telemetry_fields = {"reworkTurns", "sessionReusedCount", "sessionResetCount", "contextRatioMilli", "runtimeMs"}
     observed = {"toolPermissionDeniedObserved", "sandboxFailureObserved"}
     optional = {"reasonCode", "win32Error", "actualModel", "cliIdentity", "finalSummary"} | observed
-    optional |= verify_fields | telemetry_fields
+    optional |= verify_fields | telemetry_fields | {"verifyFailure", "salvagedAfterTimeout", "dshSandboxAclFailed"}
     if not required <= result.keys() <= required | optional:
         return False
     if "cliIdentity" in result and not cli_identity_is_valid(result["cliIdentity"]):
@@ -312,6 +340,11 @@ def _result_valid(result):
     diagnostic_allowed = (outcome == "completed" or outcome == "cli_failed"
                           and result.get("reasonCode") in ("verify_hook_failed", "verify_hook_timeout"))
     if any(not diagnostic_allowed or result[key] is not True for key in observed & result.keys()):
+        return False
+    if "dshSandboxAclFailed" in result and (
+            result["dshSandboxAclFailed"] is not True or not (
+                outcome == "cli_failed" and result.get("reasonCode") == "sandbox_failed"
+                or diagnostic_allowed and result.get("sandboxFailureObserved") is True)):
         return False
     if "actualModel" in result:
         from .model_probe import validate_model_override
@@ -357,6 +390,16 @@ def _result_valid(result):
                 or type(vcnt) is not int or type(vreq) is not int
                 or not (0 <= vreq <= vcnt <= 32)):
             return False
+    if "verifyFailure" in result:
+        from .verify_hooks import valid_verify_failure
+
+        failed_verification = outcome == "cli_failed" and reason in ("verify_hook_failed", "verify_hook_timeout")
+        if (not (failed_verification or outcome == "timed_out")
+                or not valid_verify_failure(result["verifyFailure"])):
+            return False
+    if "salvagedAfterTimeout" in result and (
+            result["salvagedAfterTimeout"] is not True or outcome != "completed" or present_verify != verify_fields):
+        return False
     telemetry_bounds = {
         "reworkTurns": (1, 4),
         "sessionReusedCount": (0, 3),
@@ -383,7 +426,9 @@ def _result_diagnostic(result):
         code = f"headless_cli_exit_{result['exitCode']}"
     else:
         code = "headless_" + reason
-    return {"reasonCode": code, **({"win32Error": result["win32Error"]} if "win32Error" in result else {})}
+    return {"reasonCode": code,
+            **({"win32Error": result["win32Error"]} if "win32Error" in result else {}),
+            **({"verifyFailure": result["verifyFailure"]} if "verifyFailure" in result else {})}
 
 
 _PUBLIC_DIAGNOSTIC_CODES = frozenset(
@@ -629,7 +674,8 @@ def reclaim_orphaned_leases(
         if phase not in ("claimed", "needs_verification"):
             continue
         lease = _lease(attempt)
-        if lease.get("state") != "issued" or not lease.get("poolCardId"):
+        if (lease.get("state") != "issued" or not lease.get("poolCardId")
+                or lease.get("salvageVerifierLeaseId")):
             continue
         lease_runner = lease.get("runnerInstanceId")
         if not isinstance(lease_runner, str) or not RUNNER_INSTANCE_ID_RE.fullmatch(lease_runner):
@@ -700,15 +746,24 @@ def reclaim_orphaned_leases(
     return reclaimed
 
 
-def expire(service):
+def expire(service, deployment=None):
     from .task_stop_closeout import failed_before_claim, runner_interrupted_sealed
 
     reclaim_orphaned_leases(service)
     now = time.time()
     for attempt in service.store.rows("attempts"):
-        if attempt["state"] not in ("manual_awaiting_claim", "claimed") or not _is_headless(attempt):
+        if not _is_headless(attempt):
             continue
         lease = _lease(attempt)
+        if (deployment is not None and lease.get("state") == "issued" and lease.get("salvageVerifierLeaseId")
+                and attempt["state"] in ("claimed", "needs_verification")):
+            try:
+                advance_salvage(service, deployment, attempt, lease)
+            except (DomainError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                pass
+            continue
+        if attempt["state"] not in ("manual_awaiting_claim", "claimed"):
+            continue
         if lease.get("state") in ("failed", "finished") and (
                 _result_valid(lease.get("result"))
                 or failed_before_claim(service, attempt, lease)
@@ -769,6 +824,7 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
             raise DomainError(exc.code, "项目冻结基线验证声明无效", exit_code=EXIT_BLOCKED) from None
     initial_ctx = 0.0
     ctx_source = "transcript_estimate"
+    dep_cfg = None
     try:
         dep_cfg, _ = service._load_deployment()
         if isinstance(dep_cfg, dict):
@@ -800,7 +856,18 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
         payload["run"]["cliPinDigest"] = lease["cliPinDigest"]
     if "poolCardId" in lease:
         payload["run"].update(poolCardId=lease["poolCardId"], poolTakeRequest=lease["poolTakeRequest"],
-                              maxReworkTurns=1)
+                              maxReworkTurns=2 if verify_material is not None else 1,
+                              timeoutSeconds=lease.get("poolTimeoutSeconds", RUN_TIMEOUT))
+        if lease.get("poolVerifyCommands") and verify_material is not None:
+            from .verifier_runner import validate_native_verify_material, verifier_sid_from_deployment
+
+            if verifier_sid_from_deployment(dep_cfg):
+                try:
+                    validate_native_verify_material(verify_material)
+                except VerifyHookError:
+                    pass
+                else:
+                    payload["run"]["allowTimeoutSalvage"] = True
         if lease.get("poolFeedback"):
             payload["run"]["reworkFeedback"] = lease["poolFeedback"]
     return payload
@@ -899,6 +966,8 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
         lease = _lease(attempt)
         if request_id not in (lease.get("run"), lease.get("poolTakeRequest")):
             continue
+        if lease.get("salvageVerifierLeaseId"):
+            return {"ok": False, "code": "headless_run_stale"}
         if (_is_headless(attempt) and attempt["state"] == "claimed" and lease.get("state") == "issued"
                 and lease.get("desktopSession") == caller.session_id and lease["deadline"] > time.time()
                 and _active(service, deployment, attempt)):
@@ -949,25 +1018,43 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
                     continue
                 pool_feedback = None
                 pool_verify_commands = None
+                pool_timeout = RUN_TIMEOUT
                 if pool_run:
                     old = conn.execute(
-                        "SELECT reason FROM dispatch_pool_runs WHERE task_id=? AND card_id=? AND reason IS NOT NULL "
-                        "AND reason NOT IN ('headless_runner_interrupted','headless_coordinator_interrupted') "
-                        "AND rescue=0 ORDER BY attempt DESC LIMIT 1",
+                        "SELECT r.reason,a.native_delivery_json FROM dispatch_pool_runs r "
+                        "LEFT JOIN attempts a ON a.task_id=r.execution_task_id AND a.role=r.role AND a.attempt_no='1' "
+                        "WHERE r.task_id=? AND r.card_id=? AND r.reason IS NOT NULL "
+                        "AND r.reason NOT IN ('headless_runner_interrupted','headless_coordinator_interrupted') "
+                        "AND r.rescue=0 ORDER BY r.attempt DESC LIMIT 1",
                         (pool_run[0], pool_run[1]),
                     ).fetchone()
                     if old and public_reason(old[0]):
+                        from .verify_hooks import stored_verify_failure
+
                         pool_feedback = old[0]
+                        try:
+                            prior_lease = json.loads(old[1] or "{}")
+                        except ValueError:
+                            prior_lease = {}
+                        if isinstance(prior_lease, dict):
+                            failure = stored_verify_failure(prior_lease, pool_feedback)
+                            if failure:
+                                name, code = failure["checkName"], failure["exitCode"]
+                                preview = failure["outputPreview"][:400]
+                                pool_feedback += f" [{name} exit={code}]: {preview}"
                     parent_card = approved_card(conn, pool_run[0])
                     if isinstance(parent_card, dict):
                         p_cards = (parent_card.get("draft") or {}).get("cards") or []
                         for c_def in p_cards:
-                            if isinstance(c_def, dict) and c_def.get("cardId") == pool_run[1] and c_def.get("verifyCommands"):
-                                pool_verify_commands = c_def["verifyCommands"]
+                            if isinstance(c_def, dict) and c_def.get("cardId") == pool_run[1]:
+                                pool_verify_commands = c_def.get("verifyCommands")
+                                pool_timeout = c_def.get("timeoutSeconds", RUN_TIMEOUT)
                                 break
             if pool_run:
                 lease["poolTakeRequest"] = request_id
                 lease["poolCardId"] = pool_run[1]
+                lease["poolTimeoutSeconds"] = pool_timeout
+                lease["deadline"] = time.time() + pool_timeout + 180
                 if pool_feedback:
                     lease["poolFeedback"] = pool_feedback
                 if pool_verify_commands:
@@ -1095,6 +1182,107 @@ def _compute_sealed_diff_stats(git_fn, repo: Path, root: Path, base: str, direct
     return {"files": len(changed), "insertions": insertions, "deletions": deletions}
 
 
+def _salvage_enqueue(service, caller, attempt, lease, result, root, acl, frozen, sealed_sha):
+    from .verify_hooks import VerifyHookError
+    from .verifier_runner import (
+        LEASE_SECONDS, SALVAGE_CLOSEOUT_GRACE, STOP_GRACE, enqueue_pending_lease, validate_distinct_verifier_sid,
+        validate_native_verify_material,
+    )
+    from .verifier_sandbox import lease_package_sid
+
+    config, _ = service._load_deployment()
+    sid = validate_distinct_verifier_sid(config or {})
+    if not sid:
+        raise VerifyHookError("headless_timed_out")
+    material = _export_attempt_verify_material(attempt, card_verify_commands=lease["poolVerifyCommands"])
+    validate_native_verify_material(material)
+    _require_lease_active(lease)
+
+    def grant(run_id):
+        acl.grant_read_only(root, sid, expected_root=frozen, package_sid=lease_package_sid(run_id))
+
+    verification = enqueue_pending_lease(
+        service, task_id=attempt["task_id"], role=attempt["role"], attempt_no=attempt["attempt_no"],
+        worktree_root=str(root), worktree_sha256=sealed_sha, material=material,
+        expected_root=frozen, prepare_acl=grant,
+    )
+    _record(service, attempt, {**lease, "result": result, "salvageVerifierLeaseId": verification["lease_id"],
+                               "workerDeadline": lease["deadline"],
+                               "deadline": time.time() + LEASE_SECONDS + STOP_GRACE + SALVAGE_CLOSEOUT_GRACE},
+            "headless.salvage_verification_queued")
+    service._headless_salvage_callers[lease["run"]] = caller
+    _touch_heartbeat(service, lease["run"])
+
+
+def _finish_salvage_failure(service, attempt, lease, result, reason, *, verify_failure=None):
+    diagnostic = {"reasonCode": reason, **({"verifyFailure": verify_failure} if verify_failure else {})}
+    attempt = _record(service, attempt, {**lease, "state": "failed", "result": result, "diagnostic": diagnostic},
+                      "headless.salvage_verification_failed")
+    service._hold_manual_worktree(attempt, reason_code=reason)
+    getattr(service, "_headless_salvage_callers", {}).pop(lease["run"], None)
+    clear_live_progress(service, lease["run"])
+    return {"ok": True, "state": "blocked", "code": reason}
+
+
+def advance_salvage(service, deployment, attempt, lease, *, caller=None):
+    """Resume only a sealed job with a completed, bound independent verifier receipt."""
+    from .verifier_runner import get_finished_lease
+    from .verify_hooks import valid_verify_failure
+
+    result = lease["result"]
+    reason = "headless_timed_out"
+    with service.store.connect() as conn:
+        state = conn.execute("SELECT state,result_json FROM native_verify_leases WHERE lease_id=?",
+                             (lease["salvageVerifierLeaseId"],)).fetchone()
+        finished = get_finished_lease(
+            conn, task_id=attempt["task_id"], role=attempt["role"], attempt_no=attempt["attempt_no"],
+            worktree_sha256=result["verifyWorktreeSha256"], config_sha256=result["verifyConfigSha256"],
+        ) if state and state[0] == "finished" else None
+    try:
+        active = attempt["state"] == "claimed" and _lease_remaining_sec(lease) > 0 and _active(service, deployment, attempt)
+    except DomainError:
+        active = False
+    if active:
+        if state and state[0] in ("preparing", "pending", "claimed"):
+            _touch_heartbeat(service, lease["run"])
+            return {"ok": True, "state": "verifying"}
+        if finished and finished["lease_id"] == lease["salvageVerifierLeaseId"]:
+            receipt = json.loads(finished["result_json"])
+            count = len(json.loads(finished["material_json"])["checks"])
+            if receipt.get("verifyPassedCount") == count:
+                if caller is None:
+                    caller = getattr(service, "_headless_salvage_callers", {}).get(lease["run"])
+                if caller is not None:
+                    try:
+                        require_medium_dsh(caller, service._medium_dsh_sid, service._current_desktop_session(),
+                                           no_ui_access=True)
+                        runtime = _headless_runtime_for(service, attempt["role"])
+                        if runtime is not None:
+                            reply = _finish(service, runtime, caller, attempt, lease, result)
+                            getattr(service, "_headless_salvage_callers", {}).pop(lease["run"], None)
+                            clear_live_progress(service, lease["run"])
+                            return reply
+                    except (DomainError, PermissionError):
+                        pass
+                return {"ok": True, "state": "verifying"}
+            reason = "verify_hook_failed"
+    if state and state[0] == "claimed" and _lease_remaining_sec(lease) > 0:
+        # Revocation follows verifier finish or its named-job stop handshake.
+        return {"ok": True, "state": "verifying"}
+    if state and state[0] in ("preparing", "pending"):
+        with service.store.connect() as conn:
+            conn.execute("UPDATE native_verify_leases SET state='rejected', result_json='{}', updated_at=? "
+                         "WHERE lease_id=? AND state IN ('preparing','pending')",
+                         (utcnow(), lease["salvageVerifierLeaseId"]))
+    failure = None
+    if state and state[0] in ("rejected", "finished"):
+        verdict = json.loads(state[1])
+        reason = "headless_timed_out" if verdict.get("reasonCode") == "verify_lease_expired" else "verify_hook_failed"
+        failure = verdict.get("verifyFailure")
+    return _finish_salvage_failure(service, attempt, lease, result, reason,
+                                   verify_failure=failure if valid_verify_failure(failure) else None)
+
+
 def _finish(service, runtime, caller, attempt, lease, result):
     from .attempt_worktree import _git, _headless_untracked_files, _verify_tree_paths, _worktree_metadata
     from .verify_hooks import (
@@ -1107,6 +1295,7 @@ def _finish(service, runtime, caller, attempt, lease, result):
     task_id, role = attempt["task_id"], attempt["role"]
     if result["outcome"] != "completed":
         diagnostic = _result_diagnostic(result)
+        _remember_dsh_sandbox_failure(service, role, lease, result, diagnostic["reasonCode"])
         attempt = _record(service, attempt, {**lease, "state": "failed", "result": result, "diagnostic": diagnostic},
                           "headless.job_failed")
         service._hold_manual_worktree(attempt, reason_code=diagnostic["reasonCode"])
@@ -1135,6 +1324,9 @@ def _finish(service, runtime, caller, attempt, lease, result):
                     raise DomainError("headless_result_overdue", "项目冻结基线核验期间租约已过期", exit_code=EXIT_BLOCKED) from None
                 stage = exc.code
                 raise DomainError(exc.code, "项目冻结基线验证声明无效", exit_code=EXIT_BLOCKED) from None
+        if result.get("salvagedAfterTimeout") and not lease.get("poolVerifyCommands"):
+            stage = "verify_hook_failed"
+            raise DomainError(stage, "超时挽救缺少已批准的卡级验证命令", exit_code=EXIT_BLOCKED)
         decl_info = merge_verify_material_info(decl_info, lease.get("poolVerifyCommands"))
         if decl_info is not None:
             decl_sha, min_required = decl_info
@@ -1192,6 +1384,12 @@ def _finish(service, runtime, caller, attempt, lease, result):
         stage = "headless_handback_unverified"
         if has_deadline:
             _require_lease_active(lease)
+        if result.get("salvagedAfterTimeout") and not lease.get("salvageVerifierLeaseId"):
+            try:
+                _salvage_enqueue(service, caller, attempt, lease, result, root, acl, frozen, sealed_wt_sha)
+            except (DomainError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                return _finish_salvage_failure(service, attempt, lease, result, "headless_timed_out")
+            return {"ok": True, "state": "verifying"}
         completion_kind = "code_changes"
         diff_stats = _compute_sealed_diff_stats(_git, repo, root, meta["base"], directory, changed, new)
         sealed = {**lease, "state": "finished", "result": result, "pathsSha256": digest(changed),
@@ -1238,6 +1436,7 @@ def _finish(service, runtime, caller, attempt, lease, result):
                 "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout", "headless_result_overdue"}:
             stage = exc.code
         diagnostic = {"reasonCode": stage}
+        _remember_dsh_sandbox_failure(service, role, lease, result, stage)
         if stage == "headless_no_project_changes":
             diagnostic.update({"completionKind": "empty_code_change_warning",
                                "warning": "code_not_written_to_worktree"})
@@ -1400,6 +1599,16 @@ def handle(service, req, caller):
                     if receipt:
                         return {"ok": True, "state": "accepted", "receiptId": receipt["receipt_id"]}
                     break
+                if lease.get("salvageVerifierLeaseId") and lease.get("state") == "issued":
+                    if op != "headless_finish":
+                        return {"ok": True, "active": False}
+                    if req["result"] != lease["result"]:
+                        return {"ok": False, "code": "headless_result_changed"}
+                    try:
+                        return advance_salvage(service, deployment, attempt, lease, caller=caller)
+                    finally:
+                        _remember_runner_report(service, role, cli_identity, advertised=identity_advertised,
+                                                observed_at=observed_at)
                 if (attempt["state"] in ("claimed", "needs_verification", "stopped")
                         and lease["state"] in ("failed", "finished")):
                     clear_live_progress(service, run_id)
@@ -1458,7 +1667,7 @@ def handle(service, req, caller):
                         _remember_models(service, role, catalog, efforts, selection_digest)
                     else:
                         clear_live_progress(service, run_id)
-                    return {"ok": True, "active": active}
+                    return {"ok": True, "active": active, **dsh_sandbox_status(service, role)}
                 try:
                     if stop_readback:
                         # Late results attest stopping only, without pinning or handback.
@@ -1488,7 +1697,8 @@ def handle(service, req, caller):
                     _live_progress_table(service).pop(run_id, None)
                     _remember_runner_report(service, role, cli_identity, advertised=identity_advertised,
                                             observed_at=observed_at)
-            return {"ok": False, "code": "headless_run_stale"}
+            return {"ok": False, "code": "headless_run_stale",
+                    **(dsh_sandbox_status(service, role) if op == "headless_status" else {})}
     except (DomainError, EndpointError, IntentError) as error:
         return {"ok": False, "code": error.code}
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):

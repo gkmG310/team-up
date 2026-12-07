@@ -233,6 +233,7 @@ class WorkbenchP2ApiTests(unittest.TestCase):
               patch(__name__ + ".load_window", return_value=window),
               patch.object(window.quota_pool, "managed_kimi_available", return_value=True),
               patch.object(window.kimi_renewal, "managed_profile", return_value=profile),
+              patch.object(window.kimi_renewal, "due_for_renewal", return_value=True),
               patch.object(window, "_run_managed_kimi_login", side_effect=run) as launch):
             snap = {"pools": {pool_id: {"status": "ok", "subPools": [{"pct": 90}]}}}
             server, origin, _, _ = self._start_server(
@@ -249,6 +250,10 @@ class WorkbenchP2ApiTests(unittest.TestCase):
             self.assertEqual(post({**body, "poolId": "different-account"})[0], 409)
             status, challenge = post(body)
             self.assertEqual((status, challenge["state"]), (200, "confirmation_required"))
+            snap["pools"][pool_id] = {"status": "refresh_pending", "reauthRole": "kimicode"}
+            _, raw, _ = self._req(server.server_port, "GET", "/api/quota-pools", headers=headers)
+            self.assertNotIn("kimiRenewal", json.loads(raw))
+            snap["pools"][pool_id] = {"status": "ok", "subPools": [{"pct": 90}]}
             launch.assert_not_called()
             proof = {**body, "confirmation": challenge["confirmation"]}
             self.assertEqual(post({**proof, "region": "global"})[0], 409)
@@ -274,48 +279,64 @@ class WorkbenchP2ApiTests(unittest.TestCase):
             self.assertEqual(post(proof)[0], 409)
             launch.assert_called_once()
 
-    def test_kimi_refresh_starts_at_most_one_native_renewal_and_get_remains_read_only(self):
+    def test_kimi_quota_get_and_manual_refresh_share_one_managed_renewal(self):
         window = load_window()
         pool_id = window.kimi_renewal.POOL_ID
-        started, finish = threading.Event(), threading.Event()
+        started, finish, reread = threading.Event(), threading.Event(), threading.Event()
         self.addCleanup(finish.set)
 
         def run(_public, _region, mode, _capture, _cancelled):
             self.assertEqual(mode, "renew")
             started.set()
             finish.wait(timeout=4)
-            return False
+            return True
+
+        def quotas(**kwargs):
+            if kwargs["force_refresh"] and finish.is_set():
+                reread.set()
+            return {"pools": {pool_id: {"status": "refresh_pending", "reauthRole": "kimicode"}}}
 
         with (tempfile.TemporaryDirectory() as folder,
               patch(__name__ + ".load_window", return_value=window),
+              patch.object(window.quota_pool, "managed_kimi_available", return_value=True) as managed,
               patch.object(window.kimi_renewal, "managed_profile", return_value=Mock(region="mainland-cn")),
-              patch.object(window.kimi_renewal, "due_for_renewal", return_value=False) as due,
+              patch.object(window.kimi_renewal, "due_for_renewal", return_value=True) as due,
               patch.object(window, "_run_managed_kimi_login", side_effect=run) as launch):
-            pool = {"status": "refresh_pending", "reauthRole": "kimicode"}
             server, origin, _, _ = self._start_server(
-                shared_config_dir=Path(folder), quota_pools_provider=lambda **_: {"pools": {pool_id: pool}},
+                shared_config_dir=Path(folder), quota_pools_provider=quotas,
             )
             headers = {"Origin": origin, "Content-Type": "application/json"}
-            path = "/api/quota-pools/refresh"
+            path = "/api/quota-pools"
 
             def refresh(body):
-                status, raw, _ = self._req(server.server_port, "POST", path, body=body, headers=headers)
+                status, raw, _ = self._req(server.server_port, "POST", path + "/refresh", body=body, headers=headers)
                 self.assertEqual(status, 200)
                 return json.loads(raw)
 
-            self.assertEqual(self._req(server.server_port, "GET", "/api/quota-pools", headers=headers)[0], 200)
-            due.assert_not_called()
+            def get():
+                status, raw, _ = self._req(server.server_port, "GET", path, headers=headers)
+                self.assertEqual(status, 200)
+                return json.loads(raw)
+
             self.assertNotIn("kimiRenewal", refresh({"roles": ["codex"]}))
-            self.assertEqual(refresh({})["kimiRenewal"], {"poolId": pool_id, "mode": "renew",
-                                                         "state": "failed", "errorCode": "kimi_renewal_required"})
+            due.assert_not_called()
+            managed.return_value = False
+            self.assertNotIn("kimiRenewal", get())
+            launch.assert_not_called()
+            managed.return_value = True
+            due.return_value = False
+            self.assertEqual(get()["kimiRenewal"]["errorCode"], "kimi_renewal_required")
             launch.assert_not_called()
             due.return_value = True
-            first = refresh({})["kimiRenewal"]
+            first = get()["kimiRenewal"]
             self.assertTrue(started.wait(timeout=2))
             self.assertEqual(first["state"], "active")
             self.assertEqual(refresh({})["kimiRenewal"]["loginReceipt"], first["loginReceipt"])
-            launch.assert_called_once()
             finish.set()
+            self.assertTrue(reread.wait(timeout=2))
+            get()
+            refresh({"force": True})
+            launch.assert_called_once()
 
     def test_rename_persists_display_title_without_changing_snapshot_or_scope(self):
         server, origin, call, _ = self._start_server()

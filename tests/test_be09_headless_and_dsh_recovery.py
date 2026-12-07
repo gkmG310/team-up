@@ -1450,8 +1450,9 @@ class HeadlessFixesAndOpencodeTrackTests(unittest.TestCase):
             observed_env = {}
             parent_snapshot = dict(os.environ)
 
-            def fake_proc(argv, cwd, *, timeout, cancelled, env=None, stall_timeout=None):
+            def fake_proc(argv, cwd, *, timeout, cancelled, env=None, stall_timeout=None, output_limit=None):
                 self.assertEqual(stall_timeout, 480)
+                self.assertEqual(output_limit, 64 * 1024 * 1024)
                 child_env = dict(env or {})
                 for key in ("PYTHONUTF8", "PYTHONIOENCODING", "LANG", "LC_ALL", "NO_COLOR"):
                     observed_env[key] = child_env.get(key)

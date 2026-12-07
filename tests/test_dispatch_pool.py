@@ -238,6 +238,14 @@ class DispatchPoolTest(unittest.TestCase):
             retry = self.take("dsh", "d", online=("opencode", "dsh"))
             self.assertEqual((retry["cardId"], retry["attempt"]), ("slow-first", 1))
 
+    def test_output_limit_rotates_to_another_ready_role(self):
+        self.assertEqual(self.take("opencode", "a")["cardId"], "slow-first")
+        self.stopped_failure("opencode", "a", "headless_output_limit")
+        self.assertEqual(self.finish("opencode", "a", reason="headless_output_limit"), "queued")
+        other = self.take("opencode", "b", online=("dsh", "opencode"))
+        self.assertTrue(other is None or other["cardId"] != "slow-first")
+        self.assertEqual(self.take("dsh", "c", online=("dsh", "opencode"))["cardId"], "slow-first")
+
     def test_infra_exemption_is_bounded_with_every_physical_run_preserved(self):
         from datetime import datetime, timedelta, timezone
         from unittest.mock import patch

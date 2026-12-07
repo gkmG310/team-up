@@ -3794,7 +3794,7 @@ class Service:
                                 context["approvalPolicy"] = policy
                                 context["controlRole"] = self._read_live_control_state()[0]
                             if policy != "strict":
-                                from .headless_coordinator import registered_model_efforts, registered_models
+                                from .headless_coordinator import dsh_sandbox_degraded, registered_model_efforts, registered_models
                                 from .model_probe import ROLE_MODEL_CATALOG_ROLES
 
                                 context["modelOverrideCatalog"] = {
@@ -3807,6 +3807,8 @@ class Service:
                                     for role in context["modelOverrideCatalog"]
                                 }
                                 if pool:
+                                    if dsh_sandbox_degraded(self):
+                                        context["dshSandboxDegraded"] = True
                                     context["cliReadyRoles"] = [
                                         role for role in sorted(getattr(self, "_headless_runner_roles", ()))
                                         if shared_task_start.execution_capabilities(self, role, policy)["cliReady"]
@@ -8419,6 +8421,21 @@ class Service:
                     files.append((rel, item.get("sha256")))
             native_verify_lease = None
             sealed_by_verifier_gate = False
+            if self._production_mode and meta.get("execution_origin") == "headless_cli":
+                from .headless_coordinator import _lease
+                from .verifier_runner import get_finished_lease
+
+                worker_lease = _lease(attempt)
+                result = worker_lease.get("result") or {}
+                if result.get("salvagedAfterTimeout") is True:
+                    with self.store.connect() as conn:
+                        native_verify_lease = get_finished_lease(
+                            conn, task_id=attempt["task_id"], role=attempt["role"], attempt_no=attempt["attempt_no"],
+                            worktree_sha256=result["verifyWorktreeSha256"], config_sha256=result["verifyConfigSha256"],
+                        )
+                    if (not native_verify_lease
+                            or native_verify_lease["lease_id"] != worker_lease.get("salvageVerifierLeaseId")):
+                        raise VerifyHookError("verify_hook_failed")
             if self._production_mode and meta.get("execution_origin") != "headless_cli":
                 # Native submitters share the desktop identity. Their assertions (and the
                 # desktop broker credential) cannot attest to independent scoped execution.
@@ -8612,7 +8629,7 @@ class Service:
                             exit_code=EXIT_BLOCKED,
                         )
                     decl_info = (declarative_config_info(repo, meta["base"], deadline_mono=_decl_mono)
-                                 if meta.get("execution_origin") == "headless_cli" else None)
+                                 if meta.get("execution_origin") == "headless_cli" and native_verify_lease is None else None)
                     if decl_info is not None:
                         decl_sha, min_required = decl_info
                         try:
@@ -8670,7 +8687,10 @@ class Service:
                         nv_res = json.loads(native_verify_lease["result_json"])
                         if nv_res.get("sandboxSid") != lease_package_sid(native_verify_lease["run_id"]):
                             raise VerifyHookError("verify_hook_failed")
-                        actual_wt_sha = compute_worktree_content_sha256(root)
+                        actual_wt_sha = compute_worktree_content_sha256(
+                            root, exclude_rel={broker_receipt} if broker_receipt else None,
+                            deadline_mono=_decl_mono, deadline_epoch=headless_lease_deadline,
+                        )
                         if actual_wt_sha != native_verify_lease["worktree_sha256"]:
                             raise VerifyHookError("verify_hook_failed")
                         hook_summary = {

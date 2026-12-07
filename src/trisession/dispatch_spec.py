@@ -10,6 +10,8 @@ _SEGMENT = re.compile(r"[a-zA-Z0-9_.-]+")
 _WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", re.I)
 CARD_ID = re.compile(r"[a-z0-9][a-z0-9._-]{1,47}")
 POOL_FIELDS = frozenset(("cards", "rescueByLead", "allowPartialAcceptance"))
+CARD_TIMEOUT_MIN = 300
+CARD_TIMEOUT_MAX = 2700
 POOL_ROLES = frozenset(("codex", "antigravity", "dsh", "kimicode", "opencode", "zcode"))
 
 
@@ -52,7 +54,7 @@ def normalize_dispatch_pool(spec: Mapping) -> dict:
         raise DispatchSpecError("invalid_cli_card_policy", field="cards")
     seen_ids, all_paths, normalized = set(), [], []
     required = {"cardId", "title", "eligibleRoles", "paths", "summary"}
-    optional = {"maxAttempts", "verifyCommands"}
+    optional = {"maxAttempts", "verifyCommands", "timeoutSeconds"}
     for idx, card in enumerate(cards):
         if not isinstance(card, dict) or not required <= card.keys() <= required | optional:
             bad_keys = sorted(set(card.keys()) - (required | optional))[:16] if isinstance(card, dict) else []
@@ -113,6 +115,12 @@ def normalize_dispatch_pool(spec: Mapping) -> dict:
         all_paths.extend(claims)
         entry = {"cardId": cid, "title": title.strip(), "eligibleRoles": roles.copy(),
                  "paths": clean, "summary": summary.strip(), "maxAttempts": limit}
+        if "timeoutSeconds" in card:
+            timeout = card["timeoutSeconds"]
+            if type(timeout) is not int or not CARD_TIMEOUT_MIN <= timeout <= CARD_TIMEOUT_MAX:
+                raise DispatchSpecError("bad_card_timeout", cardId=cid, field="timeoutSeconds",
+                                        minimum=CARD_TIMEOUT_MIN, maximum=CARD_TIMEOUT_MAX)
+            entry["timeoutSeconds"] = timeout
         if verify_cmds:
             entry["verifyCommands"] = verify_cmds
         normalized.append(entry)

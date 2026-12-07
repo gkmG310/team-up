@@ -204,6 +204,7 @@ DRAFT_ERRORS = {
     "invalid_cli_card_text": 400,
     "invalid_cli_execution_options": 400,
     "invalid_cli_card_verify_commands": 400,
+    "bad_card_timeout": 400,
     "cli_execution_unavailable": 409,
     "desktop_execution_unavailable": 409,
     "task_draft_changed": 409,
@@ -312,7 +313,7 @@ def _dispatch_details(result):
     allowed_fields = {
         "modelOverrides", "effortOverrides", "executionModes",
         "cards", "cardId", "title", "summary", "paths",
-        "eligibleRoles", "maxAttempts", "verifyCommands",
+        "eligibleRoles", "maxAttempts", "verifyCommands", "timeoutSeconds",
     }
     details = {}
     for key, allowed in (("role", roles), ("field", allowed_fields),
@@ -1269,7 +1270,9 @@ def make_handler(
     db_lock = threading.Lock()
     reviews_lock = threading.Lock()
     policy_lock = threading.Lock()
-    login_lock = threading.Lock()
+    login_lock = threading.RLock()
+    kimi_auto_lock = threading.Lock()
+    kimi_auto_last_attempt = -float("inf")
     login_children: dict[str, tuple[str, subprocess.Popen, bytes | None, _LoginCapture | None,
                                     tuple[str | None, str | None]]] = {}
     kimi_login: dict[str, Any] = {}
@@ -3274,9 +3277,14 @@ def make_handler(
                 remaining = min((pct for score, pct in ranked if score == rank), default=None)
                 if remaining is not None and remaining <= 10:
                     warnings.append({"code": "quota_low", "role": role, "remainingPercent": round(remaining, 2)})
+                degraded = role == "dsh" and mode == "cli" and context.get("dshSandboxDegraded") is True
+                if degraded:
+                    warnings.append({"code": "dsh_windows_sandbox_degraded", "role": role})
                 roles.append({"role": role, "mode": mode, "modelId": model,
                               "remainingPercent": round(remaining, 2) if remaining is not None else None,
-                              "cliReady": role in (context.get("cliReadyRoles") or []) if "cliReadyRoles" in context else None})
+                              "cliReady": False if degraded else (
+                                  role in (context.get("cliReadyRoles") or []) if "cliReadyRoles" in context else None),
+                              **({"sandboxDegraded": True} if degraded else {})})
             return {"approvalPolicy": policy, "controlRole": live_role, "roles": roles, "warnings": warnings}
 
         def _build_cli_draft(self, data, project_id, request_id, *, dry=False):
@@ -5309,8 +5317,41 @@ def make_handler(
                 base["roles"] = merged_roles
             return base
 
-        def _get_quota_pools_snapshot(self, *, force_refresh: bool = False, cache_only: bool = False) -> dict[str, Any]:
+        def _maybe_auto_renew_kimi(self, snap):
+            nonlocal kimi_auto_last_attempt
+
+            pools = snap.get("pools")
+            pool = pools.get(kimi_renewal.POOL_ID) if isinstance(pools, Mapping) else None
+            if (not shared_config_dir or not isinstance(pool, Mapping) or pool.get("reauthRole") != "kimicode"
+                    or pool.get("status") != "refresh_pending"):
+                return None
+            cc_dir = Path(cc_switch_dir) if cc_switch_dir is not None else cc_switch_engine.default_cc_switch_dir()
+            try:
+                if not quota_pool.managed_kimi_available(cc_dir):
+                    return None
+                with kimi_auto_lock:
+                    with login_lock:
+                        active = kimi_login.get("state") in ("active", "refreshing")
+                        if active and kimi_login.get("mode") == "renew":
+                            fields = ("loginReceipt", "role", "poolId", "mode", "region", "pollExpiresAt")
+                            return {"state": "active", **{key: kimi_login[key] for key in fields}}
+                    if active or time.monotonic() - kimi_auto_last_attempt < 90:
+                        return None
+                    profile = kimi_renewal.managed_profile(Path.home())
+                    if not kimi_renewal.due_for_renewal(profile):
+                        return {"state": "failed", "errorCode": "kimi_renewal_required"}
+                    renewal = self._start_managed_kimi_login(profile.region, "renew", auto=True)
+                    if renewal.get("errorCode") == "credential_confirmation_required":
+                        return None
+                    kimi_auto_last_attempt = time.monotonic()
+                    return renewal
+            except _LOCAL_PROBE_ERRORS:
+                return {"state": "failed", "errorCode": "credential_dialog_unavailable"}
+
+        def _get_quota_pools_snapshot(self, *, force_refresh: bool = False, cache_only: bool = False,
+                                      auto_renew: bool = True) -> dict[str, Any]:
             zprof = self._zcode_profile_dir()
+            data = None
             if callable(quota_pools_provider):
                 data = _call_with_supported_kwargs(
                     quota_pools_provider,
@@ -5319,11 +5360,17 @@ def make_handler(
                     cc_switch_dir=cc_switch_dir,
                     zcode_profile_dir=zprof,
                 )
-                if isinstance(data, Mapping):
-                    return dict(data)
-            return quota_pool.read_quota_pools(
-                cc_switch_dir=cc_switch_dir, zcode_profile_dir=zprof, force_refresh=force_refresh, cache_only=cache_only,
-            )
+            if not isinstance(data, Mapping):
+                data = quota_pool.read_quota_pools(
+                    cc_switch_dir=cc_switch_dir, zcode_profile_dir=zprof,
+                    force_refresh=force_refresh, cache_only=cache_only,
+                )
+            snap = dict(data)
+            if auto_renew:
+                renewal = self._maybe_auto_renew_kimi(snap)
+                if renewal:
+                    snap["kimiRenewal"] = {"mode": "renew", "poolId": kimi_renewal.POOL_ID, **renewal}
+            return snap
 
         def _execution_modes_for_draft(self, conn, draft):
             plan = draft["plan"]
@@ -6317,31 +6364,16 @@ def make_handler(
                 self._draft_error(400, "bad_quota_refresh_request")
                 return
             try:
-                snap = self._get_quota_pools_snapshot(force_refresh=True)
+                snap = self._get_quota_pools_snapshot(
+                    force_refresh=True, auto_renew=not roles or "kimicode" in roles,
+                )
             except (OSError, ValueError, RuntimeError):
                 self._draft_error(503, "quota_pools_unavailable")
                 return
-            sidecar = {}
-            pool = (snap.get("pools") or {}).get(kimi_renewal.POOL_ID, {})
-            if (shared_config_dir and pool.get("reauthRole") == "kimicode"
-                    and pool.get("status") == "refresh_pending"
-                    and (not roles or "kimicode" in roles)):
-                try:
-                    profile = kimi_renewal.managed_profile(Path.home())
-                    with login_lock:
-                        mode = kimi_login.get("mode") if kimi_login.get("state") in ("active", "refreshing") else None
-                    if mode or kimi_renewal.due_for_renewal(profile):
-                        outcome = self._start_managed_kimi_login(profile.region, "renew", auto=True)
-                    else:
-                        outcome = {"state": "failed", "errorCode": "kimi_renewal_required"}
-                except _LOCAL_PROBE_ERRORS:
-                    outcome = {"state": "failed", "errorCode": "credential_dialog_unavailable"}
-                sidecar["kimiRenewal"] = {"mode": "renew", "poolId": kimi_renewal.POOL_ID, **outcome}
             self._draft_json(200, {
                 "ok": True,
                 "updatedAt": snap.get("syncedAt", ""),
                 **snap,
-                **sidecar,
                 "serverEpoch": server_epoch,
             })
 
@@ -7142,6 +7174,11 @@ def make_handler(
                 probes=probes,
             )
             safe_cli_health = ops_engine.sanitize_cli_health(cli_health) if cli_health else {}
+            if online and isinstance(snapshot, dict) and any(
+                    isinstance(row, dict) and row.get("id") == "dsh" and row.get("sandboxDegraded") is True
+                    for row in (snapshot.get("bindingSessions") or ())):
+                safe_cli_health.setdefault("roles", {}).setdefault("dsh", {}).update(
+                    sandboxDegraded=True, degradedReason="dsh_windows_sandbox_degraded")
             credential_hosts = _read_sanitized_credential_hosts(shared_config_dir)
             card = {
                 **card,
@@ -7216,6 +7253,8 @@ def make_handler(
 
         def _start_managed_kimi_login(self, region: str, mode: str, *, auto=False):
             with login_lock:
+                if auto and time.monotonic() < kimi_confirmation.get("expires", 0.0):
+                    return {"state": "failed", "errorCode": "credential_confirmation_required"}
                 if kimi_login.get("state") in ("active", "refreshing"):
                     if (region, mode) != (kimi_login["region"], kimi_login["mode"]):
                         return {"state": "failed", "errorCode": "credential_dialog_busy"}
@@ -7248,7 +7287,7 @@ def make_handler(
                             kimi_login["state"] = "refreshing"
                         refreshed = False
                         try:
-                            snap = self._get_quota_pools_snapshot(force_refresh=True)
+                            snap = self._get_quota_pools_snapshot(force_refresh=True, auto_renew=False)
                             pool = (snap.get("pools") or {}).get(kimi_renewal.POOL_ID, {})
                             refreshed = (not (snap.get("cache") or {}).get("stale")
                                          and pool.get("status") == "ok" and bool(pool.get("subPools")))
@@ -7304,7 +7343,9 @@ def make_handler(
                         self._draft_error(409, "credential_confirmation_invalid")
                         return
                     kimi_confirmation.clear()
-            started = self._start_managed_kimi_login(region, mode)
+                    started = self._start_managed_kimi_login(region, mode)
+            else:
+                started = self._start_managed_kimi_login(region, mode)
             self._draft_json(409 if started["state"] == "failed" else 202,
                              {"ok": started["state"] != "failed", "code": started.get("errorCode"), **started})
 

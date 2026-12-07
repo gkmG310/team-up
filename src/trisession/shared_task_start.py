@@ -1341,7 +1341,7 @@ def advance(service, deployment):
         if live != deployment:
             return
         if getattr(service, "_headless_runner_roles", ()):
-            expire(service)
+            expire(service, deployment)
         session = service._current_desktop_session()
         if session is None:
             return

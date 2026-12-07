@@ -20,6 +20,7 @@ from threading import Thread
 import time
 from time import monotonic
 from typing import Any
+import unicodedata
 
 from .attempt_worktree import _git
 
@@ -1441,6 +1442,68 @@ def _execute_resolved_checks(
         "failedSummary": failed_summary,
         "checks": results,
     }
+
+
+_FAILURE_KEYS = {"checkName", "exitCode", "mutatedWorktree", "timedOut", "outputPreview"}
+_FAILURE_PATH = re.compile(r"(?i)(?<![a-z0-9])(?:[a-z]:[\\/]|[\\/]{2})[^\n]*")
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _safe_failure_text(value: str) -> str:
+    from .readable_diff import redact_secrets_only
+
+    text = _ANSI_ESCAPE.sub("", value.replace("\r\n", "\n"))
+    text = "".join(c for c in text if c in "\n\t" or not unicodedata.category(c).startswith("C"))
+    return _FAILURE_PATH.sub("[local path]", redact_secrets_only(text)).strip()
+
+
+def valid_verify_failure(value: Any) -> bool:
+    if not isinstance(value, dict) or value.keys() != _FAILURE_KEYS:
+        return False
+    name, preview, code = value["checkName"], value["outputPreview"], value["exitCode"]
+    return (
+        isinstance(name, str) and 0 < len(name) <= 64 and "\n" not in name and "\t" not in name
+        and isinstance(preview, str) and len(preview) <= 600
+        and _safe_failure_text(name) == name and _safe_failure_text(preview) == preview
+        and (code is None or type(code) is int and -(2**31) <= code < 2**32)
+        and type(value["mutatedWorktree"]) is bool and type(value["timedOut"]) is bool
+        and len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= 1200
+    )
+
+
+def verify_failure_from_checks(result: dict, *, require_all=False) -> dict | None:
+    checks = result.get("checks", [])
+    failure = next((check for check in checks if check.get("mutatedWorktree")), None)
+    if failure is None:
+        failure = next((check for check in checks if (require_all or check.get("required")) and not check.get("ok")), None)
+    if failure is None:
+        return None
+    name = _safe_failure_text(str(failure.get("name") or "verify")).replace("\n", " ").replace("\t", " ")
+    preview = _safe_failure_text(str(failure.get("outputPreview") or ""))
+    value = {
+        "checkName": name[:64].strip() or "verify",
+        "exitCode": failure.get("exitCode"),
+        "mutatedWorktree": bool(failure.get("mutatedWorktree")),
+        "timedOut": bool(failure.get("timedOut")),
+        "outputPreview": "",
+    }
+    # Truncation must respect the serialized byte budget and preserve redaction.
+    preview = preview[:600].rstrip()
+    while preview:
+        value["outputPreview"] = preview
+        if valid_verify_failure(value):
+            return value
+        preview = preview[:-1].rstrip()
+    value["outputPreview"] = ""
+    return value if valid_verify_failure(value) else None
+
+
+def stored_verify_failure(lease: dict, reason: str) -> dict | None:
+    if reason not in ("verify_hook_failed", "verify_hook_timeout", "headless_timed_out"):
+        return None
+    diagnostic = lease.get("diagnostic")
+    failure = diagnostic.get("verifyFailure") if isinstance(diagnostic, dict) else None
+    return failure if valid_verify_failure(failure) else None
 
 
 def run_lease_verify_hooks(
