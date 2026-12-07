@@ -354,6 +354,7 @@
   let shownRoles = "";
   let shownAttempts = new Map();
   let diffSequence = 0;
+  let activeDiffCardId = "";
   let diffFiles = [];
   let diffTruncated = false;
   let diffMode = "split";
@@ -825,6 +826,7 @@
         }
         const busyOther = globalRunningRoles?.[roleId];
         if (roleId !== leadRole && !pool.terminal && !(roleRow && Number(roleRow.claimed || 0) > 0)
+            && activeLiveTaskRefs.has(snapshot?.task?.id)
             && busyOther && typeof busyOther.taskRef === "string" && busyOther.taskRef
             && busyOther.taskRef !== snapshot?.task?.id) {
           return {
@@ -1239,6 +1241,10 @@
     if (!cur || cur.id !== taskId) return false;
     if (taskRef && resolveTaskRef(cur) !== taskRef) return false;
     return true;
+  }
+
+  function isReadOnlyTask(task = findActiveTask()) {
+    return Boolean(task?.archived || task?.originDeployment);
   }
 
   function isPrimaryLiveSnapshotTask(task = findActiveTask()) {
@@ -1782,9 +1788,12 @@
   }
 
   function ensureLiveTaskSession(snapshot, waitingApproval, taskAcceptance = classifyTaskAcceptance(snapshot), { isPrimary = true } = {}) {
-    const liveProjId = typeof snapshot.projectId === "string" && snapshot.projectId.trim()
+    const rawLiveProjId = (typeof snapshot.projectId === "string" && snapshot.projectId.trim())
       ? snapshot.projectId.trim()
-      : "proj-default";
+      : (typeof snapshot.task?.projectId === "string" && snapshot.task.projectId.trim()
+        ? snapshot.task.projectId.trim()
+        : "");
+    const liveProjId = rawLiveProjId || "proj-default";
     const mainProj = projects.find((p) => p.id === liveProjId) || projects[0];
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
     const hasLiveTask = Boolean(snapshot.task?.id && snapshot.scenarioId !== "no-task" && active.length);
@@ -2216,15 +2225,23 @@
     if (!result.ok || result.data?.online !== true || result.data?.stale === true
         || snapshot?.task?.id !== ref || findTaskByRef(ref) !== task) return null;
     cacheHistoricalSnapshot(ref, snapshot);
+    if (result.data?.historical === true && typeof result.data?.originDeployment === "string" && result.data.originDeployment) {
+      task.originDeployment = result.data.originDeployment;
+    }
     const phase = snapshot.task.stage?.label;
     const acceptance = classifyTaskAcceptance(snapshot);
     const terminal = acceptance.historicalAccepted || ["已验收", "已验收 · 当前待核"].includes(phase)
-      ? "accepted" : phase === "已取消" ? "cancelled" : phase === "工单已结束 · 未验收" ? "failed" : "";
+      ? "accepted" : phase === "已取消" ? "cancelled" : ["工单已结束 · 未验收", "工单已结束", "失败"].includes(phase) ? "failed" : "";
     if (activeLiveTaskRefs.has(ref)) {
       liveSnapshots.set(ref, snapshot);
       ensureLiveTaskSession(snapshot, taskHasPendingApproval(task, snapshot), acceptance, { isPrimary: false });
     }
-    if (terminal) applyLiveTerminal(task, terminal, acceptance.statusNote || phase);
+    if (terminal) {
+      applyLiveTerminal(task, terminal, acceptance.statusNote || phase);
+      if (modalFinalTaskRef && modalFinalTaskRef === ref) {
+        closeApprovalModal();
+      }
+    }
     if (findActiveTask() === task && activeView === "task") {
       updateDiff(snapshot, Array.isArray(snapshot.agents) ? snapshot.agents : []);
       renderActiveWorkspace();
@@ -2493,6 +2510,10 @@
         showToast("无法核验任务实时状态，操作已拒绝", "warn");
         return;
       }
+      if (code === "historical_task_readonly") {
+        showToast("历史部署任务为只读，不支持此操作", "warn");
+        return;
+      }
       showToast("操作未生效，请稍后重试", "warn");
       return;
     }
@@ -2584,7 +2605,7 @@
     });
     menu.append(archBtn);
 
-    const otherProjects = projects.filter((p) => p.id !== proj.id);
+    const otherProjects = task.originDeployment ? [] : projects.filter((p) => p.id !== proj.id);
     if (otherProjects.length) {
       menu.append(node("div", "移动到项目", "task-ctx-section"));
       for (const dest of otherProjects) {
@@ -3139,17 +3160,19 @@
             kind: looksLikeTaskRef ? "live" : "draft",
             taskRef: looksLikeTaskRef ? bareRef : tid,
             liveTaskId: looksLikeTaskRef ? bareRef : undefined,
-            title: st.title || tid,
-            status: looksLikeTaskRef ? (st.request_id ? "executing" : "done")
+            title: st.display_title || st.title || tid,
+            status: looksLikeTaskRef ? (st.request_id && !st.origin_deployment ? "executing" : "done")
               : cliDraftStatus(st.start_state),
             archived: Boolean(st.archived),
+            originDeployment: typeof st.origin_deployment === "string" ? st.origin_deployment : "",
+            hasSnapshot: Boolean(st.has_snapshot),
             events: [],
             draftTurns: [],
             discussionState: null,
             draft: null,
             leadPlan: null,
             pinnedRoles: new Set(),
-            requestId: st.request_id || "",
+            requestId: st.origin_deployment ? "" : (st.request_id || ""),
             cliStartState: st.start_state || "",
           };
           applyLiveTerminal(restoredTask, st.terminal_state);
@@ -3157,6 +3180,12 @@
           continue;
         }
         applyLiveTerminal(existingTask, st.terminal_state);
+        if (typeof st.origin_deployment === "string" && st.origin_deployment) {
+          existingTask.originDeployment = st.origin_deployment;
+        }
+        if (st.has_snapshot !== undefined) {
+          existingTask.hasSnapshot = Boolean(st.has_snapshot);
+        }
         let curProj = projects.find((p) => p.tasks.includes(existingTask));
         if (!curProj && !st.deleted) {
           const owner = projects.find((p) => p.id === st.project_id);
@@ -6382,8 +6411,11 @@
     if (ref && historicalSnapshots.has(ref)) {
       return { snapshot: historicalSnapshots.get(ref), isViewingLive: activeLiveTaskRefs.has(ref) };
     }
-    if (isActiveLiveSnapshotTask(activeTask)) {
+    if (isPrimaryLiveSnapshotTask(activeTask)) {
       return { snapshot: live, isViewingLive: true };
+    }
+    if (ref && activeLiveTaskRefs.has(ref)) {
+      return { snapshot: { task: { id: ref, title: activeTask?.title || ref }, agents: [] }, isViewingLive: true };
     }
     return { snapshot: live, isViewingLive: false };
   }
@@ -7042,7 +7074,7 @@
             diffBtn.type = "button";
             diffBtn.addEventListener("click", (event) => {
               event.stopPropagation();
-              openDiffForRole(card.assignedRole);
+              openDiffForRole(card.assignedRole, pool.mode === "dynamic_pool" ? card.cardId : "");
             });
             actRow.append(diffBtn);
           }
@@ -7166,7 +7198,7 @@
           meta: metaText,
           reasonCode: null,
           actionLabel: canDiff ? "看改动" : null,
-          onAction: canDiff ? () => openDiffForRole(poolCard.assignedRole) : null,
+          onAction: canDiff ? () => openDiffForRole(poolCard.assignedRole, poolCard.cardId) : null,
         });
         if (col === "executing") executingCards.push(card);
         else if (col === "review") reviewCards.push(card);
@@ -7365,6 +7397,7 @@
     stale: "起跑请求已失效",
     expired: "起跑请求已过期",
     cancelled: "起跑请求已终止",
+    historical: "历史部署 · 只读",
     submission_unknown: "提交结果待确认",
     submission_failed: "起跑请求提交失败",
   };
@@ -7437,7 +7470,9 @@
       ? `动态任务池 · 已领 ${activePool.counts.claimed}/${activePool.counts.total} · 绿灯 ${activePool.counts.green} · 进行中 ${activePool.counts.running}`
         + (activePool.counts.red > 0 ? ` · 红灯 ${activePool.counts.red}` : "")
       : "";
+    const originTag = task?.originDeployment ? task.originDeployment.replace(/^DEP-SIX-PROD-/, "") : "";
     status.textContent = task?.archived ? "已归档 · 取消归档后可继续对话"
+      : originTag ? `历史版本（${originTag}）· 只读`
       : cliStartLabels[task?.cliStartState] || poolStatusLine || task?.statusNote || "";
     const snapLead = getSnapshotLeadRole(effSnap);
     const snapshotAgents = Array.isArray(effSnap?.agents)
@@ -7475,7 +7510,7 @@
     const taskOwnPending = taskHasPendingApproval(task, snapshot);
     const liveAccepted = task?.kind === "live" && snapshot?.task?.id === resolveTaskRef(task)
       && classifyTaskAcceptance(snapshot).historicalAccepted;
-    const waitingLive = !task?.archived && (taskOwnPending || (task?.kind === "live" && globalPendingSignal));
+    const waitingLive = !task?.archived && (taskOwnPending || globalPendingSignal);
     const waitingDemoApproval = !task?.archived && task?.status === "approval" && Boolean(task.draft);
     approvalAlertBtn.hidden = !(waitingLive || waitingDemoApproval);
     if (approvalAlertLabel) {
@@ -7793,6 +7828,7 @@
     const taskAcceptance = classifyTaskAcceptance(snapshot);
     primaryLiveTaskRef = typeof snapshot.task?.id === "string" ? snapshot.task.id : "";
     const activeTasksList = live && Array.isArray(snapshot.activeTasks) ? snapshot.activeTasks : [];
+    const prevActiveRefs = new Set(activeLiveTaskRefs);
     activeLiveTaskRefs.clear();
     for (const entry of activeTasksList) {
       if (typeof entry?.taskRef === "string" && /^TASK-[A-F0-9]{8}$/.test(entry.taskRef)) {
@@ -7803,12 +7839,21 @@
         && !["已验收", "已取消", "工单已结束 · 未验收"].includes(snapshot.task?.stage?.label || "")) {
       activeLiveTaskRefs.add(primaryLiveTaskRef);
     }
+    const departedRefs = live
+      ? [...prevActiveRefs].filter((ref) => ref !== primaryLiveTaskRef && !activeLiveTaskRefs.has(ref))
+      : [];
     if (primaryLiveTaskRef) {
       liveSnapshots.set(primaryLiveTaskRef, snapshot);
     }
     for (const cachedRef of [...liveSnapshots.keys()]) {
       if (cachedRef !== primaryLiveTaskRef && !activeLiveTaskRefs.has(cachedRef)) {
         liveSnapshots.delete(cachedRef);
+      }
+    }
+    for (const departedRef of departedRefs) {
+      const departedTask = findTaskByRef(departedRef);
+      if (departedTask && !isTerminalTaskStatus(departedTask)) {
+        void loadHistoricalSnapshot(departedTask);
       }
     }
     globalRunningRoles = live && snapshot.runningRoles && typeof snapshot.runningRoles === "object"
@@ -8077,10 +8122,12 @@
     clearDiff();
   }
 
-  function openDiffForRole(roleId) {
+  function openDiffForRole(roleId, cardId = "") {
     const safeRole = typeof roleId === "string" ? roleId : "";
-    trackUiEvent("ui", "diff_open", { role: safeRole });
+    const safeCard = typeof cardId === "string" ? cardId.trim() : "";
+    trackUiEvent("ui", "diff_open", { role: safeRole, ...(safeCard ? { card: safeCard } : {}) });
     if (!isActiveLiveSnapshotTask()) {
+      activeDiffCardId = "";
       diffPendingFilePath = "";
       clearDiff();
       if (activeDrawer !== "review") setDrawer("review");
@@ -8089,6 +8136,7 @@
     }
     if (activeDrawer !== "review") setDrawer("review");
     if (![...diffRole.options].some((opt) => opt.value === safeRole)) {
+      activeDiffCardId = "";
       diffPendingFilePath = "";
       diffRole.selectedIndex = -1;
       clearDiff();
@@ -8096,11 +8144,15 @@
       return;
     }
     diffRole.value = safeRole;
+    activeDiffCardId = safeCard;
     clearDiff();
     if (!diffLoad.disabled) diffLoad.click();
   }
 
-  diffRole.addEventListener("change", clearDiff);
+  diffRole.addEventListener("change", () => {
+    activeDiffCardId = "";
+    clearDiff();
+  });
   diffLoad.addEventListener("click", async () => {
     const activeTask = findActiveTask();
     if (!isActiveLiveSnapshotTask(activeTask)) {
@@ -8112,15 +8164,18 @@
     const sentProjectId = taskOwnerProjectId(activeTask) || activeProjectId;
     const taskRef = resolveTaskRef(activeTask);
     const role = diffRole.value;
-    if (!taskRef || !role) return;
+    const cardId = activeDiffCardId;
+    if (!taskRef || (!role && !cardId)) return;
     clearDiff();
     const sequence = diffSequence;
     diffLoad.disabled = true;
-    setDiffStatus("正在读取改动…");
+    setDiffStatus(cardId ? `正在读取卡片 ${cardId} 改动…` : "正在读取改动…");
     try {
       const readable = latestOpsCard?.capabilities?.readableDiff;
       const canReadSource = readable?.wired === true && readable.source !== "unwired_medium_il_readonly";
-      const query = new URLSearchParams({ task_ref: taskRef, role });
+      const query = new URLSearchParams({ task_ref: taskRef });
+      if (cardId) query.set("card", cardId);
+      else query.set("role", role);
       if (canReadSource) query.set("mode", "readable");
       let response = await fetch("/api/diff?" + query, { cache: "no-store", signal: AbortSignal.timeout(8000) });
       if (sequence !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
@@ -8132,7 +8187,15 @@
       if (response.status === 404) { setDiffStatus("暂无已保存改动。"); return; }
       const value = await response.json();
       if (sequence !== diffSequence || !isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) return;
-      if (!response.ok || value.ok !== true || value.taskRef !== taskRef || value.role !== role || !Array.isArray(value.files)) {
+      if (response.status === 409 && value.code === "diff_card_selector_required") {
+        const cardNames = Array.isArray(value.cards) ? value.cards.slice(0, 4).join("、") : "";
+        setDiffStatus(cardNames
+          ? `该成员交付了多张卡（${cardNames}），请直接点击对应卡片的「看改动」。`
+          : "该成员交付了多张卡，请直接点击对应卡片的「看改动」。");
+        return;
+      }
+      const matchTarget = cardId ? (value.cardId === cardId || value.role === role) : value.role === role;
+      if (!response.ok || value.ok !== true || value.taskRef !== taskRef || !matchTarget || !Array.isArray(value.files)) {
         throw new Error("diff unavailable");
       }
       diffTruncated = Boolean(value.truncated);
@@ -9290,7 +9353,7 @@
   }
 
   async function handleChatSend() {
-    if (findActiveTask()?.archived) return;
+    if (isReadOnlyTask()) return;
     if (submitting || suggesting) return;
     const rawText = message.value.trim();
     if (!rawText) { message.focus(); return; }
@@ -9723,11 +9786,11 @@
   });
 
   function draftControls() {
-    const archived = Boolean(findActiveTask()?.archived);
-    message.readOnly = archived;
-    action.disabled = archived || submitting || suggesting;
-    newCopy.disabled = archived || submitting || suggesting;
-    if (composerModeSelect) composerModeSelect.disabled = archived || submitting || suggesting;
+    const readonly = isReadOnlyTask();
+    message.readOnly = readonly;
+    action.disabled = readonly || submitting || suggesting;
+    newCopy.disabled = readonly || submitting || suggesting;
+    if (composerModeSelect) composerModeSelect.disabled = readonly || submitting || suggesting;
     if (chatBakeoffBtn) chatBakeoffBtn.disabled = submitting || suggesting;
   }
 
@@ -9879,8 +9942,21 @@
           bad_execution_mode: "方案的执行方式需要重新确认。",
         };
         if (task) {
+          const det = value.details && typeof value.details === "object" ? value.details : {};
+          const cPaths = Array.isArray(det.conflictingPaths) ? det.conflictingPaths.slice(0, 3).join("、") : "";
+          const cRefs = Array.isArray(det.conflictingTaskRefs) ? det.conflictingTaskRefs.slice(0, 2).join("、") : "";
           task.hostModeError = Object.hasOwn(modeError, value.code);
           task.statusNote = task.hostModeError ? modeError[value.code]
+            : value.code === "active_write_paths_conflict"
+              ? `写域与进行中任务冲突（${[cPaths, cRefs].filter(Boolean).join(" / ") || "路径重叠"}），请调整路径。`
+            : value.code === "cli_write_paths_overlap"
+              ? `同一方案内写域重叠（${cPaths || "路径重复"}），请拆分目录。`
+            : value.code === "max_active_tasks_reached"
+              ? `并发活跃任务已达上限（${det.activeTaskCount ?? 4}/${det.maxActiveTasks ?? 4}），请等当前任务收尾。`
+            : value.code === "desktop_role_busy"
+              ? `桌面端 ${humanRoleName(det.busyRole || "")} 已有任务占用（${det.conflictRef || ""}），请调整分工或切回 CLI。`
+            : (value.code === "task_paused" || value.code === "unconfirmed_write_lock")
+              ? "当前有任务暂停或写锁待核，暂不能起跑。"
             : value.code === "controller_binding_required" ? "请在人工确认窗切换到草案所选主控。"
             : value.code === "blueprint_revision_conflict" ? "蓝图已有更新，请重新核对后提交。"
             : "暂时没能加入队列，请稍后重试。";
@@ -9915,7 +9991,7 @@
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!findActiveTask()?.archived) void handleChatSend();
+    if (!isReadOnlyTask()) void handleChatSend();
   });
   newCopy.addEventListener("click", () => {
     const task = findActiveTask();
@@ -10012,7 +10088,7 @@
         ? (findTaskByRef(evTid, evPid) || findTaskByRef(evTid))
         : null;
       if (!target) {
-        const isGlobalApproval = ["policy", "switch_lead", "provider_switch"].includes(approvalKind);
+        const isGlobalApproval = ["policy", "switch_lead", "provider_switch", "rebind_session"].includes(approvalKind);
         const active = findActiveTask();
         if ((isGlobalApproval || activeLiveTaskRefs.size <= 1) && active && !active.archived
             && (!evPid || taskOwnerProjectId(active) === evPid)) {
