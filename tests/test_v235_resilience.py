@@ -797,3 +797,38 @@ class SingleCardRetryPoolTests(unittest.TestCase):
                     )
                     db.commit()
                 self.assertFalse(shp._seal_shared_worktrees_after_stopped(policy)["writeAccessRevoked"])
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 5.1 Task Scheduler check")
+    def test_teamup_ops_desktop_principal_sid_xml_and_com_resolution(self):
+        import subprocess
+
+        ops_path = Path(__file__).resolve().parents[1] / "scripts" / "TeamUpOps.ps1"
+        script = f"""
+$astErrors = $null; $tokens = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{ops_path}', [ref]$tokens, [ref]$astErrors)
+if ($astErrors.Count -gt 0) {{ exit 11 }}
+$fn = $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-TeamUpDesktopPrincipalSid' }}, $true) | Select-Object -First 1
+if ($null -eq $fn) {{ exit 12 }}
+Invoke-Expression $fn.Extent.Text
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+$sid = $me.User.Value
+$shortAcct = ($me.Name -split '\\\\')[-1]
+$xmlOk = '<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Principals><Principal id="Author"><UserId>' + $sid + '</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals></Task>'
+$xmlHigh = $xmlOk -replace 'LeastPrivilege','HighestAvailable'
+$tSid = [pscustomobject]@{{ Xml=$xmlOk; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$sid }} }} }}
+$tAcct = [pscustomobject]@{{ Xml=$xmlOk; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$shortAcct }} }} }}
+$tBadXml = [pscustomobject]@{{ Xml=$xmlHigh; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$shortAcct }} }} }}
+$tBadCom = [pscustomobject]@{{ Xml=$xmlOk; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId='Guest' }} }} }}
+$tDtd = [pscustomobject]@{{ Xml='<!DOCTYPE x><Task/>'; Definition=[pscustomobject]@{{ Principal=[pscustomobject]@{{ UserId=$sid }} }} }}
+if (-not (Test-TeamUpDesktopPrincipalSid -Task $tSid -ExpectedSid $sid)) {{ exit 21 }}
+if (-not (Test-TeamUpDesktopPrincipalSid -Task $tAcct -ExpectedSid $sid)) {{ exit 22 }}
+if (Test-TeamUpDesktopPrincipalSid -Task $tBadXml -ExpectedSid $sid) {{ exit 23 }}
+if (Test-TeamUpDesktopPrincipalSid -Task $tBadCom -ExpectedSid $sid) {{ exit 24 }}
+if (Test-TeamUpDesktopPrincipalSid -Task $tDtd -ExpectedSid $sid) {{ exit 25 }}
+exit 0
+"""
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")

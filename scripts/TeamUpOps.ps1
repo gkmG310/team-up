@@ -909,6 +909,68 @@ function Get-TeamUpStatusCard {
     }
 }
 
+function Test-TeamUpDesktopPrincipalSid {
+    param(
+        [Parameter(Mandatory)][object]$Task,
+        [Parameter(Mandatory)][string]$ExpectedSid
+    )
+    if ($ExpectedSid -cnotmatch '^S-1-5-21(?:-[0-9]+){4}$') {
+        return $false
+    }
+    $rawXml = [string]$Task.Xml
+    if ([string]::IsNullOrWhiteSpace($rawXml)) {
+        return $false
+    }
+    try {
+        $xmlSettings = New-Object System.Xml.XmlReaderSettings
+        $xmlSettings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+        $xmlSettings.XmlResolver = $null
+        $sr = New-Object System.IO.StringReader($rawXml)
+        $xr = [System.Xml.XmlReader]::Create($sr, $xmlSettings)
+        try {
+            $doc = New-Object System.Xml.XmlDocument
+            $doc.XmlResolver = $null
+            $doc.Load($xr)
+        } finally {
+            $xr.Dispose()
+            $sr.Dispose()
+        }
+        $nsm = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+        $nsm.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+        $principals = @($doc.SelectNodes('/t:Task/t:Principals/t:Principal', $nsm))
+        if ($principals.Count -ne 1) {
+            return $false
+        }
+        $pNode = $principals[0]
+        $uNode = $pNode.SelectSingleNode('t:UserId', $nsm)
+        $lNode = $pNode.SelectSingleNode('t:LogonType', $nsm)
+        $rNode = $pNode.SelectSingleNode('t:RunLevel', $nsm)
+        if ($null -eq $uNode -or $null -eq $lNode -or $null -eq $rNode) {
+            return $false
+        }
+        if ([string]$uNode.InnerText -cne $ExpectedSid -or
+            [string]$lNode.InnerText -cne 'InteractiveToken' -or
+            [string]$rNode.InnerText -cne 'LeastPrivilege') {
+            return $false
+        }
+    } catch {
+        return $false
+    }
+    $comUserId = [string]$Task.Definition.Principal.UserId
+    if ([string]::IsNullOrWhiteSpace($comUserId)) {
+        return $false
+    }
+    if ($comUserId -ceq $ExpectedSid) {
+        return $true
+    }
+    try {
+        $resolvedSid = (New-Object System.Security.Principal.NTAccount($comUserId)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+        return ($resolvedSid -ceq $ExpectedSid)
+    } catch {
+        return $false
+    }
+}
+
 function Assert-ProductionDeploymentIdentity {
     param(
         [Parameter(Mandatory)][string]$DeploymentRoot,
@@ -1023,7 +1085,7 @@ function Assert-ProductionDeploymentIdentity {
         if ($dActions.Count -ne 1 -or
             $dPrincipal.RunLevel -ne 0 -or
             $dPrincipal.LogonType -ne 3 -or
-            [string]$dPrincipal.UserId -cne [string]$d.approval_client_sid -or
+            -not (Test-TeamUpDesktopPrincipalSid -Task $desktopTask -ExpectedSid ([string]$d.approval_client_sid)) -or
             [string]$dActions[0].Path -ine $clientPython -or
             [string]$dActions[0].Arguments -cne $expectedDesktopArgs) {
             throw 'TeamUpDesktop task does not match protected deployment root.'
