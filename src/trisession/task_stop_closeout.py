@@ -360,11 +360,17 @@ def retry_card(service, deployment, request, session):
     exclude_role = request.get("exclude_role")
     reason = request.get("reason", "")
     expected_run_key = request.get("expected_run_key")
-    allowed_keys = {"op", "task_ref", "card_id", "exclude_role", "reason", "expected_run_key"}
+    inspect_only = request.get("inspect_only", False)
+    expected_queued = request.get("expected_queued", False)
+    allowed_keys = {"op", "task_ref", "card_id", "exclude_role", "reason", "expected_run_key",
+                    "inspect_only", "expected_queued"}
     if (not {"op", "task_ref", "card_id"} <= request.keys() <= allowed_keys
             or not isinstance(ref, str) or not re.fullmatch(r"TASK-[A-F0-9]{8}", ref)
             or not isinstance(card_id, str) or not CARD_ID.fullmatch(card_id)
             or (exclude_role is not None and (not isinstance(exclude_role, str) or exclude_role not in POOL_ROLES))
+            or type(inspect_only) is not bool or type(expected_queued) is not bool
+            or (expected_queued and expected_run_key is not None)
+            or (inspect_only and set(request) != {"op", "task_ref", "card_id", "inspect_only"})
             or (expected_run_key is not None and (not isinstance(expected_run_key, str) or not HEX.fullmatch(expected_run_key)))
             or not isinstance(reason, str) or len(reason) > 240):
         raise DomainError("bad_card_retry", "单卡止损切池参数无效")
@@ -372,8 +378,12 @@ def retry_card(service, deployment, request, session):
 
     handed_back_to_settle = None
     with service.store.connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        ensure_tables(conn)
+        if inspect_only:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+        else:
+            conn.execute("BEGIN IMMEDIATE")
+            ensure_tables(conn)
         conn.create_function("task_public_ref", 1, lambda key: _public_ref("TASK", key))
         matches = conn.execute(
             "SELECT request_id,state,task_id,card_json,args_sha FROM shared_task_drafts "
@@ -399,6 +409,11 @@ def retry_card(service, deployment, request, session):
         target = next((item for item in cards if item["cardId"] == card_id), None)
         if target is None:
             raise DomainError("pool_card_not_found", "批次中找不到该卡片")
+        if inspect_only:
+            return {"ok": True, "state": target["state"], "taskRef": ref, "cardId": card_id,
+                    **({"targetRunKey": target["runKey"]} if target["state"] in ("executing", "rescuing") else {})}
+        if expected_queued and target["state"] != "queued":
+            raise DomainError("pool_card_state_changed", "卡片已离开待领状态，请重新核对")
         excluded = sorted(dispatch_pool.excluded_roles_map(conn, task_id).get(card_id, set()))
         # Poll continuation guard: if the originally targeted run already settled/moved on,
         # never cancel a freshly allocated replacement run!

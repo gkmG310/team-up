@@ -399,7 +399,7 @@ class ModelProbeTest(unittest.TestCase):
             ), encoding="utf-8")
             aligned = model_probe._probe_dsh_headless(home)
             self.assertEqual((aligned["defaultModel"], aligned["defaultEffort"]), ("opencode-go/deepseek-v4.1-flash", "max"))
-            self.assertEqual(aligned["availableModels"][0]["supportedEfforts"], ["max"])
+            self.assertEqual(aligned["availableModels"][0]["supportedEfforts"], ["high", "max"])
             cfg.write_text(yaml.replace(
                 "- id: deepseek-v4.1-flash",
                 "- id: deepseek-v4.1-flash\n          reasoningEfforts:\n            - id: low\n            - id: high",

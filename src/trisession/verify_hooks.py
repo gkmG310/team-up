@@ -932,6 +932,7 @@ def _run_bounded_check(
                     spawn_error = f"OSError: executable path check failed: {exe}"
             resolved_cmd[0] = which
 
+    check_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     if not spawn_error and os.name == "nt":
         from .headless_job import JobDrainUnverified, run_headless_process
 
@@ -947,6 +948,7 @@ def _run_bounded_check(
                     timeout=eff_timeout,
                     output_limit=max(8 * 1024 * 1024, max_output_bytes * 64),
                     cancelled=cancelled if callable(cancelled) else None,
+                    **({"env": check_env} if windows_runner is None else {}),
                 )
                 raw_output = (job_res.stdout or b"") + (job_res.stderr or b"")
                 truncated = len(raw_output) > max_output_bytes or job_res.status == "output_limit"
@@ -996,6 +998,7 @@ def _run_bounded_check(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                env=check_env,
             )
         except OSError as exc:
             spawn_error = f"{type(exc).__name__}: {exc}"

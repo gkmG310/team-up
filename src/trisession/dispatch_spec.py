@@ -28,7 +28,7 @@ def normalize_exclusive_path(value: object) -> str:
 
 def paths_overlap(first: str, second: str) -> bool:
     left, right = first.casefold(), second.casefold()
-    return left == right or left.startswith(right + "/") or right.startswith(left + "/")
+    return left == "*" or right == "*" or left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
 class DispatchSpecError(ValueError):
@@ -91,8 +91,12 @@ def normalize_dispatch_pool(spec: Mapping) -> dict:
             raise DispatchSpecError(str(exc) or "invalid_cli_write_paths", cardId=cid, field="paths") from None
         if len({path.casefold() for path in clean}) != len(clean):
             raise DispatchSpecError("invalid_cli_write_paths", cardId=cid, field="paths")
-        if any(paths_overlap(path, other) for path in clean for other in all_paths):
-            raise DispatchSpecError("cli_write_paths_overlap", cardId=cid, field="paths")
+        claims = [(path, cid) for path in clean]
+        conflicts = overlap_details(claims, all_paths, kind="same_draft")
+        if conflicts:
+            raise DispatchSpecError("cli_write_paths_overlap", cardId=cid, field="paths", details={
+                "conflicts": conflicts, "conflictingPaths": list(dict.fromkeys(item["path"] for item in conflicts)),
+            })
         verify_cmds = None
         if "verifyCommands" in card and card["verifyCommands"] is not None:
             from .verify_hooks import ALLOWED_EXECUTABLES, normalize_card_verify_commands
@@ -106,10 +110,35 @@ def normalize_dispatch_pool(spec: Mapping) -> dict:
                     allowedExecutables=sorted(ALLOWED_EXECUTABLES),
                 ) from None
         seen_ids.add(cid)
-        all_paths.extend(clean)
+        all_paths.extend(claims)
         entry = {"cardId": cid, "title": title.strip(), "eligibleRoles": roles.copy(),
                  "paths": clean, "summary": summary.strip(), "maxAttempts": limit}
         if verify_cmds:
             entry["verifyCommands"] = verify_cmds
         normalized.append(entry)
     return {"cards": normalized, **options}
+
+
+def overlap_details(current, previous, *, kind, ref="", left_prefix="", right_prefix=""):
+    """Compare repository-relative declarations and report only those declarations."""
+    def absolute(prefix, path):
+        return prefix if path == "*" else "/".join(part for part in (prefix, path) if part)
+
+    conflicts = []
+    for path, card_id in current:
+        left = absolute(left_prefix, path)
+        for other, other_id in previous:
+            right = absolute(right_prefix, other)
+            if left and right and not paths_overlap(left, right):
+                continue
+            item = {"path": path, "conflictKind": kind, "conflictPath": other}
+            if ref:
+                item["conflictRef"] = ref
+            if card_id:
+                item["cardId"] = card_id
+            if other_id:
+                item["conflictCardId"] = other_id
+            conflicts.append(item)
+            if len(conflicts) == 16:
+                return conflicts
+    return conflicts

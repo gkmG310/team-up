@@ -166,6 +166,15 @@ _TERMINAL_PHASES = {"已验收": "accepted", "已验收 · 当前待核": "accep
 _TERMINAL_TASK_STATES = {"accepted", "completed", "done", "closed", "cancelled",
                          "pool_closed", "failed", "rejected", "expired"}
 DRAFT_ERRORS = {
+    "active_write_paths_conflict": 409,
+    "max_active_tasks_reached": 409,
+    "desktop_role_busy": 409,
+    "unconfirmed_write_lock": 409,
+    "historical_task_readonly": 409,
+    "task_paused": 409,
+    "cli_write_paths_overlap": 400,
+    "invalid_cli_write_paths": 400,
+    "invalid_exclusive_path": 400,
     "external_write_paths_required": 400,
     "project_repo_invalid": 400,
     "project_repo_unreadable": 403,
@@ -350,6 +359,53 @@ def _dispatch_details(result):
         ][:16]
         if safe_unexpected:
             details["unexpectedFields"] = safe_unexpected
+    scope = result.get("details")
+    if isinstance(scope, dict):
+        sanitized = {}
+        ref_pattern = r"(?:TASK-[0-9A-F]{8}|start-[0-9a-f]{32})"
+
+        def safe_path(path):
+            if isinstance(path, str) and (path == "*" or re.fullmatch(r"[A-Za-z0-9_./-]{1,128}", path)):
+                return redact_secrets_only(path)
+            return None
+
+        def safe_ref(ref):
+            return isinstance(ref, str) and re.fullmatch(ref_pattern, ref)
+
+        rows = []
+        if isinstance(scope.get("conflicts"), list):
+            for item in scope["conflicts"][:16]:
+                if not isinstance(item, dict):
+                    continue
+                path, conflict_path = safe_path(item.get("path")), safe_path(item.get("conflictPath"))
+                kind = item.get("conflictKind")
+                if not path or not conflict_path or kind not in ("same_draft", "active_task", "pending_draft", "queued_draft"):
+                    continue
+                entry = {"path": path, "conflictPath": conflict_path, "conflictKind": kind}
+                ref = item.get("conflictRef")
+                if safe_ref(ref):
+                    entry["conflictRef"] = ref
+                for key in ("cardId", "conflictCardId"):
+                    value = item.get(key)
+                    if isinstance(value, str) and CARD_ID.fullmatch(value):
+                        entry[key] = value
+                rows.append(entry)
+            sanitized["conflicts"] = rows
+        if isinstance(scope.get("conflictingPaths"), list):
+            sanitized["conflictingPaths"] = [p for item in scope["conflictingPaths"][:16] if (p := safe_path(item))]
+        if isinstance(scope.get("conflictingTaskRefs"), list):
+            sanitized["conflictingTaskRefs"] = [ref for ref in scope["conflictingTaskRefs"][:16] if safe_ref(ref)]
+        for key in ("activeTaskCount", "maxActiveTasks"):
+            value = scope.get(key)
+            if type(value) is int and 0 <= value <= 4096:
+                sanitized[key] = value
+        busy = scope.get("busyRole")
+        if isinstance(busy, str) and busy in roles:
+            sanitized["busyRole"] = busy
+        if safe_ref(scope.get("conflictRef")):
+            sanitized["conflictRef"] = scope["conflictRef"]
+        if sanitized:
+            details["details"] = sanitized
     return details
 
 
@@ -1061,7 +1117,7 @@ def _sanitize_pending_draft_item(
     draft_inner = raw.get("draft") if isinstance(raw.get("draft"), Mapping) else {}
     raw_proj = raw.get("projectId") or raw.get("project_id") or draft_inner.get("projectId")
     item_project = raw_proj.strip() if isinstance(raw_proj, str) and raw_proj.strip() else project_store.DEFAULT_PROJECT_ID
-    if project_filter and item_project != project_filter:
+    if not project_store._PROJECT_ID_RE.fullmatch(item_project) or (project_filter and item_project != project_filter):
         return None
 
     title_raw = raw.get("title") or draft_inner.get("title") or ""
@@ -1150,6 +1206,7 @@ def _sanitize_pending_draft_item(
 
     return {
         "requestId": req_id,
+        "projectId": item_project,
         "title": _clean_text_bounded(title_raw, max_chars=160),
         "scope": _clean_text_bounded(scope_raw, max_chars=600),
         "leadRole": lead_role,
@@ -1337,6 +1394,10 @@ def make_handler(
                         print("Team Up profile seed skipped unprotected legacy workbench", file=sys.stderr)
                 except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                     print(f"Team Up profile seed failed: {type(exc).__name__}", file=sys.stderr)
+                try:
+                    user_profile.seed_history(conn, path)
+                except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                    print(f"Team Up history seed failed: {type(exc).__name__}", file=sys.stderr)
             db_state["ready"] = True
         return conn
 
@@ -1819,6 +1880,30 @@ def make_handler(
                 "text": "",
                 "event_id": f"coord:{raw_task_id}:pool:{pool_digest.hexdigest()[:24]}",
             })
+            for card in pool.get("cards", ()):
+                card_id = card.get("cardId")
+                if not isinstance(card_id, str) or not CARD_ID.fullmatch(card_id):
+                    continue
+                for run in card.get("runs", ()):
+                    role, attempt, kind = run.get("role"), run.get("attempt"), run.get("kind")
+                    if role not in EXTENDED_SHARED_ROLE_NAMES or type(attempt) is not int or kind not in ("worker", "rescue"):
+                        continue
+                    run_state = run.get("status")
+                    events = []
+                    if type(run.get("startedAt")) is int:
+                        events.append(("worker_claimed", "已领单"))
+                    if run_state in ("passed", "rescued_passed"):
+                        events.append(("worker_handback", "已交回"))
+                    elif run_state in ("blocked_non_retryable", "rework_failed", "failed_exhausted", "rescue_failed"):
+                        events.append(("worker_blocked", "受阻"))
+                    for event, label in events:
+                        items.append({
+                            "project_id": project_id, "task_id": raw_task_id, "sender_role": role,
+                            "kind": event, "text": f"{role} {label}（{card_id}）",
+                            "event_id": f"coord:{raw_task_id}:card:{card_id}:{kind}:{attempt}:{event}",
+                            "meta": {"source": "protected_coordinator_snapshot", "cardId": card_id,
+                                     "attempt": attempt, **(_branch_diagnostic(run) if event == "worker_blocked" else {})},
+                        })
         phase = (task_obj.get("stage") or {}).get("label")
         wake_state = _TERMINAL_PHASES.get(phase)
         if wake_state is None and _task_collect_ready(task_obj, agents):
@@ -2277,9 +2362,44 @@ def make_handler(
             except ValueError:
                 pass
 
+    def _save_terminal_snapshot(snapshot):
+        if not production_blueprints or not isinstance(snapshot, dict):
+            return
+        task = snapshot.get("task") or {}
+        ref = task.get("id")
+        if not isinstance(ref, str) or not re.fullmatch(r"TASK-[A-F0-9]{8}", ref):
+            return
+        if (task.get("stage") or {}).get("label") not in _TERMINAL_PHASES:
+            return
+        with db_lock, closing(_open_wb_db()) as conn:
+            project_id = _resolve_effective_task_project(
+                conn, ref, task.get("projectId") or project_store.DEFAULT_PROJECT_ID,
+            )
+            record = project_store.history_snapshot(snapshot, ref, project_id)
+            if not record or project_store.get_project(conn, project_id) is None:
+                return
+            row = conn.execute(
+                "SELECT snapshot_json,deleted,origin_deployment FROM workbench_task_state WHERE task_id=?", (ref,),
+            ).fetchone()
+            if row and (row[0] or row[1] or row[2]):
+                return
+            with project_store._write_tx(conn):
+                conn.execute(
+                    "INSERT INTO workbench_task_state (task_id,project_id,title,updated_at,snapshot_json) VALUES (?,?,?,?,?) "
+                    "ON CONFLICT(task_id) DO UPDATE SET snapshot_json=excluded.snapshot_json "
+                    "WHERE deleted=0 AND origin_deployment='' AND snapshot_json=''",
+                    (ref, project_id, str(task.get("title") or ref)[:160], project_store._utc_now(), record),
+                )
+                conn.execute("INSERT OR IGNORE INTO task_projects VALUES (?,?,?)",
+                             (ref, project_id, project_store._utc_now()))
+
     def _project_protected_snapshot_events(snapshot: dict[str, Any] | None) -> None:
         """Project verified member claim/handback/block events strictly from protected coordinator snapshots."""
         _reconcile_pending_draft_links()
+        try:
+            _save_terminal_snapshot(snapshot)
+        except (OSError, ValueError, sqlite3.Error):
+            pass
         try:
             _sync_approval_decided_events(snapshot)
         except Exception:
@@ -2440,8 +2560,51 @@ def make_handler(
                 except Exception:
                     pass
 
+    def read_selected_snapshot(ref):
+        try:
+            reply = draft_call("board_snapshot", deployment_id=deployment_id, task_ref=ref)
+        except (OSError, RuntimeError, ValueError):
+            return None, "snapshot_unavailable"
+        if not isinstance(reply, dict) or reply.get("ok") is not True:
+            missing = isinstance(reply, dict) and reply.get("code") == "board_task_not_found"
+            return None, "unknown_task" if missing else "snapshot_unavailable"
+        value = reply.get("snapshot")
+        if (reply.get("deploymentId") != deployment_id or not isinstance(value, dict)
+                or (value.get("task") or {}).get("id") != ref):
+            return None, "snapshot_unavailable"
+        return value, ""
+
+    seen_active_refs = set()
+    closing_refs = {}
+
+    def project_active_snapshots(snapshot):
+        _project_protected_snapshot_events(snapshot)
+        if not production_blueprints or not isinstance(snapshot, dict):
+            return
+        primary = (snapshot.get("task") or {}).get("id")
+        refs = [item["taskRef"] for item in snapshot.get("activeTasks", [])
+                if isinstance(item, dict) and re.fullmatch(r"TASK-[0-9A-F]{8}", str(item.get("taskRef", "")))]
+        active = set(refs)
+        for ref in seen_active_refs - active:
+            closing_refs[ref] = 3
+        seen_active_refs.clear()
+        seen_active_refs.update(active)
+        closing_refs.pop(primary, None)
+        for ref in dict.fromkeys((*refs[:4], *closing_refs)):
+            if ref == primary:
+                continue
+            selected, _ = read_selected_snapshot(ref)
+            if selected is not None:
+                _project_protected_snapshot_events(selected)
+            if ref in closing_refs:
+                phase = (((selected or {}).get("task") or {}).get("stage") or {}).get("label")
+                if phase in _TERMINAL_PHASES or closing_refs[ref] <= 1:
+                    closing_refs.pop(ref)
+                else:
+                    closing_refs[ref] -= 1
+
     if isinstance(state, SharedWindowState):
-        state._on_snapshot = _project_protected_snapshot_events
+        state._on_snapshot = project_active_snapshots
 
     class Handler(BaseHTTPRequestHandler):
         def _open_db(self) -> sqlite3.Connection:
@@ -2722,8 +2885,9 @@ def make_handler(
             live = snap.get("task") or {} if online and isinstance(snap, dict) else {}
             live_ref = _canonical_task_ref(str(live.get("id") or ""))
             live_ref = live_ref if re.fullmatch(r"TASK-[0-9A-F]{8}", live_ref) and live_ref != "TASK-00000000" else ""
+            active = {item["taskRef"]: item for item in (snap or {}).get("activeTasks", [])} if online else {}
             if not ref:
-                ref = live_ref
+                ref = next(iter(active)) if len(active) == 1 else live_ref
             if not ref:
                 return None
             candidates = _task_id_candidates(ref)
@@ -2734,19 +2898,31 @@ def make_handler(
             if state_rec and state_rec["deleted"]:
                 return None
             canon = _canonical_task_ref(state_rec["task_id"] if state_rec else candidates[0])
+            entry = active.get(canon)
             is_live = canon == live_ref
-            if not state_rec and not is_live:
+            if not state_rec and not is_live and not entry:
                 return None
-            project = (state_rec or {}).get("project_id") or live.get("projectId") or (snap or {}).get("projectId")
+            if not is_live and entry:
+                selected, _ = self._selected_task_snapshot(canon)
+                if selected:
+                    snap, live, is_live = selected, selected["task"], True
+            project = ((state_rec or {}).get("project_id") or (entry or {}).get("projectId")
+                       or (live.get("projectId") if is_live else None) or (snap or {}).get("projectId"))
             return {
                 "taskRef": canon, "projectId": project or project_store.DEFAULT_PROJECT_ID,
-                "title": (state_rec or {}).get("display_title") or (state_rec or {}).get("title") or live.get("title") or canon,
+                "title": ((state_rec or {}).get("display_title") or (state_rec or {}).get("title")
+                          or (entry or {}).get("title") or (live.get("title") if is_live else None) or canon),
                 "archived": bool((state_rec or {}).get("archived")),
                 "startRequestId": (state_rec or {}).get("request_id", ""),
                 "startState": (state_rec or {}).get("start_state", ""),
+                **({"originDeployment": state_rec["origin_deployment"]}
+                   if state_rec and state_rec.get("origin_deployment") else {}),
                 "status": (state_rec or {}).get("start_state") or "local_session",
                 "phase": None, "branches": [], "collectReady": False,
                 **(self._cli_runtime_fields(snap) if is_live else {}),
+                **({"active": True, "counts": entry["counts"]} if entry else {}),
+                **({"phase": entry["stageLabel"], "collectReady": entry["collectReady"]}
+                   if entry and not is_live else {}),
             }
 
         @staticmethod
@@ -2801,18 +2977,7 @@ def make_handler(
             }
 
         def _selected_task_snapshot(self, ref):
-            try:
-                reply = draft_call("board_snapshot", deployment_id=deployment_id, task_ref=ref)
-            except (OSError, RuntimeError, ValueError):
-                return None, "snapshot_unavailable"
-            if not isinstance(reply, dict) or reply.get("ok") is not True:
-                missing = isinstance(reply, dict) and reply.get("code") == "board_task_not_found"
-                return None, "unknown_task" if missing else "snapshot_unavailable"
-            value = reply.get("snapshot")
-            if (reply.get("deploymentId") != deployment_id or not isinstance(value, dict)
-                    or (value.get("task") or {}).get("id") != ref):
-                return None, "snapshot_unavailable"
-            return value, ""
+            return read_selected_snapshot(ref)
 
         def _cli_history_fields(self, task, ref):
             if (production_blueprints and re.fullmatch(r"TASK-[0-9A-F]{8}", ref)
@@ -2833,6 +2998,9 @@ def make_handler(
                 ref = ref.lower()
             with db_lock, closing(self._open_db()) as conn:
                 task = self._cli_task_lookup(conn, ref)
+                if task and task.get("originDeployment"):
+                    self._draft_error(409, "historical_task_readonly")
+                    return
                 request_id = ref if by_request else (task or {}).get("startRequestId")
                 if not request_id:
                     links = conn.execute("SELECT request_id FROM telemetry_draft_links WHERE task_id=? LIMIT 2",
@@ -2907,6 +3075,11 @@ def make_handler(
                 if not set(params) <= {"list", "archived", "project_id", "task"}:
                     raise ValueError("bad_task_query")
                 _reconcile_pending_draft_links()
+                snapshot, online, _ = self._snapshot()
+                active = {item["taskRef"]: item for item in (snapshot or {}).get("activeTasks", [])} if online else {}
+                if not params and len(active) > 1:
+                    self._draft_json(200, {"ok": True, "activeTasks": list(active.values())})
+                    return
                 with db_lock, closing(self._open_db()) as conn:
                     if params.get("list") == "1":
                         project = params.get("project_id")
@@ -2919,12 +3092,22 @@ def make_handler(
                             "title": row.get("display_title") or row["title"],
                             "startRequestId": row.get("request_id", ""), "startState": row.get("start_state", ""),
                             "archived": row["archived"],
+                            **({"originDeployment": row["origin_deployment"]} if row.get("origin_deployment") else {}),
                         } for key, row in records.items()
                             if not row["deleted"] and row["archived"] == archived and (not project or row["project_id"] == project)]
                         live = self._cli_task_lookup(conn, "")
                         if (live and live["archived"] == archived and (not project or live["projectId"] == project)
                                 and all(row["taskRef"] != live["taskRef"] for row in tasks)):
                             tasks.insert(0, live)
+                        present = {row["taskRef"] for row in tasks}
+                        for item in active.values():
+                            if not archived and item["taskRef"] not in present and (not project or item["projectId"] == project):
+                                tasks.append({**item, "archived": False})
+                        for row in tasks:
+                            item = active.get(row["taskRef"])
+                            if item:
+                                row.update(active=True, phase=item["stageLabel"], collectReady=item["collectReady"],
+                                           counts=item["counts"])
                         self._draft_json(200, {"ok": True, "tasks": tasks})
                         return
                     ref = project_store._validate_task_id(params["task"]) if "task" in params else ""
@@ -3168,11 +3351,19 @@ def make_handler(
                         raise ValueError("zcode_not_enrolled")
                     if context.get("zcodeCliEnrolled") is not True:
                         readiness_issue("zcode_not_enrolled", role="zcode")
-                all_paths = [path.casefold() for paths in exclusive.values() for path in paths]
-                for index, path in enumerate(all_paths):
-                    if any(path == other or path.startswith(other + "/") or other.startswith(path + "/")
-                           for other in all_paths[:index]):
-                        raise ValueError("cli_write_paths_overlap")
+                from trisession.dispatch_spec import overlap_details
+
+                claims = [(path, "") for paths in exclusive.values() for path in paths]
+                conflicts = []
+                for index, claim in enumerate(claims):
+                    conflicts.extend(overlap_details([claim], claims[:index], kind="same_draft"))
+                    if len(conflicts) >= 16:
+                        break
+                if conflicts:
+                    raise _DispatchRejection("cli_write_paths_overlap", details={
+                        "conflicts": conflicts[:16],
+                        "conflictingPaths": list(dict.fromkeys(item["path"] for item in conflicts[:16])),
+                    })
                 bp.update(title=title, goal=prompt, scope=scope, plan=plan, exclusivePaths=exclusive)
             if not pool:
                 with db_lock, closing(self._open_db()) as conn:
@@ -3338,6 +3529,11 @@ def make_handler(
                         wire = frozen["draft"]
                     else:
                         wire, original, readiness = self._build_cli_draft(data, project_id, request_id, dry=dry)
+                        if production_blueprints:
+                            checked = draft_call("propose_task", **wire, validate_only=True)
+                            if not isinstance(checked, dict) or checked.get("ok") is not True:
+                                self._draft_result(checked)
+                                return
                         if dry:
                             self._draft_json(200, {"ok": True, "state": "preview", "blueprint": wire,
                                                    "blueprintDigest": wire["blueprintDigest"], "readiness": readiness})
@@ -3531,6 +3727,10 @@ def make_handler(
             if not set(data) <= allowed:
                 self._draft_error(400, "bad_message_request")
                 return
+            with db_lock, closing(self._open_db()) as conn:
+                if project_store.saved_history(conn, task_ref):
+                    self._draft_error(409, "historical_task_readonly")
+                    return
             body_text = data.get("body", data.get("text", data.get("content")))
             if not isinstance(body_text, str) or not body_text.strip():
                 self._draft_error(400, "message_body_required")
@@ -3781,6 +3981,11 @@ def make_handler(
             except ValueError as exc:
                 self._draft_error(400, str(exc) or "invalid_task_id")
                 return
+            with db_lock, closing(self._open_db()) as conn:
+                history = project_store.saved_history(conn, raw_base_id)
+            if history and action not in ("rename", "archive", "unarchive", "delete"):
+                self._draft_error(409, "historical_task_readonly")
+                return
             if action == "accept":
                 if not self._workbench_origin():
                     self._draft_error(403, "origin_denied")
@@ -3893,30 +4098,67 @@ def make_handler(
                 req_kwargs = {"task_ref": raw_base_id, "card_id": card_id, "reason": reason}
                 if exclude_role is not None:
                     req_kwargs["exclude_role"] = exclude_role
+                def wait_to_retry():
+                    nonlocal poll_interval
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or sse_stop.is_set():
+                        return False
+                    if sse_stop.wait(min(poll_interval, remaining)):
+                        return False
+                    poll_interval = min(2.0, poll_interval + 0.25)
+                    return time.monotonic() < deadline
+
                 target_run_key = None
                 while True:
-                    call_kwargs = dict(req_kwargs)
-                    if target_run_key is not None:
-                        call_kwargs["expected_run_key"] = target_run_key
                     try:
-                        result = draft_call("retry_pool_card", **call_kwargs)
-                    except (RuntimeError, OSError, ValueError):
+                        result = draft_call("retry_pool_card", task_ref=raw_base_id, card_id=card_id, inspect_only=True)
+                        if isinstance(result, dict) and result.get("code") == "approval_ledger_busy" and wait_to_retry():
+                            continue
+                        break
+                    except (OSError, RuntimeError):
+                        if wait_to_retry():
+                            continue
                         self._draft_error(503, "draft_unavailable")
                         return
-                    if not (isinstance(result, dict) and result.get("code") == "card_retry_pending_drain"):
-                        break
+                    except ValueError:
+                        self._draft_error(503, "draft_unavailable")
+                        return
+                if isinstance(result, dict) and result.get("ok") is True:
+                    if result.get("taskRef") != raw_base_id or result.get("cardId") != card_id:
+                        self._draft_error(503, "draft_unavailable")
+                        return
+                    observed_state = result.get("state")
                     rk = result.get("targetRunKey")
-                    if target_run_key is None and isinstance(rk, str) and re.fullmatch(r"[a-f0-9]{64}", rk):
+                    if observed_state == "queued":
+                        req_kwargs["expected_queued"] = True
+                    elif observed_state in ("executing", "rescuing") and isinstance(rk, str) and re.fullmatch(r"[a-f0-9]{64}", rk):
                         target_run_key = rk
-                    rem = deadline - time.monotonic()
-                    if rem <= 0 or sse_stop.is_set():
-                        break
-                    sse_stop.wait(min(poll_interval, rem))
-                    poll_interval = min(2.0, poll_interval + 0.25)
+                        req_kwargs["expected_run_key"] = rk
+                    else:
+                        result = {"code": "pool_card_already_passed" if observed_state in ("passed", "rescued_passed")
+                                  else "pool_card_not_retryable"}
+                    if target_run_key or req_kwargs.get("expected_queued"):
+                        while True:
+                            try:
+                                result = draft_call("retry_pool_card", **req_kwargs)
+                            except (RuntimeError, OSError):
+                                if target_run_key and wait_to_retry():
+                                    continue
+                                result = {"code": "card_retry_pending_drain"} if target_run_key else None
+                            except ValueError:
+                                result = None
+                            if not (isinstance(result, dict) and result.get("code") in (
+                                    "card_retry_pending_drain", "approval_ledger_busy") and target_run_key):
+                                break
+                            if not wait_to_retry():
+                                if result.get("code") == "approval_ledger_busy":
+                                    result = {"code": "card_retry_pending_drain"}
+                                break
                 if (isinstance(result, dict) and result.get("ok") is True
                         and result.get("taskRef") == raw_base_id
                         and result.get("cardId") == card_id
-                        and result.get("state") in ("queued", "executing", "rescuing", "failed_exhausted")):
+                        and result.get("state") in ("queued", "executing", "rescuing", "failed_exhausted",
+                                                    "passed", "rescued_passed")):
                     if isinstance(state, SharedWindowState):
                         state.refresh_now()
                     safe_ok = {
@@ -3949,7 +4191,8 @@ def make_handler(
                         "task_closed", "task_cancel_not_found", "pool_task_required",
                         "pool_card_not_found", "pool_card_already_passed", "pool_card_not_retryable",
                         "pool_bad_exclude_role", "pool_no_remaining_eligible_role",
-                        "pool_card_retry_limit_reached", "bad_card_retry"):
+                        "pool_card_retry_limit_reached", "pool_card_state_changed", "bad_card_retry",
+                        "approval_ledger_busy"):
                     code = result["code"]
                     status_code = 404 if code in ("task_cancel_not_found", "pool_card_not_found") else (
                         400 if code in ("bad_card_retry", "pool_task_required", "pool_bad_exclude_role") else 409
@@ -3979,7 +4222,7 @@ def make_handler(
                     return
 
             verified_live_ref = ""
-            if action in ("delete", "archive"):
+            if action in ("delete", "archive") and not history:
                 snapshot, online, _ = self._snapshot()
                 id_cands = _task_id_candidates(task_ref)
                 looks_live_id = is_live_ref or bool(
@@ -4244,11 +4487,20 @@ def make_handler(
             if not live_task_id:
                 self._draft_error(409, "no_active_task")
                 return None
+            active_entry = None
             if task_ref is not None and task_ref != live_task_id:
-                self._draft_error(409, "task_id_mismatch")
-                return None
+                active_entry = next((item for item in snapshot.get("activeTasks", [])
+                                     if item.get("taskRef") == task_ref), None)
+                if not active_entry:
+                    self._draft_error(409, "task_id_mismatch")
+                    return None
+                snapshot, _ = self._selected_task_snapshot(task_ref)
+                if not snapshot:
+                    self._draft_error(503, "snapshot_unavailable")
+                    return None
+                live_task, live_task_id = snapshot["task"], task_ref
             trusted_project_id = (
-                str(snapshot.get("projectId") or live_task.get("projectId") or "").strip()
+                str((active_entry or {}).get("projectId") or snapshot.get("projectId") or live_task.get("projectId") or "").strip()
                 or project_store.DEFAULT_PROJECT_ID
             )
             try:
@@ -5427,7 +5679,7 @@ def make_handler(
             elif callable(draft_call):
                 try:
                     # Strictly Medium read-only summary op; never invoke High card RPCs here.
-                    res = draft_call("pending_drafts_summary", project_id=project_id)
+                    res = draft_call("pending_drafts_summary", **({"project_id": project_id} if project_id else {}))
                     if isinstance(res, Mapping) and res.get("ok") is True and isinstance(res.get("drafts"), list):
                         raw_items = list(res["drafts"])
                     elif production_blueprints:
@@ -5443,7 +5695,7 @@ def make_handler(
                 clean_item = _sanitize_pending_draft_item(item, now=now_ts, project_filter=project_id)
                 if clean_item is not None:
                     sanitized.append(clean_item)
-                if len(sanitized) >= 8:
+                if len(sanitized) >= 16:
                     break
 
             self._draft_json(200, {
@@ -6866,6 +7118,8 @@ def make_handler(
                 **card,
                 "capabilities": capabilities,
                 "credentialHosts": credential_hosts,
+                **{key: snapshot[key] for key in ("activeTasks", "runningRoles")
+                   if online and isinstance(snapshot, dict) and key in snapshot},
                 **({"cliHealth": safe_cli_health} if safe_cli_health else {}),
             }
             if self._cli_request:
@@ -7422,20 +7676,29 @@ def make_handler(
             }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self._send(200, wire, "application/json; charset=utf-8")
 
-        def _validated_sealed_diff(self, task_ref: str, role: str) -> dict[str, Any] | None:
-            result = draft_call(
-                "board_diff",
-                deployment_id=deployment_id,
-                task_ref=task_ref,
-                role=role,
-            )
+        def _validated_sealed_diff(self, task_ref: str, role: str | None, *, card_id: str | None = None,
+                                   readable: bool = False) -> dict[str, Any]:
+            selector = {"card": card_id} if card_id else {"role": role}
+            result = draft_call("board_diff", deployment_id=deployment_id, task_ref=task_ref, **selector,
+                                **({"readable": True} if readable else {}))
             if not isinstance(result, dict) or result.get("ok") is not True:
                 code = result.get("code") if isinstance(result, dict) else None
                 raise RuntimeError("board_diff_not_ready" if code == "board_diff_not_ready" else "diff_unavailable")
             files = result.get("files")
-            if (result.get("taskRef") != task_ref or result.get("role") != role
-                    or not isinstance(result.get("truncated"), bool) or not isinstance(files, list)
-                    or len(files) > 16 or any(
+            result_role = result.get("role")
+            if (result.get("taskRef") != task_ref
+                    or not isinstance(result_role, str) or result_role not in EXTENDED_SHARED_ROLE_NAMES
+                    or (role is not None and result_role != role)
+                    or (card_id is not None and result.get("cardId") != card_id)
+                    or not isinstance(result.get("truncated"), bool) or not isinstance(files, list)):
+                raise ValueError("diff_unavailable")
+            identity = {"role": result_role, **({"cardId": card_id} if card_id else {})}
+            if readable:
+                projected, truncated = _redact_readable_files_bounded(
+                    files, initial_truncated=result["truncated"], task_ref=task_ref, role=result_role,
+                )
+                return {**identity, "files": projected, "truncated": truncated}
+            if len(files) > 16 or any(
                         not isinstance(item, dict)
                         or not isinstance(item.get("path"), str)
                         or not re.fullmatch(r"[A-Za-z0-9_./-]{1,64}", item["path"])
@@ -7446,13 +7709,13 @@ def make_handler(
                         or ("rows" in item and not validate_diff_rows(item["rows"], path=item["path"]))
                         or item.get("status") not in ("added", "modified", "deleted")
                         or item.get("content") not in ("redacted", "omitted")
-                        for item in files)):
+                        for item in files):
                 raise ValueError("diff_unavailable")
             projected = [
                 {key: item[key] for key in ("path", "status", "content", "diff", "rows") if key in item}
                 for item in files
             ]
-            return {"files": projected, "truncated": bool(result["truncated"])}
+            return {**identity, "files": projected, "truncated": result["truncated"]}
 
         def _cli_diff(self, query):
             from trisession.dispatch_spec import CARD_ID
@@ -7503,7 +7766,19 @@ def make_handler(
                     raise ValueError("invalid diff query")
                 pairs = parse_qsl(query, strict_parsing=True, max_num_fields=3)
                 values = dict(pairs)
+                selector = set(values) & {"role", "card"}
+                if (len(pairs) != len(values) or len(selector) != 1
+                        or not ({"task_ref"} | selector) <= set(values) <= ({"task_ref", "mode"} | selector)
+                        or not re.fullmatch(r"TASK-[0-9A-F]{8}", values["task_ref"])
+                        or ("card" in values and (not production_blueprints or not CARD_ID.fullmatch(values["card"])))
+                        or values.get("mode", "readable") != "readable"):
+                    raise ValueError("invalid diff query")
                 snap_val, _, _ = self._snapshot()
+                if production_blueprints and ((snap_val or {}).get("task") or {}).get("id") != values["task_ref"]:
+                    snap_val, error = self._selected_task_snapshot(values["task_ref"])
+                    if snap_val is None:
+                        self._draft_error(404 if error == "unknown_task" else 503, error)
+                        return
                 snap_task = snap_val.get("task") if isinstance(snap_val, Mapping) and isinstance(snap_val.get("task"), Mapping) else {}
                 bakeoff_meta = snap_task.get("bakeoff") if isinstance(snap_task.get("bakeoff"), Mapping) else {}
                 active_lead = str(
@@ -7519,21 +7794,19 @@ def make_handler(
                         isinstance(agent, Mapping) and agent.get("id") == "zcode"
                         for agent in snap_val.get("agents") or []):
                     roles.add("zcode")
-                if (len(pairs) != len(values)
-                        or set(values) not in ({"task_ref", "role"}, {"task_ref", "role", "mode"})
-                        or not re.fullmatch(r"TASK-[0-9A-F]{8}", values["task_ref"])
-                        or values["role"] not in roles
-                        or values.get("mode", "readable") != "readable"):
+                if "role" in values and values["role"] not in roles:
                     raise ValueError("invalid diff query")
             except ValueError:
                 self._draft_error(400, "bad_diff_query")
                 return
             readable = values.get("mode") == "readable"
-            if readable and (readable_diff_fn is not None or diff_repo_resolver is not None or draft_call is None):
+            if readable and "card" not in values and (readable_diff_fn is not None or diff_repo_resolver is not None or draft_call is None):
                 self._readable_diff(values["task_ref"], values["role"])
                 return
             try:
-                validated = self._validated_sealed_diff(values["task_ref"], values["role"])
+                source_view = bool(readable and production_blueprints)
+                validated = self._validated_sealed_diff(values["task_ref"], values.get("role"),
+                                                       card_id=values.get("card"), readable=source_view)
             except RuntimeError as exc:
                 if readable:
                     self._draft_error(404, "readable_diff_unavailable")
@@ -7547,12 +7820,13 @@ def make_handler(
                 "ok": True,
                 **({"mode": "readable"} if readable else {}),
                 "taskRef": values["task_ref"],
-                "role": values["role"],
+                "role": validated["role"],
+                **({"cardId": validated["cardId"]} if "cardId" in validated else {}),
                 "truncated": validated["truncated"],
                 "files": validated["files"],
             }
-            wire = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("ascii")
-            if len(wire) > MAX_DIFF_BYTES:
+            wire = json.dumps(body, ensure_ascii=not source_view, separators=(",", ":")).encode("utf-8")
+            if len(wire) > (readable_diff.MAX_DIFF_BYTES if source_view else MAX_DIFF_BYTES):
                 self._draft_error(503, "diff_unavailable")
                 return
             self._send(200, wire, "application/json; charset=utf-8")
@@ -7599,7 +7873,17 @@ def make_handler(
                 if draft_call is None:
                     self._draft_error(503, "snapshot_unavailable")
                     return
-                value, error = self._selected_task_snapshot(pairs[0][1])
+                task_ref = pairs[0][1]
+                value, error = self._selected_task_snapshot(task_ref)
+                if error == "unknown_task":
+                    with db_lock, closing(self._open_db()) as conn:
+                        saved = project_store.saved_history(conn, task_ref)
+                    if saved and not saved[3]:
+                        wire = project_store.history_snapshot(saved[2], task_ref, saved[1])
+                        if wire:
+                            self._draft_json(200, {"ok": True, "online": True, "stale": False, "historical": True,
+                                                   "originDeployment": saved[0], "snapshot": json.loads(wire)})
+                            return
                 if error:
                     self._draft_error(404 if error == "unknown_task" else 503, error)
                     return

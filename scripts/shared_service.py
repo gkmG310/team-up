@@ -31,6 +31,9 @@ def coordinator(root: Path, stop, ready) -> int:
 
 
 def signer(root: Path, stop, ready) -> int:
+    from collections import deque
+    from math import isfinite
+    from time import time
     from scripts.codex_final_pilot import call, load_shared_signer_descriptor, read, shared_sign_once
 
     token = get_current_windows_token_identity()
@@ -44,39 +47,74 @@ def signer(root: Path, stop, ready) -> int:
     journal_dir = root / "signer-output"
     if not verify_protected_path(journal_dir, service_sid=token.user_sid, private=True, exact_trust=True):
         raise PermissionError("production signer journal directory is unverified")
-    recovery = []
-    for path in journal_dir.glob("sign-journal-*.json"):
-        if (not re.fullmatch(r"sign-journal-final-[a-f0-9]{24}\.json", path.name)
-                or not verify_protected_path(path, service_sid=token.user_sid, private=True, exact_trust=True)):
-            raise PermissionError("production signer journal is unverified")
-        entry = read(path)
-        if entry.get("state") == "signed" and entry.get("submission") == "started":
-            recovery.append(entry["statement"]["task_id"])
+    def unfinished_submissions():
+        tasks = {}
+        for path in journal_dir.glob("sign-journal-*.json"):
+            if (not re.fullmatch(r"sign-journal-final-[a-f0-9]{24}\.json", path.name)
+                    or not verify_protected_path(path, service_sid=token.user_sid, private=True, exact_trust=True)):
+                raise PermissionError("production signer journal is unverified")
+            entry = read(path)
+            if entry.get("state") == "signed" and entry.get("submission") == "started":
+                statement = entry["statement"]
+                task_id, expires_at = statement["task_id"], statement["expires_at"]
+                if type(expires_at) not in (int, float) or not isfinite(expires_at):
+                    raise ValueError("invalid signer journal deadline")
+                tasks[task_id] = max(tasks.get(task_id, 0), expires_at)
+        return tasks
+
+    recovery = unfinished_submissions()
+    committed_tasks = deque(maxlen=64)
     ready()
-    last_committed = ""
     while not stop.is_set():
-        try:
-            for task_id in recovery.copy():
+        for task_id, expires_at in sorted(recovery.items()):
+            try:
                 readback = call(descriptor, {"op": "accept_ready", "task_id": task_id})
                 if not readback.get("ok"):
                     return 2
                 if readback.get("committed"):
                     if shared_sign_once(descriptor, task_id, journal_dir).get("state") != "historical_committed":
                         return 2
-                recovery.remove(task_id)
+                    committed_tasks.append(task_id)
+                elif expires_at > time():
+                    # The previous call may still be executing. Keep its journal
+                    # and sign other tasks until the original statement expires.
+                    continue
+            except PermissionError:
+                raise
+            except OSError:
+                recovery.update(unfinished_submissions())
+                continue
+            recovery.pop(task_id, None)
+        try:
             state = call(descriptor, {"op": "accept_ready"})
+        except PermissionError:
+            raise
         except OSError:
             stop.wait(2)
             continue
         if state.get("ok") is not True:
             return 2
-        task = state.get("taskId")
-        if task and task != last_committed:
+        tasks = state.get("taskIds") or ([state["taskId"]] if state.get("taskId") else [])
+        if not isinstance(tasks, list):
+            return 2
+        for task in tasks:
+            if stop.is_set():
+                break
             if not isinstance(task, str) or not re.fullmatch(r"T-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", task):
                 return 2
-            outcome = shared_sign_once(descriptor, task, journal_dir)
+            if task in committed_tasks or task in recovery:
+                continue
+            try:
+                outcome = shared_sign_once(descriptor, task, journal_dir)
+            except PermissionError:
+                raise
+            except OSError:
+                recovery.update(unfinished_submissions())
+                continue
             if outcome.get("state") == "historical_committed":
-                last_committed = task
+                committed_tasks.append(task)
+            elif outcome.get("state") in ("needs_verification", "sign_outcome_unknown"):
+                recovery.update(unfinished_submissions())
             elif outcome.get("state") not in ("pending_human_approval", "approval_rejected", "approval_expired",
                                              "approval_task_inactive"):
                 return 2

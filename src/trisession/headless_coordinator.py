@@ -894,26 +894,45 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
             service, deployment, role=None,
             runner_instance_id=runner_instance_id, desktop_session=caller.session_id,
         )
-        from .pool_runtime import prepare_take
-
-        run_id = prepare_take(service, deployment, role, request_id, cli_identity)
     attempts = service.store.rows("attempts", role=role)
     for attempt in attempts:
         lease = _lease(attempt)
-        if lease.get("run") != run_id:
+        if request_id not in (lease.get("run"), lease.get("poolTakeRequest")):
             continue
         if (_is_headless(attempt) and attempt["state"] == "claimed" and lease.get("state") == "issued"
                 and lease.get("desktopSession") == caller.session_id and lease["deadline"] > time.time()
                 and _active(service, deployment, attempt)):
             if lease.get("cliIdentity") == cli_identity and lease.get("poolTakeRequest", request_id) == request_id:
-                _touch_heartbeat(service, run_id)
+                _touch_heartbeat(service, lease["run"])
                 return _payload(service, attempt, lease)
             return {"ok": False, "code": "headless_cli_identity_changed"}
         return {"ok": False, "code": "headless_run_stale"}
-    for attempt in attempts:
+
+    from .pool_runtime import active_role_runs, linked_run, prepare_take
+    from .shared_task_start import approved_card
+
+    def awaiting_claim(attempt):
         if (attempt["state"] != "manual_awaiting_claim" or attempt["attempt_no"] != "1"
-                or not _is_headless(attempt) or not _active(service, deployment, attempt)
-                or _lease(attempt)):
+                or not _is_headless(attempt) or _lease(attempt)):
+            return False
+        try:
+            return _active(service, deployment, attempt)
+        except DomainError:
+            return False
+
+    if production:
+        if any(_is_headless(attempt) and attempt["state"] == "claimed" and _lease(attempt).get("state") == "issued"
+               for attempt in attempts):
+            return {"ok": True, "run": None, "waitSeconds": IDLE_WAIT_SECONDS}
+        with service.store.connect() as conn:
+            reserved = active_role_runs(conn, role)
+        if reserved or not any(awaiting_claim(attempt) for attempt in attempts):
+            run_id = prepare_take(service, deployment, role, request_id, cli_identity)
+            if run_id == request_id:
+                return {"ok": True, "run": None, "waitSeconds": IDLE_WAIT_SECONDS}
+            attempts = service.store.rows("attempts", role=role)
+    for attempt in attempts:
+        if not awaiting_claim(attempt):
             continue
         task_id = attempt["task_id"]
         lease = {"source": "headless_cli_job", "state": "issued", "run": run_id,
@@ -921,14 +940,12 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
         if runner_instance_id:
             lease["runnerInstanceId"] = runner_instance_id
             lease["issuedAt"] = time.time()
-        from .pool_runtime import linked_run
-        from .shared_task_start import approved_card
-
         if production:
             with service.store.connect() as conn:
                 card = approved_card(conn, task_id)
                 pool_run = linked_run(conn, task_id)
-                if pool_run and (pool_run[2] != role or pool_run[3] != run_id):
+                if (pool_run and (pool_run[2] != role or pool_run[3] != run_id)
+                        or not pool_run and run_id != request_id):
                     continue
                 pool_feedback = None
                 pool_verify_commands = None

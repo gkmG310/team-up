@@ -986,6 +986,34 @@ class Service:
                 exit_code=EXIT_BLOCKED,
             )
 
+    @staticmethod
+    def _healthy_isolated_writer(row, parent, physical_identity):
+        if (row["write_state"] not in ("writing", "not_delivered")
+                or any(row[key] not in (None, "", "none") for key in ("stop_state", "children_stop_state"))):
+            return False
+        state = row["state"]
+        if state == "claimed":
+            try:
+                lease = json.loads(row["native_delivery_json"])
+                if (not isinstance(lease, dict) or lease.get("source") != "headless_cli_job"
+                        or lease.get("state") != "issued" or type(lease.get("deadline")) not in (float, int)
+                        or not math.isfinite(lease["deadline"]) or lease["deadline"] <= time.time()
+                        or row["write_state"] != "writing"):
+                    return False
+            except (TypeError, ValueError):
+                return False
+        elif state not in ("delivered", "delivering", "queued"):
+            return False
+        target = Path(row["target_workspace"] or "")
+        if target.parent != parent or not re.fullmatch(r"[a-f0-9]{32}", target.name):
+            return False
+        current = physical_identity(str(target))
+        return bool(current.get("ok") and not current.get("hasReparseAncestor")
+                    and Path(current.get("realPath") or "") == target == Path(row["target_workspace_real"] or "")
+                    and current.get("device") and current.get("inode")
+                    and str(current["device"]) == str(row["target_workspace_dev"])
+                    and str(current["inode"]) == str(row["target_workspace_ino"]))
+
     def _unconfirmed_write_locks(
         self,
         workspace: str | None = None,
@@ -996,6 +1024,7 @@ class Service:
         conn_override: sqlite3.Connection | None = None,
         binding_session_key: str | None = None,
         exclude_attempt: tuple[str, str, str] | None = None,
+        ignore_healthy_active_worktrees: bool = False,
     ) -> list[str]:
         """扫描当前账本及同 root 下其它 source 账本中未确认停写的 writing 尝试。
 
@@ -1016,6 +1045,22 @@ class Service:
         target_ids: list[tuple[str, dict[str, Any]]] = [
             (tw, directory_physical_identity(tw)) for tw in target_ws_list
         ]
+
+        isolated_parent = None
+        if ignore_healthy_active_worktrees and self.source == "real" and self._production_mode:
+            from .worktree_acl import WindowsWorktreeAcl
+
+            dep, _ = self._load_deployment()
+            policy = (dep or {}).get("attempt_worktree") or {}
+            if policy.get("worktree_parent"):
+                try:
+                    parent = Path(policy["worktree_parent"])
+                    identity = directory_physical_identity(str(parent))
+                    if identity.get("ok") and not identity.get("hasReparseAncestor"):
+                        WindowsWorktreeAcl(dep["service_sid"], dep["dsh_medium_client_sid"]).require_protected(parent)
+                        isolated_parent = Path(identity["realPath"])
+                except (OSError, KeyError, ValueError):
+                    pass
 
         locks: list[str] = []
         dbs: list[tuple[str, Path]] = []
@@ -1043,8 +1088,10 @@ class Service:
                     real_expr = "COALESCE(target_workspace_real, '')" if "target_workspace_real" in att_cols else "''"
                     dev_expr = "COALESCE(target_workspace_dev, '')" if "target_workspace_dev" in att_cols else "''"
                     ino_expr = "COALESCE(target_workspace_ino, '')" if "target_workspace_ino" in att_cols else "''"
+                    native_expr = "COALESCE(native_delivery_json, '')" if "native_delivery_json" in att_cols else "''"
                     rows = conn.execute(
-                        f"SELECT task_id, role, attempt_no, state, write_state, stop_state, "
+                        f"SELECT task_id, role, attempt_no, state, write_state, stop_state, children_stop_state, "
+                        f"{native_expr} AS native_delivery_json, "
                         f"{tws_expr} AS target_workspace, {real_expr} AS target_workspace_real, "
                         f"{dev_expr} AS target_workspace_dev, {ino_expr} AS target_workspace_ino "
                         "FROM attempts "
@@ -1059,10 +1106,33 @@ class Service:
                             if b["workspace"]:
                                 ws_by_session[b["role"]] = str(b["workspace"])
                     session_by_branch: dict[tuple[str, str], str] = {}
+                    healthy_branches = set()
                     if "branches" in tbls:
-                        for br in conn.execute("SELECT task_id, role, session_key FROM branches").fetchall():
-                            session_by_branch[(br["task_id"], br["role"])] = str(br["session_key"] or br["role"])
+                        for br in conn.execute("SELECT * FROM branches"):
+                            key = (br["task_id"], br["role"])
+                            session_by_branch[key] = str(br["session_key"] or br["role"])
+                            if (isolated_parent is not None and src == self.source
+                                    and br["status"] != "blocked" and dict(br).get("pause_state") != "pending"):
+                                healthy_branches.add((*key, br["current_attempt"]))
+                    healthy_tasks = set()
+                    if isolated_parent is not None and src == self.source:
+                        valid = {row[0] for row in conn.execute(
+                            f"SELECT task_id FROM tasks WHERE source='real' AND status NOT IN {TERMINAL_TASK_STATES} "
+                            "AND status NOT IN ('paused','cancel_requested') AND coalesce(cancel_state,'none') IN ('','none')"
+                        )}
+                        if "dispatch_pool_runs" in tbls:
+                            for child, parent, outcome in conn.execute(
+                                "SELECT execution_task_id,task_id,outcome_state FROM dispatch_pool_runs "
+                                "WHERE execution_task_id IS NOT NULL"
+                            ):
+                                if parent not in valid or outcome is not None:
+                                    valid.discard(child)
+                        healthy_tasks = valid
                     for r in rows:
+                        if (r["task_id"] in healthy_tasks and r["task_id"] != exclude_task_id
+                                and (r["task_id"], r["role"], r["attempt_no"]) in healthy_branches
+                                and self._healthy_isolated_writer(r, isolated_parent, directory_physical_identity)):
+                            continue
                         if src == self.source and (r["task_id"], r["role"], r["attempt_no"]) == exclude_attempt:
                             continue
                         is_same_task = bool(exclude_task_id and src == self.source and r["task_id"] == exclude_task_id)
@@ -2685,7 +2755,9 @@ class Service:
                 )
                 return {'ok': True, 'taskId': tasks[0]['task_id']}
             if not (production_challenge and task_id == ''):
-                if len(tasks) != 1 or tasks[0].get('task_id') != task_id or tasks[0].get('source') != 'real':
+                selected = next((task for task in tasks if task.get('task_id') == task_id), None)
+                if (selected is None or selected.get('source') != 'real'
+                        or (not self._production_mode and len(tasks) != 1)):
                     return {'ok': False, 'code': 'shared_task_mismatch'}
                 self._require_six_host_plan(
                     self.plan(task_id), lead_role=lead, allow_pool_solo=pool_parent,
@@ -3085,10 +3157,8 @@ class Service:
         from .readable_diff import redact_secrets_only
 
         project = req.get("project_id")
-        if project is None:
-            project = project_store.DEFAULT_PROJECT_ID
-        if (set(req) - {"op", "project_id"} or not isinstance(project, str)
-                or not project_store._PROJECT_ID_RE.fullmatch(project)):
+        if (set(req) - {"op", "project_id"} or "project_id" in req and (
+                not isinstance(project, str) or not project_store._PROJECT_ID_RE.fullmatch(project))):
             raise DomainError("bad_task_draft", "无效项目")
         with self.store.connect() as conn:
             if not shared_task_start._has_table(conn, "shared_task_drafts"):
@@ -3096,8 +3166,8 @@ class Service:
             rows = conn.execute(
                 "SELECT card_json,args_sha FROM shared_task_drafts WHERE desktop_session=? "
                 "AND state='pending' AND expires_at>? AND "
-                "coalesce(json_extract(card_json,'$.draft.projectId'), 'proj-default')=? "
-                "ORDER BY expires_at,request_id LIMIT 8", (session, time.time(), project),
+                "(? IS NULL OR coalesce(json_extract(card_json,'$.draft.projectId'), 'proj-default')=?) "
+                "ORDER BY expires_at,request_id LIMIT 16", (session, time.time(), project, project),
             ).fetchall()
         drafts = []
         for raw, args_sha in rows:
@@ -3105,7 +3175,8 @@ class Service:
             draft = card["draft"]
             plan = draft["plan"]
             drafts.append({
-                "requestId": card["requestId"], "projectId": project, "expiresAt": card["expiresAt"],
+                "requestId": card["requestId"], "projectId": draft.get("projectId", project_store.DEFAULT_PROJECT_ID),
+                "expiresAt": card["expiresAt"],
                 "title": redact_secrets_only(draft["title"])[:160],
                 "scope": redact_secrets_only(draft["scope"])[:600],
                 "leadRole": draft.get("leadRole", "codex"),
@@ -4765,7 +4836,7 @@ class Service:
                 has_pool = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_pool_runs'").fetchone()
                 ignore = ("AND NOT EXISTS (SELECT 1 FROM dispatch_pool_runs r WHERE r.execution_task_id=t.task_id) "
                           if has_pool else "")
-                row = conn.execute(
+                rows = conn.execute(
                     "SELECT t.task_id FROM tasks t LEFT JOIN final_acceptance_approvals a ON a.request_id=("
                     "SELECT request_id FROM final_acceptance_approvals WHERE task_id=t.task_id AND used=0 "
                     "ORDER BY created_at DESC LIMIT 1) WHERE t.source='real' "
@@ -4777,15 +4848,18 @@ class Service:
                     "AND (SELECT count(*) FROM branches b WHERE b.task_id=t.task_id "
                     "AND b.status='reviewed' AND b.review_state='accepted' AND b.handback_state='final')="
                     "(SELECT count(*) FROM branches b WHERE b.task_id=t.task_id AND coalesce(b.write_scope,'')<>'scope:readonly') "
-                    "ORDER BY t.task_id LIMIT 1", (now, now),
-                ).fetchone()
-                if row:
+                    "ORDER BY CASE WHEN a.state='approved' THEN 0 WHEN a.request_id IS NULL THEN 1 ELSE 2 END, "
+                    "t.task_id", (now, now),
+                ).fetchall()
+                task_ids = []
+                for (candidate_id,) in rows:
                     try:
-                        shared_final_summary_from_snapshot(conn, row[0], deployment_id=dep["deployment_id"],
-                                                          ledger_id=dep["ledger_instance_id"], now=now)
-                    except ValueError:
-                        return {"ok": True, "taskId": ""}
-            return {"ok": True, "taskId": row[0] if row else ""}
+                        shared_final_summary_from_snapshot(conn, candidate_id, deployment_id=dep["deployment_id"],
+                                                           ledger_id=dep["ledger_instance_id"], now=now)
+                    except (DomainError, KeyError, TypeError, ValueError):
+                        continue
+                    task_ids.append(candidate_id)
+            return {"ok": True, "taskId": task_ids[0] if task_ids else "", "taskIds": task_ids}
         except DomainError as exc:
             return {"ok": False, "code": exc.code}
         except (OSError, sqlite3.Error):
@@ -7051,11 +7125,15 @@ class Service:
     def create_task(self, *, title: str, scope: str = "", candidate: dict[str, Any] | None = None,
                     plan: Iterable[Any] | None = None,
                     actor: str | None = None, allow_multiple: bool = False,
-                    require_plan_confirm: bool = False, _dispatch_pool: bool = False) -> dict[str, Any]:
+                    require_plan_confirm: bool = False, _dispatch_pool: bool = False,
+                    _shared_start_commit: Any = None) -> dict[str, Any]:
         actor = self._resolve_controller_actor(actor, "新增任务")
         if not title.strip():
             raise DomainError("bad_task", "任务标题必填", exit_code=EXIT_USAGE)
         protected_start = self.source == "real" and self._production_mode and self._shared_setup_active
+        if _shared_start_commit is not None and not protected_start:
+            raise DomainError("task_start_scope_denied", "任务起跑只能使用受保护的审批入口", exit_code=EXIT_BLOCKED)
+        concurrent_start = bool(protected_start and allow_multiple and _shared_start_commit)
         tasks = self.store.rows("tasks") if protected_start or not allow_multiple else []
         closed = {task["task_id"] for task in tasks if task["status"] in TERMINAL_TASK_STATES} if protected_start else set()
         if any(branch["task_id"] not in closed and self.branch_pause_reason(branch)
@@ -7082,7 +7160,9 @@ class Service:
             b_ws = str((self.binding(entry["session"]) or {}).get("workspace") or "").strip()
             if b_ws and b_ws not in plan_workspaces:
                 plan_workspaces.append(b_ws)
-        unconfirmed_locks = self._unconfirmed_write_locks(workspaces=plan_workspaces or None)
+        unconfirmed_locks = self._unconfirmed_write_locks(
+            workspaces=plan_workspaces or None, ignore_healthy_active_worktrees=concurrent_start,
+        )
         if unconfirmed_locks:
             raise DomainError("unconfirmed_write_lock",
                               f"存在未确认停写的写锁（{', '.join(unconfirmed_locks[:3])}），禁止新建任务",
@@ -7145,7 +7225,8 @@ class Service:
 
         def _seed_plan_confirm(conn: sqlite3.Connection) -> None:
             locks_tx = self._unconfirmed_write_locks(
-                workspaces=plan_workspaces or None, conn_override=conn
+                workspaces=plan_workspaces or None, conn_override=conn,
+                ignore_healthy_active_worktrees=concurrent_start,
             )
             if locks_tx:
                 raise DomainError("unconfirmed_write_lock",
@@ -7161,8 +7242,15 @@ class Service:
                     (task_id, plan_digest),
                 )
 
-        self._record("task.created", rows=rows, task_id=task_id, actor=actor or self.control_role,
-                     check_controller=True, extra_tx=_seed_plan_confirm)
+        def record_creation():
+            self._record("task.created", rows=rows, task_id=task_id, actor=actor or self.control_role,
+                         check_controller=True, extra_tx=_seed_plan_confirm)
+
+        if _shared_start_commit is not None:
+            with self._with_proof_consumer(lambda conn: _shared_start_commit(conn, task_id)):
+                record_creation()
+        else:
+            record_creation()
         return {"ok": True, "task": task_row, "branches": list(branch_rows.values()),
                 "require_plan_confirm": bool(require_plan_confirm),
                 "plan_version": 1, "plan_digest": plan_digest}

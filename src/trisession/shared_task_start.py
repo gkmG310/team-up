@@ -4,12 +4,16 @@ from __future__ import annotations
 import hmac
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 import re
+import sqlite3
 import time
 import unicodedata
 
 from .core import TERMINAL_TASK_STATES, DomainError, EXIT_BLOCKED, canonical, canonical_identity, digest, parse_timestamp, utcnow
-from .dispatch_spec import MAX_DISPATCH_TEXT, POOL_FIELDS, normalize_dispatch_pool, normalize_exclusive_path
+from .dispatch_spec import (
+    MAX_DISPATCH_TEXT, POOL_FIELDS, DispatchSpecError, normalize_dispatch_pool, normalize_exclusive_path, overlap_details,
+)
 
 ROLES = ("dsh", "opencode", "kimiwork", "kimicode", "antigravity")
 MANUAL_ROLES = ("kimiwork", "kimicode", "antigravity")
@@ -22,6 +26,8 @@ SCOPED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TOOLS = ("trisession_claim_task", "trisession_submit_result")
 DRAFT_ID = re.compile(r"start-[A-Fa-f0-9]{32}")
 DRAFT_SECONDS = 600
+MAX_CONCURRENT_ACTIVE_TASKS = 4
+MAX_PENDING_DRAFTS = 16
 APPROVAL_POLICIES = ("strict", "default", "auto", "turbo")
 _DRAFT_COLUMNS = "request_id,args_sha,card_json,desktop_session,expires_at,state,task_id"
 _DRAFT_SCHEMA = (
@@ -290,6 +296,110 @@ def _active_task(conn):
     return conn.execute(f"SELECT 1 FROM tasks WHERE status NOT IN {TERMINAL_TASK_STATES} LIMIT 1").fetchone()
 
 
+def active_parent_tasks(conn):
+    pool = _has_table(conn, "dispatch_pool_runs")
+    return conn.execute(
+        "SELECT t.* FROM tasks t "
+        f"WHERE t.source='real' AND t.status NOT IN {TERMINAL_TASK_STATES} "
+        + ("AND NOT EXISTS (SELECT 1 FROM dispatch_pool_runs r WHERE r.execution_task_id=t.task_id) " if pool else "")
+        + "ORDER BY t.created_at,t.task_id"
+    ).fetchall()
+
+
+def _write_claims(card):
+    draft = card["draft"]
+    if "cards" in draft:
+        return [(path, item["cardId"]) for item in draft["cards"] for path in item["paths"]]
+    workers = set(card_execution_roles(card))
+    return [(path, "") for row in draft["plan"] if row["participant"] in workers
+            for path in (row.get("exclusive_paths") or ["*"])]
+
+
+def _workspace_parts(deployment, card):
+    raw = card["draft"].get("projectWorkspace")
+    if raw:
+        # Keep the signed physical path even if an external junction moves.
+        return tuple(part.casefold() for part in Path(raw).parts)
+    default_root = (deployment.get("attempt_worktree") or {}).get("main_repo")
+    if default_root:
+        try:
+            # Older deployments can spell the protected default root with a short name.
+            return tuple(part.casefold() for part in Path(default_root).resolve(strict=True).parts)
+        except (OSError, ValueError, RuntimeError):
+            pass
+    return ()
+
+
+def _workspace_prefixes(left, right):
+    # When a legacy deployment omitted its default root, treat it conservatively.
+    if not left or not right:
+        return "", ""
+    if left[:len(right)] == right:
+        return "/".join(left[len(right):]), ""
+    if right[:len(left)] == left:
+        return "", "/".join(right[len(left):])
+    return None
+
+
+def validate_start_scope(conn, deployment, card, request_id, *, created_task_id=None,
+                         include_pending=True, legacy_queue=False):
+    """Check the frozen request under the same ledger lock used to reserve its writing scope."""
+    from .snapshot import _public_ref
+
+    active = [row for row in active_parent_tasks(conn) if row["task_id"] != created_task_id]
+    counts = {"activeTaskCount": len(active), "maxActiveTasks": MAX_CONCURRENT_ACTIVE_TASKS}
+    if len(active) >= MAX_CONCURRENT_ACTIVE_TASKS:
+        raise _denied("max_active_tasks_reached", details=counts)
+    candidates = []
+    for row in active:
+        other = approved_card(conn, row["task_id"])
+        if other is None:
+            plan = json.loads(row["plan_json"])
+            other = {"draft": {"plan": plan}, "codexWorker": any(
+                row["participant"] == "codex" and row["write_scope"] == "scope:branch" for row in plan
+            )}
+        candidates.append(("active_task", _public_ref("TASK", row["task_id"]), other))
+    if _has_table(conn, "shared_task_drafts"):
+        for ref, raw, args_sha, state in conn.execute(
+            "SELECT request_id,card_json,args_sha,state FROM shared_task_drafts WHERE request_id<>? AND "
+            "(state='queued' OR (state='pending' AND expires_at>?)) ORDER BY expires_at,request_id",
+            (request_id, time.time()),
+        ):
+            # Historic approvals keep FIFO priority over later reservations.
+            if legacy_queue or (state == "pending" and not include_pending):
+                continue
+            candidates.append(("queued_draft" if state == "queued" else "pending_draft", ref,
+                               _verified_card(raw, args_sha)))
+    writes = _write_claims(card)
+    workspace = _workspace_parts(deployment, card)
+    modes = frozen_execution_modes(card)
+    desktop = {role for role in card_execution_roles(card) if modes.get(role) != "cli"}
+    conflicts = []
+    busy = None
+    for kind, ref, other in candidates:
+        other_modes = frozen_execution_modes(other)
+        if busy is None:
+            busy_role = next((r for r in card_execution_roles(other) if r in desktop and other_modes.get(r) != "cli"), None)
+            if busy_role:
+                busy = {"busyRole": busy_role, "conflictRef": ref}
+        prefixes = _workspace_prefixes(workspace, _workspace_parts(deployment, other))
+        if prefixes is None:
+            continue
+        conflicts.extend(overlap_details(writes, _write_claims(other), kind=kind, ref=ref,
+                                         left_prefix=prefixes[0], right_prefix=prefixes[1]))
+        if len(conflicts) >= 16:
+            break
+    if conflicts:
+        conflicts = conflicts[:16]
+        raise _denied("active_write_paths_conflict", details={
+            **counts, "conflicts": conflicts,
+            "conflictingPaths": list(dict.fromkeys(item["path"] for item in conflicts)),
+            "conflictingTaskRefs": list(dict.fromkeys(item["conflictRef"] for item in conflicts)),
+        })
+    if busy:
+        raise _denied("desktop_role_busy", details=busy)
+
+
 def _can_start(service, conn):
     if _active_task(conn):
         return False
@@ -302,6 +412,8 @@ def _can_start(service, conn):
 
 
 def start_will_queue(service, conn):
+    if getattr(service, "_production_mode", False):
+        return False
     if (_has_table(conn, "shared_task_drafts")
             and conn.execute("SELECT 1 FROM shared_task_drafts WHERE state='queued' LIMIT 1").fetchone()):
         return True
@@ -328,6 +440,11 @@ def _reply(conn, request_id, row):
 
 
 def propose(service, deployment, request, session):
+    validate_only = request.get("validate_only", False)
+    if type(validate_only) is not bool:
+        raise _denied("bad_task_draft")
+    if "validate_only" in request:
+        request = {key: value for key, value in request.items() if key != "validate_only"}
     required = {"op", "request_id", "title", "scope", "plan"}
     lead = request.get("leadRole", "codex")
     upgraded = bool(set(request) & (DRAFT_OPTIONS - {"baseCommit", "taskKind", "exclusivePaths"}))
@@ -350,8 +467,8 @@ def propose(service, deployment, request, session):
     raw_ep = request.get("exclusivePaths")
     try:
         pool = normalize_dispatch_pool(request)
-    except ValueError as exc:
-        raise _denied(str(exc)) from None
+    except DispatchSpecError as exc:
+        raise _denied(exc.code, **exc.details) from None
     if pool:
         candidates = {role for item in pool["cards"] for role in item["eligibleRoles"]}
         if pool["rescueByLead"]:
@@ -376,10 +493,13 @@ def propose(service, deployment, request, session):
                 raise _denied(str(exc)) from None
             for path in paths:
                 key = path.casefold()
-                if any(other != ep_role and (key == prefix or key.startswith(prefix + "/")
-                                             or prefix.startswith(key + "/")) for prefix, other in owners.items()):
-                    raise _denied("cli_write_paths_overlap")
-                owners[key] = ep_role
+                conflicts = overlap_details([(path, "")],
+                                            [(prior, "") for prior, other in owners.values() if other != ep_role],
+                                            kind="same_draft")
+                if conflicts:
+                    raise _denied("cli_write_paths_overlap", details={"conflicts": conflicts,
+                                                                      "conflictingPaths": [path]})
+                owners[key] = (path, ep_role)
             clean_ep[ep_role] = paths
     if lead == "antigravity" and lead in clean_ep:
         raise _denied("bad_task_draft")
@@ -448,7 +568,7 @@ def propose(service, deployment, request, session):
                                    allow_zcode=service._zcode_registered(), allow_pool_solo=bool(pool))
     role, generation = service._read_live_control_state()
     binding = service.binding(lead) or {}
-    if role != lead or service._controller_binding_problem(lead)[0]:
+    if not validate_only and (role != lead or service._controller_binding_problem(lead)[0]):
         raise _denied("controller_binding_required", requested=lead, current=role)
     summary: dict[str, Any] = {"title": title, "scope": scope, "plan": plan}
     if pool:
@@ -482,7 +602,7 @@ def propose(service, deployment, request, session):
     request_id = request["request_id"].lower()
     card = {"requestId": request_id, "taskId": request_id, "tool": "start_task",
             "host": "Team up", "sessionDigest": digest(["desktop", session]), "attempt": 0,
-            "bindingGeneration": str(binding["generation"]), "controlGeneration": generation,
+            "bindingGeneration": str(binding.get("generation", "")), "controlGeneration": generation,
             "deploymentId": deployment["deployment_id"], "ledgerId": deployment["ledger_instance_id"],
             "argsSha": args_sha, "expiresAt": now + DRAFT_SECONDS, "artifacts": [], "draft": summary}
     if base_commit:
@@ -492,11 +612,15 @@ def propose(service, deployment, request, session):
     if upgraded:
         card["requestArgs"] = request_args
     with service.store.connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        ensure_tables(conn)
-        _require_blueprint_revision(conn, summary, session, request_id)
+        if validate_only:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+        else:
+            conn.execute("BEGIN IMMEDIATE")
+            ensure_tables(conn)
+            _require_blueprint_revision(conn, summary, session, request_id)
         card["approvalPolicy"] = approval_policy(conn)
-        if "expectedApprovalPolicy" in request and request["expectedApprovalPolicy"] != card["approvalPolicy"]:
+        if not validate_only and "expectedApprovalPolicy" in request and request["expectedApprovalPolicy"] != card["approvalPolicy"]:
             raise _denied("approval_mode_mismatch", requested=request["expectedApprovalPolicy"],
                           current=card["approvalPolicy"])
         if "zcode" in request["plan"]:
@@ -516,19 +640,26 @@ def propose(service, deployment, request, session):
                         for role in workers if role in EXECUTION_MODE_ROLES}
             if defaults:
                 card["executionModes"] = defaults
-        previous = conn.execute("SELECT args_sha,desktop_session,expires_at,state,task_id,card_json "
-                                "FROM shared_task_drafts WHERE request_id=?", (card["requestId"],)).fetchone()
+        previous = (conn.execute("SELECT args_sha,desktop_session,expires_at,state,task_id,card_json "
+                                 "FROM shared_task_drafts WHERE request_id=?", (request_id,)).fetchone()
+                    if _has_table(conn, "shared_task_drafts") else None)
         if previous:
             if previous[0] != args_sha or previous[1] != session:
                 raise _denied("task_draft_changed")
             old = _verified_card(previous[5], previous[0])
             if (old["bindingGeneration"], old["controlGeneration"]) != (card["bindingGeneration"], generation):
                 raise _denied("stale")
-            return _reply(conn, card["requestId"], previous[2:5])
+            if not validate_only:
+                return _reply(conn, request_id, previous[2:5])
+        if validate_only:
+            validate_start_scope(conn, deployment, card, request_id,
+                                 created_task_id=previous[4] if previous else None)
+            return {"ok": True, "requestId": request_id, "state": "preview"}
         if not pool and not card.get("codexWorker") and (len(plan) == 1 or "codex" in clean_ep):
             raise _denied("bad_task_draft")
         if not workers:
             raise _denied("bad_task_draft")
+        validate_start_scope(conn, deployment, card, request_id)
         _check_execution_modes(service, summary, workers, card["approvalPolicy"])
         from .headless_coordinator import registered_cli_identity
 
@@ -575,7 +706,7 @@ def propose(service, deployment, request, session):
         card["displayedDigest"] = digest(card)
         count = conn.execute("SELECT count(*) FROM shared_task_drafts WHERE state='pending' AND expires_at>?",
                              (now,)).fetchone()[0]
-        if count >= 8:
+        if count >= MAX_PENDING_DRAFTS:
             raise _denied("approval_queue_full")
         conn.execute("INSERT INTO shared_task_drafts VALUES (?,?,?,?,?,'pending',NULL)",
                      (card["requestId"], args_sha, canonical(card), session, card["expiresAt"]))
@@ -891,21 +1022,14 @@ def decide(service, deployment, request, caller):
             return {"ok": True, "requestId": request_id, "state": "rejected"}
         _require_blueprint_revision(conn, card["draft"], caller.session_id, request_id)
         _require_controller_generation(conn, card)
-        plan_digest, environment_digest = _approval_pins(service, deployment, card, caller.user_sid)
+        validate_start_scope(conn, deployment, card, request_id, include_pending=False)
+        if conn.execute("SELECT 1 FROM tasks WHERE status='paused' LIMIT 1").fetchone():
+            raise _denied("task_paused")
+        if service._unconfirmed_write_locks(conn_override=conn, ignore_healthy_active_worktrees=True):
+            raise _denied("unconfirmed_write_lock")
+        plan_digest, _ = _approval_pins(service, deployment, card, caller.user_sid)
         if card.get("projectWorkspace"):
             service._worktree_policy({"base": card["baseCommit"]}, approved=card, import_approved=True)
-        if start_will_queue(service, conn):
-            if conn.execute("UPDATE shared_task_drafts SET state='queued' WHERE request_id=? "
-                            "AND state='pending' AND expires_at>? AND card_json=?",
-                            (request_id, time.time(), row[0])).rowcount != 1:
-                raise _denied()
-            conn.execute("INSERT INTO shared_task_queue (request_id,approved_by_sid,displayed_digest,"
-                         "plan_digest,environment_digest) VALUES (?,?,?,?,?)",
-                         (request_id, caller.user_sid, card["displayedDigest"], plan_digest, environment_digest))
-            _record_draft_history(conn, request_id, card, caller.session_id, "queued")
-            reply = _reply(conn, request_id, (row[2], "queued", None))
-            conn.execute("COMMIT")
-            return reply
         conn.execute("COMMIT")
     return _commit_start(service, deployment, request_id, card, row[0], caller.user_sid,
                          caller.session_id, plan_digest)
@@ -922,22 +1046,23 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
                                  action="create_task", ledger_id=card["ledgerId"], deployment_id=card["deploymentId"],
                                  control_generation=card["controlGeneration"], binding_generation=card["bindingGeneration"])
 
-    def commit_start(conn):
+    def commit_start(conn, task_id):
         _require_blueprint_revision(conn, card["draft"], session, request_id)
         _require_controller_generation(conn, card)
         # Store.record already applied task and branch rows in this transaction.
-        task = conn.execute("SELECT task_id,source FROM tasks "
-                            f"WHERE status NOT IN {TERMINAL_TASK_STATES}").fetchall()
-        if len(task) != 1 or service._unconfirmed_write_locks(conn_override=conn):
-            raise _denied("task_queue_busy" if queued else "task_start_scope_denied")
-        if task[0][1] != "real" or service._current_desktop_session() != session:
+        task = conn.execute("SELECT source FROM tasks WHERE task_id=? "
+                            f"AND status NOT IN {TERMINAL_TASK_STATES}", (task_id,)).fetchone()
+        validate_start_scope(conn, deployment, card, request_id, created_task_id=task_id,
+                             include_pending=False, legacy_queue=queued)
+        if service._unconfirmed_write_locks(conn_override=conn, ignore_healthy_active_worktrees=not queued):
+            raise _denied("task_queue_busy" if queued else "unconfirmed_write_lock")
+        if not task or task[0] != "real" or service._current_desktop_session() != session:
             raise _denied()
         head = conn.execute("SELECT request_id,approved_by_sid,displayed_digest,plan_digest,environment_digest "
                             "FROM shared_task_queue ORDER BY seq LIMIT 1").fetchone()
         expected = (request_id, sid, card["displayedDigest"], plan_digest, queued_environment) if queued else None
-        if (tuple(head) if head else None) != expected:
+        if queued and (tuple(head) if head else None) != expected:
             raise _denied("task_queue_changed")
-        task_id = task[0][0]
         plan = conn.execute("SELECT plan_version,plan_digest FROM plan_confirmations WHERE task_id=? "
                             "AND confirmed=0", (task_id,)).fetchone()
         if not plan or tuple(plan) != (1, plan_digest):
@@ -968,15 +1093,16 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
     service._shared_setup_active = True
     service.set_operation_grant(grant)
     try:
-        with service._with_proof_consumer(commit_start):
-            result = service.create_task(
-                title=card["draft"]["title"],
-                scope=_execution_scope(card["draft"]),
-                plan=card["draft"]["plan"],
-                actor=lead,
-                require_plan_confirm=True,
-                **({"_dispatch_pool": True} if "cards" in card["draft"] else {}),
-            )
+        result = service.create_task(
+            title=card["draft"]["title"],
+            scope=_execution_scope(card["draft"]),
+            plan=card["draft"]["plan"],
+            actor=lead,
+            require_plan_confirm=True,
+            allow_multiple=not queued,
+            _shared_start_commit=commit_start,
+            _dispatch_pool="cards" in card["draft"],
+        )
     finally:
         service.set_operation_grant(None)
         service._shared_setup_active = False
@@ -1197,8 +1323,62 @@ def _can_read_back_native_dispatch(conn, task_id, role):
 
 
 def advance(service, deployment):
-    """Advance at most one step from the High-approved plan."""
+    """Advance each approved parent separately, then check legacy FIFO reservations."""
     if not enabled(service, deployment):
+        return
+    from .final_write_closeout import reconcile
+    from .headless_coordinator import expire
+
+    with service.store.lock(), service.op_lock:
+        live, _ = service._load_deployment()
+        if live != deployment:
+            return
+        if getattr(service, "_headless_runner_roles", ()):
+            expire(service)
+        session = service._current_desktop_session()
+        if session is None:
+            return
+        reconcile(service, deployment)
+        with service.store.connect() as conn:
+            current = conn.execute(
+                "SELECT t.task_id,t.status,t.cancel_state,t.cancel_reason FROM tasks t "
+                "JOIN task_preauthorizations p ON p.task_id=t.task_id "
+                f"WHERE t.status NOT IN {TERMINAL_TASK_STATES} AND p.revoked=0 ORDER BY t.created_at,t.task_id"
+            ).fetchall() if _has_table(conn, "task_preauthorizations") else []
+        for task_id, status, cancel_state, cancel_reason in current:
+            try:
+                _advance_task(service, deployment, task_id, status, cancel_state, cancel_reason)
+            except (DomainError, OSError, sqlite3.Error, ValueError):
+                # Failed closeout or dispatch remains recoverable on that task.
+                continue
+        _promote(service, deployment, session)
+
+
+def _advance_task(service, deployment, task_id, status, cancel_state, cancel_reason):
+    from .headless_coordinator import runner_online
+    from .task_stop_closeout import all_legacy_workers_blocked, close as close_stopped_task
+
+    with service.store.connect() as conn:
+        stopped_card = approved_card(conn, task_id)
+    if stopped_card is None:
+        return
+    waiting_for_stop = False
+    cancelled = cancel_state == "requested"
+    blocked = ("cards" not in stopped_card["draft"]
+               and all_legacy_workers_blocked(service, task_id, stopped_card))
+    if cancelled or blocked:
+        try:
+            close_stopped_task(service, deployment, task_id, stopped_card,
+                               reason=cancel_reason or ("人工终止" if cancelled else "all_workers_blocked"),
+                               cancelled=cancelled)
+        except (DomainError, OSError):
+            if cancelled:
+                return
+            # A native dispatch may still need the original delivery receipt.
+            waiting_for_stop = True
+        else:
+            return
+    if status == "paused":
         return
 
     def blocked_step(conn, task_id):
@@ -1209,236 +1389,178 @@ def advance(service, deployment):
             (task_id,),
         ).fetchone()
 
-    with service.store.lock(), service.op_lock:
-        live, _ = service._load_deployment()
-        if live != deployment:
+    def step(action, role, payload, suffix=""):
+        request = {"op": "shared_pilot_step", "action": action, "task_id": task_id, "payload": payload,
+                   "step_id": "-".join(("run", task_id, action, role)) + suffix}
+        try:
+            return service._execute_shared_pilot_step(request, deployment)
+        except (DomainError, OSError):
+            # An already reserved operation is held by its persisted step state.
+            return {}
+
+    recover_role = ""
+    retry_epoch = ""
+    with service.store.connect() as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        try:
+            roles, policy = _require_approved_plan(conn, service, deployment, task_id)
+            card = approved_card(conn, task_id)
+            draft = card["draft"]
+            execution_modes = frozen_execution_modes(card)
+        except DomainError:
             return
-        if getattr(service, "_headless_runner_roles", ()):
-            from .headless_coordinator import expire, runner_online
+        lead = draft.get("leadRole", "codex")
+        participants = {entry["participant"] for entry in draft["plan"]}
+        blocked = blocked_step(conn, task_id)
+        if blocked:
+            step_id, action, state = blocked
+            if (action, state) != ("dispatch", "unknown"):
+                return
+            reserved = conn.execute(
+                "SELECT role FROM shared_pilot_dispatch_roles WHERE task_id=? AND step_id=?",
+                (task_id, step_id),
+            ).fetchall()
+            prefix = f"run-{task_id}-dispatch-"
+            role = (reserved[0][0] if len(reserved) == 1 else
+                    step_id[len(prefix):] if not reserved and step_id.startswith(prefix) else "")
+            if (role not in ("dsh", "opencode") or role not in roles
+                    or not _can_read_back_native_dispatch(conn, task_id, role)):
+                # Keep the original reservation and write lock for independent review.
+                return
+            existing = conn.execute(
+                "SELECT count(*) FROM shared_pilot_steps "
+                "WHERE task_id=? AND action='verify_delivery' AND step_id LIKE ?",
+                (task_id, f"run-{task_id}-verify_delivery-{role}-%"),
+            ).fetchone()[0]
+            if existing >= 12:
+                return
+            recover_role = role
+            retry_epoch = f"r{existing + 1}"
+    if waiting_for_stop and not recover_role:
+        return
+    if "cards" in draft:
+        from .pool_runtime import advance as advance_pool
 
-            expire(service)
-        session = service._current_desktop_session()
-        if session is None:
+        advance_pool(service, deployment, task_id, card)
+        return
+    if recover_role:
+        recovery = step("verify_delivery", recover_role, {"role": recover_role}, "-" + retry_epoch)
+        if waiting_for_stop or not recovery.get("ok"):
             return
-        from .task_stop_closeout import all_legacy_workers_blocked, close as close_stopped_task
-
-        with service.store.connect() as conn:
-            closing = conn.execute(
-                "SELECT t.task_id,t.cancel_state,t.cancel_reason FROM tasks t "
-                "JOIN task_preauthorizations p ON p.task_id=t.task_id "
-                f"WHERE t.status NOT IN {TERMINAL_TASK_STATES} AND p.revoked=0",
-            ).fetchall() if _has_table(conn, "task_preauthorizations") else []
-            stopped_card = approved_card(conn, closing[0][0]) if len(closing) == 1 else None
-        waiting_for_stop = False
-        if stopped_card:
-            closing_id, cancel_state, cancel_reason = closing[0]
-            cancelled = cancel_state == "requested"
-            blocked = ("cards" not in stopped_card["draft"] and all_legacy_workers_blocked(service, closing_id, stopped_card))
-            if cancelled or blocked:
-                try:
-                    close_stopped_task(service, deployment, closing_id, stopped_card,
-                                       reason=cancel_reason or ("人工终止" if cancelled else "all_workers_blocked"),
-                                       cancelled=cancelled)
-                except (DomainError, OSError):
-                    if cancelled:
-                        return
-                    # A native dispatch may still need its original delivery
-                    # receipt read back before it can be closed.
-                    waiting_for_stop = True
-                else:
-                    _promote(service, deployment, session)
-                    return
-        task_id = ""
-        roles = ()
-        policy = "auto"
-
-        def step(action, role, payload, suffix=""):
-            request = {"op": "shared_pilot_step", "action": action, "task_id": task_id, "payload": payload,
-                       "step_id": "-".join(("run", task_id, action, role)) + suffix}
-            try:
-                return service._execute_shared_pilot_step(request, deployment)
-            except (DomainError, OSError):
-                # An already reserved operation is held by its persisted step state.
-                return {}
-
-        recover_role = ""
-        retry_epoch = ""
         with service.store.connect() as conn:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
-            current = conn.execute("SELECT t.task_id FROM tasks t JOIN task_preauthorizations p "
-                                   f"ON p.task_id=t.task_id WHERE t.status NOT IN {TERMINAL_TASK_STATES} AND t.status<>'paused' "
-                                   "AND p.revoked=0").fetchall()
-            if len(current) > 1:
+            if blocked_step(conn, task_id):
                 return
-            if current:
-                task_id = current[0][0]
-                try:
-                    roles, policy = _require_approved_plan(conn, service, deployment, task_id)
-                    card = approved_card(conn, task_id)
-                    draft = card["draft"]
-                    execution_modes = frozen_execution_modes(card)
-                except DomainError:
-                    return
-                lead = draft.get("leadRole", "codex")
-                participants = {entry["participant"] for entry in draft["plan"]}
-                blocked = blocked_step(conn, task_id)
-                if blocked:
-                    step_id, action, state = blocked
-                    if (action, state) != ("dispatch", "unknown"):
-                        return
-                    reserved = conn.execute(
-                        "SELECT role FROM shared_pilot_dispatch_roles WHERE task_id=? AND step_id=?",
-                        (task_id, step_id),
-                    ).fetchall()
-                    prefix = f"run-{task_id}-dispatch-"
-                    role = (reserved[0][0] if len(reserved) == 1 else
-                            step_id[len(prefix):] if not reserved and step_id.startswith(prefix) else "")
-                    if (role not in ("dsh", "opencode") or role not in roles
-                            or not _can_read_back_native_dispatch(conn, task_id, role)):
-                        # Keep the original reservation and write lock for independent review.
-                        return
-                    existing = conn.execute(
-                        "SELECT count(*) FROM shared_pilot_steps "
-                        "WHERE task_id=? AND action='verify_delivery' AND step_id LIKE ?",
-                        (task_id, f"run-{task_id}-verify_delivery-{role}-%"),
-                    ).fetchone()[0]
-                    if existing >= 12:
-                        return
-                    recover_role = role
-                    retry_epoch = f"r{existing + 1}"
-        if waiting_for_stop and not recover_role:
-            return
-        if not current:
-            from .final_write_closeout import reconcile
+    branches = {branch["role"]: branch for branch in service.store.rows("branches", task_id=task_id)}
+    if set(branches) != participants or any(service.branch_pause_reason(branch) for branch in branches.values()):
+        return
 
-            reconcile(service, deployment)
-            _promote(service, deployment, session)
-            return
-        if "cards" in draft:
-            from .pool_runtime import advance as advance_pool
+    def note_wake_problem(role, code):
+        if branches[role].get("blocker") != code:
+            service._record("native.wake_waiting",
+                            rows={"branches": service._branch_put(task_id, role, blocker=code)},
+                            task_id=task_id, role=role, actor=lead, consume_proof=False)
 
-            advance_pool(service, deployment, task_id, card)
-            if service.task(task_id)["status"] == "pool_closed":
-                _promote(service, deployment, session)
-            return
-        if recover_role:
-            recovery = step("verify_delivery", recover_role, {"role": recover_role}, "-" + retry_epoch)
-            if waiting_for_stop or not recovery.get("ok"):
+    worker_roles = [r for r in roles if r != lead]
+    for role in (lead, *worker_roles):
+        branch = branches[role]
+        payload = {"roles": [role]}
+        if role in roles:
+            binding = service.binding(role) or {}
+            requested = execution_modes.get(role)
+            use_cli = requested == "cli" if requested else (
+                role in getattr(service, "_headless_runner_roles", ()) and policy != "strict"
+            )
+            if int(branch["current_attempt"] or 0) == 0 and requested and not execution_capabilities(
+                service, role, policy,
+            )[requested + "Ready"]:
+                if role == "dsh" and requested == "desktop" and policy == "strict":
+                    # Strict DSH may have last been verified by the CLI broker.
+                    # Renew the native binding proof without starting an attempt.
+                    epoch = digest([binding.get("generation"), binding.get("verified_at")])[:16]
+                    step("verify_binding", role, {"role": role}, "-" + epoch)
+                note_wake_problem(role, f"{role}_{requested}_execution_unavailable")
+                continue
+            if int(branch["current_attempt"] or 0) == 0 and not requested and role in getattr(service, "_headless_runner_roles", ()):
+                if policy != "strict" and (
+                    not _binding_fresh(binding)
+                    or not runner_online(service, role)
+                ):
+                    note_wake_problem(role, f"{role}_headless_bridge_unavailable")
+                    continue
+                if policy == "strict" and json.loads(binding.get("evidence_json") or "{}").get("method") == "protected-desktop-cli-broker":
+                    if role != "dsh":
+                        continue
+            if role == "dsh" and (
+                not _binding_fresh(binding)
+                or (policy == "strict" and json.loads(binding.get("evidence_json") or "{}").get("method") == "protected-desktop-cli-broker")
+            ) and not (
+                use_cli
+            ):
+                epoch = digest([binding.get("generation"), binding.get("verified_at")])[:16]
+                if not step("verify_binding", role, {"role": role}, "-" + epoch).get("ok"):
+                    note_wake_problem(role, "dsh_health_unverified")
+                continue
+            if not _binding_fresh(binding):
+                if role == "opencode":
+                    note_wake_problem(role, "opencode_health_unverified")
+                continue
+            base = card.get("baseCommit")
+            if not base and draft.get("projectId", "proj-default") == "proj-default":
+                base = (deployment.get("attempt_worktree") or {}).get("pilot_base")
+            if not base or (draft.get("projectId", "proj-default") != "proj-default" and not card.get("projectWorkspace")):
+                note_wake_problem(role, "worktree_base_unpinned")
+                continue
+            payload["isolated_retry"] = {"expected_attempt": 0, "base": base}
+            if role in MANUAL_ROLES or use_cli:
+                payload["isolated_retry"]["manual_wake"] = True
+        if int(branch["current_attempt"] or 0) == 0:
+            result = step("dispatch", role, payload)
+            if role in ("dsh", "opencode") and not result.get("ok"):
+                if result.get("state") == "unknown":
+                    diagnostic = f"{role}_wake_unknown"
+                elif result.get("code") == "worktree_session_busy":
+                    diagnostic = f"{role}_idle_unverified"
+                else:
+                    diagnostic = f"{role}_wake_preflight_failed"
+                note_wake_problem(role, diagnostic)
+            if role in roles and use_cli and not result.get("ok"):
+                note_wake_problem(role, f"{role}_headless_dispatch_unverified")
+            if result.get("state") in ("unknown", "rejected") or (result.get("ok") and policy != "turbo"):
                 return
             with service.store.connect() as conn:
-                conn.execute("PRAGMA query_only=ON")
-                conn.execute("BEGIN")
                 if blocked_step(conn, task_id):
                     return
-        branches = {branch["role"]: branch for branch in service.store.rows("branches", task_id=task_id)}
-        if set(branches) != participants or any(service.branch_pause_reason(branch) for branch in branches.values()):
+    for role in (*worker_roles, lead):
+        branch = branches[role]
+        if branch["review_state"] == "accepted":
+            continue
+        if branch["current_attempt"] != "1":
             return
-
-        def note_wake_problem(role, code):
-            if branches[role].get("blocker") != code:
-                service._record("native.wake_waiting",
-                                rows={"branches": service._branch_put(task_id, role, blocker=code)},
-                                task_id=task_id, role=role, actor=lead, consume_proof=False)
-
-        worker_roles = [r for r in roles if r != lead]
-        for role in (lead, *worker_roles):
-            branch = branches[role]
-            payload = {"roles": [role]}
-            if role in roles:
-                binding = service.binding(role) or {}
-                requested = execution_modes.get(role)
-                use_cli = requested == "cli" if requested else (
-                    role in getattr(service, "_headless_runner_roles", ()) and policy != "strict"
-                )
-                if int(branch["current_attempt"] or 0) == 0 and requested and not execution_capabilities(
-                    service, role, policy,
-                )[requested + "Ready"]:
-                    if role == "dsh" and requested == "desktop" and policy == "strict":
-                        # Strict DSH may have last been verified by the CLI broker.
-                        # Renew the native binding proof without starting an attempt.
-                        epoch = digest([binding.get("generation"), binding.get("verified_at")])[:16]
-                        step("verify_binding", role, {"role": role}, "-" + epoch)
-                    note_wake_problem(role, f"{role}_{requested}_execution_unavailable")
-                    continue
-                if int(branch["current_attempt"] or 0) == 0 and not requested and role in getattr(service, "_headless_runner_roles", ()):
-                    if policy != "strict" and (
-                        not _binding_fresh(binding)
-                        or not runner_online(service, role)
-                    ):
-                        note_wake_problem(role, f"{role}_headless_bridge_unavailable")
-                        continue
-                    if policy == "strict" and json.loads(binding.get("evidence_json") or "{}").get("method") == "protected-desktop-cli-broker":
-                        if role != "dsh":
-                            continue
-                if role == "dsh" and (
-                    not _binding_fresh(binding)
-                    or (policy == "strict" and json.loads(binding.get("evidence_json") or "{}").get("method") == "protected-desktop-cli-broker")
-                ) and not (
-                    use_cli
-                ):
-                    epoch = digest([binding.get("generation"), binding.get("verified_at")])[:16]
-                    if not step("verify_binding", role, {"role": role}, "-" + epoch).get("ok"):
-                        note_wake_problem(role, "dsh_health_unverified")
-                    continue
-                if not _binding_fresh(binding):
-                    if role == "opencode":
-                        note_wake_problem(role, "opencode_health_unverified")
-                    continue
-                base = card.get("baseCommit")
-                if not base and draft.get("projectId", "proj-default") == "proj-default":
-                    base = (deployment.get("attempt_worktree") or {}).get("pilot_base")
-                if not base or (draft.get("projectId", "proj-default") != "proj-default" and not card.get("projectWorkspace")):
-                    note_wake_problem(role, "worktree_base_unpinned")
-                    continue
-                payload["isolated_retry"] = {"expected_attempt": 0, "base": base}
-                if role in MANUAL_ROLES or use_cli:
-                    payload["isolated_retry"]["manual_wake"] = True
-            if int(branch["current_attempt"] or 0) == 0:
-                result = step("dispatch", role, payload)
-                if role in ("dsh", "opencode") and not result.get("ok"):
-                    if result.get("state") == "unknown":
-                        diagnostic = f"{role}_wake_unknown"
-                    elif result.get("code") == "worktree_session_busy":
-                        diagnostic = f"{role}_idle_unverified"
-                    else:
-                        diagnostic = f"{role}_wake_preflight_failed"
-                    note_wake_problem(role, diagnostic)
-                if role in roles and use_cli and not result.get("ok"):
-                    note_wake_problem(role, f"{role}_headless_dispatch_unverified")
-                if result.get("state") in ("unknown", "rejected") or (result.get("ok") and policy != "turbo"):
-                    return
+        receipt = service._latest_receipt(task_id, role, "handback", "accepted")
+        attempt = service.attempt(task_id, role, 1)
+        attempt_meta = json.loads(attempt.get("worktree_json") or "{}") if attempt else {}
+        is_codex_headless = role == "codex" and attempt_meta.get("execution_origin") == "headless_cli"
+        if role == lead and not is_codex_headless and not receipt:
+            step("codex_handback", role, {"attempt_no": 1})
+            return
+        if not receipt or branch["handback_state"] != "final":
+            return
+        if role != lead or is_codex_headless:
+            binding = service.binding(role)
+            if not attempt or not binding:
+                return
+            try:
                 with service.store.connect() as conn:
-                    if blocked_step(conn, task_id):
-                        return
-        for role in (*worker_roles, lead):
-            branch = branches[role]
-            if branch["review_state"] == "accepted":
-                continue
-            if branch["current_attempt"] != "1":
+                    conn.execute("BEGIN")
+                    service._verify_shared_handback(conn, task_id, role, binding, attempt, receipt)
+            except DomainError:
                 return
-            receipt = service._latest_receipt(task_id, role, "handback", "accepted")
-            attempt = service.attempt(task_id, role, 1)
-            attempt_meta = json.loads(attempt.get("worktree_json") or "{}") if attempt else {}
-            is_codex_headless = role == "codex" and attempt_meta.get("execution_origin") == "headless_cli"
-            if role == lead and not is_codex_headless and not receipt:
-                step("codex_handback", role, {"attempt_no": 1})
-                return
-            if not receipt or branch["handback_state"] != "final":
-                return
-            if role != lead or is_codex_headless:
-                binding = service.binding(role)
-                if not attempt or not binding:
-                    return
-                try:
-                    with service.store.connect() as conn:
-                        conn.execute("BEGIN")
-                        service._verify_shared_handback(conn, task_id, role, binding, attempt, receipt)
-                except DomainError:
-                    return
-            step("review", role, {"role": role, "decision": "accept", "attempt_no": 1,
-                                  "handback_id": receipt["receipt_id"]})
-            return
+        step("review", role, {"role": role, "decision": "accept", "attempt_no": 1,
+                              "handback_id": receipt["receipt_id"]})
+        return
 
 
 def _binding_fresh(binding):

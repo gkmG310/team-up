@@ -54,7 +54,7 @@ class HighApprovalTests(unittest.TestCase):
         self.assertEqual(fx.propose()["code"], "blueprint_revision_conflict")
         self.assertTrue(send(register, fx.medium)["ok"])
         self.assertTrue(send(register, fx.medium)["ok"])
-        callback = lambda op, **kw: send(dict(kw, op=op), fx.medium)
+        callback = lambda op, **kw: fx._legacy_propose(dict(kw, op=op))
         wire = {key: value for key, value in draft.items() if key != "op"}
         self.assertEqual(submit_task_draft(callback, json.dumps(wire).encode())["state"], "pending")
         card = fx.card()
@@ -63,7 +63,7 @@ class HighApprovalTests(unittest.TestCase):
         self.assertEqual(len({card["argsSha"], card["displayedDigest"], draft["blueprintDigest"]}), 3)
         self.assertEqual(send(dict(draft, request_id="start-" + "d" * 32), fx.medium)["code"], "blueprint_revision_conflict")
         self.assertEqual(send(dict(draft, plan={"codex": "汇总", "dsh": "其他权限"}), fx.medium)["code"], "blueprint_revision_conflict")
-        self.assertEqual(fx.decide(card)["state"], "queued")
+        self.assertEqual(fx._seed_legacy_approval(card)["state"], "queued")
         next_draft = dict(draft, revision=2, expectedRevision=2)
         next_sha = compute_blueprint_digest({**next_draft, **next_draft["workflow"]})
         next_reg = dict(register, revision=2, expectedRevision=1, blueprintDigest=next_sha)
@@ -142,11 +142,11 @@ class HighApprovalTests(unittest.TestCase):
         fx = self.teamup_fixture()
         service = fx.service
         active = fx.decide(fx._submit_draft("a"))["taskId"]
-        queued = fx._submit_draft("b")
-        pending = fx._submit_draft("c")
+        queued = fx._submit_legacy_draft("b")
+        pending = fx._submit_legacy_draft("c")
         self.assertEqual(queued["argsSha"], digest(queued["draft"]))
         self.assertNotIn("requestArgs", queued)
-        self.assertEqual(fx.decide(queued)["state"], "queued")
+        self.assertEqual(fx._seed_legacy_approval(queued)["state"], "queued")
         with service.store.connect() as conn:
             conn.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
             conn.execute("UPDATE control_state SET control_role='antigravity',generation=2 WHERE id=1")

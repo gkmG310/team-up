@@ -211,6 +211,21 @@ def _legacy(current_path):
     return _empty()
 
 
+@contextmanager
+def _inert_database(origin):
+    sidecars = [Path(str(origin) + suffix) for suffix in ("-wal", "-journal")]
+    if any(os.path.lexists(item) for item in sidecars):
+        raise ValueError("user_profile_legacy_invalid_source")
+    raw = paths._pinned_read_bytes(origin, expected_root=origin.parent, max_bytes=64 * 1024 * 1024)
+    if any(os.path.lexists(item) for item in sidecars):
+        raise ValueError("user_profile_legacy_invalid_source")
+    with closing(sqlite3.connect(":memory:")) as snapshot:
+        snapshot.deserialize(raw)
+        snapshot.execute("PRAGMA trusted_schema=OFF")
+        snapshot.execute("PRAGMA query_only=ON")
+        yield snapshot
+
+
 def inspect_legacy(source, *, legacy_root, current_db):
     """Read only an inert, bounded copy from the explicitly selected legacy workbench."""
     if source is not None:
@@ -231,13 +246,7 @@ def inspect_legacy(source, *, legacy_root, current_db):
             or origin == current_db or any(os.path.lexists(str(origin) + suffix)
                                           for suffix in ("-wal", "-journal"))):
         raise ValueError("user_profile_legacy_invalid_source")
-    raw = paths._pinned_read_bytes(origin, expected_root=origin.parent, max_bytes=64 * 1024 * 1024)
-    if any(os.path.lexists(str(origin) + suffix) for suffix in ("-wal", "-journal")):
-        raise ValueError("user_profile_legacy_invalid_source")
-    with closing(sqlite3.connect(":memory:")) as snapshot:
-        snapshot.deserialize(raw)
-        snapshot.execute("PRAGMA trusted_schema=OFF")
-        snapshot.execute("PRAGMA query_only=ON")
+    with _inert_database(origin) as snapshot:
         data = _collect(snapshot)
     if not any(data[key] for key in ("roleModels", "hostModes", "projects")):
         raise ValueError("user_profile_legacy_empty")
@@ -314,6 +323,112 @@ def seed(conn, database_path, profile_path, *, legacy_root=None):
             _import(conn, data)
         conn.execute("INSERT OR REPLACE INTO workbench_meta VALUES ('profile_seeded','1')")
     return "seeded"
+
+
+def seed_history(conn, database_path):
+    """Import inert conversations once. No protected hub ledger is opened."""
+    if not database_path.is_absolute() or not _LEGACY_NAME.fullmatch(database_path.name):
+        raise ValueError("user_profile_invalid_workbench_name")
+    conn.execute("CREATE TABLE IF NOT EXISTS workbench_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    if conn.execute("SELECT 1 FROM workbench_meta WHERE key='history_seeded' AND value='1'").fetchone():
+        return
+    sid = _sid()
+    parent = _verify_root(database_path.parent, sid)
+    cli_session.check_acl(parent, sid, flags=3)
+    with paths._pinned_open_dir(parent):
+        candidates = []
+        for entry in parent.iterdir():
+            if entry.name == database_path.name or not _LEGACY_NAME.fullmatch(entry.name):
+                continue
+            try:
+                stamp = entry.lstat()
+                if not entry.is_symlink() and entry.is_file():
+                    candidates.append((stamp.st_mtime_ns, entry))
+            except OSError:
+                continue
+        with project_store._write_tx(conn):
+            seen = {match[1] for (key,) in conn.execute("SELECT task_id FROM workbench_task_state")
+                    if (match := project_store.HISTORY_TASK_RE.fullmatch(key))}
+            projects = {row[0] for row in conn.execute("SELECT project_id FROM projects")}
+            remaining = 5000
+            for _, entry in sorted(candidates, reverse=True)[:12]:
+                try:
+                    paths._assert_no_reparse_ancestors(entry)
+                    stamp = entry.lstat()
+                    if (stamp.st_nlink != 1 or stamp.st_size > 64 * 1024 * 1024
+                            or not verify_protected_path(entry, service_sid=sid, private=True, exact_trust=True)):
+                        continue
+                    next_seen = set(seen)
+                    with _inert_database(entry) as old, project_store._write_tx(conn):
+                        used = _inherit_conversations(conn, old, entry.stem, next_seen, projects, remaining)
+                    seen, remaining = next_seen, remaining - used
+                except (OSError, ValueError, sqlite3.Error, TypeError):
+                    continue
+            conn.execute("INSERT OR REPLACE INTO workbench_meta VALUES ('history_seeded','1')")
+
+
+def _inherit_conversations(conn, old, deployment, seen, projects, remaining):
+    tables = {row[1] for row in old.execute("PRAGMA table_list") if row[2] == "table" and row[0] == "main"}
+    if "workbench_task_state" not in tables:
+        return 0
+    columns = {row[1] for row in old.execute("PRAGMA table_info(workbench_task_state)")}
+    optional = ", ".join(key if key in columns else "''" for key in (
+        "display_title", "origin_deployment", "dispatch_json", "snapshot_json",
+    ))
+    imported = 0
+    for record in old.execute(
+        "SELECT task_id,project_id,archived,deleted,title,updated_at," + optional
+        + " FROM workbench_task_state ORDER BY updated_at DESC, deleted DESC, task_id",
+    ):
+        old_id, project_id, archived, deleted, title, updated, display, origin, dispatch, snapshot = record
+        match = project_store.HISTORY_TASK_RE.fullmatch(old_id) if isinstance(old_id, str) else None
+        if not match or match[1] in seen:
+            continue
+        task_id = match[1]
+        seen.add(task_id)
+        if deleted not in (0, 1):
+            continue
+        if project_id not in projects:
+            if not deleted:
+                continue
+            project_id = project_store.DEFAULT_PROJECT_ID
+        if not isinstance(origin, str) or not project_store.HISTORY_DEPLOYMENT_RE.fullmatch(origin):
+            origin = deployment
+        if deleted:
+            title = display = dispatch = snapshot = ""
+        else:
+            title = title[:160] if isinstance(title, str) else ""
+            display = display[:160] if isinstance(display, str) else ""
+            dispatch = dispatch if isinstance(dispatch, str) and len(dispatch) <= 128 * 1024 else ""
+            snapshot = project_store.history_snapshot(snapshot, task_id, project_id)
+        change = conn.execute(
+            "INSERT OR IGNORE INTO workbench_task_state "
+            "(task_id,project_id,archived,deleted,title,updated_at,display_title,start_state,origin_deployment,"
+            "dispatch_json,snapshot_json) VALUES (?,?,?,?,?,?,?,'historical',?,?,?)",
+            (task_id, project_id, int(archived == 1), deleted, title, updated or project_store._utc_now(),
+             display, origin, dispatch, snapshot),
+        )
+        if not change.rowcount or deleted:
+            continue
+        conn.execute("INSERT OR IGNORE INTO task_projects VALUES (?,?,?)",
+                     (task_id, project_id, updated or project_store._utc_now()))
+        if remaining <= imported or "task_messages" not in tables:
+            continue
+        alias = "live:" + task_id
+        messages = old.execute(
+            "SELECT sender_role,msg_kind,title,body,meta_json,created_at FROM task_messages "
+            "WHERE project_id=? AND task_id IN (?,?) ORDER BY id LIMIT ?",
+            (project_id, task_id, alias, min(500, remaining - imported)),
+        )
+        for message in messages:
+            if not all(isinstance(value, str) for value in message):
+                continue
+            conn.execute(
+                "INSERT INTO task_messages (project_id,task_id,sender_role,msg_kind,title,body,meta_json,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)", (project_id, task_id, *message),
+            )
+            imported += 1
+    return imported
 
 
 def synchronize(conn, path):

@@ -298,7 +298,7 @@ def read_sealed_diff(service, conn, task_ref: str, role: str | None = None, *,
     from .shared_task_start import approved_card
 
     pool_card = None
-    approved = approved_card(conn, task_id) if readable or card_id is not None else None
+    approved = approved_card(conn, task_id) if readable or card_id is not None or service._production_mode else None
     if approved and "cards" in approved["draft"]:
         draft = approved["draft"]
         selected = [card for card in _ordered_cards(conn, task_id, draft) if card["state"] in PASS_STATES

@@ -2579,6 +2579,14 @@ def run_window(
         if sleep_ctrl.enabled and not decision_in_flight:
             _maybe_auto_approve_sleep()
 
+    start_errors = {
+        "active_write_paths_conflict": "写域与另一单冲突，请调整分工",
+        "max_active_tasks_reached": "活跃任务已达上限，请等当前任务收尾",
+        "desktop_role_busy": "同一桌面端已有任务占用",
+        "task_paused": "有任务暂停待核，暂不能起跑",
+        "unconfirmed_write_lock": "有写锁尚待独立确认，暂不能起跑",
+    }
+
     def _finish_coordinator_decision(result, comm_error: bool) -> None:
         nonlocal decision_in_flight, challenge_text, challenge_expires, history_error_active
         decision_in_flight = False
@@ -2606,7 +2614,8 @@ def run_window(
         elif st in ("approved", "committed", "issued", "used"):
             _set_feedback("已批准并记入历史")
         elif isinstance(result, dict) and result.get("code"):
-            _set_feedback(f"未生效：{result.get('code')}")
+            code = result["code"]
+            _set_feedback(f"未生效：{start_errors.get(code, code)}")
         else:
             _set_feedback("")
         refresh(hide_delay_ms=1800)
@@ -2872,7 +2881,7 @@ def run_window(
                         tok_outcomes.append((tok_i, "rejected"))
                     else:
                         code = str(res.get("code") or st or "未生效") if isinstance(res, dict) else "未生效"
-                        outcomes.append((short_t, "error", code))
+                        outcomes.append((short_t, "error", start_errors.get(code, code)))
                         tok_outcomes.append((tok_i, "error"))
             except Exception as exc:
                 outcomes.append(("批量提交", "error", type(exc).__name__))

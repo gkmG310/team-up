@@ -298,6 +298,23 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
         self.assertEqual(status, 200, data)
         self.assertEqual(json.loads(data)["mode"], "readable")
 
+    def test_readable_pool_card_diff_preserves_the_protected_rendering(self):
+        def coordinator(op, **params):
+            self.assertEqual(op, "board_diff")
+            self.assertEqual(params["card"], "work-card")
+            self.assertTrue(params["readable"])
+            return {"ok": True, "taskRef": params["task_ref"], "role": "dsh", "cardId": params["card"],
+                    "files": [{"path": "marker.py", "status": "added", "unified": "+print(1)\n",
+                               "rows": [], "truncated": False}], "truncated": False}
+
+        with tempfile.TemporaryDirectory() as config:
+            server, origin, _, _ = self._start_server(shared_config_dir=Path(config), draft_call=coordinator)
+        path = "/api/diff?task_ref=TASK-AABB1234&card=work-card&mode=readable"
+        status, data, _ = self._req(server.server_port, "GET", path, headers=self._get_headers(origin))
+        self.assertEqual(status, 200, data)
+        file, = json.loads(data)["files"]
+        self.assertEqual((file["path"], file["unified"], file["rows"]), ("marker.py", "+print(1)\n", []))
+
     def test_origin_host_and_fetch_metadata_enforced_across_all_new_endpoints(self):
         fake_models = lambda: {
             "schema": "teamup.model_probe.v1",
@@ -488,7 +505,7 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
         now = time.time()
         secret_tok = "sk-ant-verysecret1234567890"
         drafts = []
-        for idx in range(10):
+        for idx in range(20):
             drafts.append({
                 "requestId": f"start-{idx:032x}",
                 "title": f"待审 #{idx} secret={secret_tok}",
@@ -507,8 +524,8 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
         st, raw, _ = self._req(port, "GET", "/api/drafts/pending", headers=self._get_headers(origin))
         self.assertEqual(st, 200)
         body = json.loads(raw)
-        self.assertEqual(body["count"], 8)  # 1 expired dropped + capped at 8
-        self.assertEqual(len(body["drafts"]), 8)
+        self.assertEqual(body["count"], 16)  # 1 expired dropped + capped at 16
+        self.assertEqual(len(body["drafts"]), 16)
         for item in body["drafts"]:
             self.assertNotIn("extraInternalHighField", item)
             self.assertNotIn(secret_tok, json.dumps(item, ensure_ascii=False))

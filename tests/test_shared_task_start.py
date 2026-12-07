@@ -79,7 +79,7 @@ class SharedTaskStartTests(unittest.TestCase):
 
         call = self.service.handle_coordinator_pipe_request
         pending = self._submit_draft("a")
-        current = self.decide(self._submit_draft("b"))["taskId"]
+        current = self.decide(self._submit_legacy_draft("b"))["taskId"]
         for ref in (pending["requestId"], _public_ref("TASK", current)):
             with self.subTest(ref=ref), patch.object(
                     start, "_promote", side_effect=DomainError("project_base_unavailable", "fixture")):
@@ -379,6 +379,39 @@ class SharedTaskStartTests(unittest.TestCase):
         self.assertEqual(reply["state"], "pending")
         return self.card(request["request_id"])
 
+    def _legacy_propose(self, req=None):
+        # Replay the admission behavior that existed before write-scope reservation.
+        with patch.object(start, "validate_start_scope"):
+            return self.service.handle_coordinator_pipe_request(req or self.draft, self.medium)
+
+    def _submit_legacy_draft(self, hex_digit, *, plan=None):
+        request = {**self.draft, "request_id": "start-" + hex_digit * 32}
+        if plan is not None:
+            request["plan"] = plan
+        reply = self._legacy_propose(request)
+        self.assertEqual(reply.get("state"), "pending", reply)
+        return self.card(request["request_id"])
+
+    def _seed_legacy_approval(self, card):
+        # Seed the evidence a previous release would already have written.
+        plan, environment = start._approval_pins(self.service, self.deployment, card, self.sid)
+        if card.get("projectWorkspace"):
+            self.service._worktree_policy({"base": card["baseCommit"]}, approved=card, import_approved=True)
+        request_id = card["requestId"]
+        with self.service.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            start.ensure_tables(conn)
+            changed = conn.execute("UPDATE shared_task_drafts SET state='queued' WHERE request_id=? AND state='pending'",
+                                   (request_id,))
+            self.assertEqual(changed.rowcount, 1)
+            conn.execute(
+                "INSERT INTO shared_task_queue (request_id,approved_by_sid,displayed_digest,plan_digest,environment_digest) "
+                "VALUES (?,?,?,?,?)", (request_id, self.sid, card["displayedDigest"], plan, environment),
+            )
+            start._record_draft_history(conn, request_id, card, 5, "queued")
+            conn.commit()
+        return self._draft_status(card)
+
     def _draft_status(self, card):
         return self.service.handle_coordinator_pipe_request(
             {"op": "task_draft_status", "request_id": card["requestId"]}, self.medium)
@@ -396,12 +429,12 @@ class SharedTaskStartTests(unittest.TestCase):
                                service_sid=self.sid, dsh_medium_client_sid=self.sid)
         self.draft["plan"] = {"codex": "Check the handback", "dsh": "Implement"}
         workspace, base = self.bind_project("proj-fifo")
-        pending = self._submit_draft("b")
+        pending = self._submit_legacy_draft("b")
         staging = project_staging_path(self.deployment, "proj-fifo")
         self.assertFalse(staging.exists())
         with patch("trisession.admin_auth.verify_protected_path", return_value=True), \
                 patch("trisession.worktree_acl.WindowsWorktreeAcl"):
-            self.assertEqual(self.decide(pending)["state"], "queued")
+            self.assertEqual(self._seed_legacy_approval(pending)["state"], "queued")
             self.assertTrue(staging.is_dir())
             Path(workspace).rename(Path(workspace).with_name("business-moved"))
             with self.service.store.connect() as conn:
@@ -470,15 +503,15 @@ class SharedTaskStartTests(unittest.TestCase):
 
     def test_queue_follows_high_approval_order_and_stays_blocked_until_physical_stop(self):
         active = self.decide(self._submit_draft("c"))["taskId"]
-        first_submitted = self._submit_draft("d")
-        next_submitted = self._submit_draft("e")
+        first_submitted = self._submit_legacy_draft("d")
+        next_submitted = self._submit_legacy_draft("e")
         self.assertFalse(self.decide(next_submitted, token=self.medium)["ok"])
         self.assertFalse(self.decide(next_submitted, displayed_digest="f" * 64)["ok"])
-        queued = self.decide(next_submitted)
+        queued = self._seed_legacy_approval(next_submitted)
         self.assertEqual(queued, {"ok": True, "requestId": next_submitted["requestId"],
                                   "state": "queued", "position": 1})
         self.assertEqual(self.decide(next_submitted), queued)
-        self.assertEqual(self.decide(first_submitted)["position"], 2)
+        self.assertEqual(self._seed_legacy_approval(first_submitted)["position"], 2)
         with self.service.store.connect() as conn:
             self.assertEqual(start.queue_projection(conn, 5), {"pendingCount": 0, "queuedCount": 2})
             self.assertEqual(start.queue_projection(conn, 6), {"pendingCount": 0, "queuedCount": 0})
@@ -520,10 +553,10 @@ class SharedTaskStartTests(unittest.TestCase):
 
     def test_stale_head_retires_even_when_the_next_head_has_a_transaction_error(self):
         active = self.decide(self._submit_draft("c"))["taskId"]
-        stale = self._submit_draft("d", plan={"codex": "Review", "kimicode": "Execute"})
-        valid = self._submit_draft("e", plan={"codex": "Review", "dsh": "Execute"})
-        self.assertEqual(self.decide(stale)["position"], 1)
-        self.assertEqual(self.decide(valid)["position"], 2)
+        stale = self._submit_legacy_draft("d", plan={"codex": "Review", "kimicode": "Execute"})
+        valid = self._submit_legacy_draft("e", plan={"codex": "Review", "dsh": "Execute"})
+        self.assertEqual(self._seed_legacy_approval(stale)["position"], 1)
+        self.assertEqual(self._seed_legacy_approval(valid)["position"], 2)
         with self.service.store.connect() as conn:
             conn.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
             conn.execute("INSERT INTO bindings(role,generation,harness,host,session_id) "
@@ -546,10 +579,10 @@ class SharedTaskStartTests(unittest.TestCase):
 
     def test_busy_and_unavailable_head_keeps_its_fifo_position(self):
         active = self.decide(self._submit_draft("c"))["taskId"]
-        first = self._submit_draft("d", plan={"codex": "Review", "dsh": "Execute"})
-        second = self._submit_draft("e", plan={"codex": "Review", "opencode": "Execute"})
-        self.assertEqual(self.decide(first)["position"], 1)
-        self.assertEqual(self.decide(second)["position"], 2)
+        first = self._submit_legacy_draft("d", plan={"codex": "Review", "dsh": "Execute"})
+        second = self._submit_legacy_draft("e", plan={"codex": "Review", "opencode": "Execute"})
+        self.assertEqual(self._seed_legacy_approval(first)["position"], 1)
+        self.assertEqual(self._seed_legacy_approval(second)["position"], 2)
         with self.service.store.connect() as db:
             db.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
         original = start._approval_pins
@@ -576,9 +609,9 @@ class SharedTaskStartTests(unittest.TestCase):
         from trisession.approval_history import query_history_with_conn
 
         active = self.decide(self._submit_draft("c"))["taskId"]
-        first, second = self._submit_draft("d"), self._submit_draft("e")
-        self.assertEqual(self.decide(first)["position"], 1)
-        self.assertEqual(self.decide(second)["position"], 2)
+        first, second = self._submit_legacy_draft("d"), self._submit_legacy_draft("e")
+        self.assertEqual(self._seed_legacy_approval(first)["position"], 1)
+        self.assertEqual(self._seed_legacy_approval(second)["position"], 2)
         with self.service.store.connect() as db:
             db.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
             db.execute("UPDATE shared_task_drafts SET card_json='not-json' WHERE request_id=?", (first["requestId"],))
@@ -604,7 +637,7 @@ class SharedTaskStartTests(unittest.TestCase):
         self.service._headless_runner_roles = ("kimicode",)
         self.service._headless_require_cli_identity = True
         self.draft.update(request_id="start-" + "d" * 32, plan={"codex": "Review", "kimicode": "Execute"})
-        self.assertEqual(self.propose()["code"], "headless_cli_identity_unverified")
+        self.assertEqual(self._legacy_propose()["code"], "headless_cli_identity_unverified")
         original = {"cliSha256": "a" * 64, "cliVersion": "2.8.1", "trustMode": "pinned_sha256",
                     "cliIdentityDigest": "b" * 64}
         updated = {**original, "cliSha256": "c" * 64, "cliVersion": "2.9.0",
@@ -612,15 +645,16 @@ class SharedTaskStartTests(unittest.TestCase):
         observations = {"kimicode": (time.monotonic(), original)}
         self.service._headless_cli_identities = observations
         self.service._headless_runner_live = {"kimicode": time.monotonic()}
-        self.assertEqual(self.propose()["state"], "pending")
+        self.assertEqual(self._legacy_propose()["state"], "pending")
         card = self.card()
         self.assertEqual(card["cliExecutionIdentities"], {"kimicode": original})
         observations["kimicode"] = (time.monotonic(), updated)
-        self.assertEqual(self.decide(card)["code"], "stale")
+        with patch.object(start, "validate_start_scope"):
+            self.assertEqual(self.decide(card)["code"], "stale")
         observations["kimicode"] = (time.monotonic(), original)
-        self.assertEqual(self.decide(card)["state"], "queued")
-        second = self._submit_draft("e", plan={"codex": "Review", "dsh": "Execute"})
-        self.assertEqual(self.decide(second)["position"], 2)
+        self.assertEqual(self._seed_legacy_approval(card)["state"], "queued")
+        second = self._submit_legacy_draft("e", plan={"codex": "Review", "dsh": "Execute"})
+        self.assertEqual(self._seed_legacy_approval(second)["position"], 2)
         observations["kimicode"] = (time.monotonic(), updated)
         with self.service.store.connect() as conn:
             conn.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
@@ -645,8 +679,8 @@ class SharedTaskStartTests(unittest.TestCase):
         self.draft.update(executionModes={"dsh": "cli"})
         self.service._headless_cli_identities = {"dsh": (time.monotonic(), identity)}
         self.service._headless_runner_live = {"dsh": time.monotonic()}
-        first = self._submit_draft("d", plan={"codex": "Review", "dsh": "Execute"})
-        self.assertEqual(self.decide(first)["position"], 1)
+        first = self._submit_legacy_draft("d", plan={"codex": "Review", "dsh": "Execute"})
+        self.assertEqual(self._seed_legacy_approval(first)["position"], 1)
         with self.service.store.connect() as db:
             db.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
         self.service._headless_cli_identities.clear()
@@ -672,11 +706,11 @@ class SharedTaskStartTests(unittest.TestCase):
             db.execute("INSERT INTO bindings(role,generation,harness,host,session_id,verified,verified_at) "
                        "VALUES ('dsh','1','dsh','dsh-desktop','runner','1',?)", (start.utcnow(),))
         self.draft["executionModes"] = {"dsh": "cli"}
-        first = self._submit_draft("d", plan={"codex": "Review", "dsh": "Execute"})
-        self.assertEqual(self.decide(first)["position"], 1)
+        first = self._submit_legacy_draft("d", plan={"codex": "Review", "dsh": "Execute"})
+        self.assertEqual(self._seed_legacy_approval(first)["position"], 1)
         del self.draft["executionModes"]
-        second = self._submit_draft("e", plan={"codex": "Review", "opencode": "Execute"})
-        self.assertEqual(self.decide(second)["position"], 2)
+        second = self._submit_legacy_draft("e", plan={"codex": "Review", "opencode": "Execute"})
+        self.assertEqual(self._seed_legacy_approval(second)["position"], 2)
         with self.service.store.connect() as db:
             db.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
             db.execute("UPDATE bindings SET revoked_at=? WHERE role='dsh'", (start.utcnow(),))
@@ -689,7 +723,7 @@ class SharedTaskStartTests(unittest.TestCase):
     def test_legacy_draft_migration_preserves_existing_pending_and_committed_rows(self):
         active_card = self._submit_draft("c")
         active = self.decide(active_card)
-        next_card = self._submit_draft("d")
+        next_card = self._submit_legacy_draft("d")
         with self.service.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("DROP TABLE shared_task_queue")
@@ -701,7 +735,7 @@ class SharedTaskStartTests(unittest.TestCase):
             conn.execute("DROP TABLE fixture_new")
             conn.execute("COMMIT")
         self.assertEqual(self._draft_status(next_card)["state"], "pending")
-        self.assertEqual(self.decide(next_card)["position"], 1)
+        self.assertEqual(self._seed_legacy_approval(next_card)["position"], 1)
         self.assertEqual(self._draft_status(active_card), active)
 
     def test_scheduler_waits_for_approval_and_holds_unknown_dispatch(self):

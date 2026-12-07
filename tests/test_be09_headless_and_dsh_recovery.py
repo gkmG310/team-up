@@ -864,7 +864,7 @@ class VerifyDeliveryRecoveryTests(unittest.TestCase):
             # 1) Crash inside atomic first-delivery step commit MUST roll back attempt.delivery + step together
             with patch.object(steps, "finish", side_effect=crash_on_dispatch_step):
                 with self.assertRaises(sqlite3.OperationalError):
-                    start.advance(svc, dep)
+                    start._advance_task(svc, dep, task_id, svc.task(task_id)["status"], "none", "")
             self.assertEqual(deliver_mock.call_count, 1)
             crashed_attempt = svc.attempt(task_id, "dsh", 1)
             self.assertEqual(crashed_attempt["state"], "delivering")

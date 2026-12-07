@@ -103,16 +103,16 @@ class ExecutionModeTests(unittest.TestCase):
         active_card = self.fixture._submit_draft("c", plan=self.plan)
         active = self.fixture.decide(active_card)["taskId"]
         desktop = self.request("d", "desktop")
-        self.assertEqual(self.propose(desktop)["state"], "pending")
+        self.assertEqual(self.fixture._legacy_propose(desktop)["state"], "pending")
         card = self.fixture.card(desktop["request_id"])
         self.assertEqual(card["draft"]["executionModes"], {"dsh": "desktop"})
         self.assertEqual(self.propose(self.request("d", "cli"))["code"], "task_draft_changed")
 
         future = self.request("e", "cli")
-        self.assertEqual(self.propose(future)["state"], "pending")
+        self.assertEqual(self.fixture._legacy_propose(future)["state"], "pending")
         cli_card = self.fixture.card(future["request_id"])
         self.assertFalse(self.fixture.decide(card, displayed_digest=cli_card["displayedDigest"])["ok"])
-        self.assertEqual(self.fixture.decide(card)["state"], "queued")
+        self.assertEqual(self.fixture._seed_legacy_approval(card)["state"], "queued")
         self.assertEqual(self.propose(desktop)["state"], "queued")
 
         with self.service.store.connect() as conn:
@@ -151,9 +151,9 @@ class ExecutionModeTests(unittest.TestCase):
     def test_queue_does_not_start_in_a_different_native_session(self):
         active = self.fixture.decide(self.fixture._submit_draft("c", plan=self.plan))["taskId"]
         request = self.request("d", "desktop")
-        self.assertEqual(self.propose(request)["state"], "pending")
+        self.assertEqual(self.fixture._legacy_propose(request)["state"], "pending")
         card = self.fixture.card(request["request_id"])
-        self.assertEqual(self.fixture.decide(card)["state"], "queued")
+        self.assertEqual(self.fixture._seed_legacy_approval(card)["state"], "queued")
         with self.service.store.connect() as conn:
             conn.execute("UPDATE tasks SET status='accepted' WHERE task_id=?", (active,))
             conn.execute("UPDATE bindings SET session_id='replacement',generation='2' WHERE role='dsh'")

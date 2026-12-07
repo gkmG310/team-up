@@ -150,7 +150,7 @@ class SixProductionFlowTests(unittest.TestCase):
 
     def run_flow(self, executors, *, headless=False, live=None, codex_pin=False, exclusive_paths=None,
                  lead="codex", closeout=False, external_project=False, pool=False, close_failed=None,
-                 final_reapply=False):
+                 final_reapply=False, parallel_wave=False):
         fixture = start_fixture.SharedTaskStartTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -174,6 +174,8 @@ class SixProductionFlowTests(unittest.TestCase):
             fixture.draft["exclusivePaths"] = exclusive_paths
         if pool:
             worker = executors[0]
+            if parallel_wave:
+                fixture.draft["plan"] = {role: fixture.draft["plan"][role] for role in (lead, worker)}
             fixture.draft.update(exclusivePaths={}, executionModes={worker: "cli"}, rescueByLead=False,
                                  allowPartialAcceptance=False, cards=[{
                                      "cardId": "test-card", "title": "Write a marker", "eligibleRoles": [worker],
@@ -479,6 +481,26 @@ class SixProductionFlowTests(unittest.TestCase):
                 self.assertFalse(svc.store.rows("tasks"))
                 self.assertFalse(svc.store.rows("attempts"))
                 decision = fixture.decide(start_card)
+                if parallel_wave:
+                    from trisession.lead_router import compute_blueprint_digest
+
+                    extra = {**fixture.draft, "request_id": "start-" + "e" * 32,
+                             "blueprintId": "bp-parallel-wave",
+                             "plan": {lead: "Summarize the second wave", "opencode": "Write the next marker"},
+                             "executionModes": {"opencode": "cli"},
+                             "cards": [{**fixture.draft["cards"][0], "eligibleRoles": ["opencode"],
+                                        "paths": ["wave-b.txt"]}]}
+                    extra["blueprintDigest"] = compute_blueprint_digest({**extra, **extra["workflow"]})
+                    revision = {key: extra[key] for key in ("projectId", "blueprintId", "revision", "blueprintDigest")}
+                    self.assertTrue(svc.handle_coordinator_pipe_request(
+                        {**revision, "op": "register_blueprint_revision", "expectedRevision": 0}, fixture.medium)["ok"])
+                    proposed_b = svc.handle_coordinator_pipe_request(extra, fixture.medium)
+                    self.assertEqual(proposed_b.get("state"), "pending", proposed_b)
+                    started_b = fixture.decide(fixture.card(extra["request_id"]))
+                    self.assertEqual(started_b.get("state"), "committed", started_b)
+                    task_b = started_b["taskId"]
+                    with svc.store.connect() as conn:
+                        self.assertEqual(start.queue_projection(conn, 5), {"pendingCount": 0, "queuedCount": 0})
             # Once approved, execution and export are independent of later source changes.
             git("-C", business, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
                 "commit", "--allow-empty", "-m", "Work continues outside Team Up")
@@ -714,10 +736,22 @@ class SixProductionFlowTests(unittest.TestCase):
                         if pool:
                             self.assertEqual(take["run"]["poolCardId"], "test-card")
                             self.assertEqual(take["run"]["maxReworkTurns"], 1)
-                            artifact = Path(take["run"]["workspace"]) / artifact_relpath
+                            wave_id = task_b if parallel_wave and role == "opencode" else task
+                            marker_path = "wave-b.txt" if wave_id != task else artifact_relpath
+                            artifact = Path(take["run"]["workspace"]) / marker_path
+                            if parallel_wave and role == "dsh":
+                                other_take = svc.handle_coordinator_pipe_request({
+                                    "op": "headless_take", "role": "opencode", "runnerProof": broker_proof,
+                                    "runId": digest("opencode"), "cliIdentity": identity,
+                                }, fixture.medium)
+                                self.assertTrue(other_take.get("run"), other_take)
+                                self.assertNotEqual(other_take["run"]["workspace"], take["run"]["workspace"])
+                            if parallel_wave and role == "opencode":
+                                self.assertEqual(take, other_take)
                             from trisession.snapshot import build_shared_snapshot
 
-                            active = build_shared_snapshot(svc, production=True, zcode_enrolled=zcode_worker)["task"]["dispatchPool"]
+                            active = build_shared_snapshot(svc, production=True, task_id=wave_id,
+                                                           zcode_enrolled=zcode_worker)["task"]["dispatchPool"]
                             self.assertEqual((active["mode"], active["counts"]["running"], active["terminal"]),
                                              ("dynamic_pool", 1, False))
                             self.assertIsNone(active["windowEndAt"])
@@ -821,6 +855,38 @@ class SixProductionFlowTests(unittest.TestCase):
                     self.assertNotIn("statement", pending)
                     final = fixture.card()
                 self.assertEqual(final["tool"], "accept_task")
+                if parallel_wave:
+                    from base64 import b64decode
+                    from trisession.snapshot import _public_ref
+
+                    discovery = svc.handle_coordinator_pipe_request({"op": "accept_ready"}, signer)
+                    self.assertEqual(discovery["taskIds"], [task_b, task])
+                    second_intent = {"op": "accept_intent", "args": {"task_id": task_b}}
+                    prepared = svc.handle_coordinator_pipe_request(second_intent, signer)
+                    self.assertEqual(prepared.get("state"), "pending_human_approval", prepared)
+                    final_b = fixture.card(prepared["requestId"])
+                    self.assertNotEqual(final_b["argsSha"], final["argsSha"])
+                    self.assertEqual(fixture.decide(final_b)["state"], "approved")
+                    discovery = svc.handle_coordinator_pipe_request({"op": "accept_ready"}, signer)
+                    self.assertEqual(discovery["taskIds"], [task_b, task])
+                    proof_b = svc.handle_coordinator_pipe_request(second_intent, signer)
+                    grant_b = {**proof_b["statement"], "signature": signing_key.sign(b64decode(proof_b["canonical_b64"]))}
+                    accepted_b = svc.handle_coordinator_pipe_request({"op": "accept_task", "args": {
+                        "task_id": task_b, "actor": "codex", "acceptor_grant": grant_b,
+                    }}, signer)
+                    self.assertTrue(accepted_b.get("applied"), accepted_b)
+                    self.assertNotEqual(svc.task(task)["acceptance_state"], "accepted")
+                    bundle_b = svc.handle_coordinator_pipe_request({
+                        "op": "export_project_bundle", "task_id": _public_ref("TASK", task_b), "card": "test-card",
+                    }, fixture.medium)
+                    self.assertTrue(bundle_b.get("ok"), bundle_b)
+                    second_bundle = parent / "wave-b.bundle"
+                    second_bundle.write_bytes(b64decode(bundle_b["bundleBase64"], validate=True))
+                    git("-C", business, "bundle", "verify", second_bundle)
+                    ref_b, = bundle_b["refs"]
+                    git("-C", business, "fetch", second_bundle, ref_b)
+                    self.assertEqual(git("-C", business, "show", "FETCH_HEAD:wave-b.txt"), "isolated worker edit")
+                    self.assertEqual(git("-C", business, "status", "--porcelain"), "")
                 if final_reapply:
                     from trisession.shared_diff import read_sealed_diff
                     from trisession.snapshot import _public_ref, build_shared_snapshot
@@ -956,9 +1022,9 @@ class SixProductionFlowTests(unittest.TestCase):
                 if closeout:
                     queued_id = "start-" + "b" * 32
                     fixture.draft["request_id"] = queued_id
-                    later = fixture.propose()
+                    later = fixture._legacy_propose()
                     self.assertEqual(later.get("state"), "pending", later)
-                    self.assertEqual(fixture.decide(fixture.card(queued_id))["position"], 1)
+                    self.assertEqual(fixture._seed_legacy_approval(fixture.card(queued_id))["position"], 1)
                 applied = svc.handle_coordinator_pipe_request(request, signer)
                 self.assertTrue(applied.get("applied"), applied)
                 self.assertFalse(svc.handle_coordinator_pipe_request(request, signer)["ok"])
@@ -1034,7 +1100,9 @@ class SixProductionFlowTests(unittest.TestCase):
                     self.assertEqual(git("-C", business, "show", "FETCH_HEAD:artifact.txt"), "isolated worker edit")
                     self.assertEqual(git("-C", business, "rev-parse", "HEAD"), advanced)
                     with svc.store.connect() as db:
-                        nonce, raw = db.execute("SELECT nonce,proof_json FROM consumed_grants WHERE action='accept_task'").fetchone()
+                        nonce, raw = db.execute("SELECT nonce,proof_json FROM consumed_grants "
+                                                "WHERE action='accept_task' AND json_extract(proof_json,'$.grant.task_id')=?",
+                                                (task,)).fetchone()
                         proof = json.loads(raw)
                         proof["grant"]["signature"] = "0" * 128
                         db.execute("UPDATE consumed_grants SET proof_json=? WHERE nonce=?", (canonical(proof), nonce))
@@ -1079,7 +1147,8 @@ class SixProductionFlowTests(unittest.TestCase):
         with svc.store.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM task_policy_uses WHERE task_id=?", (task,)).fetchone()[0],
                              0 if pool else 2 * len(executors))
-            self.assertEqual(db.execute("SELECT sum(used) FROM final_acceptance_approvals").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT sum(used) FROM final_acceptance_approvals").fetchone()[0],
+                             2 if parallel_wave else 1)
 
     def _exercise_stop_closeout(self, svc, deployment, fixture, task, run, broker, acl, readback, *, mode, execution):
         from trisession.snapshot import _public_ref
@@ -1105,8 +1174,8 @@ class SixProductionFlowTests(unittest.TestCase):
             svc._headless_cli_identities = {"dsh": (origin, identity)}
             svc._headless_runner_live["dsh"] = origin
         fixture.draft["request_id"] = queued
-        self.assertEqual(fixture.propose()["state"], "pending")
-        self.assertEqual(fixture.decide(fixture.card(queued))["state"], "queued")
+        self.assertEqual(fixture._legacy_propose()["state"], "pending")
+        self.assertEqual(fixture._seed_legacy_approval(fixture.card(queued))["state"], "queued")
         cancel = {"op": "cancel_managed_task", "task_ref": _public_ref("TASK", task), "reason": "fixture stop"}
         if explicit:
             blocked = svc.handle_coordinator_pipe_request(cancel, fixture.medium)

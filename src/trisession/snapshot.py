@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import re
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -722,6 +723,9 @@ _PUBLIC_KEYS = {
     "delivery", "deliverySummary", "changedFiles", "changedFileCount",
     "diffStats", "files", "insertions", "deletions", "actualModel",
     "verifyPassedCount", "verifyRequiredPassed",
+    "activeTasks", "runningRoles", "pendingApprovals", "taskRef", "projectId", "phase",
+    "stageLabel", "leadRole", "hasPendingFinal", "counts", "green", "red", "running",
+    "total", "queued", "cardId", "requestId", *EXTENDED_SHARED_ROLE_NAMES,
 }
 
 
@@ -808,6 +812,82 @@ def build_snapshot(service: Service, task_id: str | None = None) -> dict[str, An
     return publicize_snapshot(_build_snapshot_inner(service, task_id))
 
 
+def _production_multi_task_projection(service, runtime):
+    from .dispatch_pool import public_timeline
+    from .lead_router import sanitize_draft_text
+    from .readable_diff import redact_secrets_only
+    from .shared_final import shared_final_summary_from_snapshot
+    from .shared_final_approvals import final_approval_projection
+    from .shared_task_start import SCOPED_ID, _has_table, _verified_card, active_parent_tasks, approved_card
+
+    active_tasks, running_roles, pending = [], {}, []
+    deploy, _ = service._load_deployment()
+    session = runtime._current_desktop_session()
+    with service.store.connect() as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        for row in active_parent_tasks(conn):
+            task_id = row["task_id"]
+            ref = _public_ref("TASK", task_id)
+            try:
+                card = approved_card(conn, task_id)
+                draft = card["draft"] if card else {}
+                timeline = public_timeline(conn, task_id, ref, draft)
+            except (DomainError, ValueError):
+                continue
+            project_id = draft.get("projectId", "proj-default")
+            if not isinstance(project_id, str) or not SCOPED_ID.fullmatch(project_id):
+                project_id = "proj-default"
+            ready, final = False, None
+            if deploy and row["status"] != "paused":
+                try:
+                    shared_final_summary_from_snapshot(
+                        conn, task_id, deployment_id=deploy["deployment_id"], ledger_id=deploy["ledger_instance_id"],
+                    )
+                    ready = True
+                    final = final_approval_projection(conn, task_id, deploy=deploy, can_collect=True)
+                except (DomainError, OSError, ValueError, KeyError, sqlite3.Error):
+                    pass
+            pending_final = bool(final and final["state"] == "pending")
+            if pending_final:
+                pending.append({"kind": "final_acceptance", "requestId": final["requestId"],
+                                "taskRef": ref, "projectId": project_id})
+            title = redact_secrets_only(sanitize_draft_text(row["title"], max_chars=160))
+            title = re.sub(r"(?i)(?<![a-z0-9])(?:[a-z]:[\\/]|\\\\)[^\r\n]+", "[本机路径]", title)
+            counts = timeline["counts"]
+            status = row["status"]
+            stage = {
+                "open": "登记派工", "dispatched": "多端并行执行", "collecting": "回收交回与验收",
+                "paused": "已暂停派工", "blocked": "阻塞待处理", "cancel_requested": "取消收尾",
+            }.get(status, "状态未记录")
+            active_tasks.append({
+                "taskRef": ref, "projectId": project_id, "title": title, "phase": status,
+                "stageLabel": stage, "leadRole": draft.get("leadRole", "codex"),
+                "collectReady": ready, "hasPendingFinal": pending_final,
+                "counts": {**{key: counts[key] for key in ("total", "green", "red", "running")},
+                           "queued": counts["unclaimed"]},
+            })
+            for item in timeline["cards"]:
+                role, state = item["assignedRole"], item["status"]
+                if role in EXTENDED_SHARED_ROLE_NAMES and state in ("executing", "rescuing"):
+                    running_roles.setdefault(role, {"taskRef": ref, "cardId": item["cardId"], "state": state})
+        if session is not None and _has_table(conn, "shared_task_drafts"):
+            for request_id, raw, args_sha in conn.execute(
+                "SELECT request_id,card_json,args_sha FROM shared_task_drafts "
+                "WHERE desktop_session=? AND state='pending' AND expires_at>? ORDER BY expires_at,request_id LIMIT 16",
+                (session, time.time()),
+            ):
+                try:
+                    card = _verified_card(raw, args_sha)
+                except DomainError:
+                    continue
+                project_id = card["draft"].get("projectId", "proj-default")
+                if card["requestId"] == request_id and SCOPED_ID.fullmatch(project_id):
+                    pending.append({"kind": "start_task", "requestId": request_id,
+                                    "taskRef": "", "projectId": project_id})
+    return {"activeTasks": active_tasks, "runningRoles": running_roles, "pendingApprovals": pending}
+
+
 def build_shared_snapshot(service: Service, *, production: bool = False,
                           runner_states=None, awaiting_approval=False, quota=None,
                           zcode_enrolled: bool = False, runtime_service: Service | None = None,
@@ -824,6 +904,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
             snapshot["approvalPolicy"] = approval_policy(conn)
         # The read-only ledger view has no in-process runner or adapter registrations.
         runtime = service if runtime_service is None else runtime_service
+        snapshot.update(_production_multi_task_projection(service, runtime))
         now = datetime.now(timezone.utc)
         sessions = []
         for role in role_names:
@@ -995,6 +1076,7 @@ def build_shared_snapshot(service: Service, *, production: bool = False,
             from .task_stop_closeout import TERMINAL_TASK_STATES
 
             public["task"]["leadRole"] = lead
+            public["task"]["projectId"] = draft.get("projectId", "proj-default")
             try:
                 deployment, _ = service._load_deployment()
                 with service.store.connect() as conn:
@@ -1047,6 +1129,8 @@ def _add_production_status(public, attempts, runner_states, awaiting_approval, q
                 hook.get("state") == "passed" or hook.get("declarativeState") == "passed"
             )
             states.setdefault(role, {})["hooks"] = "passed" if checked else "skipped"
+    for role in public.get("runningRoles", {}):
+        states.setdefault(role, {})["sleep"] = "working"
     cards = notification_cards(public, awaiting_approval=awaiting_approval)
     public["stardust"] = {"sessions": states, **({"notification": cards[0]["kind"]} if cards else {})}
     if quota:

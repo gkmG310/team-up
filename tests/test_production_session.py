@@ -331,10 +331,10 @@ class ProductionSessionTests(unittest.TestCase):
                            (expired, time.time() + 60, time.time() - 1))
             op = {"op": "accept_ready"}
             with patch("trisession.shared_final.shared_final_summary_from_snapshot") as summary:
-                self.assertEqual(service._production_accept_ready(op, signer), {"ok": True, "taskId": ready})
+                self.assertEqual(service._production_accept_ready(op, signer), {"ok": True, "taskId": ready, "taskIds": [ready]})
                 self.assertEqual(summary.call_args.args[1], ready)
                 summary.side_effect = ValueError("a message is awaiting readback")
-                self.assertEqual(service._production_accept_ready(op, signer), {"ok": True, "taskId": ""})
+                self.assertEqual(service._production_accept_ready(op, signer), {"ok": True, "taskId": "", "taskIds": []})
             self.assertEqual(service._production_accept_ready({**op, "task_id": done}, signer),
                              {"ok": True, "committed": True})
             self.assertFalse(service._production_accept_ready({**op, "task_id": ready}, signer)["committed"])

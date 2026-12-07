@@ -1,11 +1,11 @@
 """Coordinator ledger state for work cards approved as one batch."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import re
 
-from .core import digest, utcnow
+from .core import TERMINAL_TASK_STATES, digest, utcnow
 from .dispatch_spec import CARD_ID, POOL_ROLES, normalize_dispatch_pool, normalize_exclusive_path, paths_overlap
 
 
@@ -227,9 +227,12 @@ def _retry_history(conn, task_id):
     failed_roles, streaks, latest, stopped = {}, {}, {}, set()
     now = datetime.fromisoformat(utcnow())
     infra = "infra_retry" if "infra_retry" in _run_column_names(conn) else "0"
+    scope = "task_id=?" if task_id is not None else "ended_at>=?"
+    value = (task_id if task_id is not None else
+             (now - timedelta(seconds=max(_RETRY_COOLDOWN_SECONDS))).isoformat(timespec="milliseconds"))
     rows = conn.execute(
         f"SELECT card_id,role,reason,outcome_state,started_at,ended_at,{infra} FROM dispatch_pool_runs "
-        "WHERE task_id=? AND ended_at IS NOT NULL ORDER BY ended_at DESC, rowid DESC", (task_id,),
+        f"WHERE {scope} AND ended_at IS NOT NULL ORDER BY ended_at DESC, rowid DESC", (value,),
     )
     for card, role, reason, outcome, started, ended, classification in rows:
         if reason in _INTERRUPTED_REASONS:
@@ -273,7 +276,7 @@ def _rescue_circuit_tripped(conn, task_id, lead):
     )
 
 
-def allocate(conn, task_id, approved, role, run_key, *, online_roles=()):
+def allocate(conn, task_id, approved, role, run_key, *, online_roles=(), global_role_slot=False):
     """Assign a queued card to the authenticated idle role in one transaction."""
     _require_transaction(conn)
     if not isinstance(role, str) or role not in POOL_ROLES or not isinstance(run_key, str) or not _RUN.fullmatch(run_key):
@@ -291,12 +294,20 @@ def allocate(conn, task_id, approved, role, run_key, *, online_roles=()):
     if any(card["assignedRole"] == role for card in active):
         return None
     failed_roles, cooling, _ = _retry_history(conn, task_id)
+    if global_role_slot:
+        if conn.execute("SELECT 1 FROM dispatch_pool_cards c JOIN tasks t ON t.task_id=c.task_id "
+                        f"WHERE c.role=? AND c.state IN ('executing','rescuing') AND t.status NOT IN {TERMINAL_TASK_STATES}",
+                        (role,)).fetchone():
+            return None
+        cooling |= _retry_history(conn, None)[1]
     if role in cooling:
         return None
+    held_scope = f"t.status NOT IN {TERMINAL_TASK_STATES}" if global_role_slot else "r.task_id=?"
     held = {row[0] for row in conn.execute(
         "SELECT r.role FROM dispatch_pool_runs r JOIN attempts a ON a.task_id=r.execution_task_id "
-        "AND a.role=r.role AND a.attempt_no='1' WHERE r.task_id=? AND r.outcome_state IS NULL "
-        "AND a.state='needs_verification'", (task_id,),
+        "AND a.role=r.role AND a.attempt_no='1' JOIN tasks t ON t.task_id=r.task_id "
+        f"WHERE {held_scope} AND r.outcome_state IS NULL AND a.state='needs_verification'",
+        () if global_role_slot else (task_id,),
     )}
     healthy = set(online_roles) - cooling - held
     exclusions = excluded_roles_map(conn, task_id)

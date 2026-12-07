@@ -207,8 +207,8 @@ class ProductionWriteCloseoutFifoTests(unittest.TestCase):
             scope="Promote exactly once",
             plan={"codex": "Summarize", "dsh": "Write artifact"},
         )
-        self.assertEqual(fixture.propose()["state"], "pending")
-        queued_resp = fixture.decide(fixture.card(fixture.draft["request_id"]))
+        self.assertEqual(fixture._legacy_propose()["state"], "pending")
+        queued_resp = fixture._seed_legacy_approval(fixture.card(fixture.draft["request_id"]))
         self.assertEqual(queued_resp["state"], "queued")
 
         pinned_wt = {"staging_repo": str(stage_repo), "branch": "teamup/dsh", "base": "0" * 40, "commit": "b" * 40}

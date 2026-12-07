@@ -283,7 +283,7 @@ def seed(root, public):
 
 
 def call(c, payload):
-    return call_admin_pipe(c["pipe"], payload, timeout_sec=3,
+    return call_admin_pipe(c["pipe"], payload, timeout_sec=10,
                            expected_server_sid=c["coordinatorSid"], require_server_identity=True)
 
 

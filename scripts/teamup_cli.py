@@ -114,7 +114,8 @@ def parser():
     edit.add_argument("--model")
     edit.add_argument("--effort")
     edit.add_argument("--mode", choices=["cli", "desktop"])
-    dispatch = cmd.add_parser("dispatch", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=dispatch_help())
+    dispatch = cmd.add_parser("dispatch", formatter_class=argparse.RawDescriptionHelpFormatter,
+                              epilog=dispatch_help() + "\n\n最多并发 4 条活跃任务。预览和提交会直接拦截同仓写域冲突。")
     dispatch.add_argument("--project", required=True)
     dispatch.add_argument("--lead", choices=["codex", "antigravity"], default="codex")
     dispatch.add_argument("--approval-mode", choices=["auto", "strict", "default", "turbo"])
@@ -493,6 +494,20 @@ class Workbench:
                         })
                     if safe_pending:
                         details["pendingWorkers"] = safe_pending
+                scope = parsed.get("details")
+                if (code in ("active_write_paths_conflict", "max_active_tasks_reached", "desktop_role_busy",
+                             "cli_write_paths_overlap") and isinstance(scope, dict) and len(scope) <= 7):
+                    keys = {"conflicts", "conflictingPaths", "conflictingTaskRefs", "activeTaskCount",
+                            "maxActiveTasks", "busyRole", "conflictRef"}
+                    safe_scope = {key: value for key, value in scope.items() if key in keys}
+                    block = json.dumps(safe_scope, ensure_ascii=True)
+                    if len(block) <= 12000 and self.token not in block:
+                        details["details"] = safe_scope
+                hints.update({
+                    "active_write_paths_conflict": "写域与其他任务或审批草案重叠，请调整路径后再提交。",
+                    "max_active_tasks_reached": "活跃任务已达上限，请等当前任务收尾。",
+                    "desktop_role_busy": "同一桌面端已有任务占用，请调整分工或等待交回。",
+                })
                 raise CliError(code, hints.get(code), details)
             return parsed
         except (OSError, UnicodeError, http.client.HTTPException):
@@ -699,6 +714,8 @@ def run(args, wb):
             "cli": {**((card.get("cliHealth") or {}).get("roles") or {}),
                                            "kimiwork": hosts.get("kimiwork") if isinstance(hosts, dict) else None},
             "pendingDraftsCount": len(pending.get("drafts") or []),
+            "activeTasks": card.get("activeTasks") or [],
+            "runningRoles": card.get("runningRoles") or {},
             **quota_summary(wb.call("/api/quota-pools")),
         }
     if args.command == "policy":
@@ -862,6 +879,8 @@ def run(args, wb):
                            timeout=max(35, timeout_sec + 15))
         query = {"task": args.task} if args.task else {}
         lookup = wb.call("/api/cli/tasks", query=query)
+        if args.action == "status" and "task" not in lookup and isinstance(lookup.get("activeTasks"), list):
+            return {"ok": True, "activeTasks": lookup["activeTasks"], "hint": "请用 --task 指定要查看的任务。"}
         if args.action == "tail":
             task = lookup["task"]
             pool = task.get("dispatchPool") if isinstance(task.get("dispatchPool"), dict) else {}

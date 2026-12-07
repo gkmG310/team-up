@@ -101,7 +101,8 @@ def to_kimi_2_2(snapshot: dict[str, Any]) -> dict[str, Any]:
         "snapshotAt": snapshot.get("snapshotAt"),
         **({"approvalPolicy": snapshot["approvalPolicy"]} if "approvalPolicy" in snapshot else {}),
         **({"bindingSessions": snapshot["bindingSessions"]} if "bindingSessions" in snapshot else {}),
-        **{key: snapshot[key] for key in ("stardust", "notificationCard", "orchestration") if key in snapshot},
+        **{key: snapshot[key] for key in ("stardust", "notificationCard", "orchestration",
+                                           "activeTasks", "runningRoles", "pendingApprovals") if key in snapshot},
         "source": {
             "kind": "native-bridge" if native_source else "synthetic",
             "origin": "trisession-state" if native_source else "offline-fixture",
@@ -131,6 +132,7 @@ def to_kimi_2_2(snapshot: dict[str, Any]) -> dict[str, Any]:
             **({"dispatchPool": task["dispatchPool"]} if isinstance(task.get("dispatchPool"), dict) else {}),
             **({"finalApproval": task["finalApproval"]} if isinstance(task.get("finalApproval"), dict) else {}),
             **({"leadRole": task["leadRole"]} if task.get("leadRole") in ("antigravity", "codex") else {}),
+            **({"projectId": task["projectId"]} if "projectId" in task else {}),
             **({"bakeoff": task["bakeoff"]} if isinstance(task.get("bakeoff"), dict) else {}),
         },
         "agents": agents,

@@ -63,16 +63,26 @@ def child_card(conn, execution_id, run):
     return {**parent, "draft": isolated, "codexWorker": run[2] == "codex"}
 
 
-def parent_task(conn):
+def active_parent_tasks(conn):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch_pool_approvals' AND type='table'").fetchone():
-        return None
-    rows = conn.execute(
+        return []
+    return [row[0] for row in conn.execute(
         "SELECT t.task_id FROM tasks t JOIN dispatch_pool_approvals p ON p.task_id=t.task_id "
-        f"WHERE t.status NOT IN {TERMINAL_TASK_STATES} AND t.status<>'paused' AND t.cancel_state='none'"
+        f"WHERE t.source='real' AND t.status NOT IN {TERMINAL_TASK_STATES} "
+        "AND t.status NOT IN ('paused','cancel_requested') AND t.cancel_state='none' "
+        "ORDER BY t.created_at,t.task_id"
+    )]
+
+
+def active_role_runs(conn, role):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch_pool_runs' AND type='table'").fetchone():
+        return []
+    return conn.execute(
+        "SELECT r.task_id,r.run_key,r.execution_task_id FROM dispatch_pool_runs r JOIN dispatch_pool_cards c "
+        "ON c.task_id=r.task_id AND c.run_key=r.run_key JOIN tasks t ON t.task_id=r.task_id WHERE r.role=? "
+        f"AND t.status NOT IN {TERMINAL_TASK_STATES} "
+        "AND c.state IN ('executing','rescuing') AND r.outcome_state IS NULL", (role,),
     ).fetchall()
-    if len(rows) > 1:
-        raise denied()
-    return rows[0][0] if rows else None
 
 
 def _materialize(service, task_id, parent, draft, definition, role, run):
@@ -106,39 +116,58 @@ def _materialize(service, task_id, parent, draft, definition, role, run):
 
 def prepare_take(service, deployment, role, request, cli_identity):
     """Reserve before any launch. An already issued lease is never reassigned."""
-    from .headless_coordinator import registered_cli_identity, runner_online
+    from .headless_coordinator import _lease, registered_cli_identity, runner_online
     from .shared_task_start import _require_approved_plan, approved_card
 
     with service.store.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        parent = parent_task(conn)
-        if parent is None:
+        claimed = conn.execute("SELECT native_delivery_json FROM attempts WHERE role=? AND state='claimed'", (role,))
+        if any(_lease({"native_delivery_json": lease}).get("state") == "issued" for (lease,) in claimed):
             return request
-        roles, policy = _require_approved_plan(conn, service, deployment, parent)
-        card = approved_card(conn, parent)
-        if role not in roles or policy == "strict" or card.get("cliExecutionIdentities", {}).get(role) != cli_identity:
-            return request
-        draft = card["draft"]
-        requested_run = digest(["teamup-pool-run-v1", deployment["ledger_instance_id"], parent, role, request])
-        reserved = conn.execute(
-            "SELECT r.run_key,r.execution_task_id FROM dispatch_pool_runs r JOIN dispatch_pool_cards c "
-            "ON c.task_id=r.task_id AND c.run_key=r.run_key WHERE r.task_id=? AND r.role=? "
-            "AND c.state IN ('executing','rescuing') AND r.outcome_state IS NULL", (parent, role),
-        ).fetchone()
-        execution = reserved[1] if reserved else None
-        run = reserved[0] if reserved else requested_run
-        if reserved and run != requested_run and execution:
-            a = conn.execute("SELECT state,native_delivery_json FROM attempts "
-                             "WHERE task_id=? AND role=? AND attempt_no='1'", (execution, role)).fetchone()
-            if a and (a[0] not in ("worktree_reserved", "manual_awaiting_claim") or a[1] not in (None, "", "{}")):
-                lease = json.loads(a[1] or "{}")
-                return run if lease.get("poolTakeRequest") == request else request
-        pinned_identities = card.get("cliExecutionIdentities", {})
-        online_roles = {candidate for candidate in roles if candidate in pinned_identities
-                        and runner_online(service, candidate)
-                        and registered_cli_identity(service, candidate) == pinned_identities[candidate]}
-        item = dispatch_pool.allocate(conn, parent, draft, role, run, online_roles=online_roles)
-        if item is None:
+        parents = active_parent_tasks(conn)
+        reserved = active_role_runs(conn, role)
+        if len(reserved) > 1:
+            raise denied()
+        if reserved:
+            reserved_parent, reserved_run, execution = reserved[0]
+            parents = [reserved_parent] if reserved_parent in parents else []
+            if execution:
+                attempt = conn.execute(
+                    "SELECT state,native_delivery_json FROM attempts WHERE task_id=? AND role=? AND attempt_no='1'",
+                    (execution, role),
+                ).fetchone()
+                if attempt and (attempt[0] not in ("worktree_reserved", "manual_awaiting_claim")
+                                or attempt[1] not in (None, "", "{}")):
+                    return request
+        else:
+            execution = None
+        for parent in parents:
+            try:
+                roles, policy = _require_approved_plan(conn, service, deployment, parent)
+                card = approved_card(conn, parent)
+            except DomainError:
+                continue
+            if role not in roles or policy == "strict" or card.get("cliExecutionIdentities", {}).get(role) != cli_identity:
+                continue
+            draft = card["draft"]
+            run = (reserved_run if reserved else
+                   digest(["teamup-pool-run-v1", deployment["ledger_instance_id"], parent, role, request]))
+            pinned_identities = card.get("cliExecutionIdentities", {})
+            online_roles = {candidate for candidate in roles if candidate in pinned_identities
+                            and runner_online(service, candidate)
+                            and registered_cli_identity(service, candidate) == pinned_identities[candidate]}
+            conn.execute("SAVEPOINT allocate_card")
+            try:
+                item = dispatch_pool.allocate(conn, parent, draft, role, run, online_roles=online_roles,
+                                              global_role_slot=True)
+            except ValueError:
+                conn.execute("ROLLBACK TO allocate_card")
+                item = None
+            finally:
+                conn.execute("RELEASE allocate_card")
+            if item is not None:
+                break
+        else:
             return request
         if not execution:
             while True:

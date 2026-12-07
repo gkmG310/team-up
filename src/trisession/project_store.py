@@ -287,7 +287,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         if "display_title" not in {row[1] for row in conn.execute("PRAGMA table_info(workbench_task_state)")}:
             conn.execute("ALTER TABLE workbench_task_state ADD COLUMN display_title TEXT NOT NULL DEFAULT ''")
         state_columns = {row[1] for row in conn.execute("PRAGMA table_info(workbench_task_state)")}
-        for column in ("request_id", "start_state", "dispatch_json"):
+        for column in ("request_id", "start_state", "dispatch_json", "origin_deployment", "snapshot_json"):
             if column not in state_columns:
                 conn.execute(f"ALTER TABLE workbench_task_state ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         conn.execute(
@@ -612,12 +612,56 @@ def list_workbench_task_states(conn: sqlite3.Connection) -> dict[str, dict]:
     rows = conn.execute(
         """
         SELECT task_id, project_id, archived, deleted, title, updated_at, display_title,
-               request_id, start_state
+               request_id, start_state, origin_deployment, snapshot_json <> ''
         FROM workbench_task_state
         """
     ).fetchall()
-    return {row[0]: {**_row_to_task_state(row), **({"request_id": row[7], "start_state": row[8]} if row[7] else {})}
+    return {row[0]: {**_row_to_task_state(row), "origin_deployment": row[9], "has_snapshot": bool(row[10]),
+                     **({"request_id": row[7]} if row[7] else {}),
+                     **({"start_state": row[8]} if row[8] else {})}
             for row in rows}
+
+
+MAX_HISTORY_SNAPSHOT_BYTES = 128 * 1024
+HISTORY_TASK_RE = re.compile(r"(?:live:)?(TASK-[A-F0-9]{8})")
+HISTORY_DEPLOYMENT_RE = re.compile(r"DEP-SIX-PROD-[a-f0-9]{8}")
+_HISTORICAL_PHASES = frozenset(("已验收", "已验收 · 当前待核", "已取消",
+                               "工单已结束 · 未验收", "工单已结束", "失败"))
+
+
+def history_snapshot(raw, task_ref, project_id):
+    """Retain only the terminal, public board projection used for history playback."""
+    if isinstance(raw, str):
+        if len(raw) > MAX_HISTORY_SNAPSHOT_BYTES:
+            return ""
+        try:
+            raw = json.loads(raw)
+        except (ValueError, RecursionError):
+            return ""
+    if not isinstance(raw, dict) or not isinstance(raw.get("task"), dict):
+        return ""
+    task = raw["task"]
+    stage = task.get("stage")
+    if (task_ref != task.get("id") or not isinstance(stage, dict)
+            or stage.get("label") not in _HISTORICAL_PHASES or not isinstance(raw.get("agents"), list)):
+        return ""
+    replay = {"task": {key: value for key, value in task.items() if key != "finalApproval"},
+              "agents": raw["agents"], "projectId": project_id, "snapshotAt": raw.get("snapshotAt")}
+    try:
+        wire = json.dumps(replay, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        return wire if len(wire.encode("utf-8")) <= MAX_HISTORY_SNAPSHOT_BYTES else ""
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        return ""
+
+
+def saved_history(conn, task_ref):
+    match = HISTORY_TASK_RE.fullmatch(task_ref)
+    if not match:
+        return None
+    return conn.execute(
+        "SELECT origin_deployment,project_id,snapshot_json,deleted FROM workbench_task_state "
+        "WHERE task_id=? AND origin_deployment<>''", (match[1],),
+    ).fetchone()
 
 
 def reserve_cli_dispatch(conn, *, request_id, project_id, title, original, frozen):
@@ -868,6 +912,10 @@ def delete_workbench_task(
             ON CONFLICT(task_id) DO UPDATE SET
                 deleted = 1,
                 archived = 0,
+                title = CASE WHEN origin_deployment <> '' THEN '' ELSE workbench_task_state.title END,
+                display_title = CASE WHEN origin_deployment <> '' THEN '' ELSE workbench_task_state.display_title END,
+                dispatch_json = CASE WHEN origin_deployment <> '' THEN '' ELSE workbench_task_state.dispatch_json END,
+                snapshot_json = '',
                 updated_at = excluded.updated_at
             """,
             (clean_task_id, owner, now),
