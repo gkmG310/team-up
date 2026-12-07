@@ -1073,6 +1073,7 @@ class SleepModeController:
     ) -> None:
         self.enabled: bool = False
         self.auto_approved_count: int = 0
+        self.pause_on_partial_success = True
         self.epoch: int = 0
         self.cancel_event: threading.Event = threading.Event()
         self.cancel_event.set()
@@ -1091,6 +1092,7 @@ class SleepModeController:
             self._failures.clear()
         elif not target and self.enabled:
             self.enabled = False
+            self.pause_on_partial_success = True
             self.epoch += 1
             self.cancel_event.set()
             self._failures.clear()
@@ -1116,6 +1118,12 @@ class SleepModeController:
         cnt, retry_at = rec
         return cnt >= self._max_failures or ts < retry_at
 
+    def holds_partial_final(self, item: dict) -> bool:
+        pool = item.get("poolFinal")
+        return (self.enabled and self.pause_on_partial_success
+                and str(item.get("requestId", "")).startswith("final-")
+                and isinstance(pool, dict) and pool.get("partialSuccess") is True)
+
     def filter_actionable(self, items: list[dict], *, now: float | None = None) -> list[dict]:
         if not self.enabled:
             return []
@@ -1130,6 +1138,8 @@ class SleepModeController:
             if tok is None:
                 continue
             live_tokens.add(tok)
+            if self.holds_partial_final(it):
+                continue
             rec = self._failures.get(tok)
             if rec is not None:
                 cnt, retry_at = rec
@@ -1317,6 +1327,8 @@ def _card_kind_and_copy(card: dict, policies: dict[str, str]) -> dict:
         ])
         if draft.get("projectWorkspace"):
             details.append(("目标仓库", str(draft["projectWorkspace"])))
+        for mount in draft.get("readonlyMounts", ()):
+            details.append(("只读挂载", f"{mount['target']} ← {mount['source']} · {mount['fingerprint']}"))
         if draft.get("goal"):
             details.append(("任务目标", str(draft["goal"])))
         if card.get("baseCommit"):
@@ -1556,7 +1568,18 @@ def run_window(
         font=font_small,
         anchor="w",
     )
-    sleep_banner_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    sleep_banner_lbl.pack(fill=tk.X, anchor="w")
+    sleep_partial_value = tk.BooleanVar(value=True)
+    sleep_partial = tk.Checkbutton(
+        sleep_banner,
+        variable=sleep_partial_value,
+        text="仅全绿自动终验（存在失败卡暂停待审）",
+        bg="#EEF2FF",
+        fg="#3730A3",
+        font=font_small,
+        takefocus=False,
+    )
+    sleep_partial.pack(anchor="w")
 
     feedback_var = tk.StringVar(value="")
     feedback_lbl = tk.Label(
@@ -1799,9 +1822,10 @@ def run_window(
         if sleep_ctrl.enabled:
             cnt = sleep_ctrl.auto_approved_count
             sleep_btn.configure(text="🌙 睡觉中", bg="#EEF2FF", fg="#3730A3")
-            sleep_banner_lbl.configure(
-                text=f"🌙 睡觉模式已开启 · 自动批复全部审核单 · 已批复 {cnt} 单"
-            )
+            held = any(sleep_ctrl.holds_partial_final(card) for card in cards)
+            status = " · 部分成功 · 等待人工审 Diff" if held else ""
+            sleep_partial_value.set(sleep_ctrl.pause_on_partial_success)
+            sleep_banner_lbl.configure(text=f"🌙 睡觉模式已开启 · 已批复 {cnt} 单{status}")
             if not sleep_banner.winfo_manager():
                 anchor = feedback_lbl if feedback_lbl.winfo_manager() else content_area
                 sleep_banner.pack(fill=tk.X, before=anchor)
@@ -1890,7 +1914,7 @@ def run_window(
             drawer_open=False,
             switch_request_id=switch_req_id,
         )
-        if sleep_ctrl.enabled:
+        if sleep_ctrl.enabled and not any(sleep_ctrl.holds_partial_final(card) for card in cards):
             # Silent unattended mode: never pop window to front, steal focus, or play chime.
             _cancel_hide_timer()
             return
@@ -2576,10 +2600,17 @@ def run_window(
                 _refresh_history()
         finally:
             _apply_presentation(delay_ms=hide_delay_ms)
-        if sleep_ctrl.enabled and not decision_in_flight:
-            _maybe_auto_approve_sleep()
+        if sleep_ctrl.enabled:
+            _sync_sleep_ui()
+            if not decision_in_flight:
+                _maybe_auto_approve_sleep()
 
     start_errors = {
+        "readonly_mount_sync_timeout": "依赖镜像同步超时，审批仍待处理",
+        "readonly_mount_source_changed": "依赖内容已变化，请重新生成审批蓝图",
+        "readonly_mount_source_unverified": "只读依赖来源未通过校验",
+        "readonly_mount_mirror_changed": "受保护依赖镜像身份已变化",
+        "readonly_mount_digest_mismatch": "受保护依赖内容与批准摘要不一致，请重新生成蓝图",
         "active_write_paths_conflict": "写域与另一单冲突，请调整分工",
         "max_active_tasks_reached": "活跃任务已达上限，请等当前任务收尾",
         "desktop_role_busy": "同一桌面端已有任务占用",
@@ -2619,6 +2650,21 @@ def run_window(
         else:
             _set_feedback("")
         refresh(hide_delay_ms=1800)
+
+    def _confirm_decision(binding, decision, cancel=None):
+        # Each poll releases the coordinator's single pipe listener between requests.
+        until = time.monotonic() + 90
+        while True:
+            result = call("approval_decide", **binding, decision=decision)
+            if not isinstance(result, dict) or result.get("state") != "readonly_mount_preparing":
+                return result
+            if time.monotonic() >= until:
+                return {"ok": False, "code": "readonly_mount_sync_timeout"}
+            if cancel is not None:
+                if cancel.wait(.4):
+                    return {"ok": False, "code": "approval_cancelled"}
+            else:
+                time.sleep(.4)
 
     def _decide_item(item: dict, decision: str) -> None:
         nonlocal active_policy_request, active_switch_request, decision_in_flight
@@ -2678,7 +2724,7 @@ def run_window(
             res = None
             comm_err = False
             try:
-                res = call("approval_decide", **binding, decision=decision)
+                res = _confirm_decision(binding, decision)
             except (OSError, ValueError):
                 try:
                     res = call("approval_decide", **binding, decision="status")
@@ -2855,7 +2901,7 @@ def run_window(
                     binding = {"request_id": req_id, "displayed_digest": disp_dig}
                     res = None
                     try:
-                        res = call("approval_decide", **binding, decision=decision)
+                        res = _confirm_decision(binding, decision, sleep_cancel if auto_sleep else None)
                     except (OSError, ValueError):
                         try:
                             res = call("approval_decide", **binding, decision="status")
@@ -2938,7 +2984,7 @@ def run_window(
             sleep_ctrl.set_enabled(target)
         _sync_sleep_ui()
         if sleep_ctrl.enabled:
-            _set_feedback("🌙 已开启睡觉模式：自动批复全部审核单（手动关闭或重启审批台退出）", fg="#3730A3")
+            _set_feedback("🌙 已开启睡觉模式：部分成功的终验等待人工审阅", fg="#3730A3")
             _maybe_auto_approve_sleep()
         else:
             if decision_in_flight:
@@ -3034,6 +3080,25 @@ def run_window(
     reject_btn.bind("<ButtonRelease-1>", _on_release_reject)
     reject_btn.bind("<Leave>", lambda _e: reject_mouse.cancel())
     reject_btn.bind("<KeyPress>", lambda _e: "break")
+
+    def _on_press_sleep_partial(_event):
+        if sleep_ctrl.enabled and not decision_in_flight:
+            sleep_mouse.press(("sleep_mode", "partial", sleep_ctrl.pause_on_partial_success))
+        return "break"
+
+    def _on_release_sleep_partial(event):
+        inside = 0 <= event.x < sleep_partial.winfo_width() and 0 <= event.y < sleep_partial.winfo_height()
+        token = ("sleep_mode", "partial", sleep_ctrl.pause_on_partial_success)
+        if sleep_mouse.release(token if inside and not decision_in_flight else None) and sleep_ctrl.enabled:
+            sleep_ctrl.pause_on_partial_success = not sleep_ctrl.pause_on_partial_success
+            _sync_sleep_ui()
+            _maybe_auto_approve_sleep()
+        return "break"
+
+    sleep_partial.bind("<ButtonPress-1>", _on_press_sleep_partial)
+    sleep_partial.bind("<ButtonRelease-1>", _on_release_sleep_partial)
+    sleep_partial.bind("<Leave>", lambda _e: sleep_mouse.cancel())
+    sleep_partial.bind("<KeyPress>", lambda _e: "break")
 
     def _on_press_sleep(_event):
         sleep_mouse.press(("sleep_mode", "toggle", sleep_ctrl.enabled))

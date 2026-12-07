@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 from threading import Timer
 from time import monotonic
 import unicodedata
@@ -46,7 +47,8 @@ def _git_binary() -> str:
 
 def _git(repo: Path, *args: str, worktree: Path | None = None, metadata: Path | None = None,
          data: bytes | None = None, output_limit: int | None = None,
-         deadline: float | None = None) -> bytes:
+         deadline: float | None = None, index: Path | None = None,
+         allow_prefix: bool = False) -> bytes:
     env = {key: val for key, val in os.environ.items()
            if not key.upper().startswith(("GIT_", "XDG_CONFIG_HOME"))}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
@@ -54,6 +56,10 @@ def _git(repo: Path, *args: str, worktree: Path | None = None, metadata: Path | 
                GIT_AUTHOR_NAME="Team up", GIT_AUTHOR_EMAIL="worktree@localhost",
                GIT_COMMITTER_NAME="Team up", GIT_COMMITTER_EMAIL="worktree@localhost",
                GIT_AUTHOR_DATE="2000-01-01T00:00:00Z", GIT_COMMITTER_DATE="2000-01-01T00:00:00Z")
+    if index is not None:
+        if worktree is None or metadata is None or index.parent.parent != metadata:
+            raise ValueError("unverified alternate Git index")
+        env["GIT_INDEX_FILE"] = str(index)
     cmd = [
         _git_binary(), "--no-replace-objects",
         "-c", f"core.hooksPath={repo / 'teamup-no-hooks'}",
@@ -86,6 +92,8 @@ def _git(repo: Path, *args: str, worktree: Path | None = None, metadata: Path | 
                 output = process.stdout.read(output_limit + 1)
                 if len(output) > output_limit:
                     process.kill()
+                    if allow_prefix:
+                        return output[:output_limit]
                     raise GitOutputLimitError("Git read exceeded output budget")
                 if process.wait():
                     raise ValueError(f"Git worktree operation {args[0]} failed")
@@ -127,10 +135,15 @@ def _repo(repo: Path) -> Path:
     _plain(repo / "config", directory=False)
     config = _git(repo, "config", "--file", str(repo / "config"), "--no-includes",
                   "--name-only", "--null", "--list").lower().split(b"\0")
-    if any(name in (b"core.worktree", b"extensions.worktreeconfig")
+    if any(name == b"core.worktree"
            or name.startswith((b"filter.", b"include.", b"includeif.", b"remote."))
            for name in config):
         raise ValueError("staging Git repository has external configuration")
+    if b"extensions.worktreeconfig" in config:
+        enabled = _git(repo, "config", "--file", str(repo / "config"), "--no-includes",
+                       "--bool", "--get-all", "extensions.worktreeConfig")
+        if enabled != b"true\n" or os.path.lexists(repo / "config.worktree"):
+            raise ValueError("staging Git repository has external configuration")
     for path in (repo / "objects" / "info" / "alternates",
                  repo / "objects" / "info" / "http-alternates", repo / "teamup-no-hooks"):
         if os.path.lexists(path):
@@ -220,6 +233,15 @@ def _worktree_metadata(repo: Path, root: Path, branch: str, base: str,
         raise ValueError("worktree metadata registered a different working directory")
     if (metadata / "commondir").read_text(encoding="utf-8").strip() != "../..":
         raise ValueError("invalid common Git directory")
+    config = metadata / "config.worktree"
+    if os.path.lexists(config):
+        exclude = metadata / "teamup-mount-excludes"
+        _plain(config, directory=False)
+        _plain(exclude, directory=False)
+        declared = _git(repo, "config", "--file", str(config), "--no-includes", "--null", "--list")
+        expected = b"core.excludesfile\n" + str(exclude).encode("utf-8") + b"\0"
+        if declared != expected:
+            raise ValueError("worktree Git configuration has unexpected settings")
     if _git(repo, "symbolic-ref", "HEAD", worktree=root, metadata=metadata).decode("ascii").strip() != ref:
         raise ValueError("worktree is no longer on its registered branch")
     current = _git(repo, "rev-parse", "--verify", ref).decode("ascii").strip()
@@ -228,6 +250,19 @@ def _worktree_metadata(repo: Path, root: Path, branch: str, base: str,
     if commit is not None and current != commit:
         raise ValueError("worktree branch no longer matches the pinned object")
     return metadata
+
+
+def install_mount_excludes(repo: Path, root: Path, branch: str, base: str, targets: list[str]) -> None:
+    metadata = _worktree_metadata(repo, root, branch, base, base)
+    for target in targets:
+        if os.path.lexists(root / target):
+            raise ValueError("readonly_mount_target_in_base")
+    _git(repo, "config", "extensions.worktreeConfig", "true")
+    exclude = metadata / "teamup-mount-excludes"
+    if os.path.lexists(exclude):
+        _plain(exclude, directory=False)
+    exclude.write_text("".join(f"/{target}/\n" for target in targets), encoding="utf-8", newline="\n")
+    _git(repo, "config", "--worktree", "core.excludesFile", str(exclude), worktree=root, metadata=metadata)
 
 
 def _verify_tree_paths(root: Path) -> None:
@@ -261,6 +296,75 @@ def _headless_untracked_files(repo: Path, root: Path, metadata: Path) -> list[by
     under_caches = _git(repo, "ls-files", "--others", "-z", "--", *cache_paths, **options)
     paths = ordinary.split(b"\0") + under_caches.split(b"\0")
     return sorted({path for path in paths if path and not _headless_cache_file(path)})
+
+
+def _warm_paths(repo: Path, base: str, commit: str, paths: list[str]) -> bytes:
+    from .dispatch_spec import normalize_exclusive_path
+    from .readable_diff import safe_path
+
+    parents = _git(repo, "rev-list", "--parents", "--max-count=1", commit)
+    if parents.split() != [commit.encode("ascii"), base.encode("ascii")]:
+        raise ValueError("warm handoff ancestry changed")
+    _safe_tree(repo, commit)
+    names = _git(repo, "diff-tree", "--no-renames", "--no-commit-id", "-r", "--name-only", "-z", base, commit)
+    if not names:
+        raise ValueError("warm handoff contains no changes")
+    scopes = [normalize_exclusive_path(path).casefold() for path in paths]
+    for name in names.split(b"\0")[:-1]:
+        path = safe_path(name.decode("utf-8")).casefold()
+        if not any(path == scope or path.startswith(scope + "/") for scope in scopes):
+            raise ValueError("warm handoff exceeds the approved write scope")
+    return names
+
+
+def snapshot_warm_worktree(repo: Path, root: Path, branch: str, base: str, paths: list[str], run: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{64}", run):
+        raise ValueError("invalid warm handoff run")
+    metadata = _worktree_metadata(repo, root, branch, base, base)
+    _verify_tree_paths(root)
+    new_files = _headless_untracked_files(repo, root, metadata)
+    with tempfile.TemporaryDirectory(prefix="warm-", dir=metadata) as directory:
+        options = {"worktree": root, "metadata": metadata, "index": Path(directory) / "index"}
+        _git(repo, "read-tree", base, **options)
+        _git(repo, "add", "-u", "--", ".", **options)
+        if new_files:
+            _git(repo, "--literal-pathspecs", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul",
+                 data=b"\0".join(new_files) + b"\0", **options)
+        tree = _git(repo, "write-tree", **options).decode("ascii").strip()
+    commit = _git(repo, "commit-tree", tree, "-p", base,
+                  data=b"Team up sealed rework input\n").decode("ascii").strip()
+    _warm_paths(repo, base, commit, paths)
+    _git(repo, "update-ref", f"refs/teamup/warm/{run}", commit)
+    return commit
+
+
+def apply_warm_worktree(repo: Path, root: Path, branch: str, base: str, paths: list[str], commit: str) -> bool:
+    metadata = _worktree_metadata(repo, root, branch, base, base)
+    _verify_tree_paths(root)
+    options = {"worktree": root, "metadata": metadata}
+    if _git(repo, "diff-index", "--cached", "--name-only", "-z", base, "--", **options):
+        raise ValueError("unexpected staged changes in warm handoff destination")
+    def clear_overlay():
+        _git(repo, "restore", "--worktree", f"--source={base}", "--", ".", **options)
+        _git(repo, "clean", "-fdx", "--", ".", **options)
+        if (_git(repo, "diff-files", "--name-only", "-z", "--", **options)
+                or _git(repo, "ls-files", "--others", "-z", "--", ".", **options)):
+            raise ValueError("warm handoff rollback is not clean")
+
+    try:
+        names = _warm_paths(repo, base, commit, paths)
+    except (OSError, ValueError):
+        clear_overlay()
+        return False
+    try:
+        _git(repo, "--literal-pathspecs", "restore", "--worktree", f"--source={commit}",
+             "--pathspec-from-file=-", "--pathspec-file-nul", data=names, **options)
+        _verify_tree_paths(root)
+    except (OSError, ValueError):
+        # The caller holds this newly allocated worktree with no worker write access.
+        clear_overlay()
+        return False
+    return True
 
 
 def pin_worktree(

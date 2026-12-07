@@ -203,11 +203,12 @@ _STALE_SESSION_STDERR_RE = re.compile(
 )
 
 
-def _snapshot_worktree_state(workspace, deadline, cancelled):
+def _snapshot_worktree_state(workspace, deadline, cancelled, readonly_mounts=None):
     """An unobservable tree cannot authorize a second process."""
     try:
         return verify_hooks.compute_worktree_content_sha256(
             workspace, deadline_mono=deadline, cancelled=cancelled, include_layout=True,
+            **({"readonly_mounts": readonly_mounts} if readonly_mounts else {}),
         )
     except (verify_hooks.VerifyHookError, OSError):
         return None
@@ -719,7 +720,8 @@ _WAITING_BG_RE = re.compile(
 )
 _DLL_INIT_FAILED_CODES = frozenset((0xC0000142, -1073741502))
 _CODEX_LIVE_SANDBOX_ABORT_HITS = 2
-STALL_TIMEOUT_SECONDS = 480
+STALL_TIMEOUT_SECONDS = 300
+NO_FS_CHANGE_TIMEOUT_SECONDS = 360
 
 
 def _is_dll_init_exit(code):
@@ -918,7 +920,7 @@ def _worker_diagnostic(result):
 def _worker_outcome(role, result):
     if result.status != "exited":
         reason = {"timeout": "timed_out", "stalled": "stalled", "cancelled": "cancelled",
-                  "output_limit": "output_limit"}[result.status]
+                  "zero_progress_stalled": "zero_progress_stalled", "output_limit": "output_limit"}[result.status]
         return reason, reason, None
     if result.exit_code:
         return "cli_failed", _worker_diagnostic(result) or "cli_exit", None
@@ -1703,7 +1705,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             nonlocal cli_elapsed
             launched_at = time.monotonic()
             sandbox_abort = threading.Event() if role in ("codex", "dsh") else None
-            kwargs = {"env": env, "stall_timeout": STALL_TIMEOUT_SECONDS}
+            kwargs = {"env": env, "stall_timeout": STALL_TIMEOUT_SECONDS,
+                      "no_fs_change_timeout": NO_FS_CHANGE_TIMEOUT_SECONDS}
             if role in ("zcode", "kimicode", "antigravity"):
                 kwargs["output_limit"] = 64 * 1024 * 1024
             codex_obs = _live_sandbox_watcher(role, sandbox_abort) if sandbox_abort is not None else None
@@ -1770,7 +1773,9 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
             session_turns = session_turns + 1 if reused else 1
             rework_turns = turn_idx
             verify_failure = None
-            pre_turn_tree_sig = (_snapshot_worktree_state(workspace, job_deadline, stop.is_set)
+            pre_turn_tree_sig = (_snapshot_worktree_state(workspace, job_deadline, stop.is_set,
+                                                                    **({"readonly_mounts": effective_run["readonlyMounts"]}
+                                                                       if effective_run.get("readonlyMounts") else {}))
                                  if can_salvage or (turn_idx == 1 and used_cached_session and reused) else None)
             _emit_desktop_event(on_event, task_id=task_id, role=role, kind="worker_progress",
                                 text=f"{role} headless CLI job started (turn {turn_idx})",
@@ -1796,7 +1801,9 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     and not stdout.strip()
                     and _STALE_SESSION_STDERR_RE.fullmatch(stderr_text.strip())
                     and pre_turn_tree_sig is not None and not stop.is_set()
-                    and _snapshot_worktree_state(workspace, job_deadline, stop.is_set) == pre_turn_tree_sig
+                    and _snapshot_worktree_state(workspace, job_deadline, stop.is_set,
+                                                                    **({"readonly_mounts": effective_run["readonlyMounts"]}
+                                                                       if effective_run.get("readonlyMounts") else {})) == pre_turn_tree_sig
                     and (job_deadline - time.monotonic()) > 10.0
                 ):
                     used_cached_session = False
@@ -1817,12 +1824,15 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     outcome, reason, native_id = _worker_outcome(role, result)
                 if outcome == "timed_out" and can_salvage and not stop.is_set() and pre_turn_tree_sig is not None:
                     salvage_deadline = time.monotonic() + min(120.0, raw_deadline - time.time() - 60.0)
-                    post_turn_tree_sig = _snapshot_worktree_state(workspace, salvage_deadline, stop.is_set)
+                    post_turn_tree_sig = _snapshot_worktree_state(workspace, salvage_deadline, stop.is_set,
+                                                                      effective_run.get("readonlyMounts"))
                     if (post_turn_tree_sig is not None and post_turn_tree_sig != pre_turn_tree_sig
                             and not stop.is_set() and _worker_diagnostic(result) is None):
                         try:
                             salvage = verify_hooks.run_lease_verify_hooks(
                                 workspace, verify_material, deadline_mono=salvage_deadline, cancelled=stop.is_set,
+                                **({"readonly_mounts": effective_run["readonlyMounts"]}
+                                   if effective_run.get("readonlyMounts") else {}),
                             )
                         except verify_hooks.VerifyHookError:
                             salvage = {}
@@ -1848,7 +1858,7 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                                 "salvagedAfterTimeout": True,
                             }
                         else:
-                            verify_failure = verify_hooks.verify_failure_from_checks(salvage, require_all=True)
+                            verify_failure = verify_hooks.verify_failure_from_checks(salvage, require_all=True, worktree_root=workspace)
                 if stop.is_set():
                     outcome, reason, native_id = "cancelled", "cancelled", None
                     verify_failure = None
@@ -1864,6 +1874,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                         verify_material,
                         deadline_mono=job_deadline,
                         cancelled=stop.is_set,
+                        **({"readonly_mounts": effective_run["readonlyMounts"]}
+                           if effective_run.get("readonlyMounts") else {}),
                     )
                 except verify_hooks.VerifyHookError as exc:
                     outcome, reason, native_id = "cli_failed", exc.code, None
@@ -1871,10 +1883,10 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 if v_res.get("configured"):
                     if v_res.get("blockedHandback"):
                         r_code = str(v_res.get("reasonCode") or "verify_hook_failed")
-                        verify_failure = verify_hooks.verify_failure_from_checks(v_res)
+                        verify_failure = verify_hooks.verify_failure_from_checks(v_res, worktree_root=workspace)
                         if verify_failure:
                             name, check_exit = verify_failure["checkName"], verify_failure["exitCode"]
-                            rework_feedback = f"{name}(exit={check_exit}): {verify_failure['outputPreview'][:400]}"
+                            rework_feedback = f"{name}(exit={check_exit}): {verify_failure['outputPreview']}"
                         else:
                             rework_feedback = r_code
                         if r_code == "cancelled" or stop.is_set():

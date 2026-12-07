@@ -10,10 +10,12 @@ from time import monotonic
 from .attempt_worktree import GitOutputLimitError, _git
 
 MAX_FILES = 16
-MAX_BLOB_BYTES = 16 * 1024
-MAX_BLOB_LINES = 400
-MAX_DIFF_BYTES = 96 * 1024
-MAX_ROWS = 1600
+MAX_BLOB_BYTES = 128 * 1024
+MAX_BLOB_LINES = 2500
+MAX_DIFF_BYTES = 256 * 1024
+MAX_ROWS = 4000
+TRUNCATED_LINE = "... [truncated: use --file <path> for full file diff]"
+OMISSION_REASONS = frozenset(("non_text", "ambiguous_redaction", "blob_limit", "diff_budget"))
 _GIT_SECONDS = 8.0
 
 _RAW_ENTRY = re.compile(
@@ -623,9 +625,10 @@ def _git_dir(repo: Path) -> Path:
     return dot_git if dot_git.is_dir() else repo
 
 
-def _changes(git_repo: Path, base: str, commit: str, deadline: float):
+def _changes(git_repo: Path, base: str, commit: str, deadline: float, *, file=None):
     stream = _git(
         git_repo,
+        "--literal-pathspecs",
         "diff-tree",
         "--raw",
         "--no-abbrev",
@@ -638,6 +641,7 @@ def _changes(git_repo: Path, base: str, commit: str, deadline: float):
         base,
         commit,
         "--",
+        *([file] if file is not None else ()),
         output_limit=64 * 1024,
         deadline=deadline,
     )
@@ -670,16 +674,17 @@ def _changes(git_repo: Path, base: str, commit: str, deadline: float):
         yield path, old_id, new_id, _STATUS[status], is_symlink
 
 
-def _batch_blobs(git_repo: Path, changes, deadline: float) -> dict[bytes, bytes]:
+def _batch_blobs(git_repo: Path, changes, deadline: float, max_bytes: int):
+    prefixes: dict[bytes, bytes] = {}
     ids: dict[bytes, int] = {}
     for path, old_oid, new_oid, _, is_symlink in changes:
         if is_symlink or Path(path).suffix.casefold() not in _TYPES:
             continue
         for oid in (old_oid, new_oid):
             if oid.strip(b"0"):
-                ids[oid] = MAX_BLOB_BYTES
+                ids[oid] = max_bytes
     if not ids:
-        return {}
+        return {}, prefixes
     headers = _git(
         git_repo,
         "cat-file",
@@ -696,10 +701,16 @@ def _batch_blobs(git_repo: Path, changes, deadline: float) -> dict[bytes, bytes]
         if len(fields) != 3 or fields[:2] != [oid, b"blob"] or not fields[2].isdigit():
             raise ValueError("invalid Git blob header")
         size = int(fields[2])
-        if size <= MAX_BLOB_BYTES:
+        if size <= ids[oid]:
             candidates[oid] = size
+        else:
+            prefix = _git(git_repo, "cat-file", "blob", oid.decode("ascii"), deadline=deadline,
+                          output_limit=ids[oid], allow_prefix=True)
+            # Redact only complete lines. An open secret structure still fails closed.
+            end = prefix.rfind(b"\n")
+            prefixes[oid] = prefix[:end + 1] if end >= 0 else b""
     if not candidates:
-        return {}
+        return {}, prefixes
     data = _git(
         git_repo,
         "cat-file",
@@ -722,20 +733,23 @@ def _batch_blobs(git_repo: Path, changes, deadline: float) -> dict[bytes, bytes]
         start = end + 1
     if start != len(data):
         raise ValueError("unexpected Git blob data")
-    return blobs
+    return blobs, prefixes
 
 
-def _read_redacted_lines(blobs: dict[bytes, bytes], oid: bytes, suffix: str = "") -> tuple[list[str], bool]:
+def _read_redacted_lines(blobs, prefixes, oid: bytes, suffix: str, max_lines: int):
     if not oid.strip(b"0"):
-        return [], False
-    data = blobs.get(oid)
-    if data is None or len(data) > MAX_BLOB_BYTES or b"\0" in data or data.count(b"\n") >= MAX_BLOB_LINES:
+        return [], False, False
+    data = blobs.get(oid, prefixes.get(oid))
+    if data is None:
         raise GitOutputLimitError("Git blob exceeds bounded readable diff limit")
+    if b"\0" in data:
+        raise UnicodeError("binary blob")
     text, ambiguous = _redact_document_checked(data.decode("utf-8"), suffix=suffix)
     if ambiguous:
-        return [], True
+        return [], True, oid in prefixes
     split = text.split("\n")
-    return ([line + "\n" for line in split[:-1]] + ([split[-1]] if split[-1] else [])), False
+    lines = [line + "\n" for line in split[:-1]] + ([split[-1]] if split[-1] else [])
+    return lines[:max_lines], False, oid in prefixes or len(lines) > max_lines
 
 
 def _build_unified_and_rows(
@@ -811,13 +825,69 @@ def _payload_bytes(files: list[dict], truncated: bool) -> int:
     )
 
 
+def _numstat(git_repo, base, commit, deadline, *, file=None):
+    raw = _git(git_repo, "--literal-pathspecs", "diff", "--numstat", "-z",
+               "--no-renames", "--no-ext-diff", "--no-textconv",
+               base, commit, "--", *([file] if file is not None else ()),
+               deadline=deadline, output_limit=256 * 1024)
+    stats = {}
+    for row in raw.split(b"\0")[:-1]:
+        additions, deletions, path = row.split(b"\t", 2)
+        stats[path.decode("utf-8")] = tuple(int(count) if count.isdigit() else 0
+                                           for count in (additions, deletions))
+    return stats
+
+
+def fit_readable_file(item, fits):
+    """Preserve complete redacted lines before spending the remaining budget on rows."""
+    if fits(item):
+        return item
+    item = {**item, "truncated": True}
+    rows = item["rows"]
+    item["rows"] = []
+    if item["unified"] and not fits(item):
+        lines = item["unified"].removesuffix("\n" + TRUNCATED_LINE).splitlines()
+        left, right = 0, len(lines)
+        while left < right:
+            middle = (left + right + 1) // 2
+            item["unified"] = "\n".join([*lines[:middle], TRUNCATED_LINE])
+            if fits(item):
+                left = middle
+            else:
+                right = middle - 1
+        item["unified"] = "\n".join([*lines[:left], TRUNCATED_LINE])
+    if not fits(item):
+        item.update(unified="", omittedReason="diff_budget")
+        if not fits(item):
+            return None
+    left, right = 0, len(rows)
+    while left < right:
+        middle = (left + right + 1) // 2
+        item["rows"] = rows[:middle]
+        if fits(item):
+            left = middle
+        else:
+            right = middle - 1
+    item["rows"] = rows[:left]
+    return item
+
+
+def validate_file_selector(value: object) -> str:
+    if not isinstance(value, str) or len(value) > 260:
+        raise ValueError("bad_diff_query")
+    return safe_path(value)
+
+
 def project_readable_diff(
     repo: Path,
     base: str,
     commit: str,
     *,
     deadline: float | None = None,
+    file: str | None = None,
 ) -> tuple[list[dict], bool]:
+    if file is not None:
+        validate_file_selector(file)
     if len(base) != len(commit) or not _OID_RE.fullmatch(base) or not _OID_RE.fullmatch(commit):
         raise ValueError("unverified Git range")
     if deadline is None:
@@ -837,73 +907,66 @@ def project_readable_diff(
         raise ValueError("handback commit does not descend directly from its frozen base")
 
     try:
-        changes = list(islice(_changes(git_repo, base, commit, deadline), MAX_FILES + 1))
+        changed = _changes(git_repo, base, commit, deadline, file=file)
+        changes = ([entry for entry in changed if entry[0] == file] if file is not None
+                   else list(islice(changed, MAX_FILES + 1)))
+        stats = _numstat(git_repo, base, commit, deadline, file=file)
     except GitOutputLimitError:
+        if file is not None:
+            raise FileNotFoundError("diff_file_not_found") from None
         return [], True
-
+    if file is not None and not changes:
+        raise FileNotFoundError("diff_file_not_found")
     truncated = len(changes) > MAX_FILES
     changes = changes[:MAX_FILES]
-    blobs = _batch_blobs(git_repo, changes, deadline)
+    max_bytes = MAX_BLOB_BYTES if file is None else 512 * 1024
+    max_lines = MAX_BLOB_LINES if file is None else 8000
+    blobs, prefixes = _batch_blobs(git_repo, changes, deadline, max_bytes)
 
     files: list[dict] = []
     total_rows = 0
-
     for path, old_id, new_id, status, is_symlink in changes:
         if monotonic() >= deadline:
             raise OSError("Git diff deadline expired")
         display_path = redact(path)
-        item_truncated = False
         suffix = Path(path).suffix.casefold()
-
+        unified_text, rows, omitted = "", [], None
         if is_symlink or suffix not in _TYPES:
-            unified_text, rows, item_truncated = "", [], True
+            omitted = "non_text"
         else:
             try:
-                before, ambig_before = _read_redacted_lines(blobs, old_id, suffix=suffix)
-                after, ambig_after = _read_redacted_lines(blobs, new_id, suffix=suffix)
-            except (GitOutputLimitError, UnicodeError):
-                unified_text, rows, item_truncated = "", [], True
+                before, ambig_before, old_prefix = _read_redacted_lines(blobs, prefixes, old_id, suffix, max_lines)
+                after, ambig_after, new_prefix = _read_redacted_lines(blobs, prefixes, new_id, suffix, max_lines)
+            except GitOutputLimitError:
+                unified_text = TRUNCATED_LINE
+                omitted = "blob_limit"
+            except UnicodeError:
+                omitted = "non_text"
             else:
                 if ambig_before or ambig_after:
-                    unified_text, rows, item_truncated = "", [], True
+                    omitted = "ambiguous_redaction"
                 else:
                     unified_text, rows = _build_unified_and_rows(before, after, display_path, status)
-
-        remaining_rows = max(0, MAX_ROWS - total_rows)
-        if len(rows) > remaining_rows:
-            rows = rows[:remaining_rows]
-            item_truncated = True
-
+                    if old_prefix or new_prefix:
+                        unified_text = "\n".join(filter(None, (unified_text, TRUNCATED_LINE)))
+                        omitted = "blob_limit"
+        remaining = max(0, MAX_ROWS - total_rows)
+        additions, deletions = stats[path]
         candidate = {
-            "path": display_path,
-            "status": status,
-            "unified": unified_text,
-            "rows": rows,
-            "truncated": item_truncated,
+            "path": display_path, "status": status,
+            "additions": additions, "deletions": deletions,
+            "unified": unified_text, "rows": rows[:remaining],
+            "truncated": omitted is not None or len(rows) > remaining,
+            **({"omittedReason": omitted} if omitted else {}),
         }
-        candidate_truncated = truncated or item_truncated
-
-        if _payload_bytes([*files, candidate], candidate_truncated) <= MAX_DIFF_BYTES:
-            files.append(candidate)
-            total_rows += len(rows)
-            truncated = candidate_truncated
-            continue
-
-        meta_only = {
-            "path": display_path,
-            "status": status,
-            "unified": "",
-            "rows": [],
-            "truncated": True,
-        }
-        truncated = True
-        if _payload_bytes([*files, meta_only], True) <= MAX_DIFF_BYTES:
-            files.append(meta_only)
-        else:
+        fitted = fit_readable_file(
+            candidate, lambda item: _payload_bytes([*files, item], truncated or item["truncated"])
+            <= MAX_DIFF_BYTES - 512,
+        )
+        if fitted is None:
+            truncated = True
             break
-
-    while files and _payload_bytes(files, truncated) > MAX_DIFF_BYTES:
-        files.pop()
-        truncated = True
-
+        files.append(fitted)
+        total_rows += len(fitted["rows"])
+        truncated |= fitted["truncated"]
     return files, truncated

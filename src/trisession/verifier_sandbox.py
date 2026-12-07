@@ -137,7 +137,64 @@ def verification_environment(box: AppContainer, system_root: Path) -> dict[str, 
         "PATH": str(system_root / "System32"),
         "LOCALAPPDATA": str(local), "TEMP": str(local / "Temp"), "TMP": str(local / "Temp"),
         "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1",
+        "NPM_CONFIG_CACHE": str(local / "Temp" / "npm-cache"),
     }
+
+
+_VERIFY_PYTHON_BOOTSTRAP = """
+import json
+import os
+import runpy
+import stat
+import sys
+from pathlib import Path
+raw_root, paths, operation, target, *args = sys.argv[1:]
+root = Path(raw_root)
+def checked(raw, directory):
+    path = Path(raw)
+    cursor = root
+    for part in path.relative_to(root).parts:
+        cursor /= part
+        info = cursor.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise PermissionError("verify_python_path_changed")
+    if not path.resolve(strict=True).is_relative_to(root) or path.is_dir() != directory:
+        raise PermissionError("verify_python_path_changed")
+    return raw
+sys.path[:0] = [checked(path, True) for path in json.loads(paths)]
+if operation != "-m":
+    checked(target, False)
+sys.argv = [target, *args]
+if operation == "-m":
+    runpy.run_module(target, run_name="__main__", alter_sys=True)
+else:
+    runpy.run_path(target, run_name="__main__")
+"""
+
+
+def isolated_python_argv(python: Path, args, python_paths=(), *, root=None, cwd=None):
+    if not python_paths:
+        return [str(python), "-I", "-B", *args]
+    import json
+    import re
+
+    from .verify_hooks import VerifyHookError, _validate_contained_path
+
+    if root is None or cwd is None:
+        raise VerifyHookError("verify_hook_config_invalid")
+    args = list(args)
+    while args and args[0] in ("-B", "-I", "-s", "-E"):
+        args.pop(0)
+    if len(args) >= 2 and args[0] == "-m" and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.]*", args[1]):
+        operation, target, *tail = args
+    elif args and args[0] and not args[0].startswith("-"):
+        target, *tail = args
+        target = str(_validate_contained_path(root, cwd / target, expect_dir=False))
+        operation = "script"
+    else:
+        raise VerifyHookError("verify_hook_config_invalid")
+    return [str(python), "-I", "-B", "-c", _VERIFY_PYTHON_BOOTSTRAP, str(root),
+            json.dumps([str(path) for path in python_paths]), operation, target, *tail]
 
 
 def probe_runtime(python: Path, system_root: Path):

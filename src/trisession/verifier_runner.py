@@ -227,6 +227,7 @@ def enqueue_pending_lease(
     material: Mapping[str, Any],
     expected_root: tuple[int, int],
     prepare_acl: Callable[[str], None],
+    bind_intent: Callable[[sqlite3.Connection, str], None] | None = None,
 ) -> dict[str, Any]:
     from .core import canonical, utcnow
 
@@ -246,6 +247,8 @@ def enqueue_pending_lease(
                 (str(task_id), str(role), str(attempt_no), str(worktree_sha256), config_sha),
             ).fetchone()
             if existing is not None:
+                if bind_intent is not None:
+                    bind_intent(conn, existing[0])
                 conn.execute("COMMIT")
                 return _row_to_dict(existing)
             lease_id = "nv-" + secrets.token_hex(16)
@@ -261,6 +264,8 @@ def enqueue_pending_lease(
                     str(expected_root[0]), str(expected_root[1]), run_id, now, now,
                 ),
             )
+            if bind_intent is not None:
+                bind_intent(conn, lease_id)
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -315,7 +320,11 @@ def recover_expired_leases(service, verifier_sid, *, stopped_lease=None):
             root, acl, frozen = service._manual_worktree_acl(attempt)
             if str(root) != worktree or frozen != (int(dev), int(ino)):
                 continue
-            acl.revoke_sid(root, verifier_sid, expected_root=frozen)
+            from .verifier_sandbox import lease_package_sid
+
+            acl.revoke_sid(root, verifier_sid, expected_root=frozen,
+                           **({"package_sid": lease_package_sid(run_id)} if isinstance(getattr(acl, "readonly_mounts", None), dict)
+                               and acl.readonly_mounts else {}))
             acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
         except (DomainError, ValueError, OSError, TypeError):
             continue
@@ -487,7 +496,11 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
             pinned_root, acl, pinned_identity = service._manual_worktree_acl(attempt)
             if pinned_root != wt_root or pinned_identity != expected_root:
                 return {"ok": False, "code": "verify_worktree_identity_mismatch"}
-            acl.revoke_sid(wt_root, verifier_sid, expected_root=expected_root)
+            from .verifier_sandbox import lease_package_sid
+
+            acl.revoke_sid(wt_root, verifier_sid, expected_root=expected_root,
+                           **({"package_sid": lease_package_sid(run_id)} if isinstance(getattr(acl, "readonly_mounts", None), dict)
+                               and acl.readonly_mounts else {}))
             acl.verify(wt_root, writable=False, expected_root=expected_root, require_no_write_handles=True)
         except Exception:
             from .headless_coordinator import _lease
@@ -592,12 +605,19 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
 
 
 def validate_native_verify_material(material):
-    from .verify_hooks import VerifyHookError
+    from .verify_hooks import VerifyHookError, _validate_card_argv_safety, trusted_node_executable
 
-    if not material["checks"]:
+    if not isinstance(material, Mapping) or not material.get("checks"):
         raise VerifyHookError("verify_hook_config_invalid")
     for check in material["checks"]:
-        if check["command"][0].casefold() not in {"python", "python.exe", "python3", "python3.exe"}:
+        tool = check["command"][0].casefold()
+        if tool in ("node", "node.exe"):
+            trusted_node_executable()
+            try:
+                _validate_card_argv_safety(check["command"])
+            except ValueError:
+                raise VerifyHookError("verify_hook_config_invalid") from None
+        elif tool not in {"python", "python.exe", "python3", "python3.exe"}:
             raise VerifyHookError("native_verifier_tool_unavailable")
 
 
@@ -610,7 +630,9 @@ def execute_lease(
     """Execute declarative verifyMaterial inside sealed worktree under isolated temp/PYTHONDONTWRITEBYTECODE=1."""
     from .admin_auth import directory_physical_identity
     from .readable_diff import redact_secrets_only
-    from .verify_hooks import VerifyHookError, _is_reparse_or_symlink, run_lease_verify_hooks, verify_failure_from_checks
+    from .verify_hooks import (
+        VerifyHookError, _is_reparse_or_symlink, run_lease_verify_hooks, trusted_node_executable, verify_failure_from_checks,
+    )
 
     wt_root = Path(str(lease.get("worktreeRoot") or ""))
     run_id = str(lease.get("runId") or "")
@@ -635,7 +657,7 @@ def execute_lease(
         return {**fail_base, "reasonCode": "verify_hook_config_invalid", "failedSummary": "worktree_identity_unavailable"}
 
     from .headless_job import run_headless_process
-    from .verifier_sandbox import appcontainer_profile, lease_job_name, lease_profile_name, verification_environment
+    from .verifier_sandbox import appcontainer_profile, isolated_python_argv, lease_job_name, lease_profile_name, verification_environment
 
     try:
         validate_native_verify_material(lease["verifyMaterial"])
@@ -647,17 +669,24 @@ def execute_lease(
         python = Path(sys.executable).resolve(strict=True)
         with appcontainer_profile(lease_profile_name(run_id), provision=True, disposable=True) as sandbox:
             env = verification_environment(sandbox, system_root)
-            def run(argv, cwd, **kwargs):
-                if Path(argv[0]).resolve(strict=True) != python:
+            def run(argv, cwd, *, python_paths=(), **kwargs):
+                executable = Path(argv[0]).resolve(strict=True)
+                if executable == python:
+                    isolated_argv = isolated_python_argv(python, argv[1:], python_paths, root=wt_root, cwd=Path(cwd))
+                elif executable == trusted_node_executable():
+                    isolated_argv = [str(executable), "--preserve-symlinks", "--preserve-symlinks-main",
+                                     *(env["TEMP"] if arg == "<temp>" else arg for arg in argv[1:])]
+                else:
                     raise PermissionError("native_verifier_tool_unavailable")
-                # This process has the lease's AppContainer SID and zero capabilities.
+                # Both tools run in the same zero-capability lease AppContainer and named Job.
                 return run_headless_process(
-                    [str(python), "-I", "-B", *argv[1:]], cwd,
-                    **kwargs, env=env, appcontainer=sandbox, job_name=lease_job_name(run_id),
+                    isolated_argv, cwd, **kwargs, env=env, appcontainer=sandbox, job_name=lease_job_name(run_id),
                 )
             raw = run_lease_verify_hooks(
                 wt_root, lease.get("verifyMaterial"), allowed_executables=allowed_executables,
                 deadline_mono=deadline_mono, cancelled=cancelled, windows_runner=run,
+                **({"readonly_mounts": lease["verifyMaterial"]["readonlyMounts"]}
+                   if lease["verifyMaterial"].get("readonlyMounts") else {}),
             )
             sandbox_sid = sandbox.sid
     except VerifyHookError as exc:
@@ -665,7 +694,7 @@ def execute_lease(
     except (OSError, ValueError, KeyError):
         return {**fail_base, "reasonCode": "verifier_isolation_unavailable", "failedSummary": ""}
 
-    failure = verify_failure_from_checks(raw, require_all=True)
+    failure = verify_failure_from_checks(raw, require_all=True, worktree_root=wt_root)
     return {
         **({"verifyFailure": failure} if failure else {}),
         "ok": bool(raw.get("ok")),

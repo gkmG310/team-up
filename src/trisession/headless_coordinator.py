@@ -35,7 +35,7 @@ DSH_SANDBOX_COOLDOWN_SECONDS = 1800
 DSH_SANDBOX_DEGRADED = "dsh_windows_sandbox_degraded"
 HEX = re.compile(r"[a-f0-9]{64}")
 RUNNER_INSTANCE_ID_RE = re.compile(r"^[a-f0-9]{32}$")
-OUTCOMES = ("completed", "timed_out", "stalled", "cancelled", "output_limit", "cli_failed", "launch_failed")
+OUTCOMES = ("completed", "timed_out", "stalled", "zero_progress_stalled", "cancelled", "output_limit", "cli_failed", "launch_failed")
 
 
 def set_event_callback(service, callback) -> None:
@@ -304,6 +304,7 @@ _RESULT_REASONS = {
     "completed": {"completed"},
     "timed_out": {"timed_out"},
     "stalled": {"stalled"},
+    "zero_progress_stalled": {"zero_progress_stalled"},
     "cancelled": {"cancelled"},
     "output_limit": {"output_limit"},
     "cli_failed": {
@@ -314,6 +315,7 @@ _RESULT_REASONS = {
         "verify_hook_failed",
         "verify_hook_timeout",
         "verify_hook_config_invalid",
+        "readonly_mount_tampered",
     },
     "launch_failed": {"worktree_identity", "cli_pin", "prompt_invalid", "spawn_error", "launch_failed",
                       "bad_model_override", "bad_effort_override"},
@@ -414,13 +416,13 @@ def _result_valid(result):
                 return False
     if outcome == "completed":
         return code == 0 and HEX.fullmatch(native) is not None
-    zero_exit_reasons = ("output_parse", "verify_hook_failed", "verify_hook_timeout", "verify_hook_config_invalid")
+    zero_exit_reasons = ("output_parse", "verify_hook_failed", "verify_hook_timeout", "verify_hook_config_invalid", "readonly_mount_tampered")
     return native == "" and (reason != "cli_exit" or code != 0) and (reason not in zero_exit_reasons or code == 0)
 
 
 def _result_diagnostic(result):
     reason = result.get("reasonCode", result["outcome"])
-    if reason in ("verify_hook_failed", "verify_hook_timeout", "verify_hook_config_invalid"):
+    if reason in ("verify_hook_failed", "verify_hook_timeout", "verify_hook_config_invalid", "readonly_mount_tampered"):
         code = reason
     elif reason == "cli_exit":
         code = f"headless_cli_exit_{result['exitCode']}"
@@ -438,7 +440,7 @@ _PUBLIC_DIAGNOSTIC_CODES = frozenset(
        "headless_handback_unverified", "headless_result_overdue", "headless_launch_failed",
        "headless_cli_failed", "headless_coordinator_interrupted", "headless_interrupted_hold",
        "headless_runner_interrupted", "pool_card_retry_requested",
-       "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout"}
+       "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout", "readonly_mount_tampered"}
     | {f"{role}_headless_{suffix}" for role in SUPPORTED_CLI_ROLES for suffix in ("bridge_unavailable", "dispatch_unverified")}
 )
 
@@ -778,7 +780,7 @@ def expire(service, deployment=None):
 _UNSET = object()
 
 
-def _export_attempt_verify_material(attempt, *, card_verify_commands=None) -> dict[str, Any] | None:
+def _export_attempt_verify_material(attempt, *, card_verify_commands=None, verify_python_path=None) -> dict[str, Any] | None:
     from .verify_hooks import export_frozen_declarative_material, merge_verify_material
 
     try:
@@ -792,7 +794,7 @@ def _export_attempt_verify_material(attempt, *, card_verify_commands=None) -> di
         if (staging_repo and base and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", base) and set(base) != {"0"})
         else None
     )
-    return merge_verify_material(repo_material, card_verify_commands)
+    return merge_verify_material(repo_material, card_verify_commands, verify_python_path)
 
 
 def _payload(service, attempt, lease, *, verify_material=_UNSET):
@@ -811,7 +813,8 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
     if verify_material is _UNSET:
         try:
             verify_material = _export_attempt_verify_material(
-                attempt, card_verify_commands=lease.get("poolVerifyCommands")
+                attempt, card_verify_commands=lease.get("poolVerifyCommands"),
+                verify_python_path=lease.get("poolVerifyPythonPath"),
             )
         except VerifyHookError as exc:
             diagnostic = {"reasonCode": exc.code}
@@ -847,6 +850,11 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
                                     "contextRatioSource": ctx_source,
                                     "verifyMaterial": verify_material,
                                     **({"base": base} if base else {})}}
+    if wt_meta.get("readonly_mounts"):
+        from .readonly_mounts import mirror_paths
+
+        mount_pool = Path(dep_cfg["attempt_worktree"]["staging_repo"]).parent / "readonly_mounts"
+        payload["run"]["readonlyMounts"] = mirror_paths(mount_pool, wt_meta["project_id"], wt_meta["readonly_mounts"])
     if isinstance(task, dict) and isinstance(branch, dict):
         payload["run"]["handoff"] = build_zero_context_handoff(task, branch, attempt, write_paths)
     for field in ("requestedModel", "requestedEffort", "approvedModelOverride", "zcodeSelectionDigest", "cliIdentity"):
@@ -1018,7 +1026,9 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
                     continue
                 pool_feedback = None
                 pool_verify_commands = None
+                pool_verify_python_path = None
                 pool_timeout = RUN_TIMEOUT
+                warm_from = None
                 if pool_run:
                     old = conn.execute(
                         "SELECT r.reason,a.native_delivery_json FROM dispatch_pool_runs r "
@@ -1040,7 +1050,7 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
                             failure = stored_verify_failure(prior_lease, pool_feedback)
                             if failure:
                                 name, code = failure["checkName"], failure["exitCode"]
-                                preview = failure["outputPreview"][:400]
+                                preview = failure["outputPreview"]
                                 pool_feedback += f" [{name} exit={code}]: {preview}"
                     parent_card = approved_card(conn, pool_run[0])
                     if isinstance(parent_card, dict):
@@ -1048,20 +1058,37 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
                         for c_def in p_cards:
                             if isinstance(c_def, dict) and c_def.get("cardId") == pool_run[1]:
                                 pool_verify_commands = c_def.get("verifyCommands")
+                                pool_verify_python_path = c_def.get("verifyPythonPath")
                                 pool_timeout = c_def.get("timeoutSeconds", RUN_TIMEOUT)
+                                from .pool_runtime import preload_warm_handoff
+
+                                warm_from = preload_warm_handoff(service, conn, attempt, pool_run, c_def)
                                 break
             if pool_run:
                 lease["poolTakeRequest"] = request_id
                 lease["poolCardId"] = pool_run[1]
                 lease["poolTimeoutSeconds"] = pool_timeout
                 lease["deadline"] = time.time() + pool_timeout + 180
+                if warm_from is not None:
+                    warm_number, warm_failure = warm_from
+                    warm_message = f"工作区已预载第 {warm_number} 轮合规改动，HEAD 仍为原基线。请查看 git diff 及新文件后增量修复。"
+                    if warm_failure:
+                        title, exit_code = warm_failure["checkName"], warm_failure["exitCode"]
+                        preview = warm_failure["outputPreview"]
+                        warm_message += f"\nverify_hook_failed [{title} exit={exit_code}]: {preview}"
+                        if pool_feedback and preview in pool_feedback:
+                            pool_feedback = None
+                    pool_feedback = f"{warm_message}\n{pool_feedback or ''}".strip()
                 if pool_feedback:
                     lease["poolFeedback"] = pool_feedback
                 if pool_verify_commands:
                     lease["poolVerifyCommands"] = pool_verify_commands
+                if pool_verify_python_path:
+                    lease["poolVerifyPythonPath"] = pool_verify_python_path
         try:
             verify_material = _export_attempt_verify_material(
-                attempt, card_verify_commands=lease.get("poolVerifyCommands")
+                attempt, card_verify_commands=lease.get("poolVerifyCommands"),
+                verify_python_path=lease.get("poolVerifyPythonPath"),
             )
         except Exception as exc:
             from .verify_hooks import VerifyHookError
@@ -1194,22 +1221,42 @@ def _salvage_enqueue(service, caller, attempt, lease, result, root, acl, frozen,
     sid = validate_distinct_verifier_sid(config or {})
     if not sid:
         raise VerifyHookError("headless_timed_out")
-    material = _export_attempt_verify_material(attempt, card_verify_commands=lease["poolVerifyCommands"])
+    material = _export_attempt_verify_material(
+        attempt, card_verify_commands=lease.get("poolVerifyCommands"),
+        verify_python_path=lease.get("poolVerifyPythonPath"),
+    )
+    if isinstance(getattr(acl, "readonly_mounts", None), dict) and acl.readonly_mounts:
+        material = {**material, "readonlyMounts": acl.readonly_mounts}
     validate_native_verify_material(material)
     _require_lease_active(lease)
 
     def grant(run_id):
         acl.grant_read_only(root, sid, expected_root=frozen, package_sid=lease_package_sid(run_id))
 
-    verification = enqueue_pending_lease(
+    def bind(conn, verifier_lease_id):
+        now = utcnow()
+        linked = {**lease, "result": result, "salvageVerifierLeaseId": verifier_lease_id,
+                  "workerDeadline": lease["deadline"],
+                  "deadline": time.time() + LEASE_SECONDS + STOP_GRACE + SALVAGE_CLOSEOUT_GRACE}
+        changed = conn.execute(
+            "UPDATE attempts SET native_delivery_json=?,updated_at=? WHERE task_id=? AND role=? "
+            "AND attempt_no=? AND state='claimed' AND native_delivery_json=?",
+            (canonical(linked), now, attempt["task_id"], attempt["role"], attempt["attempt_no"],
+             attempt["native_delivery_json"]),
+        )
+        if changed.rowcount != 1:
+            raise PermissionError("verify_lease_changed")
+        conn.execute(
+            "INSERT INTO events(ts,type,task_id,role,actor,payload) VALUES(?,?,?,?,?,?)",
+            (now, "headless.salvage_verification_queued", attempt["task_id"], attempt["role"], attempt["role"],
+             canonical({"leaseId": verifier_lease_id})),
+        )
+
+    enqueue_pending_lease(
         service, task_id=attempt["task_id"], role=attempt["role"], attempt_no=attempt["attempt_no"],
         worktree_root=str(root), worktree_sha256=sealed_sha, material=material,
-        expected_root=frozen, prepare_acl=grant,
+        expected_root=frozen, prepare_acl=grant, bind_intent=bind,
     )
-    _record(service, attempt, {**lease, "result": result, "salvageVerifierLeaseId": verification["lease_id"],
-                               "workerDeadline": lease["deadline"],
-                               "deadline": time.time() + LEASE_SECONDS + STOP_GRACE + SALVAGE_CLOSEOUT_GRACE},
-            "headless.salvage_verification_queued")
     service._headless_salvage_callers[lease["run"]] = caller
     _touch_heartbeat(service, lease["run"])
 
@@ -1228,6 +1275,7 @@ def advance_salvage(service, deployment, attempt, lease, *, caller=None):
     """Resume only a sealed job with a completed, bound independent verifier receipt."""
     from .pool_runtime import linked_run
     from .verifier_runner import get_finished_lease, verifier_sid_from_deployment
+    from .verifier_sandbox import lease_package_sid
     from .verify_hooks import valid_verify_failure
 
     result = lease["result"]
@@ -1235,7 +1283,7 @@ def advance_salvage(service, deployment, attempt, lease, *, caller=None):
     lease_id = lease["salvageVerifierLeaseId"]
     with service.store.connect() as conn:
         state = conn.execute(
-            "SELECT state,result_json FROM native_verify_leases WHERE lease_id=? AND task_id=? AND role=? AND attempt_no=?",
+            "SELECT state,result_json,run_id FROM native_verify_leases WHERE lease_id=? AND task_id=? AND role=? AND attempt_no=?",
             (lease_id, *scope),
         ).fetchone()
         if state and state[0] == "claimed":
@@ -1302,7 +1350,9 @@ def advance_salvage(service, deployment, attempt, lease, *, caller=None):
             if not sid:
                 return {"ok": True, "state": "verifying"}
             root, acl, frozen = service._manual_worktree_acl(attempt)
-            acl.revoke_sid(root, sid, expected_root=frozen)
+            acl.revoke_sid(root, sid, expected_root=frozen,
+                           **({"package_sid": lease_package_sid(state[2])} if isinstance(getattr(acl, "readonly_mounts", None), dict)
+                               and acl.readonly_mounts else {}))
             acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
         except (DomainError, OSError, ValueError, TypeError):
             return {"ok": True, "state": "verifying"}
@@ -1374,7 +1424,9 @@ def _finish(service, runtime, caller, attempt, lease, result):
         if result.get("salvagedAfterTimeout") and not lease.get("poolVerifyCommands"):
             stage = "verify_hook_failed"
             raise DomainError(stage, "超时挽救缺少已批准的卡级验证命令", exit_code=EXIT_BLOCKED)
-        decl_info = merge_verify_material_info(decl_info, lease.get("poolVerifyCommands"))
+        decl_info = merge_verify_material_info(
+            decl_info, lease.get("poolVerifyCommands"), lease.get("poolVerifyPythonPath"),
+        )
         if decl_info is not None:
             decl_sha, min_required = decl_info
             if has_deadline:
@@ -1431,11 +1483,16 @@ def _finish(service, runtime, caller, attempt, lease, result):
         stage = "headless_handback_unverified"
         if has_deadline:
             _require_lease_active(lease)
-        if result.get("salvagedAfterTimeout") and not lease.get("salvageVerifierLeaseId"):
+        independent_required = bool(result.get("salvagedAfterTimeout") or meta.get("readonly_mounts") and decl_info)
+        if independent_required and not lease.get("salvageVerifierLeaseId"):
             try:
                 _salvage_enqueue(service, caller, attempt, lease, result, root, acl, frozen, sealed_wt_sha)
             except (DomainError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
-                return _finish_salvage_failure(service, attempt, lease, result, "headless_timed_out")
+                latest = service.attempt(attempt["task_id"], attempt["role"], int(attempt["attempt_no"]))
+                if latest and _lease(latest).get("salvageVerifierLeaseId"):
+                    return {"ok": True, "state": "verifying"}
+                reason = "headless_timed_out" if result.get("salvagedAfterTimeout") else "verify_hook_failed"
+                return _finish_salvage_failure(service, attempt, lease, result, reason)
             return {"ok": True, "state": "verifying"}
         completion_kind = "code_changes"
         diff_stats = _compute_sealed_diff_stats(_git, repo, root, meta["base"], directory, changed, new)
@@ -1480,8 +1537,11 @@ def _finish(service, runtime, caller, attempt, lease, result):
         return {"ok": True, "state": stored["state"], "receiptId": stored["receiptId"]}
     except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error, RecursionError) as exc:
         if isinstance(exc, DomainError) and exc.code in {
-                "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout", "headless_result_overdue"}:
+                "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout", "headless_result_overdue",
+                "readonly_mount_tampered"}:
             stage = exc.code
+        elif str(exc) == "readonly_mount_tampered":
+            stage = "readonly_mount_tampered"
         diagnostic = {"reasonCode": stage}
         _remember_dsh_sandbox_failure(service, role, lease, result, stage)
         if stage == "headless_no_project_changes":

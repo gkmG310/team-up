@@ -87,7 +87,7 @@ class DispatchPoolTest(unittest.TestCase):
                           (native, role, write_state, json.dumps(delivery)))
         self.conn.commit()
 
-    def test_rescue_skips_invalid_hook_configuration_and_cannot_retry_codex_itself(self):
+    def test_rescue_skips_invalid_hook_configuration_and_gives_lead_one_rescue(self):
         for index, role, reason in (
                 ("c", "codex", "headless_no_project_changes"),
                 ("d", "dsh", "verify_hook_config_invalid")):
@@ -108,8 +108,24 @@ class DispatchPoolTest(unittest.TestCase):
                                   "'stopped','{}',?)", (execution, role, json.dumps(lease)))
                 self.assertEqual(record_outcome(self.conn, task, approved, role, run, verified_sealed=True,
                                                 reason=reason), "failed_exhausted")
-                self.assertIsNone(allocate(self.conn, task, approved, "codex", "e" * 64))
-                self.assertTrue(projection(self.conn, task, approved)["terminal"])
+                rescue = allocate(self.conn, task, approved, "codex", "e" * 64)
+                if reason == "verify_hook_config_invalid":
+                    self.assertIsNone(rescue)
+                    projected = projection(self.conn, task, approved)
+                    self.assertTrue(projected["terminal"])
+                    self.assertEqual(projected["cards"][0]["rescueSkippedReason"], reason)
+                else:
+                    self.assertEqual(rescue["state"], "rescuing")
+                    rescued = "T-20261205-010100-eeeeee"
+                    bind_execution(self.conn, task, approved, "codex", "e" * 64, rescued)
+                    lease["run"] = "e" * 64
+                    self.conn.execute("INSERT INTO attempts (task_id,role,attempt_no,state,write_state,"
+                                      "worktree_json,native_delivery_json) VALUES (?,'codex','1','needs_verification',"
+                                      "'stopped','{}',?)", (rescued, json.dumps(lease)))
+                    self.assertEqual(record_outcome(self.conn, task, approved, "codex", "e" * 64,
+                                                    verified_sealed=True, reason=reason), "rescue_failed")
+                    self.assertIsNone(allocate(self.conn, task, approved, "codex", "f" * 64))
+                    self.assertTrue(projection(self.conn, task, approved)["terminal"])
 
     def test_local_launch_failure_refunds_and_rotates_even_with_held_role(self):
         from unittest.mock import patch

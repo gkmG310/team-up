@@ -103,6 +103,7 @@ TASK_MANAGE_RE = re.compile(r"^/api/tasks/([^/]+)/manage$")
 TASK_GATE_DECIDE_RE = re.compile(r"^/api/tasks/([^/]+)/gates/([^/]+)/decide$")
 TASK_CONCLUSIONS_RE = re.compile(r"^/api/tasks/([^/]+)/conclusions$")
 QUOTAS_PATH = "/api/quotas"
+PROJECT_MOUNTS_PATH = "/api/projects/readonly-mounts"
 QUOTA_POOLS_PATH = "/api/quota-pools"
 QUOTA_POOLS_REFRESH_PATH = "/api/quota-pools/refresh"
 MODELS_PATH = "/api/models"
@@ -313,7 +314,7 @@ def _dispatch_details(result):
     allowed_fields = {
         "modelOverrides", "effortOverrides", "executionModes",
         "cards", "cardId", "title", "summary", "paths",
-        "eligibleRoles", "maxAttempts", "verifyCommands", "timeoutSeconds",
+        "eligibleRoles", "maxAttempts", "verifyCommands", "timeoutSeconds", "handoffMode", "verifyPythonPath",
     }
     details = {}
     for key, allowed in (("role", roles), ("field", allowed_fields),
@@ -594,11 +595,12 @@ _KIMI_LOGIN_ERRORS = {
     "kimi_credential_unverified": "Kimi CLI 尚未写入可验证的新凭据。",
     "kimi_credential_commit_unavailable": "系统未能安全更新 Kimi 凭据，请在官方 Kimi Code 完成操作。",
     "kimi_region_mismatch": "地区与 Kimi Code 当前官方配置不一致，请先在官方客户端切换地区。",
+    "kimi_credential_changed": "Kimi 凭据已更新，刷新额度后再核对。",
     "kimi_switch_conflict": "授权期间 Kimi Code 凭据或配置发生变化，请重新确认后重试。",
 }
 
 
-def _run_managed_kimi_login(public_dir, region, mode, capture, cancelled):
+def _run_managed_kimi_login(public_dir, region, mode, capture, cancelled, *, force_on_401=False, expected_digest=None):
     from trisession.headless_job import run_headless_process
 
     with _official_login_command("kimicode", public_dir, region) as (argv, env):
@@ -633,7 +635,8 @@ def _run_managed_kimi_login(public_dir, region, mode, capture, cancelled):
             )
 
         return kimi_renewal.run_login(Path.home(), region=region, mode=mode, launch=launch,
-                                      cancelled=cancelled, saw_challenge=capture.saw_challenge)
+                                      cancelled=cancelled, saw_challenge=capture.saw_challenge, force_on_401=force_on_401,
+                                      expected_digest=expected_digest)
 
 
 def _kimi_device_challenge(capture, region):
@@ -904,7 +907,9 @@ def _redact_readable_files_bounded(
             "\n".join(new_row_texts), suffix=suffix
         )
 
+        omitted = item.get("omittedReason")
         if unified_ambig or old_rows_ambig or new_rows_ambig:
+            omitted = "ambiguous_redaction"
             unified_text = ""
             safe_rows: list[dict[str, Any]] = []
             item_truncated = True
@@ -931,39 +936,23 @@ def _redact_readable_files_bounded(
             "unified": unified_text,
             "rows": safe_rows,
             "truncated": item_truncated,
+            **{key: item[key] for key in ("additions", "deletions")
+               if type(item.get(key)) is int and item[key] >= 0},
+            **({"omittedReason": omitted} if isinstance(omitted, str) and omitted in readable_diff.OMISSION_REASONS else {}),
         }
-        candidate_truncated = truncated or item_truncated
-
-        if _readable_wire_bytes(
-            [*sanitized, candidate],
-            candidate_truncated,
-            task_ref=task_ref,
-            role=role,
-            card_id=card_id,
-        ) <= readable_diff.MAX_DIFF_BYTES:
-            sanitized.append(candidate)
-            total_rows += len(safe_rows)
-            truncated = candidate_truncated
-            continue
-
-        meta_only = {
-            "path": display_path,
-            "status": status,
-            "unified": "",
-            "rows": [],
-            "truncated": True,
-        }
-        truncated = True
-        if _readable_wire_bytes(
-            [*sanitized, meta_only],
-            True,
-            task_ref=task_ref,
-            role=role,
-            card_id=card_id,
-        ) <= readable_diff.MAX_DIFF_BYTES:
-            sanitized.append(meta_only)
-        else:
+        fitted = readable_diff.fit_readable_file(
+            candidate,
+            lambda item: _readable_wire_bytes(
+                [*sanitized, item], truncated or item["truncated"],
+                task_ref=task_ref, role=role, card_id=card_id,
+            ) <= readable_diff.MAX_DIFF_BYTES,
+        )
+        if fitted is None:
+            truncated = True
             break
+        sanitized.append(fitted)
+        total_rows += len(fitted["rows"])
+        truncated |= fitted["truncated"]
 
     while sanitized and _readable_wire_bytes(
         sanitized,
@@ -2697,13 +2686,13 @@ def make_handler(
             if values is None and path not in (CLI_TASKS_PATH, CLI_DISPATCH_PATH, CLI_EXPORT_PATH, CLI_PROFILE_IMPORT_PATH):
                 return True
             read = self.command == "GET" and (
-                path in (OPS_STATUS_PATH, QUOTA_POOLS_PATH, DRAFT_PENDING_PATH, PROJECTS_PATH,
+                path in (OPS_STATUS_PATH, QUOTA_POOLS_PATH, DRAFT_PENDING_PATH, PROJECTS_PATH, PROJECT_MOUNTS_PATH,
                          MODELS_PATH, HOST_MODES_PATH, DIFF_PATH, APPROVALS_HISTORY_PATH, CLI_TASKS_PATH, CLI_EXPORT_PATH)
                 or (path == EVENTS_PATH and self._cli_proof_seen)
                 or TASK_MESSAGES_RE.fullmatch(path) or TASK_CONCLUSIONS_RE.fullmatch(path)
             )
             write = self.command == "POST" and (
-                path in (PROJECTS_PATH, MODELS_DEFAULT_PATH, HOST_MODES_PATH, QUOTA_POOLS_REFRESH_PATH,
+                path in (PROJECTS_PATH, PROJECT_MOUNTS_PATH, MODELS_DEFAULT_PATH, HOST_MODES_PATH, QUOTA_POOLS_REFRESH_PATH,
                          CLI_DISPATCH_PATH, CLI_PROFILE_IMPORT_PATH, POLICY_REQUEST_PATH, LEAD_CONTROLLER_REQUEST_PATH)
                 or TASK_MESSAGES_RE.fullmatch(path) or TASK_MANAGE_RE.fullmatch(path)
             )
@@ -3288,9 +3277,6 @@ def make_handler(
             return {"approvalPolicy": policy, "controlRole": live_role, "roles": roles, "warnings": warnings}
 
         def _build_cli_draft(self, data, project_id, request_id, *, dry=False):
-            lead = data.get("leadRole", "codex")
-            if not isinstance(lead, str) or lead not in lead_router.CONTROLLERS:
-                raise ValueError("bad_lead_role")
             snap, online, _ = self._snapshot()
             requested = data.get("approvalMode")
             live_policy = snap.get("approvalPolicy") if online and isinstance(snap, dict) else None
@@ -3312,7 +3298,7 @@ def make_handler(
                 for field in required:
                     if field not in spec:
                         raise ValueError("spec_missing_" + field)
-                if set(spec) - {*required, *pool, "modelOverrides", "effortOverrides", "executionModes"}:
+                if set(spec) - {*required, *pool, "modelOverrides", "effortOverrides", "executionModes", "leadRole", "useProjectReadonlyMounts"}:
                     raise ValueError("spec_unknown_top_level_field")
                 title = project_store._non_empty_text(spec.get("title"), "title", 160)
                 prompt = project_store._non_empty_text(spec["goal"], "goal", MAX_DISPATCH_TEXT, allow_newlines=True)
@@ -3320,14 +3306,42 @@ def make_handler(
             else:
                 prompt = project_store._non_empty_text(data.get("prompt"), "prompt", MAX_DISPATCH_TEXT, allow_newlines=True)
             context = self._blueprint_context(project_id, include_pool=bool(pool) or dry)
+            live_policy = context.get("approvalPolicy") or live_policy
+            live_role = context.get("controlRole") or live_role
+            for source in (data, spec or {}):
+                if "leadRole" in source and (not isinstance(source["leadRole"], str)
+                                              or source["leadRole"] not in lead_router.CONTROLLERS):
+                    raise ValueError("bad_lead_role")
+            explicit_lead = data.get("leadRole")
+            spec_lead = (spec or {}).get("leadRole")
+            if explicit_lead and spec_lead and explicit_lead != spec_lead:
+                raise ValueError("lead_role_conflict")
+            lead = explicit_lead or spec_lead or live_role
+            if lead not in lead_router.CONTROLLERS:
+                if production_blueprints:
+                    raise _DispatchRejection("controller_binding_required")
+                lead = "codex"
+            if live_role in lead_router.CONTROLLERS and live_role != lead:
+                details = {"requested": lead, "current": live_role, "suggestedFlag": f"--lead {live_role}"}
+                if not dry:
+                    raise _DispatchRejection("controller_binding_required", **details)
+                warnings.append({"code": "controller_binding_required", **details})
             bp = lead_router.build_blueprint(prompt, lead_role=lead, base_commit=context["baseCommit"], project_id=project_id,
                                               blueprint_id="bp-" + request_id[6:],
                                               allow_zcode=context.get("zcodeCliEnrolled") is True)
             if project_id != project_store.DEFAULT_PROJECT_ID:
                 bp["projectWorkspace"] = context["projectWorkspace"]
+                use_mounts = (spec or {}).get("useProjectReadonlyMounts", True)
+                if type(use_mounts) is not bool:
+                    raise ValueError("invalid_readonly_mounts")
+                if use_mounts:
+                    from trisession.readonly_mounts import freeze_mounts
+
+                    with db_lock, closing(self._open_db()) as conn:
+                        mounts = project_store.project_readonly_mounts(conn, project_id)
+                    if mounts:
+                        bp["readonlyMounts"] = freeze_mounts(context["projectWorkspace"], mounts)
             bp["scope"] = prompt
-            live_policy = context.get("approvalPolicy") or live_policy
-            live_role = context.get("controlRole") or live_role
             if "approvalMode" in data:
                 if not isinstance(requested, str) or requested not in APPROVAL_POLICIES:
                     raise _DispatchRejection("approval_mode_mismatch", current=live_policy)
@@ -3336,8 +3350,6 @@ def make_handler(
             if pool:
                 if (requested or live_policy) == "strict":
                     readiness_issue("pool_cli_policy_required")
-                if live_role in lead_router.CONTROLLERS and live_role != lead:
-                    readiness_issue("controller_binding_required", requested=lead, current=live_role)
                 roles = {role for card in pool["cards"] for role in card["eligibleRoles"]}
                 if pool["rescueByLead"]:
                     roles.add(lead)
@@ -3352,8 +3364,6 @@ def make_handler(
                 bp.update(title=title, goal=prompt, scope=scope, plan=plan, exclusivePaths={}, **pool)
                 modes = {role: "cli" for role in sorted(roles)}
             elif "spec" in data:
-                if live_role in lead_router.CONTROLLERS and live_role != lead:
-                    readiness_issue("controller_binding_required", requested=lead, current=live_role)
                 workers = spec.get("participants")
                 if not isinstance(workers, list) or not 1 <= len(workers) <= 7:
                     raise ValueError("invalid_cli_participants")
@@ -3513,7 +3523,7 @@ def make_handler(
             wire = {key: bp[key] for key in ("title", "scope", "plan", "exclusivePaths", "baseCommit",
                     "projectId", "blueprintId", "revision", "blueprintDigest", "leadRole",
                     "modelOverrides", "effortOverrides", "executionModes")}
-            wire.update({key: bp[key] for key in ("goal", "projectWorkspace", *pool) if key in bp})
+            wire.update({key: bp[key] for key in ("goal", "projectWorkspace", "readonlyMounts", *pool) if key in bp})
             wire.update(request_id=request_id, expectedRevision=bp["revision"],
                         workflow={key: bp[key] for key in ("complexityTier", "strategyId", "gates", "maxReviewRounds")})
             if "approvalMode" in data:
@@ -3563,8 +3573,16 @@ def make_handler(
                                 self._draft_result(checked)
                                 return
                         if dry:
+                            advisories = []
+                            for card in wire.get("cards", ()):
+                                roles = card["eligibleRoles"]
+                                if len(card["paths"]) > 6 and roles[0] == "antigravity":
+                                    advisories.append({"code": "large_card_for_antigravity", "cardId": card["cardId"]})
+                                if set(roles) <= {"zcode", "opencode"} and card.get("timeoutSeconds", 0) < 2100:
+                                    advisories.append({"code": "slow_pool_default_timeout", "cardId": card["cardId"]})
                             self._draft_json(200, {"ok": True, "state": "preview", "blueprint": wire,
-                                                   "blueprintDigest": wire["blueprintDigest"], "readiness": readiness})
+                                                   "blueprintDigest": wire["blueprintDigest"], "readiness": readiness,
+                                                   **({"advisories": advisories} if advisories else {})})
                             return
                         with db_lock, closing(self._open_db()) as conn:
                             conn.execute("BEGIN IMMEDIATE")
@@ -3599,6 +3617,9 @@ def make_handler(
                 self._draft_json(DRAFT_ERRORS.get(exc.code, 400),
                                  {"ok": False, "code": exc.code, **_dispatch_details(exc.details)})
             except _DispatchRejection as exc:
+                if str(exc) == "controller_binding_required":
+                    self._draft_json(409, {"ok": False, "code": str(exc), "details": exc.details})
+                    return
                 self._draft_json(DRAFT_ERRORS.get(str(exc), 400),
                                  {"ok": False, "code": str(exc), **_dispatch_details(exc.details)})
             except ValueError as exc:
@@ -3678,15 +3699,59 @@ def make_handler(
                 response["code"] = "profile_import_applied_persist_pending"
             self._draft_json(200, response)
 
+        def _project_mounts(self, query=None) -> None:
+            from trisession.readonly_mounts import MountError, freeze_mounts
+
+            if not self._workbench_origin(browser_read=query is not None):
+                self._draft_error(403, "origin_denied")
+                return
+            try:
+                if query is None:
+                    data = self._read_json_post()
+                    if data is None:
+                        return
+                    if set(data) != {"project_id", "readonlyMounts"}:
+                        raise ValueError("invalid_readonly_mounts")
+                    params = data
+                else:
+                    params = self._parse_query(query, max_fields=1)
+                    if set(params) != {"project_id"}:
+                        raise ValueError("invalid_readonly_mounts")
+                with db_lock, closing(self._open_db()) as conn:
+                    project_id = params["project_id"]
+                    project = project_store.get_project(conn, project_id)
+                    if not project or project_id == project_store.DEFAULT_PROJECT_ID or project["archived"]:
+                        self._draft_error(404, "readonly_mount_project_unavailable")
+                        return
+                    if query is None:
+                        freeze_mounts(project["workspace_path"], params["readonlyMounts"])
+                        mounts = project_store.set_project_readonly_mounts(conn, project_id, params["readonlyMounts"])
+                        _synchronize_user_profile(conn)
+                    else:
+                        mounts = project_store.project_readonly_mounts(conn, project_id)
+            except MountError as exc:
+                self._draft_json(400, {"ok": False, "code": str(exc),
+                                       **({"details": {"resolvedTarget": exc.resolved_target}} if exc.resolved_target else {})})
+                return
+            except (OSError, ValueError):
+                self._draft_error(400, "invalid_readonly_mounts")
+                return
+            self._draft_json(200, {"ok": True, "projectId": project_id, "readonlyMounts": mounts})
+
         def _projects_post(self) -> None:
             data = self._read_json_post()
             if data is None:
                 return
-            allowed = {"name", "workspace_path", "project_id", "repo_branch"}
+            allowed = {"name", "workspace_path", "project_id", "repo_branch", "readonlyMounts"}
             if not set(data) <= allowed or "name" not in data or "workspace_path" not in data:
                 self._draft_error(400, "bad_project_request")
                 return
             try:
+                mounts = data.get("readonlyMounts")
+                if mounts is not None:
+                    from trisession.readonly_mounts import freeze_mounts
+
+                    freeze_mounts(project_store._workspace_path(data["workspace_path"]), mounts)
                 with db_lock, closing(self._open_db()) as conn:
                     project = project_store.create_project(
                         conn,
@@ -3695,9 +3760,13 @@ def make_handler(
                         project_id=data.get("project_id"),
                         repo_branch=data.get("repo_branch", ""),
                     )
+                    if mounts is not None:
+                        project["readonlyMounts"] = project_store.set_project_readonly_mounts(
+                            conn, project["project_id"], mounts,
+                        )
                     _synchronize_user_profile(conn)
-            except ValueError as exc:
-                code = str(exc)
+            except (OSError, ValueError) as exc:
+                code = str(exc) if isinstance(exc, ValueError) else "readonly_mount_source_unverified"
                 self._draft_error(409 if code == "project_id_conflict" else 400, code)
                 return
             self._draft_json(201, {"ok": True, "project": project, "scope": "workbench_project",
@@ -5317,7 +5386,7 @@ def make_handler(
                 base["roles"] = merged_roles
             return base
 
-        def _maybe_auto_renew_kimi(self, snap):
+        def _maybe_auto_renew_kimi(self, snap, *, quota_revision=None):
             nonlocal kimi_auto_last_attempt
 
             pools = snap.get("pools")
@@ -5336,11 +5405,23 @@ def make_handler(
                             fields = ("loginReceipt", "role", "poolId", "mode", "region", "pollExpiresAt")
                             return {"state": "active", **{key: kimi_login[key] for key in fields}}
                     if active or time.monotonic() - kimi_auto_last_attempt < 90:
+                        if not active:
+                            with login_lock:
+                                if kimi_login.get("state") == "failed" and kimi_login.get("mode") == "renew":
+                                    return {"state": "failed", "errorCode": kimi_login.get("errorCode")}
                         return None
                     profile = kimi_renewal.managed_profile(Path.home())
-                    if not kimi_renewal.due_for_renewal(profile):
+                    force_on_401 = (pool.get("note") or pool.get("errorNote")) == "credential_rejected_401"
+                    force = {"force_on_401": True} if force_on_401 else {}
+                    if not kimi_renewal.due_for_renewal(profile, **force):
                         return {"state": "failed", "errorCode": "kimi_renewal_required"}
-                    renewal = self._start_managed_kimi_login(profile.region, "renew", auto=True)
+                    if force_on_401:
+                        if not quota_revision or quota_pool._kimi_credential_revision(cc_dir) != quota_revision:
+                            return None
+                        force["expected_digest"] = kimi_renewal.credential_digest(profile)
+                        if quota_pool._kimi_credential_revision(cc_dir) != quota_revision:
+                            return None
+                    renewal = self._start_managed_kimi_login(profile.region, "renew", auto=True, **force)
                     if renewal.get("errorCode") == "credential_confirmation_required":
                         return None
                     kimi_auto_last_attempt = time.monotonic()
@@ -5349,9 +5430,13 @@ def make_handler(
                 return {"state": "failed", "errorCode": "credential_dialog_unavailable"}
 
         def _get_quota_pools_snapshot(self, *, force_refresh: bool = False, cache_only: bool = False,
-                                      auto_renew: bool = True) -> dict[str, Any]:
+                                      auto_renew: bool = True, wait_renewal_sec: float = 0) -> dict[str, Any]:
             zprof = self._zcode_profile_dir()
             data = None
+            revision = None
+            if auto_renew and not cache_only:
+                cc_dir = Path(cc_switch_dir) if cc_switch_dir is not None else cc_switch_engine.default_cc_switch_dir()
+                revision = quota_pool._kimi_credential_revision(cc_dir)
             if callable(quota_pools_provider):
                 data = _call_with_supported_kwargs(
                     quota_pools_provider,
@@ -5367,8 +5452,19 @@ def make_handler(
                 )
             snap = dict(data)
             if auto_renew and not cache_only:
-                renewal = self._maybe_auto_renew_kimi(snap)
+                renewal = self._maybe_auto_renew_kimi(snap, quota_revision=revision)
                 if renewal:
+                    if wait_renewal_sec > 0 and renewal.get("state") == "active":
+                        with login_lock:
+                            receipt = renewal.get("loginReceipt")
+                            finished = kimi_login.get("finished") if receipt == kimi_login.get("loginReceipt") else None
+                        if finished is not None and finished.wait(min(6.0, wait_renewal_sec)):
+                            with login_lock:
+                                if receipt == kimi_login.get("loginReceipt"):
+                                    keys = ("state", "errorCode", "quotaRefreshed")
+                                    renewal = {**renewal, **{key: kimi_login[key] for key in keys if key in kimi_login}}
+                            if renewal.get("quotaRefreshed") is True:
+                                snap = self._get_quota_pools_snapshot(auto_renew=False)
                     snap["kimiRenewal"] = {"mode": "renew", "poolId": kimi_renewal.POOL_ID, **renewal}
             return snap
 
@@ -5544,7 +5640,13 @@ def make_handler(
                     allow_zcode=allow_zcode,
                 )
                 if context and project_id != project_store.DEFAULT_PROJECT_ID:
+                    from trisession.readonly_mounts import freeze_mounts
+
                     bp["projectWorkspace"] = context["projectWorkspace"]
+                    with db_lock, closing(self._open_db()) as conn:
+                        mounts = project_store.project_readonly_mounts(conn, project_id)
+                    if mounts:
+                        bp["readonlyMounts"] = freeze_mounts(context["projectWorkspace"], mounts)
                 saved_models = self._load_saved_role_models()
                 if production_blueprints:
                     with db_lock, closing(self._open_db()) as conn:
@@ -6340,7 +6442,9 @@ def make_handler(
                 self._draft_error(403, "origin_denied")
                 return
             try:
-                data = self._get_quota_pools_snapshot(force_refresh=False)
+                data = self._get_quota_pools_snapshot(
+                    force_refresh=False, **({"wait_renewal_sec": 6} if self._cli_request else {}),
+                )
             except (OSError, ValueError, RuntimeError):
                 self._draft_error(503, "quota_pools_unavailable")
                 return
@@ -6366,6 +6470,7 @@ def make_handler(
             try:
                 snap = self._get_quota_pools_snapshot(
                     force_refresh=True, auto_renew=not roles or "kimicode" in roles,
+                    **({"wait_renewal_sec": 6} if self._cli_request else {}),
                 )
             except (OSError, ValueError, RuntimeError):
                 self._draft_error(503, "quota_pools_unavailable")
@@ -7251,7 +7356,8 @@ def make_handler(
                 return
             self._draft_json(200, {"ok": True, "action": action})
 
-        def _start_managed_kimi_login(self, region: str, mode: str, *, auto=False):
+        def _start_managed_kimi_login(self, region: str, mode: str, *, auto=False, force_on_401=False,
+                                      expected_digest=None):
             with login_lock:
                 if auto and time.monotonic() < kimi_confirmation.get("expires", 0.0):
                     return {"state": "failed", "errorCode": "credential_confirmation_required"}
@@ -7270,12 +7376,15 @@ def make_handler(
                            "poolId": kimi_renewal.POOL_ID, "mode": mode, "region": region,
                            "pollExpiresAt": int((time.time() + (95 if mode == "renew" else 335)) * 1000)}
                 kimi_login.clear()
-                kimi_login.update(initial, capture=capture)
+                finished = threading.Event()
+                kimi_login.update(initial, capture=capture, finished=finished)
 
                 def run():
                     try:
                         renewed = _run_managed_kimi_login(Path(shared_config_dir), region, mode,
-                                                         capture, sse_stop.is_set)
+                                                         capture, sse_stop.is_set,
+                                                         **({"force_on_401": True, "expected_digest": expected_digest}
+                                                            if force_on_401 else {}))
                     except (*_LOCAL_PROBE_ERRORS, KeyError, ImportError) as exc:
                         code = str(exc) if type(exc) is kimi_renewal.KimiAuthError else ""
                         config_error = code == "kimi_config_invalid" or capture.snapshot()[2]
@@ -7297,6 +7406,7 @@ def make_handler(
                     with login_lock:
                         kimi_login.update(result, ended=time.monotonic())
                         kimi_login.pop("capture", None)
+                    finished.set()
 
                 threading.Thread(target=run, name="teamup-kimi-login", daemon=True).start()
                 return initial
@@ -7443,7 +7553,7 @@ def make_handler(
                 return
             with login_lock:
                 if receipt == kimi_login.get("loginReceipt"):
-                    result = {key: value for key, value in kimi_login.items() if key not in ("capture", "ended")}
+                    result = {key: value for key, value in kimi_login.items() if key not in ("capture", "ended", "finished")}
                     if result["state"] in ("active", "refreshing"):
                         capture = kimi_login["capture"]
                         result["state"] = "active"
@@ -7513,6 +7623,9 @@ def make_handler(
                 return
             if path == CLI_PROFILE_IMPORT_PATH:
                 self._cli_profile_import_post()
+                return
+            if path == PROJECT_MOUNTS_PATH:
+                self._project_mounts()
                 return
             if path == PROJECTS_PATH:
                 self._projects_post()
@@ -7652,6 +7765,10 @@ def make_handler(
                                             or draft.get("projectWorkspace", workspace) != workspace):
                                         return {"ok": False, "code": "project_workspace_mismatch"}
                                     draft["projectWorkspace"] = workspace
+                                    if draft.get("readonlyMounts", stored.get("readonlyMounts")) != stored.get("readonlyMounts"):
+                                        return {"ok": False, "code": "readonly_mount_source_changed"}
+                                    if "readonlyMounts" in stored:
+                                        draft["readonlyMounts"] = stored["readonlyMounts"]
                                 frozen = conn.execute(
                                     "SELECT modes_json FROM workbench_draft_modes WHERE request_id=?", (req_id.lower(),)
                                 ).fetchone()
@@ -7797,11 +7914,13 @@ def make_handler(
 
         def _cli_diff(self, query):
             try:
-                pairs = parse_qsl(query, strict_parsing=True, max_num_fields=3)
+                pairs = parse_qsl(query, strict_parsing=True, max_num_fields=4)
                 values = dict(pairs)
+                if "file" in values:
+                    readable_diff.validate_file_selector(values["file"])
                 selector = set(values) & {"role", "card"}
-                if (len(query) > 192 or len(pairs) != len(values) or len(selector) != 1
-                        or set(values) != {"task_ref", "mode"} | selector
+                if (len(query) > 4096 or len(pairs) != len(values) or len(selector) != 1
+                        or set(values) - {"file"} != {"task_ref", "mode"} | selector
                         or not re.fullmatch(r"TASK-[0-9A-F]{8}", values["task_ref"])
                         or values["mode"] != "readable"
                         or ("card" in values and not CARD_ID.fullmatch(values["card"]))
@@ -7812,18 +7931,25 @@ def make_handler(
                 return
             try:
                 result = draft_call("board_diff", deployment_id=deployment_id, task_ref=values["task_ref"],
-                                    readable=True, **{key: values[key] for key in selector})
+                                    readable=True, **{key: values[key] for key in selector | {"file"} if key in values})
             except (OSError, RuntimeError, ValueError):
                 self._draft_error(503, "diff_unavailable")
                 return
             if not isinstance(result, dict) or result.get("ok") is not True:
                 if not self._reply_if_diff_selection_required(result):
-                    self._draft_error(404, "readable_diff_unavailable")
+                    code = result.get("code") if isinstance(result, dict) else None
+                    self._draft_error(404, "diff_file_not_found" if code == "diff_file_not_found"
+                                      else "readable_diff_unavailable")
                 return
             if result.get("taskRef") != values["task_ref"] or not isinstance(result.get("files"), list):
                 self._draft_error(503, "diff_unavailable")
                 return
-            self._draft_json(200, {**result, "mode": "readable"})
+            wire = json.dumps({**result, "mode": "readable"}, ensure_ascii=False,
+                              separators=(",", ":")).encode("utf-8")
+            if len(wire) > readable_diff.MAX_DIFF_BYTES:
+                self._draft_error(503, "diff_unavailable")
+                return
+            self._send(200, wire, "application/json; charset=utf-8")
 
         def _diff(self, query):
             if self._cli_request:
@@ -7833,13 +7959,18 @@ def make_handler(
                 self._draft_error(403, "diff_origin_denied")
                 return
             try:
-                if len(query) > 192:
+                if len(query) > 4096:
                     raise ValueError("invalid diff query")
-                pairs = parse_qsl(query, strict_parsing=True, max_num_fields=3)
+                pairs = parse_qsl(query, strict_parsing=True, max_num_fields=4)
                 values = dict(pairs)
+                if "file" in values:
+                    readable_diff.validate_file_selector(values["file"])
+                    values.setdefault("mode", "readable")
+                    if not production_blueprints:
+                        raise ValueError("invalid diff query")
                 selector = set(values) & {"role", "card"}
                 if (len(pairs) != len(values) or len(selector) != 1
-                        or not ({"task_ref"} | selector) <= set(values) <= ({"task_ref", "mode"} | selector)
+                        or not ({"task_ref"} | selector) <= set(values) <= ({"task_ref", "mode", "file"} | selector)
                         or not re.fullmatch(r"TASK-[0-9A-F]{8}", values["task_ref"])
                         or ("card" in values and (not production_blueprints or not CARD_ID.fullmatch(values["card"])))
                         or values.get("mode", "readable") != "readable"):
@@ -7877,9 +8008,12 @@ def make_handler(
             try:
                 source_view = bool(readable and production_blueprints)
                 result = draft_call("board_diff", deployment_id=deployment_id, task_ref=values["task_ref"],
-                                    **{key: values[key] for key in selector},
+                                    **{key: values[key] for key in selector | {"file"} if key in values},
                                     **({"readable": True} if source_view else {}))
                 if "role" in values and self._reply_if_diff_selection_required(result):
+                    return
+                if isinstance(result, dict) and result.get("code") == "diff_file_not_found":
+                    self._draft_error(404, "diff_file_not_found")
                     return
                 validated = self._validated_sealed_diff(result, values["task_ref"], values.get("role"),
                                                        card_id=values.get("card"), readable=source_view)
@@ -7913,6 +8047,9 @@ def make_handler(
                 self._cli_proof(query)
                 return
             if not self._check_cli_header(path):
+                return
+            if path == PROJECT_MOUNTS_PATH and shared and draft_call is not None:
+                self._project_mounts(query)
                 return
             if path == CLI_TASKS_PATH and shared and draft_call is not None:
                 self._cli_tasks_get(query)

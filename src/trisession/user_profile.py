@@ -116,9 +116,14 @@ def _model(role, model, effort):
 
 
 def _project(row):
-    if not isinstance(row, dict) or set(row) != {"projectId", "name", "workspacePath", "repoBranch", "archived"}:
+    from .dispatch_spec import normalize_readonly_mounts
+
+    if not isinstance(row, dict) or set(row) - {"readonlyMounts"} != {
+        "projectId", "name", "workspacePath", "repoBranch", "archived",
+    }:
         return None
     try:
+        mounts = normalize_readonly_mounts(row.get("readonlyMounts", []))
         pid = row["projectId"]
         if (not isinstance(pid, str) or pid == project_store.DEFAULT_PROJECT_ID
                 or type(row["archived"]) is not bool):
@@ -129,6 +134,7 @@ def _project(row):
             "workspacePath": project_store._workspace_path(row["workspacePath"]),
             "repoBranch": project_store._optional_text(row["repoBranch"], "repo_branch", project_store.MAX_NAME).strip(),
             "archived": row["archived"],
+            **({"readonlyMounts": mounts} if mounts else {}),
         }
     except ValueError:
         return None
@@ -150,8 +156,12 @@ def _collect(conn):
         for pid, name, workspace, branch, archived in conn.execute(
                 "SELECT project_id,name,workspace_path,repo_branch,archived FROM projects "
                 "WHERE project_id<>? ORDER BY created_at,project_id", (project_store.DEFAULT_PROJECT_ID,)):
+            try:
+                mounts = project_store.project_readonly_mounts(conn, pid)
+            except (ValueError, sqlite3.Error):
+                mounts = []
             if (row := _project(dict(projectId=pid, name=name, workspacePath=workspace, repoBranch=branch,
-                                    archived=archived == 1))) is not None:
+                                    archived=archived == 1, readonlyMounts=mounts))) is not None:
                 out["projects"].append(row)
     return out
 
@@ -297,6 +307,8 @@ def _import(conn, data, *, explicit=False):
         if row and existing is None:
             project_store.create_project(conn, row["name"], row["workspacePath"], project_id=row["projectId"],
                                          repo_branch=row["repoBranch"])
+            if row.get("readonlyMounts"):
+                project_store.set_project_readonly_mounts(conn, row["projectId"], row["readonlyMounts"])
             if row["archived"]:
                 conn.execute("UPDATE projects SET archived=1 WHERE project_id=?", (row["projectId"],))
 

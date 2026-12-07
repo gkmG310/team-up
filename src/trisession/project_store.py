@@ -352,6 +352,30 @@ def list_projects(conn: sqlite3.Connection, *, include_archived: bool = False) -
     return [_row_to_project(row) for row in rows]
 
 
+def project_readonly_mounts(conn, project_id: str) -> list[dict]:
+    from .dispatch_spec import normalize_readonly_mounts
+
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='project_readonly_mounts' AND type='table'").fetchone():
+        return []
+    row = conn.execute("SELECT mounts FROM project_readonly_mounts WHERE project_id=?", (project_id,)).fetchone()
+    return normalize_readonly_mounts(json.loads(row[0])) if row else []
+
+
+def set_project_readonly_mounts(conn, project_id: str, mounts) -> list[dict]:
+    from .dispatch_spec import normalize_readonly_mounts
+
+    mounts = normalize_readonly_mounts(mounts)
+    with _write_tx(conn):
+        project = get_project(conn, project_id)
+        if not project or project_id == DEFAULT_PROJECT_ID or project["archived"]:
+            raise ValueError("readonly_mount_project_unavailable")
+        conn.execute("CREATE TABLE IF NOT EXISTS project_readonly_mounts "
+                     "(project_id TEXT PRIMARY KEY REFERENCES projects(project_id), mounts TEXT NOT NULL)")
+        conn.execute("INSERT INTO project_readonly_mounts VALUES (?,?) ON CONFLICT(project_id) DO UPDATE SET mounts=excluded.mounts",
+                     (project_id, json.dumps(mounts, separators=(",", ":"))))
+    return mounts
+
+
 def create_project(
     conn: sqlite3.Connection,
     name: str,

@@ -1402,8 +1402,8 @@ def _collect_all_pools(
                 status, st_text, payload, note = _fetch_json_status(
                     http_fetcher, endpoint, headers=headers, timeout=timeout
                 )
-                if refresh and status == "auth_expired":
-                    status, st_text = "refresh_pending", "凭据待 Kimi CLI 续期"
+                if refresh and status == "auth_expired" and note == "http_401":
+                    status, st_text, note = "refresh_pending", "凭据待 Kimi CLI 续期", "credential_rejected_401"
                 subpools = _parse_kimi_usage(payload) if status == "ok" and payload is not None else []
                 if status == "ok" and not subpools:
                     status, st_text = "no_samples", "暂无消费样本"
@@ -1420,6 +1420,7 @@ def _collect_all_pools(
                 "stale": status in ("network_error", "rate_limited"),
                 "source": "kimi_coding_usages",
                 "errorNote": note,
+                **({"note": note} if note == "credential_rejected_401" else {}),
                 "reauthRegion": region,
                 **kimi_cost,
             }

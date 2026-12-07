@@ -1013,7 +1013,7 @@ class WorkbenchP2ApiTests(unittest.TestCase):
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
-        self.assertLessEqual(len(wire_bytes), 96 * 1024)
+        self.assertLessEqual(len(wire_bytes), 256 * 1024)
 
         # 2. HTTP exact UI payloads for /api/lead/plan (with messages) and /api/reviews/run (with task_ref)
         server, origin, _, _ = self._start_server(

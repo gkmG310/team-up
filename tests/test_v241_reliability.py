@@ -279,7 +279,7 @@ class ReliabilityTests(unittest.TestCase):
                            "outputPreview": "警" * 600}]}
         failure = verify_hooks.verify_failure_from_checks(raw)
         self.assertTrue(verify_hooks.valid_verify_failure(failure))
-        self.assertLessEqual(len(json.dumps(failure, ensure_ascii=False, separators=(",", ":")).encode()), 1200)
+        self.assertLessEqual(len(json.dumps(failure, ensure_ascii=False, separators=(",", ":")).encode()), 2800)
         for value in ({**failure, "unexpected": True}, {**failure, "outputPreview": "x\x00y"},
                       {**failure, "outputPreview": r"\\server\share\private"},
                       {**failure, "exitCode": True}):

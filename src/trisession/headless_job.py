@@ -264,7 +264,8 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                          output_limit: int = 8 * 1024 * 1024, cancelled=None,
                          env: Mapping[str, str] | None = None, appcontainer=None, job_name: str | None = None,
                          on_output=None, stall_timeout: float | None = None,
-                         on_progress=None, is_waiting_background=None) -> HeadlessProcessResult:
+                         on_progress=None, is_waiting_background=None,
+                         no_fs_change_timeout: float | None = None) -> HeadlessProcessResult:
     """Run an approved command after enrolling it in a non-breakaway job."""
     if (os.name != "nt" or not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
             or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024
@@ -272,7 +273,8 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             or (on_output is not None and not callable(on_output))
             or (on_progress is not None and not callable(on_progress))
             or (is_waiting_background is not None and not callable(is_waiting_background))
-            or (stall_timeout is not None and not 0 < stall_timeout <= 3600)):
+            or (stall_timeout is not None and not 0 < stall_timeout <= 3600)
+            or (no_fs_change_timeout is not None and not 0 < no_fs_change_timeout <= 3600)):
         raise ValueError("invalid Windows headless process inputs")
     deadline = time.monotonic() + timeout
     if cancelled is not None and cancelled():
@@ -290,7 +292,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             api.CloseHandle(job)
             job = None
             raise PermissionError("verifier_job_already_exists")
-        if stall_timeout is not None:
+        if stall_timeout is not None or no_fs_change_timeout is not None:
             # File/directory names, size and last-write changes, recursively.
             change_watch = api.FindFirstChangeNotificationW(str(workspace), True, 0x1B)
             if not change_watch or change_watch == ctypes.c_void_p(-1).value:
@@ -355,6 +357,9 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                         changed_fs = True
                     elif changed != 258:
                         raise ctypes.WinError(ctypes.get_last_error())
+                if no_fs_change_timeout is not None and fs_changes == 0 and now - loop_started >= no_fs_change_timeout:
+                    status = "zero_progress_stalled"
+                    break
                 io_changed = changed_fs or output_size != last_output_size
                 if io_changed:
                     last_io_activity = now
@@ -381,7 +386,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                             })
                         except Exception:
                             pass
-                if change_watch:
+                if stall_timeout is not None:
                     silent_for = now - last_io_activity
                     waiting_bg = False
                     if is_waiting_background is not None:
@@ -402,9 +407,9 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                             status = "stalled"
                             break
                     else:
-                        # Silent CPU bursts extend stall limit up to an exact 1.5x ceiling (capped at 900s).
+                        # Silent CPU bursts extend the stall window by at most 1.5x, capped at 450s.
                         cpu_grace_active = (now - last_cpu_activity) <= 10.0 and last_cpu_seconds >= 0.25
-                        effective_stall = min(stall_timeout * 1.5, 900.0) if cpu_grace_active else stall_timeout
+                        effective_stall = min(stall_timeout * 1.5, 450.0) if cpu_grace_active else stall_timeout
                         if silent_for >= effective_stall:
                             status = "stalled"
                             break

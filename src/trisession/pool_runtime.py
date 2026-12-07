@@ -56,7 +56,7 @@ def child_card(conn, execution_id, run):
     row = conn.execute("SELECT plan_json,source FROM tasks WHERE task_id=?", (execution_id,)).fetchone()
     if not row or row[0] != canonical(plan) or row[1] != "real":
         raise denied()
-    isolated = {key: draft[key] for key in ("projectId", "baseCommit", "projectWorkspace", "blueprintDigest") if key in draft}
+    isolated = {key: draft[key] for key in ("projectId", "baseCommit", "projectWorkspace", "blueprintDigest", "readonlyMounts") if key in draft}
     for field in ("modelOverrides", "effortOverrides"):
         isolated[field] = {key: value for key, value in draft.get(field, {}).items() if key == run[2]}
     isolated.update(leadRole=lead, plan=plan, executionModes={run[2]: "cli"})
@@ -231,6 +231,55 @@ def _checkout_unchanged(service, attempt, root):
     return not changed and not _headless_untracked_files(repo, root, metadata)
 
 
+def preload_warm_handoff(service, conn, attempt, pool_run, definition) -> tuple[int, dict | None] | None:
+    """Materialize an earlier stopped run into the fresh, still read-only leaf."""
+    from .attempt_worktree import _git, apply_warm_worktree
+
+    if definition.get("handoffMode") == "cold":
+        return None
+    if "warm_commit" not in dispatch_pool._run_column_names(conn):
+        return None
+    previous = conn.execute(
+        "SELECT r.warm_commit,r.attempt,r.run_key,a.* FROM dispatch_pool_runs r "
+        "JOIN attempts a ON a.task_id=r.execution_task_id AND a.role=r.role AND a.attempt_no='1' "
+        "WHERE r.task_id=? AND r.card_id=? AND r.run_key<>? AND r.reason='verify_hook_failed' "
+        "AND r.warm_commit IS NOT NULL AND r.ended_at IS NOT NULL AND a.state='stopped' "
+        "AND a.write_state='stopped' ORDER BY r.rescue DESC,r.attempt DESC LIMIT 1",
+        (pool_run[0], pool_run[1], pool_run[3]),
+    ).fetchone()
+    if not previous:
+        return None
+    commit, number, run = previous[:3]
+    meta = json.loads(attempt["worktree_json"])
+    repo, base = Path(meta["staging_repo"]), meta["base"]
+    try:
+        old = dict(previous)
+        lease = json.loads(old["native_delivery_json"])
+        old_meta = json.loads(old["worktree_json"])
+        if (lease.get("run") != run or old_meta.get("base") != base
+                or Path(old_meta["staging_repo"]) != repo
+                or _git(repo, "rev-parse", "--verify", f"refs/teamup/warm/{run}").decode("ascii").strip() != commit):
+            return None
+        old_root, old_acl, old_frozen = service._manual_worktree_acl(old)
+        old_acl.verify(old_root, writable=False, expected_root=old_frozen, require_no_write_handles=True)
+    except (DomainError, OSError, ValueError, KeyError):
+        return None
+    root, acl, frozen = service._manual_worktree_acl(attempt)
+    acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
+    if not apply_warm_worktree(repo, root, meta["branch"], base, definition["paths"], commit):
+        return None
+    with service.store.connect() as update:
+        update.execute(
+            "UPDATE dispatch_pool_runs SET warm_from_attempt=? WHERE task_id=? AND run_key=? "
+            "AND outcome_state IS NULL AND execution_task_id=?",
+            (number, pool_run[0], pool_run[3], attempt["task_id"]),
+        )
+        update.commit()
+    from .verify_hooks import stored_verify_failure
+
+    return number, stored_verify_failure(lease, "verify_hook_failed")
+
+
 def _settle_run(service, deployment, task_id, draft, execution, role, run):
     from .headless_coordinator import _lease, public_reason
     from .shared_task_start import _require_approved_plan
@@ -251,6 +300,7 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
     acl.seal(root, require_no_write_handles=True, expected_root=frozen)
     acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
     result = {}
+    warm_commit = None
     if attempt["state"] == "handed_back":
         receipt = service._latest_receipt(execution, role, "handback", "accepted")
         if not receipt:
@@ -298,6 +348,19 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
         from .verify_hooks import stored_verify_failure
 
         failure = stored_verify_failure(lease, reason)
+        if reason == "verify_hook_failed" and failure and not failure["mutatedWorktree"]:
+            from .attempt_worktree import snapshot_warm_worktree
+
+            with service.store.connect() as conn:
+                definitions = dispatch_pool._ordered_cards(conn, task_id, draft)
+            definition = next((card for card in definitions if card["runKey"] == run), None)
+            if definition and definition.get("handoffMode") != "cold":
+                try:
+                    meta = json.loads(attempt["worktree_json"])
+                    warm_commit = snapshot_warm_worktree(Path(meta["staging_repo"]), root, meta["branch"],
+                                                        draft["baseCommit"], definition["paths"], run)
+                except (OSError, ValueError, KeyError):
+                    pass
         lease = {**lease, "state": "failed", "diagnostic": {"reasonCode": reason,
                  **({"verifyFailure": failure} if failure else {})}}
 
@@ -305,6 +368,9 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
         _require_approved_plan(conn, service, deployment, task_id)
         acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
         dispatch_pool.record_outcome(conn, task_id, draft, role, run, verified_sealed=True, **result)
+        if warm_commit:
+            conn.execute("UPDATE dispatch_pool_runs SET warm_commit=? WHERE task_id=? AND run_key=?",
+                         (warm_commit, task_id, run))
 
     service._record(
         "pool.execution_sealed",
@@ -316,6 +382,42 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
         before_final_commit=completed,
     )
     return True
+
+
+def _close_unavailable_rescue(service, task_id, card):
+    from time import time
+
+    from .core import parse_timestamp
+    from .headless_coordinator import RUNNER_HEARTBEAT_STALE_SECONDS, registered_cli_identity, runner_online
+
+    draft = card["draft"]
+    if not draft.get("rescueByLead"):
+        return
+    lead = draft.get("leadRole", "codex")
+    pinned = card.get("cliExecutionIdentities", {}).get(lead)
+    if pinned and runner_online(service, lead) and registered_cli_identity(service, lead) == pinned:
+        return
+    with service.store.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cards = dispatch_pool._ordered_cards(conn, task_id, draft)
+        if any(item["state"] in ("queued", "executing", "rescuing") for item in cards):
+            return
+        ended = conn.execute(
+            "SELECT max(ended_at) FROM dispatch_pool_runs WHERE task_id=?", (task_id,),
+        ).fetchone()[0]
+        ended_at = parse_timestamp(ended) if ended else None
+        if not ended_at or time() - ended_at.timestamp() < RUNNER_HEARTBEAT_STALE_SECONDS:
+            return
+        attempted = dispatch_pool._rescue_attempted(conn, task_id)
+        pending = [item["runKey"] for item in cards if dispatch_pool._rescue_eligible(item, attempted)]
+        if pending:
+            dispatch_pool._ensure_runs_schema(conn)
+            conn.executemany(
+                "UPDATE dispatch_pool_runs SET rescue_skip='lead_offline_or_unconfigured' "
+                "WHERE task_id=? AND run_key=? AND outcome_state='failed_exhausted' AND rescue_skip IS NULL",
+                [(task_id, run) for run in pending],
+            )
+            conn.commit()
 
 
 def advance(service, deployment, task_id, card):
@@ -335,6 +437,7 @@ def advance(service, deployment, task_id, card):
             # Leave the affected run held. Other approved cards keep their
             # own slots and may settle independently.
             continue
+    _close_unavailable_rescue(service, task_id, card)
     with service.store.connect() as conn:
         conn.execute("BEGIN")
         state = dispatch_pool.projection(conn, task_id, draft)

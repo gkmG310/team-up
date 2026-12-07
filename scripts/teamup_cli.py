@@ -68,11 +68,17 @@ def dispatch_help():
                                       "items": {"enum": [role for role in roles if role != "kimiwork"]}},
                     "paths": {"type": "array", "minItems": 1, "maxItems": 8,
                               "items": {"type": "string", "maxLength": 131}},
-                    "summary": {"type": "string", "minLength": 1, "maxLength": 1200},
+                    "summary": {"type": "string", "minLength": 1, "maxLength": 3000},
+                    "handoffMode": {"enum": ["warm", "cold"], "default": "warm"},
+                    "verifyPythonPath": {"type": "array", "maxItems": 4,
+                                         "items": {"type": "string", "maxLength": 128}},
+                    "verifyCommands": {"type": "array", "minItems": 1},
                     "maxAttempts": {"type": "integer", "minimum": 1, "maximum": 3, "default": 3},
                     "timeoutSeconds": {"type": "integer", "minimum": 300, "maximum": 2700, "default": 1800},
                 },
             }},
+            "leadRole": {"enum": ["codex", "antigravity"]},
+            "useProjectReadonlyMounts": {"type": "boolean", "default": True},
             "rescueByLead": {"type": "boolean", "default": True},
             "allowPartialAcceptance": {"type": "boolean", "default": True},
             "modelOverrides": overrides, "effortOverrides": overrides,
@@ -108,6 +114,14 @@ def parser():
     create = projects.add_parser("create")
     create.add_argument("--name", required=True)
     create.add_argument("--workspace", required=True)
+    create.add_argument("--readonly-mount", action="append", default=[])
+    mounts = projects.add_parser("mounts").add_subparsers(dest="mount_action", required=True)
+    for action in ("list", "set", "clear"):
+        operation = mounts.add_parser(action)
+        operation.add_argument("--project", required=True)
+        if action == "set":
+            operation.add_argument("--mount", action="append", required=True,
+                                   help="仓库相对目标路径=仓库相对源目录")
     models = cmd.add_parser("models").add_subparsers(dest="action", required=True)
     models.add_parser("list").add_argument("--role")
     edit = models.add_parser("set")
@@ -118,7 +132,7 @@ def parser():
     dispatch = cmd.add_parser("dispatch", formatter_class=argparse.RawDescriptionHelpFormatter,
                               epilog=dispatch_help() + "\n\n最多并发 4 条活跃任务。预览和提交会直接拦截同仓写域冲突。")
     dispatch.add_argument("--project", required=True)
-    dispatch.add_argument("--lead", choices=["codex", "antigravity"], default="codex")
+    dispatch.add_argument("--lead", choices=["codex", "antigravity"], help="默认沿用运行中的主控端")
     dispatch.add_argument("--approval-mode", choices=["auto", "strict", "default", "turbo"])
     dispatch.add_argument("--idempotency-key")
     dispatch.add_argument("--dry-run", action="store_true")
@@ -178,6 +192,7 @@ def parser():
     selection.add_argument("--role")
     selection.add_argument("--card", help="查看已通过且封存的单张批次工单")
     diff.add_argument("--text", action="store_true")
+    diff.add_argument("--file", help="只读查看指定的仓库相对路径")
     export = cmd.add_parser("export", description="将已验收任务的固定提交导出为增量 Git bundle（压缩后最大 2 MiB，自动剥离内部 teamup-headless-*.json 回执）。目标文件须尚不存在。",
                             epilog='输出示例：{"ok": true, "out": "D:/path/card.bundle", "sha256": "<64hex>", '
                                    '"refs": {"refs/heads/teamup/<exec>/<role>/a1": "<commit_sha>"}}（注意 refs 为对象字典而非数组）。'
@@ -385,7 +400,9 @@ class Workbench:
         deadline = None if timeout is None else time.monotonic() + timeout
         # A protected export can spend up to 120 seconds verifying sealed worktrees.
         if timeout is None:
-            timeout = 135 if path == "/api/cli/export" and method == "GET" else 35
+            timeout = (135 if path == "/api/cli/export" and method == "GET" else
+                       100 if path in ("/api/cli/dispatch", "/api/projects", "/api/projects/readonly-mounts")
+                       and method == "POST" else 35)
         if idempotency_key is not None and (not isinstance(idempotency_key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{4,128}", idempotency_key)):
             raise CliError("invalid_idempotency_key")
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
@@ -505,6 +522,16 @@ class Workbench:
                     block = json.dumps(safe_scope, ensure_ascii=True)
                     if len(block) <= 12000 and self.token not in block:
                         details["details"] = safe_scope
+                if code == "readonly_mount_source_reparse" and isinstance(scope, dict):
+                    target = scope.get("resolvedTarget")
+                    if isinstance(target, str) and len(target) <= 260 and self.token not in target:
+                        details["details"] = {"resolvedTarget": target}
+                if code == "controller_binding_required" and isinstance(scope, dict):
+                    current = scope.get("current")
+                    requested = scope.get("requested")
+                    if current in ("codex", "antigravity") and requested in ("codex", "antigravity"):
+                        details["details"] = {"current": current, "requested": requested,
+                                              "suggestedFlag": f"--lead {current}"}
                 hints.update({
                     "active_write_paths_conflict": "写域与其他任务或审批草案重叠，请调整路径后再提交。",
                     "max_active_tasks_reached": "活跃任务已达上限，请等当前任务收尾。",
@@ -691,10 +718,18 @@ def wait_task(args, wb):
 
 
 def quota_summary(pools):
+    renewal = pools.get("kimiRenewal") or {}
     return {
         "bindings": pools.get("bindings") or pools.get("roleBindings") or {},
         "quotaSummary": {
             pool_id: {"title": entry.get("title"), "status": entry.get("status"),
+                      **({"note": entry["errorNote"]} if entry.get("errorNote") in (
+                          "credential_rejected_401", "credential_refresh_pending", "credential_refresh_in_progress",
+                      ) else {}),
+                      **({"errorCode": renewal["errorCode"]} if (
+                          pool_id == renewal.get("poolId") and renewal.get("state") == "failed"
+                          and renewal.get("errorCode")
+                      ) else {}),
                       "windows": [{"name": row.get("name"), "remainingPercent": row.get("pct")}
                                   for row in entry.get("subPools", [])]}
             for pool_id, entry in (pools.get("pools") or {}).items()
@@ -770,8 +805,21 @@ def run(args, wb):
             raise CliError("profile_import_apply_required")
         return wb.call("/api/cli/profile/import-legacy", data=payload)
     if args.command == "projects":
+        if args.action == "mounts":
+            endpoint = "/api/projects/readonly-mounts"
+            if args.mount_action == "list":
+                return wb.call(endpoint, query={"project_id": args.project})
+            mounts = []
+            for spec in getattr(args, "mount", ()):
+                target, separator, source = spec.partition("=")
+                if not separator or not target or not source:
+                    raise CliError("invalid_readonly_mounts")
+                mounts.append({"target": target, "source": source})
+            return wb.call(endpoint, data={"project_id": args.project, "readonlyMounts": mounts})
         return wb.call("/api/projects", data=None if args.action == "list" else {
             "name": args.name, "workspace_path": args.workspace,
+            **({"readonlyMounts": [{"target": path, "source": path} for path in args.readonly_mount]}
+               if args.readonly_mount else {}),
         })
     if args.command == "models":
         models = wb.call("/api/models")
@@ -811,8 +859,9 @@ def run(args, wb):
             raise CliError("invalid_idempotency_key")
         key = key or uuid.uuid4().hex
         digest = hashlib.sha256(("teamup.cli:" + key).encode()).hexdigest()[:32]
-        data = {"projectId": args.project, "leadRole": args.lead, "dryRun": args.dry_run,
-                "requestId": "start-" + digest}
+        data = {"projectId": args.project, "dryRun": args.dry_run, "requestId": "start-" + digest}
+        if args.lead is not None:
+            data["leadRole"] = args.lead
         if args.approval_mode:
             data["approvalMode"] = args.approval_mode
         if args.spec_file:
@@ -910,6 +959,7 @@ def run(args, wb):
                     "elapsedSec": elapsed,
                     "reasonCode": card.get("reasonCode"),
                     "reasonZh": card.get("reasonZh"),
+                    **({"rescueSkippedReason": card["rescueSkippedReason"]} if card.get("rescueSkippedReason") else {}),
                     "liveProgress": lp or None,
                 })
             if card_filter and not items:
@@ -948,6 +998,7 @@ def run(args, wb):
                         "elapsedSec": elapsed,
                         "reasonCode": card.get("reasonCode"),
                         "reasonZh": card.get("reasonZh"),
+                    **({"rescueSkippedReason": card["rescueSkippedReason"]} if card.get("rescueSkippedReason") else {}),
                         "commitSha": card.get("commitSha"),
                         **({"verifyFailure": card["verifyFailure"]} if "verifyFailure" in card else {}),
                     }
@@ -1021,10 +1072,21 @@ def run(args, wb):
         return {"ok": True, "out": str(path), "sha256": sha, "bytes": len(bundle), "refs": result.get("refs", {})}
     if args.command == "diff":
         selector = {"card": args.card} if args.card is not None else {"role": args.role}
+        if args.file is not None:
+            selector["file"] = args.file
         result = wb.call("/api/diff", query={"task_ref": args.task, "mode": "readable", **selector})
-        return {"ok": True, "text": "\n".join(file.get("unified", file.get("diff", ""))
-                                                   for file in result.get("files", [])),
-                "truncated": bool(result.get("truncated"))} if args.text else result
+        if not args.text:
+            return result
+        stats, patches = [], []
+        for entry in result.get("files", []):
+            status, path = entry["status"], entry["path"]
+            additions, deletions = entry.get("additions", 0), entry.get("deletions", 0)
+            stats.append(f"{status} {path} (+{additions}/-{deletions})"
+                         + (" [truncated]" if entry.get("truncated") else ""))
+            patch = entry.get("unified", entry.get("diff", "")).strip("\n")
+            patches.append(patch or f"[{entry.get('omittedReason') or 'no_text_changes'}] {path}")
+        return {"ok": True, "text": "\n\n".join(("\n".join(["--stat", *stats]), *patches)),
+                "truncated": bool(result.get("truncated"))}
     return {"ok": True, **quota_summary(wb.call("/api/quota-pools/refresh", data={}))}
 
 

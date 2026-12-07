@@ -175,7 +175,7 @@ class ReadableDiffTest(unittest.TestCase):
             capture_output=True,
         ).stdout.strip()
         _git(self.repo, "update-index", "--add", "--cacheinfo", f"120000,{blob_oid},link.py")
-        (self.repo / "big.py").write_text(("x = 'y'\n" * 600), encoding="utf-8")
+        (self.repo / "big.py").write_text(("x = 'y'\n" * (readable_diff.MAX_BLOB_LINES + 1)), encoding="utf-8")
         _git(self.repo, "add", "big.py")
         _git(self.repo, "commit", "-m", "symlink and big")
         commit = _git(self.repo, "rev-parse", "HEAD")
@@ -186,6 +186,8 @@ class ReadableDiffTest(unittest.TestCase):
         self.assertTrue(by_path["link.py"]["truncated"])
         self.assertEqual(by_path["link.py"]["rows"], [])
         self.assertTrue(by_path["big.py"]["truncated"])
+        self.assertEqual(by_path["big.py"]["additions"], readable_diff.MAX_BLOB_LINES + 1)
+        self.assertTrue(by_path["big.py"]["unified"].endswith(readable_diff.TRUNCATED_LINE))
 
     def test_total_json_envelope_stays_under_max_diff_bytes(self) -> None:
         (self.repo / "init.py").write_text("x = 0\n", encoding="utf-8")

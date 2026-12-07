@@ -551,7 +551,9 @@ class ApprovalWindowMinimalTests(unittest.TestCase):
         self.assertIn("sleep_mouse = MouseApproval()", src)
         self.assertIn('sleep_btn.bind("<KeyPress>", lambda _e: "break")', src)
         self.assertIn('sleep_off_btn.bind("<KeyPress>", lambda _e: "break")', src)
-        self.assertIn("if sleep_ctrl.enabled:\n            # Silent unattended mode", src)
+        self.assertIn("if sleep_ctrl.enabled and not any(sleep_ctrl.holds_partial_final(card) for card in cards):"
+                      "\n            # Silent unattended mode", src)
+        self.assertIn('sleep_partial.bind("<KeyPress>", lambda _e: "break")', src)
         self.assertIn("and not sleep_ctrl.enabled", src)
         # Never mutate HWND title (preserves policy_bridge exact WINDOW_TITLE verification)
         self.assertNotIn("app.title(f\"{policy_bridge.WINDOW_TITLE}", src)

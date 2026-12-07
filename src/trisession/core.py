@@ -4044,8 +4044,17 @@ class Service:
         if op_name == "board_diff":
             from .dispatch_spec import CARD_ID
 
+            from .readable_diff import validate_file_selector
+
             selector = set(req) & {"role", "card"}
-            valid_fields = (len(selector) == 1 and set(req) - {"readable"} ==
+            try:
+                if "file" in req:
+                    validate_file_selector(req["file"])
+                    if req.get("readable") is not True:
+                        raise ValueError
+            except ValueError:
+                return {"ok": False, "code": "board_bad_request"}
+            valid_fields = (len(selector) == 1 and set(req) - {"readable", "file"} ==
                             {"op", "deployment_id", "task_ref"} | selector
                             and ("readable" not in req or req["readable"] is True)
                             and ("card" not in req or isinstance(req["card"], str) and CARD_ID.fullmatch(req["card"])))
@@ -4091,7 +4100,8 @@ class Service:
                         if "card" not in req and "readable" not in req:
                             return read_sealed_diff(self, conn, req["task_ref"], req["role"])
                         return read_sealed_diff(self, conn, req["task_ref"], req.get("role"),
-                                                card_id=req.get("card"), readable=req.get("readable") is True)
+                                                card_id=req.get("card"), readable=req.get("readable") is True,
+                                                **({"file": req["file"]} if "file" in req else {}))
                 if bakeoff:
                     with view.store.connect() as conn:
                         conn.execute("BEGIN")
@@ -7582,6 +7592,33 @@ class Service:
             acl.require_protected(Path(result["worktree_parent"]))
         if project_id is not None:
             result["project_id"] = project_id
+        if acl and (approved or saved):
+            from .readonly_mounts import mirror_paths
+
+            draft = approved["draft"] if approved else {}
+            frozen_mounts = draft.get("readonlyMounts") if approved else spec.get("readonly_mounts")
+            if frozen_mounts:
+                if not project_id or not self._production_mode:
+                    raise DomainError("readonly_mount_source_unverified", "只读挂载需要独立生产项目", exit_code=EXIT_BLOCKED)
+                pool = Path(deployment["attempt_worktree"]["staging_repo"]).parent / "readonly_mounts"
+                result["readonly_mounts"] = frozen_mounts
+                acl.readonly_mounts = mirror_paths(pool, project_id, frozen_mounts)
+                if saved:
+                    pins = spec.get("readonly_mount_pins")
+                    if (not isinstance(pins, dict) or set(pins) != set(acl.readonly_mounts)
+                            or any(not isinstance(pair, list) or len(pair) != 2
+                                   or not all(type(value) is int and value > 0 for value in pair)
+                                   for pair in pins.values())):
+                        raise DomainError("readonly_mount_mirror_changed", "只读镜像身份记录无效", exit_code=EXIT_BLOCKED)
+                else:
+                    pins = {}
+                    for target, mirror in acl.readonly_mounts.items():
+                        mirror_path = Path(mirror)
+                        acl.require_protected(mirror_path)
+                        info = mirror_path.lstat()
+                        pins[target] = [info.st_dev, info.st_ino]
+                result["readonly_mount_pins"] = pins
+                acl.mirror_pins = pins
         return result, acl
 
     @staticmethod
@@ -7850,6 +7887,11 @@ class Service:
                 validate_worktree(Path(meta["staging_repo"]), root, meta["branch"], meta["base"], meta["base"])
             else:
                 create_worktree(Path(meta["staging_repo"]), root, meta["branch"], meta["base"])
+            if meta.get("readonly_mounts"):
+                from .attempt_worktree import install_mount_excludes
+
+                install_mount_excludes(Path(meta["staging_repo"]), root, meta["branch"], meta["base"],
+                                      [mount["target"] for mount in meta["readonly_mounts"]])
             info = directory_physical_identity(str(root))
             if not info.get("ok") or info.get("hasReparseAncestor"):
                 raise DomainError("worktree_identity_drift", "新目录物理身份未核实", exit_code=EXIT_BLOCKED)
@@ -7946,6 +7988,10 @@ class Service:
         if acl is None:
             raise DomainError("manual_acl_unavailable", "缺少手动工作树 ACL 检查", exit_code=EXIT_BLOCKED)
         frozen = int(attempt["target_workspace_dev"]), int(attempt["target_workspace_ino"])
+        if meta.get("readonly_mounts"):
+            lease = json.loads(attempt.get("native_delivery_json") or "{}")
+            acl.expect_mounted = (attempt.get("state") == "claimed" and attempt.get("write_state") == "writing"
+                                  and not lease.get("salvageVerifierLeaseId"))
         return root, acl, frozen
 
     def _hold_manual_worktree(self, attempt: dict[str, Any], *, reason_code: str = "") -> bool:
@@ -7996,6 +8042,22 @@ class Service:
                         record_headless(self, attempt, {**lease, "salvageCoordinatorInterrupted": True},
                                         "headless.salvage_recovery")
                     continue
+            if phase in ("claimed", "needs_verification"):
+                meta = json.loads(attempt.get("worktree_json") or "{}")
+                if meta.get("readonly_mounts"):
+                    with self.store.connect() as conn:
+                        verifier_table = conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE name='native_verify_leases' AND type='table'"
+                        ).fetchone()
+                        active_mount_verifier = verifier_table and conn.execute(
+                            "SELECT 1 FROM native_verify_leases WHERE task_id=? AND role=? AND attempt_no=? "
+                            "AND worktree_root=? AND expected_dev=? AND expected_ino=? "
+                            "AND state IN ('preparing','pending','claimed')",
+                            (attempt["task_id"], attempt["role"], attempt["attempt_no"], attempt["target_workspace"],
+                             attempt["target_workspace_dev"], attempt["target_workspace_ino"]),
+                        ).fetchone()
+                    if active_mount_verifier:
+                        continue
             if phase == "needs_verification":
                 try:
                     wt_nv = json.loads(attempt.get("worktree_json") or "{}")
@@ -8446,7 +8508,7 @@ class Service:
 
                 worker_lease = _lease(attempt)
                 result = worker_lease.get("result") or {}
-                if result.get("salvagedAfterTimeout") is True:
+                if result.get("salvagedAfterTimeout") is True or worker_lease.get("salvageVerifierLeaseId"):
                     with self.store.connect() as conn:
                         native_verify_lease = get_finished_lease(
                             conn, task_id=attempt["task_id"], role=attempt["role"], attempt_no=attempt["attempt_no"],
@@ -8548,6 +8610,8 @@ class Service:
 
                         if acl is None:
                             raise PermissionError("verifier_worktree_acl_unavailable")
+                        if isinstance(getattr(acl, "readonly_mounts", None), dict) and acl.readonly_mounts:
+                            decl_material = {**decl_material, "readonlyMounts": acl.readonly_mounts}
 
                         def grant_verifier(run_id):
                             acl.grant_read_only(root, verifier_sid, expected_root=exp_root,

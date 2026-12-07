@@ -21,7 +21,7 @@ LEAD_CONTROLLERS = ("codex", "antigravity")
 BLUEPRINT_FIELDS = {"blueprintId", "blueprintDigest", "revision", "expectedRevision", "workflow"}
 EXECUTION_MODE_ROLES = frozenset(("codex", "dsh", "opencode", "kimicode", "antigravity", "zcode"))
 DRAFT_OPTIONS = {"baseCommit", "projectWorkspace", "goal", "taskKind", "exclusivePaths", "leadRole", "projectId", "modelOverrides", "effortOverrides",
-                 "executionModes", "expectedApprovalPolicy", *BLUEPRINT_FIELDS, *POOL_FIELDS}
+                 "executionModes", "expectedApprovalPolicy", "readonlyMounts", *BLUEPRINT_FIELDS, *POOL_FIELDS}
 SCOPED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TOOLS = ("trisession_claim_task", "trisession_submit_result")
 DRAFT_ID = re.compile(r"start-[A-Fa-f0-9]{32}")
@@ -580,6 +580,23 @@ def propose(service, deployment, request, session):
         summary.update(pool, baseCommit=base_commit)
     if external:
         summary.update(projectWorkspace=physical, baseCommit=base_commit)
+    if "readonlyMounts" in request:
+        from .dispatch_spec import normalize_readonly_mounts, paths_overlap
+
+        if not external or not request.get("blueprintDigest"):
+            raise _denied("invalid_readonly_mounts")
+        try:
+            mounts = normalize_readonly_mounts(request["readonlyMounts"], frozen=True)
+        except ValueError as exc:
+            raise _denied(str(exc)) from None
+        write_paths = ([path for card in pool["cards"] for path in card["paths"]] if pool
+                       else [path for paths in clean_ep.values() for path in paths])
+        if any(paths_overlap(path, mount["target"])
+               and (path.casefold() == mount["target"].casefold()
+                    or path.casefold().startswith(mount["target"].casefold() + "/"))
+               for path in write_paths for mount in mounts):
+            raise _denied("readonly_mount_write_scope_conflict")
+        summary["readonlyMounts"] = mounts
     if "goal" in request:
         if isinstance(request["goal"], str) and len(request["goal"]) > MAX_DISPATCH_TEXT:
             raise _denied("goal_too_long_max_8000")
@@ -815,7 +832,7 @@ def _retry_pool_draft(conn, task_id, status, approved):
         if any(value != redact_secrets_only(value) for value in [card["cardId"], *card["paths"], *vcmd_tokens]):
             raise _denied("retry_spec_unavailable")
         cards.append({**card, "title": redact_secrets_only(card["title"])[:160].rstrip(),
-                      "summary": redact_secrets_only(card["summary"])[:1200 - len(suffix)] + suffix})
+                      "summary": redact_secrets_only(card["summary"])[:3000 - len(suffix)] + suffix})
     if not cards:
         return {"code": "retry_no_failed_cards"}
     spec = {
@@ -1032,6 +1049,15 @@ def decide(service, deployment, request, caller):
             raise _denied("task_paused")
         if service._unconfirmed_write_locks(conn_override=conn, ignore_healthy_active_worktrees=True):
             raise _denied("unconfirmed_write_lock")
+        if card["draft"].get("readonlyMounts"):
+            from .readonly_mounts import MountError, approval_mirrors_ready
+
+            try:
+                ready = approval_mirrors_ready(service, deployment, card)
+            except MountError as exc:
+                raise _denied(str(exc)) from None
+            if not ready:
+                return {"ok": True, "requestId": request_id, "state": "readonly_mount_preparing"}
         plan_digest, _ = _approval_pins(service, deployment, card, caller.user_sid)
         if card.get("projectWorkspace"):
             service._worktree_policy({"base": card["baseCommit"]}, approved=card, import_approved=True)

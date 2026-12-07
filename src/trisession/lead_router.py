@@ -3020,7 +3020,7 @@ def compute_blueprint_digest(blueprint: Mapping[str, Any]) -> str:
         },
         "maxReviewRounds": int(blueprint.get("maxReviewRounds") or 2),
     }
-    for key in ("projectWorkspace", "goal"):
+    for key in ("projectWorkspace", "goal", "readonlyMounts"):
         if key in blueprint:
             payload[key] = blueprint[key]
     if blueprint.get("effortOverrides"):

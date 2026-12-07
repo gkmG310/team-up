@@ -286,7 +286,7 @@ def project_git_diff(repo: Path, base: str, commit: str, *,
 
 
 def read_sealed_diff(service, conn, task_ref: str, role: str | None = None, *,
-                     card_id: str | None = None, readable: bool = False) -> dict:
+                     card_id: str | None = None, readable: bool = False, file: str | None = None) -> dict:
     deadline = monotonic() + _GIT_SECONDS
     task_ids = [row[0] for row in conn.execute("SELECT task_id FROM tasks WHERE source='real'")
                 if _public_ref("TASK", row[0]) == task_ref]
@@ -361,6 +361,12 @@ def read_sealed_diff(service, conn, task_ref: str, role: str | None = None, *,
         from .readable_diff import project_readable_diff
 
         projector = project_readable_diff
-    files, truncated = projector(Path(meta["staging_repo"]), meta["base"], meta["commit"], deadline=deadline)
+    try:
+        files, truncated = projector(Path(meta["staging_repo"]), meta["base"], meta["commit"],
+                                     deadline=deadline, **({"file": file} if file is not None else {}))
+    except FileNotFoundError as exc:
+        if str(exc) != "diff_file_not_found":
+            raise
+        return {"ok": False, "code": "diff_file_not_found"}
     return {"ok": True, "taskRef": task_ref, "role": role, "files": files, "truncated": truncated,
             **({"cardId": pool_card["cardId"]} if pool_card else {})}

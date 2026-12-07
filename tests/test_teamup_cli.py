@@ -489,7 +489,8 @@ class TeamUpCliTests(unittest.TestCase):
         self.assertEqual((ready["controlRole"], ready["approvalPolicy"]), ("antigravity", "auto"))
         ag = next(item for item in ready["roles"] if item["role"] == "antigravity")
         self.assertEqual(ag["remainingPercent"], 64)
-        self.assertIn({"code": "controller_binding_required", "requested": "codex", "current": "antigravity"},
+        self.assertIn({"code": "controller_binding_required", "requested": "codex", "current": "antigravity",
+                       "suggestedFlag": "--lead antigravity"},
                       ready["warnings"])
         self.assertEqual([op for op, _ in self.requests], ["blueprint_context"])
         self.model_roles["antigravity"] = {"defaultModel": "gemini-3", "availableModels": [{"id": "gemini-3"}]}

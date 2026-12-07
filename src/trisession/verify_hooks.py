@@ -15,6 +15,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import sys
 from threading import Thread
 import time
@@ -862,6 +863,25 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def trusted_node_executable() -> Path:
+    from .admin_auth import verify_protected_path
+    from .attempt_worktree import _plain
+
+    if os.name != "nt":
+        raise VerifyHookError("native_verifier_tool_unavailable")
+    programs = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles")
+    if not programs:
+        raise VerifyHookError("native_verifier_tool_unavailable")
+    node = Path(programs) / "nodejs" / "node.exe"
+    try:
+        _plain(node, directory=False)
+        if not verify_protected_path(node):
+            raise OSError
+    except (OSError, ValueError):
+        raise VerifyHookError("native_verifier_tool_unavailable") from None
+    return node
+
+
 def _run_bounded_check(
     check: Mapping[str, Any],
     *,
@@ -915,7 +935,9 @@ def _run_bounded_check(
 
     exe = cmd[0]
     resolved_cmd = list(cmd)
-    if "/" not in exe and "\\" not in exe and ":" not in exe:
+    if os.name == "nt" and check.get("protected_node") is True:
+        resolved_cmd[0] = str(trusted_node_executable())
+    elif "/" not in exe and "\\" not in exe and ":" not in exe:
         if windows_runner is not None and exe.casefold() in {"python", "python.exe", "python3", "python3.exe"}:
             import sys
             which = sys.executable
@@ -934,6 +956,15 @@ def _run_bounded_check(
             resolved_cmd[0] = which
 
     check_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    python_paths = check.get("python_paths")
+    if python_paths:
+        from .verifier_sandbox import isolated_python_argv
+
+        check_env.update(PYTHONPATH=os.pathsep.join(map(str, python_paths)), PYTHONNOUSERSITE="1")
+        if windows_runner is None:
+            resolved_cmd = isolated_python_argv(
+                Path(resolved_cmd[0]), cmd[1:], python_paths, root=worktree_root, cwd=Path(cwd),
+            )
     if not spawn_error and os.name == "nt":
         from .headless_job import JobDrainUnverified, run_headless_process
 
@@ -943,14 +974,22 @@ def _run_bounded_check(
         else:
             try:
                 runner = run_headless_process if windows_runner is None else windows_runner
-                job_res = runner(
-                    resolved_cmd,
-                    cwd,
-                    timeout=eff_timeout,
-                    output_limit=max(8 * 1024 * 1024, max_output_bytes * 64),
-                    cancelled=cancelled if callable(cancelled) else None,
-                    **({"env": check_env} if windows_runner is None else {}),
-                )
+                run_kwargs = {"timeout": eff_timeout, "output_limit": max(8 * 1024 * 1024, max_output_bytes * 64),
+                              "cancelled": cancelled if callable(cancelled) else None}
+                if python_paths and windows_runner is not None:
+                    run_kwargs["python_paths"] = python_paths
+                if windows_runner is None and check.get("protected_node") is True:
+                    with tempfile.TemporaryDirectory(prefix="teamup-node-check-") as temp:
+                        node_env = {key: value for key, value in check_env.items()
+                                    if key.upper() not in ("NODE_OPTIONS", "NODE_PATH")}
+                        node_env.update(TEMP=temp, TMP=temp, NPM_CONFIG_CACHE=str(Path(temp) / "npm-cache"))
+                        node_args = [resolved_cmd[0], "--preserve-symlinks", "--preserve-symlinks-main",
+                                     *(temp if arg == "<temp>" else arg for arg in resolved_cmd[1:])]
+                        job_res = runner(node_args, cwd, env=node_env, **run_kwargs)
+                else:
+                    if windows_runner is None:
+                        run_kwargs["env"] = check_env
+                    job_res = runner(resolved_cmd, cwd, **run_kwargs)
                 raw_output = (job_res.stdout or b"") + (job_res.stderr or b"")
                 truncated = len(raw_output) > max_output_bytes or job_res.status == "output_limit"
                 if job_res.status == "timeout":
@@ -968,6 +1007,7 @@ def _run_bounded_check(
                 spawn_error = f"{type(exc).__name__}: {exc}"
     elif not spawn_error:
         buf = bytearray()
+        tail = bytearray()
 
         def _drain(pipe: Any) -> None:
             nonlocal truncated
@@ -976,6 +1016,8 @@ def _run_bounded_check(
                     chunk = pipe.read(4096)
                     if not chunk:
                         break
+                    tail.extend(chunk)
+                    del tail[:-max_output_bytes]
                     remaining = max_output_bytes - len(buf)
                     if remaining > 0:
                         buf.extend(chunk[:remaining])
@@ -1029,8 +1071,9 @@ def _run_bounded_check(
                 except subprocess.TimeoutExpired:
                     continue
             reader.join(timeout=2)
-            raw_output = bytes(buf)
+            raw_output = bytes(tail if truncated and (exit_code != 0 or timed_out) else buf)
 
+    check_ok = (not spawn_error) and (not timed_out) and (not was_cancelled) and (not output_exceeded) and (exit_code == 0)
     if spawn_error:
         err_bytes = spawn_error.encode("utf-8", errors="replace")
         preview = _truncate_utf8_preview(
@@ -1038,12 +1081,15 @@ def _run_bounded_check(
             max_output_bytes,
             truncated=len(err_bytes) > max_output_bytes,
         )
-    else:
+    elif check_ok:
         preview = _truncate_utf8_preview(raw_output, max_output_bytes, truncated=truncated)
-        if output_exceeded and not preview.strip():
+    else:
+        captured = raw_output[-max(max_output_bytes, 6000):].decode("utf-8", errors="replace")
+        preview = _failure_excerpt(_safe_failure_text(captured, worktree_root=worktree_root))
+        preview = preview.encode("utf-8")[-max_output_bytes:].decode("utf-8", errors="ignore")
+        if output_exceeded and not preview:
             preview = "output_limit_exceeded"
 
-    check_ok = (not spawn_error) and (not timed_out) and (not was_cancelled) and (not output_exceeded) and (exit_code == 0)
     return {
         "name": name,
         "ok": check_ok,
@@ -1267,6 +1313,7 @@ def compute_worktree_content_sha256(
     worktree_root: str | Path,
     *,
     exclude_rel: set[str] | None = None,
+    readonly_mounts: Mapping[str, str] | None = None,
     deadline_mono: float | None = None,
     deadline_epoch: float | None = None,
     cancelled: Any = None,
@@ -1287,6 +1334,17 @@ def compute_worktree_content_sha256(
     _check_budget()
     root = _validate_worktree_root(worktree_root)
     excludes = set(exclude_rel or ())
+    mounts = dict(readonly_mounts or {})
+    if mounts:
+        from .dispatch_spec import normalize_readonly_mounts
+        from .readonly_mounts import verify_junction
+
+        try:
+            normalize_readonly_mounts([{"target": key, "source": key} for key in mounts])
+            for target, mirror in mounts.items():
+                verify_junction(root / target, Path(mirror))
+        except (OSError, ValueError, TypeError):
+            raise VerifyHookError("readonly_mount_tampered") from None
     entries: list[list[str]] = []
     file_count = 0
     dir_count = 0
@@ -1295,10 +1353,11 @@ def compute_worktree_content_sha256(
     def _walk_err(err: OSError) -> None:
         raise VerifyHookError("verify_hook_config_invalid") from err
 
+    mount_paths = {Path(target) for target in mounts}
     for parent_name, dirs, files in os.walk(root, onerror=_walk_err, followlinks=False):
         _check_budget()
         parent = Path(parent_name)
-        dirs.sort()
+        dirs[:] = sorted(name for name in dirs if (parent / name).relative_to(root) not in mount_paths)
         files.sort()
         if parent == root and ".git" in dirs:
             if include_layout or _is_reparse_or_symlink(parent / ".git"):
@@ -1364,6 +1423,7 @@ def _execute_resolved_checks(
     deadline_mono: float | None = None,
     cancelled: Any = None,
     windows_runner=None,
+    readonly_mounts=None,
 ) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     mutated_worktree = False
@@ -1371,7 +1431,8 @@ def _execute_resolved_checks(
     candidate_sha_before = ""
     try:
         candidate_sha_before = compute_worktree_content_sha256(
-            root, deadline_mono=deadline_mono, cancelled=cancelled
+            root, deadline_mono=deadline_mono, cancelled=cancelled,
+            **({"readonly_mounts": readonly_mounts} if readonly_mounts else {}),
         )
     except VerifyHookError as exc:
         hash_error_code = exc.code
@@ -1391,7 +1452,8 @@ def _execute_resolved_checks(
                 break
             try:
                 cur_sha = compute_worktree_content_sha256(
-                    root, deadline_mono=deadline_mono, cancelled=cancelled
+                    root, deadline_mono=deadline_mono, cancelled=cancelled,
+                    **({"readonly_mounts": readonly_mounts} if readonly_mounts else {}),
                 )
             except VerifyHookError as exc:
                 hash_error_code = exc.code
@@ -1445,16 +1507,42 @@ def _execute_resolved_checks(
 
 
 _FAILURE_KEYS = {"checkName", "exitCode", "mutatedWorktree", "timedOut", "outputPreview"}
-_FAILURE_PATH = re.compile(r"(?i)(?<![a-z0-9])(?:[a-z]:[\\/]|[\\/]{2})[^\n]*")
+_FAILURE_PATH = re.compile(r"(?i)(?<![a-z0-9])(?:[a-z]:[\\/]|[\\/]{2})[^\s\"'<>|;:,)]+")
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_FAILURE_ANCHOR = re.compile(r"(?i)short test summary info|(?:FAILED|ERROR) |"
+                             r"AssertionError|ImportError|TypeError|SyntaxError|Traceback \(most recent call last\):")
+FAILURE_PREVIEW_CHARS = 1500
+FAILURE_JSON_BYTES = 2800
 
 
-def _safe_failure_text(value: str) -> str:
+def _safe_failure_text(value: str, *, worktree_root=None, python_roots=None, home_root=None) -> str:
     from .readable_diff import redact_secrets_only
 
     text = _ANSI_ESCAPE.sub("", value.replace("\r\n", "\n"))
     text = "".join(c for c in text if c in "\n\t" or not unicodedata.category(c).startswith("C"))
-    return _FAILURE_PATH.sub("[local path]", redact_secrets_only(text)).strip()
+    text = redact_secrets_only(text)
+    roots = [(worktree_root, "<repo>")]
+    roots.extend((path, "<python>") for path in (python_roots or (sys.prefix, sys.base_prefix)))
+    roots.extend((path, "<home>") for path in (home_root or Path.home(), os.environ.get("USERPROFILE")))
+    for root, replacement in sorted(roots, key=lambda item: -len(str(item[0] or ""))):
+        if not root:
+            continue
+        parts = re.split(r"[\\/]", str(root).rstrip("\\/"))
+        pattern = r"(?<![a-z0-9_])" + r"[\\/]".join(map(re.escape, parts))
+        pattern += r"(?:[\\/]|(?=$|[\s\"'<>|;:,)]))"
+        text = re.sub(pattern, replacement + "/", text, flags=re.I)
+    return _FAILURE_PATH.sub("[local path]", text).strip()
+
+
+def _failure_excerpt(text: str) -> str:
+    last = None
+    for anchor in _FAILURE_ANCHOR.finditer(text):
+        last = anchor
+    if last is not None:
+        start = text.rfind("\n", 0, last.start()) + 1
+        if len(text) - start <= FAILURE_PREVIEW_CHARS:
+            return text[start:].strip()
+    return text[-FAILURE_PREVIEW_CHARS:].strip()
 
 
 def valid_verify_failure(value: Any) -> bool:
@@ -1463,15 +1551,15 @@ def valid_verify_failure(value: Any) -> bool:
     name, preview, code = value["checkName"], value["outputPreview"], value["exitCode"]
     return (
         isinstance(name, str) and 0 < len(name) <= 64 and "\n" not in name and "\t" not in name
-        and isinstance(preview, str) and len(preview) <= 600
+        and isinstance(preview, str) and len(preview) <= FAILURE_PREVIEW_CHARS
         and _safe_failure_text(name) == name and _safe_failure_text(preview) == preview
         and (code is None or type(code) is int and -(2**31) <= code < 2**32)
         and type(value["mutatedWorktree"]) is bool and type(value["timedOut"]) is bool
-        and len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= 1200
+        and len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= FAILURE_JSON_BYTES
     )
 
 
-def verify_failure_from_checks(result: dict, *, require_all=False) -> dict | None:
+def verify_failure_from_checks(result: dict, *, require_all=False, worktree_root=None) -> dict | None:
     checks = result.get("checks", [])
     failure = next((check for check in checks if check.get("mutatedWorktree")), None)
     if failure is None:
@@ -1479,7 +1567,9 @@ def verify_failure_from_checks(result: dict, *, require_all=False) -> dict | Non
     if failure is None:
         return None
     name = _safe_failure_text(str(failure.get("name") or "verify")).replace("\n", " ").replace("\t", " ")
-    preview = _safe_failure_text(str(failure.get("outputPreview") or ""))
+    preview = _failure_excerpt(_safe_failure_text(
+        str(failure.get("outputPreview") or ""), worktree_root=worktree_root,
+    ))
     value = {
         "checkName": name[:64].strip() or "verify",
         "exitCode": failure.get("exitCode"),
@@ -1488,12 +1578,12 @@ def verify_failure_from_checks(result: dict, *, require_all=False) -> dict | Non
         "outputPreview": "",
     }
     # Truncation must respect the serialized byte budget and preserve redaction.
-    preview = preview[:600].rstrip()
+    preview = preview.strip()
     while preview:
         value["outputPreview"] = preview
         if valid_verify_failure(value):
             return value
-        preview = preview[:-1].rstrip()
+        preview = preview[1:].lstrip()
     value["outputPreview"] = ""
     return value if valid_verify_failure(value) else None
 
@@ -1515,6 +1605,7 @@ def run_lease_verify_hooks(
     deadline_mono: float | None = None,
     cancelled: Any = None,
     windows_runner=None,
+    readonly_mounts=None,
 ) -> dict[str, Any]:
     """Run declarative verify checks purely from coordinator-supplied lease verifyMaterial (zero staging.git ACL)."""
     if isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int) or max_output_bytes <= 0:
@@ -1538,6 +1629,19 @@ def run_lease_verify_hooks(
     cfg_sha = verify_material.get("configSha256")
     min_req = verify_material.get("minRequired")
     raw_checks = verify_material.get("checks")
+    raw_python_paths = verify_material.get("verifyPythonPath", [])
+    from .dispatch_spec import normalize_exclusive_path
+
+    try:
+        if not isinstance(raw_python_paths, list) or len(raw_python_paths) > 4:
+            raise ValueError
+        python_paths = []
+        for relative in raw_python_paths:
+            if normalize_exclusive_path(relative) != relative:
+                raise ValueError
+            python_paths.append(_validate_contained_path(root, relative, expect_dir=True))
+    except (OSError, ValueError, VerifyHookError):
+        raise VerifyHookError("verify_hook_config_invalid") from None
     if (not isinstance(cfg_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", cfg_sha)
             or type(min_req) is not int or min_req < 0
             or not isinstance(raw_checks, Sequence) or isinstance(raw_checks, (str, bytes))
@@ -1568,6 +1672,12 @@ def run_lease_verify_hooks(
         if chk["name"] in seen_names:
             raise VerifyHookError("verify_hook_config_invalid")
         seen_names.add(chk["name"])
+        if python_paths and chk["command"][0].casefold() in {"python", "python.exe", "python3", "python3.exe"}:
+            chk["python_paths"] = python_paths
+        if chk["command"][0].casefold() in {"node", "node.exe"} and os.name == "nt":
+            _validate_node_entry(root, chk, readonly_mounts or {})
+            trusted_node_executable()
+            chk["protected_node"] = True
         resolved_checks.append(chk)
     if sum(1 for item in resolved_checks if item["required"]) != min_req:
         raise VerifyHookError("verify_hook_config_invalid")
@@ -1579,6 +1689,7 @@ def run_lease_verify_hooks(
         deadline_mono=deadline_mono,
         cancelled=cancelled,
         **({"windows_runner": windows_runner} if windows_runner is not None else {}),
+        readonly_mounts=readonly_mounts,
     )
 
 
@@ -1588,7 +1699,6 @@ _CARD_VERIFY_MAX_ARG_LEN = 240
 _CARD_VERIFY_TIMEOUT_SEC = 180
 _SHELL_META_RE = re.compile(r"[;&|`$<>()%^]|\r|\n|\x00")
 _PYTHON_FORBIDDEN_FLAGS = frozenset({"-c", "--command"})
-_NODE_FORBIDDEN_FLAGS = frozenset({"-e", "--eval", "-p", "--print", "-r", "--require", "--import"})
 _GIT_FORBIDDEN_FLAGS = frozenset({"-c", "--config-env", "--exec-path", "--git-dir", "--work-tree"})
 
 
@@ -1614,17 +1724,39 @@ def _validate_card_argv_safety(argv: list[str]) -> None:
                     or low.startswith("--command=")):
                 raise ValueError("invalid_cli_card_verify_commands")
     elif exe in ("node", "node.exe"):
-        for arg in args:
-            low = arg.casefold()
-            if (low in _NODE_FORBIDDEN_FLAGS
-                    or any(low.startswith(flag + "=") for flag in ("--eval", "--print", "--require", "--import"))):
-                raise ValueError("invalid_cli_card_verify_commands")
+        # The executable's first argument must be the script. Flags following
+        # the script belong to that script (for example, tsc -p tsconfig.json).
+        if not args or args[0].startswith("-"):
+            raise ValueError("invalid_cli_card_verify_commands")
     elif exe in ("git", "git.exe"):
         for arg in args:
             low = arg.casefold()
             if (low in _GIT_FORBIDDEN_FLAGS
                     or any(low.startswith(flag + "=") for flag in _GIT_FORBIDDEN_FLAGS)):
                 raise ValueError("invalid_cli_card_verify_commands")
+
+
+def _validate_node_entry(root, check, mounts):
+    from .readonly_mounts import verify_junction
+
+    command = check["command"]
+    try:
+        _validate_card_argv_safety(command)
+        relative = Path(command[1])
+        if relative.is_absolute() or relative.drive or ".." in relative.parts:
+            raise ValueError
+        script = Path(check["cwd"]) / relative
+        for rel_target, mirror in mounts.items():
+            target = root / rel_target
+            if script.is_relative_to(target):
+                mirror = Path(mirror)
+                verify_junction(target, mirror)
+                _validate_contained_path(mirror, script.relative_to(target), expect_dir=False)
+                break
+        else:
+            _validate_contained_path(root, script, expect_dir=False)
+    except (OSError, ValueError, VerifyHookError):
+        raise VerifyHookError("verify_hook_config_invalid") from None
 
 
 def normalize_card_verify_commands(raw_commands: Any) -> list[list[str]]:
@@ -1637,7 +1769,8 @@ def normalize_card_verify_commands(raw_commands: Any) -> list[list[str]]:
     for entry in raw_commands:
         if isinstance(entry, str):
             text = entry.strip()
-            if not text or len(text) > 512 or "\\" in text or _SHELL_META_RE.search(text) or _has_control_or_bidi(text):
+            shell_check = re.sub(r'(?<!\S)<temp>(?!\S)', "", text)
+            if not text or len(text) > 512 or "\\" in text or _SHELL_META_RE.search(shell_check) or _has_control_or_bidi(text):
                 raise ValueError("invalid_cli_card_verify_commands")
             try:
                 argv = shlex.split(text, posix=True)
@@ -1649,7 +1782,8 @@ def normalize_card_verify_commands(raw_commands: Any) -> list[list[str]]:
             raise ValueError("invalid_cli_card_verify_commands")
         if (not isinstance(argv, list) or not 1 <= len(argv) <= _CARD_VERIFY_MAX_ARGS
                 or any(not isinstance(a, str) or not a.strip() or len(a) > _CARD_VERIFY_MAX_ARG_LEN
-                       or _SHELL_META_RE.search(a) or _has_control_or_bidi(a) for a in argv)
+                       or (_SHELL_META_RE.search(a) and a != "<temp>") or _has_control_or_bidi(a) for a in argv)
+                or ("<temp>" in argv[1:] and argv[0].casefold() not in ("node", "node.exe"))
                 or "/" in argv[0] or "\\" in argv[0] or ":" in argv[0]):
             raise ValueError("invalid_cli_card_verify_commands")
         try:
@@ -1664,9 +1798,10 @@ def normalize_card_verify_commands(raw_commands: Any) -> list[list[str]]:
 def merge_verify_material(
     repo_material: dict[str, Any] | None,
     card_verify_commands: list[list[str]] | None,
+    verify_python_path: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Merge frozen repo declarative verifyMaterial with High-IL approved per-card verifyCommands."""
-    if not card_verify_commands:
+    if not card_verify_commands and (not verify_python_path or not repo_material):
         return repo_material
     checks: list[dict[str, Any]] = []
     existing_names: set[str] = set()
@@ -1677,7 +1812,7 @@ def merge_verify_material(
                 if isinstance(c.get("name"), str):
                     existing_names.add(c["name"])
     seq = 1
-    for argv in card_verify_commands:
+    for argv in card_verify_commands or ():
         while f"card-verify-{seq}" in existing_names:
             seq += 1
         name = f"card-verify-{seq}"
@@ -1695,7 +1830,8 @@ def merge_verify_material(
     canonical_payload = json.dumps(
         {
             "repoConfigSha256": (repo_material or {}).get("configSha256", "") if isinstance(repo_material, dict) else "",
-            "cardVerifyCommands": [list(cmd) for cmd in card_verify_commands],
+            "cardVerifyCommands": [list(cmd) for cmd in card_verify_commands or ()],
+            **({"verifyPythonPath": verify_python_path} if verify_python_path else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -1706,28 +1842,31 @@ def merge_verify_material(
         "configSha256": merged_sha,
         "minRequired": min_req,
         "checks": checks,
+        **({"verifyPythonPath": verify_python_path} if verify_python_path else {}),
     }
 
 
 def merge_verify_material_info(
     repo_decl_info: tuple[str, int] | None,
     card_verify_commands: list[list[str]] | None,
+    verify_python_path: list[str] | None = None,
 ) -> tuple[str, int] | None:
     """Compute the exact (configSha256, minRequired) pair matching merge_verify_material."""
-    if not card_verify_commands:
+    if not card_verify_commands and (not verify_python_path or repo_decl_info is None):
         return repo_decl_info
     repo_sha = repo_decl_info[0] if repo_decl_info is not None else ""
     repo_req = repo_decl_info[1] if repo_decl_info is not None else 0
     canonical_payload = json.dumps(
         {
             "repoConfigSha256": repo_sha,
-            "cardVerifyCommands": [list(cmd) for cmd in card_verify_commands],
+            "cardVerifyCommands": [list(cmd) for cmd in card_verify_commands or ()],
+            **({"verifyPythonPath": verify_python_path} if verify_python_path else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")
-    return hashlib.sha256(canonical_payload).hexdigest(), repo_req + len(card_verify_commands)
+    return hashlib.sha256(canonical_payload).hexdigest(), repo_req + len(card_verify_commands or ())
 
 
 def run_frozen_verify_hooks(

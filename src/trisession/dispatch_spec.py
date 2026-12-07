@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Mapping
+from pathlib import PureWindowsPath
 
 
 MAX_DISPATCH_TEXT = 8000
@@ -12,6 +13,7 @@ CARD_ID = re.compile(r"[a-z0-9][a-z0-9._-]{1,47}")
 POOL_FIELDS = frozenset(("cards", "rescueByLead", "allowPartialAcceptance"))
 CARD_TIMEOUT_MIN = 300
 CARD_TIMEOUT_MAX = 2700
+MAX_CARD_SUMMARY = 3000
 POOL_ROLES = frozenset(("codex", "antigravity", "dsh", "kimicode", "opencode", "zcode"))
 
 
@@ -54,7 +56,7 @@ def normalize_dispatch_pool(spec: Mapping) -> dict:
         raise DispatchSpecError("invalid_cli_card_policy", field="cards")
     seen_ids, all_paths, normalized = set(), [], []
     required = {"cardId", "title", "eligibleRoles", "paths", "summary"}
-    optional = {"maxAttempts", "verifyCommands", "timeoutSeconds"}
+    optional = {"maxAttempts", "verifyCommands", "timeoutSeconds", "handoffMode", "verifyPythonPath"}
     for idx, card in enumerate(cards):
         if not isinstance(card, dict) or not required <= card.keys() <= required | optional:
             bad_keys = sorted(set(card.keys()) - (required | optional))[:16] if isinstance(card, dict) else []
@@ -76,14 +78,14 @@ def normalize_dispatch_pool(spec: Mapping) -> dict:
                 length=len(title.strip()) if isinstance(title, str) else 0,
                 maxLength=160,
             )
-        if (not isinstance(summary, str) or not 1 <= len(summary.strip()) <= 1200
+        if (not isinstance(summary, str) or not 1 <= len(summary.strip()) <= MAX_CARD_SUMMARY
                 or any(ord(c) < 32 and c not in "\t\n\r" for c in summary)):
             raise DispatchSpecError(
                 "invalid_cli_card_text",
                 cardId=cid,
                 field="summary",
                 length=len(summary.strip()) if isinstance(summary, str) else 0,
-                maxLength=1200,
+                maxLength=MAX_CARD_SUMMARY,
             )
         if not isinstance(paths, list) or not 1 <= len(paths) <= 8:
             raise DispatchSpecError("invalid_cli_write_paths", cardId=cid, field="paths")
@@ -123,8 +125,59 @@ def normalize_dispatch_pool(spec: Mapping) -> dict:
             entry["timeoutSeconds"] = timeout
         if verify_cmds:
             entry["verifyCommands"] = verify_cmds
+        if "handoffMode" in card:
+            if card["handoffMode"] not in ("warm", "cold"):
+                raise DispatchSpecError("bad_card_handoff_mode", cardId=cid, field="handoffMode")
+            entry["handoffMode"] = card["handoffMode"]
+        if "verifyPythonPath" in card:
+            raw_paths = card["verifyPythonPath"]
+            try:
+                if not isinstance(raw_paths, list) or len(raw_paths) > 4:
+                    raise ValueError
+                python_paths = [normalize_exclusive_path(path) for path in raw_paths]
+                if python_paths != raw_paths or len({path.casefold() for path in python_paths}) != len(python_paths):
+                    raise ValueError
+            except ValueError:
+                raise DispatchSpecError("bad_verify_python_path", cardId=cid, field="verifyPythonPath") from None
+            entry["verifyPythonPath"] = python_paths
         normalized.append(entry)
     return {"cards": normalized, **options}
+
+
+def normalize_readonly_mounts(value, *, frozen=False):
+    if not isinstance(value, list) or len(value) > 4:
+        raise ValueError("invalid_readonly_mounts")
+    result = []
+    expected = {"target", "source", "fingerprint", "contentSha256"} if frozen else {"target", "source"}
+    for mount in value:
+        if not isinstance(mount, dict) or set(mount) != expected:
+            raise ValueError("invalid_readonly_mounts")
+        target = normalize_exclusive_path(mount["target"])
+        source = mount["source"]
+        if isinstance(source, str) and re.match(r"^[a-zA-Z]:[\\/]", source):
+            path = PureWindowsPath(source)
+            if (not path.is_absolute() or len(path.parts) < 2 or len(source) > 260
+                    or any(part in (".", "..") or not part.strip() or part.endswith((" ", "."))
+                           or re.search(r'[<>:"|?*\x00-\x1f]', part)
+                           or _WINDOWS_DEVICE.fullmatch(part) for part in path.parts[1:])):
+                raise ValueError("invalid_readonly_mounts")
+            source = str(path)
+        else:
+            clean_source = normalize_exclusive_path(source)
+            if clean_source != source:
+                raise ValueError("invalid_readonly_mounts")
+        item = {"target": target, "source": source}
+        if (mount["target"] != target or (frozen and item["source"] != mount["source"])
+                or any(paths_overlap(target, prior["target"]) for prior in result)):
+            raise ValueError("invalid_readonly_mounts")
+        if frozen:
+            for key in ("fingerprint", "contentSha256"):
+                value = mount[key]
+                if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                    raise ValueError("invalid_readonly_mounts")
+                item[key] = value
+        result.append(item)
+    return result
 
 
 def overlap_details(current, previous, *, kind, ref="", left_prefix="", right_prefix=""):

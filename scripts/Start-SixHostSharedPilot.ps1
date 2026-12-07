@@ -638,6 +638,10 @@ try {
         New-ProtectedDirectory (Join-Path $root $folder) @{$serviceSid=$rights}
     }
     if ($InstallProduction) {
+        New-ProtectedDirectory (Join-Path $root 'readonly_mounts') @{$serviceSid='Modify'}
+        Add-Traversal (Join-Path $root 'readonly_mounts') $desktopSid $desktopTraversal
+        Add-Traversal (Join-Path $root 'readonly_mounts') $verifierSid $desktopTraversal
+        Add-Traversal (Join-Path $root 'readonly_mounts') 'S-1-15-2-1' $desktopTraversal
         Add-Traversal (Join-Path $root 'attempts') $desktopSid $desktopTraversal
         Add-Traversal (Join-Path $root 'attempts') $verifierSid $desktopTraversal
         Add-Traversal (Join-Path $root 'attempts') 'S-1-15-2-1' $desktopTraversal

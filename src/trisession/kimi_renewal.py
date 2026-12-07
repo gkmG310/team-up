@@ -105,10 +105,14 @@ def _read_credential(profile: ManagedProfile) -> bytes | None:
     return _read(profile.root, profile.credential)
 
 
-def due_for_renewal(profile: ManagedProfile) -> bool:
+def credential_digest(profile: ManagedProfile) -> str:
+    return hashlib.sha256(_read_credential(profile) or b"").hexdigest()
+
+
+def due_for_renewal(profile: ManagedProfile, *, force_on_401: bool = False) -> bool:
     entry = _token_fields(_read_credential(profile))
     expiry = token_expiry(entry)
-    return _secret(entry, "refresh_token") and (not _secret(entry, "access_token") or
+    return _secret(entry, "refresh_token") and (force_on_401 or not _secret(entry, "access_token") or
                                                 (expiry is not None and expiry <= time.time() + 30))
 
 
@@ -181,7 +185,8 @@ def _credential_transaction(profile: ManagedProfile, expected: bytes | None, *, 
             kernel.CloseHandle(transaction)
 
 
-def run_login(home: Path, *, region: str, mode: str, launch, cancelled, saw_challenge) -> bool:
+def run_login(home: Path, *, region: str, mode: str, launch, cancelled, saw_challenge,
+              force_on_401: bool = False, expected_digest: str | None = None) -> bool:
     """Pass an isolated profile to the official CLI. Return whether the credential changed."""
     if mode not in ("renew", "switch"):
         raise ValueError("invalid Kimi login mode")
@@ -189,6 +194,8 @@ def run_login(home: Path, *, region: str, mode: str, launch, cancelled, saw_chal
     if region != profile.region:
         raise KimiAuthError("kimi_region_mismatch")
     before = _read_credential(profile)
+    if force_on_401 and hashlib.sha256(before or b"").hexdigest() != expected_digest:
+        raise KimiAuthError("kimi_credential_changed")
     if mode == "renew" and not _secret(_token_fields(before), "refresh_token"):
         raise KimiAuthError("kimi_renewal_required")
 
@@ -202,7 +209,12 @@ def run_login(home: Path, *, region: str, mode: str, launch, cancelled, saw_chal
             (stage / "device_id").write_bytes(device)
         if mode == "renew":
             target.parent.mkdir()
-            target.write_bytes(before)
+            staged = before
+            if force_on_401:
+                # The official login command can refresh an expired token in the
+                # disposable profile; the native credential remains fenced by CAS.
+                staged = json.dumps({**_token_fields(before), "expires_at": 1}).encode("utf-8")
+            target.write_bytes(staged)
 
         def authenticate() -> bytes:
             outcome = launch(stage, region, 60 if mode == "renew" else 300)
