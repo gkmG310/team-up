@@ -49,7 +49,7 @@ def included(path: Path) -> bool:
     if rel.parts[0] in ("src", "scripts", "docs", "config", "mcp"):
         if "__pycache__" in rel.parts:
             return False
-    return path.suffix in (".py", ".md", ".json", ".cmd", ".js", ".css", ".html",
+    return path.suffix in (".py", ".md", ".json", ".cmd", ".js", ".cjs", ".css", ".html",
                            ".ps1", ".txt", ".sha256", ".toml", ".yaml", ".yml") or path.name in (
         "LICENSE", "README.md", "THIRD-PARTY-NOTICES.md")
 

@@ -718,7 +718,7 @@ def _compose_draft(turns: list[str]) -> dict[str, Any]:
         scope_parts.extend(entries["scope"])
         for role in removed:
             plan.pop(role, None)
-        plan.update({role: "\n".join(entries[role])[:1200] for role in SHARED_ROLE_NAMES if role in entries})
+        plan.update({role: "\n".join(entries[role])[:3000] for role in SHARED_ROLE_NAMES if role in entries})
     scope = "\n".join(scope_parts) or turns[0].strip()
     title = title or scope.splitlines()[0]
     title = re.split(r"[。！？!?]", title, maxsplit=1)[0].strip() or title
@@ -3379,7 +3379,7 @@ def make_handler(
                     paths = [normalize_exclusive_path(path) for path in paths]
                     if paths and role == lead and lead != "codex":
                         raise ValueError("invalid_cli_write_paths")
-                    plan[role] = project_store._non_empty_text(worker["summary"], "summary", 1200)
+                    plan[role] = project_store._non_empty_text(worker["summary"], "summary", 3000)
                     if paths:
                         exclusive[role] = paths
                 if lead not in plan or (len(plan) == 1 and lead != "codex"):

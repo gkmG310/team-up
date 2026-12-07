@@ -560,7 +560,7 @@ def propose(service, deployment, request, session):
             continue
         item: dict[str, Any] = {
             "participant": role,
-            "task_role": _text(request["plan"][role], 1200),
+            "task_role": _text(request["plan"][role], 3000),
             "write_scope": "scope:merge" if role == lead else (
                 "scope:readonly" if (role == "codex" or "blueprintDigest" in request) and role not in clean_ep
                 else "scope:branch"),

@@ -241,6 +241,39 @@ class DispatchPoolTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pool_approval_changed"):
             projection(self.conn, "test-pool", {**self.approved, "allowPartialAcceptance": False})
 
+    def test_refunded_rescue_can_be_skipped_and_worker_failure_is_signed(self):
+        from trisession.dispatch_pool import _ensure_runs_schema
+
+        self.take("dsh", "a")
+        self.stopped_failure("dsh", "a", "verify_hook_config_invalid")
+        self.assertEqual(self.finish("dsh", "a", reason="verify_hook_config_invalid"), "failed_exhausted")
+        self.take("opencode", "b")
+        self.verified_handback("opencode", "b")
+        self.assertEqual(self.finish("opencode", "b"), "passed")
+        for run in ("c", "d", "e"):
+            self.take("dsh", run)
+            self.stopped_failure("dsh", run, "verify_hook_failed")
+            self.finish("dsh", run, reason="verify_hook_failed")
+        rescue = self.take("codex", "f")
+        self.assertEqual(rescue["cardId"], "fast-next")
+        self.stopped_failure("codex", "f", "headless_runner_interrupted")
+        self.assertEqual(self.finish("codex", "f", reason="headless_runner_interrupted"), "failed_exhausted")
+        self.conn.execute("BEGIN IMMEDIATE")
+        pointed = self.conn.execute(
+            "SELECT run_key FROM dispatch_pool_cards WHERE task_id='test-pool' AND card_id='fast-next'"
+        ).fetchone()[0]
+        self.assertEqual(pointed, "e" * 64)
+        _ensure_runs_schema(self.conn)
+        self.conn.execute(
+            "UPDATE dispatch_pool_runs SET rescue_skip='lead_offline_or_unconfigured' WHERE task_id=? AND run_key=?",
+            ("test-pool", pointed),
+        )
+        material = final_material(self.conn, "test-pool", self.approved)
+        self.assertTrue(material["partialSuccess"])
+        failed = next(item for item in material["cards"] if item["cardId"] == "fast-next")
+        self.assertEqual((failed["runKey"], failed["reasonCode"]), ("e" * 64, "verify_hook_failed"))
+        self.conn.rollback()
+
     def test_failed_role_cools_down_then_yields_retry_to_untried_online_role(self):
         from unittest.mock import patch
 

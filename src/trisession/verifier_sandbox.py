@@ -123,15 +123,23 @@ def profile_path(appcontainer: AppContainer) -> Path:
         release(pointer)
 
 
-def verification_environment(box: AppContainer, system_root: Path) -> dict[str, str]:
-    # Windows uses the original LocalAppData root to construct the child's
-    # redirected AppContainer LocalAppData and Temp paths.
+def verification_temp(box: AppContainer) -> Path:
     folder = profile_path(box)
     if (not folder.is_absolute() or folder.name.casefold() != "ac"
             or folder.parents[1].name.casefold() != "packages"):
         raise PermissionError("verifier_profile_path_unverified")
-    (folder / "Temp").mkdir(exist_ok=True)
-    local = folder.parents[2]
+    temp = folder / "Temp"
+    temp.mkdir(exist_ok=True)
+    if temp.is_symlink() or bool(getattr(temp.lstat(), "st_file_attributes", 0) & 0x400):
+        raise PermissionError("verifier_profile_path_unverified")
+    return temp
+
+
+def verification_environment(box: AppContainer, system_root: Path) -> dict[str, str]:
+    # Windows uses the original LocalAppData root to construct the child's
+    # redirected AppContainer LocalAppData and Temp paths. Argv does not get
+    # this environment redirection and uses verification_temp directly.
+    local = verification_temp(box).parents[3]
     return {
         "SystemRoot": str(system_root), "WINDIR": str(system_root),
         "PATH": str(system_root / "System32"),

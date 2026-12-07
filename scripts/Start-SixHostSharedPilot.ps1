@@ -534,6 +534,20 @@ if ($InstallProduction) {
         $headlessCli['zcode'] = @{path=$zPath; sha256=$zEntry.sha256; entrySha256=$zEntry.entrySha256; providerSha256=$zEntry.providerSha256; version=$zEntry.version}
     }
 }
+$verifierNodeSource = $null
+if ($InstallProduction -and $null -ne $pins.PSObject.Properties['verifierNodeSha256']) {
+    if ($pins.verifierNodeSha256 -isnot [string] -or $pins.verifierNodeSha256 -cnotmatch '^[a-f0-9]{64}\z') {
+        throw 'Verifier Node runtime pin is invalid.'
+    }
+    $verifierNodeSource = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'nodejs\node.exe'
+    Assert-NoReparseAncestor -TargetPath $verifierNodeSource
+    $signature = Get-AuthenticodeSignature -LiteralPath $verifierNodeSource
+    if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or
+        $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -cne 'OpenJS Foundation' -or
+        (Get-FileHash -LiteralPath $verifierNodeSource -Algorithm SHA256).Hash -ine $pins.verifierNodeSha256) {
+        throw 'Verifier Node runtime failed OpenJS signature or hash verification.'
+    }
+}
 if ($ValidateOnly) {
     foreach ($name in $bundleFiles) {
         if ((Get-FileHash -LiteralPath (Join-Path $Bundle $name)).Hash -ne $pins.files.$name) {
@@ -705,6 +719,24 @@ try {
         Expand-SafeArchive (Join-Path $prep 'candidate.zip') $destination
         Expand-SafeArchive (Join-Path $prep 'runtime.zip') $destination 'runtime/'
         Set-TrustedOwner $destination
+    }
+    if ($verifierNodeSource) {
+        $nodeRoot = Join-Path $root 'verifier-node'
+        New-ProtectedDirectory $nodeRoot @{$serviceSid='ReadAndExecute';$verifierSid='ReadAndExecute'}
+        $nodeAcl = Get-Acl -LiteralPath $nodeRoot
+        $nodeAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($serviceSid), 'ReadAndExecute,ChangePermissions',
+            'None', 'None', 'Allow'))
+        Set-Acl -LiteralPath $nodeRoot -AclObject $nodeAcl
+        Copy-Pinned $verifierNodeSource (Join-Path $nodeRoot 'node.exe') $pins.verifierNodeSha256
+        $bridge = Join-Path $verifierPackage 'src\trisession\verifier_vite_bridge.cjs'
+        $bridgeHash = (Get-FileHash -LiteralPath $bridge -Algorithm SHA256).Hash.ToLowerInvariant()
+        Copy-Pinned $bridge (Join-Path $nodeRoot 'verifier_vite_bridge.cjs') $bridgeHash
+        $nodePins = @{'node.exe'=$pins.verifierNodeSha256;'verifier_vite_bridge.cjs'=$bridgeHash}
+        $nodePinsPath = Join-Path $root 'verifier-config\node-pins.json'
+        [IO.File]::WriteAllText($nodePinsPath, ($nodePins | ConvertTo-Json -Compress), [Text.Encoding]::ASCII)
+        Set-TrustedOwner $nodePinsPath
+        Set-TrustedOwner $nodeRoot
     }
     Publish-PreloadClients
     Write-Host ('Preload five host configurations from ' + (Join-Path $root 'public\preload'))

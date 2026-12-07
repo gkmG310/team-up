@@ -226,17 +226,29 @@ def _ordered_cards(conn, task_id, approved):
     definitions = pool["cards"]
     skip = "r.rescue_skip" if "rescue_skip" in _run_column_names(conn) else "NULL"
     rows = conn.execute(
-        f"SELECT c.card_id,c.ordinal,c.state,c.role,c.attempt,c.run_key,c.reason,{skip} "
+        f"SELECT c.card_id,c.ordinal,c.state,c.role,c.attempt,c.run_key,c.reason,{skip},r.rescue,r.outcome_state,r.reason "
         "FROM dispatch_pool_cards c LEFT JOIN dispatch_pool_runs r ON c.task_id=r.task_id AND c.run_key=r.run_key "
         "WHERE c.task_id=? ORDER BY c.ordinal", (task_id,),
     ).fetchall()
     if [(row[0], row[1]) for row in rows] != [(card["cardId"], i) for i, card in enumerate(definitions)]:
         raise ValueError("pool_approval_changed")
-    return [
-        {**card, "state": row[2], "assignedRole": row[3], "attempt": row[4],
-         "runKey": row[5], "reasonCode": row[6], "rescueSkip": row[7]}
-        for card, row in zip(definitions, rows, strict=True)
-    ]
+    cards = []
+    for card, row in zip(definitions, rows, strict=True):
+        card_id, _, state, role, attempt, run, reason, rescue_skip, rescue, outcome, run_reason = row
+        if state == "failed_exhausted" and rescue == 1 and outcome == "queued" and run_reason in _INTERRUPTED_REASONS:
+            # Older ledgers kept the pointer to the refunded rescue. The
+            # corresponding terminal worker row still supplies stop evidence.
+            prior = conn.execute(
+                f"SELECT r.run_key,{skip} FROM dispatch_pool_runs r WHERE r.task_id=? AND r.card_id=? "
+                "AND r.rescue=0 AND r.outcome_state='failed_exhausted' AND r.role=? AND r.reason=? "
+                "ORDER BY r.attempt DESC LIMIT 1",
+                (task_id, card_id, role, reason),
+            ).fetchone()
+            if prior:
+                run, rescue_skip = prior
+        cards.append({**card, "state": state, "assignedRole": role, "attempt": attempt,
+                      "runKey": run, "reasonCode": reason, "rescueSkip": rescue_skip})
+    return cards
 
 
 def _quick_infra_failure(reason, started, ended, runtime_ms=None):
@@ -550,16 +562,16 @@ def record_outcome(conn, task_id, approved, role, run_key, *,
                 infra == 1 or interrupted_refund or (retryable and card["attempt"] < card["maxAttempts"])
             )
             run_state = card_state = "queued" if can_requeue else "failed_exhausted"
-    card_role = role
-    card_reason = reason
+    card_role, card_reason, card_run = role, reason, run_key
     if rescue and run_state == "queued":
         prior = conn.execute(
-            "SELECT role,reason FROM dispatch_pool_runs WHERE task_id=? AND card_id=? AND rescue=0 "
-            "ORDER BY attempt DESC LIMIT 1",
+            "SELECT role,reason,run_key FROM dispatch_pool_runs WHERE task_id=? AND card_id=? AND rescue=0 "
+            "AND outcome_state='failed_exhausted' ORDER BY attempt DESC LIMIT 1",
             (task_id, card["cardId"]),
         ).fetchone()
-        if prior:
-            card_role, card_reason = prior
+        if not prior:
+            raise ValueError("pool_stop_evidence_required")
+        card_role, card_reason, card_run = prior
     if infra == 1 or interrupted_refund or manual_retry_refund:
         next_attempt = max(0, int(card["attempt"]) - 1)
     else:
@@ -567,8 +579,8 @@ def record_outcome(conn, task_id, approved, role, run_key, *,
     conn.execute("UPDATE dispatch_pool_runs SET reason=?,commit_sha=?,receipt_id=?,outcome_state=?,ended_at=?,"
                  "infra_retry=?,verified_no_changes=? WHERE task_id=? AND run_key=?",
                  (reason, commit, receipt_id, run_state, ended, infra, 1 if infra == 1 else None, task_id, run_key))
-    conn.execute("UPDATE dispatch_pool_cards SET state=?,role=?,reason=?,attempt=? WHERE task_id=? AND card_id=?",
-                 (card_state, card_role, card_reason, next_attempt,
+    conn.execute("UPDATE dispatch_pool_cards SET state=?,role=?,reason=?,attempt=?,run_key=? WHERE task_id=? AND card_id=?",
+                 (card_state, card_role, card_reason, next_attempt, card_run,
                   task_id, card["cardId"]))
     return card_state
 
@@ -655,19 +667,21 @@ def final_material(conn, task_id, approved):
             for row in worker_rounds
         )
         expected = [(number, 0) for number in range(1, card["attempt"] + free + interrupted_free + manual_free + 1)]
-        if rescued:
-            expected.extend((number, 1) for number in range(1, len(rescue_rounds) + 1))
+        expected.extend((number, 1) for number in range(1, len(rescue_rounds) + 1))
+        terminal = (rescue_rounds or [None])[-1] if rescued else (worker_rounds or [None])[-1]
         free_limit = max(3, len(card["eligibleRoles"]))
         rescue_limit = min(11, _MAX_INTERRUPTED_RECOVERIES + _MAX_MANUAL_RETRIES + 1)
         if (not rounds or not worker_rounds or free > free_limit
                 or interrupted_free > _MAX_INTERRUPTED_RECOVERIES
                 or manual_free > _MAX_MANUAL_RETRIES
                 or (rescued and not (1 <= len(rescue_rounds) <= rescue_limit))
-                or (not rescued and rescue_rounds)
+                or (not rescued and rescue_rounds and (
+                    card["state"] != "failed_exhausted" or len(rescue_rounds) > _MAX_INTERRUPTED_RECOVERIES
+                    or any(row[5] != "queued" or row[6] not in _INTERRUPTED_REASONS for row in rescue_rounds)))
                 or card["attempt"] > card["maxAttempts"]
                 or [tuple(row[:2]) for row in rounds] != expected
-                or tuple(rounds[-1][2:4]) != (card["assignedRole"], card["runKey"])
-                or rounds[-1][5] != card["state"]):
+                or terminal is None or tuple(terminal[2:4]) != (card["assignedRole"], card["runKey"])
+                or terminal[5] != card["state"]):
             raise ValueError("pool_run_history_changed")
         if rescued and (worker_rounds[-1][5] != "failed_exhausted"
                         or worker_rounds[-1][6] == "verify_hook_config_invalid"):
@@ -687,7 +701,7 @@ def final_material(conn, task_id, approved):
                     or not _EXECUTION_TASK.fullmatch(execution)
                     or not _RUN.fullmatch(run)):
                 raise ValueError("pool_run_history_changed")
-            if index < len(rounds) - 1:
+            if row is not terminal:
                 expected_outcome = "failed_exhausted" if rescued and index == len(worker_rounds) - 1 else "queued"
                 if outcome != expected_outcome:
                     raise ValueError("pool_run_history_changed")

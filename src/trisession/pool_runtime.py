@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 import json
+import re
 import sqlite3
 import uuid
 
@@ -220,10 +221,20 @@ def _operation(service, deployment, execution, role, action, run):
 
 
 def _checkout_unchanged(service, attempt, root):
-    from .attempt_worktree import _git, _headless_untracked_files, _verify_tree_paths, _worktree_metadata
+    from .attempt_worktree import _git, _headless_untracked_files, _verify_tree_paths, _worktree_metadata, worktree_overlay_tree
+    from .headless_coordinator import _lease
 
     meta = service._worktree_validate(attempt, at_base=True)
     repo, base = Path(meta["staging_repo"]), meta["base"]
+    warm = _lease(attempt).get("warmInputCommit")
+    if warm:
+        if not isinstance(warm, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", warm):
+            raise ValueError("invalid warm input commit")
+        parent = _git(repo, "rev-list", "--parents", "--max-count=1", warm).split()
+        if parent != [warm.encode("ascii"), base.encode("ascii")]:
+            raise ValueError("warm input ancestry changed")
+        observed = worktree_overlay_tree(repo, root, meta["branch"], base)
+        return observed == _git(repo, "rev-parse", warm + "^{tree}").decode("ascii").strip()
     _verify_tree_paths(root)
     metadata = _worktree_metadata(repo, root, meta["branch"], base, base)
     changed = _git(repo, "diff", "--no-renames", "--name-only", "-z", base, "--", ".",
@@ -231,7 +242,7 @@ def _checkout_unchanged(service, attempt, root):
     return not changed and not _headless_untracked_files(repo, root, metadata)
 
 
-def preload_warm_handoff(service, conn, attempt, pool_run, definition) -> tuple[int, dict | None] | None:
+def preload_warm_handoff(service, conn, attempt, pool_run, definition) -> tuple[int, dict | None, str] | None:
     """Materialize an earlier stopped run into the fresh, still read-only leaf."""
     from .attempt_worktree import _git, apply_warm_worktree
 
@@ -265,8 +276,19 @@ def preload_warm_handoff(service, conn, attempt, pool_run, definition) -> tuple[
     except (DomainError, OSError, ValueError, KeyError):
         return None
     root, acl, frozen = service._manual_worktree_acl(attempt)
+    # Recover a prior interrupted preload before granting any worker access.
+    acl.seal(root, require_no_write_handles=True, expected_root=frozen)
     acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
-    if not apply_warm_worktree(repo, root, meta["branch"], base, definition["paths"], commit):
+    try:
+        applied = apply_warm_worktree(repo, root, meta["branch"], base, definition["paths"], commit)
+    except (OSError, ValueError):
+        if not _checkout_unchanged(service, attempt, root):
+            raise DomainError("headless_diff_unverified", "热接棒回退后的冷工作树未核实")
+        applied = False
+    finally:
+        acl.seal(root, require_no_write_handles=True, expected_root=frozen)
+        acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
+    if not applied:
         return None
     with service.store.connect() as update:
         update.execute(
@@ -277,7 +299,7 @@ def preload_warm_handoff(service, conn, attempt, pool_run, definition) -> tuple[
         update.commit()
     from .verify_hooks import stored_verify_failure
 
-    return number, stored_verify_failure(lease, "verify_hook_failed")
+    return number, stored_verify_failure(lease, "verify_hook_failed"), commit
 
 
 def _settle_run(service, deployment, task_id, draft, execution, role, run):
@@ -313,8 +335,9 @@ def _settle_run(service, deployment, task_id, draft, execution, role, run):
         result = {"commit": json.loads(attempt["worktree_json"])["commit"], "receipt_id": receipt["receipt_id"]}
     else:
         reason = (lease.get("diagnostic") or {}).get("reasonCode")
-        if not public_reason(reason):
-            reason = service.branch(execution, role).get("blocker")
+        blocker = service.branch(execution, role).get("blocker")
+        if blocker == "readonly_mount_tampered" or not public_reason(reason):
+            reason = blocker
         if not public_reason(reason):
             return False
         # Coordinator restart/expiry can leave a held directory with no

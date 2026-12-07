@@ -57,7 +57,7 @@ def dispatch_help():
                 "type": "object", "additionalProperties": False, "required": ["role", "paths", "summary"],
                 "properties": {"role": {"enum": roles},
                                "paths": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 131}},
-                               "summary": {"type": "string", "minLength": 1, "maxLength": 1200}}}},
+                               "summary": {"type": "string", "minLength": 1, "maxLength": 3000}}}},
             "cards": {"type": "array", "minItems": 1, "maxItems": 16, "items": {
                 "type": "object", "additionalProperties": False,
                 "required": ["cardId", "title", "eligibleRoles", "paths", "summary"],
@@ -431,7 +431,7 @@ class Workbench:
                 if not isinstance(code, str) or not re.fullmatch("[a-z0-9_]{1,80}", code) or self.token in code:
                     code = "workbench_rejected"
                 hints = {
-                    "spec_unknown_top_level_field": "spec 顶层仅支持 title、goal、scope、participants、modelOverrides、effortOverrides、executionModes；详见 dispatch --help。",
+                    "spec_unknown_top_level_field": "spec 顶层支持 title、goal、scope、participants 或 cards，以及 leadRole、useProjectReadonlyMounts、rescueByLead、allowPartialAcceptance、modelOverrides、effortOverrides、executionModes。详见 dispatch --help。",
                     "invalid_cli_participants": "participants 必须包含主控，各角色唯一，每条有 role、paths、summary。",
                     "invalid_exclusive_path": "participants[].paths 仅支持安全相对路径、目录前缀及末尾 / 或 /**。",
                     "external_write_paths_required": "外部项目至少有一名写入端的 participants[].paths 需要包含文件或目录。",
@@ -443,7 +443,7 @@ class Workbench:
                 allowed_fields = {
                     "modelOverrides", "effortOverrides", "executionModes",
                     "cards", "cardId", "title", "summary", "paths",
-                    "eligibleRoles", "maxAttempts", "verifyCommands", "timeoutSeconds",
+                    "eligibleRoles", "maxAttempts", "verifyCommands", "timeoutSeconds", "handoffMode", "verifyPythonPath",
                 }
                 details = {}
                 for field, accepted in (("role", roles), ("field", allowed_fields),

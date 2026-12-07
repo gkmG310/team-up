@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack
 import json
 from datetime import datetime
 import sys
@@ -230,7 +231,13 @@ def enqueue_pending_lease(
     bind_intent: Callable[[sqlite3.Connection, str], None] | None = None,
 ) -> dict[str, Any]:
     from .core import canonical, utcnow
+    from .verifier_node import require_installed, uses_node
 
+    if uses_node(material):
+        deployment, _ = service._load_deployment()
+        if not deployment:
+            raise PermissionError("verifier_node_identity_unverified")
+        require_installed(deployment)
     now = utcnow()
     config_sha = str(material.get("configSha256") or "")
     mat_json = canonical(dict(material))
@@ -294,6 +301,18 @@ def _verify_deadline(conn, lease_id, updated, task_id, role, attempt_no):
     return deadline
 
 
+def node_lease_access(service, material, run_id, *, grant):
+    from .verifier_node import lease_access, uses_node
+
+    if uses_node(material):
+        from .verifier_sandbox import lease_package_sid
+
+        deployment, _ = service._load_deployment()
+        if not deployment:
+            raise PermissionError("verifier_node_identity_unverified")
+        lease_access(deployment, lease_package_sid(run_id), grant=grant)
+
+
 def recover_expired_leases(service, verifier_sid, *, stopped_lease=None):
     """Revoke every expired lease before a new grant can reuse its attempt."""
     from .core import DomainError, utcnow
@@ -301,14 +320,14 @@ def recover_expired_leases(service, verifier_sid, *, stopped_lease=None):
     with service.store.connect() as conn:
         ensure_table(conn)
         rows = conn.execute(
-            "SELECT lease_id,task_id,role,attempt_no,worktree_root,expected_dev,expected_ino,state,updated_at,run_id,result_json "
+            "SELECT lease_id,task_id,role,attempt_no,worktree_root,expected_dev,expected_ino,state,updated_at,run_id,result_json,material_json "
             "FROM native_verify_leases WHERE state IN ('preparing','pending','claimed')",
         ).fetchall()
         deadlines = {
             row[0]: _verify_deadline(conn, row[0], row[8], row[1], row[2], row[3]) for row in rows
         }
     for row in rows:
-        lease_id, task_id, role, number, worktree, dev, ino, state, updated, run_id, result_json = row
+        lease_id, task_id, role, number, worktree, dev, ino, state, updated, run_id, result_json, material = row
         if state == "claimed" and (
             stopped_lease != (lease_id, run_id) or json.loads(result_json).get("namedJob") is not True
         ):
@@ -316,6 +335,7 @@ def recover_expired_leases(service, verifier_sid, *, stopped_lease=None):
         if time.time() < deadlines[lease_id] + STOP_GRACE:
             continue
         try:
+            node_lease_access(service, json.loads(material), run_id, grant=False)
             attempt = service.attempt(task_id, role, int(number))
             root, acl, frozen = service._manual_worktree_acl(attempt)
             if str(root) != worktree or frozen != (int(dev), int(ino)):
@@ -395,17 +415,28 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
                         else:
                             response["code"] = "verify_legacy_claim_stop_unverified"
                     return response
-                row = conn.execute(
+                rows = conn.execute(
                     "SELECT lease_id, task_id, role, attempt_no, worktree_root, worktree_sha256, config_sha256, "
                     "material_json, expected_dev, expected_ino, run_id, state, result_json, created_at, updated_at "
-                    "FROM native_verify_leases WHERE state='pending' ORDER BY created_at ASC LIMIT 1"
-                ).fetchone()
-                if row is None:
-                    conn.execute("COMMIT")
-                    return {"ok": True, "lease": None}
-                lease = _row_to_dict(row)
-                scope = (lease["task_id"], lease["role"], lease["attempt_no"])
-                if time.time() >= _verify_deadline(conn, lease["lease_id"], lease["updated_at"], *scope):
+                    "FROM native_verify_leases WHERE state='pending' ORDER BY created_at ASC,lease_id ASC"
+                ).fetchall()
+                for row in rows:
+                    lease = _row_to_dict(row)
+                    scope = (lease["task_id"], lease["role"], lease["attempt_no"])
+                    if time.time() >= _verify_deadline(conn, lease["lease_id"], lease["updated_at"], *scope):
+                        continue
+                    try:
+                        # No other lease is claimed. Keep the runtime grant
+                        # stable throughout this worker's pinned execution.
+                        node_lease_access(service, json.loads(lease["material_json"]), lease["run_id"], grant=True)
+                    except (OSError, ValueError, KeyError):
+                        conn.execute(
+                            "UPDATE native_verify_leases SET result_json=? WHERE lease_id=? AND state='pending'",
+                            ('{"reasonCode":"verifier_node_acl_unverified"}', lease["lease_id"]),
+                        )
+                        continue
+                    break
+                else:
                     conn.execute("COMMIT")
                     return {"ok": True, "lease": None}
                 cur = conn.execute(
@@ -487,6 +518,11 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
         expected_root = (int(lease["expected_dev"]), int(lease["expected_ino"]))
         material = json.loads(lease["material_json"])
 
+        # The toolchain grant is independent of the worktree's availability.
+        try:
+            node_lease_access(service, material, run_id, grant=False)
+        except (OSError, ValueError, KeyError):
+            return {"ok": False, "code": "verify_worktree_acl_cleanup_pending"}
         # Always revoke verifier ACL before inspecting final sealed tree integrity.
         attempt = service.attempt(lease["task_id"], lease["role"], int(lease["attempt_no"]))
         if not attempt:
@@ -504,8 +540,9 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
             acl.verify(wt_root, writable=False, expected_root=expected_root, require_no_write_handles=True)
         except Exception:
             from .headless_coordinator import _lease
+            from .verifier_node import uses_node
 
-            if _lease(attempt).get("salvageVerifierLeaseId") == lease_id:
+            if uses_node(material) or _lease(attempt).get("salvageVerifierLeaseId") == lease_id:
                 # Preserve the claimed lease for named-job reap and ACL retry.
                 return {"ok": False, "code": "verify_worktree_acl_cleanup_pending"}
             acl_err = "verify_worktree_acl_violation"
@@ -605,14 +642,13 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
 
 
 def validate_native_verify_material(material):
-    from .verify_hooks import VerifyHookError, _validate_card_argv_safety, trusted_node_executable
+    from .verify_hooks import VerifyHookError, _validate_card_argv_safety
 
     if not isinstance(material, Mapping) or not material.get("checks"):
         raise VerifyHookError("verify_hook_config_invalid")
     for check in material["checks"]:
         tool = check["command"][0].casefold()
         if tool in ("node", "node.exe"):
-            trusted_node_executable()
             try:
                 _validate_card_argv_safety(check["command"])
             except ValueError:
@@ -626,12 +662,13 @@ def execute_lease(
     *,
     allowed_executables: Iterable[str] | None = None,
     cancelled=None,
+    node_deployment: tuple[Path, str, str] | None = None,
 ) -> dict[str, Any]:
-    """Execute declarative verifyMaterial inside sealed worktree under isolated temp/PYTHONDONTWRITEBYTECODE=1."""
+    """Execute declarative verifyMaterial inside the sealed lease job."""
     from .admin_auth import directory_physical_identity
     from .readable_diff import redact_secrets_only
     from .verify_hooks import (
-        VerifyHookError, _is_reparse_or_symlink, run_lease_verify_hooks, trusted_node_executable, verify_failure_from_checks,
+        VerifyHookError, _is_reparse_or_symlink, run_lease_verify_hooks, verify_failure_from_checks, vite_verification_argv,
     )
 
     wt_root = Path(str(lease.get("worktreeRoot") or ""))
@@ -657,7 +694,11 @@ def execute_lease(
         return {**fail_base, "reasonCode": "verify_hook_config_invalid", "failedSummary": "worktree_identity_unavailable"}
 
     from .headless_job import run_headless_process
-    from .verifier_sandbox import appcontainer_profile, isolated_python_argv, lease_job_name, lease_profile_name, verification_environment
+    from .verifier_node import pinned_toolchain, uses_node
+    from .verifier_sandbox import (
+        appcontainer_profile, isolated_python_argv, lease_job_name, lease_profile_name, verification_environment,
+        verification_temp,
+    )
 
     try:
         validate_native_verify_material(lease["verifyMaterial"])
@@ -667,15 +708,27 @@ def execute_lease(
         deadline_mono = time.monotonic() + remaining
         system_root = Path(os.environ["SystemRoot"])
         python = Path(sys.executable).resolve(strict=True)
-        with appcontainer_profile(lease_profile_name(run_id), provision=True, disposable=True) as sandbox:
+        with (appcontainer_profile(lease_profile_name(run_id), provision=True, disposable=True) as sandbox,
+              ExitStack() as runtime_holds):
             env = verification_environment(sandbox, system_root)
+            node_tools = None
+            if uses_node(lease["verifyMaterial"]):
+                if node_deployment is None:
+                    raise VerifyHookError("native_verifier_tool_unavailable")
+                node_tools = runtime_holds.enter_context(pinned_toolchain(*node_deployment, sandbox.sid))
+
             def run(argv, cwd, *, python_paths=(), **kwargs):
-                executable = Path(argv[0]).resolve(strict=True)
-                if executable == python:
+                if node_tools and argv[0] == "node":
+                    node, bridge = node_tools
+                    temp = verification_temp(sandbox)
+                    isolated_argv = vite_verification_argv(
+                        node, argv[1:], root=wt_root, cwd=Path(cwd), temp=temp, bridge=bridge, isolated=True,
+                    )
+                    if isolated_argv is None:
+                        isolated_argv = [str(node), "--preserve-symlinks", "--preserve-symlinks-main",
+                                         *(str(temp) if arg == "<temp>" else arg for arg in argv[1:])]
+                elif Path(argv[0]).resolve(strict=True) == python:
                     isolated_argv = isolated_python_argv(python, argv[1:], python_paths, root=wt_root, cwd=Path(cwd))
-                elif executable == trusted_node_executable():
-                    isolated_argv = [str(executable), "--preserve-symlinks", "--preserve-symlinks-main",
-                                     *(env["TEMP"] if arg == "<temp>" else arg for arg in argv[1:])]
                 else:
                     raise PermissionError("native_verifier_tool_unavailable")
                 # Both tools run in the same zero-capability lease AppContainer and named Job.
@@ -716,6 +769,7 @@ def run_once(
     worker_id: str = "TeamUpVerifier",
     allowed_executables: Iterable[str] | None = None,
     cancelled=None,
+    node_deployment: tuple[Path, str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Poll one pending native verify lease, execute it, and return verify_finish response (or None if idle)."""
     taken = rpc_call({"op": "verify_take", "worker_id": worker_id})
@@ -735,7 +789,10 @@ def run_once(
     lease = taken.get("lease")
     if not isinstance(lease, Mapping):
         return None
-    result = execute_lease(lease, allowed_executables=allowed_executables, cancelled=cancelled)
+    result = execute_lease(
+        lease, allowed_executables=allowed_executables, cancelled=cancelled,
+        **({"node_deployment": node_deployment} if node_deployment is not None else {}),
+    )
     if not reap_lease_profile(lease["runId"]):
         return None
     return rpc_call({

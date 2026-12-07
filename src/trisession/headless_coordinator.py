@@ -1062,7 +1062,16 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
                                 pool_timeout = c_def.get("timeoutSeconds", RUN_TIMEOUT)
                                 from .pool_runtime import preload_warm_handoff
 
-                                warm_from = preload_warm_handoff(service, conn, attempt, pool_run, c_def)
+                                try:
+                                    warm_from = preload_warm_handoff(service, conn, attempt, pool_run, c_def)
+                                except (DomainError, OSError, ValueError) as exc:
+                                    code = ("readonly_mount_tampered" if str(exc) == "readonly_mount_tampered"
+                                            else "headless_diff_unverified")
+                                    diagnostic = {"reasonCode": code}
+                                    failed = _record(service, attempt, {**lease, "state": "failed",
+                                                     "diagnostic": diagnostic}, "headless.warm_handoff_blocked")
+                                    service._hold_manual_worktree(failed, reason_code=code)
+                                    return {"ok": True, "state": "blocked", "code": code}
                                 break
             if pool_run:
                 lease["poolTakeRequest"] = request_id
@@ -1070,7 +1079,8 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
                 lease["poolTimeoutSeconds"] = pool_timeout
                 lease["deadline"] = time.time() + pool_timeout + 180
                 if warm_from is not None:
-                    warm_number, warm_failure = warm_from
+                    warm_number, warm_failure, warm_commit = warm_from
+                    lease["warmInputCommit"] = warm_commit
                     warm_message = f"工作区已预载第 {warm_number} 轮合规改动，HEAD 仍为原基线。请查看 git diff 及新文件后增量修复。"
                     if warm_failure:
                         title, exit_code = warm_failure["checkName"], warm_failure["exitCode"]
@@ -1283,7 +1293,7 @@ def advance_salvage(service, deployment, attempt, lease, *, caller=None):
     lease_id = lease["salvageVerifierLeaseId"]
     with service.store.connect() as conn:
         state = conn.execute(
-            "SELECT state,result_json,run_id FROM native_verify_leases WHERE lease_id=? AND task_id=? AND role=? AND attempt_no=?",
+            "SELECT state,result_json,run_id,material_json FROM native_verify_leases WHERE lease_id=? AND task_id=? AND role=? AND attempt_no=?",
             (lease_id, *scope),
         ).fetchone()
         if state and state[0] == "claimed":
@@ -1349,6 +1359,9 @@ def advance_salvage(service, deployment, attempt, lease, *, caller=None):
             sid = verifier_sid_from_deployment(deployment)
             if not sid:
                 return {"ok": True, "state": "verifying"}
+            from .verifier_runner import node_lease_access
+
+            node_lease_access(service, json.loads(state[3]), state[2], grant=False)
             root, acl, frozen = service._manual_worktree_acl(attempt)
             acl.revoke_sid(root, sid, expected_root=frozen,
                            **({"package_sid": lease_package_sid(state[2])} if isinstance(getattr(acl, "readonly_mounts", None), dict)
@@ -1400,12 +1413,15 @@ def _finish(service, runtime, caller, attempt, lease, result):
                     text=f"{role} headless job failed: {diagnostic['reasonCode']}", meta=diagnostic)
         return {"ok": True, "state": "blocked", "code": diagnostic["reasonCode"]}
     stage = "headless_seal_unverified"
+    mounts_detached = {}
     has_deadline = isinstance(lease, dict) and ("deadline" in lease or "desktopSession" in lease)
     try:
         meta = service._worktree_validate(attempt, at_base=True)
         root, acl, frozen = service._manual_worktree_acl(attempt)
         acl.seal(root, require_no_write_handles=True, expected_root=frozen)
         acl.verify(root, writable=False, expected_root=frozen)
+        if meta.get("readonly_mounts"):
+            mounts_detached = {"readonlyMountsDetached": True}
         dl_mono, dl_epoch = _require_lease_active(lease) if has_deadline else (None, None)
         stage = "headless_diff_unverified"
         _verify_tree_paths(root)
@@ -1492,11 +1508,11 @@ def _finish(service, runtime, caller, attempt, lease, result):
                 if latest and _lease(latest).get("salvageVerifierLeaseId"):
                     return {"ok": True, "state": "verifying"}
                 reason = "headless_timed_out" if result.get("salvagedAfterTimeout") else "verify_hook_failed"
-                return _finish_salvage_failure(service, attempt, lease, result, reason)
+                return _finish_salvage_failure(service, attempt, {**lease, **mounts_detached}, result, reason)
             return {"ok": True, "state": "verifying"}
         completion_kind = "code_changes"
         diff_stats = _compute_sealed_diff_stats(_git, repo, root, meta["base"], directory, changed, new)
-        sealed = {**lease, "state": "finished", "result": result, "pathsSha256": digest(changed),
+        sealed = {**lease, **mounts_detached, "state": "finished", "result": result, "pathsSha256": digest(changed),
                   "completionKind": completion_kind, "changedPaths": changed[:20],
                   "changedCount": len(changed), "diffStats": diff_stats}
         evidence = canonical({
@@ -1554,7 +1570,7 @@ def _finish(service, runtime, caller, attempt, lease, result):
             if saved_lease.get("state") == "finished":
                 service._reconcile_uncommitted_headless_worktree(latest)
             recovery_state = "finished" if saved_lease.get("state") == "finished" else "failed"
-            latest = _record(service, latest, {**saved_lease, "state": recovery_state, "result": result,
+            latest = _record(service, latest, {**saved_lease, **mounts_detached, "state": recovery_state, "result": result,
                                                "diagnostic": diagnostic}, "headless.handback_failed")
             service._hold_manual_worktree(latest, reason_code=stage)
         _emit_event(service, task_id=task_id, role=role, kind="worker_blocked",

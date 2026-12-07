@@ -359,9 +359,8 @@ class WindowsWorktreeAcl:
             # Deny new writers before checking existing handles or removing a Junction.
             self._check_no_writers(path, **options)
         self._remove_mounts(path, mounts)
-        expected_mounts = self.expect_mounted
         self.expect_mounted = False
-        if tampered and expected_mounts:
+        if tampered:
             raise MountError("readonly_mount_tampered")
 
     def _prepare(self, path: Path) -> None:
@@ -461,8 +460,9 @@ class WindowsWorktreeAcl:
             desktop |= _WRITE_CONTENTS
             if not root and not protected_ancestor:
                 desktop |= _DELETE
-        entries.append((self.desktop_sid, desktop, 0 if root and writable else inheritance))
-        if root and writable:
+        protected_directory = writable and (root or protected_ancestor)
+        entries.append((self.desktop_sid, desktop, 0 if protected_directory else inheritance))
+        if protected_directory:
             entries.append((self.desktop_sid, desktop | _DELETE, 11))
         for ro_sid in sorted(set(extra_read_only_sids)):
             if ro_sid and ro_sid not in self.trusted and ro_sid != self.desktop_sid:

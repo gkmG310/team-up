@@ -148,7 +148,12 @@ def _repo(repo: Path) -> Path:
         if enabled != b"true\n" or bare != b"core.bare\ntrue\0" or b"core.bare" in config:
             raise ValueError("staging Git repository has external configuration")
     elif os.path.lexists(bare_config):
-        raise ValueError("staging Git repository has external configuration")
+        # A crash before the main config swap can leave the exact, inert
+        # bare override. Git ignores it until worktreeConfig is enabled.
+        _plain(bare_config, directory=False)
+        bare = _git(repo, "config", "--file", str(bare_config), "--no-includes", "--null", "--list")
+        if bare != b"core.bare\ntrue\0":
+            raise ValueError("staging Git repository has external configuration")
     for path in (repo / "objects" / "info" / "alternates",
                  repo / "objects" / "info" / "http-alternates", repo / "teamup-no-hooks"):
         if os.path.lexists(path):
@@ -258,15 +263,32 @@ def _worktree_metadata(repo: Path, root: Path, branch: str, base: str,
     return metadata
 
 
+def worktree_config_enabled(repo: Path) -> bool:
+    return _git(_repo(repo), "config", "--bool", "--default", "false", "--get", "extensions.worktreeConfig") == b"true\n"
+
+
 def enable_worktree_config(repo: Path) -> None:
-    """Prepare a fresh bare staging repo before any linked checkout exists."""
+    """Move bare-only settings before enabling per-checkout config atomically."""
     repo = _repo(repo)
+    if worktree_config_enabled(repo):
+        return
     worktrees = repo / "worktrees"
-    if worktrees.exists() and any(worktrees.iterdir()):
-        raise ValueError("staging Git configuration cannot change while worktrees exist")
-    _git(repo, "config", "--file", str(repo / "config.worktree"), "core.bare", "true")
-    _git(repo, "config", "--unset-all", "core.bare")
-    _git(repo, "config", "extensions.worktreeConfig", "true")
+    if os.path.lexists(worktrees):
+        _plain(worktrees, directory=True)
+        if any(worktrees.iterdir()):
+            raise ValueError("readonly_mount_staging_in_use")
+    main = repo / "config"
+    scratch = repo / ("config.teamup-" + os.urandom(8).hex())
+    try:
+        with scratch.open("xb") as stream:
+            stream.write(main.read_bytes())
+        _git(repo, "config", "--file", str(scratch), "--unset-all", "core.bare")
+        _git(repo, "config", "--file", str(scratch), "extensions.worktreeConfig", "true")
+        if not os.path.lexists(repo / "config.worktree"):
+            _git(repo, "config", "--file", str(repo / "config.worktree"), "core.bare", "true")
+        os.replace(scratch, main)
+    finally:
+        scratch.unlink(missing_ok=True)
     _repo(repo)
 
 
@@ -336,9 +358,7 @@ def _warm_paths(repo: Path, base: str, commit: str, paths: list[str]) -> bytes:
     return names
 
 
-def snapshot_warm_worktree(repo: Path, root: Path, branch: str, base: str, paths: list[str], run: str) -> str:
-    if not re.fullmatch(r"[0-9a-f]{64}", run):
-        raise ValueError("invalid warm handoff run")
+def worktree_overlay_tree(repo: Path, root: Path, branch: str, base: str) -> str:
     metadata = _worktree_metadata(repo, root, branch, base, base)
     _verify_tree_paths(root)
     new_files = _headless_untracked_files(repo, root, metadata)
@@ -349,7 +369,13 @@ def snapshot_warm_worktree(repo: Path, root: Path, branch: str, base: str, paths
         if new_files:
             _git(repo, "--literal-pathspecs", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul",
                  data=b"\0".join(new_files) + b"\0", **options)
-        tree = _git(repo, "write-tree", **options).decode("ascii").strip()
+        return _git(repo, "write-tree", **options).decode("ascii").strip()
+
+
+def snapshot_warm_worktree(repo: Path, root: Path, branch: str, base: str, paths: list[str], run: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{64}", run):
+        raise ValueError("invalid warm handoff run")
+    tree = worktree_overlay_tree(repo, root, branch, base)
     commit = _git(repo, "commit-tree", tree, "-p", base,
                   data=b"Team up sealed rework input\n").decode("ascii").strip()
     _warm_paths(repo, base, commit, paths)

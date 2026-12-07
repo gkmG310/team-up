@@ -7623,7 +7623,7 @@ class Service:
 
     @staticmethod
     def _prepare_project_staging(acl, repo: Path, card: dict, expected_base: str, *, import_approved: bool) -> None:
-        from .attempt_worktree import _git
+        from .attempt_worktree import _git, enable_worktree_config, worktree_config_enabled
         from .project_repository import ProjectRepositoryError, import_project_repository
 
         workspace = card["projectWorkspace"]
@@ -7636,6 +7636,18 @@ class Service:
         ref = "refs/bases/" + digest([workspace, expected_base])
         if os.path.lexists(repo):
             acl.require_protected(repo, tree=True)
+            if card["draft"].get("readonlyMounts"):
+                try:
+                    if import_approved:
+                        enable_worktree_config(repo)
+                    elif not worktree_config_enabled(repo):
+                        raise ValueError("readonly_mount_staging_unprepared")
+                except (ValueError, OSError) as exc:
+                    code = str(exc) if str(exc) in {
+                        "readonly_mount_staging_in_use", "readonly_mount_staging_unprepared",
+                    } else "readonly_mount_staging_unprepared"
+                    raise DomainError(code, "只读挂载要求暂存仓启用工作树配置，现有工作树须先安全收尾") from exc
+                acl.require_protected(repo, tree=True)
             try:
                 existing = _git(repo, "for-each-ref", "--format=%(objectname)", ref, output_limit=128).strip()
             except (OSError, ValueError) as exc:
@@ -7991,22 +8003,33 @@ class Service:
         if meta.get("readonly_mounts"):
             lease = json.loads(attempt.get("native_delivery_json") or "{}")
             acl.expect_mounted = (attempt.get("state") == "claimed" and attempt.get("write_state") == "writing"
-                                  and not lease.get("salvageVerifierLeaseId"))
+                                  and not lease.get("salvageVerifierLeaseId")
+                                  and lease.get("readonlyMountsDetached") is not True)
         return root, acl, frozen
 
     def _hold_manual_worktree(self, attempt: dict[str, Any], *, reason_code: str = "") -> bool:
         """Seal only the verified directory. In either case persist an unknown write lock."""
+        from .readonly_mounts import MountError
+
         try:
             root, acl, frozen = self._manual_worktree_acl(attempt)
             acl.seal(root, require_no_write_handles=True, expected_root=frozen)
             acl.verify(root, writable=False, expected_root=frozen)
             sealed = True
-        except (DomainError, OSError, ValueError, TypeError):
+        except (DomainError, OSError, ValueError, TypeError) as exc:
+            if isinstance(exc, MountError) and str(exc) == "readonly_mount_tampered":
+                reason_code = str(exc)
             sealed = False
         task_id, role = attempt["task_id"], attempt["role"]
         reason = "手动领取中断，目录已封存并保锁" if sealed else "手动领取中断，目录或写权未核实，保锁"
         frozen_attempt = dict(attempt, state="needs_verification", write_state="unknown",
                               detail=reason, updated_at=utcnow())
+        if reason_code == "readonly_mount_tampered":
+            lease = json.loads(attempt.get("native_delivery_json") or "{}")
+            if isinstance(lease, dict) and lease.get("run"):
+                frozen_attempt["native_delivery_json"] = canonical({
+                    **lease, "diagnostic": {"reasonCode": reason_code},
+                })
         rows = {"attempts": frozen_attempt}
         if str(self.branch(task_id, role)["current_attempt"]) == str(attempt["attempt_no"]):
             rows["branches"] = self._branch_put(task_id, role, status="blocked", blocker=reason_code or reason)
@@ -8475,6 +8498,7 @@ class Service:
             compute_worktree_content_sha256,
             declarative_config_info,
             export_frozen_declarative_material,
+            merge_verify_material_info,
             verify_handback,
         )
 
@@ -8572,7 +8596,16 @@ class Service:
                             and attempt.get("target_workspace_dev") is not None
                             and attempt.get("target_workspace_ino") is not None
                         ):
-                            _, _, exp_root = self._manual_worktree_acl(attempt)
+                            _, acl, exp_root = self._manual_worktree_acl(attempt)
+                            if meta.get("readonly_mounts"):
+                                with self.store.connect() as conn:
+                                    previously_sealed = conn.execute(
+                                        "SELECT 1 FROM native_verify_leases WHERE task_id=? AND role=? AND attempt_no=? "
+                                        "AND config_sha256=? AND state='finished'",
+                                        (attempt["task_id"], attempt["role"], attempt["attempt_no"], decl_sha),
+                                    ).fetchone()
+                                if previously_sealed:
+                                    acl.expect_mounted = False
                             acl.seal(root, require_no_write_handles=True, expected_root=exp_root)
                             acl.verify(root, writable=False, expected_root=exp_root)
                         else:
@@ -8635,7 +8668,7 @@ class Service:
                     and attempt.get("target_workspace_dev") is not None
                     and attempt.get("target_workspace_ino") is not None
                 ):
-                    _, _, frozen_root = self._manual_worktree_acl(attempt)
+                    _, acl, frozen_root = self._manual_worktree_acl(attempt)
                     acl.seal(root, require_no_write_handles=True, expected_root=frozen_root)
                     acl.verify(root, writable=False, expected_root=frozen_root)
                 else:
@@ -8711,14 +8744,15 @@ class Service:
                             "无头执行租约在声明式验算前已过期",
                             exit_code=EXIT_BLOCKED,
                         )
-                    decl_info = (declarative_config_info(repo, meta["base"], deadline_mono=_decl_mono)
-                                 if meta.get("execution_origin") == "headless_cli" and native_verify_lease is None else None)
+                    decl_info = None
+                    if meta.get("execution_origin") == "headless_cli" and native_verify_lease is None:
+                        lease = worker_lease if self._production_mode else {}
+                        decl_info = merge_verify_material_info(
+                            declarative_config_info(repo, meta["base"], deadline_mono=_decl_mono),
+                            lease.get("poolVerifyCommands"), lease.get("poolVerifyPythonPath"),
+                        )
                     if decl_info is not None:
                         decl_sha, min_required = decl_info
-                        try:
-                            lease = json.loads(attempt.get("native_delivery_json") or "{}")
-                        except (ValueError, TypeError):
-                            lease = {}
                         res = lease.get("result") if isinstance(lease, dict) and isinstance(lease.get("result"), dict) else {}
                         passed_cnt = res.get("verifyPassedCount")
                         req_passed = res.get("verifyRequiredPassed")

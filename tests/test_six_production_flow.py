@@ -96,6 +96,10 @@ class SixProductionFlowTests(unittest.TestCase):
         self.run_flow(("zcode",), headless=True, pool=True,
                       exclusive_paths={"zcode": ["src/worktrees/zcode_slice_1.py"]})
 
+    def test_pool_card_freezes_repo_and_card_checks_together_before_signed_handback(self):
+        self.run_flow(("zcode",), headless=True, pool="merged_checks",
+                      exclusive_paths={"zcode": ["src/worktrees/zcode_slice_1.py"]})
+
     def test_timed_out_pool_card_requires_independent_verification_before_signed_handback(self):
         self.run_flow(("zcode",), headless=True, pool="salvage",
                       exclusive_paths={"zcode": ["src/worktrees/zcode_slice_1.py"]})
@@ -187,6 +191,10 @@ class SixProductionFlowTests(unittest.TestCase):
                                  }])
         if pool == "salvage":
             fixture.draft["cards"][0].update(timeoutSeconds=300, verifyCommands=[["python", "-V"]], maxAttempts=2)
+        if pool == "merged_checks":
+            fixture.draft["cards"][0].update(
+                verifyCommands=[["python", "verify_card.py"]], verifyPythonPath=["verify_support"],
+            )
         if pool == "partial":
             fixture.draft.update(executionModes={role: "cli" for role in executors}, rescueByLead=True,
                                  allowPartialAcceptance=True, cards=[
@@ -236,6 +244,19 @@ class SixProductionFlowTests(unittest.TestCase):
                     "command": [sys.executable, "-c", "from pathlib import Path; "
                                 f"assert Path({artifact_relpath!r}).read_text() == 'zcode isolated CLI edit'"],
                 }]}
+                if pool == "merged_checks":
+                    (main / "verify_support").mkdir()
+                    (main / "verify_support" / "expected_marker.py").write_text(
+                        "EXPECTED = 'zcode isolated CLI edit'\n", encoding="utf-8",
+                    )
+                    (main / "verify_base.py").write_text(
+                        "from pathlib import Path\nfrom expected_marker import EXPECTED\n"
+                        f"assert Path({artifact_relpath!r}).read_text() == EXPECTED\n", encoding="utf-8",
+                    )
+                    (main / "verify_card.py").write_text(
+                        "from expected_marker import EXPECTED\nassert EXPECTED\n", encoding="utf-8",
+                    )
+                    verify_config["checks"][0]["command"] = ["python", "verify_base.py"]
                 (main / "teamup-verify.json").write_text(json.dumps(verify_config), encoding="utf-8")
             git("-C", main, "add", ".")
             git("-C", main, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
@@ -838,7 +859,7 @@ class SixProductionFlowTests(unittest.TestCase):
                                     role, zcode_pin, repo_parent, take["run"], threading.Event(), allow_opt_in=True,
                                 )
                             self.assertEqual(readback["outcome"], "completed", readback)
-                            self.assertEqual(readback["verifyRequiredPassed"], 1)
+                            self.assertEqual(readback["verifyRequiredPassed"], 2 if pool == "merged_checks" else 1)
                             self.assertEqual(readback["verifyRunId"], run_id)
                             finish = broker("headless_finish", runId=run_id, result=readback)
                             if pool == "salvage":

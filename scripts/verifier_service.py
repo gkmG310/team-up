@@ -57,7 +57,10 @@ def serve_verifier(config_dir: Path, *, poll_interval: float = 0.5, once: bool =
     with verifier_worker_lock(config_dir, str(desc["verifierSid"])):
         while True:
             try:
-                res = verifier_runner.run_once(rpc, worker_id=worker_id)
+                res = verifier_runner.run_once(
+                    rpc, worker_id=worker_id,
+                    node_deployment=(config_dir.parent, coord_sid, str(desc["verifierSid"])),
+                )
             except Exception as exc:  # noqa: BLE001
                 if once:
                     print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))

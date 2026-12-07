@@ -53,6 +53,50 @@ class ReliabilityV242Tests(unittest.TestCase):
         self.assertNotIn("discarded noise", saved["outputPreview"])
         self.assertTrue(verify_hooks.valid_verify_failure(saved))
 
+    def test_pytest_summary_and_short_traceback_preserve_specific_failure(self):
+        root = Path(r"C:\Private Workspace\attempt")
+        traceback = (
+            "Traceback (most recent call last):\n"
+            '  File "C:\\Private Workspace\\attempt\\test_marker.py", line 57, in test_marker\n'
+            "    raise AssertionError('marker missing')\n"
+            "AssertionError: marker missing"
+        )
+        safe = verify_hooks._safe_failure_text(traceback, worktree_root=root)
+        self.assertEqual(verify_hooks._failure_excerpt(safe), safe)
+        self.assertIn('<repo>/test_marker.py", line 57', safe)
+        long_pytest = "noise\n" * 400 + (
+            "=========================== short test summary info ===========================\n"
+            "FAILED C:\\Private Workspace\\attempt\\test_marker.py::test_marker - AssertionError: marker missing\n"
+            "============================== 1 failed in 0.12s ==============================="
+        )
+        preview = verify_hooks._failure_excerpt(verify_hooks._safe_failure_text(long_pytest, worktree_root=root))
+        self.assertTrue(preview.startswith("===="), preview)
+        self.assertIn("short test summary info", preview)
+        self.assertIn("FAILED <repo>/test_marker.py::test_marker - AssertionError", preview)
+        self.assertIn("1 failed in 0.12s", preview)
+        self.assertNotIn("noise", preview)
+
+    def test_legacy_bare_config_migration_refuses_live_checkout_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t).resolve()
+            bare = root / "staging.git"
+            git(root, "init", "--bare", str(bare))
+            self.assertFalse(attempt_worktree.worktree_config_enabled(bare))
+            config = bare / "config"
+            previous = config.read_bytes()
+            (bare / "worktrees" / "active").mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "readonly_mount_staging_in_use"):
+                attempt_worktree.enable_worktree_config(bare)
+            self.assertEqual(config.read_bytes(), previous)
+            (bare / "worktrees" / "active").rmdir()
+            (bare / "config.worktree").write_text("[core]\n\tbare = true\n", encoding="utf-8")
+            attempt_worktree.enable_worktree_config(bare)
+            self.assertTrue(attempt_worktree.worktree_config_enabled(bare))
+            migrated = config.read_bytes()
+            attempt_worktree.enable_worktree_config(bare)
+            self.assertEqual(config.read_bytes(), migrated)
+            self.assertEqual(git(bare, "rev-parse", "--is-bare-repository"), "true")
+
     @unittest.skipUnless(os.name == "nt", "requires the Windows Job implementation")
     def test_output_heartbeat_does_not_reset_zero_file_progress_deadline(self):
         from trisession.headless_job import run_headless_process
@@ -109,6 +153,16 @@ class ReliabilityV242Tests(unittest.TestCase):
             self.assertEqual((second / "src" / "created.py").read_text(), "new = True\n")
             self.assertFalse((second / "src" / "removed.py").exists())
             self.assertEqual((second / "src" / "app.py").read_text(), "VALUE = 1\n")
+            from trisession.pool_runtime import _checkout_unchanged
+
+            class Service:
+                def _worktree_validate(self, attempt, *, at_base):
+                    return {"staging_repo": str(bare), "branch": two, "base": base}
+            warm_attempt = {"native_delivery_json": json.dumps({"warmInputCommit": commit})}
+            self.assertTrue(_checkout_unchanged(Service(), warm_attempt, second))
+            self.assertFalse(_checkout_unchanged(Service(), {}, second))
+            (second / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+            self.assertFalse(_checkout_unchanged(Service(), warm_attempt, second))
             final = attempt_worktree.pin_worktree(bare, second, two, base)
             self.assertEqual(git(second, "rev-list", "--max-count=1", "--parents", final).split(), [final, base])
 
@@ -186,6 +240,44 @@ class ReliabilityV242Tests(unittest.TestCase):
             with self.subTest(flag=flag), self.assertRaises(ValueError):
                 verify_hooks.normalize_card_verify_commands([["node", flag, "smoke.cjs"]])
 
+    def test_vite_bridge_strict_flags_and_unmodified_config(self):
+        entry = ["node_modules/vite/bin/vite.js", "build", "--outDir", "<temp>"]
+        options = ["--config", "vite.config.ts", "--configLoader", "native", "--emptyOutDir", "false",
+                   "--mode", "production", "--base", "/frontend/"]
+        self.assertEqual(verify_hooks.normalize_card_verify_commands([["node", *entry, *options]]),
+                         [["node", *entry, *options]])
+        for change in (
+            ["--mode", "production", "--mode", "preview"], ["--watch", "true"],
+            ["--emptyOutDir", "true"], ["--config", "../vite.config.ts"],
+            ["--config", "C:/vite.config.ts"], ["--configLoader", "bundle"],
+            ["--base", "//server/path"], ["--outDir", "dist"], ["--require", "loader.cjs"],
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "invalid_cli_card_verify_commands"):
+                verify_hooks.normalize_card_verify_commands([["node", *entry, *change]])
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t).resolve()
+            config = root / "vite.config.ts"
+            content = b"export default { build: { target: 'es2022' } };"
+            config.write_bytes(content)
+            bridge = root / "protected" / "verifier_vite_bridge.cjs"
+            temp = root / "lease" / "AC" / "Temp"
+            node = root / "protected" / "node.exe"
+            argv = verify_hooks.vite_verification_argv(
+                node, [*entry, *options], root=root, cwd=root, temp=temp, bridge=bridge, isolated=True,
+            )
+            self.assertEqual(argv[:4], [str(node), "--preserve-symlinks", "--preserve-symlinks-main", str(bridge)])
+            parsed = json.loads(argv[-1])
+            self.assertEqual(parsed["outDir"], str(temp))
+            self.assertEqual(parsed["configFile"], str(config))
+            self.assertEqual(parsed["mode"], "production")
+            self.assertEqual(parsed["base"], "/frontend/")
+            self.assertTrue(parsed["isolated"])
+            self.assertEqual(config.read_bytes(), content)
+            self.assertIsNone(verify_hooks.vite_verification_argv(
+                node, ["node_modules/typescript/bin/tsc", "--noEmit"], root=root, cwd=root,
+                temp=temp, bridge=bridge, isolated=True,
+            ))
+
     def test_cli_default_lead_is_omitted_for_live_resolution(self):
         cli = importlib.import_module("scripts.teamup_cli")
         args = cli.parser().parse_args(["dispatch", "--project", "proj-example", "--prompt", "test", "--dry-run"])
@@ -239,7 +331,7 @@ class ReliabilityV242Tests(unittest.TestCase):
         from trisession.headless_job import run_headless_process
         from trisession.readonly_mounts import mirror_paths, prepare_mirrors
         from trisession.verifier_sandbox import appcontainer_profile, verification_environment
-        from trisession.worktree_acl import WindowsWorktreeAcl, _open, _read_acl, _READ_EXECUTE
+        from trisession.worktree_acl import WindowsWorktreeAcl, _open, _read_acl, _READ_EXECUTE, _DELETE
 
         service = get_current_windows_token_identity().user_sid
         desktop, verifier = "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"
@@ -251,27 +343,39 @@ class ReliabilityV242Tests(unittest.TestCase):
                 path.mkdir()
             (source / "modules").mkdir()
             (source / "modules" / "marker.txt").write_text("dependency", encoding="utf-8")
+            frontend = worktree / "frontend"
+            frontend.mkdir()
             (worktree / ".git").write_text("fixture", encoding="utf-8")
             (worktree / "check.cjs").write_text(
-                "console.log(require('fs').readFileSync('node_modules/marker.txt','utf8'));", encoding="utf-8",
+                "console.log(require('fs').readFileSync('frontend/node_modules/marker.txt','utf8'));", encoding="utf-8",
             )
             wt = worktree.stat()
             expected = wt.st_dev, wt.st_ino
-            config = freeze_mounts(str(source), [{"target": "node_modules", "source": "modules"}])
+            config = freeze_mounts(str(source), [{"target": "frontend/node_modules", "source": "modules"}])
             acl = WindowsWorktreeAcl(service, desktop)
             acl.seal(worktree, expected_root=expected)
             acl.mirror_pins = prepare_mirrors(pool, "proj-fixture", str(source), config, acl)
             acl.readonly_mounts = mirror_paths(pool, "proj-fixture", config)
-            mirror = Path(acl.readonly_mounts["node_modules"])
+            mirror = Path(acl.readonly_mounts["frontend/node_modules"])
             with _open(mirror / "marker.txt", access=0x20000) as (handle, _):
                 self.assertIn((desktop, _READ_EXECUTE, 0x10), _read_acl(handle)[2])
             acl.activate(worktree, expected_root=expected)
             acl.verify(worktree, writable=True, expected_root=expected)
-            self.assertTrue(os.path.isjunction(worktree / "node_modules"))
-            self.assertEqual((worktree / "node_modules" / "marker.txt").read_text(), "dependency")
+            self.assertTrue(os.path.isjunction(frontend / "node_modules"))
+            self.assertEqual((frontend / "node_modules" / "marker.txt").read_text(), "dependency")
+            leaf = frontend / "worker-file.txt"
+            leaf.write_text("same inherited ACL as a new worker file", encoding="utf-8")
+            acl.verify(worktree, writable=True, expected_root=expected)
+            with _open(frontend, access=0x20000) as (handle, _):
+                rules = [row for row in _read_acl(handle)[2] if row[0] == desktop]
+                self.assertTrue(any(flags == 0 and not (rights & _DELETE) for _, rights, flags in rules))
+            with _open(leaf, access=0x20000) as (handle, _):
+                self.assertTrue(any(sid == desktop and rights & _DELETE for sid, rights, _ in _read_acl(handle)[2]))
+            renamed = leaf.rename(frontend / "renamed.txt")
+            renamed.unlink()
             acl.seal(worktree, expected_root=expected, require_no_write_handles=True)
             acl.verify(worktree, writable=False, expected_root=expected)
-            self.assertFalse(os.path.lexists(worktree / "node_modules"))
+            self.assertFalse(os.path.lexists(frontend / "node_modules"))
             with appcontainer_profile("TeamUpVerify." + uuid.uuid4().hex, provision=True, disposable=True) as sandbox:
                 acl.grant_read_only(worktree, verifier, expected_root=expected, package_sid=sandbox.sid)
                 try:
@@ -284,21 +388,160 @@ class ReliabilityV242Tests(unittest.TestCase):
                             [str(windows / "System32" / "cmd.exe"), "/d", "/c", command],
                             worktree, timeout=5, appcontainer=sandbox, env=env,
                         )
-                    self.assertEqual(run(r"type node_modules\marker.txt").stdout, b"dependency")
+                    self.assertEqual(run(r"type frontend\node_modules\marker.txt").stdout, b"dependency")
                     node = verify_hooks.trusted_node_executable()
                     result = run_headless_process(
                         [str(node), "--preserve-symlinks", "--preserve-symlinks-main", "check.cjs"],
                         worktree, timeout=5, appcontainer=sandbox, env=env,
                     )
                     self.assertEqual((result.exit_code, result.stdout.strip()), (0, b"dependency"), result.stderr.decode(errors="replace"))
-                    self.assertNotEqual(run(r"echo denied>node_modules\marker.txt").exit_code, 0)
-                    self.assertNotEqual(run(r"rmdir node_modules").exit_code, 0)
+                    self.assertNotEqual(run(r"echo denied>frontend\node_modules\marker.txt").exit_code, 0)
+                    self.assertNotEqual(run(r"rmdir frontend\node_modules").exit_code, 0)
                 finally:
                     acl.revoke_sid(worktree, verifier, expected_root=expected, package_sid=sandbox.sid)
                 for path in (mirror, mirror / "marker.txt"):
                     with _open(path, access=0x20000) as (handle, _):
                         self.assertFalse(any(sid == sandbox.sid for sid, _, _ in _read_acl(handle)[2]))
             acl.verify(worktree, writable=False, expected_root=expected, require_no_write_handles=True)
+            self.assertFalse(acl.expect_mounted)
+            (frontend / "node_modules").mkdir()
+            with self.assertRaisesRegex(MountError, "readonly_mount_tampered"):
+                acl.seal(worktree, require_no_write_handles=True, expected_root=expected)
+
+    @unittest.skipUnless(os.name == "nt" and os.environ.get("TEAMUP_V242_VITE_DEPS")
+                         and os.environ.get("TEAMUP_V242_VITE_PROJECT"), "requires the Windows real Vite fixture")
+    def test_real_vite_verifier_uses_original_project_config_and_reaps_job(self):
+        import hashlib
+        import shutil
+        import uuid
+
+        from trisession import verifier_node, verifier_runner
+        from trisession.admin_auth import get_current_windows_token_identity
+        from trisession.cc_switch_engine import _set_owner_only_dacl
+        from trisession.headless_job import job_has_exited, run_headless_process
+        from trisession.readonly_mounts import _copy_source, mirror_paths, prepare_mirrors
+        from trisession.verifier_sandbox import lease_job_name, lease_package_sid
+        from trisession.worktree_acl import WindowsWorktreeAcl, _READ_CONTROL, _WRITE_DAC, _open, _read_acl, _set_acl
+
+        original = Path(os.environ["TEAMUP_V242_VITE_PROJECT"])
+        deps = Path(os.environ["TEAMUP_V242_VITE_DEPS"])
+        config = (original / "vite.config.ts").read_bytes()
+        package = (original / "package.json").read_bytes()
+        owner = get_current_windows_token_identity().user_sid
+        coordinator, verifier = "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"
+        run_id = uuid.uuid4().hex + uuid.uuid4().hex
+        sid = lease_package_sid(run_id)
+        temporary = tempfile.TemporaryDirectory(prefix="teamup-vite-verifier-", dir=Path.home())
+        def cleanup_fixture():
+            for attempt in range(10):
+                try:
+                    temporary.cleanup()
+                    return
+                except OSError as exc:
+                    if exc.winerror not in (32, 145) or attempt == 9:
+                        raise
+                    time.sleep(0.2)
+        self.addCleanup(cleanup_fixture)
+        root = Path(temporary.name).resolve()
+        _set_owner_only_dacl(root, is_dir=True)
+        worktree, pool, runtime = (root / "attempt", root / "pool", root / "verifier-node")
+        pin_path = root / "verifier-config" / "node-pins.json"
+        for fixture in (worktree, pool, runtime, pin_path.parent):
+            fixture.mkdir()
+        (root / "sentinel.txt").write_text("outside the lease", encoding="utf-8")
+        (worktree / ".git").write_text("fixture", encoding="utf-8")
+        (worktree / "vite.config.ts").write_bytes(config)
+        (worktree / "package.json").write_bytes(package)
+        (worktree / "index.html").write_text('<script type="module" src="/main.tsx"></script>', encoding="utf-8")
+        (worktree / "main.tsx").write_text(
+            'import React from "react"; import {createRoot} from "react-dom/client"; '
+            'createRoot(document.body).render(<h1>Vite verification fixture</h1>);', encoding="utf-8",
+        )
+        (worktree / "tsconfig.json").write_text(json.dumps({"compilerOptions": {
+            "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler",
+            "jsx": "react-jsx", "skipLibCheck": True,
+        }, "include": ["main.tsx"]}), encoding="utf-8")
+        (worktree / "denials.cjs").write_text("""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const denied = {code: /^(EPERM|EACCES)$/};
+assert.throws(() => fs.readFileSync('../sentinel.txt'), denied);
+assert.throws(() => fs.writeFileSync('forbidden.txt', 'fixture'), denied);
+assert.throws(() => fs.writeFileSync('node_modules/forbidden.txt', 'fixture'), denied);
+""", encoding="utf-8")
+        acl = WindowsWorktreeAcl(owner, coordinator)
+        st = worktree.stat()
+        expected = (st.st_dev, st.st_ino)
+        acl.seal(worktree, expected_root=expected)
+        # Pin a dedicated test source so edits by a separate development
+        # session cannot change the approved fixture between scans.
+        dependency_source = root / "dependency-source"
+        dependency_source.mkdir()
+        _copy_source(deps, dependency_source)
+        mounts = freeze_mounts(str(worktree), [{"target": "node_modules", "source": str(dependency_source)}])
+        acl.mirror_pins = prepare_mirrors(pool, "proj-fixture", str(worktree), mounts, acl)
+        acl.readonly_mounts = mirror_paths(pool, "proj-fixture", mounts)
+        mirror = Path(acl.readonly_mounts["node_modules"])
+        content_sha = verify_hooks.compute_worktree_content_sha256(worktree)
+        deployment = {"state_root": str(root / "state"), "service_sid": coordinator, "verifier_client_sid": verifier}
+        # The installed broker is admin-owned. This isolated fixture is
+        # current-user-owned so the regression can run at Medium IL.
+        with patch.object(verifier_node, "_ADMINS", owner), patch.object(
+            verifier_node, "verify_protected_path", side_effect=lambda candidate, **kw: candidate in (runtime, pin_path),
+        ):
+            with _open(runtime, access=_READ_CONTROL | _WRITE_DAC) as (handle, _):
+                _set_acl(handle, verifier_node._baseline(coordinator, verifier))
+            files = {
+                "node.exe": verify_hooks.trusted_node_executable(),
+                "verifier_vite_bridge.cjs": Path(verify_hooks.__file__).with_name("verifier_vite_bridge.cjs"),
+            }
+            pins = {}
+            for name, source in files.items():
+                target = runtime / name
+                shutil.copyfile(source, target)
+                pins[name] = hashlib.sha256(target.read_bytes()).hexdigest()
+            pin_path.write_text(json.dumps(pins), encoding="ascii")
+            acl.grant_read_only(worktree, verifier, expected_root=expected, package_sid=sid)
+            try:
+                verifier_node.lease_access(deployment, sid, grant=True)
+                config_sha = "a" * 64
+                checks = [
+                    {"name": "denials", "command": ["node", "denials.cjs"]},
+                    {"name": "tsc", "command": ["node", "node_modules/typescript/bin/tsc", "--noEmit"]},
+                    {"name": "vite", "command": ["node", "node_modules/vite/bin/vite.js", "build", "--outDir", "<temp>"]},
+                ]
+                lease = {"worktreeRoot": str(worktree), "configSha256": config_sha,
+                         "worktreeSha256": content_sha, "expectedDev": st.st_dev, "expectedIno": st.st_ino,
+                         "runId": run_id, "deadline": time.time() + 160, "verifyMaterial": {
+                             "configSha256": config_sha, "minRequired": 3, "checks": checks,
+                             "readonlyMounts": acl.readonly_mounts,
+                         }}
+                bundles = []
+                def observed_run(argv, cwd, **kwargs):
+                    result = run_headless_process(argv, cwd, **kwargs)
+                    self.assertTrue(job_has_exited(lease_job_name(run_id)))
+                    if argv[3].endswith("verifier_vite_bridge.cjs"):
+                        output = Path(json.loads(argv[-1])["outDir"])
+                        self.assertEqual(output.parent.name.casefold(), "ac")
+                        bundles.extend((output / "assets").glob("*.js"))
+                        self.assertTrue((output / "index.html").is_file())
+                        self.assertGreater(bundles[0].stat().st_size, 50000)
+                    return result
+                with patch("trisession.headless_job.run_headless_process", side_effect=observed_run):
+                    result = verifier_runner.execute_lease(lease, node_deployment=(root, coordinator, verifier))
+                self.assertTrue(result["passed"], result)
+                self.assertEqual(result["verifyRequiredPassed"], 3)
+                self.assertEqual(len(bundles), 1)
+            finally:
+                verifier_node.lease_access(deployment, sid, grant=False)
+                acl.revoke_sid(worktree, verifier, expected_root=expected, package_sid=sid)
+            for fixture in (mirror, runtime / "node.exe"):
+                with _open(fixture, access=_READ_CONTROL) as (handle, _):
+                    self.assertNotIn(sid, {entry[0] for entry in _read_acl(handle)[2]})
+        self.assertFalse(os.path.lexists(worktree / "node_modules"))
+        acl.verify(worktree, writable=False, expected_root=expected, require_no_write_handles=True)
+        self.assertEqual(verify_hooks.compute_worktree_content_sha256(worktree), content_sha)
+        self.assertEqual((original / "vite.config.ts").read_bytes(), config)
 
     @unittest.skipUnless(os.name == "nt", "requires NTFS junctions")
     def test_mount_source_rebind_internal_link_and_escape(self):

@@ -935,8 +935,9 @@ def _run_bounded_check(
 
     exe = cmd[0]
     resolved_cmd = list(cmd)
-    if os.name == "nt" and check.get("protected_node") is True:
-        resolved_cmd[0] = str(trusted_node_executable())
+    node_check = os.name == "nt" and check.get("protected_node") is True
+    if node_check:
+        resolved_cmd[0] = "node" if windows_runner is not None else str(trusted_node_executable())
     elif "/" not in exe and "\\" not in exe and ":" not in exe:
         if windows_runner is not None and exe.casefold() in {"python", "python.exe", "python3", "python3.exe"}:
             import sys
@@ -969,7 +970,7 @@ def _run_bounded_check(
         from .headless_job import JobDrainUnverified, run_headless_process
 
         exe_path = Path(resolved_cmd[0])
-        if not exe_path.is_absolute():
+        if not exe_path.is_absolute() and not (node_check and windows_runner is not None):
             spawn_error = f"FileNotFoundError: executable path must be absolute: {exe}"
         else:
             try:
@@ -978,14 +979,19 @@ def _run_bounded_check(
                               "cancelled": cancelled if callable(cancelled) else None}
                 if python_paths and windows_runner is not None:
                     run_kwargs["python_paths"] = python_paths
-                if windows_runner is None and check.get("protected_node") is True:
+                if windows_runner is None and node_check:
                     with tempfile.TemporaryDirectory(prefix="teamup-node-check-") as temp:
                         node_env = {key: value for key, value in check_env.items()
                                     if key.upper() not in ("NODE_OPTIONS", "NODE_PATH")}
                         node_env.update(TEMP=temp, TMP=temp, NPM_CONFIG_CACHE=str(Path(temp) / "npm-cache"),
                                         NODE_DISABLE_COMPILE_CACHE="1")
-                        node_args = [resolved_cmd[0], "--preserve-symlinks", "--preserve-symlinks-main",
-                                     *(temp if arg == "<temp>" else arg for arg in resolved_cmd[1:])]
+                        node_args = vite_verification_argv(
+                            exe_path, resolved_cmd[1:], root=worktree_root, cwd=Path(cwd), temp=Path(temp),
+                            bridge=Path(__file__).resolve().with_name("verifier_vite_bridge.cjs"), isolated=False,
+                        )
+                        if node_args is None:
+                            node_args = [resolved_cmd[0], "--preserve-symlinks", "--preserve-symlinks-main",
+                                         *(temp if arg == "<temp>" else arg for arg in resolved_cmd[1:])]
                         job_res = runner(node_args, cwd, env=node_env, **run_kwargs)
                 else:
                     if windows_runner is None:
@@ -1510,8 +1516,11 @@ def _execute_resolved_checks(
 _FAILURE_KEYS = {"checkName", "exitCode", "mutatedWorktree", "timedOut", "outputPreview"}
 _FAILURE_PATH = re.compile(r"(?i)(?<![a-z0-9])(?:[a-z]:[\\/]|[\\/]{2})[^\s\"'<>|;:,)]+")
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_FAILURE_ANCHOR = re.compile(r"(?i)short test summary info|(?:FAILED|ERROR) |"
-                             r"AssertionError|ImportError|TypeError|SyntaxError|Traceback \(most recent call last\):")
+_FAILURE_ANCHORS = (
+    re.compile(r"(?m)^.*short test summary info.*$"),
+    re.compile(r"(?m)^Traceback \(most recent call last\):"),
+    re.compile(r"(?m)^(?:FAILED|ERROR)[ 	]+"),
+)
 FAILURE_PREVIEW_CHARS = 1500
 FAILURE_JSON_BYTES = 2800
 
@@ -1536,13 +1545,14 @@ def _safe_failure_text(value: str, *, worktree_root=None, python_roots=None, hom
 
 
 def _failure_excerpt(text: str) -> str:
-    last = None
-    for anchor in _FAILURE_ANCHOR.finditer(text):
-        last = anchor
-    if last is not None:
-        start = text.rfind("\n", 0, last.start()) + 1
-        if len(text) - start <= FAILURE_PREVIEW_CHARS:
-            return text[start:].strip()
+    if len(text) <= FAILURE_PREVIEW_CHARS:
+        return text
+    for pattern in _FAILURE_ANCHORS:
+        last = None
+        for anchor in pattern.finditer(text):
+            last = anchor
+        if last is not None and len(text) - last.start() <= FAILURE_PREVIEW_CHARS:
+            return text[last.start():].strip()
     return text[-FAILURE_PREVIEW_CHARS:].strip()
 
 
@@ -1677,7 +1687,6 @@ def run_lease_verify_hooks(
             chk["python_paths"] = python_paths
         if chk["command"][0].casefold() in {"node", "node.exe"} and os.name == "nt":
             _validate_node_entry(root, chk, readonly_mounts or {})
-            trusted_node_executable()
             chk["protected_node"] = True
         resolved_checks.append(chk)
     if sum(1 for item in resolved_checks if item["required"]) != min_req:
@@ -1714,6 +1723,59 @@ def _has_control_or_bidi(text: str) -> bool:
     return False
 
 
+def _vite_build_options(args: Sequence[str]) -> dict[str, Any] | None:
+    """Translate the supported, read-only subset of the Vite build CLI."""
+    if not args or tuple(part.casefold() for part in PurePosixPath(args[0].replace(chr(92), "/")).parts[-4:]) != (
+        "node_modules", "vite", "bin", "vite.js",
+    ):
+        return None
+    if len(args) < 4 or args[1] != "build" or len(args) % 2:
+        raise ValueError("invalid_cli_card_verify_commands")
+    options = dict(zip(args[2::2], args[3::2]))
+    if len(options) != (len(args) - 2) // 2 or options.get("--outDir") != "<temp>":
+        raise ValueError("invalid_cli_card_verify_commands")
+    for flag, value in options.items():
+        if flag == "--outDir":
+            continue
+        if (flag, value) in (("--configLoader", "native"), ("--emptyOutDir", "false")):
+            continue
+        if flag == "--mode" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value):
+            continue
+        if flag == "--base" and (value in (".", "./", "/") or re.fullmatch(r"/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+/?", value)):
+            continue
+        if flag == "--config":
+            path = PurePosixPath(value)
+            if (not path.is_absolute() and ".." not in path.parts and chr(92) not in value and ":" not in value
+                    and path.suffix.casefold() in {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"}):
+                continue
+        raise ValueError("invalid_cli_card_verify_commands")
+    return options
+
+
+def vite_verification_argv(
+    node: Path, args: Sequence[str], *, root: Path, cwd: Path, temp: Path, bridge: Path, isolated: bool,
+) -> list[str] | None:
+    options = _vite_build_options(args)
+    if options is None:
+        return None
+    config = options.get("--config")
+    if config is not None:
+        config = str(_validate_contained_path(root, cwd / config, expect_dir=False))
+    entry = cwd / args[0]
+    project = _validate_contained_path(root, entry.parents[3], expect_dir=True)
+    plan = {
+        "entry": str(entry),
+        "project": str(project),
+        "outDir": str(temp),
+        "configFile": config,
+        "mode": options.get("--mode"),
+        "base": options.get("--base"),
+        "isolated": isolated,
+    }
+    return [str(node), "--preserve-symlinks", "--preserve-symlinks-main",
+            str(bridge), json.dumps(plan, ensure_ascii=True, separators=(",", ":"))]
+
+
 def _validate_card_argv_safety(argv: list[str]) -> None:
     exe = argv[0].casefold()
     args = argv[1:]
@@ -1729,6 +1791,7 @@ def _validate_card_argv_safety(argv: list[str]) -> None:
         # the script belong to that script (for example, tsc -p tsconfig.json).
         if not args or args[0].startswith("-"):
             raise ValueError("invalid_cli_card_verify_commands")
+        _vite_build_options(args)
     elif exe in ("git", "git.exe"):
         for arg in args:
             low = arg.casefold()
@@ -1743,6 +1806,9 @@ def _validate_node_entry(root, check, mounts):
     command = check["command"]
     try:
         _validate_card_argv_safety(command)
+        options = _vite_build_options(command[1:])
+        if options and "--config" in options:
+            _validate_contained_path(root, Path(check["cwd"]) / options["--config"], expect_dir=False)
         relative = Path(command[1])
         if relative.is_absolute() or relative.drive or ".." in relative.parts:
             raise ValueError
