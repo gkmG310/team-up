@@ -645,7 +645,7 @@ def history_snapshot(raw, task_ref, project_id):
     if (task_ref != task.get("id") or not isinstance(stage, dict)
             or stage.get("label") not in _HISTORICAL_PHASES or not isinstance(raw.get("agents"), list)):
         return ""
-    replay = {"task": {key: value for key, value in task.items() if key != "finalApproval"},
+    replay = {"task": {key: value for key, value in task.items() if key not in ("finalApproval", "pause")},
               "agents": raw["agents"], "projectId": project_id, "snapshotAt": raw.get("snapshotAt")}
     try:
         wire = json.dumps(replay, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -836,6 +836,9 @@ def set_task_archived(
     clean_title = _optional_text(title, "title", MAX_TITLE).strip()
     now = _utc_now()
     with _write_tx(conn):
+        deleted = conn.execute("SELECT deleted FROM workbench_task_state WHERE task_id=?", (clean_task_id,)).fetchone()
+        if deleted and deleted[0]:
+            raise ValueError("task_deleted")
         owner = project_id
         if owner is not None:
             proj_row = conn.execute(
@@ -856,7 +859,6 @@ def set_task_archived(
             VALUES (?, ?, ?, 0, ?, ?)
             ON CONFLICT(task_id) DO UPDATE SET
                 archived = excluded.archived,
-                deleted = 0,
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE workbench_task_state.title END,
                 updated_at = excluded.updated_at
             """,

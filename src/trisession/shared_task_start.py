@@ -356,9 +356,13 @@ def validate_start_scope(conn, deployment, card, request_id, *, created_task_id=
         if other is None:
             plan = json.loads(row["plan_json"])
             other = {"draft": {"plan": plan}, "codexWorker": any(
-                row["participant"] == "codex" and row["write_scope"] == "scope:branch" for row in plan
+                row["participant"] == "codex" and (len(plan) == 1 or row["write_scope"] == "scope:branch")
+                for row in plan
             )}
-        candidates.append(("active_task", _public_ref("TASK", row["task_id"]), other))
+            other_writes = _write_claims(other) or [("*", "")]
+        else:
+            other_writes = _write_claims(other)
+        candidates.append(("active_task", _public_ref("TASK", row["task_id"]), other, other_writes))
     if _has_table(conn, "shared_task_drafts"):
         for ref, raw, args_sha, state in conn.execute(
             "SELECT request_id,card_json,args_sha,state FROM shared_task_drafts WHERE request_id<>? AND "
@@ -368,15 +372,16 @@ def validate_start_scope(conn, deployment, card, request_id, *, created_task_id=
             # Historic approvals keep FIFO priority over later reservations.
             if legacy_queue or (state == "pending" and not include_pending):
                 continue
+            other = _verified_card(raw, args_sha)
             candidates.append(("queued_draft" if state == "queued" else "pending_draft", ref,
-                               _verified_card(raw, args_sha)))
+                               other, _write_claims(other)))
     writes = _write_claims(card)
     workspace = _workspace_parts(deployment, card)
     modes = frozen_execution_modes(card)
     desktop = {role for role in card_execution_roles(card) if modes.get(role) != "cli"}
     conflicts = []
     busy = None
-    for kind, ref, other in candidates:
+    for kind, ref, other, other_writes in candidates:
         other_modes = frozen_execution_modes(other)
         if busy is None:
             busy_role = next((r for r in card_execution_roles(other) if r in desktop and other_modes.get(r) != "cli"), None)
@@ -385,7 +390,7 @@ def validate_start_scope(conn, deployment, card, request_id, *, created_task_id=
         prefixes = _workspace_prefixes(workspace, _workspace_parts(deployment, other))
         if prefixes is None:
             continue
-        conflicts.extend(overlap_details(writes, _write_claims(other), kind=kind, ref=ref,
+        conflicts.extend(overlap_details(writes, other_writes, kind=kind, ref=ref,
                                          left_prefix=prefixes[0], right_prefix=prefixes[1]))
         if len(conflicts) >= 16:
             break
@@ -1054,6 +1059,8 @@ def _commit_start(service, deployment, request_id, card, raw_card, sid, session,
                             f"AND status NOT IN {TERMINAL_TASK_STATES}", (task_id,)).fetchone()
         validate_start_scope(conn, deployment, card, request_id, created_task_id=task_id,
                              include_pending=False, legacy_queue=queued)
+        if conn.execute("SELECT 1 FROM tasks WHERE status='paused' LIMIT 1").fetchone():
+            raise _denied("task_paused")
         if service._unconfirmed_write_locks(conn_override=conn, ignore_healthy_active_worktrees=not queued):
             raise _denied("task_queue_busy" if queued else "unconfirmed_write_lock")
         if not task or task[0] != "real" or service._current_desktop_session() != session:

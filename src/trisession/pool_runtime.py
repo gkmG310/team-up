@@ -116,13 +116,12 @@ def _materialize(service, task_id, parent, draft, definition, role, run):
 
 def prepare_take(service, deployment, role, request, cli_identity):
     """Reserve before any launch. An already issued lease is never reassigned."""
-    from .headless_coordinator import _lease, registered_cli_identity, runner_online
+    from .headless_coordinator import registered_cli_identity, runner_online
     from .shared_task_start import _require_approved_plan, approved_card
 
     with service.store.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        claimed = conn.execute("SELECT native_delivery_json FROM attempts WHERE role=? AND state='claimed'", (role,))
-        if any(_lease({"native_delivery_json": lease}).get("state") == "issued" for (lease,) in claimed):
+        if role in dispatch_pool.occupied_attempt_roles(conn):
             return request
         parents = active_parent_tasks(conn)
         reserved = active_role_runs(conn, role)

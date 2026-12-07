@@ -170,6 +170,21 @@ class WorkbenchP2ApiTests(unittest.TestCase):
         self.assertEqual(self._req(port, "POST", path, body={**body, "projectId": "proj-default"}, headers=headers)[0], 409)
         self.assertEqual(self._req(port, "POST", path, body=body, headers=headers)[0], 200)
 
+    def test_rename_uses_project_of_the_selected_secondary_active_wave(self):
+        server, origin, _, _ = self._start_server(snapshot={
+            "projectId": "proj-default", "task": {"id": "TASK-AABB1234", "title": "Current wave"},
+            "activeTasks": [{"taskRef": "TASK-AABB1235", "projectId": "proj-other"}],
+        })
+        port = server.server_port
+        headers = {"Origin": origin, "Content-Type": "application/json"}
+        self.assertEqual(self._req(port, "POST", "/api/projects", body={
+            "project_id": "proj-other", "name": "Other", "workspace_path": "D:/Other",
+        }, headers=headers)[0], 201)
+        path = "/api/tasks/TASK-AABB1235/manage"
+        request = {"action": "rename", "projectId": "proj-other", "title": "Secondary wave"}
+        self.assertEqual(self._req(port, "POST", path, body={**request, "projectId": "proj-default"}, headers=headers)[0], 409)
+        self.assertEqual(self._req(port, "POST", path, body=request, headers=headers)[0], 200)
+
     def test_credential_login_receipt_tracks_process_once_and_requires_local_origin(self):
         window = load_window()
         child = Mock()

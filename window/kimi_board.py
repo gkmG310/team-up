@@ -834,13 +834,15 @@ def _readable_wire_bytes(
     *,
     task_ref: str = "",
     role: str = "",
+    card_id: str | None = None,
 ) -> int:
-    if task_ref or role:
+    if task_ref or role or card_id:
         payload: dict[str, Any] = {
             "ok": True,
             "taskRef": task_ref,
             "role": role,
             "mode": "readable",
+            **({"cardId": card_id} if card_id else {}),
             "truncated": bool(truncated),
             "files": files,
         }
@@ -855,6 +857,7 @@ def _redact_readable_files_bounded(
     initial_truncated: bool = False,
     task_ref: str = "",
     role: str = "",
+    card_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     if not isinstance(files, list):
         raise ValueError("invalid_readable_diff_files")
@@ -935,6 +938,7 @@ def _redact_readable_files_bounded(
             candidate_truncated,
             task_ref=task_ref,
             role=role,
+            card_id=card_id,
         ) <= readable_diff.MAX_DIFF_BYTES:
             sanitized.append(candidate)
             total_rows += len(safe_rows)
@@ -954,6 +958,7 @@ def _redact_readable_files_bounded(
             True,
             task_ref=task_ref,
             role=role,
+            card_id=card_id,
         ) <= readable_diff.MAX_DIFF_BYTES:
             sanitized.append(meta_only)
         else:
@@ -964,6 +969,7 @@ def _redact_readable_files_bounded(
         truncated,
         task_ref=task_ref,
         role=role,
+        card_id=card_id,
     ) > readable_diff.MAX_DIFF_BYTES:
         sanitized.pop()
         truncated = True
@@ -2979,12 +2985,26 @@ def make_handler(
         def _selected_task_snapshot(self, ref):
             return read_selected_snapshot(ref)
 
+        def _stored_history_snapshot(self, ref):
+            with db_lock, closing(self._open_db()) as conn:
+                saved = project_store.saved_history(conn, ref)
+            if saved and not saved[3]:
+                wire = project_store.history_snapshot(saved[2], ref, saved[1])
+                if wire:
+                    return {"historical": True, "originDeployment": saved[0], "snapshot": json.loads(wire)}
+            return None
+
         def _cli_history_fields(self, task, ref):
             if (production_blueprints and re.fullmatch(r"TASK-[0-9A-F]{8}", ref)
                     and task.get("phase") is None):
-                snap, _ = self._selected_task_snapshot(ref)
+                snap, error = self._selected_task_snapshot(ref)
                 if snap:
                     return self._cli_runtime_fields(snap)
+                if error == "unknown_task" and task.get("originDeployment"):
+                    replay = self._stored_history_snapshot(ref)
+                    if replay:
+                        fields = self._cli_runtime_fields(replay["snapshot"])
+                        return {key: fields[key] for key in ("phase", "branches")}
             return {}
 
         def _cli_task_wait_get(self, params):
@@ -3728,7 +3748,7 @@ def make_handler(
                 self._draft_error(400, "bad_message_request")
                 return
             with db_lock, closing(self._open_db()) as conn:
-                if project_store.saved_history(conn, task_ref):
+                if project_store.saved_history(conn, _canonical_task_ref(task_ref)):
                     self._draft_error(409, "historical_task_readonly")
                     return
             body_text = data.get("body", data.get("text", data.get("content")))
@@ -3982,7 +4002,7 @@ def make_handler(
                 self._draft_error(400, str(exc) or "invalid_task_id")
                 return
             with db_lock, closing(self._open_db()) as conn:
-                history = project_store.saved_history(conn, raw_base_id)
+                history = project_store.saved_history(conn, _canonical_task_ref(raw_base_id))
             if history and action not in ("rename", "archive", "unarchive", "delete"):
                 self._draft_error(409, "historical_task_readonly")
                 return
@@ -4158,7 +4178,7 @@ def make_handler(
                         and result.get("taskRef") == raw_base_id
                         and result.get("cardId") == card_id
                         and result.get("state") in ("queued", "executing", "rescuing", "failed_exhausted",
-                                                    "passed", "rescued_passed")):
+                                                    "rescue_failed", "passed", "rescued_passed")):
                     if isinstance(state, SharedWindowState):
                         state.refresh_now()
                     safe_ok = {
@@ -4265,6 +4285,8 @@ def make_handler(
                         return
 
             manage_id = verified_live_ref or (raw_base_id if is_live_ref else task_ref)
+            if history:
+                manage_id = _canonical_task_ref(manage_id)
             title = str(data.get("title") or "")
             proj_arg = data.get("projectId", data.get("project_id"))
             target_proj = data.get("targetProjectId", data.get("target_project_id"))
@@ -4276,6 +4298,9 @@ def make_handler(
                 snap_task = snap.get("task") if online and isinstance(snap, dict) else None
                 current_ref = _canonical_task_ref(str(snap_task.get("id", ""))) if isinstance(snap_task, dict) else ""
                 manage_id = _canonical_task_ref(manage_id)
+                active_tasks = (snap.get("activeTasks") or []) if online and isinstance(snap, dict) else []
+                active_entry = next((item for item in active_tasks
+                                     if isinstance(item, dict) and item.get("taskRef") == manage_id), None)
 
             def check_source_project(conn):
                 if proj_arg is not None:
@@ -4315,9 +4340,10 @@ def make_handler(
                                 f"SELECT task_id, project_id FROM task_projects WHERE task_id IN ({places})",
                                 candidates,
                             ))
-                            if manage_id.startswith("TASK-") and not (states or owners or manage_id == current_ref):
+                            if manage_id.startswith("TASK-") and not (states or owners or manage_id == current_ref or active_entry):
                                 raise ValueError("unknown_task")
-                            projected_project = (snap_task.get("projectId") or snap.get("projectId")) if manage_id == current_ref else None
+                            projected_project = (snap_task.get("projectId") or snap.get("projectId")
+                                                 if manage_id == current_ref else (active_entry or {}).get("projectId"))
                             bound = set(states.values()) or set(owners.values())
                             if not bound and manage_id.startswith("TASK-"):
                                 bound = {projected_project or project_store.DEFAULT_PROJECT_ID}
@@ -5784,6 +5810,9 @@ def make_handler(
             now_ts = int(time.time())
 
             with gate_lock, db_lock, closing(self._open_db()) as conn:
+                if project_store.saved_history(conn, task_ref):
+                    self._draft_error(409, "historical_task_readonly")
+                    return
                 if idem_key is not None:
                     prev_row = conn.execute(
                         "SELECT request_hash, response_json FROM workbench_gate_decisions "
@@ -7692,7 +7721,7 @@ def make_handler(
             identity = {"role": result_role, **({"cardId": card_id} if card_id else {})}
             if readable:
                 projected, truncated = _redact_readable_files_bounded(
-                    files, initial_truncated=result["truncated"], task_ref=task_ref, role=result_role,
+                    files, initial_truncated=result["truncated"], task_ref=task_ref, role=result_role, card_id=card_id,
                 )
                 return {**identity, "files": projected, "truncated": truncated}
             if len(files) > 16 or any(
@@ -7882,14 +7911,10 @@ def make_handler(
                 task_ref = pairs[0][1]
                 value, error = self._selected_task_snapshot(task_ref)
                 if error == "unknown_task":
-                    with db_lock, closing(self._open_db()) as conn:
-                        saved = project_store.saved_history(conn, task_ref)
-                    if saved and not saved[3]:
-                        wire = project_store.history_snapshot(saved[2], task_ref, saved[1])
-                        if wire:
-                            self._draft_json(200, {"ok": True, "online": True, "stale": False, "historical": True,
-                                                   "originDeployment": saved[0], "snapshot": json.loads(wire)})
-                            return
+                    replay = self._stored_history_snapshot(task_ref)
+                    if replay:
+                        self._draft_json(200, {"ok": True, "online": True, "stale": False, **replay})
+                        return
                 if error:
                     self._draft_error(404 if error == "unknown_task" else 503, error)
                     return

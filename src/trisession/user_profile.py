@@ -378,16 +378,14 @@ def _inherit_conversations(conn, old, deployment, seen, projects, remaining):
     imported = 0
     for record in old.execute(
         "SELECT task_id,project_id,archived,deleted,title,updated_at," + optional
-        + " FROM workbench_task_state ORDER BY updated_at DESC, deleted DESC, task_id",
+        + " FROM workbench_task_state ORDER BY deleted DESC, updated_at DESC, task_id",
     ):
         old_id, project_id, archived, deleted, title, updated, display, origin, dispatch, snapshot = record
         match = project_store.HISTORY_TASK_RE.fullmatch(old_id) if isinstance(old_id, str) else None
-        if not match or match[1] in seen:
+        if not match or match[1] in seen or deleted not in (0, 1):
             continue
         task_id = match[1]
         seen.add(task_id)
-        if deleted not in (0, 1):
-            continue
         if project_id not in projects:
             if not deleted:
                 continue
@@ -401,17 +399,18 @@ def _inherit_conversations(conn, old, deployment, seen, projects, remaining):
             display = display[:160] if isinstance(display, str) else ""
             dispatch = dispatch if isinstance(dispatch, str) and len(dispatch) <= 128 * 1024 else ""
             snapshot = project_store.history_snapshot(snapshot, task_id, project_id)
+        updated = updated if isinstance(updated, str) and updated else project_store._utc_now()
         change = conn.execute(
             "INSERT OR IGNORE INTO workbench_task_state "
             "(task_id,project_id,archived,deleted,title,updated_at,display_title,start_state,origin_deployment,"
             "dispatch_json,snapshot_json) VALUES (?,?,?,?,?,?,?,'historical',?,?,?)",
-            (task_id, project_id, int(archived == 1), deleted, title, updated or project_store._utc_now(),
+            (task_id, project_id, int(archived == 1), deleted, title, updated,
              display, origin, dispatch, snapshot),
         )
         if not change.rowcount or deleted:
             continue
         conn.execute("INSERT OR IGNORE INTO task_projects VALUES (?,?,?)",
-                     (task_id, project_id, updated or project_store._utc_now()))
+                     (task_id, project_id, updated))
         if remaining <= imported or "task_messages" not in tables:
             continue
         alias = "live:" + task_id
@@ -423,9 +422,17 @@ def _inherit_conversations(conn, old, deployment, seen, projects, remaining):
         for message in messages:
             if not all(isinstance(value, str) for value in message):
                 continue
+            sender, kind, title, body, raw_meta, created = message
+            try:
+                meta = json.loads(raw_meta)
+                raw_meta = json.dumps(meta if isinstance(meta, dict) else {}, ensure_ascii=False,
+                                      allow_nan=False, separators=(",", ":"))
+                raw_meta.encode("utf-8")
+            except (ValueError, RecursionError):
+                raw_meta = "{}"
             conn.execute(
                 "INSERT INTO task_messages (project_id,task_id,sender_role,msg_kind,title,body,meta_json,created_at) "
-                "VALUES (?,?,?,?,?,?,?,?)", (project_id, task_id, *message),
+                "VALUES (?,?,?,?,?,?,?,?)", (project_id, task_id, sender, kind, title, body, raw_meta, created),
             )
             imported += 1
     return imported

@@ -908,6 +908,7 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
             return {"ok": False, "code": "headless_cli_identity_changed"}
         return {"ok": False, "code": "headless_run_stale"}
 
+    from .dispatch_pool import occupied_attempt_roles
     from .pool_runtime import active_role_runs, linked_run, prepare_take
     from .shared_task_start import approved_card
 
@@ -921,10 +922,9 @@ def _take(service, deployment, role, runtime, caller, run_id, *, cli_identity=No
             return False
 
     if production:
-        if any(_is_headless(attempt) and attempt["state"] == "claimed" and _lease(attempt).get("state") == "issued"
-               for attempt in attempts):
-            return {"ok": True, "run": None, "waitSeconds": IDLE_WAIT_SECONDS}
         with service.store.connect() as conn:
+            if role in occupied_attempt_roles(conn):
+                return {"ok": True, "run": None, "waitSeconds": IDLE_WAIT_SECONDS}
             reserved = active_role_runs(conn, role)
         if reserved or not any(awaiting_claim(attempt) for attempt in attempts):
             run_id = prepare_take(service, deployment, role, request_id, cli_identity)

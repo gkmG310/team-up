@@ -415,11 +415,21 @@ def retry_card(service, deployment, request, session):
         if expected_queued and target["state"] != "queued":
             raise DomainError("pool_card_state_changed", "卡片已离开待领状态，请重新核对")
         excluded = sorted(dispatch_pool.excluded_roles_map(conn, task_id).get(card_id, set()))
-        # Poll continuation guard: if the originally targeted run already settled/moved on,
-        # never cancel a freshly allocated replacement run!
+        def apply_exclusion():
+            try:
+                return dispatch_pool.exclude_role(conn, task_id, draft, card_id, exclude_role)
+            except ValueError as exc:
+                raise DomainError(str(exc), "排除角色无效或排除后无剩余可执行端") from None
+
+        # A follow-up can only change the originally observed run. A naturally
+        # settled run may still be last on a queued card, before anyone reclaims it.
+        settled_states = ("queued", "failed_exhausted", "rescue_failed", *dispatch_pool.PASS_STATES)
         if expected_run_key is not None and (
-            target["state"] in ("queued", "failed_exhausted") or target["runKey"] != expected_run_key
+            target["state"] in settled_states or target["runKey"] != expected_run_key
         ):
+            if (target["state"] == "queued" and target["runKey"] == expected_run_key
+                    and exclude_role is not None):
+                excluded = apply_exclusion()
             conn.commit()
             return {
                 "ok": True,
@@ -460,10 +470,7 @@ def retry_card(service, deployment, request, session):
             conn.commit()
         else:
             if exclude_role is not None:
-                try:
-                    excluded = dispatch_pool.exclude_role(conn, task_id, draft, card_id, exclude_role)
-                except ValueError as exc:
-                    raise DomainError(str(exc), "排除角色无效或排除后无剩余可执行端") from None
+                excluded = apply_exclusion()
             if target["state"] == "queued":
                 conn.commit()
                 return {"ok": True, "state": "queued", "taskRef": ref, "cardId": card_id, "excludedRoles": excluded}
@@ -525,7 +532,7 @@ def retry_card(service, deployment, request, session):
             held = _record_lease(
                 service,
                 attempt,
-                {"run": run_key, "state": "failed", "result": None,
+                {"source": "headless_cli_job", "run": run_key, "state": "failed", "result": None,
                  "diagnostic": {"reasonCode": "pool_card_retry_requested"}},
                 "headless.card_retry_stopped",
             )
@@ -538,7 +545,7 @@ def retry_card(service, deployment, request, session):
         now_cards = dispatch_pool._ordered_cards(conn, task_id, draft)
         cur = next((item for item in now_cards if item["cardId"] == card_id), None)
         excluded = sorted(dispatch_pool.excluded_roles_map(conn, task_id).get(card_id, set()))
-    if cur and (cur["state"] in ("queued", "failed_exhausted") or cur["runKey"] != run_key):
+    if cur and (cur["state"] in settled_states or cur["runKey"] != run_key):
         return {
             "ok": True,
             "state": cur["state"],

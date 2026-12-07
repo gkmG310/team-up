@@ -276,6 +276,18 @@ def _rescue_circuit_tripped(conn, task_id, lead):
     )
 
 
+def occupied_attempt_roles(conn):
+    """Keep a role held while its live attempt or an unconfirmed writer remains."""
+    return {row[0] for row in conn.execute(
+        "SELECT DISTINCT a.role FROM attempts a JOIN tasks t ON t.task_id=a.task_id "
+        "WHERE t.source='real' AND ("
+        f"(t.status NOT IN {TERMINAL_TASK_STATES} AND "
+        "a.state IN ('claimed','needs_verification','unknown','timed_out')) OR "
+        "(a.write_state IN ('writing','unknown') AND "
+        "(coalesce(a.stop_state,'')<>'confirmed' OR coalesce(a.children_stop_state,'')<>'confirmed')))"
+    )}
+
+
 def allocate(conn, task_id, approved, role, run_key, *, online_roles=(), global_role_slot=False):
     """Assign a queued card to the authenticated idle role in one transaction."""
     _require_transaction(conn)
@@ -295,24 +307,22 @@ def allocate(conn, task_id, approved, role, run_key, *, online_roles=(), global_
         return None
     failed_roles, cooling, _ = _retry_history(conn, task_id)
     if global_role_slot:
-        if conn.execute("SELECT 1 FROM dispatch_pool_cards c JOIN tasks t ON t.task_id=c.task_id "
-                        f"WHERE c.role=? AND c.state IN ('executing','rescuing') AND t.status NOT IN {TERMINAL_TASK_STATES}",
-                        (role,)).fetchone():
+        held = occupied_attempt_roles(conn)
+        if role in held or conn.execute(
+            "SELECT 1 FROM dispatch_pool_cards c JOIN tasks t ON t.task_id=c.task_id "
+            f"WHERE c.role=? AND c.state IN ('executing','rescuing') AND t.status NOT IN {TERMINAL_TASK_STATES}",
+            (role,),
+        ).fetchone():
             return None
         cooling |= _retry_history(conn, None)[1]
+    else:
+        held = {row[0] for row in conn.execute(
+            "SELECT r.role FROM dispatch_pool_runs r JOIN attempts a ON a.task_id=r.execution_task_id "
+            "AND a.role=r.role AND a.attempt_no='1' "
+            "WHERE r.task_id=? AND r.outcome_state IS NULL AND a.state='needs_verification'", (task_id,),
+        )}
     if role in cooling:
         return None
-    held_query = (
-        "SELECT r.role FROM dispatch_pool_runs r JOIN attempts a ON a.task_id=r.execution_task_id "
-        "AND a.role=r.role AND a.attempt_no='1' "
-    )
-    held_condition = "r.outcome_state IS NULL AND a.state='needs_verification'"
-    if global_role_slot:
-        rows = conn.execute(held_query + "JOIN tasks t ON t.task_id=r.task_id "
-                            f"WHERE {held_condition} AND t.status NOT IN {TERMINAL_TASK_STATES}")
-    else:
-        rows = conn.execute(held_query + f"WHERE {held_condition} AND r.task_id=?", (task_id,))
-    held = {row[0] for row in rows}
     healthy = set(online_roles) - cooling - held
     exclusions = excluded_roles_map(conn, task_id)
     eligible = []

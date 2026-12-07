@@ -987,7 +987,7 @@ class Service:
             )
 
     @staticmethod
-    def _healthy_isolated_writer(row, parent, physical_identity):
+    def _healthy_isolated_writer(row, parent, physical_identity, current_session):
         if (row["write_state"] not in ("writing", "not_delivered")
                 or any(row[key] not in (None, "", "none") for key in ("stop_state", "children_stop_state"))):
             return False
@@ -996,7 +996,9 @@ class Service:
             try:
                 lease = json.loads(row["native_delivery_json"])
                 if (not isinstance(lease, dict) or lease.get("source") != "headless_cli_job"
-                        or lease.get("state") != "issued" or type(lease.get("deadline")) not in (float, int)
+                        or lease.get("state") != "issued" or type(current_session) is not int
+                        or type(lease.get("desktopSession")) is not int or lease["desktopSession"] != current_session
+                        or type(lease.get("deadline")) not in (float, int)
                         or not math.isfinite(lease["deadline"]) or lease["deadline"] <= time.time()
                         or row["write_state"] != "writing"):
                     return False
@@ -1062,6 +1064,7 @@ class Service:
                 except (OSError, KeyError, ValueError):
                     pass
 
+        current_session = self._current_desktop_session() if isolated_parent is not None else None
         locks: list[str] = []
         dbs: list[tuple[str, Path]] = []
         for src in SOURCES:
@@ -1112,13 +1115,15 @@ class Service:
                             key = (br["task_id"], br["role"])
                             session_by_branch[key] = str(br["session_key"] or br["role"])
                             if (isolated_parent is not None and src == self.source
-                                    and br["status"] != "blocked" and dict(br).get("pause_state") != "pending"):
+                                    and br["status"] not in ("blocked", "cancelled")
+                                    and dict(br).get("pause_state") != "pending"):
                                 healthy_branches.add((*key, br["current_attempt"]))
                     healthy_tasks = set()
                     if isolated_parent is not None and src == self.source:
                         valid = {row[0] for row in conn.execute(
                             f"SELECT task_id FROM tasks WHERE source='real' AND status NOT IN {TERMINAL_TASK_STATES} "
-                            "AND status NOT IN ('paused','cancel_requested') AND coalesce(cancel_state,'none') IN ('','none')"
+                            "AND status NOT IN ('paused','cancel_requested','blocked') "
+                            "AND coalesce(cancel_state,'none') IN ('','none')"
                         )}
                         if "dispatch_pool_runs" in tbls:
                             for child, parent, outcome in conn.execute(
@@ -1131,7 +1136,9 @@ class Service:
                     for r in rows:
                         if (r["task_id"] in healthy_tasks and r["task_id"] != exclude_task_id
                                 and (r["task_id"], r["role"], r["attempt_no"]) in healthy_branches
-                                and self._healthy_isolated_writer(r, isolated_parent, directory_physical_identity)):
+                                and self._dispatch_step_state(conn, r["task_id"], r["role"]) in (None, "committed")
+                                and self._healthy_isolated_writer(r, isolated_parent, directory_physical_identity,
+                                                                  current_session)):
                             continue
                         if src == self.source and (r["task_id"], r["role"], r["attempt_no"]) == exclude_attempt:
                             continue
@@ -3700,8 +3707,9 @@ class Service:
         from .mcp_server import EndpointError
         from . import cli_repin, shared_rebind, shared_task_start
 
+        serialized_store = self._production_mode or self._kimiwork_runtime is not None or self._manual_runtimes
         try:
-            with self.op_lock:
+            with (self.store.lock() if serialized_store else nullcontext()), self.op_lock:
                 queue = self._approval_queue
                 deployment, _ = self._load_deployment()
                 if (queue is None or deployment is None
@@ -4216,9 +4224,6 @@ class Service:
         if op in ("approval_history", "approval_history_summary"):
             return self._handle_approval_history_readonly(op, req, caller_token)
         if matrix_entry["category"] == "approval":
-            if self._production_mode or self._kimiwork_runtime is not None or getattr(self, "_manual_runtimes", None):
-                with self.store.lock():
-                    return self._handle_approval(op, req, caller_token)
             return self._handle_approval(op, req, caller_token)
         if self.source == "real" and op in ("accept_intent", "accept_task"):
             approval_dep, _ = self._load_deployment()
@@ -9458,27 +9463,34 @@ class Service:
         self._record("task.status_refreshed", rows={"tasks": row}, task_id=task_id, actor="system", consume_proof=False)
         return row
 
+    @staticmethod
+    def _dispatch_step_state(conn: sqlite3.Connection, task_id: str, role: str) -> str | None:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_pilot_steps'"
+        ).fetchone():
+            return None
+        role_row = None
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_pilot_dispatch_roles'"
+        ).fetchone():
+            role_row = conn.execute(
+                "SELECT step_id FROM shared_pilot_dispatch_roles WHERE task_id=? AND role=?",
+                (task_id, role),
+            ).fetchone()
+        dispatch_step_id = str(role_row[0]) if role_row else f"run-{task_id}-dispatch-{role}"
+        step_row = conn.execute(
+            "SELECT state FROM shared_pilot_steps WHERE step_id=? AND task_id=? AND action='dispatch'",
+            (dispatch_step_id, task_id),
+        ).fetchone()
+        if step_row:
+            return step_row[0]
+        # A dangling reservation offers no evidence that dispatch committed.
+        return "missing" if role_row else None
+
     def _has_unknown_dispatch_step(self, task_id: str, role: str) -> bool:
         with self.store.connect() as conn:
             conn.execute("PRAGMA query_only=ON")
-            if not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_pilot_steps'"
-            ).fetchone():
-                return False
-            role_row = None
-            if conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_pilot_dispatch_roles'"
-            ).fetchone():
-                role_row = conn.execute(
-                    "SELECT step_id FROM shared_pilot_dispatch_roles WHERE task_id=? AND role=?",
-                    (task_id, role),
-                ).fetchone()
-            dispatch_step_id = str(role_row[0]) if role_row else f"run-{task_id}-dispatch-{role}"
-            step_row = conn.execute(
-                "SELECT state FROM shared_pilot_steps WHERE step_id=? AND task_id=? AND action='dispatch'",
-                (dispatch_step_id, task_id),
-            ).fetchone()
-            return bool(step_row and step_row[0] == "unknown")
+            return self._dispatch_step_state(conn, task_id, role) == "unknown"
 
     @_state_locked
     @_serialized

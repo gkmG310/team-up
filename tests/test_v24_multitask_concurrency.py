@@ -1,6 +1,6 @@
 """Isolated production approval and dispatch tests for concurrent waves."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 import json
@@ -16,7 +16,8 @@ import test_shared_task_start
 import test_six_production_flow
 import test_workbench_p2_api
 from scripts import codex_final_pilot, shared_service
-from trisession import pool_runtime, shared_task_start as start, verify_hooks
+from trisession import dispatch_pool, headless_coordinator, pool_runtime, shared_pilot_steps, verify_hooks
+from trisession import shared_task_start as start
 from trisession.core import Store
 from trisession.kimi_contract import to_kimi_2_2
 from trisession.lead_router import compute_blueprint_digest
@@ -187,8 +188,6 @@ class ConcurrentApprovalTests(unittest.TestCase):
     def test_closed_pool_releases_the_global_worker_slot(self):
         one = self.approve(self.request(1, "backend/a"))
         two = self.approve(self.request(2, "backend/b"))
-        from trisession import dispatch_pool
-
         with self.svc.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             first = start.approved_card(conn, one)["draft"]
@@ -200,6 +199,163 @@ class ConcurrentApprovalTests(unittest.TestCase):
             conn.execute("UPDATE tasks SET status='cancelled' WHERE task_id=?", (one,))
             self.assertFalse(pool_runtime.active_role_runs(conn, "dsh"))
             self.assertIsNotNone(dispatch_pool.allocate(conn, two, second, "dsh", "b" * 64, global_role_slot=True))
+
+    def test_approval_handler_takes_store_lock_before_operation_lock(self):
+        observed = []
+        store_lock = self.svc.store.lock
+
+        @contextmanager
+        def track_lock():
+            observed.append(self.svc.op_lock._is_owned())
+            with store_lock():
+                yield
+
+        with patch.object(self.svc.store, "lock", new=track_lock), \
+                patch("trisession.admin_auth.active_console_session_id", return_value=5):
+            result = self.svc._handle_approval("approval_pending", {"op": "approval_pending"}, self.fixture.high)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(observed, [False])
+
+    def test_legacy_unknown_attempt_blocks_new_role_assignment_until_terminal(self):
+        legacy = self.approve(self.request(1, "backend/legacy", desktop=True))
+        wave = self.approve(self.request(2, "backend/pool"))
+        self.svc._headless_runner_live = {}
+        run = "a" * 64
+        self.svc.store.record("fixture", rows={"attempts": {
+            "task_id": legacy, "role": "dsh", "attempt_no": "1",
+            "state": "needs_verification", "write_state": "unknown",
+        }})
+        for state, write_state in (("needs_verification", "unknown"), ("timed_out", "not_delivered"),
+                                   ("unknown", "not_delivered"), ("delivered", "writing")):
+            with self.subTest(state=state), self.svc.store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE attempts SET state=?,write_state=? WHERE task_id=?", (state, write_state, legacy))
+                draft = start.approved_card(conn, wave)["draft"]
+                self.assertIn("dsh", dispatch_pool.occupied_attempt_roles(conn))
+                self.assertIsNone(dispatch_pool.allocate(conn, wave, draft, "dsh", run, global_role_slot=True))
+                conn.commit()
+        with patch.object(pool_runtime, "active_parent_tasks", side_effect=AssertionError("already held")):
+            self.assertEqual(pool_runtime.prepare_take(self.svc, self.fixture.deployment, "dsh", run, {}), run)
+        with patch.object(headless_coordinator, "_binding_fresh", return_value=True), \
+                patch.object(headless_coordinator, "reclaim_orphaned_leases"), \
+                patch.object(pool_runtime, "prepare_take") as prepare:
+            reply = headless_coordinator._take(self.svc, self.fixture.deployment, "dsh", Mock(),
+                                              self.fixture.medium, run)
+            self.assertTrue(reply["ok"], reply)
+            self.assertIsNone(reply["run"])
+            prepare.assert_not_called()
+        with self.svc.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE tasks SET status='cancelled' WHERE task_id=?", (legacy,))
+            self.assertIn("dsh", dispatch_pool.occupied_attempt_roles(conn))
+            self.assertIsNone(dispatch_pool.allocate(conn, wave, draft, "dsh", run, global_role_slot=True))
+            conn.execute("UPDATE attempts SET state='stopped',write_state='stopped' WHERE task_id=?", (legacy,))
+            self.assertNotIn("dsh", dispatch_pool.occupied_attempt_roles(conn))
+            self.assertIsNotNone(dispatch_pool.allocate(conn, wave, draft, "dsh", run, global_role_slot=True))
+
+    def test_atomic_commit_rechecks_pause_after_the_decision_preflight(self):
+        one = self.approve(self.request(1, "backend/a"))
+        proposal = self.request(2, "backend/b")
+        self.assertTrue(self.propose(proposal)["ok"])
+        card = self.fixture.card(proposal["request_id"])
+        commit = start._commit_start
+
+        def pause_between_transactions(*args, **kwargs):
+            with self.svc.store.connect() as conn:
+                conn.execute("UPDATE tasks SET status='paused' WHERE task_id=?", (one,))
+            return commit(*args, **kwargs)
+
+        with patch.object(start, "_commit_start", side_effect=pause_between_transactions):
+            reply = self.fixture.decide(card)
+        self.assertEqual(reply.get("code"), "task_paused", reply)
+        self.assertEqual(self.fixture._draft_status(card)["state"], "pending")
+        self.assertEqual(len(self.svc.store.rows("tasks")), 1)
+
+    def test_unapproved_legacy_task_without_reservations_holds_its_whole_workspace(self):
+        legacy = self.approve(self.request(1, "backend/old", desktop=True))
+        with self.svc.store.connect() as conn:
+            conn.execute("DELETE FROM task_preauthorizations WHERE task_id=?", (legacy,))
+            conn.execute("DELETE FROM shared_task_drafts WHERE task_id=?", (legacy,))
+        for plan in ([{"participant": "codex", "write_scope": "scope:merge"}],
+                     [{"participant": "dsh", "write_scope": "scope:readonly"}]):
+            with self.subTest(plan=plan), self.svc.store.connect() as conn:
+                conn.execute("UPDATE tasks SET plan_json=? WHERE task_id=?", (json.dumps(plan), legacy))
+                reply = self.rpc({**self.request(2, "overlap/any"), "validate_only": True})
+                self.assertEqual(reply.get("code"), "active_write_paths_conflict", reply)
+                self.assertEqual(reply["details"]["conflicts"][0]["conflictPath"], "*")
+
+    def test_card_retry_keeps_exclusion_if_the_same_run_already_requeued(self):
+        request = self.request(1, "backend/pool")
+        request["cards"][0]["eligibleRoles"].append("opencode")
+        request["plan"]["opencode"] = "Work on the approved path"
+        request["executionModes"]["opencode"] = "cli"
+        request["blueprintDigest"] = compute_blueprint_digest({**request, **request["workflow"]})
+        task = self.approve(request)
+        first = "a" * 64
+        second = "b" * 64
+        with self.svc.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            draft = start.approved_card(conn, task)["draft"]
+            dispatch_pool.allocate(conn, task, draft, "dsh", first, global_role_slot=True)
+            conn.commit()
+        retry = {"op": "retry_pool_card", "task_ref": _public_ref("TASK", task), "card_id": "work-card"}
+        self.assertEqual(self.rpc({**retry, "inspect_only": True})["targetRunKey"], first)
+        with self.svc.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE dispatch_pool_cards SET state='queued',role=NULL WHERE task_id=?", (task,))
+            conn.execute("UPDATE dispatch_pool_runs SET outcome_state='queued' WHERE run_key=?", (first,))
+            conn.commit()
+        request = {**retry, "expected_run_key": first, "exclude_role": "dsh"}
+        for _ in range(2):
+            result = self.rpc(request)
+            self.assertEqual((result["state"], result["excludedRoles"]), ("queued", ["dsh"]))
+        with self.svc.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.assertIsNotNone(dispatch_pool.allocate(conn, task, draft, "opencode", second, global_role_slot=True))
+            conn.commit()
+        result = self.rpc({**request, "exclude_role": "opencode"})
+        self.assertEqual((result["state"], result["excludedRoles"]), ("executing", ["dsh"]))
+
+    def test_card_retry_seals_unclaimed_attempt_before_replacement_can_take(self):
+        request = self.request(1, "backend/pool")
+        request["cards"][0]["eligibleRoles"].append("opencode")
+        request["plan"]["opencode"] = "Work on the approved path"
+        request["executionModes"]["opencode"] = "cli"
+        request["blueprintDigest"] = compute_blueprint_digest({**request, **request["workflow"]})
+        parent = self.approve(request)
+        run = "a" * 64
+        execution = "T-20261207-120000-aabbcc"
+        with self.svc.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            draft = start.approved_card(conn, parent)["draft"]
+            dispatch_pool.allocate(conn, parent, draft, "dsh", run, global_role_slot=True)
+            dispatch_pool.bind_execution(conn, parent, draft, "dsh", run, execution)
+            conn.commit()
+        pool_runtime._materialize(self.svc, execution, parent, draft, draft["cards"][0], "dsh", run)
+        root = self.svc.root / "isolated"
+        root.mkdir()
+        info = root.stat()
+        frozen = (str(root.resolve()), info.st_dev, info.st_ino)
+        self.svc.store.record("fixture", rows={"branches": self.svc._branch_put(
+            execution, "dsh", current_attempt="1", status="running"), "attempts": {
+            "task_id": execution, "role": "dsh", "attempt_no": "1", "state": "manual_awaiting_claim",
+            "write_state": "not_delivered", "target_workspace_real": frozen[0],
+            "target_workspace_dev": str(frozen[1]), "target_workspace_ino": str(frozen[2]),
+        }})
+        acl = Mock()
+        with patch.object(self.svc, "_manual_worktree_acl", return_value=(root, acl, frozen)):
+            result = self.rpc({"op": "retry_pool_card", "task_ref": _public_ref("TASK", parent),
+                               "card_id": "work-card", "expected_run_key": run, "exclude_role": "dsh"})
+        self.assertEqual((result.get("state"), result.get("excludedRoles")), ("queued", ["dsh"]), result)
+        attempt = self.svc.attempt(execution, "dsh", 1)
+        self.assertEqual((attempt["state"], attempt["write_state"]), ("stopped", "stopped"))
+        self.assertEqual(headless_coordinator._lease(attempt)["run"], run)
+        self.assertIsNone(self.svc._attempt_receipt(execution, "dsh", 1, "claim", "accepted"))
+        acl.verify.assert_any_call(root, writable=False, expected_root=frozen, require_no_write_handles=True)
+        with self.svc.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.assertIsNotNone(dispatch_pool.allocate(conn, parent, draft, "opencode", "b" * 64,
+                                                        global_role_slot=True))
 
     def test_legacy_full_repo_and_desktop_role_conflicts(self):
         self.assertTrue(self.fixture.propose()["ok"])
@@ -237,7 +393,8 @@ class ConcurrentApprovalTests(unittest.TestCase):
         dep["attempt_worktree"]["worktree_parent"] = str(root)
         parent = self.approve(self.request(1, "backend/a"))
         st = worktree.stat()
-        lease = {"source": "headless_cli_job", "state": "issued", "deadline": time.time() + 60}
+        lease = {"source": "headless_cli_job", "state": "issued",
+                 "deadline": time.time() + 60, "desktopSession": 5}
         self.svc.store.record("fixture", rows={"branches": self.svc._branch_put(
             parent, "dsh", status="claimed", current_attempt="1"), "attempts": {
             "task_id": parent, "role": "dsh", "attempt_no": "1", "state": "claimed", "write_state": "writing",
@@ -247,6 +404,39 @@ class ConcurrentApprovalTests(unittest.TestCase):
         }})
         with patch("trisession.worktree_acl.WindowsWorktreeAcl.require_protected"):
             self.assertTrue(self.svc._unconfirmed_write_locks(str(root)))
+            self.assertFalse(self.svc._unconfirmed_write_locks(str(root), ignore_healthy_active_worktrees=True))
+            with patch.object(self.svc, "_current_desktop_session", return_value=6):
+                self.assertTrue(self.svc._unconfirmed_write_locks(str(root), ignore_healthy_active_worktrees=True))
+            with self.svc.store.connect() as conn:
+                conn.execute("UPDATE branches SET status='cancelled' WHERE task_id=? AND role='dsh'", (parent,))
+            self.assertTrue(self.svc._unconfirmed_write_locks(str(root), ignore_healthy_active_worktrees=True))
+            with self.svc.store.connect() as conn:
+                conn.execute("UPDATE branches SET status='claimed' WHERE task_id=? AND role='dsh'", (parent,))
+                conn.execute("UPDATE tasks SET status='blocked' WHERE task_id=?", (parent,))
+            self.assertTrue(self.svc._unconfirmed_write_locks(str(root), ignore_healthy_active_worktrees=True))
+            with self.svc.store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE tasks SET status='open' WHERE task_id=?", (parent,))
+                conn.execute("UPDATE attempts SET state='delivered' WHERE task_id=?", (parent,))
+                shared_pilot_steps.ensure_tables(conn)
+                step = shared_pilot_steps.begin(conn, step_id="native-dispatch", task_id=parent,
+                                                action="dispatch", args={"roles": ["dsh"]})
+                conn.commit()
+            self.assertTrue(self.svc._unconfirmed_write_locks(str(root), ignore_healthy_active_worktrees=True))
+            with self.svc.store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                shared_pilot_steps.finish(conn, step_id="native-dispatch", fingerprint=step["argsSha256"],
+                                          state="committed", result={})
+                conn.execute("DELETE FROM shared_pilot_dispatch_roles WHERE task_id=? AND role='dsh'", (parent,))
+                shared_pilot_steps.begin(conn, step_id=f"run-{parent}-dispatch-dsh", task_id=parent,
+                                         action="dispatch", args={"roles": ["dsh"]})
+                conn.execute("DELETE FROM shared_pilot_dispatch_roles WHERE task_id=? AND role='dsh'", (parent,))
+                conn.commit()
+            self.assertTrue(self.svc._unconfirmed_write_locks(str(root), ignore_healthy_active_worktrees=True))
+            with self.svc.store.connect() as conn:
+                conn.execute("UPDATE shared_pilot_steps SET state='committed' WHERE step_id=?",
+                             (f"run-{parent}-dispatch-dsh",))
+                conn.execute("UPDATE attempts SET state='claimed' WHERE task_id=?", (parent,))
             self.assertFalse(self.svc._unconfirmed_write_locks(str(root), ignore_healthy_active_worktrees=True))
             with self.svc.store.connect() as conn:
                 conn.execute("UPDATE attempts SET write_state='unknown' WHERE task_id=?", (parent,))
@@ -334,12 +524,13 @@ class RuntimeStabilityTests(unittest.TestCase):
                 self.assertEqual(shared_service.signer(root, clock, Mock()), 0)
             self.assertEqual(done, [task_a, task_b, task_a])
 
-    def test_web_retry_replays_only_the_frozen_run_and_accepts_passed(self):
+    def test_web_retry_replays_only_the_frozen_run_and_reports_settled_state(self):
         fixture = test_workbench_p2_api.WorkbenchP2ApiTests()
         self.addCleanup(fixture.doCleanups)
         calls = []
         run = "a" * 64
         ref = "TASK-12345678"
+        settled = "passed"
 
         def draft_call(op, **values):
             if op != "retry_pool_card":
@@ -352,12 +543,15 @@ class RuntimeStabilityTests(unittest.TestCase):
                 raise TimeoutError("response lost")
             if len(calls) == 3:
                 return {"ok": False, "code": "approval_ledger_busy"}
-            return {**result, "state": "passed"}
+            return {**result, "state": settled}
 
         server, origin, _, _ = fixture._start_server(draft_call=draft_call)
-        code, body, _ = fixture._req(server.server_port, "POST", f"/api/tasks/{ref}/manage",
-                                     body={"action": "retry_card", "card_id": "test-card", "wait_timeout": 5},
-                                     headers={"Origin": origin, "Content-Type": "application/json"})
-        result = json.loads(body)
-        self.assertEqual((code, result.get("state")), (200, "passed"), result)
-        self.assertEqual([item["expected_run_key"] for item in calls[1:]], [run, run, run])
+        for settled in ("passed", "rescue_failed"):
+            with self.subTest(settled=settled):
+                calls.clear()
+                code, body, _ = fixture._req(server.server_port, "POST", f"/api/tasks/{ref}/manage",
+                                             body={"action": "retry_card", "card_id": "test-card", "wait_timeout": 5},
+                                             headers={"Origin": origin, "Content-Type": "application/json"})
+                result = json.loads(body)
+                self.assertEqual((code, result.get("state")), (200, settled), result)
+                self.assertEqual([item["expected_run_key"] for item in calls[1:]], [run, run, run])

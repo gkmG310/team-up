@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_shared_board import load_window
 
@@ -314,6 +314,12 @@ class TeamUp20WorkbenchApiTests(unittest.TestCase):
         self.assertEqual(status, 200, data)
         file, = json.loads(data)["files"]
         self.assertEqual((file["path"], file["unified"], file["rows"]), ("marker.py", "+print(1)\n", []))
+        budget = len(data) - 1
+        with patch("trisession.readable_diff.MAX_DIFF_BYTES", budget):
+            status, data, _ = self._req(server.server_port, "GET", path, headers=self._get_headers(origin))
+        self.assertEqual(status, 200, data)
+        self.assertLessEqual(len(data), budget)
+        self.assertTrue(json.loads(data)["truncated"])
 
     def test_browser_diff_prompts_for_an_explicit_card_and_rejects_untrusted_ids(self):
         reply = {"ok": False, "code": "diff_card_selector_required", "cards": ["first-card", "second-card"]}

@@ -11,9 +11,11 @@ from unittest.mock import patch
 
 import test_workbench_p2_api
 from trisession import project_store as ps, user_profile
+from trisession.snapshot import _public_ref
 
 
-TASK = "TASK-AABB7788"
+NATIVE_TASK = "T-20261207-120010-aabbcc"
+TASK = _public_ref("TASK", NATIVE_TASK)
 DELETED = "TASK-AABB7799"
 BASE = "DEP-SIX-PROD-00000001"
 DEFAULT = ps.DEFAULT_PROJECT_ID
@@ -36,7 +38,9 @@ class HistoryInheritanceTests(unittest.TestCase):
 
     def fixture_row(self, conn, task, *, deleted=False):
         snap = {"task": {"id": task.removeprefix("live:"), "stage": {"label": "已验收"},
-                         "finalApproval": {"requestId": "removed"}}, "agents": [], "snapshotAt": "fixture"}
+                         "finalApproval": {"requestId": "removed"}, "pause": {"active": True}},
+                "agents": [{"id": "dsh", "activity": {"state": "returned"}, "handedBack": True,
+                            "receipts": [{"publicRef": "RCP-AABB1234"}]}], "snapshotAt": "fixture"}
         conn.execute(
             "INSERT INTO workbench_task_state "
             "(task_id,project_id,deleted,title,updated_at,start_state,request_id,dispatch_json,snapshot_json) "
@@ -111,6 +115,38 @@ class HistoryInheritanceTests(unittest.TestCase):
             user_profile.seed_history(conn, current)
             self.assertEqual(set(ps.list_workbench_task_states(conn)), {TASK})
 
+    def test_tombstone_wins_even_if_a_live_alias_in_the_same_database_is_newer(self):
+        source = self.database(1)
+        current = self.database(2)
+        with closing(sqlite3.connect(source)) as conn, conn:
+            self.fixture_row(conn, TASK, deleted=True)
+            conn.execute("UPDATE workbench_task_state SET request_id='' WHERE task_id=?", (TASK,))
+            self.fixture_row(conn, "live:" + TASK)
+            conn.execute("UPDATE workbench_task_state SET updated_at='2026-12-07T02:00:00' "
+                         "WHERE task_id=?", ("live:" + TASK,))
+        with closing(sqlite3.connect(current)) as conn:
+            user_profile.seed_history(conn, current)
+            self.assertEqual(conn.execute("SELECT task_id,deleted FROM workbench_task_state").fetchall(), [(TASK, 1)])
+            self.assertEqual(conn.execute("SELECT count(*) FROM task_messages").fetchone()[0], 0)
+
+    def test_damaged_old_timestamp_and_message_metadata_do_not_break_replay(self):
+        source = self.database(1)
+        current = self.database(2)
+        with closing(sqlite3.connect(source)) as conn, conn:
+            self.fixture_row(conn, TASK)
+            conn.execute("UPDATE workbench_task_state SET updated_at=x'80' WHERE task_id=?", (TASK,))
+            conn.execute("UPDATE task_messages SET meta_json='[1]' WHERE task_id=?", (TASK,))
+            conn.executemany(
+                "INSERT INTO task_messages (task_id,project_id,sender_role,msg_kind,body,meta_json,created_at) "
+                "VALUES (?,?,'user','user_followup','request text',?,'2026-12-07T01:00:00')",
+                [(TASK, DEFAULT, value) for value in ('{"x":1e400}', '{"x":"\\ud800"}')],
+            )
+        with closing(sqlite3.connect(current)) as conn:
+            user_profile.seed_history(conn, current)
+            self.assertIsInstance(ps.list_workbench_task_states(conn)[TASK]["updated_at"], str)
+            notes = ps.list_messages(conn, DEFAULT, task_id=TASK)
+            self.assertEqual([(note["body"], note["meta"]) for note in notes], [("request text", {})] * 3)
+
     def test_local_routes_replay_history_and_keep_control_operations_off_the_pipe(self):
         fixture = test_workbench_p2_api.WorkbenchP2ApiTests()
         self.addCleanup(fixture.doCleanups)
@@ -120,7 +156,7 @@ class HistoryInheritanceTests(unittest.TestCase):
             calls.append(op)
             return {"ok": False, "code": "board_task_not_found"} if op == "board_snapshot" else {"ok": True}
 
-        server, origin, _, database = fixture._start_server(draft_call=pipe)
+        server, origin, _, database = fixture._start_server(draft_call=pipe, shared_config_dir=self.root)
         headers = {"Origin": origin, "Content-Type": "application/json"}
         request = lambda method, url, body=None: fixture._req(
             server.server_port, method, url, body=body, headers=headers,
@@ -136,9 +172,22 @@ class HistoryInheritanceTests(unittest.TestCase):
         replay = json.loads(raw)
         self.assertEqual((code, replay["historical"], replay["originDeployment"]), (200, True, BASE))
         self.assertNotIn("finalApproval", replay["snapshot"]["task"])
+        self.assertNotIn("pause", replay["snapshot"]["task"])
+        handler = object.__new__(server.RequestHandlerClass)
+        fields = handler._cli_history_fields({"originDeployment": BASE, "phase": None}, TASK)
+        self.assertEqual(fields["phase"], "已验收")
+        self.assertEqual(fields["branches"][0]["receipts"], ["RCP-AABB1234"])
+        code, raw, _ = request("POST", f"/api/tasks/{TASK}/gates/gate2/decide", {"decision": "approve"})
+        self.assertEqual((code, json.loads(raw)["code"]), (409, "historical_task_readonly"))
         path = f"/api/tasks/{TASK}/manage"
         for action in ("accept", "cancel", "retry_card", "move"):
             code, raw, _ = request("POST", path, {"action": action})
+            self.assertEqual((code, json.loads(raw)["code"]), (409, "historical_task_readonly"))
+        for ref in (NATIVE_TASK, "live:" + NATIVE_TASK):
+            code, raw, _ = request("POST", f"/api/tasks/{ref}/manage",
+                                   {"action": "move", "targetProjectId": DEFAULT})
+            self.assertEqual((code, json.loads(raw)["code"]), (409, "historical_task_readonly"))
+            code, raw, _ = request("POST", f"/api/tasks/{ref}/messages", {"body": "Should not appear"})
             self.assertEqual((code, json.loads(raw)["code"]), (409, "historical_task_readonly"))
         self.assertFalse({"task_final_reapply", "cancel_managed_task", "retry_pool_card"} & set(calls))
         code, raw, _ = request("POST", path, {"action": "rename", "projectId": DEFAULT, "title": "Renamed"})
@@ -148,3 +197,10 @@ class HistoryInheritanceTests(unittest.TestCase):
         code, raw, _ = request("POST", path, {"action": "delete", "projectId": DEFAULT})
         self.assertEqual(code, 200, raw)
         self.assertEqual(request("GET", route)[0], 404)
+        for ref in (TASK, "live:" + TASK, NATIVE_TASK, "live:" + NATIVE_TASK):
+            code, raw, _ = request("POST", f"/api/tasks/{ref}/manage", {"action": "unarchive", "projectId": DEFAULT})
+            self.assertEqual((code, json.loads(raw)["code"]), (409, "task_deleted"))
+        with closing(sqlite3.connect(database)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM workbench_gate_decisions").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT task_id,deleted FROM workbench_task_state WHERE task_id IN (?,?)",
+                                          (TASK, "live:" + TASK)).fetchall(), [(TASK, 1)])
