@@ -156,12 +156,12 @@ class ReliabilityTests(unittest.TestCase):
                         self.hooks.assert_not_called()
 
     def test_coordinator_advances_salvage_without_original_worker_poll(self):
-        run = {"run": "a" * 64, "state": "issued", "salvageVerifierLeaseId": "nv-1"}
-        attempt = {"state": "needs_verification", "native_delivery_json": json.dumps(run)}
+        run = {"source": "headless_cli_job", "run": "a" * 64, "state": "issued", "salvageVerifierLeaseId": "nv-1"}
+        attempt = {"state": "needs_verification", "native_delivery_json": json.dumps(run),
+                   "worktree_json": json.dumps({"execution_origin": "headless_cli"})}
         service = SimpleNamespace(store=MagicMock())
         service.store.rows.return_value = [attempt]
         with (patch.object(coordinator, "reclaim_orphaned_leases"),
-              patch.object(coordinator, "_is_headless", return_value=True),
               patch.object(coordinator, "advance_salvage") as advance):
             coordinator.expire(service, {"deployment_id": "test"})
         advance.assert_called_once_with(service, {"deployment_id": "test"}, attempt, run)
