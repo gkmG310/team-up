@@ -269,6 +269,7 @@ def _zero_context_handoff_prompt(run: dict) -> str:
 def _measure_worker_context_ratio(stdout_bytes: bytes, cumulative_chars: int, initial_ratio: float = 0.0) -> float:
     """Measure real worker context ratio from CLI usage fields if present, falling back to transcript pressure."""
     ratio = max(0.0, min(1.0, float(initial_ratio or 0.0)))
+    measured = False
     try:
         text = stdout_bytes.decode("utf-8", errors="ignore")
     except Exception:
@@ -286,6 +287,7 @@ def _measure_worker_context_ratio(stdout_bytes: bytes, cumulative_chars: int, in
         for key in ("contextRatio", "context_ratio"):
             val = obj.get(key)
             if type(val) in (int, float) and 0.0 <= float(val) <= 1.0:
+                measured = True
                 ratio = max(ratio, float(val))
         usage = obj.get("usage")
         if not isinstance(usage, dict) and obj.get("event") == "result" and isinstance(obj.get("result"), dict):
@@ -293,13 +295,16 @@ def _measure_worker_context_ratio(stdout_bytes: bytes, cumulative_chars: int, in
         if isinstance(usage, dict):
             u_ratio = usage.get("context_ratio", usage.get("contextRatio"))
             if type(u_ratio) in (int, float) and 0.0 <= float(u_ratio) <= 1.0:
+                measured = True
                 ratio = max(ratio, float(u_ratio))
             inp = usage.get("input_tokens")
             win = usage.get("context_window")
             if type(inp) is int and type(win) is int and win > 0 and inp >= 0:
+                measured = True
                 ratio = max(ratio, min(1.0, inp / float(win)))
-    est = min(1.0, max(0.0, cumulative_chars / 120000.0))
-    return round(max(ratio, est), 4)
+    if not measured:
+        ratio = max(ratio, min(1.0, max(0.0, cumulative_chars / 120000.0)))
+    return round(ratio, 4)
 
 
 def _dsh_model_patch(run):
@@ -528,7 +533,9 @@ def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=No
         if resume_sid:
             return [str(executable), "exec", "resume", *model_args, "--json", "--skip-git-repo-check",
                     "-c", 'sandbox_mode="workspace-write"', *config, resume_sid, prompt]
-        ephemeral = ["--ephemeral"] if run_obj.get("poolTakeRequest") else []
+        turns = run_obj.get("maxReworkTurns")
+        persistent = type(turns) is int and turns > 1
+        ephemeral = ["--ephemeral"] if run_obj.get("poolTakeRequest") and not persistent else []
         return [str(executable), "exec", *model_args, "--json", "-s", "workspace-write", "--skip-git-repo-check",
                 *ephemeral, *config, "-C", str(workspace), prompt]
     if role == "antigravity":
@@ -1772,7 +1779,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                                       "sessionReused": reused})
             result = launch(argv)
             stdout, stderr, code = result.stdout, result.stderr, result.exit_code
-            cumulative_chars += sum(len(str(part)) for part in argv) + len(stdout)
+            # JSONL framing, progress and repeated tool metadata are not context.
+            cumulative_chars += sum(map(len, argv))
             cur_ctx_ratio = _measure_worker_context_ratio(stdout, cumulative_chars, cur_ctx_ratio)
 
             outcome, reason, native_id = _worker_outcome(role, result)
@@ -1804,7 +1812,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                     argv = command(role, cli, workspace, turn_run_fresh, dsh_patch=dsh_patch, zcode_config=zcode_config)
                     result = launch(argv)
                     stdout, stderr, code = result.stdout, result.stderr, result.exit_code
-                    cur_ctx_ratio = _measure_worker_context_ratio(stdout, sum(map(len, argv)) + len(stdout))
+                    cumulative_chars = sum(map(len, argv))
+                    cur_ctx_ratio = _measure_worker_context_ratio(stdout, cumulative_chars)
                     outcome, reason, native_id = _worker_outcome(role, result)
                 if outcome == "timed_out" and can_salvage and not stop.is_set() and pre_turn_tree_sig is not None:
                     salvage_deadline = time.monotonic() + min(120.0, raw_deadline - time.time() - 60.0)

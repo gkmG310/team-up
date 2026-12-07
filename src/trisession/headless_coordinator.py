@@ -1226,59 +1226,106 @@ def _finish_salvage_failure(service, attempt, lease, result, reason, *, verify_f
 
 def advance_salvage(service, deployment, attempt, lease, *, caller=None):
     """Resume only a sealed job with a completed, bound independent verifier receipt."""
-    from .verifier_runner import get_finished_lease
+    from .pool_runtime import linked_run
+    from .verifier_runner import get_finished_lease, verifier_sid_from_deployment
     from .verify_hooks import valid_verify_failure
 
     result = lease["result"]
-    reason = "headless_timed_out"
+    scope = (attempt["task_id"], attempt["role"], attempt["attempt_no"])
+    lease_id = lease["salvageVerifierLeaseId"]
     with service.store.connect() as conn:
-        state = conn.execute("SELECT state,result_json FROM native_verify_leases WHERE lease_id=?",
-                             (lease["salvageVerifierLeaseId"],)).fetchone()
+        state = conn.execute(
+            "SELECT state,result_json FROM native_verify_leases WHERE lease_id=? AND task_id=? AND role=? AND attempt_no=?",
+            (lease_id, *scope),
+        ).fetchone()
+        if state and state[0] == "claimed":
+            # Only the verifier may move a claimed lease past its drain handshake.
+            return {"ok": True, "state": "verifying"}
+        linked = linked_run(conn, attempt["task_id"])
         finished = get_finished_lease(
-            conn, task_id=attempt["task_id"], role=attempt["role"], attempt_no=attempt["attempt_no"],
+            conn, task_id=scope[0], role=scope[1], attempt_no=scope[2],
             worktree_sha256=result["verifyWorktreeSha256"], config_sha256=result["verifyConfigSha256"],
         ) if state and state[0] == "finished" else None
+    parent = service.store.row("tasks", task_id=linked[0]) if linked else None
+    leaf = service.store.row("tasks", task_id=attempt["task_id"]) or {}
+    retry = leaf.get("cancel_reason") == "pool_card_retry_requested"
+    overdue = _lease_remaining_sec(lease) <= 0
+    if (not retry and not overdue and attempt["state"] == "claimed"
+            and parent and parent.get("status") == "paused" and parent.get("cancel_state") != "requested"
+            and leaf.get("cancel_state") != "requested"):
+        return {"ok": True, "state": "verifying"}
     try:
-        active = attempt["state"] == "claimed" and _lease_remaining_sec(lease) > 0 and _active(service, deployment, attempt)
+        active = attempt["state"] == "claimed" and not overdue and _active(service, deployment, attempt)
     except DomainError:
         active = False
-    if active:
-        if state and state[0] in ("preparing", "pending", "claimed"):
+
+    verdict = json.loads(state[1]) if state else {}
+    checks_failed = bool(state and (
+        state[0] == "rejected" and verdict.get("reasonCode") != "verify_lease_expired"
+        or state[0] == "finished" and verdict.get("passed") is not True
+    ))
+    if active and state:
+        if state[0] in ("preparing", "pending"):
             _touch_heartbeat(service, lease["run"])
             return {"ok": True, "state": "verifying"}
-        if finished and finished["lease_id"] == lease["salvageVerifierLeaseId"]:
-            receipt = json.loads(finished["result_json"])
+        if finished and finished["lease_id"] == lease_id:
             count = len(json.loads(finished["material_json"])["checks"])
-            if receipt.get("verifyPassedCount") == count:
-                if caller is None:
-                    caller = getattr(service, "_headless_salvage_callers", {}).get(lease["run"])
-                if caller is not None:
-                    try:
-                        require_medium_dsh(caller, service._medium_dsh_sid, service._current_desktop_session(),
-                                           no_ui_access=True)
-                        runtime = _headless_runtime_for(service, attempt["role"])
-                        if runtime is not None:
-                            reply = _finish(service, runtime, caller, attempt, lease, result)
-                            getattr(service, "_headless_salvage_callers", {}).pop(lease["run"], None)
-                            clear_live_progress(service, lease["run"])
-                            return reply
-                    except (DomainError, PermissionError):
-                        pass
-                return {"ok": True, "state": "verifying"}
-            reason = "verify_hook_failed"
-    if state and state[0] == "claimed" and _lease_remaining_sec(lease) > 0:
-        # Revocation follows verifier finish or its named-job stop handshake.
-        return {"ok": True, "state": "verifying"}
+            checks_failed = verdict.get("verifyPassedCount") != count
+            if not checks_failed:
+                callers = getattr(service, "_headless_salvage_callers", {})
+                caller = caller if caller is not None else callers.get(lease["run"])
+                try:
+                    require_medium_dsh(caller, service._medium_dsh_sid, service._current_desktop_session(),
+                                       no_ui_access=True)
+                except (DomainError, PermissionError):
+                    return {"ok": True, "state": "verifying"}
+                runtime = _headless_runtime_for(service, attempt["role"])
+                if runtime is None:
+                    return {"ok": True, "state": "verifying"}
+                try:
+                    return _finish(service, runtime, caller, attempt, lease, result)
+                except DomainError as exc:
+                    latest = service.attempt(scope[0], scope[1], int(scope[2]))
+                    if latest and _lease(latest).get("state") == "issued":
+                        reason = exc.code if public_reason(exc.code) else "headless_handback_unverified"
+                        return _finish_salvage_failure(service, latest, lease, result, reason)
+                    return {"ok": True, "state": "blocked", "code": exc.code}
+                finally:
+                    latest = service.attempt(scope[0], scope[1], int(scope[2]))
+                    if not latest or _lease(latest).get("state") != "issued":
+                        callers.pop(lease["run"], None)
+                        clear_live_progress(service, lease["run"])
+
     if state and state[0] in ("preparing", "pending"):
+        try:
+            sid = verifier_sid_from_deployment(deployment)
+            if not sid:
+                return {"ok": True, "state": "verifying"}
+            root, acl, frozen = service._manual_worktree_acl(attempt)
+            acl.revoke_sid(root, sid, expected_root=frozen)
+            acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
+        except (DomainError, OSError, ValueError, TypeError):
+            return {"ok": True, "state": "verifying"}
         with service.store.connect() as conn:
-            conn.execute("UPDATE native_verify_leases SET state='rejected', result_json='{}', updated_at=? "
-                         "WHERE lease_id=? AND state IN ('preparing','pending')",
-                         (utcnow(), lease["salvageVerifierLeaseId"]))
-    failure = None
-    if state and state[0] in ("rejected", "finished"):
-        verdict = json.loads(state[1])
-        reason = "headless_timed_out" if verdict.get("reasonCode") == "verify_lease_expired" else "verify_hook_failed"
-        failure = verdict.get("verifyFailure")
+            changed = conn.execute(
+                "UPDATE native_verify_leases SET state='rejected', result_json='{}', updated_at=? "
+                "WHERE lease_id=? AND state IN ('preparing','pending')",
+                (utcnow(), lease_id),
+            ).rowcount
+        if changed != 1:
+            return {"ok": True, "state": "verifying"}
+
+    if retry:
+        reason = "pool_card_retry_requested"
+    elif checks_failed:
+        reason = "verify_hook_failed"
+    elif lease.get("salvageCoordinatorInterrupted"):
+        reason = "headless_coordinator_interrupted"
+    elif overdue or not state or verdict.get("reasonCode") == "verify_lease_expired":
+        reason = "headless_timed_out"
+    else:
+        reason = "headless_interrupted_hold"
+    failure = verdict.get("verifyFailure") if reason == "verify_hook_failed" else None
     return _finish_salvage_failure(service, attempt, lease, result, reason,
                                    verify_failure=failure if valid_verify_failure(failure) else None)
 

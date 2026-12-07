@@ -490,6 +490,11 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
             acl.revoke_sid(wt_root, verifier_sid, expected_root=expected_root)
             acl.verify(wt_root, writable=False, expected_root=expected_root, require_no_write_handles=True)
         except Exception:
+            from .headless_coordinator import _lease
+
+            if _lease(attempt).get("salvageVerifierLeaseId") == lease_id:
+                # Preserve the claimed lease for named-job reap and ACL retry.
+                return {"ok": False, "code": "verify_worktree_acl_cleanup_pending"}
             acl_err = "verify_worktree_acl_violation"
 
         actual_wt_sha = ""

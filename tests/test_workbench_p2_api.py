@@ -324,6 +324,14 @@ class WorkbenchP2ApiTests(unittest.TestCase):
             self.assertNotIn("kimiRenewal", get())
             launch.assert_not_called()
             managed.return_value = True
+            handler = object.__new__(server.RequestHandlerClass)
+            preview = handler._get_quota_pools_snapshot(cache_only=True)
+            self.assertNotIn("kimiRenewal", preview)
+            status, _, _ = self._req(server.server_port, "POST", "/api/ops/credential-dialog",
+                                     body={"role": "zcode", "poolId": pool_id}, headers=headers)
+            self.assertEqual(status, 409)
+            due.assert_not_called()
+            launch.assert_not_called()
             due.return_value = False
             self.assertEqual(get()["kimiRenewal"]["errorCode"], "kimi_renewal_required")
             launch.assert_not_called()
@@ -1643,7 +1651,7 @@ function dumpText(el) {
   // 3) Follow-up note is labeled truthfully as local note, never "已发送"
   getEl('draft-message').value = 'check local note label';
   getEl('teamup-draft').listeners.submit[0]({ preventDefault() {} });
-  await new Promise((r) => setTimeout(r, 80));
+  await waitUntil(() => getEl('draft-status').textContent === '已保存为本地备注（未派发至宿主）');
   assert.strictEqual(getEl('draft-status').textContent, '已保存为本地备注（未派发至宿主）');
   assert(dumpText(getEl('draft-history')).includes('本地备注'), 'Expected local note badge in chat');
 

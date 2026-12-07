@@ -5366,7 +5366,7 @@ def make_handler(
                     force_refresh=force_refresh, cache_only=cache_only,
                 )
             snap = dict(data)
-            if auto_renew:
+            if auto_renew and not cache_only:
                 renewal = self._maybe_auto_renew_kimi(snap)
                 if renewal:
                     snap["kimiRenewal"] = {"mode": "renew", "poolId": kimi_renewal.POOL_ID, **renewal}
@@ -7373,7 +7373,7 @@ def make_handler(
                     self._draft_error(400, "bad_credential_dialog_request")
                     return
                 try:
-                    pool = (self._get_quota_pools_snapshot().get("pools") or {}).get(pid)
+                    pool = (self._get_quota_pools_snapshot(auto_renew=False).get("pools") or {}).get(pid)
                 except _LOCAL_PROBE_ERRORS:
                     pool = None
                 if not isinstance(pool, dict) or pool.get("reauthRole") != role:

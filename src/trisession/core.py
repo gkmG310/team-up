@@ -7974,9 +7974,28 @@ class Service:
         if (self.source != "synthetic" and self._kimiwork_runtime is None
                 and not self._manual_runtimes and not getattr(self, "_headless_runner_roles", ())):
             raise DomainError("manual_recovery_unavailable", "手动领取恢复仅在隔离验收启用", exit_code=EXIT_BLOCKED)
+        from .headless_coordinator import _lease, _record as record_headless
+
         held = sealed = 0
         for attempt in self.store.rows("attempts"):
             phase = attempt["state"]
+            try:
+                lease = _lease(attempt) if phase in ("claimed", "needs_verification") else {}
+            except (ValueError, TypeError):
+                lease = {}
+            if lease.get("state") == "issued" and lease.get("salvageVerifierLeaseId"):
+                with self.store.connect() as conn:
+                    bound_verifier = conn.execute(
+                        "SELECT 1 FROM native_verify_leases WHERE lease_id=? AND task_id=? AND role=? AND attempt_no=?",
+                        (lease["salvageVerifierLeaseId"], attempt["task_id"], attempt["role"], attempt["attempt_no"]),
+                    ).fetchone()
+                if bound_verifier:
+                    # The worker stopped before the read-only grant. Leave its
+                    # verifier ACL to the named-job stop/finish handshake.
+                    if not lease.get("salvageCoordinatorInterrupted"):
+                        record_headless(self, attempt, {**lease, "salvageCoordinatorInterrupted": True},
+                                        "headless.salvage_recovery")
+                    continue
             if phase == "needs_verification":
                 try:
                     wt_nv = json.loads(attempt.get("worktree_json") or "{}")
@@ -7996,7 +8015,7 @@ class Service:
                 continue
             if (json.loads(attempt["worktree_json"]).get("execution_origin") == "headless_cli"
                     and (phase != "manual_awaiting_claim" or (attempt.get("native_delivery_json") or "") not in ("", "{}"))):
-                from .headless_coordinator import _lease, public_reason
+                from .headless_coordinator import public_reason
 
                 lease = _lease(attempt)
                 reason = (lease.get("diagnostic") or {}).get("reasonCode")

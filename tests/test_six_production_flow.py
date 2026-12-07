@@ -853,6 +853,13 @@ class SixProductionFlowTests(unittest.TestCase):
                                                  "headless_result_changed")
                                 execution_id = take["run"]["taskId"]
                                 self.assertIsNone(svc._attempt_receipt(execution_id, role, 1, "handback", "accepted"))
+                                acl_calls = acl.seal.call_count
+                                svc._headless_salvage_callers.clear()
+                                svc.recover_manual_worktrees()
+                                recovered = svc.attempt(execution_id, role, 1)
+                                self.assertEqual(recovered["state"], "claimed")
+                                self.assertIs(_lease(recovered)["salvageCoordinatorInterrupted"], True)
+                                self.assertEqual(acl.seal.call_count, acl_calls)
 
                                 def independent_check(lease, **kwargs):
                                     self.assertEqual(lease["verifyMaterial"]["checks"][0]["command"], ["python", "-V"])
@@ -871,6 +878,9 @@ class SixProductionFlowTests(unittest.TestCase):
                                     verified = verifier_runner.run_once(
                                         lambda req: svc.handle_coordinator_pipe_request(req, verifier))
                                 self.assertEqual(verified.get("state"), "finished", verified)
+                                start.advance(svc, dep)
+                                self.assertIsNone(svc._attempt_receipt(execution_id, role, 1, "handback", "accepted"))
+                                self.assertEqual(broker("headless_finish", runId=run_id, result=readback)["state"], "accepted")
                                 start.advance(svc, dep)
                                 with svc.store.connect() as conn:
                                     states = conn.execute("SELECT state FROM native_verify_leases").fetchall()

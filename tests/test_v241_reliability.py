@@ -9,12 +9,12 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from scripts import headless_desktop as desktop
 from trisession import headless_coordinator as coordinator, pool_runtime, verifier_runner, verify_hooks
 from trisession.admin_auth import directory_physical_identity
-from trisession.core import digest
+from trisession.core import DomainError, digest
 from trisession.dispatch_spec import DispatchSpecError, normalize_dispatch_pool
 from trisession.headless_job import HeadlessProcessResult
 
@@ -83,9 +83,28 @@ class ReliabilityTests(unittest.TestCase):
                 else:
                     self.assertEqual(kwargs["output_limit"], 64 * 1024 * 1024)
 
+    def test_codex_pool_keeps_session_only_when_rework_can_resume(self):
+        run = {**self.run_spec, "poolTakeRequest": "a" * 64}
+        launch = desktop.command("codex", Path("codex.exe"), self.workspace, run)
+        self.assertNotIn("--ephemeral", launch)
+        self.assertIn('windows.sandbox="mxc"', launch)
+        self.assertIn("--ephemeral", desktop.command("codex", Path("codex.exe"), self.workspace,
+                                                     {**run, "maxReworkTurns": 1}))
+        followup = {**run, "resumeSessionId": "existing-session", "resumeTaskId": run["taskId"],
+                    "resumeWorkspace": run["workspace"], "resumeTurns": 1}
+        self.assertEqual(desktop.command("codex", Path("codex.exe"), self.workspace, followup)[1:3],
+                         ["exec", "resume"])
+
+    def test_context_uses_measured_ratio_instead_of_transcript_estimate(self):
+        raw = json.dumps({"usage": {"input_tokens": 2500, "context_window": 10000}}).encode()
+        self.assertEqual(desktop._measure_worker_context_ratio(raw, 180000), 0.25)
+        self.assertLess(desktop._measure_worker_context_ratio(b"{}", 1200), 0.70)
+
     def test_same_session_rework_and_final_failure_diagnostic(self):
         self.run_spec.pop("allowTimeoutSalvage")
-        stdout = json.dumps({"status": "SUCCESS", "conversation_id": "same-session"}).encode()
+        # Frame overhead alone used to force a cold restart even with low usage.
+        stdout = json.dumps({"status": "SUCCESS", "conversation_id": "same-session",
+                             "transport_padding": "x" * 200000}).encode()
         for second in (self.success, self.failure):
             with (self.subTest(second_passes=second is self.success),
                   patch.object(desktop, "run_headless_process",
@@ -177,6 +196,83 @@ class ReliabilityTests(unittest.TestCase):
             claimed = datetime.fromtimestamp(cutoff - 5, timezone.utc).isoformat()
             self.assertEqual(verifier_runner._verify_deadline(db, "nv-match", claimed, "T-old", "zcode", "1"), cutoff)
             self.assertGreater(verifier_runner._verify_deadline(db, "nv-other", claimed, "T-old", "zcode", "1"), cutoff)
+
+    def test_salvage_drains_verifier_before_retiring_and_preserves_real_stop_reason(self):
+        run = {"source": "headless_cli_job", "state": "issued", "run": "a" * 64,
+               "salvageVerifierLeaseId": "nv-1", "deadline": time.time() + 30,
+               "result": {"verifyConfigSha256": "c" * 64, "verifyWorktreeSha256": "d" * 64}}
+        attempt = {"task_id": "leaf", "role": "zcode", "attempt_no": "1", "state": "claimed"}
+        dep = {"verifier_client_sid": "S-1-5-21-1-2-3-1009"}
+        with closing(sqlite3.connect(":memory:")) as ledger:
+            verifier_runner.ensure_table(ledger)
+            ledger.execute(
+                "INSERT INTO native_verify_leases VALUES "
+                "('nv-1','leaf','zcode','1','','w','c','{}','1','2','run','claimed','{}','','')"
+            )
+            service = SimpleNamespace(store=Mock())
+            service.store.connect.return_value = ledger
+            service.store.row.side_effect = lambda table, task_id: {
+                "status": "paused" if task_id == "parent" else "dispatched", "cancel_state": "none",
+            }
+            acl = Mock()
+            service._manual_worktree_acl = Mock(return_value=(self.workspace, acl, (1, 2)))
+            with (patch.object(coordinator, "_active", return_value=False),
+                  patch.object(pool_runtime, "linked_run", return_value=("parent",)),
+                  patch.object(coordinator, "_finish_salvage_failure", return_value={"state": "blocked"}) as fail,
+                  patch.object(verifier_runner, "get_finished_lease", return_value=None)):
+                expired = {**run, "deadline": time.time() - 1}
+                self.assertEqual(coordinator.advance_salvage(service, dep, attempt, expired)["state"], "verifying")
+                fail.assert_not_called()
+                acl.revoke_sid.assert_not_called()
+
+                ledger.execute("UPDATE native_verify_leases SET state='pending'")
+                self.assertEqual(coordinator.advance_salvage(service, dep, attempt, run)["state"], "verifying")
+                acl.revoke_sid.assert_not_called()
+                acl.revoke_sid.side_effect = PermissionError("temporary sharing conflict")
+                self.assertEqual(coordinator.advance_salvage(service, dep, attempt, expired)["state"], "verifying")
+                self.assertEqual(ledger.execute("SELECT state FROM native_verify_leases").fetchone()[0], "pending")
+                fail.assert_not_called()
+                acl.revoke_sid.side_effect = None
+                coordinator.advance_salvage(service, dep, attempt, expired)
+                acl.verify.assert_called_once_with(self.workspace, writable=False, expected_root=(1, 2),
+                                                   require_no_write_handles=True)
+                self.assertEqual(ledger.execute("SELECT state FROM native_verify_leases").fetchone()[0], "rejected")
+                self.assertEqual(fail.call_args.args[-1], "headless_timed_out")
+
+                ledger.execute("UPDATE native_verify_leases SET state='finished', result_json=?", ('{"passed":true}',))
+                coordinator.advance_salvage(service, dep, attempt, {**expired, "salvageCoordinatorInterrupted": True})
+                self.assertEqual(fail.call_args.args[-1], "headless_coordinator_interrupted")
+                service.store.row.return_value = {"cancel_reason": "pool_card_retry_requested"}
+                service.store.row.side_effect = None
+                self.assertEqual(coordinator.advance_salvage(service, dep, attempt, run)["state"], "blocked")
+                self.assertEqual(fail.call_args.args[-1], "pool_card_retry_requested")
+
+    def test_completed_salvage_cleans_caller_after_domain_failure_is_persisted(self):
+        run = {"source": "headless_cli_job", "state": "issued", "run": "a" * 64,
+               "salvageVerifierLeaseId": "nv-1", "deadline": time.time() + 30,
+               "result": {"verifyConfigSha256": "c" * 64, "verifyWorktreeSha256": "d" * 64}}
+        attempt = {"task_id": "leaf", "role": "zcode", "attempt_no": "1", "state": "claimed"}
+        verdict = '{"passed":true,"verifyPassedCount":1}'
+        with closing(sqlite3.connect(":memory:")) as ledger:
+            verifier_runner.ensure_table(ledger)
+            ledger.execute(
+                "INSERT INTO native_verify_leases VALUES "
+                "('nv-1','leaf','zcode','1','','w','c','{}','1','2','run','finished',?,'','')", (verdict,)
+            )
+            service = SimpleNamespace(store=Mock(), attempt=Mock(), _medium_dsh_sid="medium",
+                                      _current_desktop_session=lambda: 1, _headless_salvage_callers={run["run"]: object()})
+            service.store.connect.return_value = ledger
+            service.store.row.return_value = {}
+            service.attempt.return_value = {"native_delivery_json": json.dumps({**run, "state": "failed"})}
+            receipt = {"lease_id": "nv-1", "material_json": '{"checks":[{}]}'}
+            with (patch.object(coordinator, "_active", return_value=True),
+                  patch.object(verifier_runner, "get_finished_lease", return_value=receipt),
+                  patch.object(coordinator, "require_medium_dsh"),
+                  patch.object(coordinator, "_headless_runtime_for", return_value=object()),
+                  patch.object(coordinator, "_finish", side_effect=DomainError("headless_handback_unverified", "fixture"))):
+                self.assertEqual(coordinator.advance_salvage(service, {}, attempt, run),
+                                 {"ok": True, "state": "blocked", "code": "headless_handback_unverified"})
+                self.assertEqual(service._headless_salvage_callers, {})
 
     def test_verify_failure_payload_is_byte_bounded_and_refuses_sensitive_fields(self):
         raw = {"checks": [{"name": "verify", "required": True, "ok": False, "exitCode": 0,
