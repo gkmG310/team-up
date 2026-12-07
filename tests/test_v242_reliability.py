@@ -158,7 +158,7 @@ class ReliabilityV242Tests(unittest.TestCase):
             class Service:
                 def _worktree_validate(self, attempt, *, at_base):
                     return {"staging_repo": str(bare), "branch": two, "base": base}
-            warm_attempt = {"native_delivery_json": json.dumps({"warmInputCommit": commit})}
+            warm_attempt = {"native_delivery_json": json.dumps({"source": "headless_cli_job", "warmInputCommit": commit})}
             self.assertTrue(_checkout_unchanged(Service(), warm_attempt, second))
             self.assertFalse(_checkout_unchanged(Service(), {}, second))
             (second / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
