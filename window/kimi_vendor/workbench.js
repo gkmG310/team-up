@@ -346,6 +346,11 @@
   let submitting = false;
   let suggesting = false;
   let shownTask = "";
+  let primaryLiveTaskRef = "";
+  const activeLiveTaskRefs = new Set();
+  const liveSnapshots = new Map();
+  let globalRunningRoles = {};
+  let globalPendingApprovals = [];
   let shownRoles = "";
   let shownAttempts = new Map();
   let diffSequence = 0;
@@ -369,8 +374,8 @@
   const seenChatEventIds = new Set();
   const seenPostEventIds = new Set();
   const archivedLiveTasks = new Map();
-  let seenLiveApprovalSig = "";
-  let seenLiveTerminalSig = "";
+  const seenLiveApprovalSigs = new Map();
+  const seenLiveTerminalSigs = new Map();
   let liveQuotasOverride = null;
   let liveQuotaPoolsData = null;
   let quotaReadRevision = 0;
@@ -818,6 +823,18 @@
             planState: "executing",
           };
         }
+        const busyOther = globalRunningRoles?.[roleId];
+        if (roleId !== leadRole && !pool.terminal && !(roleRow && Number(roleRow.claimed || 0) > 0)
+            && busyOther && typeof busyOther.taskRef === "string" && busyOther.taskRef
+            && busyOther.taskRef !== snapshot?.task?.id) {
+          return {
+            statusKey: "executing",
+            statusText: "执行他务",
+            chipTone: "executing",
+            col: "backlog",
+            planState: "busyOther",
+          };
+        }
         const isStandbyEligible = roleId !== leadRole
           && !pool.terminal
           && !(roleRow && Number(roleRow.claimed || 0) > 0)
@@ -964,7 +981,7 @@
     return parts.join(" · ");
   }
 
-  function buildDynamicPoolPlan(active, pool, leadRole, taskAcceptance) {
+  function buildDynamicPoolPlan(active, pool, leadRole, taskAcceptance, snapshot = window.SANYUAN_SAMPLE) {
     const cards = Array.isArray(pool?.cards) ? pool.cards : [];
     const total = Number(pool?.counts?.total || cards.length || 0);
     const green = Number(pool?.counts?.green || 0);
@@ -972,7 +989,7 @@
     const subtaskStates = {};
     for (const agent of active) {
       const roleId = agent.id;
-      const cls = classifyLiveAgentState(agent, taskAcceptance);
+      const cls = classifyLiveAgentState(agent, taskAcceptance, snapshot);
       subtaskStates[roleId] = cls.planState;
       if (roleId === leadRole) {
         planMap[roleId] = taskAcceptance?.historicalAccepted
@@ -1224,8 +1241,37 @@
     return true;
   }
 
+  function isPrimaryLiveSnapshotTask(task = findActiveTask()) {
+    const ref = resolveTaskRef(task);
+    const primary = primaryLiveTaskRef || window.SANYUAN_SAMPLE?.task?.id || shownTask;
+    return Boolean(task && task.kind === "live" && ref && primary && ref === primary);
+  }
+
   function isActiveLiveSnapshotTask(task = findActiveTask()) {
-    return Boolean(task && task.kind === "live" && task.liveTaskId && shownTask && task.liveTaskId === shownTask);
+    if (!task || task.kind !== "live") return false;
+    const ref = resolveTaskRef(task);
+    if (!ref) return false;
+    const primary = primaryLiveTaskRef || window.SANYUAN_SAMPLE?.task?.id || shownTask;
+    if (primary && ref === primary) return true;
+    return activeLiveTaskRefs.has(ref);
+  }
+
+  function taskHasPendingApproval(task, snapshot = null) {
+    if (!task || task.archived) return false;
+    const ref = resolveTaskRef(task);
+    if (Array.isArray(globalPendingApprovals) && globalPendingApprovals.length > 0) {
+      if (ref && globalPendingApprovals.some((item) => item?.taskRef === ref)) return true;
+      if (task.requestId && globalPendingApprovals.some((item) => item?.requestId === task.requestId)) return true;
+      if (snapshot?.task?.finalApproval?.state === "pending") return true;
+      return false;
+    }
+    if (snapshot?.task?.finalApproval?.state === "pending") return true;
+    if (!isPrimaryLiveSnapshotTask(task)) return false;
+    const live = !isSnapshotStale();
+    const pending = (live ? queueCounts?.pending : 0) || 0;
+    const snap = snapshot || window.SANYUAN_SAMPLE || {};
+    return !classifyTaskAcceptance(snap).historicalAccepted
+      && (pending > 0 || (live && snap.stardust?.notification === "pending_approval"));
   }
 
   function markPostEventSeen(ev) {
@@ -1735,7 +1781,7 @@
     }
   }
 
-  function ensureLiveTaskSession(snapshot, waitingApproval, taskAcceptance = classifyTaskAcceptance(snapshot)) {
+  function ensureLiveTaskSession(snapshot, waitingApproval, taskAcceptance = classifyTaskAcceptance(snapshot), { isPrimary = true } = {}) {
     const liveProjId = typeof snapshot.projectId === "string" && snapshot.projectId.trim()
       ? snapshot.projectId.trim()
       : "proj-default";
@@ -1743,9 +1789,11 @@
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
     const hasLiveTask = Boolean(snapshot.task?.id && snapshot.scenarioId !== "no-task" && active.length);
     if (!hasLiveTask) {
-      seenLiveEventSigs.clear();
-      seenLiveApprovalSig = "";
-      seenLiveTerminalSig = "";
+      if (isPrimary && activeLiveTaskRefs.size === 0) {
+        seenLiveEventSigs.clear();
+        seenLiveApprovalSigs.clear();
+        seenLiveTerminalSigs.clear();
+      }
       if (!mainProj.tasks.length) {
         const welcomeTask = {
           id: "task-welcome",
@@ -1795,13 +1843,23 @@
     if (!liveTask) {
       if (savedState?.deleted && isTerminalLabel) return;
       const archived = archivedLiveTasks.get(liveKey);
-      const wasViewingLive = activeTaskId === "live-task"
+      const currentViewed = findActiveTask();
+      const viewingOtherActiveLive = Boolean(
+        currentViewed && currentViewed.kind === "live" && !currentViewed.archived
+        && !isTerminalTaskStatus(currentViewed)
+        && currentViewed.liveTaskId && currentViewed.liveTaskId !== liveId
+        && activeLiveTaskRefs.has(currentViewed.liveTaskId)
+      );
+      const wasViewingLive = !viewingOtherActiveLive && (
+        activeTaskId === "live-task"
         || activeTaskId === liveId
         || projects.some((p) => p.tasks.some((t) => t.kind === "live" && !t.archived && !isTerminalTaskStatus(t)
-          && t.liveTaskId !== liveId && t.id === activeTaskId));
+          && t.liveTaskId !== liveId && !activeLiveTaskRefs.has(t.liveTaskId) && t.id === activeTaskId))
+      );
       for (const p of projects) {
         p.tasks = p.tasks.filter((t) => !(t.id === liveId && t.taskRef === liveId && t.status === "done"));
         const prevLives = p.tasks.filter((t) => t.kind === "live" && t.liveTaskId !== liveId
+          && !activeLiveTaskRefs.has(t.liveTaskId)
           && !t.archived && !serverTaskStates.has(t.liveTaskId) && !serverTaskStates.has(t.id));
         for (const prev of prevLives) {
           archivedLiveTasks.set(prev.id, prev);
@@ -1847,19 +1905,16 @@
         };
       }
       destProj.tasks.unshift(liveTask);
-      seenLiveEventSigs.clear();
-      seenLiveApprovalSig = "";
-      seenLiveTerminalSig = "";
-      reviewRequestSeq += 1;
-      if (reviewRunBtn) reviewRunBtn.disabled = false;
       const activeExistsAnywhere = projects.some((p) => p.tasks.some((t) => t.id === activeTaskId));
-      if (wasViewingLive || !activeExistsAnywhere) {
+      if (isPrimary && (wasViewingLive || !activeExistsAnywhere)) {
+        reviewRequestSeq += 1;
+        if (reviewRunBtn) reviewRunBtn.disabled = false;
         activeProjectId = destProj.id;
         activeTaskId = liveTask.id;
+        if (reviewStatus) reviewStatus.textContent = "";
+        clearDiff();
+        renderReviewResults();
       }
-      if (reviewStatus) reviewStatus.textContent = "";
-      clearDiff();
-      renderReviewResults();
     } else {
       liveTask.title = cleanedTitle;
       liveTask.status = liveTask.confirmedTerminal || nextLiveStatus;
@@ -1898,7 +1953,7 @@
     let planMap;
     let subtaskStates;
     if (isDynamicPoolTask) {
-      const builtPoolPlan = buildDynamicPoolPlan(active, snapPool, snapLeadRole, taskAcceptance);
+      const builtPoolPlan = buildDynamicPoolPlan(active, snapPool, snapLeadRole, taskAcceptance, snapshot);
       planMap = builtPoolPlan.planMap;
       subtaskStates = builtPoolPlan.subtaskStates;
     } else {
@@ -1908,7 +1963,7 @@
       ]));
       subtaskStates = Object.fromEntries(active.map((a) => [
         a.id,
-        classifyLiveAgentState(a, taskAcceptance).planState,
+        classifyLiveAgentState(a, taskAcceptance, snapshot).planState,
       ]));
     }
     const headlineText = isDynamicPoolTask
@@ -1942,10 +1997,11 @@
         const roleId = agent.id;
         const roleName = humanRoleName(roleId, agent.name);
         const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
-        const cls = classifyLiveAgentState(agent, taskAcceptance);
+        const cls = classifyLiveAgentState(agent, taskAcceptance, snapshot);
         const latestReceipt = receipts[receipts.length - 1];
         const runtime = stardust?.sessions?.[roleId];
         const reasonCode = branchBlockReason(snapshot, agent);
+        const sigKey = `${liveId}:${roleId}`;
         const sig = [
           snapshot.task.id,
           taskAcceptance?.kind || "none",
@@ -1955,8 +2011,8 @@
           runtime?.hooks || "",
           latestReceipt?.receiptId || latestReceipt?.id || latestReceipt?.summary || "",
         ].join("|");
-        if (seenLiveEventSigs.get(roleId) === sig) continue;
-        seenLiveEventSigs.set(roleId, sig);
+        if (seenLiveEventSigs.get(sigKey) === sig) continue;
+        seenLiveEventSigs.set(sigKey, sig);
 
         const hookText = runtime?.hooks === "passed" ? " · 检查通过" : runtime?.hooks === "failed" ? " · 检查未通过" : "";
         const summary = blockReasonText(reasonCode) || humanDeliverable(roleId, agent, latestReceipt, taskAcceptance, snapshot);
@@ -1995,8 +2051,8 @@
 
     if (taskAcceptance?.historicalAccepted) {
       const termSig = [snapshot.task.id, taskAcceptance.kind, taskAcceptance.gaps.join("|")].join("|");
-      if (seenLiveTerminalSig !== termSig) {
-        seenLiveTerminalSig = termSig;
+      if (seenLiveTerminalSigs.get(liveId) !== termSig) {
+        seenLiveTerminalSigs.set(liveId, termSig);
         if (taskAcceptance.kind === "accepted_verified") {
           liveTask.events.push({
             kind: "lead-summary",
@@ -2037,14 +2093,62 @@
     const allReturned = workerMembers.length > 0 && workerMembers.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
       || ["returned", "accepted"].includes(a.activity?.state));
     const approvalSig = effectiveWaitingApproval ? `${snapshot.task.id}:${queueCounts?.pending || 0}:${stardust?.notification || ""}:${allReturned ? "1" : "0"}` : "";
-    if (effectiveWaitingApproval && approvalSig && seenLiveApprovalSig !== approvalSig) {
-      seenLiveApprovalSig = approvalSig;
+    if (effectiveWaitingApproval && approvalSig && seenLiveApprovalSigs.get(liveId) !== approvalSig) {
+      seenLiveApprovalSigs.set(liveId, approvalSig);
       liveTask.events.push({
         kind: "lead-summary",
         text: allReturned ? "各成员已交回改动，待你核对后确认放行。" : "当前有待确认事项，请前往桌面 Team up 确认窗核对并决定是否放行。",
         actionKind: "confirm",
       });
     }
+  }
+
+  function ensureActiveTaskStub(entry) {
+    const ref = typeof entry?.taskRef === "string" ? entry.taskRef.trim() : "";
+    if (!/^TASK-[A-F0-9]{8}$/.test(ref)) return null;
+    const liveKey = "live:" + ref;
+    const savedState = serverTaskStates.get(ref) || serverTaskStates.get(liveKey) || null;
+    const projId = (savedState?.project_id && projects.some((p) => p.id === savedState.project_id))
+      ? savedState.project_id
+      : (typeof entry.projectId === "string" && projects.some((p) => p.id === entry.projectId) ? entry.projectId : projects[0]?.id || "proj-default");
+    const destProj = projects.find((p) => p.id === projId) || projects[0];
+    if (!destProj) return null;
+    let task = findTaskByRef(ref);
+    const nextStatus = entry.hasPendingFinal ? "approval" : "executing";
+    const title = cleanText(entry.title, ref);
+    if (!task) {
+      task = {
+        id: liveKey,
+        projectId: destProj.id,
+        kind: "live",
+        taskRef: ref,
+        liveTaskId: ref,
+        title,
+        status: nextStatus,
+        acceptanceState: "",
+        archived: Boolean(savedState?.archived),
+        statusNote: cleanText(entry.stageLabel, ""),
+        events: [],
+        draftTurns: [],
+        discussionState: null,
+        draft: null,
+        blueprint: null,
+        gateStates: {},
+        leadPlan: null,
+        pinnedRoles: new Set(),
+        reviewResult: null,
+        cards: {},
+      };
+      destProj.tasks.unshift(task);
+    } else if (!task.confirmedTerminal) {
+      task.kind = "live";
+      task.liveTaskId = ref;
+      task.taskRef = ref;
+      if (title) task.title = title;
+      task.status = nextStatus;
+      if (entry.stageLabel) task.statusNote = cleanText(entry.stageLabel, task.statusNote);
+    }
+    return task;
   }
 
   function isTerminalTaskStatus(task) {
@@ -2103,7 +2207,7 @@
 
   async function loadHistoricalSnapshot(task) {
     const ref = resolveTaskRef(task);
-    if (!task || !/^TASK-[A-F0-9]{8}$/.test(ref) || isActiveLiveSnapshotTask(task)) return null;
+    if (!task || !/^TASK-[A-F0-9]{8}$/.test(ref) || isPrimaryLiveSnapshotTask(task)) return null;
     const seq = (historicalLoadSeq.get(ref) || 0) + 1;
     historicalLoadSeq.set(ref, seq);
     const result = await apiJson(`/api/snapshot?task_ref=${encodeURIComponent(ref)}`);
@@ -2116,8 +2220,15 @@
     const acceptance = classifyTaskAcceptance(snapshot);
     const terminal = acceptance.historicalAccepted || ["已验收", "已验收 · 当前待核"].includes(phase)
       ? "accepted" : phase === "已取消" ? "cancelled" : phase === "工单已结束 · 未验收" ? "failed" : "";
+    if (activeLiveTaskRefs.has(ref)) {
+      liveSnapshots.set(ref, snapshot);
+      ensureLiveTaskSession(snapshot, taskHasPendingApproval(task, snapshot), acceptance, { isPrimary: false });
+    }
     if (terminal) applyLiveTerminal(task, terminal, acceptance.statusNote || phase);
-    if (findActiveTask() === task && activeView === "task") renderActiveWorkspace();
+    if (findActiveTask() === task && activeView === "task") {
+      updateDiff(snapshot, Array.isArray(snapshot.agents) ? snapshot.agents : []);
+      renderActiveWorkspace();
+    }
     renderSidebarTree();
     return snapshot;
   }
@@ -2174,7 +2285,7 @@
     if (!task || task.archived || isTerminalTaskStatus(task) || !isActiveLiveSnapshotTask(task)) return "";
     const live = resolveTaskRef(task);
     if (!/^TASK-[A-F0-9]{8}$/.test(live)) return "";
-    const fa = window.SANYUAN_SAMPLE?.task?.finalApproval;
+    const fa = getEffectiveSnapshot(task).snapshot?.task?.finalApproval;
     return fa && fa.canReapply === true ? live : "";
   }
   chatReacceptBtn?.addEventListener("click", async () => {
@@ -2188,9 +2299,10 @@
         method: "POST", body: { action: "accept" },
       });
       if (result.ok && result.data?.requestId) {
-        if (window.SANYUAN_SAMPLE?.task?.finalApproval) {
-          window.SANYUAN_SAMPLE.task.finalApproval = {
-            ...window.SANYUAN_SAMPLE.task.finalApproval,
+        const effSnap = getEffectiveSnapshot(task).snapshot;
+        if (effSnap?.task?.finalApproval) {
+          effSnap.task.finalApproval = {
+            ...effSnap.task.finalApproval,
             requestId: result.data.requestId,
             state: result.data.state === "approved" ? "approved" : "pending",
             canReapply: false,
@@ -2507,7 +2619,7 @@
     menu.style.left = x + "px";
     menu.style.top = y + "px";
     taskContextMenuEl = menu;
-    if (protectedActive && !isActiveLiveSnapshotTask(task)) {
+    if (protectedActive && !isPrimaryLiveSnapshotTask(task)) {
       void readHistoricalTaskStatus(task).then((verified) => {
         if (!verified || taskContextMenuEl !== menu) return;
         archBtn.disabled = delBtn.disabled = false;
@@ -2805,8 +2917,10 @@
     renderReviewResults();
     clearDiff();
     if (targetTask) {
+      const eff = getEffectiveSnapshot(targetTask);
+      updateDiff(eff.snapshot, Array.isArray(eff.snapshot?.agents) ? eff.snapshot.agents : []);
       void loadTaskMessages(targetTask);
-      if (!isActiveLiveSnapshotTask(targetTask)) {
+      if (!isPrimaryLiveSnapshotTask(targetTask)) {
         void loadHistoricalSnapshot(targetTask);
       }
     }
@@ -3083,7 +3197,7 @@
     if (activeView === "task") {
       renderActiveWorkspace();
       const viewedTask = findActiveTask();
-      if (!isActiveLiveSnapshotTask(viewedTask)) void readHistoricalTaskStatus(viewedTask);
+      if (!isPrimaryLiveSnapshotTask(viewedTask)) void readHistoricalTaskStatus(viewedTask);
     }
     return true;
   }
@@ -3897,7 +4011,7 @@
     const task = findActiveTask();
     const bp = task?.blueprint || null;
     if (!bp) {
-      const snapshot = window.SANYUAN_SAMPLE || {};
+      const snapshot = getEffectiveSnapshot(task).snapshot || {};
       const isLiveBo = blueprintDrawerMode === "compare" && isActiveLiveSnapshotTask(task) && snapshot?.task?.bakeoff?.enabled === true;
       if (isLiveBo) {
         if (blueprintDrawerTitle) blueprintDrawerTitle.textContent = "比稿对比";
@@ -4336,7 +4450,7 @@
     const sentProjectId = taskOwnerProjectId(task) || activeProjectId;
     const sentTaskId = task.id;
     const sentTaskRef = taskRef;
-    const snapshot = window.SANYUAN_SAMPLE || {};
+    const snapshot = getEffectiveSnapshot(task).snapshot || {};
     const snapLead = getSnapshotLeadRole(snapshot);
     const workerRoles = Array.isArray(snapshot.agents)
       ? snapshot.agents.map((a) => a?.id).filter((id) => typeof id === "string" && id !== snapLead)
@@ -5682,6 +5796,7 @@
     const subtaskStatusMap = {
       backlog: ["待开始", "is-backlog"],
       standby: ["候补待命 (0卡)", "is-backlog"],
+      busyOther: ["执行他务", "is-executing"],
       queued: ["排队中", "is-backlog"],
       pending: ["待批准", "is-backlog"],
       executing: ["进行中", "is-executing"],
@@ -6257,12 +6372,18 @@
 
   function getEffectiveSnapshot(activeTask) {
     const live = window.SANYUAN_SAMPLE || {};
-    if (isActiveLiveSnapshotTask(activeTask)) {
+    const ref = resolveTaskRef(activeTask);
+    if (ref && live.task?.id === ref) {
       return { snapshot: live, isViewingLive: true };
     }
-    const ref = resolveTaskRef(activeTask);
+    if (ref && liveSnapshots.has(ref)) {
+      return { snapshot: liveSnapshots.get(ref), isViewingLive: activeLiveTaskRefs.has(ref) };
+    }
     if (ref && historicalSnapshots.has(ref)) {
-      return { snapshot: historicalSnapshots.get(ref), isViewingLive: false };
+      return { snapshot: historicalSnapshots.get(ref), isViewingLive: activeLiveTaskRefs.has(ref) };
+    }
+    if (isActiveLiveSnapshotTask(activeTask)) {
+      return { snapshot: live, isViewingLive: true };
     }
     return { snapshot: live, isViewingLive: false };
   }
@@ -6353,7 +6474,7 @@
     if (nonLead.length > 0) {
       const taskAcceptance = classifyTaskAcceptance(effectiveSnapshot);
       const cards = nonLead.map((agent) => {
-        const cls = classifyLiveAgentState(agent, taskAcceptance);
+        const cls = classifyLiveAgentState(agent, taskAcceptance, effectiveSnapshot);
         const reasonCode = branchBlockReason(effectiveSnapshot, agent) || null;
         let status = "queued";
         if (cls.col === "executing") status = "executing";
@@ -6361,7 +6482,7 @@
         else if (cls.col === "review") status = "passed";
         return {
           cardId: agent.id,
-          title: humanDeliverable(agent.id, agent, (agent.receipts || []).slice(-1)[0], taskAcceptance),
+          title: humanDeliverable(agent.id, agent, (agent.receipts || []).slice(-1)[0], taskAcceptance, effectiveSnapshot),
           status,
           assignedRole: agent.id,
           eligibleRoles: [agent.id],
@@ -6916,7 +7037,7 @@
 
           const actRow = node("div", "", "gantt-detail-actions");
           actRow.append(node("span", pool.mode === "legacy" ? "旧静态分工兼容视图" : "按卡隔离执行 · 核验通过纳入终验"));
-          if (card.assignedRole && card.assignedRole !== snapLead && isViewingLive && shownTask) {
+          if (card.assignedRole && card.assignedRole !== snapLead && isViewingLive && resolveTaskRef(activeTask)) {
             const diffBtn = node("button", "看改动", "kanban-card-action");
             diffBtn.type = "button";
             diffBtn.addEventListener("click", (event) => {
@@ -7035,7 +7156,7 @@
         const metaText = poolCard.assignedRole
           ? humanRoleName(poolCard.assignedRole)
           : `待领 · ${(poolCard.eligibleRoles || []).map((r) => humanRoleName(r)).join(" / ")}`;
-        const canDiff = Boolean(isViewingLive && shownTask && poolCard.assignedRole && poolCard.assignedRole !== snapLead);
+        const canDiff = Boolean(isViewingLive && resolveTaskRef(activeTask) && poolCard.assignedRole && poolCard.assignedRole !== snapLead);
         const card = buildKanbanCard({
           cardId: `pool-${poolTaskScope}-${poolCard.cardId}`,
           title: `${poolCard.cardId} · ${poolCard.title || poolCard.cardId}`,
@@ -7052,8 +7173,7 @@
         else backlogCards.push(card);
       }
 
-      const pendingTotal = queueCounts?.pending || 0;
-      if (isViewingLive && !taskAcceptance.historicalAccepted && (pendingTotal > 0 || stardust?.notification === "pending_approval")) {
+      if (isViewingLive && !taskAcceptance.historicalAccepted && taskHasPendingApproval(activeTask, snapshot)) {
         reviewCards.unshift(buildKanbanCard({
           cardId: "live-approval-gate",
           title: "本次推进需要你确认后继续放行",
@@ -7065,7 +7185,7 @@
           onAction: () => openApprovalModal("high-il-pending", null, activeTask),
         }));
       }
-    } else if (isViewingLive) {
+    } else if (hasSnapshotView) {
       const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
       for (const agent of active) {
         const roleId = agent.id;
@@ -7078,7 +7198,7 @@
         const receipts = Array.isArray(agent.receipts) ? agent.receipts : [];
         const snapshotReason = branchBlockReason(snapshot, agent);
         const liveOverride = taskAcceptance.historicalAccepted || snapshotReason ? null : activeTask.cards?.[roleId];
-        const cls = classifyLiveAgentState(agent, taskAcceptance);
+        const cls = classifyLiveAgentState(agent, taskAcceptance, snapshot);
         const col = liveOverride?.col || cls.col;
         const st = liveOverride?.statusKey || cls.statusKey;
         const [stText, stTone] = liveOverride?.statusKey
@@ -7093,9 +7213,9 @@
         if (runtime?.hooks === "passed") chips.push(["检查通过", "ok"]);
         else if (runtime?.hooks === "failed") chips.push(["检查未通过", "danger"]);
 
-        const deliverable = humanDeliverable(roleId, agent, receipts[receipts.length - 1], taskAcceptance);
+        const deliverable = humanDeliverable(roleId, agent, receipts[receipts.length - 1], taskAcceptance, snapshot);
         const snapLead = getSnapshotLeadRole(snapshot);
-        const canDiff = roleId !== snapLead && Boolean(shownTask);
+        const canDiff = roleId !== snapLead && Boolean(isViewingLive && resolveTaskRef(activeTask));
         const card = buildKanbanCard({
           cardId: "live-" + roleId,
           title: deliverable,
@@ -7112,8 +7232,7 @@
         else backlogCards.push(card);
       }
 
-      const pendingTotal = queueCounts?.pending || 0;
-      if (!taskAcceptance.historicalAccepted && (pendingTotal > 0 || stardust?.notification === "pending_approval")) {
+      if (isViewingLive && !taskAcceptance.historicalAccepted && taskHasPendingApproval(activeTask, snapshot)) {
         reviewCards.unshift(buildKanbanCard({
           cardId: "live-approval-gate",
           title: "本次推进需要你确认后继续放行",
@@ -7255,11 +7374,11 @@
   }
 
   function renderNoticeAudit(task) {
-    const snapshot = window.SANYUAN_SAMPLE;
+    const { snapshot } = getEffectiveSnapshot(task);
     const lines = new Set();
     const general = !isSnapshotStale() && notificationStates[snapshot?.stardust?.notification]?.[0];
     if (general) lines.add(general);
-    if (snapshot?.task?.id && task?.kind === "live" && task.liveTaskId === snapshot.task.id) {
+    if (snapshot?.task?.id && task?.kind === "live" && resolveTaskRef(task) === snapshot.task.id) {
       const diagnostics = new Map();
       for (const agent of Array.isArray(snapshot.agents) ? snapshot.agents : []) {
         const code = branchBlockReason(snapshot, agent);
@@ -7311,7 +7430,8 @@
     }
     if (chatArchivedBadge) chatArchivedBadge.hidden = !task?.archived;
     if (draftModeHelp) draftModeHelp.hidden = !task?.hostModeError || Boolean(task.archived);
-    const activePool = isActiveLiveSnapshotTask(task) ? window.SANYUAN_SAMPLE?.task?.dispatchPool : null;
+    const { snapshot: effSnap } = getEffectiveSnapshot(task);
+    const activePool = isActiveLiveSnapshotTask(task) ? effSnap?.task?.dispatchPool : null;
     const poolIsLiveRunning = Boolean(activePool?.mode === "dynamic_pool" && activePool.counts && !activePool.terminal && !isTerminalTaskStatus(task));
     const poolStatusLine = poolIsLiveRunning
       ? `动态任务池 · 已领 ${activePool.counts.claimed}/${activePool.counts.total} · 绿灯 ${activePool.counts.green} · 进行中 ${activePool.counts.running}`
@@ -7319,11 +7439,11 @@
       : "";
     status.textContent = task?.archived ? "已归档 · 取消归档后可继续对话"
       : cliStartLabels[task?.cliStartState] || poolStatusLine || task?.statusNote || "";
-    const snapLead = getSnapshotLeadRole();
-    const snapshotAgents = Array.isArray(window.SANYUAN_SAMPLE?.agents)
-      ? window.SANYUAN_SAMPLE.agents.filter((a) => a?.id && a.id !== snapLead)
+    const snapLead = getSnapshotLeadRole(effSnap);
+    const snapshotAgents = Array.isArray(effSnap?.agents)
+      ? effSnap.agents.filter((a) => a?.id && a.id !== snapLead)
       : [];
-    const isBoundBakeoff = window.SANYUAN_SAMPLE?.task?.bakeoff?.enabled === true;
+    const isBoundBakeoff = effSnap?.task?.bakeoff?.enabled === true;
     const hasComparePlans = Boolean(task?.blueprint?.strategies?.length > 1) || (isActiveLiveSnapshotTask(task) && isBoundBakeoff);
     if (chatCompareBtn) {
       chatCompareBtn.hidden = Boolean(task?.archived) || !hasComparePlans;
@@ -7345,19 +7465,27 @@
   function syncApprovalAlert() {
     if (!approvalAlertBtn) return;
     const task = findActiveTask();
-    const snapshot = window.SANYUAN_SAMPLE || {};
+    const { snapshot } = getEffectiveSnapshot(task);
     const live = !isSnapshotStale();
     const pending = (live ? queueCounts?.pending : 0) || 0;
-    const globalPendingSignal = pending > 0 || (live && snapshot.stardust?.notification === "pending_approval");
-    const liveAccepted = task?.kind === "live" && (!snapshot.task?.id || task.liveTaskId === snapshot.task.id)
+    const globalPendingCount = Array.isArray(globalPendingApprovals) && globalPendingApprovals.length > 0
+      ? globalPendingApprovals.length
+      : pending;
+    const globalPendingSignal = globalPendingCount > 0 || (live && window.SANYUAN_SAMPLE?.stardust?.notification === "pending_approval");
+    const taskOwnPending = taskHasPendingApproval(task, snapshot);
+    const liveAccepted = task?.kind === "live" && snapshot?.task?.id === resolveTaskRef(task)
       && classifyTaskAcceptance(snapshot).historicalAccepted;
-    const waitingLive = !task?.archived && task?.kind === "live" && globalPendingSignal;
+    const waitingLive = !task?.archived && (taskOwnPending || (task?.kind === "live" && globalPendingSignal));
     const waitingDemoApproval = !task?.archived && task?.status === "approval" && Boolean(task.draft);
     approvalAlertBtn.hidden = !(waitingLive || waitingDemoApproval);
     if (approvalAlertLabel) {
       approvalAlertLabel.textContent = task?.pendingStrict
         ? "待确认开始"
-        : (liveAccepted && globalPendingSignal ? "待确认新事项" : "待你确认");
+        : taskOwnPending
+          ? "待你确认"
+          : (liveAccepted && globalPendingSignal
+            ? "待确认新事项"
+            : (globalPendingCount > 0 ? `待确认 (${globalPendingCount})` : "待你确认"));
     }
   }
 
@@ -7405,7 +7533,9 @@
     approvalModalFeedback.textContent = "";
     approvalModalFeedback.className = "approval-modal-feedback";
 
-    const snapshot = window.SANYUAN_SAMPLE || {};
+    const effectiveTargetForSnap = targetTask || findActiveTask();
+    const effSnapCtx = getEffectiveSnapshot(effectiveTargetForSnap);
+    const snapshot = effSnapCtx.snapshot || window.SANYUAN_SAMPLE || {};
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
     const tierText = tierLabels[approvalTier || "auto"] || "常规自动 · 关键确认";
     approvalModalBadge.textContent = tierText;
@@ -7422,9 +7552,9 @@
     } else {
       strictPendingDraft = null;
       strictPendingTask = null;
-      const effectiveTarget = targetTask || findActiveTask();
+      const effectiveTarget = effectiveTargetForSnap;
       const targetIsLiveSnapshot = effectiveTarget?.kind === "live"
-        && (!snapshot.task?.id || effectiveTarget.liveTaskId === snapshot.task.id);
+        && (!snapshot.task?.id || resolveTaskRef(effectiveTarget) === snapshot.task.id);
       const taskAcceptance = targetIsLiveSnapshot ? classifyTaskAcceptance(snapshot) : null;
       if (taskAcceptance?.historicalAccepted) {
         approvalModalTitle.textContent = "人工窗有待确认的新事项";
@@ -7454,7 +7584,7 @@
             : `「${taskLabel}」当前有待确认事项，请切换到桌面 Team up 确认窗核对后决定是否批准：`;
         const planSummary = effectiveTarget?.draft?.plan
           ? { ...effectiveTarget.draft.plan }
-          : Object.fromEntries(active.map((a) => [a.id, humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1])]));
+          : Object.fromEntries(active.map((a) => [a.id, humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1], taskAcceptance, snapshot)]));
         const actualModes = targetIsLiveSnapshot ? Object.fromEntries(active.map((agent) => [agent.id, agent.executionMode])) : null;
         renderModalPlanRows(planSummary, actualModes || effectiveTarget?.blueprint?.executionModes);
         if (approvalModalBoundary) approvalModalBoundary.hidden = false;
@@ -7661,21 +7791,58 @@
 
     const pending = queueCounts?.pending || 0;
     const taskAcceptance = classifyTaskAcceptance(snapshot);
+    primaryLiveTaskRef = typeof snapshot.task?.id === "string" ? snapshot.task.id : "";
+    const activeTasksList = live && Array.isArray(snapshot.activeTasks) ? snapshot.activeTasks : [];
+    activeLiveTaskRefs.clear();
+    for (const entry of activeTasksList) {
+      if (typeof entry?.taskRef === "string" && /^TASK-[A-F0-9]{8}$/.test(entry.taskRef)) {
+        activeLiveTaskRefs.add(entry.taskRef);
+      }
+    }
+    if (primaryLiveTaskRef && !taskAcceptance.isTerminal
+        && !["已验收", "已取消", "工单已结束 · 未验收"].includes(snapshot.task?.stage?.label || "")) {
+      activeLiveTaskRefs.add(primaryLiveTaskRef);
+    }
+    if (primaryLiveTaskRef) {
+      liveSnapshots.set(primaryLiveTaskRef, snapshot);
+    }
+    for (const cachedRef of [...liveSnapshots.keys()]) {
+      if (cachedRef !== primaryLiveTaskRef && !activeLiveTaskRefs.has(cachedRef)) {
+        liveSnapshots.delete(cachedRef);
+      }
+    }
+    globalRunningRoles = live && snapshot.runningRoles && typeof snapshot.runningRoles === "object"
+      ? snapshot.runningRoles : {};
+    globalPendingApprovals = live && Array.isArray(snapshot.pendingApprovals)
+      ? snapshot.pendingApprovals : [];
     if (live && modalFinalTaskRef && modalFinalTaskRef === snapshot.task?.id && taskAcceptance.isTerminal) {
       closeApprovalModal();
     }
     // The desktop approval queue spans projects in this desktop session.
     if (live && window.SANYUAN_WINDOW_META?.online === true && counts?.pendingCount === 0
+        && globalPendingApprovals.length === 0
         && stardust?.notification !== "pending_approval" && snapshot.notificationCard?.kind !== "pending_approval"
         && modalMode === "high-il-pending" && !approvalModal?.hidden
         && Date.parse(snapshot.snapshotAt || "") > modalOpenedAt) {
       lastAutoModalFingerprint = "";
       closeApprovalModal();
     }
-    const waitingApproval = taskAcceptance.historicalAccepted
-      ? false
+    const primaryHasApproval = globalPendingApprovals.length > 0
+      ? globalPendingApprovals.some((item) => item?.taskRef === primaryLiveTaskRef)
       : (pending > 0 || stardust?.notification === "pending_approval");
-    ensureLiveTaskSession(snapshot, waitingApproval, taskAcceptance);
+    const waitingApproval = taskAcceptance.historicalAccepted ? false : primaryHasApproval;
+    ensureLiveTaskSession(snapshot, waitingApproval, taskAcceptance, { isPrimary: true });
+    for (const entry of activeTasksList) {
+      if (entry?.taskRef && entry.taskRef !== primaryLiveTaskRef) {
+        ensureActiveTaskStub(entry);
+      }
+    }
+    const viewedForPoll = findActiveTask();
+    const viewedRefForPoll = resolveTaskRef(viewedForPoll);
+    if (live && viewedForPoll && viewedRefForPoll && viewedRefForPoll !== primaryLiveTaskRef
+        && activeLiveTaskRefs.has(viewedRefForPoll)) {
+      void loadHistoricalSnapshot(viewedForPoll);
+    }
 
     const saved = Array.isArray(snapshot.bindingSessions) ? snapshot.bindingSessions : [];
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
@@ -7720,15 +7887,19 @@
       syncOpsRebindZcodeOption(true);
     }
 
-    updateDiff(snapshot, active);
+    const viewedTaskForDiff = findActiveTask();
+    const viewedSnapCtx = getEffectiveSnapshot(viewedTaskForDiff);
+    const diffSnap = viewedSnapCtx.snapshot || snapshot;
+    updateDiff(diffSnap, Array.isArray(diffSnap.agents) ? diffSnap.agents : active);
     renderQuotaDashboard();
     renderSidebarTree();
     if (activeView === "task") renderActiveWorkspace();
 
-    const fp = waitingApproval ? `${snapshot.task?.id || ""}:${pending}:${stardust?.notification || ""}` : "";
-    if (live && waitingApproval && fp && lastAutoModalFingerprint !== fp && approvalModal?.hidden) {
+    const viewedWaiting = taskHasPendingApproval(viewedTaskForDiff, diffSnap);
+    const fp = viewedWaiting ? `${resolveTaskRef(viewedTaskForDiff) || snapshot.task?.id || ""}:${globalPendingApprovals.length || pending}:${stardust?.notification || ""}` : "";
+    if (live && viewedWaiting && fp && lastAutoModalFingerprint !== fp && approvalModal?.hidden) {
       lastAutoModalFingerprint = fp;
-      openApprovalModal("high-il-pending", null, findActiveTask());
+      openApprovalModal("high-il-pending", null, viewedTaskForDiff);
     }
   }
 
@@ -7752,7 +7923,7 @@
 
   function setDiffStatus(message = diffMessage) {
     diffMessage = message;
-    const snapshot = window.SANYUAN_SAMPLE;
+    const snapshot = getEffectiveSnapshot(findActiveTask()).snapshot || window.SANYUAN_SAMPLE;
     const role = diffRole.value;
     const agent = Array.isArray(snapshot?.agents) ? snapshot.agents.find((item) => item?.id === role) : null;
     const diagnosis = isActiveLiveSnapshotTask() && snapshot?.task?.id === shownTask
@@ -7939,7 +8110,7 @@
     }
     const sentTaskId = activeTask.id;
     const sentProjectId = taskOwnerProjectId(activeTask) || activeProjectId;
-    const taskRef = activeTask.liveTaskId;
+    const taskRef = resolveTaskRef(activeTask);
     const role = diffRole.value;
     if (!taskRef || !role) return;
     clearDiff();
@@ -9841,8 +10012,10 @@
         ? (findTaskByRef(evTid, evPid) || findTaskByRef(evTid))
         : null;
       if (!target) {
+        const isGlobalApproval = ["policy", "switch_lead", "provider_switch"].includes(approvalKind);
         const active = findActiveTask();
-        if (active && !active.archived && (!evPid || taskOwnerProjectId(active) === evPid)) {
+        if ((isGlobalApproval || activeLiveTaskRefs.size <= 1) && active && !active.archived
+            && (!evPid || taskOwnerProjectId(active) === evPid)) {
           target = active;
         }
       }
