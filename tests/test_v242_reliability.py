@@ -49,6 +49,7 @@ class ReliabilityV242Tests(unittest.TestCase):
             {"checks": [{"name": "unit", "required": True, "ok": False, "exitCode": 1,
                          "outputPreview": message}]}, worktree_root=root,
         )
+        self.assertIn(r"FAILED <repo>/case\test_import.py:57: AssertionError", saved["outputPreview"])
         self.assertIn(":11: check failed, preserve the rest", saved["outputPreview"])
         self.assertNotIn("discarded noise", saved["outputPreview"])
         self.assertTrue(verify_hooks.valid_verify_failure(saved))
@@ -75,6 +76,10 @@ class ReliabilityV242Tests(unittest.TestCase):
         self.assertIn("FAILED <repo>/test_marker.py::test_marker - AssertionError", preview)
         self.assertIn("1 failed in 0.12s", preview)
         self.assertNotIn("noise", preview)
+        quiet = "discarded log line\n" * 100 + "FAILED test_a.py::test_a\nFAILED test_b.py::test_b\n2 failed\n"
+        self.assertEqual(verify_hooks._failure_excerpt(quiet), quiet[quiet.index("FAILED"):].strip())
+        chained = "trace noise\n" * 140 + traceback + "\nThe above exception was the direct cause:\n" + traceback
+        self.assertEqual(verify_hooks._failure_excerpt(chained).count("Traceback (most recent call last):"), 2)
 
     def test_legacy_bare_config_migration_refuses_live_checkout_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as t:
@@ -96,6 +101,30 @@ class ReliabilityV242Tests(unittest.TestCase):
             attempt_worktree.enable_worktree_config(bare)
             self.assertEqual(config.read_bytes(), migrated)
             self.assertEqual(git(bare, "rev-parse", "--is-bare-repository"), "true")
+
+    def test_historical_git_checkout_allows_migration_after_ledger_write_closeout(self):
+        from types import SimpleNamespace
+        from trisession.core import Service
+
+        with tempfile.TemporaryDirectory() as t:
+            parent = Path(t).resolve()
+            upstream = parent / "upstream"
+            upstream.mkdir()
+            base = seed(upstream)
+            repo, checkout = parent / "staging.git", parent / "historical-checkout"
+            git(parent, "clone", "--bare", str(upstream), str(repo))
+            git(repo, "config", "--remove-section", "remote.origin")
+            attempt_worktree.create_worktree(repo, checkout, "teamup/historic/codex/a1", base)
+            row = {"target_workspace": str(checkout), "worktree_json": json.dumps({"staging_repo": str(repo)}),
+                   "state": "claimed", "write_state": "writing"}
+            service = SimpleNamespace(store=SimpleNamespace(rows=lambda _: [row]),
+                                      _assert_frozen_workspace_identity=lambda _, path: self.assertEqual(Path(path), checkout))
+            self.assertFalse(Service._staging_worktrees_sealed(service, repo))
+            row.update(state="handed_back", write_state="stopped")
+            self.assertTrue(Service._staging_worktrees_sealed(service, repo))
+            attempt_worktree.enable_worktree_config(repo, linked_worktrees_sealed=True)
+            self.assertEqual(git(checkout, "rev-parse", "HEAD"), base)
+            self.assertEqual(git(checkout, "status", "--porcelain"), "")
 
     @unittest.skipUnless(os.name == "nt", "requires the Windows Job implementation")
     def test_output_heartbeat_does_not_reset_zero_file_progress_deadline(self):
@@ -483,14 +512,13 @@ assert.throws(() => fs.writeFileSync('node_modules/forbidden.txt', 'fixture'), d
         acl.readonly_mounts = mirror_paths(pool, "proj-fixture", mounts)
         mirror = Path(acl.readonly_mounts["node_modules"])
         content_sha = verify_hooks.compute_worktree_content_sha256(worktree)
-        deployment = {"state_root": str(root / "state"), "service_sid": coordinator, "verifier_client_sid": verifier}
         # The installed broker is admin-owned. This isolated fixture is
         # current-user-owned so the regression can run at Medium IL.
         with patch.object(verifier_node, "_ADMINS", owner), patch.object(
             verifier_node, "verify_protected_path", side_effect=lambda candidate, **kw: candidate in (runtime, pin_path),
         ):
             with _open(runtime, access=_READ_CONTROL | _WRITE_DAC) as (handle, _):
-                _set_acl(handle, verifier_node._baseline(coordinator, verifier))
+                _set_acl(handle, verifier_node._baseline(verifier))
             files = {
                 "node.exe": verify_hooks.trusted_node_executable(),
                 "verifier_vite_bridge.cjs": Path(verify_hooks.__file__).with_name("verifier_vite_bridge.cjs"),
@@ -503,7 +531,6 @@ assert.throws(() => fs.writeFileSync('node_modules/forbidden.txt', 'fixture'), d
             pin_path.write_text(json.dumps(pins), encoding="ascii")
             acl.grant_read_only(worktree, verifier, expected_root=expected, package_sid=sid)
             try:
-                verifier_node.lease_access(deployment, sid, grant=True)
                 config_sha = "a" * 64
                 checks = [
                     {"name": "denials", "command": ["node", "denials.cjs"]},
@@ -528,12 +555,11 @@ assert.throws(() => fs.writeFileSync('node_modules/forbidden.txt', 'fixture'), d
                         self.assertGreater(bundles[0].stat().st_size, 50000)
                     return result
                 with patch("trisession.headless_job.run_headless_process", side_effect=observed_run):
-                    result = verifier_runner.execute_lease(lease, node_deployment=(root, coordinator, verifier))
+                    result = verifier_runner.execute_lease(lease, node_deployment=(root, verifier))
                 self.assertTrue(result["passed"], result)
                 self.assertEqual(result["verifyRequiredPassed"], 3)
                 self.assertEqual(len(bundles), 1)
             finally:
-                verifier_node.lease_access(deployment, sid, grant=False)
                 acl.revoke_sid(worktree, verifier, expected_root=expected, package_sid=sid)
             for fixture in (mirror, runtime / "node.exe"):
                 with _open(fixture, access=_READ_CONTROL) as (handle, _):

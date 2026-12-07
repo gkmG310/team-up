@@ -1548,11 +1548,8 @@ def _failure_excerpt(text: str) -> str:
     if len(text) <= FAILURE_PREVIEW_CHARS:
         return text
     for pattern in _FAILURE_ANCHORS:
-        last = None
-        for anchor in pattern.finditer(text):
-            last = anchor
-        if last is not None and len(text) - last.start() <= FAILURE_PREVIEW_CHARS:
-            return text[last.start():].strip()
+        for anchor in pattern.finditer(text, len(text) - FAILURE_PREVIEW_CHARS):
+            return text[anchor.start():].strip()
     return text[-FAILURE_PREVIEW_CHARS:].strip()
 
 

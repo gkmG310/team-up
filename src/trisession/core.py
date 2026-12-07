@@ -7621,8 +7621,27 @@ class Service:
                 acl.mirror_pins = pins
         return result, acl
 
-    @staticmethod
-    def _prepare_project_staging(acl, repo: Path, card: dict, expected_base: str, *, import_approved: bool) -> None:
+    def _staging_worktrees_sealed(self, repo: Path) -> bool:
+        """Verify that every linked Git directory belongs to a stopped historical attempt."""
+        worktrees = repo / "worktrees"
+        pointers = {
+            Path((item / "gitdir").read_text(encoding="utf-8").strip())
+            for item in worktrees.iterdir()
+        } if worktrees.exists() else set()
+        sealed = set()
+        for attempt in self.store.rows("attempts"):
+            meta = json.loads(attempt.get("worktree_json") or "{}")
+            if not meta.get("staging_repo") or Path(meta["staging_repo"]) != repo:
+                continue
+            if (attempt["state"] not in {"stopped", "handed_back", "cancelled"}
+                    or attempt["write_state"] not in {"stopped", "closed"}):
+                return False
+            workspace = Path(attempt["target_workspace"])
+            self._assert_frozen_workspace_identity(attempt, str(workspace))
+            sealed.add(workspace / ".git")
+        return pointers <= sealed
+
+    def _prepare_project_staging(self, acl, repo: Path, card: dict, expected_base: str, *, import_approved: bool) -> None:
         from .attempt_worktree import _git, enable_worktree_config, worktree_config_enabled
         from .project_repository import ProjectRepositoryError, import_project_repository
 
@@ -7639,7 +7658,11 @@ class Service:
             if card["draft"].get("readonlyMounts"):
                 try:
                     if import_approved:
-                        enable_worktree_config(repo)
+                        with self.store.lock(), self.op_lock:
+                            if not worktree_config_enabled(repo):
+                                if not self._staging_worktrees_sealed(repo):
+                                    raise ValueError("readonly_mount_staging_in_use")
+                                enable_worktree_config(repo, linked_worktrees_sealed=True)
                     elif not worktree_config_enabled(repo):
                         raise ValueError("readonly_mount_staging_unprepared")
                 except (ValueError, OSError) as exc:
@@ -8007,12 +8030,15 @@ class Service:
                                   and lease.get("readonlyMountsDetached") is not True)
         return root, acl, frozen
 
-    def _hold_manual_worktree(self, attempt: dict[str, Any], *, reason_code: str = "") -> bool:
+    def _hold_manual_worktree(self, attempt: dict[str, Any], *, reason_code: str = "",
+                              mounts_already_detached: bool = False) -> bool:
         """Seal only the verified directory. In either case persist an unknown write lock."""
         from .readonly_mounts import MountError
 
         try:
             root, acl, frozen = self._manual_worktree_acl(attempt)
+            if mounts_already_detached:
+                acl.expect_mounted = False
             acl.seal(root, require_no_write_handles=True, expected_root=frozen)
             acl.verify(root, writable=False, expected_root=frozen)
             sealed = True
@@ -8638,7 +8664,10 @@ class Service:
                         try:
                             validate_native_verify_material(decl_material)
                         except VerifyHookError as exc:
-                            self._hold_manual_worktree(attempt, reason_code=exc.code)
+                            self._hold_manual_worktree(
+                                attempt, reason_code=exc.code,
+                                **({"mounts_already_detached": True} if sealed_by_verifier_gate and meta.get("readonly_mounts") else {}),
+                            )
                             raise
 
                         if acl is None:

@@ -722,12 +722,7 @@ try {
     }
     if ($verifierNodeSource) {
         $nodeRoot = Join-Path $root 'verifier-node'
-        New-ProtectedDirectory $nodeRoot @{$serviceSid='ReadAndExecute';$verifierSid='ReadAndExecute'}
-        $nodeAcl = Get-Acl -LiteralPath $nodeRoot
-        $nodeAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            [Security.Principal.SecurityIdentifier]::new($serviceSid), 'ReadAndExecute,ChangePermissions',
-            'None', 'None', 'Allow'))
-        Set-Acl -LiteralPath $nodeRoot -AclObject $nodeAcl
+        New-ProtectedDirectory $nodeRoot @{$verifierSid='ReadAndExecute';'S-1-15-2-1'='ReadAndExecute'}
         Copy-Pinned $verifierNodeSource (Join-Path $nodeRoot 'node.exe') $pins.verifierNodeSha256
         $bridge = Join-Path $verifierPackage 'src\trisession\verifier_vite_bridge.cjs'
         $bridgeHash = (Get-FileHash -LiteralPath $bridge -Algorithm SHA256).Hash.ToLowerInvariant()

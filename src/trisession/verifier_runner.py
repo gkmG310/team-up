@@ -231,13 +231,6 @@ def enqueue_pending_lease(
     bind_intent: Callable[[sqlite3.Connection, str], None] | None = None,
 ) -> dict[str, Any]:
     from .core import canonical, utcnow
-    from .verifier_node import require_installed, uses_node
-
-    if uses_node(material):
-        deployment, _ = service._load_deployment()
-        if not deployment:
-            raise PermissionError("verifier_node_identity_unverified")
-        require_installed(deployment)
     now = utcnow()
     config_sha = str(material.get("configSha256") or "")
     mat_json = canonical(dict(material))
@@ -301,18 +294,6 @@ def _verify_deadline(conn, lease_id, updated, task_id, role, attempt_no):
     return deadline
 
 
-def node_lease_access(service, material, run_id, *, grant):
-    from .verifier_node import lease_access, uses_node
-
-    if uses_node(material):
-        from .verifier_sandbox import lease_package_sid
-
-        deployment, _ = service._load_deployment()
-        if not deployment:
-            raise PermissionError("verifier_node_identity_unverified")
-        lease_access(deployment, lease_package_sid(run_id), grant=grant)
-
-
 def recover_expired_leases(service, verifier_sid, *, stopped_lease=None):
     """Revoke every expired lease before a new grant can reuse its attempt."""
     from .core import DomainError, utcnow
@@ -320,14 +301,14 @@ def recover_expired_leases(service, verifier_sid, *, stopped_lease=None):
     with service.store.connect() as conn:
         ensure_table(conn)
         rows = conn.execute(
-            "SELECT lease_id,task_id,role,attempt_no,worktree_root,expected_dev,expected_ino,state,updated_at,run_id,result_json,material_json "
+            "SELECT lease_id,task_id,role,attempt_no,worktree_root,expected_dev,expected_ino,state,updated_at,run_id,result_json "
             "FROM native_verify_leases WHERE state IN ('preparing','pending','claimed')",
         ).fetchall()
         deadlines = {
             row[0]: _verify_deadline(conn, row[0], row[8], row[1], row[2], row[3]) for row in rows
         }
     for row in rows:
-        lease_id, task_id, role, number, worktree, dev, ino, state, updated, run_id, result_json, material = row
+        lease_id, task_id, role, number, worktree, dev, ino, state, updated, run_id, result_json = row
         if state == "claimed" and (
             stopped_lease != (lease_id, run_id) or json.loads(result_json).get("namedJob") is not True
         ):
@@ -335,7 +316,6 @@ def recover_expired_leases(service, verifier_sid, *, stopped_lease=None):
         if time.time() < deadlines[lease_id] + STOP_GRACE:
             continue
         try:
-            node_lease_access(service, json.loads(material), run_id, grant=False)
             attempt = service.attempt(task_id, role, int(number))
             root, acl, frozen = service._manual_worktree_acl(attempt)
             if str(root) != worktree or frozen != (int(dev), int(ino)):
@@ -425,16 +405,6 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
                     scope = (lease["task_id"], lease["role"], lease["attempt_no"])
                     if time.time() >= _verify_deadline(conn, lease["lease_id"], lease["updated_at"], *scope):
                         continue
-                    try:
-                        # No other lease is claimed. Keep the runtime grant
-                        # stable throughout this worker's pinned execution.
-                        node_lease_access(service, json.loads(lease["material_json"]), lease["run_id"], grant=True)
-                    except (OSError, ValueError, KeyError):
-                        conn.execute(
-                            "UPDATE native_verify_leases SET result_json=? WHERE lease_id=? AND state='pending'",
-                            ('{"reasonCode":"verifier_node_acl_unverified"}', lease["lease_id"]),
-                        )
-                        continue
                     break
                 else:
                     conn.execute("COMMIT")
@@ -518,11 +488,6 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
         expected_root = (int(lease["expected_dev"]), int(lease["expected_ino"]))
         material = json.loads(lease["material_json"])
 
-        # The toolchain grant is independent of the worktree's availability.
-        try:
-            node_lease_access(service, material, run_id, grant=False)
-        except (OSError, ValueError, KeyError):
-            return {"ok": False, "code": "verify_worktree_acl_cleanup_pending"}
         # Always revoke verifier ACL before inspecting final sealed tree integrity.
         attempt = service.attempt(lease["task_id"], lease["role"], int(lease["attempt_no"]))
         if not attempt:
@@ -540,9 +505,8 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
             acl.verify(wt_root, writable=False, expected_root=expected_root, require_no_write_handles=True)
         except Exception:
             from .headless_coordinator import _lease
-            from .verifier_node import uses_node
 
-            if uses_node(material) or _lease(attempt).get("salvageVerifierLeaseId") == lease_id:
+            if material.get("readonlyMounts") or _lease(attempt).get("salvageVerifierLeaseId") == lease_id:
                 # Preserve the claimed lease for named-job reap and ACL retry.
                 return {"ok": False, "code": "verify_worktree_acl_cleanup_pending"}
             acl_err = "verify_worktree_acl_violation"
@@ -662,7 +626,7 @@ def execute_lease(
     *,
     allowed_executables: Iterable[str] | None = None,
     cancelled=None,
-    node_deployment: tuple[Path, str, str] | None = None,
+    node_deployment: tuple[Path, str] | None = None,
 ) -> dict[str, Any]:
     """Execute declarative verifyMaterial inside the sealed lease job."""
     from .admin_auth import directory_physical_identity
@@ -715,7 +679,7 @@ def execute_lease(
             if uses_node(lease["verifyMaterial"]):
                 if node_deployment is None:
                     raise VerifyHookError("native_verifier_tool_unavailable")
-                node_tools = runtime_holds.enter_context(pinned_toolchain(*node_deployment, sandbox.sid))
+                node_tools = runtime_holds.enter_context(pinned_toolchain(*node_deployment))
 
             def run(argv, cwd, *, python_paths=(), **kwargs):
                 if node_tools and argv[0] == "node":
@@ -769,7 +733,7 @@ def run_once(
     worker_id: str = "TeamUpVerifier",
     allowed_executables: Iterable[str] | None = None,
     cancelled=None,
-    node_deployment: tuple[Path, str, str] | None = None,
+    node_deployment: tuple[Path, str] | None = None,
 ) -> dict[str, Any] | None:
     """Poll one pending native verify lease, execute it, and return verify_finish response (or None if idle)."""
     taken = rpc_call({"op": "verify_take", "worker_id": worker_id})

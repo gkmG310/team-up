@@ -59,7 +59,7 @@ def serve_verifier(config_dir: Path, *, poll_interval: float = 0.5, once: bool =
             try:
                 res = verifier_runner.run_once(
                     rpc, worker_id=worker_id,
-                    node_deployment=(config_dir.parent, coord_sid, str(desc["verifierSid"])),
+                    node_deployment=(config_dir.parent, str(desc["verifierSid"])),
                 )
             except Exception as exc:  # noqa: BLE001
                 if once:

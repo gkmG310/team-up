@@ -911,7 +911,7 @@ def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=Non
         for item in _ordered_cards(conn, task_id, approved):
             rows = conn.execute(
                 "SELECT r.role,r.attempt,r.rescue,r.reason,r.commit_sha,r.outcome_state,r.started_at,r.ended_at,"
-                f"a.state,a.native_delivery_json,h.created_at,{warm_field} FROM dispatch_pool_runs r "
+                f"a.state,a.native_delivery_json,h.created_at,{warm_field},r.run_key FROM dispatch_pool_runs r "
                 "LEFT JOIN attempts a ON a.task_id=r.execution_task_id AND a.role=r.role AND a.attempt_no='1' "
                 "LEFT JOIN receipts h ON h.task_id=a.task_id AND h.role=a.role AND h.attempt_no='1' "
                 "AND h.kind='claim' AND h.state='accepted' WHERE r.task_id=? AND r.card_id=? "
@@ -920,7 +920,9 @@ def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=Non
             runs = []
             card_live_progress = None
             card_delivery = None
-            for role, number, rescue, reason, commit, outcome, allocated, ended, phase, delivery, claim, warm_from in rows:
+            current = None
+            current_commit = None
+            for role, number, rescue, reason, commit, outcome, allocated, ended, phase, delivery, claim, warm_from, run_key in rows:
                 delivery_obj = {}
                 try:
                     parsed_delivery = json.loads(delivery or "{}")
@@ -954,7 +956,9 @@ def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=Non
                     "endedAt": timestamp(task[2] if stopped else ended),
                     "reasonCode": "task_cancelled" if stopped else code, "reasonZh": "已取消" if stopped else label,
                 })
-            last = runs[-1] if runs else {}
+                if run_key == item["runKey"]:
+                    current, current_commit = runs[-1], commit
+            last = current if current is not None else runs[-1] if runs else {}
             status = last.get("status") if last.get("status") == "blocked_non_retryable" else item["state"]
             cancelled_card = cancelled and item["state"] in ("queued", "executing", "rescuing")
             if cancelled_card:
@@ -970,7 +974,7 @@ def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=Non
                 "reasonZh": "已取消" if cancelled_card else last.get("reasonZh"),
                 "createdAt": created, "claimedAt": last.get("claimedAt"), "startedAt": last.get("startedAt"),
                 "endedAt": last.get("endedAt"),
-                "commitSha": rows[-1][4] if rows and status in PASS_STATES else None,
+                "commitSha": (current_commit if current is not None else rows[-1][4]) if rows and status in PASS_STATES else None,
                 "pathCount": len(item["paths"]), "runs": runs,
                 **({"rescueSkippedReason": skipped[item["cardId"]]} if item["cardId"] in skipped else {}),
                 **({"verifyFailure": last["verifyFailure"]} if "verifyFailure" in last else {}),

@@ -242,7 +242,9 @@ class DispatchPoolTest(unittest.TestCase):
             projection(self.conn, "test-pool", {**self.approved, "allowPartialAcceptance": False})
 
     def test_refunded_rescue_can_be_skipped_and_worker_failure_is_signed(self):
-        from trisession.dispatch_pool import _ensure_runs_schema
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from trisession.pool_runtime import _close_unavailable_rescue
 
         self.take("dsh", "a")
         self.stopped_failure("dsh", "a", "verify_hook_config_invalid")
@@ -263,15 +265,27 @@ class DispatchPoolTest(unittest.TestCase):
             "SELECT run_key FROM dispatch_pool_cards WHERE task_id='test-pool' AND card_id='fast-next'"
         ).fetchone()[0]
         self.assertEqual(pointed, "e" * 64)
-        _ensure_runs_schema(self.conn)
-        self.conn.execute(
-            "UPDATE dispatch_pool_runs SET rescue_skip='lead_offline_or_unconfigured' WHERE task_id=? AND run_key=?",
-            ("test-pool", pointed),
-        )
+        # Reproduce the old ledger pointer and let the real offline closeout
+        # find the effective terminal worker round without losing rescue history.
+        self.conn.execute("UPDATE dispatch_pool_cards SET run_key=? WHERE task_id='test-pool' AND card_id='fast-next'",
+                          ("f" * 64,))
+        self.conn.execute("UPDATE dispatch_pool_runs SET ended_at='2000-01-01T00:00:00+00:00'")
+        self.conn.commit()
+        service = SimpleNamespace(store=SimpleNamespace(connect=lambda: nullcontext(self.conn)))
+        _close_unavailable_rescue(service, "test-pool", {"draft":self.approved})
+        self.conn.execute("BEGIN")
         material = final_material(self.conn, "test-pool", self.approved)
         self.assertTrue(material["partialSuccess"])
         failed = next(item for item in material["cards"] if item["cardId"] == "fast-next")
         self.assertEqual((failed["runKey"], failed["reasonCode"]), ("e" * 64, "verify_hook_failed"))
+        self.conn.execute("CREATE TABLE tasks (task_id,status,created_at,updated_at)")
+        self.conn.execute("INSERT INTO tasks VALUES ('test-pool','dispatched',?,?)",
+                          ("2026-12-05T01:00:00Z", "2026-12-05T01:02:00Z"))
+        timeline = public_timeline(self.conn, "test-pool", "TASK-00112233", self.approved)
+        card = next(item for item in timeline["cards"] if item["cardId"] == "fast-next")
+        self.assertEqual(card["reasonCode"], "verify_hook_failed")
+        self.assertEqual(card["runs"][-1]["reasonCode"], "headless_runner_interrupted")
+        self.assertEqual(card["rescueSkippedReason"], "lead_offline_or_unconfigured")
         self.conn.rollback()
 
     def test_failed_role_cools_down_then_yields_retry_to_untried_online_role(self):

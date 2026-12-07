@@ -267,7 +267,7 @@ def worktree_config_enabled(repo: Path) -> bool:
     return _git(_repo(repo), "config", "--bool", "--default", "false", "--get", "extensions.worktreeConfig") == b"true\n"
 
 
-def enable_worktree_config(repo: Path) -> None:
+def enable_worktree_config(repo: Path, *, linked_worktrees_sealed: bool = False) -> None:
     """Move bare-only settings before enabling per-checkout config atomically."""
     repo = _repo(repo)
     if worktree_config_enabled(repo):
@@ -275,7 +275,7 @@ def enable_worktree_config(repo: Path) -> None:
     worktrees = repo / "worktrees"
     if os.path.lexists(worktrees):
         _plain(worktrees, directory=True)
-        if any(worktrees.iterdir()):
+        if any(worktrees.iterdir()) and not linked_worktrees_sealed:
             raise ValueError("readonly_mount_staging_in_use")
     main = repo / "config"
     scratch = repo / ("config.teamup-" + os.urandom(8).hex())

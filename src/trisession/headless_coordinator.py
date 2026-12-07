@@ -1293,7 +1293,7 @@ def advance_salvage(service, deployment, attempt, lease, *, caller=None):
     lease_id = lease["salvageVerifierLeaseId"]
     with service.store.connect() as conn:
         state = conn.execute(
-            "SELECT state,result_json,run_id,material_json FROM native_verify_leases WHERE lease_id=? AND task_id=? AND role=? AND attempt_no=?",
+            "SELECT state,result_json,run_id FROM native_verify_leases WHERE lease_id=? AND task_id=? AND role=? AND attempt_no=?",
             (lease_id, *scope),
         ).fetchone()
         if state and state[0] == "claimed":
@@ -1359,9 +1359,6 @@ def advance_salvage(service, deployment, attempt, lease, *, caller=None):
             sid = verifier_sid_from_deployment(deployment)
             if not sid:
                 return {"ok": True, "state": "verifying"}
-            from .verifier_runner import node_lease_access
-
-            node_lease_access(service, json.loads(state[3]), state[2], grant=False)
             root, acl, frozen = service._manual_worktree_acl(attempt)
             acl.revoke_sid(root, sid, expected_root=frozen,
                            **({"package_sid": lease_package_sid(state[2])} if isinstance(getattr(acl, "readonly_mounts", None), dict)

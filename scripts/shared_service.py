@@ -179,7 +179,7 @@ def verifier(root: Path, stop, ready) -> int:
                 try:
                     result = verifier_runner.run_once(
                         rpc, worker_id=worker_id, cancelled=stop.is_set,
-                        node_deployment=(root, coord_sid, str(desc["verifierSid"])),
+                        node_deployment=(root, str(desc["verifierSid"])),
                     )
                     if result is None:
                         stop.wait(0.5)

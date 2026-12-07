@@ -251,8 +251,22 @@ class Wave21VerifierIdentityTests(unittest.TestCase):
                     "verifyConfigSha256": lease["configSha256"], "verifyRequiredPassed": 1,
                     "verifyPassedCount": 1, "sandboxSid": lease_package_sid(lease["runId"])}
 
-        with patch.object(verifier_runner, "execute_lease", side_effect=read_isolated_worker):
-            out = verifier_runner.run_once(rpc, worker_id="test-verifier")
+        with patch.object(fake_acl, "revoke_sid", side_effect=PermissionError("Transient mirror ACL failure")):
+            claimed = rpc({"op": "verify_take", "worker_id": "test-verifier"})["lease"]
+            with service.store.connect() as conn:
+                entry = conn.execute("SELECT material_json FROM native_verify_leases WHERE lease_id=?",
+                                     (claimed["leaseId"],)).fetchone()
+                material = json.loads(entry[0])
+                material["readonlyMounts"] = {"dependencies": str(Path(claimed["worktreeRoot"]).parent / "protected-mirror")}
+                conn.execute("UPDATE native_verify_leases SET material_json=? WHERE lease_id=?",
+                             (json.dumps(material), claimed["leaseId"]))
+            result = read_isolated_worker(claimed)
+            finish = {"op": "verify_finish", "leaseId": claimed["leaseId"], "runId": claimed["runId"], "result": result}
+            self.assertEqual(rpc(finish)["code"], "verify_worktree_acl_cleanup_pending")
+            with service.store.connect() as conn:
+                self.assertEqual(conn.execute("SELECT state FROM native_verify_leases WHERE lease_id=?",
+                                              (claimed["leaseId"],)).fetchone()[0], "claimed")
+        out = rpc(finish)
         self.assertIsNotNone(out)
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["state"], "finished")
