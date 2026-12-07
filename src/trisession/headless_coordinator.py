@@ -1597,11 +1597,12 @@ def handle(service, req, caller):
                         return {"ok": False, "code": "headless_result_changed"}
                     receipt = service._attempt_receipt(attempt["task_id"], role, 1, "handback", "accepted")
                     if receipt:
-                        return {"ok": True, "state": "accepted", "receiptId": receipt["receipt_id"]}
+                        return {"ok": True, "state": "accepted", "receiptId": receipt["receipt_id"],
+                                **(dsh_sandbox_status(service, role) if op == "headless_status" else {})}
                     break
                 if lease.get("salvageVerifierLeaseId") and lease.get("state") == "issued":
                     if op != "headless_finish":
-                        return {"ok": True, "active": False}
+                        return {"ok": True, "active": False, **dsh_sandbox_status(service, role)}
                     if req["result"] != lease["result"]:
                         return {"ok": False, "code": "headless_result_changed"}
                     try:
@@ -1621,7 +1622,7 @@ def handle(service, req, caller):
                         return {"ok": False, "code": "headless_result_changed"}
                     if attempt["state"] == "claimed":
                         if op != "headless_finish":
-                            return {"ok": True, "active": False}
+                            return {"ok": True, "active": False, **dsh_sandbox_status(service, role)}
                         try:
                             code = _hold_finalized_lease(service, attempt, lease)
                         finally:
@@ -1634,7 +1635,8 @@ def handle(service, req, caller):
                             code = branch["blocker"]
                     if not public_reason(code):
                         break
-                    return {"ok": True, "state": "blocked", "code": code}
+                    return {"ok": True, "state": "blocked", "code": code,
+                            **(dsh_sandbox_status(service, role) if op == "headless_status" else {})}
                 overdue = _lease_remaining_sec(lease) <= 0.0
                 stop_readback = (op == "headless_finish" and lease.get("state") == "issued"
                                  and (attempt["state"] == "needs_verification"
