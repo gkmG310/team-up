@@ -1722,6 +1722,7 @@ class SixProductionFlowTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
 
+            enrolled_profile = prog_data / "enrolled-desktop-fixture"
             with patch.object(pilot, "_PROGRAM_DATA", prog_data), \
                  patch.object(pilot, "_CODEX_SESSION_SHA", sha("codex")), \
                  patch.object(pilot, "_DSH_SESSION_SHA", sha("dsh")), \
@@ -1729,10 +1730,18 @@ class SixProductionFlowTests(unittest.TestCase):
                  patch.object(pilot, "_write_protected_phase_temp", side_effect=_write_phase), \
                  patch("trisession.admin_auth.get_current_windows_token_identity", return_value=caller), \
                  patch("trisession.admin_auth.verify_protected_path", return_value=True), \
-                 patch("trisession.admin_auth._path_access_is_protected", return_value=True):
+                 patch("trisession.admin_auth._path_access_is_protected", return_value=True), \
+                 patch("trisession.antigravity_bridge.enrolled_desktop_profile", return_value=enrolled_profile) as lookup:
                 res = pilot.publish_prepared_shared(req, root=root)
                 self.assertTrue(res["ok"], res)
                 self.assertEqual(res["deploymentId"], f"DEP-SIX-PROD-{tag}")
+                lookup.assert_called_once_with(desktop_sid)
+                published_plugin = root / "public/plugins/antigravity/teamupagr9pilot"
+                installed_launcher = enrolled_profile / ".gemini/config/plugins/teamupagr9pilot/hook_launcher.cmd"
+                hook = json.loads((published_plugin / "hooks.json").read_bytes())["teamup-protected-pilot"]
+                self.assertEqual(hook["PreToolUse"][0]["hooks"][0]["command"], f'"{installed_launcher}" pre')
+                self.assertTrue((published_plugin / "hook_launcher.cmd").is_file())
+                self.assertFalse(enrolled_profile.exists())
 
                 enrolled = json.loads((root / "private" / "deployment.shared.input.json").read_text(encoding="utf-8"))
                 self.assertEqual(enrolled["trusted_issuers"]["shared-setup"]["allowed_roles"], ["codex", "antigravity"])
