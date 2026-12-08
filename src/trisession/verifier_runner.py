@@ -381,20 +381,26 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
             conn.execute("BEGIN IMMEDIATE")
             try:
                 ensure_table(conn)
-                active = conn.execute(
-                    "SELECT lease_id,run_id,updated_at,result_json,task_id,role,attempt_no FROM native_verify_leases "
-                    "WHERE state='claimed' ORDER BY created_at LIMIT 1"
-                ).fetchone()
-                if active is not None:
-                    deadline = _verify_deadline(conn, active[0], active[2], *active[4:])
-                    conn.execute("COMMIT")
-                    response = {"ok": True, "lease": None}
+                active_rows = conn.execute(
+                    "SELECT lease_id,run_id,updated_at,result_json,task_id,role,attempt_no,worktree_root "
+                    "FROM native_verify_leases WHERE state='claimed' ORDER BY created_at ASC"
+                ).fetchall()
+                active_worktrees: set[str] = set()
+                for active in active_rows:
+                    deadline = _verify_deadline(conn, active[0], active[2], *active[4:7])
                     if time.time() >= deadline + STOP_GRACE:
+                        conn.execute("COMMIT")
+                        response = {"ok": True, "lease": None}
                         if json.loads(active[3]).get("namedJob") is True:
                             response["expiredLease"] = {"leaseId": active[0], "runId": active[1]}
                         else:
                             response["code"] = "verify_legacy_claim_stop_unverified"
-                    return response
+                        return response
+                    active_worktrees.add(os.path.normcase(str(active[7] or "")))
+                max_slots = 3
+                if len(active_rows) >= max_slots:
+                    conn.execute("COMMIT")
+                    return {"ok": True, "lease": None}
                 rows = conn.execute(
                     "SELECT lease_id, task_id, role, attempt_no, worktree_root, worktree_sha256, config_sha256, "
                     "material_json, expected_dev, expected_ino, run_id, state, result_json, created_at, updated_at "
@@ -402,6 +408,8 @@ def handle_rpc(service: Any, req: dict[str, Any], caller_token: Any) -> dict[str
                 ).fetchall()
                 for row in rows:
                     lease = _row_to_dict(row)
+                    if os.path.normcase(str(lease["worktree_root"] or "")) in active_worktrees:
+                        continue
                     scope = (lease["task_id"], lease["role"], lease["attempt_no"])
                     if time.time() >= _verify_deadline(conn, lease["lease_id"], lease["updated_at"], *scope):
                         continue

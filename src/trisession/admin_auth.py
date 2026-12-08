@@ -1673,6 +1673,7 @@ class AdminPipeServer:
         owner_sid: str = "",
         require_high_integrity: bool = False,
         io_timeout_sec: float = 5.0,
+        max_instances: int = 8,
     ):
         if os.name != "nt":
             raise RuntimeError("AdminPipeServer 仅支持 Windows")
@@ -1683,6 +1684,7 @@ class AdminPipeServer:
         self.owner_sid = str(owner_sid or "").strip()
         self.require_high_integrity = bool(require_high_integrity)
         self.io_timeout_sec = max(0.1, float(io_timeout_sec))
+        self.max_instances = max(1, min(16, int(max_instances)))
         if not self.allowed_sids:
             raise ValueError("AdminPipeServer 必须显式指定合法 allowed_sids，禁止以默认 DACL 启动")
         self.sddl = _build_pipe_sddl(
@@ -1692,10 +1694,12 @@ class AdminPipeServer:
         )
         self._first_instance_created = False
         self._initial_handle: ctypes.c_void_p | None = None
+        self._handles: list[ctypes.c_void_p] = []
         self._io_lock = threading.Lock()
         self._stop = threading.Event()
         self._stop_event: ctypes.c_void_p | None = None
         self._thread: threading.Thread | None = None
+        self._threads: list[threading.Thread] = []
         self.io_timeout_count: int = 0
 
     def _create_pipe_instance(self, *, first: bool) -> ctypes.c_void_p:
@@ -1712,7 +1716,7 @@ class AdminPipeServer:
                 self.pipe_name,
                 open_mode,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
+                self.max_instances,
                 65536,
                 65536,
                 0,
@@ -1744,15 +1748,19 @@ class AdminPipeServer:
         finally:
             _ADVAPI32.RevertToSelf()
 
-    def _serve_loop(self) -> None:
-        h_pipe = self._initial_handle
+    def _serve_loop(self, h_pipe: ctypes.c_void_p | None = None) -> None:
+        if h_pipe is None:
+            h_pipe = self._initial_handle
         if not h_pipe or h_pipe == INVALID_HANDLE_VALUE:
             return
         conn_ev = _K32.CreateEventW(None, True, False, None)
         if not conn_ev:
             with self._io_lock:
                 _K32.CloseHandle(h_pipe)
-                self._initial_handle = None
+                if h_pipe in self._handles:
+                    self._handles.remove(h_pipe)
+                if self._initial_handle == h_pipe:
+                    self._initial_handle = None
             return
         try:
             while not self._stop.is_set():
@@ -1798,7 +1806,6 @@ class AdminPipeServer:
                         h_pipe, out_bytes, timeout_sec=self.io_timeout_sec, stop_event=self._stop_event,
                     )
                     if ok_wr:
-                        # 只有客户端读完整条消息后才确认。等待确认与普通读取使用同一有界异步路径。
                         ack, ack_error = _read_pipe_message_overlapped(
                             h_pipe, timeout_sec=self.io_timeout_sec, stop_event=self._stop_event,
                             max_bytes=len(_PIPE_RESPONSE_ACK),
@@ -1813,30 +1820,43 @@ class AdminPipeServer:
             _K32.CloseHandle(conn_ev)
             with self._io_lock:
                 _K32.CloseHandle(h_pipe)
-                self._initial_handle = None
-                if self._stop_event:
-                    _K32.CloseHandle(self._stop_event)
-                    self._stop_event = None
+                if h_pipe in self._handles:
+                    self._handles.remove(h_pipe)
+                if self._initial_handle == h_pipe:
+                    self._initial_handle = None
 
     def start(self) -> None:
-        # 同步创建唯一首实例（携带 FILE_FLAG_FIRST_PIPE_INSTANCE + FILE_FLAG_OVERLAPPED + nMaxInstances=1）：失败立即中止
+        # 同步创建受保护首实例（携带 FILE_FLAG_FIRST_PIPE_INSTANCE 防抢注），随后创建其余并发实例消除队头阻塞
         h_first = self._create_pipe_instance(first=True)
         if h_first == INVALID_HANDLE_VALUE or not h_first:
             err = int(ctypes.get_last_error())
             raise PermissionError(
                 f"FILE_FLAG_FIRST_PIPE_INSTANCE 独占创建命名管道首实例失败 {self.pipe_name}（Win32 error={err}，可能已被其他进程抢注）"
             )
+        handles = [h_first]
+        for _ in range(1, self.max_instances):
+            h_next = self._create_pipe_instance(first=False)
+            if not h_next or h_next == INVALID_HANDLE_VALUE:
+                break
+            handles.append(h_next)
         ev = _K32.CreateEventW(None, True, False, None)
         if not ev:
             err = int(ctypes.get_last_error())
-            _K32.CloseHandle(h_first)
+            for h in handles:
+                _K32.CloseHandle(h)
             raise OSError(f"创建管道停止事件失败（Win32 error={err}）")
         with self._io_lock:
             self._stop_event = ev
             self._first_instance_created = True
             self._initial_handle = h_first
-        self._thread = threading.Thread(target=self._serve_loop, daemon=True)
-        self._thread.start()
+            self._handles = list(handles)
+        self._threads = [
+            threading.Thread(target=self._serve_loop, args=(h,), daemon=True)
+            for h in handles
+        ]
+        self._thread = self._threads[0]
+        for t in self._threads:
+            t.start()
         time.sleep(0.05)
 
     def stop(self) -> None:
@@ -1847,17 +1867,17 @@ class AdminPipeServer:
                     _K32.SetEvent(self._stop_event)
                 except Exception:
                     pass
-            if self._initial_handle:
+            for h in list(self._handles):
                 try:
-                    _K32.CancelIoEx(self._initial_handle, None)
+                    _K32.CancelIoEx(h, None)
                 except Exception:
                     pass
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            if self._thread.is_alive():
+        for t in list(self._threads):
+            t.join(timeout=3.0)
+            if t.is_alive():
                 raise TimeoutError("协调器管道未在期限内关闭")
         with self._io_lock:
-            if self._stop_event and (self._thread is None or not self._thread.is_alive()):
+            if self._stop_event and all(not t.is_alive() for t in self._threads):
                 try:
                     _K32.CloseHandle(self._stop_event)
                 except Exception:

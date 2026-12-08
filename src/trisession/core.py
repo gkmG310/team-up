@@ -4140,12 +4140,41 @@ class Service:
                             selected_task_id = matches[0]
                 elif "task_ref" in req:
                     return {"ok": False, "code": "board_bad_request"}
-                snapshot = to_kimi_2_2(build_shared_snapshot(
-                    view, production=self._production_mode, runner_states=runner_states,
-                    awaiting_approval=awaiting_approval, quota=quota, zcode_enrolled=self._zcode_registered(),
-                    runtime_service=self, task_id=selected_task_id))
-                if task_queue is not None:
-                    snapshot["taskQueue"] = task_queue
+                # Zero-drift read-through snapshot cache keyed by the 20-byte SQLite header
+                # (file change counter at offset 24..27 + size + schema cookie at 40..43) plus
+                # dynamic runtime state. Holds zero persistent SQLite handles.
+                cache_key = None
+                try:
+                    db_path = self.store.db_path
+                    journal_active = db_path.with_name(db_path.name + "-journal").exists()
+                    if not journal_active and db_path.is_file():
+                        st = db_path.stat()
+                        with db_path.open("rb") as fh:
+                            fh.seek(24)
+                            sql_hdr = fh.read(20)
+                        if len(sql_hdr) == 20:
+                            dyn = json.dumps(
+                                [runner_states, quota, awaiting_approval, task_queue, self._zcode_registered()],
+                                sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                            )
+                            cache_key = (
+                                deployment["deployment_id"], session, selected_task_id,
+                                st.st_ino, st.st_size, sql_hdr, dyn,
+                            )
+                except OSError:
+                    cache_key = None
+                cached = getattr(self, "_board_snapshot_cache", None)
+                if cache_key is not None and cached is not None and cached[0] == cache_key:
+                    snapshot = json.loads(cached[1])
+                else:
+                    snapshot = to_kimi_2_2(build_shared_snapshot(
+                        view, production=self._production_mode, runner_states=runner_states,
+                        awaiting_approval=awaiting_approval, quota=quota, zcode_enrolled=self._zcode_registered(),
+                        runtime_service=self, task_id=selected_task_id))
+                    if task_queue is not None:
+                        snapshot["taskQueue"] = task_queue
+                    if cache_key is not None:
+                        self._board_snapshot_cache = (cache_key, json.dumps(snapshot, ensure_ascii=False))
         except (DomainError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             return {"ok": False, "code": unavailable}
         return {"ok": True, "deploymentId": deployment["deployment_id"], "snapshot": snapshot}
