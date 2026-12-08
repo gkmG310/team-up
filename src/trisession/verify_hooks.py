@@ -958,7 +958,7 @@ def _run_bounded_check(
 
     check_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     python_paths = check.get("python_paths")
-    allowed_mirrors = check.get("python_mirrors") or ()
+    mount_bindings = check.get("python_mount_bindings") or ()
     if python_paths:
         from .verifier_sandbox import isolated_python_argv
 
@@ -966,7 +966,7 @@ def _run_bounded_check(
         if windows_runner is None:
             resolved_cmd = isolated_python_argv(
                 Path(resolved_cmd[0]), cmd[1:], python_paths, root=worktree_root, cwd=Path(cwd),
-                allowed_mirrors=allowed_mirrors,
+                mount_bindings=mount_bindings,
             )
     if not spawn_error and os.name == "nt":
         from .headless_job import JobDrainUnverified, run_headless_process
@@ -981,8 +981,8 @@ def _run_bounded_check(
                               "cancelled": cancelled if callable(cancelled) else None}
                 if python_paths and windows_runner is not None:
                     run_kwargs["python_paths"] = python_paths
-                    if allowed_mirrors:
-                        run_kwargs["allowed_mirrors"] = allowed_mirrors
+                    if mount_bindings:
+                        run_kwargs["mount_bindings"] = mount_bindings
                 if windows_runner is None and node_check:
                     with tempfile.TemporaryDirectory(prefix="teamup-node-check-") as temp:
                         node_env = {key: value for key, value in check_env.items()
@@ -1461,23 +1461,40 @@ def _execute_resolved_checks(
             results.append(res)
             if res.get("cancelled"):
                 break
+            # In writable (Medium-IL) runs with multiple checks, verify per check so mutation attribution is exact;
+            # in read-only AppContainer (`windows_runner is not None`), verify once after all checks.
+            if windows_runner is None and len(resolved_checks) > 1:
+                try:
+                    mid_sha = compute_worktree_content_sha256(
+                        root, deadline_mono=deadline_mono, cancelled=cancelled,
+                        **({"readonly_mounts": readonly_mounts} if readonly_mounts else {}),
+                    )
+                except VerifyHookError as exc:
+                    hash_error_code = exc.code
+                    break
+                if mid_sha != candidate_sha_before:
+                    res["ok"] = False
+                    res["mutatedWorktree"] = True
+                    mutated_worktree = True
+                    break
             # Fail-fast short-circuit: stop running heavy downstream checks (e.g. vite build)
             # immediately after any required check fails.
             if (not res["ok"]) and check["required"]:
                 break
-        if results and not any(item.get("cancelled") for item in results):
-            try:
-                cur_sha = compute_worktree_content_sha256(
-                    root, deadline_mono=deadline_mono, cancelled=cancelled,
-                    **({"readonly_mounts": readonly_mounts} if readonly_mounts else {}),
-                )
-            except VerifyHookError as exc:
-                hash_error_code = exc.code
-            else:
-                if cur_sha != candidate_sha_before:
-                    results[-1]["ok"] = False
-                    results[-1]["mutatedWorktree"] = True
-                    mutated_worktree = True
+        if results and not mutated_worktree and not hash_error_code and not any(item.get("cancelled") for item in results):
+            if windows_runner is not None or len(resolved_checks) == 1:
+                try:
+                    cur_sha = compute_worktree_content_sha256(
+                        root, deadline_mono=deadline_mono, cancelled=cancelled,
+                        **({"readonly_mounts": readonly_mounts} if readonly_mounts else {}),
+                    )
+                except VerifyHookError as exc:
+                    hash_error_code = exc.code
+                else:
+                    if cur_sha != candidate_sha_before:
+                        results[-1]["ok"] = False
+                        results[-1]["mutatedWorktree"] = True
+                        mutated_worktree = True
 
     failed_required = [item for item in results if (not item["ok"]) and item["required"]]
     any_cancelled = (hash_error_code == "cancelled") or any(item.get("cancelled") for item in results)
@@ -1649,7 +1666,7 @@ def run_lease_verify_hooks(
     from .dispatch_spec import normalize_exclusive_path
 
     mounts_map = readonly_mounts or {}
-    python_mirrors: list[Path] = []
+    python_mount_bindings: list[tuple[Path, Path]] = []
     try:
         if not isinstance(raw_python_paths, list) or len(raw_python_paths) > 4:
             raise ValueError
@@ -1658,7 +1675,7 @@ def run_lease_verify_hooks(
             if normalize_exclusive_path(relative) != relative:
                 raise ValueError
             cand = root / relative
-            matched_mount = None
+            matched_binding = None
             for rel_target, mirror_str in mounts_map.items():
                 mount_root = root / rel_target
                 if cand == mount_root or cand.is_relative_to(mount_root):
@@ -1668,12 +1685,12 @@ def run_lease_verify_hooks(
                     verify_junction(mount_root, mirror)
                     sub = cand.relative_to(mount_root)
                     _validate_contained_path(mirror, mirror / sub if str(sub) != "." else mirror, expect_dir=True)
-                    matched_mount = mirror
+                    matched_binding = (mount_root, mirror)
                     break
-            if matched_mount is not None:
+            if matched_binding is not None:
                 python_paths.append(cand)
-                if matched_mount not in python_mirrors:
-                    python_mirrors.append(matched_mount)
+                if matched_binding not in python_mount_bindings:
+                    python_mount_bindings.append(matched_binding)
             else:
                 python_paths.append(_validate_contained_path(root, relative, expect_dir=True))
         # Auto-wire Coordinator-approved read-only Python site-packages mounts (e.g. .teamup-pydeps
@@ -1689,8 +1706,9 @@ def run_lease_verify_hooks(
                     verify_junction(mount_root, mirror)
                     _validate_contained_path(mirror, mirror, expect_dir=True)
                     python_paths.append(mount_root)
-                    if mirror not in python_mirrors:
-                        python_mirrors.append(mirror)
+                    binding = (mount_root, mirror)
+                    if binding not in python_mount_bindings:
+                        python_mount_bindings.append(binding)
     except (OSError, ValueError, VerifyHookError):
         raise VerifyHookError("verify_hook_config_invalid") from None
     if (not isinstance(cfg_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", cfg_sha)
@@ -1725,8 +1743,8 @@ def run_lease_verify_hooks(
         seen_names.add(chk["name"])
         if python_paths and chk["command"][0].casefold() in {"python", "python.exe", "python3", "python3.exe"}:
             chk["python_paths"] = python_paths
-            if python_mirrors:
-                chk["python_mirrors"] = python_mirrors
+            if python_mount_bindings:
+                chk["python_mount_bindings"] = python_mount_bindings
         if chk["command"][0].casefold() in {"node", "node.exe"} and os.name == "nt":
             _validate_node_entry(root, chk, readonly_mounts or {})
             chk["protected_node"] = True
@@ -1861,7 +1879,7 @@ def _validate_node_entry(root, check, mounts):
                 _validate_contained_path(root, Path(check["cwd"]) / options["--config"], expect_dir=False)
             target_arg = command[1]
         relative = Path(target_arg)
-        if relative.is_absolute() or relative.drive or ".." in relative.parts:
+        if relative.is_absolute() or relative.drive or relative.root or ".." in relative.parts:
             raise ValueError
         script = Path(check["cwd"]) / relative
         for rel_target, mirror in mounts.items():

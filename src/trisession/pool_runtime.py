@@ -423,7 +423,7 @@ def _close_unavailable_rescue(service, task_id, card):
     with service.store.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         cards = dispatch_pool._ordered_cards(conn, task_id, draft)
-        if any(item["state"] in ("queued", "executing", "rescuing") for item in cards):
+        if any(item["state"] in ("executing", "rescuing") for item in cards) or dispatch_pool._runnable_queued(cards):
             return
         ended = conn.execute(
             "SELECT max(ended_at) FROM dispatch_pool_runs WHERE task_id=?", (task_id,),
@@ -440,6 +440,7 @@ def _close_unavailable_rescue(service, task_id, card):
                 "WHERE task_id=? AND run_key=? AND outcome_state='failed_exhausted' AND rescue_skip IS NULL",
                 [(task_id, run) for run in pending],
             )
+            dispatch_pool._cascade_upstream_failures(conn, task_id, draft)
             conn.commit()
 
 

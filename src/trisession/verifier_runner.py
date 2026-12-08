@@ -689,7 +689,7 @@ def execute_lease(
                     raise VerifyHookError("native_verifier_tool_unavailable")
                 node_tools = runtime_holds.enter_context(pinned_toolchain(*node_deployment))
 
-            def run(argv, cwd, *, python_paths=(), allowed_mirrors=(), **kwargs):
+            def run(argv, cwd, *, python_paths=(), mount_bindings=(), **kwargs):
                 if node_tools and argv[0] == "node":
                     node, bridge = node_tools
                     temp = verification_temp(sandbox)
@@ -702,7 +702,7 @@ def execute_lease(
                 elif Path(argv[0]).resolve(strict=True) == python:
                     isolated_argv = isolated_python_argv(
                         python, argv[1:], python_paths, root=wt_root, cwd=Path(cwd),
-                        allowed_mirrors=allowed_mirrors,
+                        mount_bindings=mount_bindings,
                     )
                 else:
                     raise PermissionError("native_verifier_tool_unavailable")

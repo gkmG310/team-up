@@ -4177,18 +4177,33 @@ def make_handler(
                 if draft_call is None:
                     self._draft_error(503, "draft_unavailable")
                     return
+                def _task_is_cancelled_live() -> bool:
+                    if isinstance(state, SharedWindowState):
+                        state.refresh_now()
+                    if re.fullmatch(r"TASK-[0-9A-F]{8}", raw_base_id):
+                        sel_snap, _ = self._selected_task_snapshot(raw_base_id)
+                        if isinstance(sel_snap, dict):
+                            sel_task = sel_snap.get("task") or {}
+                            if (_canonical_task_ref(str(sel_task.get("id") or "")) == raw_base_id
+                                    and ((sel_task.get("stage") or {}).get("label") == "已取消"
+                                         or sel_task.get("status") == "cancelled")):
+                                return True
+                    snap_now, online_now, _ = self._snapshot()
+                    live_task = (snap_now or {}).get("task") if online_now and isinstance(snap_now, dict) else {}
+                    live_id = _canonical_task_ref(str((live_task or {}).get("id") or ""))
+                    return (
+                        live_id == raw_base_id
+                        and (((live_task or {}).get("stage") or {}).get("label") == "已取消"
+                             or (live_task or {}).get("status") == "cancelled")
+                    )
+
                 deadline = time.monotonic() + float(wait_timeout)
                 poll_interval = 1.0
                 while True:
                     try:
                         result = draft_call("cancel_managed_task", task_ref=raw_base_id, reason=reason)
                     except (RuntimeError, OSError, ValueError):
-                        if isinstance(state, SharedWindowState):
-                            state.refresh_now()
-                        snap_now, online_now, _ = self._snapshot()
-                        live_task = (snap_now or {}).get("task") if online_now and isinstance(snap_now, dict) else {}
-                        live_id = _canonical_task_ref(str((live_task or {}).get("id") or ""))
-                        if (live_id == raw_base_id and (live_task or {}).get("status") == "cancelled"):
+                        if _task_is_cancelled_live():
                             self._draft_json(200, {"ok": True, "state": "cancelled", "taskRef": raw_base_id})
                             return
                         self._draft_error(503, "draft_unavailable")
@@ -4212,12 +4227,7 @@ def make_handler(
                         state.refresh_now()
                     self._draft_json(200, result)
                 elif isinstance(result, dict) and result.get("code") == "task_closed":
-                    if isinstance(state, SharedWindowState):
-                        state.refresh_now()
-                    snap_now, online_now, _ = self._snapshot()
-                    live_task = (snap_now or {}).get("task") if online_now and isinstance(snap_now, dict) else {}
-                    live_id = _canonical_task_ref(str((live_task or {}).get("id") or ""))
-                    if live_id == raw_base_id and (live_task or {}).get("status") == "cancelled":
+                    if _task_is_cancelled_live():
                         self._draft_json(200, {"ok": True, "state": "cancelled", "taskRef": raw_base_id})
                     else:
                         self._draft_error(409, "task_closed")
@@ -7351,7 +7361,14 @@ def make_handler(
                     isinstance(row, dict) and row.get("id") == "dsh" and row.get("sandboxDegraded") is True
                     for row in (snapshot.get("bindingSessions") or ())):
                 safe_cli_health.setdefault("roles", {}).setdefault("dsh", {}).update(
-                    sandboxDegraded=True, degradedReason="dsh_windows_sandbox_degraded")
+                    status="degraded", sandboxDegraded=True, degradedReason="dsh_windows_sandbox_degraded")
+                if isinstance(card.get("hosts"), dict) and isinstance(card["hosts"].get("dsh"), dict):
+                    card["hosts"]["dsh"] = {
+                        **card["hosts"]["dsh"],
+                        "status": "degraded",
+                        "sandboxDegraded": True,
+                        "degradedReason": "dsh_windows_sandbox_degraded",
+                    }
             credential_hosts = _read_sanitized_credential_hosts(shared_config_dir)
             card = {
                 **card,

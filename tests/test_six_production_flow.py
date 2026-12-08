@@ -766,7 +766,7 @@ class SixProductionFlowTests(unittest.TestCase):
                         self.assertTrue(take.get("run"), take)
                         if pool:
                             self.assertEqual(take["run"]["poolCardId"], "test-card")
-                            self.assertEqual(take["run"]["maxReworkTurns"], 2 if take["run"]["verifyMaterial"] else 1)
+                            self.assertEqual(take["run"]["maxReworkTurns"], 3 if take["run"]["verifyMaterial"] else 1)
                             wave_id = task_b if parallel_wave and role == "opencode" else task
                             marker_path = "wave-b.txt" if wave_id != task else artifact_relpath
                             artifact = Path(take["run"]["workspace"]) / marker_path
@@ -815,7 +815,7 @@ class SixProductionFlowTests(unittest.TestCase):
                                 from trisession.headless_coordinator import _lease
 
                                 run_spec = take["run"]
-                                self.assertEqual(run_spec["maxReworkTurns"], 2)
+                                self.assertEqual(run_spec["maxReworkTurns"], 3)
                                 self.assertEqual(run_spec["timeoutSeconds"], 300)
                                 failure = {"checkName": "card-verify-1", "exitCode": 1, "mutatedWorktree": False,
                                            "timedOut": False, "outputPreview": "expected fixture marker"}

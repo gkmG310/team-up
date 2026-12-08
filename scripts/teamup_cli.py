@@ -72,6 +72,8 @@ def dispatch_help():
                     "handoffMode": {"enum": ["warm", "cold"], "default": "warm"},
                     "verifyPythonPath": {"type": "array", "maxItems": 4,
                                          "items": {"type": "string", "maxLength": 128}},
+                    "dependsOn": {"type": "array", "maxItems": 8, "uniqueItems": True,
+                                  "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{1,47}$"}},
                     "verifyCommands": {"type": "array", "minItems": 1},
                     "maxAttempts": {"type": "integer", "minimum": 1, "maximum": 3, "default": 3},
                     "timeoutSeconds": {"type": "integer", "minimum": 300, "maximum": 2700, "default": 1800},
@@ -93,7 +95,8 @@ def dispatch_help():
         "participants 声明全部参与端（含 --lead），每端仅出现一次。paths 可写单文件或目录前缀，"
         "末尾 /、/** 均规范化为目录前缀，规范化后每条最多 128 字符，写域不得重叠。\n"
         "cards 与 participants 互斥。每批 1 至 16 张，eligibleRoles 按优先顺序填写，"
-        "各卡写域不得重叠，每卡最多 3 轮。--dry-run 预览，正式提交需要一次桌面起跑审批。\n"
+        "各卡写域不得重叠，每卡最多 3 轮。dependsOn 可选声明同批次前置依赖 cardId（仅控执行顺序：上游通过后下游才入队；"
+        "下游仍基于 baseCommit 并保持写域独占）。--dry-run 预览，正式提交需要一次桌面起跑审批。\n"
         "modelOverrides、effortOverrides、executionModes 为可选角色映射，仅可设置相应参与端支持的值。\n"
         "JSON Schema\n" + json.dumps(schema, ensure_ascii=False, indent=2)
         + "\n最小双端示例\n" + json.dumps(example, ensure_ascii=False, indent=2)
@@ -416,12 +419,20 @@ class Workbench:
             body = None if data is None else json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
             try:
                 identity = self._prove_connection(conn, deadline)
-            except CliError as exc:
-                if exc.code == "cli_session_stale" and method == "GET" and not _retried_stale:
+            except (CliError, ConnectionRefusedError) as exc:
+                is_stale = isinstance(exc, CliError) and exc.code == "cli_session_stale"
+                if method == "GET" and (is_stale or isinstance(exc, ConnectionRefusedError)) and not _retried_stale:
                     conn.close()
-                    self._reload_session()
-                    return self.call(path, data=data, query=query, timeout=timeout,
-                                     idempotency_key=idempotency_key, _retried_stale=True)
+                    prev = (self.port, self.token)
+                    try:
+                        self._reload_session()
+                    except CliError:
+                        if isinstance(exc, CliError):
+                            raise exc from None
+                        raise
+                    if (self.port, self.token) != prev or is_stale:
+                        return self.call(path, data=data, query=query, timeout=timeout,
+                                         idempotency_key=idempotency_key, _retried_stale=True)
                 raise
             self._limit_socket(identity, deadline)
             sent = True
@@ -563,34 +574,51 @@ class Workbench:
 
     def wait_for_event(self, project_id, cursor, deadline):
         # SSE is an advisory wake-up only. Ignore data and confirm via /api/cli/tasks.
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=max(0.001, deadline - time.monotonic()))
-        response = None
-        try:
-            identity = self._prove_connection(conn, deadline)
-            self._limit_socket(identity, deadline)
-            query = {"stream": "1", "since": cursor, "project_id": project_id}
-            conn.request("GET", "/api/events?" + urlencode(query),
-                         headers={"X-TeamUp-CLI-Token": self.token, "Accept": "text/event-stream"})
-            self._limit_socket(identity, deadline)
-            response = conn.getresponse()
-            if response.status != 200 or response.headers.get_content_type() != "text/event-stream":
+        for attempt in range(2):
+            left = deadline - time.monotonic()
+            if left <= 0:
                 return
-            sequence = None
-            while (left := deadline - time.monotonic()) > 0:
-                identity.settimeout(left)
-                line = response.readline(128 * 1024)
-                if not line or not line.endswith(b"\n"):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=max(0.001, left))
+            response = None
+            try:
+                try:
+                    identity = self._prove_connection(conn, deadline)
+                except (CliError, ConnectionRefusedError) as exc:
+                    is_stale = isinstance(exc, CliError) and exc.code == "cli_session_stale"
+                    if attempt == 0 and (is_stale or isinstance(exc, ConnectionRefusedError)):
+                        prev = (self.port, self.token)
+                        try:
+                            self._reload_session()
+                        except CliError:
+                            return
+                        if (self.port, self.token) != prev:
+                            continue
                     return
-                if re.fullmatch(rb"id: [0-9]{1,10}\r?\n", line):
-                    sequence = int(line[4:].strip())
-                elif line in (b"\n", b"\r\n") and sequence is not None:
-                    return sequence
-        except (OSError, http.client.HTTPException):
-            return
-        finally:
-            if response is not None:
-                response.close()
-            conn.close()
+                self._limit_socket(identity, deadline)
+                query = {"stream": "1", "since": cursor, "project_id": project_id}
+                conn.request("GET", "/api/events?" + urlencode(query),
+                             headers={"X-TeamUp-CLI-Token": self.token, "Accept": "text/event-stream"})
+                self._limit_socket(identity, deadline)
+                response = conn.getresponse()
+                if response.status != 200 or response.headers.get_content_type() != "text/event-stream":
+                    return
+                sequence = None
+                while (left := deadline - time.monotonic()) > 0:
+                    identity.settimeout(left)
+                    line = response.readline(128 * 1024)
+                    if not line or not line.endswith(b"\n"):
+                        return
+                    if re.fullmatch(rb"id: [0-9]{1,10}\r?\n", line):
+                        sequence = int(line[4:].strip())
+                    elif line in (b"\n", b"\r\n") and sequence is not None:
+                        return sequence
+                return
+            except (OSError, http.client.HTTPException):
+                return
+            finally:
+                if response is not None:
+                    response.close()
+                conn.close()
 
 
 def _current_final_record(task):

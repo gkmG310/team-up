@@ -721,7 +721,7 @@ _PUBLIC_KEYS = {
     "pauseNextStep", "label",
     "responseReceiptId", "acceptedId", "acceptanceId", "answer", "bodyText",
     "liveProgress", "elapsedSec", "cpuSeconds", "outputBytes", "fsChanges",
-    "lastActivityAt", "lastTool", "tailLines",
+    "lastActivityAt", "lastTool", "tailLines", "zeroProgressWarning",
     "delivery", "deliverySummary", "changedFiles", "changedFileCount",
     "diffStats", "files", "insertions", "deletions", "actualModel",
     "verifyPassedCount", "verifyRequiredPassed",

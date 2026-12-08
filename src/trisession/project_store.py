@@ -836,8 +836,6 @@ def rename_workbench_task(
         project = get_project(conn, project_id)
         if project is None:
             raise ValueError("unknown_project")
-        if project["archived"]:
-            raise ValueError("target_project_archived")
         owner = conn.execute("SELECT project_id FROM task_projects WHERE task_id = ?", (task_id,)).fetchone()
         state = conn.execute(
             "SELECT project_id, deleted FROM workbench_task_state WHERE task_id = ?", (task_id,)
@@ -846,6 +844,9 @@ def rename_workbench_task(
             raise ValueError("task_deleted")
         if (state and state[0] != project_id) or (not state and owner and owner[0] != project_id):
             raise ValueError("project_id_mismatch")
+        already_owned = bool((state and state[0] == project_id) or (owner and owner[0] == project_id))
+        if project["archived"] and not already_owned:
+            raise ValueError("target_project_archived")
         row = conn.execute(
             """
             INSERT INTO workbench_task_state (task_id, project_id, archived, deleted, display_title, updated_at)

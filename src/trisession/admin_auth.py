@@ -1696,6 +1696,7 @@ class AdminPipeServer:
         self._initial_handle: ctypes.c_void_p | None = None
         self._handles: list[ctypes.c_void_p] = []
         self._io_lock = threading.Lock()
+        self._handler_lock = threading.Lock()
         self._stop = threading.Event()
         self._stop_event: ctypes.c_void_p | None = None
         self._thread: threading.Thread | None = None
@@ -1790,7 +1791,8 @@ class AdminPipeServer:
                         h_pipe, timeout_sec=self.io_timeout_sec, stop_event=self._stop_event,
                     )
                     if r_err == WAIT_TIMEOUT:
-                        self.io_timeout_count += 1
+                        with self._io_lock:
+                            self.io_timeout_count += 1
                         continue
                     if not raw_msg:
                         continue
@@ -1798,7 +1800,8 @@ class AdminPipeServer:
                     caller = self._read_impersonated_client_token(h_pipe)
                     try:
                         req = json.loads(raw_msg.decode("utf-8"))
-                        resp = self.handler(req if isinstance(req, dict) else {}, caller)
+                        with self._handler_lock:
+                            resp = self.handler(req if isinstance(req, dict) else {}, caller)
                     except Exception as exc:
                         resp = {"ok": False, "code": "pipe_handler_error", "error": type(exc).__name__}
                     out_bytes = json.dumps(resp, ensure_ascii=False).encode("utf-8")
@@ -1811,9 +1814,11 @@ class AdminPipeServer:
                             max_bytes=len(_PIPE_RESPONSE_ACK),
                         )
                         if ack != _PIPE_RESPONSE_ACK and ack_error == WAIT_TIMEOUT:
-                            self.io_timeout_count += 1
+                            with self._io_lock:
+                                self.io_timeout_count += 1
                     elif w_err == WAIT_TIMEOUT:
-                        self.io_timeout_count += 1
+                        with self._io_lock:
+                            self.io_timeout_count += 1
                 finally:
                     _K32.DisconnectNamedPipe(h_pipe)
         finally:
@@ -1834,11 +1839,16 @@ class AdminPipeServer:
                 f"FILE_FLAG_FIRST_PIPE_INSTANCE 独占创建命名管道首实例失败 {self.pipe_name}（Win32 error={err}，可能已被其他进程抢注）"
             )
         handles = [h_first]
-        for _ in range(1, self.max_instances):
-            h_next = self._create_pipe_instance(first=False)
-            if not h_next or h_next == INVALID_HANDLE_VALUE:
-                break
-            handles.append(h_next)
+        try:
+            for _ in range(1, self.max_instances):
+                h_next = self._create_pipe_instance(first=False)
+                if not h_next or h_next == INVALID_HANDLE_VALUE:
+                    break
+                handles.append(h_next)
+        except Exception:
+            for h in handles:
+                _K32.CloseHandle(h)
+            raise
         ev = _K32.CreateEventW(None, True, False, None)
         if not ev:
             err = int(ctypes.get_last_error())
@@ -1872,10 +1882,11 @@ class AdminPipeServer:
                     _K32.CancelIoEx(h, None)
                 except Exception:
                     pass
+        join_deadline = time.monotonic() + 3.0
         for t in list(self._threads):
-            t.join(timeout=3.0)
-            if t.is_alive():
-                raise TimeoutError("协调器管道未在期限内关闭")
+            t.join(timeout=max(0.0, join_deadline - time.monotonic()))
+        if any(t.is_alive() for t in self._threads):
+            raise TimeoutError("协调器管道未在期限内关闭")
         with self._io_lock:
             if self._stop_event and all(not t.is_alive() for t in self._threads):
                 try:

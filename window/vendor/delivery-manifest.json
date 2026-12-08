@@ -1,0 +1,85 @@
+{
+  "contractVersion": "2.0.0",
+  "contractStatus": "frozen-for-dsh-handoff",
+  "entry": "index.html",
+  "algorithm": "SHA-256",
+  "generatedAt": "2026-11-20T06:20:53.391Z",
+  "hashScope": "Exact file bytes; manifest excludes itself to avoid recursive hashing.",
+  "files": [
+    {
+      "path": "CHANGELOG.md",
+      "bytes": 2551,
+      "sha256": "3675f5ae17358c0ab90d462454e383e8bb09458725e1b9990b62058f2a0286ca"
+    },
+    {
+      "path": "DESIGN-HANDOFF.md",
+      "bytes": 13596,
+      "sha256": "cb7696da5feb818f776209b9482d0fdd96f57a100ea49c18ab790b4336574722"
+    },
+    {
+      "path": "README.md",
+      "bytes": 4572,
+      "sha256": "a7b6adeb06debf240b8d596d90ae105348c151c43a436821a33c12b835eed972"
+    },
+    {
+      "path": "SELF-CHECK.md",
+      "bytes": 3622,
+      "sha256": "2a21d38d04c0dcb4c769b8b38be8a22dcba3178f8c5e81339093343cbdb9c885"
+    },
+    {
+      "path": "STATE-MAP.md",
+      "bytes": 11520,
+      "sha256": "b92b4d709ba1873b89e009e57d047dac6bc64d838b1ab745ba62a3063db006bc"
+    },
+    {
+      "path": "THIRD-PARTY-NOTICES.md",
+      "bytes": 3893,
+      "sha256": "03600a70660bf4356262f713754c99ebd3d3101049b24c0a06e58b81ab07c227"
+    },
+    {
+      "path": "app.js",
+      "bytes": 47655,
+      "sha256": "cf5d55c74491e2e99038391bcb6d9eadc0c8bda239e453a97447ece9b4a85079"
+    },
+    {
+      "path": "evidence-1120.png",
+      "bytes": 85765,
+      "sha256": "daf289d0d6643ea35b7674551e1fdbbcbe43b4cb5509b8a53d8536f76083f0e6"
+    },
+    {
+      "path": "evidence-420.png",
+      "bytes": 51517,
+      "sha256": "c5cf40d784d8d5a44823ce5682f94d748112ef2a1e4e15a40678c346953a7b8c"
+    },
+    {
+      "path": "evidence-four-cards.png",
+      "bytes": 156438,
+      "sha256": "7a02a8f649aa1e6c607ebaae8bb786bb898798eac5fa1daa0a31ab2da67aa427"
+    },
+    {
+      "path": "index.html",
+      "bytes": 5739,
+      "sha256": "c948de136f9918445281afd2ce16ffb9f8650ed84e6ac623d195f884c6650446"
+    },
+    {
+      "path": "sample-data.js",
+      "bytes": 20000,
+      "sha256": "85b73a7438c4517481fe0913ffa314885d6c65cb5788f50ed9bdc88ce6f21212"
+    },
+    {
+      "path": "sample-scenario.json",
+      "bytes": 19955,
+      "sha256": "9fa1f7d639ac78f998d7bb0490dd8e3e06bd2aeb44c8ba23054d59893c13d3f3"
+    },
+    {
+      "path": "self-check-evidence.json",
+      "bytes": 17225,
+      "sha256": "34c96b95c02f4c6d691590d9c43dc50761ffdcdbd74f0aec871efb02737bb231"
+    },
+    {
+      "path": "styles.css",
+      "bytes": 22991,
+      "sha256": "791bff54a26ede72804f4c0b5ccbea3b817e1ad7e5afdd21be772ed6a82b360c"
+    }
+  ]
+}

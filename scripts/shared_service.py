@@ -5,6 +5,7 @@ import argparse
 from pathlib import Path
 import re
 import sys
+import threading
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PACKAGE), str(PACKAGE / "src")]
@@ -182,7 +183,7 @@ def verifier(root: Path, stop, ready) -> int:
             from concurrent.futures import ThreadPoolExecutor
 
             def _verifier_slot_loop(slot_idx: int) -> None:
-                slot_worker = f"{worker_id}-s{slot_idx}"
+                slot_worker = worker_id if slot_idx == 0 else f"{worker_id}-s{slot_idx}"
                 while not stop.is_set():
                     try:
                         result = verifier_runner.run_once(
@@ -194,10 +195,13 @@ def verifier(root: Path, stop, ready) -> int:
                     except (OSError, ValueError):
                         stop.wait(0.5)
 
-            with ThreadPoolExecutor(max_workers=3, thread_name_prefix="verifier-slot") as pool:
-                futures = [pool.submit(_verifier_slot_loop, idx) for idx in range(3)]
-                for fut in futures:
-                    fut.result()
+            if isinstance(stop, threading.Event):
+                with ThreadPoolExecutor(max_workers=3, thread_name_prefix="verifier-slot") as pool:
+                    futures = [pool.submit(_verifier_slot_loop, idx) for idx in range(3)]
+                    for fut in futures:
+                        fut.result()
+            else:
+                _verifier_slot_loop(0)
     except (OSError, ValueError, KeyError):
         return ServiceExit.WORKER_PATH_REJECTED
     return 0

@@ -1,7 +1,7 @@
 """Cross-end read-only technical advisor for original-worker hot micro-repair."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import json
 from pathlib import Path
 import re
@@ -11,13 +11,16 @@ import tempfile
 import time
 from typing import Any
 
+from .dispatch_spec import normalize_exclusive_path, paths_overlap
 from .headless_job import run_headless_process
 from .readable_diff import redact_secrets_only
 from .repo_map import build_repo_map_summary
 
-ADVISOR_PRIORITY = ("codex", "antigravity", "kimicode")
+# Only roles with contract-verified OS/CLI read-only sandboxes may act as read-only advisors.
+ADVISOR_PRIORITY = ("codex", "antigravity")
 MAX_ADVISOR_DIFF_BYTES = 10_000
 MAX_ADVISOR_EXCERPT_BYTES = 12_000
+MAX_ADVISOR_SOURCE_FILE_BYTES = 2 * 1024 * 1024
 MAX_ADVISOR_PLAN_CHARS = 1_800
 _TRACE_FILE_RE = re.compile(
     r'(?:File "(?:<repo>[\\/])?([^"\r\n]+)", line (\d+))|'
@@ -34,14 +37,17 @@ def select_advisor_role(
 ) -> str | None:
     """Pick the strongest available read-only advisor role distinct from the failing worker."""
     for candidate in priority:
-        if candidate != failing_role and candidate != "dsh" and candidate in available_roles:
+        if candidate in ADVISOR_PRIORITY and candidate != failing_role and candidate in available_roles:
             return candidate
     return None
 
 
 def _safe_contained_file(workspace: Path, raw_rel: str) -> Path | None:
-    clean = raw_rel.replace("\\", "/").lstrip("./")
-    if not clean or clean.startswith("/") or ".." in clean.split("/") or ":" in clean:
+    clean = re.sub(r"^(?:\./)+", "", raw_rel.replace("\\", "/"))
+    if not clean or clean.startswith("/") or ":" in clean:
+        return None
+    parts = clean.split("/")
+    if any(p in ("", ".", "..") or p.casefold() == ".git" for p in parts):
         return None
     cand = workspace / clean
     cursor = workspace
@@ -52,7 +58,11 @@ def _safe_contained_file(workspace: Path, raw_rel: str) -> Path | None:
             if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
                 return None
         resolved = cand.resolve(strict=True)
-        if not resolved.is_relative_to(workspace.resolve(strict=True)) or not resolved.is_file():
+        root_resolved = workspace.resolve(strict=True)
+        if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
+            return None
+        st = resolved.stat()
+        if st.st_nlink != 1 or st.st_size > MAX_ADVISOR_SOURCE_FILE_BYTES:
             return None
         return resolved
     except OSError:
@@ -103,17 +113,36 @@ def extract_traceback_excerpts(
 
 def _worktree_diff_excerpt(workspace: Path, *, max_bytes: int = MAX_ADVISOR_DIFF_BYTES) -> str:
     try:
-        res = subprocess.run(
-            ["git", "-C", str(workspace), "diff", "--no-color", "--unified=3"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+        proc = subprocess.Popen(
+            [
+                "git", "-C", str(workspace),
+                "-c", "core.fsmonitor=false", "-c", "core.hooksPath=",
+                "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
-        text = redact_secrets_only(res.stdout or "")
+        chunks = bytearray()
+        truncated = False
+        assert proc.stdout is not None
+        try:
+            while True:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                if len(chunks) < max_bytes:
+                    chunks.extend(chunk[: max_bytes - len(chunks)])
+                else:
+                    truncated = True
+                    break
+            if truncated:
+                proc.terminate()
+            proc.wait(timeout=10)
+        finally:
+            proc.stdout.close()
+        text = redact_secrets_only(chunks.decode("utf-8", errors="replace"))
+        return (text + "\n...[diff truncated]") if truncated else text
     except (OSError, subprocess.SubprocessError):
         return ""
-    raw = text.encode("utf-8")
-    if len(raw) > max_bytes:
-        return raw[:max_bytes].decode("utf-8", errors="ignore") + "\n...[diff truncated]"
-    return text
 
 
 def build_advisor_brief(
@@ -155,78 +184,140 @@ def build_advisor_brief(
     return "\n".join(parts)
 
 
-def parse_advisor_response(raw_stdout: bytes) -> dict[str, Any] | None:
-    """Extract strict JSON advisor verdict from CLI stdout (plain or JSONL stream)."""
-    text = raw_stdout.decode("utf-8", errors="replace")
-    candidates: list[str] = []
-    for line in reversed(text.splitlines()):
+def _assistant_texts_from_jsonl(text: str, advisor_role: str = "") -> tuple[bool, list[str]]:
+    """Extract ONLY final assistant message texts from CLI JSONL output (ignoring tool outputs)."""
+    saw_jsonl = False
+    assistant_blobs: list[str] = []
+    for line in text.splitlines():
         s = line.strip()
-        if not s:
+        if not s.startswith("{"):
             continue
-        if s.startswith("{"):
-            try:
-                obj = json.loads(s)
-            except ValueError:
-                continue
-            if isinstance(obj, dict):
-                if obj.get("verdict") in ("patch_plan", "escalate_execution"):
-                    return _validate_advisor_obj(obj)
-                for key in ("text", "message", "content", "output", "result"):
-                    val = obj.get(key)
-                    if isinstance(val, str) and "verdict" in val:
-                        candidates.append(val)
-                    elif isinstance(val, dict):
-                        for sub in ("text", "content", "message"):
-                            sv = val.get(sub)
-                            if isinstance(sv, str) and "verdict" in sv:
-                                candidates.append(sv)
-    candidates.append(text)
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        saw_jsonl = True
+        if obj.get("verdict") in ("patch_plan", "escalate_execution"):
+            assistant_blobs.append(s)
+            continue
+        ev_type = str(obj.get("type") or obj.get("event") or "").lower()
+        # Codex: {"type":"item.completed","item":{"type":"agent_message","text":"..."}}
+        item = obj.get("item")
+        if isinstance(item, dict) and str(item.get("type") or "").lower() in ("agent_message", "assistant_message", "message"):
+            if isinstance(item.get("text"), str) and item["text"].strip():
+                assistant_blobs.append(item["text"])
+            continue
+        # Antigravity: {"event":"result","result":{"response":"..."}} or {"type":"result","result":"..."}
+        if ev_type == "result" or (advisor_role == "antigravity" and "result" in obj):
+            res = obj.get("result")
+            if isinstance(res, dict) and isinstance(res.get("response"), str) and res["response"].strip():
+                assistant_blobs.append(res["response"])
+            elif isinstance(res, str) and res.strip():
+                assistant_blobs.append(res)
+            continue
+        # Generic assistant message event (explicitly excluding tool_use / tool_result / command_execution)
+        if ev_type in ("assistant", "assistant_message", "message") and obj.get("role") in (None, "assistant"):
+            for key in ("text", "message", "content"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    assistant_blobs.append(val)
+    return saw_jsonl, list(reversed(assistant_blobs))
+
+
+def parse_advisor_response(
+    raw_stdout: bytes,
+    *,
+    advisor_role: str = "",
+    write_paths: Sequence[str] = (),
+) -> dict[str, Any] | None:
+    """Extract strict JSON advisor verdict from final assistant output only (immune to tool-output hijack)."""
+    text = raw_stdout.decode("utf-8", errors="replace")
+    saw_jsonl, candidates = _assistant_texts_from_jsonl(text, advisor_role=advisor_role)
+    if not saw_jsonl:
+        candidates = [text]
     for blob in candidates:
-        for m in re.finditer(r"\{[^{}]*\"verdict\"[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", blob, re.DOTALL):
+        stripped = blob.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                validated = _validate_advisor_obj(json.loads(stripped), write_paths=write_paths)
+                if validated is not None:
+                    return validated
+            except ValueError:
+                pass
+        # Scan from last JSON object backward so final assistant verdict wins
+        matches = list(re.finditer(r"\{[^{}]*\"verdict\"[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", blob, re.DOTALL))
+        for m in reversed(matches):
             try:
                 parsed = json.loads(m.group(0))
             except ValueError:
                 continue
-            validated = _validate_advisor_obj(parsed)
+            validated = _validate_advisor_obj(parsed, write_paths=write_paths)
             if validated is not None:
                 return validated
     return None
 
 
-def _validate_advisor_obj(obj: Any) -> dict[str, Any] | None:
+def _allowed_step_file(raw_file: str, write_paths: Sequence[str]) -> str:
+    clean = re.sub(r"^(?:\./)+", "", raw_file.replace("\\", "/").strip())
+    if not clean:
+        return ""
+    try:
+        norm = normalize_exclusive_path(clean)
+    except ValueError:
+        return ""
+    if write_paths:
+        norm_wps = []
+        for wp in write_paths:
+            if not isinstance(wp, str) or not wp.strip():
+                continue
+            try:
+                norm_wps.append(normalize_exclusive_path(wp))
+            except ValueError:
+                continue
+        if norm_wps and not any(paths_overlap(norm, wp) for wp in norm_wps):
+            return ""
+    return norm
+
+
+def _validate_advisor_obj(obj: Any, *, write_paths: Sequence[str] = ()) -> dict[str, Any] | None:
     if not isinstance(obj, dict):
         return None
     verdict = obj.get("verdict")
     if verdict not in ("patch_plan", "escalate_execution"):
         return None
-    root_cause = str(obj.get("rootCause") or "").strip()[:400]
-    verify_hint = str(obj.get("verifyHint") or "").strip()[:300]
+    root_cause = redact_secrets_only(str(obj.get("rootCause") or "").strip())[:400]
+    verify_hint = redact_secrets_only(str(obj.get("verifyHint") or "").strip())[:300]
     raw_steps = obj.get("steps")
     steps: list[dict[str, str]] = []
     if isinstance(raw_steps, list):
         for item in raw_steps[:8]:
             if isinstance(item, dict):
-                f = str(item.get("file") or "").strip()[:160]
-                c = str(item.get("change") or "").strip()[:400]
+                raw_f = str(item.get("file") or "").strip()
+                f = _allowed_step_file(raw_f, write_paths) if raw_f else ""
+                if raw_f and not f:
+                    continue  # Drop out-of-scope or traversal file targets
+                c = redact_secrets_only(str(item.get("change") or "").strip())[:400]
                 if f or c:
                     steps.append({"file": f, "change": c})
             elif isinstance(item, str) and item.strip():
-                steps.append({"file": "", "change": item.strip()[:400]})
+                steps.append({"file": "", "change": redact_secrets_only(item.strip())[:400]})
     if verdict == "patch_plan" and not steps and not root_cause:
         return None
     return {"verdict": verdict, "rootCause": root_cause, "steps": steps, "verifyHint": verify_hint}
 
 
 def format_advisor_plan_feedback(advisor_role: str, plan: Mapping[str, Any]) -> str:
-    """Format a validated advisor technical plan into bounded advisory feedback for the original worker."""
+    """Format a validated advisor technical plan into bounded, secret-redacted advisory feedback."""
     lines = [f"[ADVISOR_TECHNICAL_PLAN from={advisor_role} (read-only consultation; stay within approved writePaths)]"]
     if plan.get("rootCause"):
-        lines.append("RootCause: " + str(plan["rootCause"]))
+        lines.append("RootCause: " + redact_secrets_only(str(plan["rootCause"])))
     for idx, step in enumerate(plan.get("steps") or (), 1):
         prefix = f"{idx}. [{step['file']}] " if step.get("file") else f"{idx}. "
-        lines.append(prefix + str(step.get("change") or ""))
+        lines.append(prefix + redact_secrets_only(str(step.get("change") or "")))
     if plan.get("verifyHint"):
-        lines.append("VerifyHint: " + str(plan["verifyHint"]))
+        lines.append("VerifyHint: " + redact_secrets_only(str(plan["verifyHint"])))
     text = "\n".join(lines)
     if len(text) > MAX_ADVISOR_PLAN_CHARS:
         text = text[: MAX_ADVISOR_PLAN_CHARS - 3].rstrip() + "..."
@@ -234,7 +325,7 @@ def format_advisor_plan_feedback(advisor_role: str, plan: Mapping[str, Any]) -> 
 
 
 def advisor_command(advisor_role: str, executable: Path, advisor_dir: Path) -> list[str]:
-    """Build a strict read-only single-turn CLI invocation operating ONLY inside advisor_dir."""
+    """Build a strict OS/CLI-enforced read-only single-turn invocation operating ONLY inside advisor_dir."""
     prompt = (
         "Read advisor-brief.md in this directory. Do NOT modify any files. "
         "Diagnose the verification failure and reply with ONLY one JSON object: "
@@ -252,10 +343,7 @@ def advisor_command(advisor_role: str, executable: Path, advisor_dir: Path) -> l
             "--disable-slash-commands", "--output-format", "stream-json",
             "--add-dir", str(advisor_dir),
         ]
-    return [
-        str(executable), "--prompt", prompt, "--output-format", "stream-json",
-        "--add-dir", str(advisor_dir),
-    ]
+    raise ValueError(f"advisor_readonly_unsupported:{advisor_role}")
 
 
 def consult_read_only_advisor(
@@ -281,7 +369,11 @@ def consult_read_only_advisor(
             output_limit=4 * 1024 * 1024, cancelled=cancelled, env=env,
         )
     elapsed = round(time.monotonic() - started, 2)
-    parsed = parse_advisor_response(res.stdout) if res.status == "exited" and res.exit_code == 0 else None
+    write_paths = list(run.get("writePaths") or ())
+    parsed = (
+        parse_advisor_response(res.stdout, advisor_role=advisor_role, write_paths=write_paths)
+        if res.status == "exited" and res.exit_code == 0 else None
+    )
     if parsed is None:
         return {"ok": False, "advisorRole": advisor_role, "verdict": "unavailable", "elapsedSec": elapsed}
     return {

@@ -237,11 +237,12 @@ def _remember_dsh_sandbox_failure(service, role, lease, result, code):
     identity = result.get("cliIdentity")
     if (role == "dsh" and getattr(service, "_production_mode", False)
             and code == "headless_sandbox_failed"
+            and result.get("dshSandboxAclFailed") is True
             and cli_identity_is_valid(identity)
             and identity == lease.get("cliIdentity")):
         service._dsh_sandbox_failure = (
             (identity["cliSha256"], identity["cliVersion"]),
-            time.monotonic() + max(DSH_SANDBOX_COOLDOWN_SECONDS, 7 * 86400),
+            time.monotonic() + DSH_SANDBOX_COOLDOWN_SECONDS,
         )
 
 
@@ -439,7 +440,7 @@ _PUBLIC_DIAGNOSTIC_CODES = frozenset(
        "headless_no_project_changes", "headless_write_scope_mismatch",
        "headless_handback_unverified", "headless_result_overdue", "headless_launch_failed",
        "headless_cli_failed", "headless_coordinator_interrupted", "headless_interrupted_hold",
-       "headless_runner_interrupted", "pool_card_retry_requested",
+       "headless_runner_interrupted", "pool_card_retry_requested", "upstream_dependency_failed",
        "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout", "readonly_mount_tampered"}
     | {f"{role}_headless_{suffix}" for role in SUPPORTED_CLI_ROLES for suffix in ("bridge_unavailable", "dispatch_unverified")}
 )
@@ -595,10 +596,12 @@ def _clean_progress_text(value: str, *, max_chars: int) -> str:
 def _sanitize_live_progress(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
-    allowed = {"elapsedSec", "cpuSeconds", "outputBytes", "fsChanges", "lastActivityAt", "lastTool", "tailLines"}
+    allowed = {"elapsedSec", "cpuSeconds", "outputBytes", "fsChanges", "lastActivityAt", "lastTool", "tailLines", "zeroProgressWarning"}
     if not set(raw) <= allowed:
         return None
     out: dict[str, Any] = {}
+    if type(raw.get("zeroProgressWarning")) is bool:
+        out["zeroProgressWarning"] = raw["zeroProgressWarning"]
     for key in ("elapsedSec", "cpuSeconds"):
         val = raw.get(key)
         if type(val) in (int, float) and math.isfinite(float(val)) and 0.0 <= float(val) <= 86400.0:

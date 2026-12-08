@@ -50,6 +50,7 @@ _REASON_ZH = {
     "headless_coordinator_interrupted": "协调器重启，自动续跑",
     "readonly_mount_tampered": "只读依赖挂载点已变更",
     "pool_card_retry_requested": "人工单卡止损切池",
+    "upstream_dependency_failed": "上游依赖卡未通过",
 }
 _MAX_INTERRUPTED_RECOVERIES = 2
 _MAX_MANUAL_RETRIES = 3
@@ -196,6 +197,63 @@ def excluded_roles_map(conn, task_id) -> dict[str, set[str]]:
     return out
 
 
+def _runnable_queued(cards):
+    """Queued cards whose upstream dependsOn cards have all passed."""
+    state_by_id = {card["cardId"]: card["state"] for card in cards}
+    return [
+        card for card in cards
+        if card["state"] == "queued"
+        and not (card.get("dependsOn") and any(state_by_id.get(dep) not in PASS_STATES for dep in card["dependsOn"]))
+    ]
+
+
+def _cascade_upstream_failures(conn, task_id, approved):
+    """Cascade-close queued downstream DAG dependents whose upstream reached a final unrescuable failure."""
+    cards = _ordered_cards(conn, task_id, approved)
+    lead = approved.get("leadRole", "codex")
+    exclusions = excluded_roles_map(conn, task_id)
+    attempted = _rescue_attempted(conn, task_id)
+    circuit = _rescue_circuit_tripped(conn, task_id, lead)
+
+    def _is_final_dead(card):
+        if card["state"] in ("rescue_failed", "blocked_non_retryable"):
+            return True
+        if card["state"] != "failed_exhausted":
+            return False
+        if not approved.get("rescueByLead"):
+            return True
+        cid = card["cardId"]
+        if card["reasonCode"] in ("verify_hook_config_invalid", "upstream_dependency_failed"):
+            return True
+        if lead in exclusions.get(cid, set()):
+            return True
+        if circuit or card.get("rescueSkip") == "lead_offline_or_unconfigured":
+            return True
+        return not _rescue_eligible(card, attempted)
+
+    dead_ids = {c["cardId"] for c in cards if _is_final_dead(c)}
+    if not dead_ids:
+        return 0
+    cascaded = 0
+    changed = True
+    while changed:
+        changed = False
+        for c in cards:
+            if c["state"] == "queued" and any(dep in dead_ids for dep in (c.get("dependsOn") or ())):
+                rowcount = conn.execute(
+                    "UPDATE dispatch_pool_cards SET state='failed_exhausted', reason='upstream_dependency_failed' "
+                    "WHERE task_id=? AND card_id=? AND state='queued'",
+                    (task_id, c["cardId"]),
+                ).rowcount
+                if rowcount == 1:
+                    c["state"] = "failed_exhausted"
+                    c["reasonCode"] = "upstream_dependency_failed"
+                    dead_ids.add(c["cardId"])
+                    cascaded += 1
+                    changed = True
+    return cascaded
+
+
 def exclude_role(conn, task_id, approved, card_id, role) -> list[str]:
     """Persist a per-card excluded role, ensuring role is eligible and at least one eligible role remains."""
     _require_transaction(conn)
@@ -216,6 +274,7 @@ def exclude_role(conn, task_id, approved, card_id, role) -> list[str]:
         "INSERT OR IGNORE INTO dispatch_pool_card_exclusions (task_id,card_id,role,excluded_at) VALUES (?,?,?,?)",
         (task_id, card_id, role, utcnow()),
     )
+    _cascade_upstream_failures(conn, task_id, approved)
     return sorted(updated)
 
 
@@ -357,22 +416,25 @@ def allocate(conn, task_id, approved, role, run_key, *, online_roles=(), global_
         ).fetchone():
             return None
         cooling |= _retry_history(conn, None)[1]
+        actively_executing = {row[0] for row in conn.execute(
+            "SELECT DISTINCT c.role FROM dispatch_pool_cards c JOIN tasks t ON t.task_id=c.task_id "
+            f"WHERE c.role IS NOT NULL AND c.state IN ('executing','rescuing') "
+            f"AND t.status NOT IN {TERMINAL_TASK_STATES} AND t.status<>'paused'"
+        )}
+        stuck_held |= (held - actively_executing)
     else:
         held = stuck_held
     if role in cooling:
         return None
-    # Exclude only broken/stuck (`needs_verification`) roles from rotation eligibility, NOT healthy
-    # sibling roles that are merely busy executing another card — so a just-failed role yields its
+    # Exclude broken/stuck (`needs_verification`/paused-held) roles from rotation eligibility, NOT healthy
+    # sibling roles that are merely busy executing another active card — so a just-failed role yields its
     # card to an untried sibling instead of immediately recapturing the same card.
     online_healthy = set(online_roles) - cooling - stuck_held
     exclusions = excluded_roles_map(conn, task_id)
-    state_by_id = {card["cardId"]: card["state"] for card in cards}
+    runnable = _runnable_queued(cards)
     eligible = []
-    for card in cards:
-        if card["state"] != "queued" or role not in card["eligibleRoles"]:
-            continue
-        deps = card.get("dependsOn") or ()
-        if deps and any(state_by_id.get(dep) not in PASS_STATES for dep in deps):
+    for card in runnable:
+        if role not in card["eligibleRoles"]:
             continue
         card_excluded = exclusions.get(card["cardId"], set())
         if role in card_excluded:
@@ -385,7 +447,7 @@ def allocate(conn, task_id, approved, role, run_key, *, online_roles=(), global_
     rescue = False
     lead = approved.get("leadRole", "codex")
     if (not eligible and approved["rescueByLead"] and role == lead and not active
-            and not any(card["state"] == "queued" for card in cards)
+            and not runnable
             and not _rescue_circuit_tripped(conn, task_id, lead)):
         attempted = _rescue_attempted(conn, task_id)
         eligible = [card for card in cards
@@ -591,31 +653,9 @@ def record_outcome(conn, task_id, approved, role, run_key, *,
     conn.execute("UPDATE dispatch_pool_cards SET state=?,role=?,reason=?,attempt=?,run_key=? WHERE task_id=? AND card_id=?",
                  (card_state, card_role, card_reason, next_attempt, card_run,
                   task_id, card["cardId"]))
-    # Cascade-close downstream queued DAG dependents once an upstream card reaches a final failed state
-    # (never closing prematurely if rescueByLead can still rescue this upstream card).
-    if card_state == "rescue_failed" or (card_state == "failed_exhausted" and not approved.get("rescueByLead")):
-        updated_cards = _ordered_cards(conn, task_id, approved)
-        dead_ids = {
-            c["cardId"] for c in updated_cards
-            if c["state"] == "rescue_failed"
-            or (c["state"] == "failed_exhausted" and (
-                not approved.get("rescueByLead") or c.get("reasonCode") == "upstream_dependency_failed"
-            ))
-        }
-        changed_cascade = True
-        while changed_cascade:
-            changed_cascade = False
-            for c in updated_cards:
-                if c["state"] == "queued" and any(dep in dead_ids for dep in (c.get("dependsOn") or ())):
-                    conn.execute(
-                        "UPDATE dispatch_pool_cards SET state='failed_exhausted', reason='upstream_dependency_failed' "
-                        "WHERE task_id=? AND card_id=? AND state='queued'",
-                        (task_id, c["cardId"]),
-                    )
-                    c["state"] = "failed_exhausted"
-                    c["reasonCode"] = "upstream_dependency_failed"
-                    dead_ids.add(c["cardId"])
-                    changed_cascade = True
+    # Cascade-close downstream queued DAG dependents once any upstream card reaches a final unrescuable failure.
+    if card_state in ("rescue_failed", "failed_exhausted"):
+        _cascade_upstream_failures(conn, task_id, approved)
     return card_state
 
 
@@ -682,13 +722,29 @@ def final_material(conn, task_id, approved):
     columns = _run_column_names(conn)
     infra_column = "r.infra_retry" if "infra_retry" in columns else "0"
     clean_column = "r.verified_no_changes" if "verified_no_changes" in columns else "NULL"
-    for card in _ordered_cards(conn, task_id, approved):
+    all_cards = _ordered_cards(conn, task_id, approved)
+    state_by_id = {c["cardId"]: c["state"] for c in all_cards}
+    for card in all_cards:
         rounds = conn.execute(
             "SELECT r.attempt,r.rescue,r.role,r.run_key,r.execution_task_id,r.outcome_state,r.reason,"
             f"a.worktree_json,a.native_delivery_json,{infra_column},r.started_at,r.ended_at,{clean_column} FROM dispatch_pool_runs r "
             "JOIN attempts a ON a.task_id=r.execution_task_id AND a.role=r.role AND a.attempt_no='1' "
             "WHERE r.task_id=? AND r.card_id=? ORDER BY r.rescue,r.attempt", (task_id, card["cardId"]),
         ).fetchall()
+        if (card["state"] == "failed_exhausted"
+                and card["reasonCode"] == "upstream_dependency_failed"
+                and card["attempt"] == 0 and card["assignedRole"] is None and card["runKey"] is None):
+            deps = card.get("dependsOn") or ()
+            if (rounds or not deps
+                    or not any(state_by_id.get(dep) in _RED for dep in deps)):
+                raise ValueError("pool_run_history_changed")
+            history.append([card["cardId"], "upstream_dependency_failed"])
+            results.append({
+                "cardId": card["cardId"], "state": "failed_exhausted",
+                "role": None, "attempt": 0, "paths": card["paths"],
+                "reasonCode": "upstream_dependency_failed",
+            })
+            continue
         rescued = card["state"] in ("rescued_passed", "rescue_failed")
         worker_rounds = [row for row in rounds if not row[1]]
         rescue_rounds = [row for row in rounds if row[1]]
@@ -794,12 +850,23 @@ def validate_final_material(material, task_id):
             or not _COMMIT.fullmatch(str(material["baseCommit"])) or type(material["partialSuccess"]) is not bool
             or not isinstance(material["cards"], list) or not 1 <= len(material["cards"]) <= 16):
         raise ValueError("pool_final_invalid")
+    cascaded_keys = {"cardId", "state", "role", "attempt", "paths", "reasonCode"}
     keys = {"cardId", "state", "role", "attempt", "paths", "executionTaskId", "runKey"}
     passed = 0
     identities, executions, runs = set(), set(), set()
     for item in material["cards"]:
-        if (not isinstance(item, dict) or not keys <= item.keys() or not CARD_ID.fullmatch(str(item["cardId"]))
-                or item["cardId"] in identities or not isinstance(item["role"], str) or item["role"] not in POOL_ROLES
+        if not isinstance(item, dict) or not CARD_ID.fullmatch(str(item.get("cardId"))) or item["cardId"] in identities:
+            raise ValueError("pool_final_invalid")
+        if (set(item) == cascaded_keys and item.get("state") == "failed_exhausted"
+                and item.get("reasonCode") == "upstream_dependency_failed"
+                and item.get("role") is None and item.get("attempt") == 0
+                and type(item.get("attempt")) is int
+                and isinstance(item.get("paths"), list) and 1 <= len(item["paths"]) <= 8
+                and not any(normalize_exclusive_path(path) != path for path in item["paths"])):
+            identities.add(item["cardId"])
+            continue
+        if (not keys <= item.keys()
+                or not isinstance(item["role"], str) or item["role"] not in POOL_ROLES
                 or type(item["attempt"]) is not int or not 1 <= item["attempt"] <= 3
                 or not isinstance(item["paths"], list) or not 1 <= len(item["paths"]) <= 8
                 or any(normalize_exclusive_path(path) != path for path in item["paths"])
@@ -1000,13 +1067,14 @@ def public_timeline(conn, task_id, task_ref, approved=None, *, live_progress=Non
                 status = "blocked_non_retryable"
             title = redact_secrets_only(sanitize_draft_text(item["title"], max_chars=160))
             title = re.sub(r"(?i)(?<![a-z0-9])(?:[a-z]:[\\/]|\\\\)[^\r\n]+", "[本机路径]", title)
+            item_code, item_label = _reason(item.get("reasonCode")) if not last.get("reasonCode") else (None, None)
             cards.append({
                 "cardId": item["cardId"], "title": _publicize(sanitize_draft_text(title, max_chars=160), {}),
                 "status": status, "assignedRole": item["assignedRole"], "eligibleRoles": item["eligibleRoles"],
                 "attempt": item["attempt"], "maxAttempts": item["maxAttempts"],
                 "rescueAttempted": any(run["kind"] == "rescue" for run in runs),
-                "reasonCode": "task_cancelled" if cancelled_card else last.get("reasonCode"),
-                "reasonZh": "已取消" if cancelled_card else last.get("reasonZh"),
+                "reasonCode": "task_cancelled" if cancelled_card else (last.get("reasonCode") or item_code),
+                "reasonZh": "已取消" if cancelled_card else (last.get("reasonZh") or item_label),
                 "createdAt": created, "claimedAt": last.get("claimedAt"), "startedAt": last.get("startedAt"),
                 "endedAt": last.get("endedAt"),
                 "commitSha": (current_commit if current is not None else rows[-1][4]) if rows and status in PASS_STATES else None,

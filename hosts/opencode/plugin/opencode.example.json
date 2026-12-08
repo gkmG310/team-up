@@ -1,0 +1,25 @@
+{
+  "plugins": [
+    {
+      "package": "<absolute path to candidate>/hosts/opencode/plugin",
+      "options": {
+        "enabled": false,
+        "source": "synthetic",
+        "targetSessionId": "",
+        "targetProjectId": "",
+        "targetDirectory": "",
+        "pythonExe": "",
+        "stateDir": "",
+        "configDir": "",
+        "wake": {
+          "enabled": false,
+          "port": 0,
+          "nativeDb": "",
+          "tokenFile": "",
+          "host": "",
+          "account": ""
+        }
+      }
+    }
+  ]
+}

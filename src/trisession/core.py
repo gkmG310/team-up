@@ -4153,8 +4153,14 @@ class Service:
                             fh.seek(24)
                             sql_hdr = fh.read(20)
                         if len(sql_hdr) == 20:
+                            from .headless_coordinator import dsh_sandbox_status, public_live_progress
+
                             dyn = json.dumps(
-                                [runner_states, quota, awaiting_approval, task_queue, self._zcode_registered()],
+                                [
+                                    runner_states, quota, awaiting_approval, task_queue, self._zcode_registered(),
+                                    public_live_progress(self), dsh_sandbox_status(self, "dsh"),
+                                    int(time.monotonic() // 2),
+                                ],
                                 sort_keys=True, ensure_ascii=False, separators=(",", ":"),
                             )
                             cache_key = (

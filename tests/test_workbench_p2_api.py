@@ -4931,6 +4931,11 @@ function findAll(el, pred, acc = []) {
   const navItems = findAll(getEl('project-tree'), (n) => String(n.className || '').includes('task-nav-item'));
   assert(navItems.length >= 2, 'Expected live task + new draft task in tree');
 
+  // Folders default collapsed with lazy draft creation on expand; expand proj-dest to verify unique draft IDs
+  const destHead = findAll(getEl('project-tree'), (n) => String(n.className || '').includes('project-group-head') && findAll(n, (c) => String(c.textContent || '').includes('二号项目')).length > 0)[0];
+  assert(destHead, 'Expected proj-dest folder header');
+  destHead.click();
+  await new Promise((r) => setTimeout(r, 20));
   const destTemplate = sandbox.window.testProjects.find(p => p.id === 'proj-dest').tasks[0].id;
   const freshDraftId = sandbox.window.testProjects.find(p => p.id === 'proj-default').tasks[0].id;
   console.log('TAB_DRAFTS ' + JSON.stringify([destTemplate, freshDraftId]));

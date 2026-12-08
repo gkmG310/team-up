@@ -511,66 +511,94 @@ def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=No
             elif role == "kimicode":
                 if catalog.get("stale") or not catalog.get("supportsEffortOverride") or entry.get("effortLocked"):
                     raise ValueError("bad_model_override")
-    if role == "opencode":
-        prompt = _zero_context_handoff_prompt(run_obj)
-        repo_map_text = _sanitize_cli_text(run_obj.get("repoMapSummary") or "")
-        if repo_map_text and len(prompt) + len(repo_map_text) < 15000:
-            prompt += "\n" + repo_map_text
-        if run_obj.get("reworkFeedback"):
-            prompt += "\nRework Feedback:\n" + _sanitize_cli_text(run_obj["reworkFeedback"])
-        # run_headless_process supplies the worktree as cwd. Keep the CLI server in its job.
-        argv = [str(executable), "--standalone", "run", "--format", "json", *model_args]
+    def _build_argv(prompt_text: str) -> list[str]:
+        if role == "opencode":
+            argv = [str(executable), "--standalone", "run", "--format", "json", *model_args]
+            if resume_sid:
+                argv.extend(["--session", resume_sid])
+            argv.append(prompt_text)
+            return argv
+        if role == "codex":
+            # MXC applies filesystem policy without refreshing the coordinator-owned DACL.
+            config = ["-c", 'windows.sandbox="mxc"', "-c", 'approval_policy="never"', "-c", "notify=[]",
+                      "-c", "sandbox_workspace_write.writable_roots=[]",
+                      "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                      "-c", "sandbox_workspace_write.exclude_slash_tmp=true"]
+            if resume_sid:
+                return [str(executable), "exec", "resume", *model_args, "--json", "--skip-git-repo-check",
+                        "-c", 'sandbox_mode="workspace-write"', *config, resume_sid, prompt_text]
+            turns = run_obj.get("maxReworkTurns")
+            persistent = type(turns) is int and turns > 1
+            ephemeral = ["--ephemeral"] if run_obj.get("poolTakeRequest") and not persistent else []
+            return [str(executable), "exec", *model_args, "--json", "-s", "workspace-write", "--skip-git-repo-check",
+                    *ephemeral, *config, "-C", str(workspace), prompt_text]
+        if role == "antigravity":
+            argv = [str(executable), *model_args, "--print", prompt_text, "--mode", "auto", "--sandbox",
+                    "--disable-slash-commands", "--output-format", "stream-json"]
+            if resume_sid:
+                argv.extend(["--conversation", resume_sid])
+            argv.extend(["--add-dir", str(workspace)])
+            return argv
+        if role == "dsh":
+            argv = [str(executable), "--expose-internals", str(_dsh_cli_js(Path(executable))),
+                    "--profile", "headless", *model_args, "--json", "--permission-mode", "workspace-write",
+                    "--approval-policy", "never", "--add-dir", str(workspace)]
+            if resume_sid:
+                argv.extend(["--session-id", resume_sid])
+            argv.append(prompt_text)
+            return argv
+        if role == "zcode":
+            argv = [str(executable), str(_zcode_cli_js(Path(executable))),
+                    "-p", prompt_text, "--cwd", str(workspace), "--mode", "guarded",
+                    "--output-format", "stream-json"]
+            if resume_sid:
+                argv.extend(["--resume", resume_sid])
+            return argv
+        argv = [str(executable), *model_args, "--prompt", prompt_text, "--output-format", "stream-json"]
         if resume_sid:
             argv.extend(["--session", resume_sid])
-        argv.append(prompt)
-        return argv
-    payload = _stable_pinned_spec(run_obj)
-    prompt = WORKER_STATIC_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    repo_map_text = _sanitize_cli_text(run_obj.get("repoMapSummary") or "")
-    if repo_map_text and len(prompt) + len(repo_map_text) < 15000:
-        prompt += "\n" + repo_map_text
-    if run_obj.get("reworkFeedback"):
-        prompt += "\n[VERIFY_REWORK_FEEDBACK]\n" + _sanitize_cli_text(run_obj["reworkFeedback"])
-    if role == "codex":
-        # MXC applies filesystem policy without refreshing the coordinator-owned DACL.
-        config = ["-c", 'windows.sandbox="mxc"', "-c", 'approval_policy="never"', "-c", "notify=[]",
-                  "-c", "sandbox_workspace_write.writable_roots=[]",
-                  "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-                  "-c", "sandbox_workspace_write.exclude_slash_tmp=true"]
-        if resume_sid:
-            return [str(executable), "exec", "resume", *model_args, "--json", "--skip-git-repo-check",
-                    "-c", 'sandbox_mode="workspace-write"', *config, resume_sid, prompt]
-        turns = run_obj.get("maxReworkTurns")
-        persistent = type(turns) is int and turns > 1
-        ephemeral = ["--ephemeral"] if run_obj.get("poolTakeRequest") and not persistent else []
-        return [str(executable), "exec", *model_args, "--json", "-s", "workspace-write", "--skip-git-repo-check",
-                *ephemeral, *config, "-C", str(workspace), prompt]
-    if role == "antigravity":
-        argv = [str(executable), *model_args, "--print", prompt, "--mode", "auto", "--sandbox",
-                "--disable-slash-commands", "--output-format", "stream-json"]
-        if resume_sid:
-            argv.extend(["--conversation", resume_sid])
         argv.extend(["--add-dir", str(workspace)])
         return argv
-    if role == "dsh":
-        argv = [str(executable), "--expose-internals", str(_dsh_cli_js(Path(executable))),
-                "--profile", "headless", *model_args, "--json", "--permission-mode", "workspace-write",
-                "--approval-policy", "never", "--add-dir", str(workspace)]
-        if resume_sid:
-            argv.extend(["--session-id", resume_sid])
-        argv.append(prompt)
-        return argv
-    if role == "zcode":
-        argv = [str(executable), str(_zcode_cli_js(Path(executable))),
-                "-p", prompt, "--cwd", str(workspace), "--mode", "guarded",
-                "--output-format", "stream-json"]
-        if resume_sid:
-            argv.extend(["--resume", resume_sid])
-        return argv
-    argv = [str(executable), *model_args, "--prompt", prompt, "--output-format", "stream-json"]
-    if resume_sid:
-        argv.extend(["--session", resume_sid])
-    argv.extend(["--add-dir", str(workspace)])
+
+    import subprocess as _subprocess
+
+    if role == "opencode":
+        base_prompt = _zero_context_handoff_prompt(run_obj)
+        fb_header = " Rework Feedback: "
+    else:
+        payload = _stable_pinned_spec(run_obj)
+        base_prompt = WORKER_STATIC_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        fb_header = " [VERIFY_REWORK_FEEDBACK] "
+    repo_map_text = _sanitize_cli_text(run_obj.get("repoMapSummary") or "")
+    feedback_text = _sanitize_cli_text(run_obj.get("reworkFeedback") or "") if run_obj.get("reworkFeedback") else ""
+
+    def _assemble(rmap: str, fb: str) -> list[str]:
+        p = base_prompt
+        if rmap:
+            p += " " + rmap
+        if fb:
+            p += fb_header + fb
+        return _build_argv(p)
+
+    def _utf16_len(argv_list: list[str]) -> int:
+        return len(_subprocess.list2cmdline(argv_list).encode("utf-16-le")) // 2
+
+    argv = _assemble(repo_map_text, feedback_text)
+    if _utf16_len(argv) > 30000 and repo_map_text:
+        argv = _assemble("", feedback_text)
+    if _utf16_len(argv) > 30000 and feedback_text:
+        # Progressively shrink reworkFeedback to guarantee CreateProcessW stays strictly under 32,767 UTF-16 chars.
+        lo, hi = 0, len(feedback_text)
+        best = _assemble("", "")
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = _assemble("", feedback_text[:mid])
+            if _utf16_len(cand) <= 30000:
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        argv = best
     return argv
 
 
@@ -1269,6 +1297,7 @@ class _LiveProgressTracker:
         self._last_tool = ""
         self._tail: list[str] = []
         self._waiting_bg = False
+        self._zero_progress_warning = False
         self._buffers = {"stdout": bytearray(), "stderr": bytearray()}
 
     def begin_turn(self) -> None:
@@ -1278,6 +1307,7 @@ class _LiveProgressTracker:
             self._prior_fs_changes += self._turn_fs_changes
             self._turn_fs_changes = 0
             self._waiting_bg = False
+            self._zero_progress_warning = False
             self._buffers["stdout"].clear()
             self._buffers["stderr"].clear()
 
@@ -1375,7 +1405,10 @@ class _LiveProgressTracker:
                 if fs_now > self._turn_fs_changes:
                     self._last_activity_at = int(time.time() * 1000)
                     self._waiting_bg = False
+                    self._zero_progress_warning = False
                 self._turn_fs_changes = max(self._turn_fs_changes, fs_now)
+            if "zeroProgressWarning" in stats:
+                self._zero_progress_warning = bool(stats["zeroProgressWarning"])
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -1390,6 +1423,8 @@ class _LiveProgressTracker:
             }
             if self._last_tool:
                 out["lastTool"] = self._last_tool
+            if self._zero_progress_warning:
+                out["zeroProgressWarning"] = True
             return out
 
 
@@ -1949,6 +1984,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                                             break
                                         if adv_res.get("ok") and adv_res.get("feedback"):
                                             rework_feedback = rework_feedback + "\n\n" + str(adv_res["feedback"])
+                                except JobDrainUnverified:
+                                    raise
                                 except Exception:
                                     pass
                             outcome, reason, native_id = "cli_failed", r_code, None
