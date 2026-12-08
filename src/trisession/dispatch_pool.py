@@ -342,6 +342,11 @@ def allocate(conn, task_id, approved, role, run_key, *, online_roles=(), global_
     if any(card["assignedRole"] == role for card in active):
         return None
     failed_roles, cooling, _ = _retry_history(conn, task_id)
+    stuck_held = {row[0] for row in conn.execute(
+        "SELECT r.role FROM dispatch_pool_runs r JOIN attempts a ON a.task_id=r.execution_task_id "
+        "AND a.role=r.role AND a.attempt_no='1' "
+        "WHERE r.task_id=? AND r.outcome_state IS NULL AND a.state='needs_verification'", (task_id,),
+    )}
     if global_role_slot:
         held = occupied_attempt_roles(conn)
         if role in held or conn.execute(
@@ -352,14 +357,13 @@ def allocate(conn, task_id, approved, role, run_key, *, online_roles=(), global_
             return None
         cooling |= _retry_history(conn, None)[1]
     else:
-        held = {row[0] for row in conn.execute(
-            "SELECT r.role FROM dispatch_pool_runs r JOIN attempts a ON a.task_id=r.execution_task_id "
-            "AND a.role=r.role AND a.attempt_no='1' "
-            "WHERE r.task_id=? AND r.outcome_state IS NULL AND a.state='needs_verification'", (task_id,),
-        )}
+        held = stuck_held
     if role in cooling:
         return None
-    healthy = set(online_roles) - cooling - held
+    # Exclude only broken/stuck (`needs_verification`) roles from rotation eligibility, NOT healthy
+    # sibling roles that are merely busy executing another card — so a just-failed role yields its
+    # card to an untried sibling instead of immediately recapturing the same card.
+    online_healthy = set(online_roles) - cooling - stuck_held
     exclusions = excluded_roles_map(conn, task_id)
     eligible = []
     for card in cards:
@@ -369,7 +373,7 @@ def allocate(conn, task_id, approved, role, run_key, *, online_roles=(), global_
         if role in card_excluded:
             continue
         failed = failed_roles.get(card["cardId"], set()) | card_excluded
-        if role in failed and (set(card["eligibleRoles"]) & healthy) - failed:
+        if role in failed and (set(card["eligibleRoles"]) & online_healthy) - failed:
             continue
         eligible.append(card)
     eligible.sort(key=lambda card: (card["runKey"] is None, card["eligibleRoles"][0] != role))

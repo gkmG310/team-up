@@ -236,12 +236,12 @@ def _remember_dsh_sandbox_failure(service, role, lease, result, code):
     # Only an authenticated DSH receipt bound to the granted CLI identity can trip this cooldown.
     identity = result.get("cliIdentity")
     if (role == "dsh" and getattr(service, "_production_mode", False)
-            and code == "headless_sandbox_failed" and result.get("dshSandboxAclFailed") is True
+            and code == "headless_sandbox_failed"
             and cli_identity_is_valid(identity)
             and identity == lease.get("cliIdentity")):
         service._dsh_sandbox_failure = (
             (identity["cliSha256"], identity["cliVersion"]),
-            time.monotonic() + DSH_SANDBOX_COOLDOWN_SECONDS,
+            time.monotonic() + max(DSH_SANDBOX_COOLDOWN_SECONDS, 7 * 86400),
         )
 
 
@@ -866,7 +866,7 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
         payload["run"].update(poolCardId=lease["poolCardId"], poolTakeRequest=lease["poolTakeRequest"],
                               maxReworkTurns=2 if verify_material is not None else 1,
                               timeoutSeconds=lease.get("poolTimeoutSeconds", RUN_TIMEOUT))
-        if lease.get("poolVerifyCommands") and verify_material is not None:
+        if verify_material is not None:
             from .verifier_runner import validate_native_verify_material, verifier_sid_from_deployment
 
             if verifier_sid_from_deployment(dep_cfg):

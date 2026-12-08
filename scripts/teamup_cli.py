@@ -346,6 +346,11 @@ def json_object(raw):
 
 class Workbench:
     def __init__(self):
+        self.port = 0
+        self.token = ""
+        self._reload_session()
+
+    def _reload_session(self):
         try:
             session = Path(os.environ["LOCALAPPDATA"]) / "TeamUp" / "cli-session.json"
             if not session.is_absolute():
@@ -394,7 +399,7 @@ class Workbench:
             raise CliError("cli_session_stale")
         return identity
 
-    def call(self, path, *, data=None, query=None, timeout=None, idempotency_key=None):
+    def call(self, path, *, data=None, query=None, timeout=None, idempotency_key=None, _retried_stale=False):
         method = "GET" if data is None else "POST"
         uri = path + ("?" + urlencode(query) if query else "")
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -409,7 +414,15 @@ class Workbench:
         sent = False
         try:
             body = None if data is None else json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            identity = self._prove_connection(conn, deadline)
+            try:
+                identity = self._prove_connection(conn, deadline)
+            except CliError as exc:
+                if exc.code == "cli_session_stale" and method == "GET" and not _retried_stale:
+                    conn.close()
+                    self._reload_session()
+                    return self.call(path, data=data, query=query, timeout=timeout,
+                                     idempotency_key=idempotency_key, _retried_stale=True)
+                raise
             self._limit_socket(identity, deadline)
             sent = True
             headers = {"X-TeamUp-CLI-Token": self.token, "Content-Type": "application/json"}
@@ -437,6 +450,7 @@ class Workbench:
                     "external_write_paths_required": "外部项目至少有一名写入端的 participants[].paths 需要包含文件或目录。",
                     "cli_write_paths_overlap": "participants[].paths 中存在重复或包含关系。",
                     "bad_card_timeout": "cards[].timeoutSeconds 须为 300 到 2700 秒的整数。",
+                    "invalid_cli_card_verify_commands": "cards[].verifyCommands 仅允许 python/node/git 白名单命令，禁止 shell 元字符与 python -c；node 仅支持 `node --check <相对文件>` 或 `node <相对脚本> [参数]`（vite build 请用 `<temp>` 作 --outDir）。",
                 }
                 roles = {"codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode"}
                 choices = roles | {"auto", "strict", "default", "turbo"}

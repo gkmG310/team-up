@@ -324,6 +324,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
             last_cpu_seconds = 0.0
             last_progress_report = loop_started
             fs_changes = 0
+            zero_progress_warned = False
             waiting_bg_since: float | None = None
             while True:
                 wait = api.WaitForSingleObject(process.process, 100)
@@ -357,9 +358,6 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                         changed_fs = True
                     elif changed != 258:
                         raise ctypes.WinError(ctypes.get_last_error())
-                if no_fs_change_timeout is not None and fs_changes == 0 and now - loop_started >= no_fs_change_timeout:
-                    status = "zero_progress_stalled"
-                    break
                 io_changed = changed_fs or output_size != last_output_size
                 if io_changed:
                     last_io_activity = now
@@ -383,9 +381,34 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                                 "fsChanges": fs_changes,
                                 "outputBytes": output_size,
                                 "elapsedSec": round(now - loop_started, 1),
+                                **({"zeroProgressWarning": True} if zero_progress_warned and fs_changes == 0 else {}),
                             })
                         except Exception:
                             pass
+                if no_fs_change_timeout is not None and fs_changes == 0 and (now - loop_started) >= no_fs_change_timeout:
+                    if not zero_progress_warned:
+                        zero_progress_warned = True
+                        if on_progress is not None:
+                            try:
+                                on_progress({
+                                    "cpuSeconds": round(last_cpu_seconds, 2),
+                                    "fsChanges": 0,
+                                    "outputBytes": output_size,
+                                    "elapsedSec": round(now - loop_started, 1),
+                                    "zeroProgressWarning": True,
+                                })
+                            except Exception:
+                                pass
+                    # Never kill an actively reading/streaming/CPU-working agent at 360s solely for fs_changes == 0.
+                    # Kill only if ALSO idle (no recent IO & no recent CPU) OR past a hard 3x grace cap (1080s for 360s).
+                    base_nf = float(no_fs_change_timeout)
+                    cpu_busy = (now - last_cpu_activity) <= min(15.0, base_nf * 0.5) and last_cpu_seconds >= 0.25
+                    idle_window = min(120.0, base_nf * 0.5, float(stall_timeout) if stall_timeout is not None else base_nf)
+                    io_idle = (now - last_io_activity) >= idle_window
+                    hard_cap = base_nf * 3.0
+                    if (io_idle and not cpu_busy) or (now - loop_started) >= hard_cap:
+                        status = "zero_progress_stalled"
+                        break
                 if stall_timeout is not None:
                     silent_for = now - last_io_activity
                     waiting_bg = False

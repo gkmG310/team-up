@@ -958,6 +958,7 @@ def _run_bounded_check(
 
     check_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     python_paths = check.get("python_paths")
+    allowed_mirrors = check.get("python_mirrors") or ()
     if python_paths:
         from .verifier_sandbox import isolated_python_argv
 
@@ -965,6 +966,7 @@ def _run_bounded_check(
         if windows_runner is None:
             resolved_cmd = isolated_python_argv(
                 Path(resolved_cmd[0]), cmd[1:], python_paths, root=worktree_root, cwd=Path(cwd),
+                allowed_mirrors=allowed_mirrors,
             )
     if not spawn_error and os.name == "nt":
         from .headless_job import JobDrainUnverified, run_headless_process
@@ -979,6 +981,8 @@ def _run_bounded_check(
                               "cancelled": cancelled if callable(cancelled) else None}
                 if python_paths and windows_runner is not None:
                     run_kwargs["python_paths"] = python_paths
+                    if allowed_mirrors:
+                        run_kwargs["allowed_mirrors"] = allowed_mirrors
                 if windows_runner is None and node_check:
                     with tempfile.TemporaryDirectory(prefix="teamup-node-check-") as temp:
                         node_env = {key: value for key, value in check_env.items()
@@ -1457,6 +1461,11 @@ def _execute_resolved_checks(
             results.append(res)
             if res.get("cancelled"):
                 break
+            # Fail-fast short-circuit: stop running heavy downstream checks (e.g. vite build)
+            # immediately after any required check fails.
+            if (not res["ok"]) and check["required"]:
+                break
+        if results and not any(item.get("cancelled") for item in results):
             try:
                 cur_sha = compute_worktree_content_sha256(
                     root, deadline_mono=deadline_mono, cancelled=cancelled,
@@ -1464,12 +1473,11 @@ def _execute_resolved_checks(
                 )
             except VerifyHookError as exc:
                 hash_error_code = exc.code
-                break
-            if cur_sha != candidate_sha_before:
-                res["ok"] = False
-                res["mutatedWorktree"] = True
-                mutated_worktree = True
-                break
+            else:
+                if cur_sha != candidate_sha_before:
+                    results[-1]["ok"] = False
+                    results[-1]["mutatedWorktree"] = True
+                    mutated_worktree = True
 
     failed_required = [item for item in results if (not item["ok"]) and item["required"]]
     any_cancelled = (hash_error_code == "cancelled") or any(item.get("cancelled") for item in results)
@@ -1640,6 +1648,8 @@ def run_lease_verify_hooks(
     raw_python_paths = verify_material.get("verifyPythonPath", [])
     from .dispatch_spec import normalize_exclusive_path
 
+    mounts_map = readonly_mounts or {}
+    python_mirrors: list[Path] = []
     try:
         if not isinstance(raw_python_paths, list) or len(raw_python_paths) > 4:
             raise ValueError
@@ -1647,7 +1657,40 @@ def run_lease_verify_hooks(
         for relative in raw_python_paths:
             if normalize_exclusive_path(relative) != relative:
                 raise ValueError
-            python_paths.append(_validate_contained_path(root, relative, expect_dir=True))
+            cand = root / relative
+            matched_mount = None
+            for rel_target, mirror_str in mounts_map.items():
+                mount_root = root / rel_target
+                if cand == mount_root or cand.is_relative_to(mount_root):
+                    from .readonly_mounts import verify_junction
+
+                    mirror = Path(mirror_str)
+                    verify_junction(mount_root, mirror)
+                    sub = cand.relative_to(mount_root)
+                    _validate_contained_path(mirror, mirror / sub if str(sub) != "." else mirror, expect_dir=True)
+                    matched_mount = mirror
+                    break
+            if matched_mount is not None:
+                python_paths.append(cand)
+                if matched_mount not in python_mirrors:
+                    python_mirrors.append(matched_mount)
+            else:
+                python_paths.append(_validate_contained_path(root, relative, expect_dir=True))
+        # Auto-wire Coordinator-approved read-only Python site-packages mounts (e.g. .teamup-pydeps
+        # or .venv/Lib/site-packages) so python -m pytest works without per-card verifyPythonPath boilerplate.
+        for rel_target, mirror_str in mounts_map.items():
+            norm_rel = rel_target.replace("\\", "/").strip("/").casefold()
+            if norm_rel == ".teamup-pydeps" or norm_rel.endswith("/site-packages") or norm_rel == "site-packages":
+                mount_root = root / rel_target
+                if mount_root not in python_paths:
+                    from .readonly_mounts import verify_junction
+
+                    mirror = Path(mirror_str)
+                    verify_junction(mount_root, mirror)
+                    _validate_contained_path(mirror, mirror, expect_dir=True)
+                    python_paths.append(mount_root)
+                    if mirror not in python_mirrors:
+                        python_mirrors.append(mirror)
     except (OSError, ValueError, VerifyHookError):
         raise VerifyHookError("verify_hook_config_invalid") from None
     if (not isinstance(cfg_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", cfg_sha)
@@ -1682,6 +1725,8 @@ def run_lease_verify_hooks(
         seen_names.add(chk["name"])
         if python_paths and chk["command"][0].casefold() in {"python", "python.exe", "python3", "python3.exe"}:
             chk["python_paths"] = python_paths
+            if python_mirrors:
+                chk["python_mirrors"] = python_mirrors
         if chk["command"][0].casefold() in {"node", "node.exe"} and os.name == "nt":
             _validate_node_entry(root, chk, readonly_mounts or {})
             chk["protected_node"] = True
@@ -1784,11 +1829,16 @@ def _validate_card_argv_safety(argv: list[str]) -> None:
                     or low.startswith("--command=")):
                 raise ValueError("invalid_cli_card_verify_commands")
     elif exe in ("node", "node.exe"):
-        # The executable's first argument must be the script. Flags following
-        # the script belong to that script (for example, tsc -p tsconfig.json).
-        if not args or args[0].startswith("-"):
+        # Allow either `node --check <file>` (syntax check only) or `node <script> [args...]`.
+        if not args:
             raise ValueError("invalid_cli_card_verify_commands")
-        _vite_build_options(args)
+        if args[0] == "--check":
+            if len(args) != 2 or not args[1] or args[1].startswith("-"):
+                raise ValueError("invalid_cli_card_verify_commands")
+        elif args[0].startswith("-"):
+            raise ValueError("invalid_cli_card_verify_commands")
+        else:
+            _vite_build_options(args)
     elif exe in ("git", "git.exe"):
         for arg in args:
             low = arg.casefold()
@@ -1803,10 +1853,14 @@ def _validate_node_entry(root, check, mounts):
     command = check["command"]
     try:
         _validate_card_argv_safety(command)
-        options = _vite_build_options(command[1:])
-        if options and "--config" in options:
-            _validate_contained_path(root, Path(check["cwd"]) / options["--config"], expect_dir=False)
-        relative = Path(command[1])
+        if len(command) == 3 and command[1] == "--check":
+            target_arg = command[2]
+        else:
+            options = _vite_build_options(command[1:])
+            if options and "--config" in options:
+                _validate_contained_path(root, Path(check["cwd"]) / options["--config"], expect_dir=False)
+            target_arg = command[1]
+        relative = Path(target_arg)
         if relative.is_absolute() or relative.drive or ".." in relative.parts:
             raise ValueError
         script = Path(check["cwd"]) / relative

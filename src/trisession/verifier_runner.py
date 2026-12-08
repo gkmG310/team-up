@@ -660,8 +660,8 @@ def execute_lease(
     from .headless_job import run_headless_process
     from .verifier_node import pinned_toolchain, uses_node
     from .verifier_sandbox import (
-        appcontainer_profile, isolated_python_argv, lease_job_name, lease_profile_name, verification_environment,
-        verification_temp,
+        appcontainer_profile, isolated_python_argv, lease_job_name, lease_profile_name, session0_desktop_access,
+        verification_environment, verification_temp,
     )
 
     try:
@@ -681,7 +681,7 @@ def execute_lease(
                     raise VerifyHookError("native_verifier_tool_unavailable")
                 node_tools = runtime_holds.enter_context(pinned_toolchain(*node_deployment))
 
-            def run(argv, cwd, *, python_paths=(), **kwargs):
+            def run(argv, cwd, *, python_paths=(), allowed_mirrors=(), **kwargs):
                 if node_tools and argv[0] == "node":
                     node, bridge = node_tools
                     temp = verification_temp(sandbox)
@@ -692,7 +692,10 @@ def execute_lease(
                         isolated_argv = [str(node), "--preserve-symlinks", "--preserve-symlinks-main",
                                          *(str(temp) if arg == "<temp>" else arg for arg in argv[1:])]
                 elif Path(argv[0]).resolve(strict=True) == python:
-                    isolated_argv = isolated_python_argv(python, argv[1:], python_paths, root=wt_root, cwd=Path(cwd))
+                    isolated_argv = isolated_python_argv(
+                        python, argv[1:], python_paths, root=wt_root, cwd=Path(cwd),
+                        allowed_mirrors=allowed_mirrors,
+                    )
                 else:
                     raise PermissionError("native_verifier_tool_unavailable")
                 # Both tools run in the same zero-capability lease AppContainer and named Job.

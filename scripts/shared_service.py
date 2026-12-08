@@ -149,7 +149,11 @@ def verifier(root: Path, stop, ready) -> int:
     try:
         with verifier_worker_lock(desc_dir, str(desc["verifierSid"])):
             try:
-                probe_runtime(Path(sys.executable).resolve(strict=True), Path(os.environ["SystemRoot"]))
+                probe_runtime(
+                    Path(sys.executable).resolve(strict=True),
+                    Path(os.environ["SystemRoot"]),
+                    node_deployment=(root, str(desc["verifierSid"])),
+                )
             except (OSError, ValueError, KeyError):
                 return ServiceExit.VERIFIER_RUNTIME_UNAVAILABLE
             deadline = time.monotonic() + 15.0

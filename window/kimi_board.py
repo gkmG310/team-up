@@ -2937,7 +2937,21 @@ def make_handler(
                                            if isinstance(r, dict) and re.fullmatch(r"RCP-[0-9A-F]{8}", str(r.get("publicRef") or ""))]}
                              for a in (snap.get("agents") or []) if isinstance(a, dict)]
             if pool and pool.get("mode") == "dynamic_pool":
-                by_role = {item["role"]: item for item in pool["byRole"]}
+                if not isinstance(pool.get("counts"), dict) and isinstance(pool.get("cards"), list):
+                    cards_list = pool["cards"]
+                    pool = {
+                        **pool,
+                        "counts": {
+                            "total": len(cards_list),
+                            "claimed": sum(1 for c in cards_list if c.get("assignedRole")),
+                            "unclaimed": sum(1 for c in cards_list if not c.get("assignedRole")),
+                            "green": sum(1 for c in cards_list if c.get("status") in ("passed", "rescued_passed")),
+                            "red": sum(1 for c in cards_list if c.get("status") in ("failed_exhausted", "rescue_failed", "blocked_non_retryable")),
+                            "running": sum(1 for c in cards_list if c.get("status") in ("executing", "rescuing")),
+                            "rework": sum(1 for c in cards_list if c.get("status") == "queued" and (c.get("attempt") or 0) > 0),
+                        },
+                    }
+                by_role = {item["role"]: item for item in (pool.get("byRole") or [])}
                 lead = current.get("leadRole") or (snap.get("pilot") or {}).get("controlRole") or "codex"
                 for branch in branches:
                     branch["writeRequired"] = False
@@ -4169,6 +4183,14 @@ def make_handler(
                     try:
                         result = draft_call("cancel_managed_task", task_ref=raw_base_id, reason=reason)
                     except (RuntimeError, OSError, ValueError):
+                        if isinstance(state, SharedWindowState):
+                            state.refresh_now()
+                        snap_now, online_now, _ = self._snapshot()
+                        live_task = (snap_now or {}).get("task") if online_now and isinstance(snap_now, dict) else {}
+                        live_id = _canonical_task_ref(str((live_task or {}).get("id") or ""))
+                        if (live_id == raw_base_id and (live_task or {}).get("status") == "cancelled"):
+                            self._draft_json(200, {"ok": True, "state": "cancelled", "taskRef": raw_base_id})
+                            return
                         self._draft_error(503, "draft_unavailable")
                         return
                     if not (isinstance(result, dict) and result.get("code") == "cancel_stop_unconfirmed"):
@@ -4189,6 +4211,16 @@ def make_handler(
                     elif isinstance(state, SharedWindowState):
                         state.refresh_now()
                     self._draft_json(200, result)
+                elif isinstance(result, dict) and result.get("code") == "task_closed":
+                    if isinstance(state, SharedWindowState):
+                        state.refresh_now()
+                    snap_now, online_now, _ = self._snapshot()
+                    live_task = (snap_now or {}).get("task") if online_now and isinstance(snap_now, dict) else {}
+                    live_id = _canonical_task_ref(str((live_task or {}).get("id") or ""))
+                    if live_id == raw_base_id and (live_task or {}).get("status") == "cancelled":
+                        self._draft_json(200, {"ok": True, "state": "cancelled", "taskRef": raw_base_id})
+                    else:
+                        self._draft_error(409, "task_closed")
                 elif isinstance(result, dict) and result.get("code") == "cancel_stop_unconfirmed":
                     if isinstance(state, SharedWindowState):
                         state.refresh_now()

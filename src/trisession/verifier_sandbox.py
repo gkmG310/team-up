@@ -75,7 +75,12 @@ def appcontainer_profile(name: str, *, provision: bool, disposable: bool = False
         sid = _sid_to_string(pointer)
         if not sid or not sid.startswith("S-1-15-2-"):
             raise PermissionError("verifier AppContainer SID invalid")
-        yield AppContainer(pointer.value, sid)
+        box = AppContainer(pointer.value, sid)
+        if provision:
+            with session0_desktop_access(box):
+                yield box
+        else:
+            yield box
     finally:
         free(pointer)
         if disposable and owned:
@@ -156,19 +161,31 @@ import runpy
 import stat
 import sys
 from pathlib import Path
-raw_root, paths, operation, target, *args = sys.argv[1:]
+raw_root, paths, mirrors_json, operation, target, *args = sys.argv[1:]
 root = Path(raw_root)
+mirrors = [Path(m).resolve(strict=True) for m in json.loads(mirrors_json)]
+def _in_allowed_mirror(resolved):
+    return any(resolved == m or resolved.is_relative_to(m) for m in mirrors)
 def checked(raw, directory):
     path = Path(raw)
     cursor = root
+    hit_mirror = False
     for part in path.relative_to(root).parts:
         cursor /= part
         info = cursor.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            resolved_cursor = cursor.resolve(strict=True)
+            if not _in_allowed_mirror(resolved_cursor):
+                raise PermissionError("verify_python_path_changed")
+            hit_mirror = True
+            break
+    resolved = path.resolve(strict=True)
+    if hit_mirror:
+        if not _in_allowed_mirror(resolved) or resolved.is_dir() != directory:
             raise PermissionError("verify_python_path_changed")
-    if not path.resolve(strict=True).is_relative_to(root) or path.is_dir() != directory:
+    elif not resolved.is_relative_to(root) or resolved.is_dir() != directory:
         raise PermissionError("verify_python_path_changed")
-    return raw
+    return str(resolved) if hit_mirror else raw
 sys.path[:0] = [checked(path, True) for path in json.loads(paths)]
 if operation != "-m":
     checked(target, False)
@@ -180,7 +197,119 @@ else:
 """
 
 
-def isolated_python_argv(python: Path, args, python_paths=(), *, root=None, cwd=None):
+def _grant_window_object_ace(handle: int, sid_ptr: int, access_mask: int):
+    """Temporarily add a minimal ALLOW ACE for an AppContainer SID on a Session 0 WindowStation/Desktop."""
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    SE_WINDOW_OBJECT = 7
+    DACL_SECURITY_INFORMATION = 4
+    GRANT_ACCESS = 1
+    NO_INHERITANCE = 0
+    TRUSTEE_IS_SID = 0
+    TRUSTEE_IS_UNKNOWN = 0
+
+    class _Trustee(ctypes.Structure):
+        _fields_ = [
+            ("pMultipleTrustee", ctypes.c_void_p),
+            ("MultipleTrusteeOperation", win.DWORD),
+            ("TrusteeForm", win.DWORD),
+            ("TrusteeType", win.DWORD),
+            ("ptstrName", ctypes.c_void_p),
+        ]
+
+    class _ExplicitAccess(ctypes.Structure):
+        _fields_ = [
+            ("grfAccessPermissions", win.DWORD),
+            ("grfAccessMode", win.DWORD),
+            ("grfInheritance", win.DWORD),
+            ("Trustee", _Trustee),
+        ]
+
+    old_dacl = ctypes.c_void_p()
+    sd = ctypes.c_void_p()
+    rc = adv.GetSecurityInfo(
+        win.HANDLE(handle), SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION,
+        None, None, ctypes.byref(old_dacl), None, ctypes.byref(sd),
+    )
+    if rc != 0:
+        return None
+    new_dacl = ctypes.c_void_p()
+    ea = _ExplicitAccess()
+    ea.grfAccessPermissions = access_mask
+    ea.grfAccessMode = GRANT_ACCESS
+    ea.grfInheritance = NO_INHERITANCE
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID
+    ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN
+    ea.Trustee.ptstrName = sid_ptr
+    rc = adv.SetEntriesInAclW(1, ctypes.byref(ea), old_dacl, ctypes.byref(new_dacl))
+    if rc != 0 or not new_dacl.value:
+        if sd.value:
+            k32.LocalFree(sd)
+        return None
+    rc = adv.SetSecurityInfo(
+        win.HANDLE(handle), SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION,
+        None, None, new_dacl, None,
+    )
+    k32.LocalFree(new_dacl)
+    if rc != 0:
+        if sd.value:
+            k32.LocalFree(sd)
+        return None
+
+    def restore():
+        try:
+            adv.SetSecurityInfo(
+                win.HANDLE(handle), SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION,
+                None, None, old_dacl, None,
+            )
+        finally:
+            if sd.value:
+                k32.LocalFree(sd)
+
+    return restore
+
+
+@contextmanager
+def session0_desktop_access(box: AppContainer):
+    """Allow USER32-linked console binaries (e.g. node.exe) to init DLLs in Session 0 AppContainer.
+
+    Without minimal WindowStation/Desktop ACEs on the private non-interactive Service-0x0-*
+    WindowStation, USER32.dll!UserClientDllInitialize aborts node.exe with 0xC0000142 before main().
+    In Session 1 (WinSta0), SetSecurityInfo is either unnecessary or denied and degrades cleanly to a no-op.
+    """
+    restorers = []
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.GetProcessWindowStation.restype = win.HANDLE
+        user32.GetThreadDesktop.argtypes = [win.DWORD]
+        user32.GetThreadDesktop.restype = win.HANDLE
+        winsta = user32.GetProcessWindowStation()
+        desktop = user32.GetThreadDesktop(k32.GetCurrentThreadId())
+        # Minimal rights for USER32.dll initialization (no CREATEDESKTOP, no WRITE_DAC, no hook/switch).
+        WINSTA_MIN = 0x00020363  # READ_CONTROL | ENUMDESKTOPS | READATTRIBUTES | ACCESSGLOBALATOMS | EXITWINDOWS | ENUMERATE | READSCREEN
+        DESKTOP_MIN = 0x000200C3  # READ_CONTROL | READOBJECTS | CREATEWINDOW | ENUMERATE | WRITEOBJECTS
+        if winsta:
+            r = _grant_window_object_ace(winsta, box.pointer, WINSTA_MIN)
+            if r is not None:
+                restorers.append(r)
+        if desktop:
+            r = _grant_window_object_ace(desktop, box.pointer, DESKTOP_MIN)
+            if r is not None:
+                restorers.append(r)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        for restore in reversed(restorers):
+            try:
+                restore()
+            except OSError:
+                pass
+
+
+def isolated_python_argv(python: Path, args, python_paths=(), *, root=None, cwd=None, allowed_mirrors=()):
     if not python_paths:
         return [str(python), "-I", "-B", *args]
     import json
@@ -202,21 +331,36 @@ def isolated_python_argv(python: Path, args, python_paths=(), *, root=None, cwd=
     else:
         raise VerifyHookError("verify_hook_config_invalid")
     return [str(python), "-I", "-B", "-c", _VERIFY_PYTHON_BOOTSTRAP, str(root),
-            json.dumps([str(path) for path in python_paths]), operation, target, *tail]
+            json.dumps([str(path) for path in python_paths]),
+            json.dumps([str(path) for path in allowed_mirrors]),
+            operation, target, *tail]
 
 
-def probe_runtime(python: Path, system_root: Path):
-    """Require the installed interpreter and the private temp directory to work before SCM ready."""
+def probe_runtime(python: Path, system_root: Path, *, node_deployment: tuple[Path, str] | None = None):
+    """Require the installed interpreter, private temp, and optional Node runtime to work before SCM ready."""
     import uuid
     from .headless_job import run_headless_process
 
     with appcontainer_profile("TeamUpVerify." + uuid.uuid4().hex,
                               provision=True, disposable=True) as box:
+        env = verification_environment(box, system_root)
         result = run_headless_process(
             [str(python), "-I", "-B", "-c",
              "import tempfile; tempfile.TemporaryFile().close(); print('verifier-ready')"],
             profile_path(box), timeout=10, output_limit=4096,
-            appcontainer=box, env=verification_environment(box, system_root),
+            appcontainer=box, env=env,
         )
         if result.status != "exited" or result.exit_code or result.stdout.strip() != b"verifier-ready":
             raise PermissionError("verifier_runtime_probe_failed")
+        if node_deployment is not None:
+            dep_root, verifier_sid = node_deployment
+            if (dep_root / "verifier-node" / "node.exe").is_file():
+                from .verifier_node import pinned_toolchain
+                with pinned_toolchain(dep_root, verifier_sid) as (node_exe, _bridge):
+                    nres = run_headless_process(
+                        [str(node_exe), "--version"],
+                        profile_path(box), timeout=10, output_limit=4096,
+                        appcontainer=box, env=env,
+                    )
+                    if nres.status != "exited" or nres.exit_code != 0 or not nres.stdout.strip().startswith(b"v"):
+                        raise PermissionError(f"verifier_node_runtime_probe_failed:{nres.exit_code}")
