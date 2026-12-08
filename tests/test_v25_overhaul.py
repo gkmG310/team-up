@@ -1,0 +1,228 @@
+"""Murphy's-Law tests for Team Up V2.5 overhaul (M1A + M1B + M3)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from trisession import advisor, dispatch_pool, dispatch_spec, repo_map, verify_hooks
+from trisession.headless_job import run_headless_process
+
+
+class V25OverhaulTests(unittest.TestCase):
+    def test_repo_map_is_deterministic_bounded_and_skips_junctions(self):
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Path(raw)
+            (ws / "backend").mkdir()
+            (ws / "backend" / "app.py").write_text("x=1\n", encoding="utf-8")
+            (ws / "backend" / "test_app.py").write_text("assert True\n", encoding="utf-8")
+            (ws / "node_modules").mkdir()
+            (ws / "node_modules" / "hidden.js").write_text("x", encoding="utf-8")
+            (ws / "package.json").write_text("{}", encoding="utf-8")
+            m1 = repo_map.build_repo_map_summary(ws, ["backend/app.py"])
+            m2 = repo_map.build_repo_map_summary(ws, ["backend/app.py"])
+            self.assertEqual(m1, m2)
+            self.assertIn("[REPO_MAP]", m1)
+            self.assertIn("package.json", m1)
+            self.assertIn("backend/test_app.py", m1)
+            self.assertNotIn("node_modules", m1)
+            self.assertLessEqual(len(m1), 2400)
+
+    def test_advisor_role_selection_traceback_containment_and_parsing(self):
+        pins = {"codex": {}, "antigravity": {}, "dsh": {}, "zcode": {}}
+        self.assertEqual(advisor.select_advisor_role("zcode", pins), "codex")
+        self.assertEqual(advisor.select_advisor_role("codex", pins), "antigravity")
+        self.assertIsNone(advisor.select_advisor_role("antigravity", {"antigravity": {}, "dsh": {}}))
+
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Path(raw)
+            (ws / "src").mkdir()
+            (ws / "src" / "a.py").write_text("line1\nTOKEN = 'sk-1234567890abcdef1234567890'\nline3\n", encoding="utf-8")
+            excerpts = advisor.extract_traceback_excerpts(
+                ws, 'File "<repo>/src/a.py", line 2\nFile "<repo>/../outside.py", line 1',
+            )
+            self.assertEqual(len(excerpts), 1)
+            self.assertIn("src/a.py", excerpts[0][0])
+            self.assertNotIn("sk-1234567890abcdef1234567890", excerpts[0][1])
+
+        valid_jsonl = b'{"type":"assistant","text":"{\\"verdict\\":\\"patch_plan\\",\\"rootCause\\":\\"wrong arg\\",\\"steps\\":[{\\"file\\":\\"a.py\\",\\"change\\":\\"fix param\\"}],\\"verifyHint\\":\\"run pytest\\"}"}\n'
+        parsed = advisor.parse_advisor_response(valid_jsonl)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["verdict"], "patch_plan")
+        fb = advisor.format_advisor_plan_feedback("codex", parsed)
+        self.assertIn("[ADVISOR_TECHNICAL_PLAN from=codex", fb)
+        self.assertIn("wrong arg", fb)
+        self.assertIsNone(advisor.parse_advisor_response(b"not json at all"))
+
+    def test_dag_depends_on_validation_cycle_rejection_and_scheduling(self):
+        base_card = lambda cid, path, deps=None: {
+            "cardId": cid, "title": cid, "eligibleRoles": ["opencode", "zcode"],
+            "paths": [path], "summary": f"work on {cid}",
+            **({"dependsOn": deps} if deps is not None else {}),
+        }
+        # Cycle must be rejected at 0s spec validation
+        with self.assertRaises(dispatch_spec.DispatchSpecError) as ctx:
+            dispatch_spec.normalize_dispatch_pool({
+                "cards": [base_card("c1", "a.py", ["c2"]), base_card("c2", "b.py", ["c1"])],
+            })
+        self.assertEqual(ctx.exception.code, "invalid_cli_card_depends_on_cycle")
+
+        # Valid DAG: c2 depends on c1
+        approved = dispatch_spec.normalize_dispatch_pool({
+            "cards": [base_card("c1", "a.py"), base_card("c2", "b.py", ["c1"])],
+            "rescueByLead": False,
+        }) | {"baseCommit": "c" * 40, "projectWorkspace": r"D:\fixture"}
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.executescript(
+            "CREATE TABLE attempts(task_id,role,attempt_no,state,write_state,worktree_json,native_delivery_json,"
+            "created_at DEFAULT '2026-12-05T01:00:00Z',updated_at DEFAULT '2026-12-05T01:01:00Z');"
+            "CREATE TABLE branches(task_id,role,current_attempt,status,review_state,handback_state);"
+            "CREATE TABLE receipts(task_id,role,attempt_no,kind,state,source,receipt_id,handback_id,"
+            "artifacts_json DEFAULT '[]',content_sha256 DEFAULT '',created_at DEFAULT '2026-12-05T01:00:00Z');"
+        )
+        conn.execute("BEGIN")
+        dispatch_pool.initialize(conn, "t-dag", approved)
+        # First claim gets c1; second claim cannot get c2 while c1 is still executing
+        c1 = dispatch_pool.allocate(conn, "t-dag", approved, "opencode", "1" * 64, online_roles=("opencode", "zcode"))
+        self.assertEqual(c1["cardId"], "c1")
+        self.assertIsNone(dispatch_pool.allocate(conn, "t-dag", approved, "zcode", "2" * 64, online_roles=("opencode", "zcode")))
+        # Pass c1 -> c2 unlocks immediately!
+        exec_id = "T-20261209-000001-a1b2c3"
+        dispatch_pool.bind_execution(conn, "t-dag", approved, "opencode", "1" * 64, exec_id)
+        wt = json.dumps({"commit": "a" * 40, "base": "c" * 40, "execution_origin": "headless_cli"})
+        nd = json.dumps({"run": "1" * 64, "state": "finished"})
+        conn.execute("INSERT INTO attempts(task_id,role,attempt_no,state,write_state,worktree_json,native_delivery_json) VALUES (?,?,?,?,?,?,?)",
+                     (exec_id, "opencode", "1", "handed_back", "stopped", wt, nd))
+        conn.execute("INSERT INTO branches VALUES (?,?,?,?,?,?)",
+                     (exec_id, "opencode", "1", "reviewed", "accepted", "final"))
+        conn.execute("INSERT INTO receipts(task_id,role,attempt_no,kind,state,source,receipt_id,handback_id,artifacts_json,content_sha256) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     (exec_id, "opencode", "1", "handback", "accepted", "real", "R-" + "a" * 16, "", json.dumps([{"sha256": "d" * 64}]), "e" * 64))
+        conn.execute("INSERT INTO receipts(task_id,role,attempt_no,kind,state,source,receipt_id,handback_id) VALUES (?,?,?,?,?,?,?,?)",
+                     (exec_id, "opencode", "1", "review", "accepted", "real", "V-" + "a" * 16, "R-" + "a" * 16))
+        self.assertEqual(
+            dispatch_pool.record_outcome(conn, "t-dag", approved, "opencode", "1" * 64,
+                                         verified_sealed=True, commit="a" * 40, receipt_id="R-" + "a" * 16),
+            "passed",
+        )
+        c2 = dispatch_pool.allocate(conn, "t-dag", approved, "zcode", "3" * 64, online_roles=("opencode", "zcode"))
+        self.assertEqual(c2["cardId"], "c2")
+        conn.execute("COMMIT")
+        conn.close()
+
+    def test_dag_upstream_terminal_failure_cascades_to_downstream(self):
+        approved = dispatch_spec.normalize_dispatch_pool({
+            "cards": [
+                {"cardId": "c1", "title": "c1", "eligibleRoles": ["opencode"], "paths": ["a.py"], "summary": "c1", "maxAttempts": 1},
+                {"cardId": "c2", "title": "c2", "eligibleRoles": ["zcode"], "paths": ["b.py"], "summary": "c2", "dependsOn": ["c1"]},
+            ],
+            "rescueByLead": False,
+        }) | {"baseCommit": "c" * 40, "projectWorkspace": r"D:\fixture"}
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.executescript(
+            "CREATE TABLE attempts(task_id,role,attempt_no,state,write_state,worktree_json,native_delivery_json,"
+            "created_at DEFAULT '2026-12-05T01:00:00Z',updated_at DEFAULT '2026-12-05T01:01:00Z');"
+            "CREATE TABLE branches(task_id,role,current_attempt,status,review_state,handback_state);"
+            "CREATE TABLE receipts(task_id,role,attempt_no,kind,state,source,receipt_id,handback_id,"
+            "artifacts_json DEFAULT '[]',content_sha256 DEFAULT '',created_at DEFAULT '2026-12-05T01:00:00Z');"
+        )
+        conn.execute("BEGIN")
+        dispatch_pool.initialize(conn, "t-fail", approved)
+        dispatch_pool.allocate(conn, "t-fail", approved, "opencode", "1" * 64, online_roles=("opencode", "zcode"))
+        exec_id = "T-20261209-000002-d4e5f6"
+        dispatch_pool.bind_execution(conn, "t-fail", approved, "opencode", "1" * 64, exec_id)
+        nd = json.dumps({"run": "1" * 64, "state": "failed", "diagnostic": {"reasonCode": "verify_hook_failed"}})
+        conn.execute("INSERT INTO attempts(task_id,role,attempt_no,state,write_state,worktree_json,native_delivery_json) VALUES (?,?,?,?,?,?,?)",
+                     (exec_id, "opencode", "1", "stopped", "stopped", "{}", nd))
+        self.assertEqual(
+            dispatch_pool.record_outcome(conn, "t-fail", approved, "opencode", "1" * 64,
+                                         verified_sealed=True, reason="verify_hook_failed"),
+            "failed_exhausted",
+        )
+        proj = dispatch_pool.projection(conn, "t-fail", approved)
+        self.assertTrue(proj["terminal"])
+        c2_proj = next(c for c in proj["cards"] if c["cardId"] == "c2")
+        self.assertEqual(c2_proj["state"], "failed_exhausted")
+        self.assertEqual(c2_proj["reasonCode"], "upstream_dependency_failed")
+        conn.execute("COMMIT")
+        conn.close()
+
+    def test_node_check_allowed_and_unsafe_flags_still_rejected(self):
+        cmds = verify_hooks.normalize_card_verify_commands(["node --check src/app.js"])
+        self.assertEqual(cmds, [["node", "--check", "src/app.js"]])
+        with self.assertRaises(ValueError):
+            verify_hooks.normalize_card_verify_commands(["node -e console.log(1)"])
+        with self.assertRaises(ValueError):
+            verify_hooks.normalize_card_verify_commands(["node --check"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows AppContainer and Job Object tests")
+    def test_active_streaming_zero_fs_worker_gets_soft_warning_not_360s_kill(self):
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Path(raw)
+            events: list[dict] = []
+            # Stream output every 0.1s for 0.7s with no_fs_change_timeout=0.35s -> should COMPLETE (exit 0)
+            # and emit zeroProgressWarning instead of being killed at 0.35s!
+            res = run_headless_process(
+                [sys.executable, "-c", "import time,sys\nfor i in range(7): print(i,flush=True); time.sleep(0.1)"],
+                ws, timeout=5.0, no_fs_change_timeout=0.35, on_progress=events.append,
+            )
+            self.assertEqual(res.status, "exited")
+            self.assertEqual(res.exit_code, 0)
+            self.assertTrue(any(e.get("zeroProgressWarning") is True for e in events))
+
+    @unittest.skipUnless(os.name == "nt", "Windows AppContainer node.exe test")
+    def test_appcontainer_node_version_succeeds_without_0xc0000142(self):
+        from trisession.verifier_sandbox import appcontainer_profile, profile_path, verification_environment
+
+        node = verify_hooks.trusted_node_executable()
+        win_root = Path(os.environ["SystemRoot"])
+        with appcontainer_profile("TeamUpVerify." + uuid.uuid4().hex, provision=True, disposable=True) as box:
+            env = verification_environment(box, win_root)
+            res = run_headless_process([str(node), "--version"], profile_path(box), timeout=5, appcontainer=box, env=env)
+            self.assertEqual(res.status, "exited")
+            self.assertEqual(res.exit_code, 0)
+            self.assertTrue(res.stdout.strip().startswith(b"v"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows multi-instance AdminPipeServer test")
+    def test_multi_instance_pipe_handles_concurrent_clients_and_blocks_squatter(self):
+        from trisession.admin_auth import AdminPipeServer, call_admin_pipe, get_current_windows_token_identity
+
+        sid = get_current_windows_token_identity().user_sid
+        pipe = f"teamup-v25-multi-{uuid.uuid4().hex[:12]}"
+        srv = AdminPipeServer(pipe, lambda req, _tok: {"ok": True, "echo": req.get("i")},
+                              allowed_sids=[sid], owner_sid=sid, max_instances=4)
+        srv.start()
+        try:
+            # Anti-squatting FIRST_PIPE_INSTANCE invariant still enforced!
+            dup = AdminPipeServer(pipe, lambda req, _tok: {"ok": True}, allowed_sids=[sid], owner_sid=sid)
+            with self.assertRaises(PermissionError) as ctx:
+                dup.start()
+            self.assertIn("FILE_FLAG_FIRST_PIPE_INSTANCE", str(ctx.exception))
+
+            results: list[dict] = []
+            def worker(idx: int):
+                results.append(call_admin_pipe(pipe, {"i": idx}, timeout_sec=5.0))
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+            self.assertEqual(len(results), 6)
+            self.assertTrue(all(r.get("ok") is True for r in results))
+        finally:
+            srv.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

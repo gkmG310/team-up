@@ -513,6 +513,9 @@ def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=No
                     raise ValueError("bad_model_override")
     if role == "opencode":
         prompt = _zero_context_handoff_prompt(run_obj)
+        repo_map_text = _sanitize_cli_text(run_obj.get("repoMapSummary") or "")
+        if repo_map_text and len(prompt) + len(repo_map_text) < 15000:
+            prompt += "\n" + repo_map_text
         if run_obj.get("reworkFeedback"):
             prompt += "\nRework Feedback:\n" + _sanitize_cli_text(run_obj["reworkFeedback"])
         # run_headless_process supplies the worktree as cwd. Keep the CLI server in its job.
@@ -523,6 +526,9 @@ def command(role, executable, workspace, run, *, dsh_patch=None, zcode_config=No
         return argv
     payload = _stable_pinned_spec(run_obj)
     prompt = WORKER_STATIC_PREFIX + json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    repo_map_text = _sanitize_cli_text(run_obj.get("repoMapSummary") or "")
+    if repo_map_text and len(prompt) + len(repo_map_text) < 15000:
+        prompt += "\n" + repo_map_text
     if run_obj.get("reworkFeedback"):
         prompt += "\n[VERIFY_REWORK_FEEDBACK]\n" + _sanitize_cli_text(run_obj["reworkFeedback"])
     if role == "codex":
@@ -1567,7 +1573,8 @@ def probe_configured_clis(
 
 
 def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = False, session_cache=None,
-            enrollment_pin=None, repin_generation=0, progress_tracker: _LiveProgressTracker | None = None):
+            enrollment_pin=None, repin_generation=0, progress_tracker: _LiveProgressTracker | None = None,
+            advisor_pins=None):
     cli_elapsed = 0.0
     stdout, stderr, code, native_id = b"", b"", 0, None
     reason, win_error = "worktree_identity", None
@@ -1694,6 +1701,14 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
         cumulative_chars = 0
         last_turn_sid = ""
         rework_feedback = ""
+        advisor_consulted = False
+        repo_map_summary = ""
+        try:
+            from trisession.repo_map import build_repo_map_summary
+
+            repo_map_summary = build_repo_map_summary(workspace, effective_run.get("writePaths") or ())
+        except OSError:
+            repo_map_summary = ""
         def launch(argv):
             remaining = job_deadline - time.monotonic()
             if stop.is_set():
@@ -1744,6 +1759,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 break
 
             turn_run = dict(effective_run)
+            if turn_idx == 1 and repo_map_summary:
+                turn_run["repoMapSummary"] = repo_map_summary
             if turn_idx > 1:
                 turn_run["reworkFeedback"] = rework_feedback
                 total_turns_so_far = session_turns
@@ -1896,6 +1913,44 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                             outcome, reason, native_id = "cli_failed", "verify_hook_timeout", None
                             break
                         if turn_idx < max_turns and (job_deadline - time.monotonic()) > 30.0:
+                            # Stage 2: After Turn 2 self-micro-repair still fails, consult a cross-end
+                            # read-only technical advisor (plan-only, isolated temp dir) and feed its
+                            # fix plan back into the original worker's still-hot session for Turn 3.
+                            if (turn_idx >= 2 and not advisor_consulted and isinstance(advisor_pins, dict)
+                                    and cur_ctx_ratio < SESSION_REUSE_CONTEXT_CAP
+                                    and verify_failure is not None
+                                    and (job_deadline - time.monotonic()) > 120.0):
+                                advisor_consulted = True
+                                try:
+                                    from trisession.advisor import consult_read_only_advisor, select_advisor_role
+
+                                    adv_role = select_advisor_role(role, advisor_pins)
+                                    if adv_role and adv_role in advisor_pins:
+                                        adv_proof = {"public_dir": root / "public"} if adv_role == "codex" else {}
+                                        with verified_cli(adv_role, advisor_pins[adv_role], allow_opt_in=allow_opt_in, **adv_proof) as adv_held:
+                                            adv_res = consult_read_only_advisor(
+                                                advisor_role=adv_role,
+                                                advisor_cli=adv_held["path"],
+                                                workspace=workspace,
+                                                run=effective_run,
+                                                verify_failure=verify_failure,
+                                                env=_child_env(adv_role),
+                                                timeout_sec=min(60.0, max(15.0, job_deadline - time.monotonic() - 90.0)),
+                                                cancelled=stop.is_set,
+                                            )
+                                        _emit_desktop_event(
+                                            on_event, task_id=task_id, role=role, kind="advisor_consult",
+                                            text=f"{adv_role} advisor -> {adv_res.get('verdict')}",
+                                            meta={"advisorRole": adv_role, "verdict": adv_res.get("verdict"),
+                                                  "elapsedSec": adv_res.get("elapsedSec")},
+                                        )
+                                        if adv_res.get("verdict") == "escalate_execution":
+                                            outcome, reason, native_id = "cli_failed", r_code, None
+                                            break
+                                        if adv_res.get("ok") and adv_res.get("feedback"):
+                                            rework_feedback = rework_feedback + "\n\n" + str(adv_res["feedback"])
+                                except Exception:
+                                    pass
                             outcome, reason, native_id = "cli_failed", r_code, None
                             continue
                         outcome, reason, native_id = "cli_failed", r_code, None
@@ -2347,7 +2402,7 @@ def main():
                             run_job, role, config["cli"][role], public.parent, run, stop,
                             allow_opt_in=True, session_cache=session_cache,
                             enrollment_pin=enrollment_pins[role], repin_generation=repin_generations.get(role, 0),
-                            progress_tracker=tracker,
+                            progress_tracker=tracker, advisor_pins=config["cli"].copy(),
                         )
                         running[role] = _WorkerRun(run["id"], result, stop, progress=tracker)
                     elif response:
@@ -2357,7 +2412,7 @@ def main():
                                 and 1 <= wait <= IDLE_WAIT_SECONDS):
                             idle_until[role] = time.monotonic() + wait
                 wake = min((idle_until.get(role, 0) for role in configured_roles if role not in running), default=0)
-                time.sleep(max(1, min(IDLE_WAIT_SECONDS, wake - time.monotonic())) if not (running or inflight) else 1)
+                time.sleep(max(0.4, min(IDLE_WAIT_SECONDS, wake - time.monotonic())) if not (running or inflight) else 0.3)
         finally:
             for probe_future in (refresh, pin_refresh):
                 if probe_future is not None:

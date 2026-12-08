@@ -864,7 +864,7 @@ def _payload(service, attempt, lease, *, verify_material=_UNSET):
         payload["run"]["cliPinDigest"] = lease["cliPinDigest"]
     if "poolCardId" in lease:
         payload["run"].update(poolCardId=lease["poolCardId"], poolTakeRequest=lease["poolTakeRequest"],
-                              maxReworkTurns=2 if verify_material is not None else 1,
+                              maxReworkTurns=3 if verify_material is not None else 1,
                               timeoutSeconds=lease.get("poolTimeoutSeconds", RUN_TIMEOUT))
         if verify_material is not None:
             from .verifier_runner import validate_native_verify_material, verifier_sid_from_deployment

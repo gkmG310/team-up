@@ -56,7 +56,7 @@ def normalize_dispatch_pool(spec: Mapping) -> dict:
         raise DispatchSpecError("invalid_cli_card_policy", field="cards")
     seen_ids, all_paths, normalized = set(), [], []
     required = {"cardId", "title", "eligibleRoles", "paths", "summary"}
-    optional = {"maxAttempts", "verifyCommands", "timeoutSeconds", "handoffMode", "verifyPythonPath"}
+    optional = {"maxAttempts", "verifyCommands", "timeoutSeconds", "handoffMode", "verifyPythonPath", "dependsOn"}
     for idx, card in enumerate(cards):
         if not isinstance(card, dict) or not required <= card.keys() <= required | optional:
             bad_keys = sorted(set(card.keys()) - (required | optional))[:16] if isinstance(card, dict) else []
@@ -140,7 +140,37 @@ def normalize_dispatch_pool(spec: Mapping) -> dict:
             except ValueError:
                 raise DispatchSpecError("bad_verify_python_path", cardId=cid, field="verifyPythonPath") from None
             entry["verifyPythonPath"] = python_paths
+        if "dependsOn" in card and card["dependsOn"] is not None:
+            raw_deps = card["dependsOn"]
+            if (not isinstance(raw_deps, list) or len(raw_deps) > 8
+                    or any(not isinstance(dep, str) or not CARD_ID.fullmatch(dep) or dep == cid for dep in raw_deps)
+                    or len(set(raw_deps)) != len(raw_deps)):
+                raise DispatchSpecError("invalid_cli_card_depends_on", cardId=cid, field="dependsOn")
+            if raw_deps:
+                entry["dependsOn"] = list(raw_deps)
         normalized.append(entry)
+    # Validate all dependsOn references exist and form an acyclic DAG (Kahn's algorithm, 0s reject on cycles).
+    id_set = {item["cardId"] for item in normalized}
+    indegree = {item["cardId"]: 0 for item in normalized}
+    dependents: dict[str, list[str]] = {item["cardId"]: [] for item in normalized}
+    for item in normalized:
+        cid = item["cardId"]
+        for dep in item.get("dependsOn") or ():
+            if dep not in id_set:
+                raise DispatchSpecError("invalid_cli_card_depends_on", cardId=cid, field="dependsOn")
+            dependents[dep].append(cid)
+            indegree[cid] += 1
+    ready = [cid for cid, deg in indegree.items() if deg == 0]
+    visited = 0
+    while ready:
+        cur = ready.pop()
+        visited += 1
+        for nxt in dependents[cur]:
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                ready.append(nxt)
+    if visited != len(normalized):
+        raise DispatchSpecError("invalid_cli_card_depends_on_cycle", field="dependsOn")
     return {"cards": normalized, **options}
 
 

@@ -57,7 +57,8 @@ _MAX_MANUAL_RETRIES = 3
 
 def _rescue_eligible(card, attempted):
     return (card["state"] == "failed_exhausted" and card["cardId"] not in attempted
-            and not card.get("rescueSkip") and card["reasonCode"] != "verify_hook_config_invalid")
+            and not card.get("rescueSkip")
+            and card["reasonCode"] not in ("verify_hook_config_invalid", "upstream_dependency_failed"))
 
 
 def _rescue_attempted(conn, task_id):
@@ -365,9 +366,13 @@ def allocate(conn, task_id, approved, role, run_key, *, online_roles=(), global_
     # card to an untried sibling instead of immediately recapturing the same card.
     online_healthy = set(online_roles) - cooling - stuck_held
     exclusions = excluded_roles_map(conn, task_id)
+    state_by_id = {card["cardId"]: card["state"] for card in cards}
     eligible = []
     for card in cards:
         if card["state"] != "queued" or role not in card["eligibleRoles"]:
+            continue
+        deps = card.get("dependsOn") or ()
+        if deps and any(state_by_id.get(dep) not in PASS_STATES for dep in deps):
             continue
         card_excluded = exclusions.get(card["cardId"], set())
         if role in card_excluded:
@@ -586,6 +591,31 @@ def record_outcome(conn, task_id, approved, role, run_key, *,
     conn.execute("UPDATE dispatch_pool_cards SET state=?,role=?,reason=?,attempt=?,run_key=? WHERE task_id=? AND card_id=?",
                  (card_state, card_role, card_reason, next_attempt, card_run,
                   task_id, card["cardId"]))
+    # Cascade-close downstream queued DAG dependents once an upstream card reaches a final failed state
+    # (never closing prematurely if rescueByLead can still rescue this upstream card).
+    if card_state == "rescue_failed" or (card_state == "failed_exhausted" and not approved.get("rescueByLead")):
+        updated_cards = _ordered_cards(conn, task_id, approved)
+        dead_ids = {
+            c["cardId"] for c in updated_cards
+            if c["state"] == "rescue_failed"
+            or (c["state"] == "failed_exhausted" and (
+                not approved.get("rescueByLead") or c.get("reasonCode") == "upstream_dependency_failed"
+            ))
+        }
+        changed_cascade = True
+        while changed_cascade:
+            changed_cascade = False
+            for c in updated_cards:
+                if c["state"] == "queued" and any(dep in dead_ids for dep in (c.get("dependsOn") or ())):
+                    conn.execute(
+                        "UPDATE dispatch_pool_cards SET state='failed_exhausted', reason='upstream_dependency_failed' "
+                        "WHERE task_id=? AND card_id=? AND state='queued'",
+                        (task_id, c["cardId"]),
+                    )
+                    c["state"] = "failed_exhausted"
+                    c["reasonCode"] = "upstream_dependency_failed"
+                    dead_ids.add(c["cardId"])
+                    changed_cascade = True
     return card_state
 
 
@@ -593,7 +623,7 @@ def projection(conn, task_id, approved):
     """Return card status without private run keys, paths, or runner output."""
     cards = _ordered_cards(conn, task_id, approved)
     passed = sum(card["state"] in PASS_STATES for card in cards)
-    failed = sum(card["state"] in ("failed_exhausted", "rescue_failed") for card in cards)
+    failed = sum(card["state"] in ("failed_exhausted", "rescue_failed", "blocked_non_retryable") for card in cards)
     lead = approved.get("leadRole", "codex")
     exclusions = excluded_roles_map(conn, task_id)
     attempted = _rescue_attempted(conn, task_id)
@@ -604,8 +634,8 @@ def projection(conn, task_id, approved):
             cid = card["cardId"]
             if card["state"] != "failed_exhausted":
                 continue
-            if card["reasonCode"] == "verify_hook_config_invalid":
-                skip[cid] = "verify_hook_config_invalid"
+            if card["reasonCode"] in ("verify_hook_config_invalid", "upstream_dependency_failed"):
+                skip[cid] = card["reasonCode"]
             elif lead in exclusions.get(cid, set()):
                 skip[cid] = "lead_excluded_by_card"
             elif circuit:
@@ -624,6 +654,7 @@ def projection(conn, task_id, approved):
             {key: card[key] for key in ("cardId", "title", "assignedRole", "state", "attempt",
                                        "maxAttempts", "reasonCode", "eligibleRoles")}
             | ({"rescueSkippedReason": skip[card["cardId"]]} if card["cardId"] in skip else {})
+            | ({"dependsOn": list(card["dependsOn"])} if card.get("dependsOn") else {})
             | {"handedBack": card["state"] in PASS_STATES,
                "rescuedByLead": card["state"] in ("rescuing", "rescued_passed", "rescue_failed"),
                "attemptCount": card["attempt"],

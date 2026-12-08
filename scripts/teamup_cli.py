@@ -450,6 +450,8 @@ class Workbench:
                     "external_write_paths_required": "外部项目至少有一名写入端的 participants[].paths 需要包含文件或目录。",
                     "cli_write_paths_overlap": "participants[].paths 中存在重复或包含关系。",
                     "bad_card_timeout": "cards[].timeoutSeconds 须为 300 到 2700 秒的整数。",
+                    "invalid_cli_card_depends_on": "cards[].dependsOn 须引用同批次内已存在的其他 cardId（无自环、无重复，最多 8 项）。",
+                    "invalid_cli_card_depends_on_cycle": "cards[].dependsOn 存在循环依赖，请检查 DAG 有向无环图。",
                     "invalid_cli_card_verify_commands": "cards[].verifyCommands 仅允许 python/node/git 白名单命令，禁止 shell 元字符与 python -c；node 仅支持 `node --check <相对文件>` 或 `node <相对脚本> [参数]`（vite build 请用 `<temp>` 作 --outDir）。",
                 }
                 roles = {"codex", "antigravity", "kimicode", "kimiwork", "dsh", "opencode", "zcode"}
@@ -457,7 +459,7 @@ class Workbench:
                 allowed_fields = {
                     "modelOverrides", "effortOverrides", "executionModes",
                     "cards", "cardId", "title", "summary", "paths",
-                    "eligibleRoles", "maxAttempts", "verifyCommands", "timeoutSeconds", "handoffMode", "verifyPythonPath",
+                    "eligibleRoles", "maxAttempts", "verifyCommands", "timeoutSeconds", "handoffMode", "verifyPythonPath", "dependsOn",
                 }
                 details = {}
                 for field, accepted in (("role", roles), ("field", allowed_fields),
