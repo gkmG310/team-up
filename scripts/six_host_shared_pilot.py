@@ -1528,7 +1528,7 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
     from trisession.admin_auth import (_MODIFY_RIGHTS, _REPLACE_CHILD_RIGHTS,
                                       _path_access_is_protected, get_current_windows_token_identity,
                                       verify_protected_path)
-    from trisession.antigravity_bridge import plugin_files
+    from trisession.antigravity_bridge import desktop_plugin_directory, enrolled_desktop_profile, plugin_files
     caller = get_current_windows_token_identity()
     root = Path(root)
     profile = _SHARED_ROOT_RE.fullmatch(root.name)
@@ -1647,8 +1647,10 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
     publication['public']['plugins/kimiwork/teamup-kw-r9.zip'] = kw_archive.getvalue()
     pipe_name = assembled['shared']['coordinator_pipe'].rsplit('\\', 1)[-1]
     client = root / 'public' / 'client'
+    ag_directory = (desktop_plugin_directory(enrolled_desktop_profile(request['desktop_sid']))
+                    if profile[1] == 'Prod' else None)
     for name, value in plugin_files(client, client / 'runtime/python.exe', pipe_name,
-                                    request['service_sid'], shared=True).items():
+                                    request['service_sid'], shared=True, plugin_directory=ag_directory).items():
         publication['public']['plugins/antigravity/teamupagr9pilot/' + name] = value
     for kind, values in publication.items():
         owner = roots[kind]

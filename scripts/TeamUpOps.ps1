@@ -2,12 +2,12 @@
 .SYNOPSIS
     Zero-CLI self-service operations wrapper for Team up six-host Windows production deployments.
 .DESCRIPTION
-    Provides Status, Install, Retire, Start, Stop, and Heal operations
+    Provides Status, Install, Retire, Start, Stop, Heal, and RepairAntigravityPlugin operations
     aligned with C:\ProgramData\TeamUpR9SixProd-<8hex> while preserving High IL / UAC / ACL boundaries.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Status', 'Install', 'Upgrade', 'Retire', 'Start', 'Stop', 'Heal')]
+    [ValidateSet('Status', 'Install', 'Upgrade', 'Retire', 'Start', 'Stop', 'Heal', 'RepairAntigravityPlugin')]
     [string]$Action = 'Status',
 
     [string]$Tag = '',
@@ -702,6 +702,27 @@ function Get-RedactedHostReadiness {
     return $result
 }
 
+function Invoke-TeamUpAntigravityPlugin {
+    param([string]$DeploymentRoot, [switch]$Repair)
+    if (-not $DeploymentRoot) { return 'not_installed' }
+    if ($Repair -and (Test-IsAdministrator)) {
+        throw 'RepairAntigravityPlugin must run in the ordinary desktop PowerShell.'
+    }
+    $client = Join-Path $DeploymentRoot 'public\client'
+    $python = Join-Path $client 'runtime\python.exe'
+    $supervisor = Join-Path $client 'scripts\desktop_supervisor.py'
+    try {
+        Assert-TrustedProtectedPath -Path $python
+        Assert-TrustedProtectedPath -Path $supervisor
+        $switch = if ($Repair) { '--sync-antigravity-plugin' } else { '--check-antigravity-plugin' }
+        $value = (& $python -I -S -B $supervisor --root $DeploymentRoot $switch | Out-String) | ConvertFrom-Json
+        if ($value.status -cin @('current', 'updated', 'not_installed', 'antigravity_plugin_hooks_stale')) {
+            return $value.status
+        }
+    } catch {}
+    return 'antigravity_plugin_hooks_stale'
+}
+
 function Get-TeamUpStatusCard {
     param(
         [string]$DeploymentRoot,
@@ -874,6 +895,9 @@ function Get-TeamUpStatusCard {
             count  = $approvalProcs.Count
             pids   = @($approvalProcs | ForEach-Object { [int]$_.ProcessId })
         }
+        antigravityPlugin = if ($null -eq $ServiceStatesOverride) {
+            Invoke-TeamUpAntigravityPlugin -DeploymentRoot $DeploymentRoot
+        } else { 'unverified' }
         hostProcesses  = @($hostProcs | ForEach-Object {
             [ordered]@{
                 pid       = [int]$_.ProcessId
@@ -1360,6 +1384,7 @@ function Invoke-TeamUpRetire {
         $retiredName = (Split-Path -Leaf $rootFull) + '-retired-' + $stamp
         $retiredPath = Join-Path $ProgramData $retiredName
     }
+    # Desktop-local Antigravity launchers degrade safely when these target paths disappear.
     Rename-Item -LiteralPath $rootFull -NewName $retiredName -ErrorAction Stop
     Write-Output ('Retired deployment ' + $rootFull + ' -> ' + $retiredPath)
 }
@@ -1490,7 +1515,7 @@ if ($Action -eq 'Install') {
     $null = Test-TeamUpInstallPrerequisites -BundlePath $Bundle -RuntimeArchivePath $RuntimeArchive `
         -ExpectedManifestSha256 $ManifestSha256 -ExpectedLauncherSha256 $LauncherSha256
 }
-if ($Action -in @('Retire', 'Heal') -and -not $activeRoot) {
+if ($Action -in @('Retire', 'Heal', 'RepairAntigravityPlugin') -and -not $activeRoot) {
     throw ($Action + ' requires an active TeamUpR9SixProd-* deployment.')
 }
 $adminRequiredActions = @('Install', 'Retire', 'Heal')
@@ -1536,5 +1561,10 @@ switch ($Action) {
     }
     'Heal' {
         Invoke-TeamUpHeal -DeploymentRoot $activeRoot
+    }
+    'RepairAntigravityPlugin' {
+        $state = Invoke-TeamUpAntigravityPlugin -DeploymentRoot $activeRoot -Repair
+        [pscustomobject]@{status=$state} | ConvertTo-Json -Compress
+        if ($state -eq 'antigravity_plugin_hooks_stale') { exit 1 }
     }
 }

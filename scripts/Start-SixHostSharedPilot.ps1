@@ -287,10 +287,10 @@ from scripts.six_host_shared_pilot import (
     _read_initial_phase_input, _strict_phase_json, make_dsh_shared_plugin,
     make_kimi_plugin_manifests, make_opencode_client_config, shared_targets_digest,
 )
-from trisession.antigravity_bridge import plugin_files
+from trisession.antigravity_bridge import desktop_plugin_directory, enrolled_desktop_profile, plugin_files
 
 root, targets_file = map(Path, sys.argv[1:3])
-targets_sha, service_sid = sys.argv[3:5]
+targets_sha, service_sid, desktop_sid = sys.argv[3:6]
 targets = _strict_phase_json(_read_initial_phase_input(targets_file))
 if shared_targets_digest(targets) != targets_sha:
     raise ValueError("preload target snapshot differs")
@@ -326,14 +326,16 @@ write("kimicode/kimi.plugin.json", docs["kimicode"])
 # The native personal market registers this raw manifest. GUI ZIP conversion
 # rewrites the stdio launcher and drops the tasks service from registration.
 write("kimiwork/kimi.plugin.json", docs["kimiwork"])
-for name, value in plugin_files(client, client / "runtime/python.exe", pipe, service_sid, shared=True).items():
+ag_directory = desktop_plugin_directory(enrolled_desktop_profile(desktop_sid)) if production else None
+for name, value in plugin_files(client, client / "runtime/python.exe", pipe, service_sid, shared=True,
+                                plugin_directory=ag_directory).items():
     write("teamupagr9pilot/" + name, value)
 write("dsh-shared-plugin.tgz", make_dsh_shared_plugin(tag=tag,
     config_path=public / "dsh-shared-config.json", install=install))
 print('{"ok": true}')
 '@, [Text.UTF8Encoding]::new($false))
     Set-TrustedOwner $entry
-    $published = Invoke-Helper @($entry,$root,$preflightTargetFile,$preflight.targetsSha256,$serviceSid)
+    $published = Invoke-Helper @($entry,$root,$preflightTargetFile,$preflight.targetsSha256,$serviceSid,$desktopSid)
     if (-not $published.ok) { throw 'The five preload artifacts were not generated.' }
     Set-TrustedOwner (Join-Path $root 'public\preload')
 }
@@ -835,6 +837,27 @@ try {
         New-TeamUpDesktopTask $root $public
         $registeredTasks.Add('TeamUpDesktop')
         $productionInstalled = $true
+        $pluginState = 'antigravity_plugin_hooks_stale'
+        try {
+            # Let the enrolled LeastPrivilege desktop update its own existing Antigravity plugin.
+            # The installer never writes into the user's profile with its High IL token.
+            $desktopScheduler = New-Object -ComObject 'Schedule.Service'
+            $desktopScheduler.Connect()
+            $null = $desktopScheduler.GetFolder('\').GetTask('TeamUpDesktop').Run($null)
+            $desktopPython = Join-Path $client 'runtime\python.exe'
+            $desktopSupervisor = Join-Path $client 'scripts\desktop_supervisor.py'
+            $pluginDeadline = [DateTime]::UtcNow.AddSeconds(8)
+            do {
+                $check = & $desktopPython -I -S -B $desktopSupervisor --root $root --check-antigravity-plugin
+                $pluginState = ($check | ConvertFrom-Json).status
+                if ($pluginState -cin @('current','not_installed')) { break }
+                Start-Sleep -Milliseconds 500
+            } while ([DateTime]::UtcNow -lt $pluginDeadline)
+        } catch {}
+        if ($pluginState -cnotin @('current','not_installed')) {
+            Write-Warning 'antigravity_plugin_hooks_stale: run TeamUpOps -Action RepairAntigravityPlugin from the ordinary desktop.'
+        }
+        $global:LASTEXITCODE = 0
         Write-Host "Team up installed at $root. Start TeamUpCoordinator and TeamUpSigner after the five clients are installed."
         return
     }

@@ -792,6 +792,18 @@ def probe_local_ops_state(
             else:
                 host_configs[host] = {"present": True, "unverified": True, "reason": f"{host} 配置在位 · 无头 CLI 探活未就绪"}
 
+    ag_plugin_status = None
+    if pub is not None and re.fullmatch(r"TeamUpR9SixProd-[a-f0-9]{8}", pub.parent.name):
+        from .antigravity_bridge import desktop_plugin_status
+
+        try:
+            ag_plugin_status = desktop_plugin_status(pub)
+        except (OSError, ValueError, TypeError):
+            ag_plugin_status = "antigravity_plugin_hooks_stale"
+        if ag_plugin_status == "antigravity_plugin_hooks_stale":
+            host_configs["antigravity"] = {
+                "present": True, "needs_attention": True, "reason": ag_plugin_status,
+            }
     hosts_verified = bool(pub is not None and pub.is_dir() and cli_health is not None and bool(cli_roles))
     zprofile = pub.parent / "zcode-profile" if pub is not None else None
     zprofile_exists = False
@@ -833,6 +845,7 @@ def probe_local_ops_state(
             "TeamUpSigner": signer_state or "unverified",
         },
         "host_configs": host_configs,
+        "antigravity_plugin_status": ag_plugin_status,
         "lock_holders": [],
         "cli_health": sanitize_cli_health(cli_health) if cli_health else {},
     }

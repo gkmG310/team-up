@@ -1293,8 +1293,11 @@ with patch('trisession.lifecycle.transition_lifecycle',side_effect=lock), \
             self.assertIn(result["shared"]["service_sid"], args)
             for stage in ("PreToolUse", "PostToolUse"):
                 command = ag_hooks["teamup-protected-pilot"][stage][0]["hooks"][0]["command"]
-                self.assertIn("--shared-ledger", command)
-                self.assertIn(pipe_name, command)
+                self.assertTrue(command.startswith(f'"{agdir / "hook_launcher.cmd"}"'))
+            ag_launcher = (agdir / "hook_launcher.cmd").read_text(encoding="utf-8")
+            self.assertIn("--shared-ledger", ag_launcher)
+            self.assertIn(pipe_name, ag_launcher)
+            self.assertIn(result["shared"]["service_sid"], ag_launcher)
             dsh = make_dsh_client_config(result["shared"], result["endpoints"]["dsh"],
                                          result["client_secrets"]["dsh"], root=root, port=32123)
             self.assertTrue(dsh["guard"]["sharedLedgerPilot"])

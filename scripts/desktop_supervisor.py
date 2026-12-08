@@ -10,6 +10,7 @@ import argparse
 import ctypes
 from ctypes import wintypes
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -369,6 +370,15 @@ def _require_medium_desktop_session() -> int:
     return int(token.session_id)
 
 
+def _antigravity_plugin(root: Path, *, repair: bool) -> str:
+    from trisession.antigravity_bridge import desktop_plugin_status
+
+    try:
+        return desktop_plugin_status(root / "public", repair=repair)
+    except (OSError, ValueError, TypeError):
+        return "antigravity_plugin_hooks_stale"
+
+
 def run_supervisor(root: Path, tag: str) -> int:
     session_id = _require_medium_desktop_session()
     specs = _child_specs(root)
@@ -401,6 +411,7 @@ def run_supervisor(root: Path, tag: str) -> int:
 
     children = [_ManagedChild(name, cmd, cwd, req_console, ext_mutex) for name, cmd, cwd, req_console, ext_mutex in specs]
     try:
+        _antigravity_plugin(root, repair=True)
         while not stop_requested:
             if k32.WaitForSingleObject(stop_event, 0) == _WAIT_OBJECT_0:
                 break
@@ -426,12 +437,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Team up Medium-IL desktop supervisor")
     parser.add_argument("--root", required=True, help="Installed TeamUpR9SixProd-<tag> root directory")
     parser.add_argument("--signal-stop", action="store_true", help="Signal running supervisor for this root to stop")
+    plugin_action = parser.add_mutually_exclusive_group()
+    plugin_action.add_argument("--check-antigravity-plugin", action="store_true")
+    plugin_action.add_argument("--sync-antigravity-plugin", action="store_true")
     parser.add_argument("--deescalated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     root, tag = _validate_production_root(args.root)
     if args.signal_stop:
         signal_stop(tag)
         return 0
+    if args.check_antigravity_plugin or args.sync_antigravity_plugin:
+        if args.sync_antigravity_plugin:
+            _require_medium_desktop_session()
+        state = _antigravity_plugin(root, repair=args.sync_antigravity_plugin)
+        print(json.dumps({"status": state}))
+        return int(state == "antigravity_plugin_hooks_stale")
     if not args.deescalated:
         rc = _relaunch_with_lua_medium_token(root, tag)
         if rc is not None:
