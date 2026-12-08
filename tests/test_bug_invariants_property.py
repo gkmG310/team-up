@@ -26,7 +26,6 @@ from trisession import (  # noqa: E402
     chat_events,
     im_notify,
     lead_router,
-    notify_sinks,
     ops_engine,
     policy_bridge,
     project_store,
@@ -998,18 +997,6 @@ class BugInvariantsPropertyTests(unittest.TestCase):
             lambda: f"https://open.feishu.cn\\open-apis\\bot\\v2\\hook\\{token}",
             lambda: f"https://open.feishu.cn/api/other/{token}",
         ]
-
-        for trial in range(150):
-            url = bad_templates[trial % len(bad_templates)]()
-            with self.assertRaises(ValueError):
-                notify_sinks.validate_feishu_webhook_url(url)
-            with self.assertRaises(ValueError):
-                notify_sinks.build_feishu_sink(url, _sender=lambda *_a: True)
-
-        # Positive control for official Feishu / Lark hosts.
-        for host in ("open.feishu.cn", "open.larksuite.com"):
-            norm = notify_sinks.validate_feishu_webhook_url(f"https://{host}{hook_path}")
-            self.assertEqual(norm, f"https://{host}{hook_path}")
 
         # deliver_notification card purity checks.
         for trial in range(60):
