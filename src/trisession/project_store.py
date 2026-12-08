@@ -429,6 +429,59 @@ def create_project(
     return _row_to_project(row)
 
 
+def rename_project(conn: sqlite3.Connection, project_id: str, name: str) -> dict:
+    if not isinstance(project_id, str) or not _PROJECT_ID_RE.match(project_id):
+        raise ValueError("invalid_project_id")
+    clean_name = _non_empty_text(name, "name", MAX_NAME)
+    with _write_tx(conn):
+        existing = conn.execute(
+            "SELECT archived FROM projects WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        if existing is None or bool(existing[0]):
+            raise ValueError("unknown_project")
+        conn.execute(
+            "UPDATE projects SET name = ? WHERE project_id = ?",
+            (clean_name, project_id),
+        )
+        row = conn.execute(
+            """
+            SELECT project_id, name, workspace_path, repo_branch, archived, created_at
+            FROM projects
+            WHERE project_id = ?
+            """,
+            (project_id,),
+        ).fetchone()
+    assert row is not None
+    return _row_to_project(row)
+
+
+def archive_project(conn: sqlite3.Connection, project_id: str) -> dict:
+    if not isinstance(project_id, str) or not _PROJECT_ID_RE.match(project_id):
+        raise ValueError("invalid_project_id")
+    with _write_tx(conn):
+        existing = conn.execute(
+            "SELECT 1 FROM projects WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        if existing is None:
+            raise ValueError("unknown_project")
+        conn.execute(
+            "UPDATE projects SET archived = 1 WHERE project_id = ?",
+            (project_id,),
+        )
+        row = conn.execute(
+            """
+            SELECT project_id, name, workspace_path, repo_branch, archived, created_at
+            FROM projects
+            WHERE project_id = ?
+            """,
+            (project_id,),
+        ).fetchone()
+    assert row is not None
+    return _row_to_project(row)
+
+
 def assign_task_project(conn: sqlite3.Connection, task_id: str, project_id: str) -> dict:
     clean_task_id = _validate_task_id(task_id)
     if not isinstance(project_id, str) or not _PROJECT_ID_RE.match(project_id):
@@ -640,10 +693,27 @@ def list_workbench_task_states(conn: sqlite3.Connection) -> dict[str, dict]:
         FROM workbench_task_state
         """
     ).fetchall()
-    return {row[0]: {**_row_to_task_state(row), "origin_deployment": row[9], "has_snapshot": bool(row[10]),
-                     **({"request_id": row[7]} if row[7] else {}),
-                     **({"start_state": row[8]} if row[8] else {})}
-            for row in rows}
+    last_msgs = {
+        row[0]: row[1]
+        for row in conn.execute("SELECT task_id, MAX(created_at) FROM task_messages GROUP BY task_id")
+        if row[0] and row[1]
+    }
+    out: dict[str, dict] = {}
+    for row in rows:
+        base = _row_to_task_state(row)
+        last_msg = last_msgs.get(row[0], "")
+        updated = base["updated_at"] or ""
+        last_activity = max(updated, last_msg) if (updated or last_msg) else ""
+        out[row[0]] = {
+            **base,
+            "origin_deployment": row[9],
+            "has_snapshot": bool(row[10]),
+            **({"last_message_at": last_msg} if last_msg else {}),
+            **({"last_activity_at": last_activity} if last_activity else {}),
+            **({"request_id": row[7]} if row[7] else {}),
+            **({"start_state": row[8]} if row[8] else {}),
+        }
+    return out
 
 
 MAX_HISTORY_SNAPSHOT_BYTES = 128 * 1024

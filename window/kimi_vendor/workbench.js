@@ -97,6 +97,15 @@
   let chatPct = storedPct;
   splitPane.style.setProperty("--chat-pct", chatPct + "%");
 
+  const storedSidebarW = (() => {
+    try {
+      const n = Number(window.localStorage.getItem("teamup_sidebar_width"));
+      return Number.isFinite(n) && n >= 180 && n <= 440 ? n : 228;
+    } catch { return 228; }
+  })();
+  let sidebarWidth = storedSidebarW;
+  shell.style.setProperty("--sidebar-w", sidebarWidth + "px");
+
   const storedTier = (() => {
     try { return window.localStorage.getItem("teamup_v4_tier"); } catch { return null; }
   })();
@@ -153,6 +162,7 @@
   const chatCancelBtn = document.getElementById("chat-cancel-btn");
   const chatArchivedBadge = document.getElementById("chat-archived-badge");
   const taskRenameDialog = document.getElementById("task-rename-dialog");
+  const taskRenameLabel = document.getElementById("task-rename-label");
   const taskRenameForm = document.getElementById("task-rename-form");
   const taskRenameInput = document.getElementById("task-rename-input");
   const taskRenameStatus = document.getElementById("task-rename-status");
@@ -180,6 +190,7 @@
   const connBanner = document.getElementById("v4-conn-banner");
   const toastEl = document.getElementById("v4-toast");
   const taskEmptyHalo = document.getElementById("task-empty-halo");
+  const sidebarSplitter = document.getElementById("sidebar-splitter");
   const splitter = document.getElementById("todos-splitter");
   const boardUnfoldChat = document.getElementById("board-unfold-chat");
   const boardFullscreenBtn = document.getElementById("board-fullscreen-btn");
@@ -323,7 +334,7 @@
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
   const projects = [
-    { id: "proj-default", name: "当前工作区", workspacePath: "", repoBranch: "", collapsed: false, tasks: [] },
+    { id: "proj-default", name: "当前工作区", workspacePath: "", repoBranch: "", createdAt: "", collapsed: true, folderDeleted: false, showAllTasks: false, tasks: [] },
   ];
   let activeProjectId = "proj-default";
   let activeTaskId = "live-task";
@@ -1779,12 +1790,17 @@
         : Array.isArray(res.data) ? res.data : null;
       if (!list) break;
       for (const item of list) {
+        if (item?.created_at) {
+          const ts = parseActivityTs(item.created_at);
+          if (ts > parseActivityTs(task.lastActivityAt)) task.lastActivityAt = item.created_at;
+        }
         if (ingestChatRecord(task, item)) added = true;
       }
       if (!Number.isInteger(res.data.cursor) || res.data.cursor <= cursor) break;
       cursor = task.messageCursor = res.data.cursor;
       if (list.length < 500) break;
     }
+    if (added) renderSidebarTree();
     if (added && activeView === "task" && isCurrentlyViewing(projId, sentTaskId, taskRef)) {
       renderActiveWorkspace();
     }
@@ -2291,8 +2307,19 @@
   let renameTarget = null;
   function openTaskRename(proj, task) {
     if (!proj || !task || !taskRenameDialog || taskRenameDialog.open) return;
-    renameTarget = { projectId: proj.id, ref: resolveTaskRef(task) || task.id };
+    renameTarget = { kind: "task", projectId: proj.id, ref: resolveTaskRef(task) || task.id };
+    if (taskRenameLabel) taskRenameLabel.textContent = "重命名任务";
     taskRenameInput.value = displayTaskTitle(task);
+    taskRenameStatus.hidden = true;
+    taskRenameDialog.showModal();
+    taskRenameInput.select();
+  }
+
+  function openProjectRename(proj) {
+    if (!proj || !taskRenameDialog || taskRenameDialog.open) return;
+    renameTarget = { kind: "project", projectId: proj.id };
+    if (taskRenameLabel) taskRenameLabel.textContent = "重命名文件夹";
+    taskRenameInput.value = String(proj.name || "");
     taskRenameStatus.hidden = true;
     taskRenameDialog.showModal();
     taskRenameInput.select();
@@ -2413,11 +2440,34 @@
   taskRenameForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!renameTarget || taskRenameSave.disabled) return;
-    const { projectId, ref } = renameTarget;
+    const { kind, projectId, ref } = renameTarget;
     const title = taskRenameInput.value.trim();
     if (!title || Array.from(title).length > 120) {
       taskRenameStatus.textContent = "请输入 1–120 个字符";
       taskRenameStatus.hidden = false;
+      return;
+    }
+    if (kind === "project") {
+      taskRenameStatus.hidden = true;
+      taskRenameSave.disabled = taskRenameCancel.disabled = true;
+      try {
+        const result = await apiJson("/api/projects/rename", {
+          method: "POST", body: { project_id: projectId, name: title },
+        });
+        const targetProj = projects.find((p) => p.id === projectId);
+        if ((result.ok && result.data?.project) || result.unavailable) {
+          if (targetProj) targetProj.name = result.data?.project?.name || title;
+          renderSidebarTree();
+          if (activeView === "task") renderActiveWorkspace();
+          taskRenameDialog.close();
+          showToast("已重命名文件夹", "ok");
+        } else {
+          taskRenameStatus.textContent = "文件夹名称未保存";
+          taskRenameStatus.hidden = false;
+        }
+      } finally {
+        taskRenameSave.disabled = taskRenameCancel.disabled = false;
+      }
       return;
     }
     const manageSeq = ++taskManageSeq;
@@ -2608,7 +2658,7 @@
     });
     menu.append(archBtn);
 
-    const otherProjects = task.originDeployment ? [] : projects.filter((p) => p.id !== proj.id);
+    const otherProjects = task.originDeployment ? [] : projects.filter((p) => !p.folderDeleted && p.id !== proj.id);
     if (otherProjects.length) {
       menu.append(node("div", "移动到项目", "task-ctx-section"));
       for (const dest of otherProjects) {
@@ -2695,11 +2745,103 @@
     return row;
   }
 
+  function parseActivityTs(value) {
+    if (!value) return 0;
+    if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+    const parsed = Date.parse(String(value));
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  function taskActivityTs(task) {
+    if (!task) return 0;
+    const ref = resolveTaskRef(task) || task.id;
+    const st = ref ? serverTaskStates.get(ref) : null;
+    const lastEv = Array.isArray(task.events) && task.events.length ? task.events[task.events.length - 1] : null;
+    return Math.max(
+      parseActivityTs(task.lastActivityAt),
+      parseActivityTs(task.updatedAt),
+      parseActivityTs(task.createdAt),
+      parseActivityTs(st?.last_activity_at),
+      parseActivityTs(st?.last_message_at),
+      parseActivityTs(st?.updated_at),
+      parseActivityTs(lastEv?.ts || lastEv?.created_at),
+    );
+  }
+
+  function projectActivityTs(proj) {
+    if (!proj) return 0;
+    let latest = parseActivityTs(proj.createdAt);
+    for (const task of proj.tasks || []) {
+      if (task.archived) continue;
+      const ts = taskActivityTs(task);
+      if (ts > latest) latest = ts;
+    }
+    return latest;
+  }
+
+  async function deleteProjectFolder(proj) {
+    if (!proj || proj.folderDeleted) return;
+    if (window.confirm?.(`删除文件夹「${proj.name || proj.id}」？其历史会话将移至外层列表保留，不会删除本地目录。`) !== true) {
+      return;
+    }
+    const res = await apiJson("/api/projects/delete", {
+      method: "POST",
+      body: { project_id: proj.id },
+    });
+    if ((res.ok && res.data?.ok !== false) || res.unavailable) {
+      proj.folderDeleted = true;
+      proj.collapsed = true;
+      renderSidebarTree();
+      if (activeView === "task") renderActiveWorkspace();
+      showToast("已删除文件夹，历史会话保留在外层列表", "ok");
+    } else {
+      showToast("删除文件夹失败", "warn");
+    }
+  }
+
+  function openProjectContextMenu(proj, clientX, clientY) {
+    closeTaskContextMenu();
+    const menu = node("div", "", "task-context-menu");
+    menu.id = "project-context-menu";
+    menu.setAttribute("role", "menu");
+
+    const renameBtn = node("button", "重命名文件夹", "task-ctx-item");
+    renameBtn.type = "button";
+    renameBtn.addEventListener("click", () => {
+      closeTaskContextMenu();
+      openProjectRename(proj);
+    });
+    menu.append(renameBtn);
+
+    menu.append(node("div", "", "task-ctx-section"));
+    const delBtn = node("button", "删除文件夹", "task-ctx-item is-danger");
+    delBtn.type = "button";
+    delBtn.addEventListener("click", () => {
+      closeTaskContextMenu();
+      void deleteProjectFolder(proj);
+    });
+    menu.append(delBtn);
+
+    const hostRoot = document.querySelector(".workbench-v3") || document.body;
+    hostRoot.append(menu);
+    const maxW = typeof window.innerWidth === "number" ? window.innerWidth : 1280;
+    const maxH = typeof window.innerHeight === "number" ? window.innerHeight : 800;
+    const estH = Math.min(200, menu.offsetHeight || 96);
+    const x = Math.max(8, Math.min(Number(clientX) || 24, maxW - 210));
+    const y = Math.max(8, Math.min(Number(clientY) || 24, maxH - estH - 8));
+    menu.style.left = x + "px";
+    menu.style.top = y + "px";
+    taskContextMenuEl = menu;
+  }
+
   function renderSidebarTree() {
     if (pendingProject !== activeProjectId) void loadPendingDrafts();
     if (!projectTree) return;
     const nodes = [];
-    for (const proj of projects) {
+    const visibleProjects = projects
+      .filter((p) => !p.folderDeleted)
+      .sort((a, b) => projectActivityTs(b) - projectActivityTs(a));
+    for (const proj of visibleProjects) {
       const group = node("div", "", "project-group" + (proj.collapsed ? " is-collapsed" : ""));
       const head = node("button", "", "project-group-head");
       head.type = "button";
@@ -2708,7 +2850,7 @@
         proj.collapsed = !proj.collapsed;
         if (!proj.collapsed && proj.id !== activeProjectId) {
           activeProjectId = proj.id;
-          const visible = proj.tasks.filter((t) => !t.archived);
+          const visible = proj.tasks.filter((t) => !t.archived).sort((a, b) => taskActivityTs(b) - taskActivityTs(a));
           if (!visible.length && !proj.tasks.length) {
             createTaskInProject(proj.id);
             return;
@@ -2718,6 +2860,10 @@
         }
         renderSidebarTree();
       });
+      head.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        openProjectContextMenu(proj, ev.clientX, ev.clientY);
+      });
       group.append(head);
       if (proj.workspacePath && !proj.collapsed) {
         const metaText = proj.repoBranch ? `${proj.workspacePath} (${proj.repoBranch})` : proj.workspacePath;
@@ -2725,10 +2871,27 @@
       }
 
       const list = node("div", "", "project-task-list");
-      const activeTasks = proj.tasks.filter((t) => !t.archived);
-      const archivedTasks = proj.tasks.filter((t) => t.archived);
-      for (const task of activeTasks) {
+      const activeTasks = proj.tasks
+        .filter((t) => !t.archived)
+        .sort((a, b) => taskActivityTs(b) - taskActivityTs(a));
+      const archivedTasks = proj.tasks
+        .filter((t) => t.archived)
+        .sort((a, b) => taskActivityTs(b) - taskActivityTs(a));
+      const folded = activeTasks.length > 3 && !proj.showAllTasks;
+      const shownActive = folded ? activeTasks.slice(0, 3) : activeTasks;
+      for (const task of shownActive) {
         list.append(buildTaskNavRow(proj, task));
+      }
+      if (activeTasks.length > 3) {
+        const foldBtn = node("button", folded ? "···" : "收起", "task-fold-toggle");
+        foldBtn.type = "button";
+        foldBtn.title = folded ? `展开其余 ${activeTasks.length - 3} 个任务` : "收起任务列表";
+        foldBtn.setAttribute("aria-label", foldBtn.title);
+        foldBtn.addEventListener("click", () => {
+          proj.showAllTasks = !proj.showAllTasks;
+          renderSidebarTree();
+        });
+        list.append(foldBtn);
       }
       if (archivedTasks.length) {
         const archToggle = node("button", `${proj.showArchived ? "▾" : "▸"} 已归档 (${archivedTasks.length})`, "task-archive-toggle");
@@ -2747,6 +2910,24 @@
       group.append(list);
       nodes.push(group);
     }
+
+    const ungroupedEntries = [];
+    for (const proj of projects) {
+      if (!proj.folderDeleted) continue;
+      for (const task of proj.tasks) {
+        if (task.archived) continue;
+        ungroupedEntries.push({ proj, task });
+      }
+    }
+    ungroupedEntries.sort((a, b) => taskActivityTs(b.task) - taskActivityTs(a.task));
+    if (ungroupedEntries.length) {
+      const outerList = node("div", "", "sidebar-ungrouped-list" + (visibleProjects.length ? "" : " is-only"));
+      for (const { proj, task } of ungroupedEntries) {
+        outerList.append(buildTaskNavRow(proj, task));
+      }
+      nodes.push(outerList);
+    }
+
     projectTree.replaceChildren(...nodes);
     renderArchiveDrawer();
   }
@@ -2959,6 +3140,7 @@
 
   function buildDraftTask(projectId) {
     taskCounter += 1;
+    const nowIso = new Date().toISOString();
     const randPart = (typeof crypto !== "undefined" && crypto?.randomUUID)
       ? crypto.randomUUID().replace(/-/g, "")
       : (Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
@@ -2969,6 +3151,8 @@
       kind: "draft",
       title: "新任务",
       status: "draft",
+      createdAt: nowIso,
+      lastActivityAt: nowIso,
       events: [],
       draftTurns: [],
       discussionState: null,
@@ -2982,7 +3166,7 @@
 
   function createTaskInProject(projectId) {
     const proj = projects.find((p) => p.id === projectId) || projects[0];
-    proj.collapsed = false;
+    if (!proj.folderDeleted) proj.collapsed = false;
     const nextTask = buildDraftTask(proj.id);
     proj.tasks.unshift(nextTask);
     selectTask(proj.id, nextTask.id);
@@ -3061,7 +3245,10 @@
           name: p.name || name,
           workspacePath: p.workspace_path ?? workspacePath,
           repoBranch: p.repo_branch ?? repoBranch,
+          createdAt: p.created_at || new Date().toISOString(),
           collapsed: false,
+          folderDeleted: false,
+          showAllTasks: false,
           tasks: [buildDraftTask(pid)],
         };
         projects.push(proj);
@@ -3081,7 +3268,10 @@
         name,
         workspacePath,
         repoBranch,
+        createdAt: new Date().toISOString(),
         collapsed: false,
+        folderDeleted: false,
+        showAllTasks: false,
         tasks: [firstTask],
       };
       projects.push(localProj);
@@ -3106,24 +3296,37 @@
       : Array.isArray(res.data.items) ? res.data.items
       : Array.isArray(res.data) ? res.data : null;
     if (!list) return false;
+    const activeIds = new Set();
     for (const raw of list) {
       if (!raw || typeof raw !== "object") continue;
       const pid = raw.project_id || raw.id;
       if (!pid) continue;
+      activeIds.add(pid);
       const existing = projects.find((p) => p.id === pid);
       if (existing) {
         existing.name = raw.name || existing.name;
         existing.workspacePath = raw.workspace_path ?? existing.workspacePath ?? "";
         existing.repoBranch = raw.repo_branch ?? existing.repoBranch ?? "";
+        existing.createdAt = raw.created_at || existing.createdAt || "";
+        existing.folderDeleted = false;
       } else {
         projects.push({
           id: pid,
           name: raw.name || pid,
           workspacePath: raw.workspace_path || "",
           repoBranch: raw.repo_branch || "",
-          collapsed: false,
-          tasks: [buildDraftTask(pid)],
+          createdAt: raw.created_at || "",
+          collapsed: true,
+          folderDeleted: false,
+          showAllTasks: false,
+          tasks: [],
         });
+      }
+    }
+    for (const existing of projects) {
+      if (!activeIds.has(existing.id)) {
+        existing.folderDeleted = true;
+        existing.collapsed = true;
       }
     }
     if (seqBefore === taskManageSeq && res.data.taskStates && typeof res.data.taskStates === "object") {
@@ -3156,7 +3359,21 @@
           const isLivePrefixed = tid.toLowerCase().startsWith("live:");
           const bareRef = isLivePrefixed ? tid.slice(5) : tid;
           const looksLikeTaskRef = isLivePrefixed || bareRef.startsWith("TASK-");
-          const targetProj = projects.find((p) => p.id === st.project_id) || projects[0];
+          let targetProj = projects.find((p) => p.id === st.project_id);
+          if (!targetProj) {
+            targetProj = {
+              id: st.project_id,
+              name: "",
+              workspacePath: "",
+              repoBranch: "",
+              createdAt: "",
+              collapsed: true,
+              folderDeleted: true,
+              showAllTasks: false,
+              tasks: [],
+            };
+            projects.push(targetProj);
+          }
           const restoredTask = {
             id: looksLikeTaskRef ? "live:" + bareRef : tid,
             projectId: targetProj.id,
@@ -3167,6 +3384,8 @@
             status: looksLikeTaskRef ? (st.request_id && !st.origin_deployment ? "executing" : "done")
               : cliDraftStatus(st.start_state),
             archived: Boolean(st.archived),
+            updatedAt: st.updated_at || "",
+            lastActivityAt: st.last_activity_at || st.last_message_at || st.updated_at || "",
             originDeployment: typeof st.origin_deployment === "string" ? st.origin_deployment : "",
             hasSnapshot: Boolean(st.has_snapshot),
             events: [],
@@ -3183,6 +3402,11 @@
           continue;
         }
         applyLiveTerminal(existingTask, st.terminal_state);
+        if (st.updated_at) existingTask.updatedAt = st.updated_at;
+        const nextAct = st.last_activity_at || st.last_message_at || st.updated_at || "";
+        if (parseActivityTs(nextAct) > parseActivityTs(existingTask.lastActivityAt)) {
+          existingTask.lastActivityAt = nextAct;
+        }
         if (typeof st.origin_deployment === "string" && st.origin_deployment) {
           existingTask.originDeployment = st.origin_deployment;
         }
@@ -4673,6 +4897,33 @@
     splitter.addEventListener("keydown", (event) => {
       if (event.key === "ArrowLeft") { event.preventDefault(); updateSplit(chatPct - 3); }
       else if (event.key === "ArrowRight") { event.preventDefault(); updateSplit(chatPct + 3); }
+    });
+  }
+
+  if (sidebarSplitter) {
+    const updateSidebarW = (px) => {
+      sidebarWidth = Math.max(180, Math.min(440, Math.round(px)));
+      shell.style.setProperty("--sidebar-w", sidebarWidth + "px");
+      try { window.localStorage.setItem("teamup_sidebar_width", String(sidebarWidth)); } catch {}
+    };
+    sidebarSplitter.addEventListener("pointerdown", (event) => {
+      if (window.innerWidth < 1024) return;
+      event.preventDefault();
+      const rect = shell.getBoundingClientRect();
+      sidebarSplitter.classList.add("is-dragging");
+      const onMove = (moveEvent) => updateSidebarW(moveEvent.clientX - rect.left);
+      const onUp = () => {
+        sidebarSplitter.classList.remove("is-dragging");
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    });
+    sidebarSplitter.addEventListener("dblclick", () => updateSidebarW(228));
+    sidebarSplitter.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowLeft") { event.preventDefault(); updateSidebarW(sidebarWidth - 16); }
+      else if (event.key === "ArrowRight") { event.preventDefault(); updateSidebarW(sidebarWidth + 16); }
     });
   }
 
@@ -7493,7 +7744,7 @@
     const proj = findActiveProject();
     const task = findActiveTask();
     if (chatProjectTag) {
-      chatProjectTag.textContent = proj?.name || "";
+      chatProjectTag.textContent = (proj && !proj.folderDeleted) ? (proj.name || "") : "";
       chatProjectTag.title = chatProjectTag.textContent;
     }
     chatTaskTitle.textContent = displayTaskTitle(task);

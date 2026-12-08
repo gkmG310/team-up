@@ -98,6 +98,8 @@ CLI_PROOF_PATH = "/api/cli/proof"
 CLI_PROFILE_IMPORT_PATH = "/api/cli/profile/import-legacy"
 DIFF_PATH = "/api/diff"
 PROJECTS_PATH = "/api/projects"
+PROJECT_RENAME_PATH = "/api/projects/rename"
+PROJECT_DELETE_PATH = "/api/projects/delete"
 TASK_MESSAGES_RE = re.compile(r"^/api/tasks/([^/]+)/messages$")
 TASK_MANAGE_RE = re.compile(r"^/api/tasks/([^/]+)/manage$")
 TASK_GATE_DECIDE_RE = re.compile(r"^/api/tasks/([^/]+)/gates/([^/]+)/decide$")
@@ -3771,6 +3773,40 @@ def make_handler(
                 return
             self._draft_json(201, {"ok": True, "project": project, "scope": "workbench_project",
                                    "repositoryCheck": "at_dispatch"})
+
+        def _projects_rename_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            if not set(data) <= {"project_id", "name"} or "project_id" not in data or "name" not in data:
+                self._draft_error(400, "bad_project_rename_request")
+                return
+            try:
+                with db_lock, closing(self._open_db()) as conn:
+                    project = project_store.rename_project(conn, data["project_id"], data["name"])
+                    _synchronize_user_profile(conn)
+            except ValueError as exc:
+                code = str(exc) or "bad_project_rename_request"
+                self._draft_error(404 if code == "unknown_project" else 400, code)
+                return
+            self._draft_json(200, {"ok": True, "project": project})
+
+        def _projects_delete_post(self) -> None:
+            data = self._read_json_post()
+            if data is None:
+                return
+            if not set(data) <= {"project_id"} or "project_id" not in data:
+                self._draft_error(400, "bad_project_delete_request")
+                return
+            try:
+                with db_lock, closing(self._open_db()) as conn:
+                    project = project_store.archive_project(conn, data["project_id"])
+                    _synchronize_user_profile(conn)
+            except ValueError as exc:
+                code = str(exc) or "bad_project_delete_request"
+                self._draft_error(404 if code == "unknown_project" else 400, code)
+                return
+            self._draft_json(200, {"ok": True, "project": project})
 
         def _task_messages_get(self, raw_task_ref: str, query: str) -> None:
             if not self._workbench_origin(browser_read=True):
@@ -7629,6 +7665,12 @@ def make_handler(
                 return
             if path == PROJECTS_PATH:
                 self._projects_post()
+                return
+            if path == PROJECT_RENAME_PATH:
+                self._projects_rename_post()
+                return
+            if path == PROJECT_DELETE_PATH:
+                self._projects_delete_post()
                 return
             if match := TASK_MESSAGES_RE.fullmatch(path):
                 self._task_messages_post(match.group(1))
