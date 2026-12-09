@@ -87,20 +87,28 @@ class TeamUpApp:
         hosts: dict[str, Any] = {}
         cli_roles: dict[str, Any] = {}
         cred_hosts: list[dict[str, Any]] = []
+        configured_count = 0
+        ready_count = 0
         for role in SUPPORTED_ROLES:
             info = clis.get(role)
             st = info.status if info else "missing"
+            if info and info.configured:
+                configured_count += 1
+            if st == "ready":
+                ready_count += 1
+            action_hint = "none" if st == "ready" else ("wait_cooldown" if st == "cooldown" else "install_cli")
             hosts[role] = {
                 "status": st,
                 "reason": info.reason if info else "未检测到 CLI",
-                "suggestedAction": "none" if st == "ready" else "install_cli",
+                "suggestedAction": action_hint,
             }
             cli_roles[role] = {
                 "configured": bool(info and info.configured),
                 "pinVerified": bool(info and info.configured),
                 "status": st,
+                "reason": info.reason if info else "",
                 "trustMode": "pinned_sha256",
-                "availability": "on_demand",
+                "availability": "cooldown" if st == "cooldown" else "on_demand",
                 "mode": "headless_cli_on_demand",
                 "cacheStrategy": "task_scoped_session_reuse",
                 "version": (info.version if info and info.version else "local"),
@@ -110,18 +118,19 @@ class TeamUpApp:
                 "role": role,
                 "label": role,
                 "configured": bool(info and info.configured),
-                "verified": st == "ready",
+                "verified": bool(info and info.configured and st in ("ready", "cooldown")),
                 "desktopAvailable": st == "ready",
             })
         hosts["kimiwork"] = {"status": "ready", "reason": "桌面协作端", "suggestedAction": "none"}
 
+        overall_status = "degraded" if (configured_count > 0 and ready_count == 0) else "healthy"
         card: dict[str, Any] = {
             "deploymentId": DEPLOYMENT_ID,
             "version": VERSION,
             "runtime": self.runtime.name,
             "servicesOk": True,
             "servicesVerified": True,
-            "overallStatus": "healthy",
+            "overallStatus": overall_status,
             "recommendedAction": "none",
             "hosts": hosts,
             "cliHealth": {
@@ -570,6 +579,20 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "tasks": self.app.store.list_runs(archived=archived, project_id=q1("project_id"))}, close=is_cli)
                 return
             ref = q1("task") or q1("request")
+            if q1("inspect") in ("1", "true"):
+                if not ref:
+                    raise StoreError("bad_task_query", "inspect 需要指定 --task")
+                insp = self.app.store.get_run_inspect(ref, card_id=q1("card"))
+                mounts = insp.pop("readonlyMountTargets", [])
+                budget_deadline = time.monotonic() + 8.0
+                for c in insp.get("cards") or []:
+                    wt = c.get("worktreePath") or ""
+                    if wt and time.monotonic() < budget_deadline:
+                        c["worktreeDiffStat"] = self.app.runtime.worktree_diff_stat(wt, mounts)
+                    else:
+                        c["worktreeDiffStat"] = ""
+                self._send_json(insp, close=is_cli)
+                return
             if q1("retry_failed") in ("1", "true"):
                 self._send_json(self.app.store.get_retry_failed_spec(ref), close=is_cli)
                 return
@@ -670,7 +693,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             roles = {
                 r: {
                     "mode": modes.get(r, "cli"),
-                    "cliReady": bool(clis.get(r) and clis[r].configured),
+                    "cliReady": bool(clis.get(r) and clis[r].configured and clis[r].status == "ready"),
                     "desktopReady": False,
                     "desktopReason": "v0.3.0 统一使用 CLI 引擎",
                 }
@@ -1048,25 +1071,14 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "state": "queued", "taskRef": detail["taskRef"], "cardId": cid}, close=is_cli)
                 return
             if action == "accept":
-                detail = self.app.store.get_run_detail(ref)
-                if not detail:
-                    raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
-                if detail["status"] == "accepted":
-                    self._send_json({"ok": True, "taskRef": detail["taskRef"], "state": "approved", "requestId": (detail.get("finalApproval") or {}).get("requestId", ""), "reapplied": False}, close=is_cli)
-                    return
-                if not detail["collectReady"]:
-                    raise StoreError("task_not_collect_ready", "任务尚未就绪，无法验收合入", status=409)
-                proj = self.app.store.get_project(detail["projectId"])
-                passed_cards = [c for c in detail["cards"] if c["status"] == "passed" and c.get("commitSha")]
-                merge_res = self.app.runtime.merge_commits(Path(proj["workspace_path"]), detail["baseCommit"], passed_cards)
-                updated = self.app.store.mark_run_accepted(detail["taskRef"], merge_result=merge_res)
+                updated, merge_res, newly_accepted = self.app.store.accept_run_safely(ref, self.app.runtime)
                 self._send_json({
                     "ok": True,
                     "taskRef": updated["taskRef"],
                     "state": "approved",
                     "requestId": (updated.get("finalApproval") or {}).get("requestId", ""),
-                    "reapplied": True,
-                    "mergeResult": merge_res,
+                    "reapplied": newly_accepted,
+                    **({"mergeResult": merge_res} if merge_res else {}),
                 }, close=is_cli)
                 return
             if action in ("rename", "archive", "unarchive", "delete", "move"):

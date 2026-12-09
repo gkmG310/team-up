@@ -5,12 +5,15 @@ created/approved/retried or a worker finishes, so downstream DAG cards unlock in
 """
 from __future__ import annotations
 
+from dataclasses import replace as dc_replace
 import os
 from pathlib import Path
 import subprocess
 import threading
 import time
 from typing import Any, Callable
+
+from trisession.readable_diff import redact_secrets_only
 
 from .quota_bridge import QuotaAndModelBridge
 from .runtime import RuntimeAdapter, WorktreeHandle
@@ -68,6 +71,9 @@ class DispatchScheduler:
         worker_runner: Callable[..., Any] | None = None,
         incarnation_id: str = "",
         max_concurrency: int = 4,
+        fast_crash_window_sec: float = 600.0,
+        fast_crash_threshold: int = 2,
+        cooldown_sec: float = 900.0,
     ) -> None:
         self.store = store
         self.runtime = runtime
@@ -79,20 +85,124 @@ class DispatchScheduler:
         self._worker_runner = worker_runner or run_worker_cli
         self.incarnation_id = incarnation_id
         self.max_concurrency = max(1, int(max_concurrency))
+        self._fast_crash_window_sec = float(fast_crash_window_sec)
+        self._fast_crash_threshold = max(1, int(fast_crash_threshold))
+        self._cooldown_sec = float(cooldown_sec)
 
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._lock = threading.Lock()
         self._active_threads: dict[str, threading.Thread] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        self._role_fast_crashes: dict[str, list[float]] = {}
+        self._role_cooldown_until: dict[str, tuple[float, str]] = {}
         self._loop_thread: threading.Thread | None = None
 
     def clis(self) -> dict[str, HostCliInfo]:
-        return dict(self._clis)
+        now = time.monotonic()
+        with self._lock:
+            out: dict[str, HostCliInfo] = {}
+            for role, info in self._clis.items():
+                cd = self._role_cooldown_until.get(role)
+                if cd and cd[0] > now and info.configured and info.status == "ready":
+                    rem = int(cd[0] - now)
+                    out[role] = dc_replace(
+                        info,
+                        status="cooldown",
+                        reason=f"短时连续崩溃已熔断（剩余 {rem}s）: {cd[1]}",
+                    )
+                else:
+                    if cd and cd[0] <= now:
+                        self._role_cooldown_until.pop(role, None)
+                    out[role] = info
+            return out
 
     def refresh_clis(self) -> dict[str, HostCliInfo]:
         self._clis = discover_host_clis()
-        return dict(self._clis)
+        return self.clis()
+
+    @staticmethod
+    def _is_fast_infra_crash(outcome: Any) -> bool:
+        if outcome is None or outcome.completed:
+            return False
+        rc = str(outcome.reason_code or "")
+        infra_reason = (
+            rc.startswith("headless_cli_exit_")
+            or rc in ("headless_launch_failed", "headless_sandbox_failed", "headless_cli_failed")
+        )
+        return infra_reason and float(outcome.elapsed_sec or 0.0) < 30.0 and int(outcome.fs_changes or 0) <= 2
+
+    def _record_role_outcome(
+        self,
+        role: str,
+        outcome: Any,
+        *,
+        project_id: str = "",
+        task_ref: str = "",
+        turn: int = 0,
+        has_custom_override: bool = False,
+    ) -> bool:
+        """Update per-role fast-crash circuit breaker. Returns True if this outcome is a fast infra crash."""
+        # Only turn-0 default-config crashes count as host-level fast infra crashes
+        fast_crash = (turn == 0) and (not has_custom_override) and self._is_fast_infra_crash(outcome)
+        now = time.monotonic()
+        tripped_reason = ""
+        with self._lock:
+            if not fast_crash:
+                if outcome is not None and (outcome.completed or float(outcome.elapsed_sec or 0.0) >= 30.0):
+                    self._role_fast_crashes.pop(role, None)
+                    self._role_cooldown_until.pop(role, None)
+                return False
+            hist = [ts for ts in self._role_fast_crashes.get(role, []) if now - ts <= self._fast_crash_window_sec]
+            hist.append(now)
+            self._role_fast_crashes[role] = hist
+            if len(hist) >= self._fast_crash_threshold:
+                detail = self._best_summary(outcome)[:180] or str(outcome.reason_code or "fast_crash")
+                self._role_cooldown_until[role] = (now + self._cooldown_sec, detail)
+                self._role_fast_crashes[role] = []
+                tripped_reason = detail
+        if tripped_reason:
+            dur_lbl = f"{int(self._cooldown_sec // 60)} 分钟" if self._cooldown_sec >= 60 else f"{int(self._cooldown_sec)} 秒"
+            try:
+                self.store.emit_event(
+                    kind="worker_blocked",
+                    project_id=project_id,
+                    task_ref=task_ref,
+                    sender_role=role,
+                    text=f"{role} 连续短时崩溃，自动熔断 {dur_lbl}: {tripped_reason}",
+                    meta={"role": role, "cooldownSeconds": int(self._cooldown_sec)},
+                )
+            except Exception:
+                pass
+        return True
+
+    @staticmethod
+    def _best_summary(outcome: Any) -> str:
+        if outcome is None:
+            return ""
+        if (outcome.summary or "").strip():
+            return redact_secrets_only(str(outcome.summary).strip())[:600]
+        for tail in (outcome.stderr_tail, outcome.stdout_tail):
+            if tail and tail.strip():
+                lines = [ln.strip() for ln in tail.strip().splitlines() if ln.strip()]
+                if lines:
+                    return redact_secrets_only("\n".join(lines[-4:]))[:600]
+        return ""
+
+    @staticmethod
+    def _build_stats(outcome: Any, *, salvaged: bool = False) -> dict[str, Any]:
+        if outcome is None:
+            return {"salvaged": salvaged} if salvaged else {}
+        st: dict[str, Any] = {
+            "elapsedSec": outcome.elapsed_sec,
+            "cpuSeconds": outcome.cpu_seconds,
+            "fsChanges": outcome.fs_changes,
+            "stdoutTail": (outcome.stdout_tail or "")[-3072:],
+            "stderrTail": (outcome.stderr_tail or "")[-3072:],
+        }
+        if salvaged:
+            st["salvaged"] = True
+        return st
 
     def start(self) -> None:
         _, orphan_pids = self.store.recover_orphaned_dispatches(
@@ -139,8 +249,11 @@ class DispatchScheduler:
                     ev.set()
         self.wake()
 
-    def _ready_roles(self) -> set[str]:
+    def _configured_roles(self) -> set[str]:
         return {role for role, info in self._clis.items() if info.configured and info.status == "ready"}
+
+    def _ready_roles(self) -> set[str]:
+        return {role for role, info in self.clis().items() if info.configured and info.status == "ready"}
 
     def _role_priority(self, role: str) -> tuple[float, int]:
         # Higher quota first (negative for ascending sort), prefer non-zero quota
@@ -157,8 +270,9 @@ class DispatchScheduler:
             self._dispatch_available()
 
     def _dispatch_available(self) -> None:
+        # Only fail cards permanently when NO configured CLI exists (temporary cooldown keeps cards queued)
+        self.store.fail_unclaimable_tasks(self._configured_roles())
         ready = self._ready_roles()
-        self.store.fail_unclaimable_tasks(ready)
         if not ready:
             return
         # Pre-compute role priorities OUTSIDE the SQLite write lock so quota I/O never blocks DB tx
@@ -222,7 +336,7 @@ class DispatchScheduler:
                     dispatch_id,
                     passed=False,
                     reason_code="worktree_prepare_failed",
-                    summary=str(exc)[:400],
+                    summary=redact_secrets_only(str(exc))[:400],
                 )
                 return
 
@@ -237,6 +351,7 @@ class DispatchScheduler:
             rework_feedback = ""
             last_outcome = None
             last_verify = None
+            salvaged = False
 
             for turn in range(2):
                 if self._is_cancelled(dispatch_id, cancel_ev):
@@ -269,7 +384,55 @@ class DispatchScheduler:
                 if outcome.session_id:
                     session_id = outcome.session_id
 
+                is_fast_crash = self._record_role_outcome(
+                    role,
+                    outcome,
+                    project_id=job["projectId"],
+                    task_ref=job["taskRef"],
+                    turn=turn,
+                    has_custom_override=bool(job.get("modelOverride") or job.get("effortOverride")),
+                )
+
                 if not outcome.completed:
+                    # P0-2 Salvage Verify: if CLI timed out or stalled AFTER writing real code,
+                    # verify it against verifyCommands (or parsed completion when no verifyCommands).
+                    can_salvage = (
+                        outcome.reason_code in ("headless_timed_out", "headless_stalled")
+                        and not self._is_cancelled(dispatch_id, cancel_ev)
+                        and self.runtime.has_worktree_changes(handle)
+                        and (bool(job["verifyCommands"]) or bool(getattr(outcome, "parsed_completed", False)))
+                    )
+                    if can_salvage:
+                        self.store.mark_dispatch_runtime(dispatch_id, status="verifying")
+                        salvage_verify = self.runtime.run_verification(
+                            handle,
+                            job["verifyCommands"],
+                            job["verifyPythonPath"],
+                            cancel_check=lambda: self._is_cancelled(dispatch_id, cancel_ev),
+                        )
+                        last_verify = salvage_verify
+                        if salvage_verify.ok:
+                            salvaged = True
+                            break
+                        # Preserve task_cancelled and non-retryable verify_hook_config_invalid!
+                        fail_code = (
+                            salvage_verify.reason_code
+                            if salvage_verify.reason_code in ("task_cancelled", "verify_hook_config_invalid")
+                            else (outcome.reason_code or "headless_timed_out")
+                        )
+                        self.store.finish_dispatch(
+                            dispatch_id,
+                            passed=False,
+                            reason_code=fail_code,
+                            exit_code=outcome.exit_code,
+                            session_id=session_id,
+                            actual_model=outcome.actual_model,
+                            summary=self._best_summary(outcome),
+                            verify_failure=salvage_verify.failure,
+                            stats=self._build_stats(outcome),
+                        )
+                        return
+
                     self.store.finish_dispatch(
                         dispatch_id,
                         passed=False,
@@ -277,8 +440,10 @@ class DispatchScheduler:
                         exit_code=outcome.exit_code,
                         session_id=session_id,
                         actual_model=outcome.actual_model,
-                        summary=outcome.summary or outcome.stderr_tail[:400],
-                        stats={"elapsedSec": outcome.elapsed_sec, "cpuSeconds": outcome.cpu_seconds, "fsChanges": outcome.fs_changes},
+                        summary=self._best_summary(outcome),
+                        verify_failure=(last_verify.failure if turn > 0 and last_verify else None),
+                        stats=self._build_stats(outcome),
+                        is_infra_crash=is_fast_crash,
                     )
                     return
 
@@ -309,10 +474,14 @@ class DispatchScheduler:
                     exit_code=outcome.exit_code,
                     session_id=session_id,
                     actual_model=outcome.actual_model,
-                    summary=outcome.summary,
+                    summary=self._best_summary(outcome),
                     verify_failure=verify_res.failure,
-                    stats={"elapsedSec": outcome.elapsed_sec, "cpuSeconds": outcome.cpu_seconds, "fsChanges": outcome.fs_changes},
+                    stats=self._build_stats(outcome),
                 )
+                return
+
+            if self._is_cancelled(dispatch_id, cancel_ev):
+                self.store.finish_dispatch(dispatch_id, passed=False, reason_code="task_cancelled")
                 return
 
             # Strict exclusive_paths diff gate + clean commit
@@ -323,7 +492,7 @@ class DispatchScheduler:
                 summary_msg = (
                     f"越界文件: {', '.join(diff_res.out_of_scope_paths[:10])}"
                     if diff_res.out_of_scope_paths
-                    else (last_outcome.summary if last_outcome else "")
+                    else self._best_summary(last_outcome)
                 )
                 self.store.finish_dispatch(
                     dispatch_id,
@@ -333,35 +502,42 @@ class DispatchScheduler:
                     session_id=session_id,
                     actual_model=last_outcome.actual_model if last_outcome else "",
                     summary=summary_msg,
+                    stats=self._build_stats(last_outcome),
                 )
                 return
 
-            self.store.finish_dispatch(
+            if self._is_cancelled(dispatch_id, cancel_ev):
+                self.store.finish_dispatch(dispatch_id, passed=False, reason_code="task_cancelled")
+                return
+
+            final_summary = self._best_summary(last_outcome)
+            if salvaged:
+                final_summary = f"[超时/静默兜底验收通过] {final_summary}".strip()[:600]
+            settled = self.store.finish_dispatch(
                 dispatch_id,
                 passed=True,
                 exit_code=0,
                 commit_sha=diff_res.commit_sha,
                 session_id=session_id,
                 actual_model=last_outcome.actual_model if last_outcome else "",
-                summary=last_outcome.summary if last_outcome else "",
+                summary=final_summary,
                 delivery={
                     "changedPaths": diff_res.changed_paths,
                     "changedCount": len(diff_res.changed_paths),
                     "diffStats": diff_res.diff_stats,
                     "verifiedCount": last_verify.passed_count if last_verify else 0,
+                    "salvaged": salvaged,
                 },
-                stats={
-                    "elapsedSec": last_outcome.elapsed_sec if last_outcome else 0.0,
-                    "cpuSeconds": last_outcome.cpu_seconds if last_outcome else 0.0,
-                    "fsChanges": last_outcome.fs_changes if last_outcome else 0,
-                },
+                stats=self._build_stats(last_outcome, salvaged=salvaged),
             )
+            if not self._is_cancelled(dispatch_id, cancel_ev):
+                self._maybe_auto_accept_turbo(settled)
         except Exception as exc:
             self.store.finish_dispatch(
                 dispatch_id,
                 passed=False,
                 reason_code="headless_cli_failed",
-                summary=str(exc)[:400],
+                summary=redact_secrets_only(str(exc))[:400],
             )
         finally:
             if handle is not None and not keep_worktree_mounts_detached:
@@ -372,3 +548,27 @@ class DispatchScheduler:
             with self._lock:
                 self._cancel_events.pop(dispatch_id, None)
             self.wake()
+
+    def _maybe_auto_accept_turbo(self, detail: dict[str, Any]) -> None:
+        """In `turbo` mode, atomically auto-merge and accept when 100% of cards passed (0 failed)."""
+        if (
+            detail.get("approvalMode") != "turbo"
+            or detail.get("status") != "ready_to_accept"
+            or int(detail.get("failedCount") or 0) != 0
+            or int(detail.get("passedCount") or 0) <= 0
+            or int(detail.get("passedCount") or 0) != int(detail.get("totalCards") or 0)
+        ):
+            return
+        try:
+            self.store.accept_run_safely(detail["taskRef"], self.runtime, require_turbo_all_green=True)
+        except Exception as exc:
+            try:
+                self.store.emit_event(
+                    kind="workbench_sync",
+                    project_id=detail.get("projectId") or "",
+                    task_ref=detail.get("taskRef") or "",
+                    text=f"turbo 自动合入冲突，保留在待验收状态: {redact_secrets_only(str(exc))[:240]}",
+                    meta={"autoAcceptError": redact_secrets_only(str(exc))[:300]},
+                )
+            except Exception:
+                pass

@@ -14,6 +14,7 @@ import time
 from typing import Any, Callable
 
 from trisession.headless_job import run_headless_process
+from trisession.readable_diff import redact_secrets_only
 from trisession.repo_map import build_repo_map_summary
 
 from . import SUPPORTED_ROLES
@@ -41,6 +42,7 @@ class WorkerRunOutcome:
     session_id: str = ""
     actual_model: str = ""
     summary: str = ""
+    parsed_completed: bool = False
     elapsed_sec: float = 0.0
     cpu_seconds: float = 0.0
     output_bytes: int = 0
@@ -262,6 +264,7 @@ def build_worker_argv(
     model: str | None = None,
     effort: str | None = None,
     resume_session_id: str = "",
+    timeout_seconds: int = 1200,
 ) -> list[str]:
     role = cli.role
     exe = cli.exe
@@ -299,8 +302,10 @@ def build_worker_argv(
         if effort and not (model and _AGY_VARIANT_RE.search(model)):
             m_args.extend(["--effort", effort])
         argv = [
-            exe, *m_args, "--print", prompt, "--mode", "auto", "--sandbox",
-            "--disable-slash-commands", "--output-format", "stream-json",
+            exe, *m_args, "--print", prompt,
+            "--dangerously-skip-permissions", "--disable-slash-commands",
+            "--output-format", "stream-json",
+            "--print-timeout", f"{max(60, int(timeout_seconds)) + 30}s",
         ]
         if resume_session_id:
             argv.extend(["--conversation", resume_session_id])
@@ -429,12 +434,17 @@ def parse_worker_output(role: str, raw_stdout: bytes) -> tuple[bool, str, str, s
         has_error = False
         for ev in events:
             t = ev.get("type")
-            if t == "error" or ev.get("status") in ("failed", "FAILED", "error"):
-                has_error = True
-            if t in ("step_finish", "message.completed", "session.idle") or ev.get("status") in ("completed", "SUCCESS"):
-                completed = True
             props = ev.get("properties") if isinstance(ev.get("properties"), dict) else {}
             part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+            if t == "error" or ev.get("status") in ("failed", "FAILED", "error"):
+                has_error = True
+            if t in ("message.completed", "session.idle") or ev.get("status") in ("completed", "SUCCESS"):
+                completed = True
+            elif t == "step_finish":
+                step_reason = str(part.get("reason") or ev.get("reason") or "").lower()
+                # Intermediate tool-call steps emit reason="tool-calls"; do not treat them as turn completion
+                if step_reason not in ("tool-calls", "tool_calls", "length", "error", "cancelled"):
+                    completed = True
             cand_sid = ev.get("sessionID") or ev.get("session_id") or props.get("sessionID") or part.get("sessionID")
             if cand_sid:
                 sid = str(cand_sid)
@@ -500,10 +510,12 @@ def _fit_win32_cmdline(
     model: str | None,
     effort: str | None,
     resume_session_id: str,
+    timeout_seconds: int = 1200,
 ) -> list[str]:
     argv = build_worker_argv(
         cli, workspace=workspace, prompt=prompt,
         model=model, effort=effort, resume_session_id=resume_session_id,
+        timeout_seconds=timeout_seconds,
     )
     if os.name != "nt" or len(subprocess.list2cmdline(argv)) <= 30_000:
         return argv
@@ -514,6 +526,7 @@ def _fit_win32_cmdline(
         cand = build_worker_argv(
             cli, workspace=workspace, prompt=prompt[:mid],
             model=model, effort=effort, resume_session_id=resume_session_id,
+            timeout_seconds=timeout_seconds,
         )
         if len(subprocess.list2cmdline(cand)) <= 30_000:
             best = cand
@@ -546,6 +559,7 @@ def run_worker_cli(
         model=model,
         effort=effort,
         resume_session_id=resume_session_id,
+        timeout_seconds=timeout_seconds,
     )
     env = _child_env(cli.role, effort=effort, cli_info=cli)
     out_limit = 64 * 1024 * 1024 if cli.role in ("antigravity", "kimicode", "zcode") else 8 * 1024 * 1024
@@ -590,41 +604,48 @@ def run_worker_cli(
     stdout_bytes = res.stdout or b""
     stderr_bytes = res.stderr or b""
     out_bytes = max(last_stats["bytes"], len(stdout_bytes) + len(stderr_bytes))
-    stdout_tail = stdout_bytes[-2000:].decode("utf-8", errors="replace")
-    stderr_tail = stderr_bytes[-2000:].decode("utf-8", errors="replace")
+    # Redact wider 16 KiB window BEFORE slicing final 3072 chars so secrets straddling the boundary are still redacted
+    stdout_tail = redact_secrets_only(stdout_bytes[-16384:].decode("utf-8", errors="replace"))[-3072:] if stdout_bytes else ""
+    stderr_tail = redact_secrets_only(stderr_bytes[-16384:].decode("utf-8", errors="replace"))[-3072:] if stderr_bytes else ""
+    parsed_ok, sid, actual_model, raw_summary = parse_worker_output(cli.role, stdout_bytes)
+    summary = redact_secrets_only(raw_summary)[:600] if raw_summary else ""
 
     if res.status == "cancelled":
         return WorkerRunOutcome(
             completed=False, exit_code=res.exit_code, reason_code="task_cancelled",
+            session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
     if res.status in ("timeout", "timed_out"):
         return WorkerRunOutcome(
             completed=False, exit_code=res.exit_code, reason_code="headless_timed_out",
+            session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
     if res.status == "stalled":
         return WorkerRunOutcome(
             completed=False, exit_code=res.exit_code, reason_code="headless_stalled",
+            session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
     if res.status == "output_limit":
         return WorkerRunOutcome(
             completed=False, exit_code=res.exit_code, reason_code="headless_output_limit",
+            session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
     if res.status != "exited":
         return WorkerRunOutcome(
             completed=False, exit_code=res.exit_code, reason_code="headless_launch_failed",
+            session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
 
-    parsed_ok, sid, actual_model, summary = parse_worker_output(cli.role, stdout_bytes)
     combined_low = (stdout_tail + "\n" + stderr_tail).lower()
     if res.exit_code != 0:
         if "permission denied" in combined_low or "tool call denied" in combined_low:
@@ -635,7 +656,7 @@ def run_worker_cli(
             rc = f"headless_cli_exit_{res.exit_code}" if (res.exit_code or 0) > 0 else "headless_cli_failed"
         return WorkerRunOutcome(
             completed=False, exit_code=res.exit_code, reason_code=rc,
-            session_id=sid, actual_model=actual_model, summary=summary,
+            session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
@@ -646,13 +667,14 @@ def run_worker_cli(
         return WorkerRunOutcome(
             completed=False, exit_code=0, reason_code="headless_cli_failed",
             session_id=sid, actual_model=actual_model, summary=summary or stdout_tail[-400:],
+            parsed_completed=False,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
 
     return WorkerRunOutcome(
         completed=True, exit_code=0, reason_code="completed",
-        session_id=sid, actual_model=actual_model, summary=summary,
+        session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=True,
         elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
         fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
     )

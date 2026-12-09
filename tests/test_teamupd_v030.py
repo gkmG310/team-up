@@ -26,7 +26,7 @@ from teamupd.runtime import LocalWorktreeRuntime, MicroVMRuntime, _run_git
 from teamupd.scheduler import DispatchScheduler
 from teamupd.server import TeamUpApp, TeamUpHTTPServer
 from teamupd.store import StoreError, TeamUpStore
-from teamupd.workers import HostCliInfo, WorkerRunOutcome, parse_worker_output
+from teamupd.workers import HostCliInfo, WorkerRunOutcome, build_worker_argv, parse_worker_output
 
 
 def _init_git_repo(path: Path) -> str:
@@ -554,6 +554,208 @@ class TestLocalWorktreeRuntimeAndE2E(unittest.TestCase):
         self.assertTrue(qp["ok"])
         md = qb.get_models(force_refresh=False)
         self.assertTrue(md["ok"])
+
+    def test_p0_1_string_verify_commands_junction_node_and_upfront_dryrun_validation(self) -> None:
+        rt = LocalWorktreeRuntime()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            repo = tmp_p / "repo"
+            base = _init_git_repo(repo)
+            store = TeamUpStore(tmp_p / "teamup.sqlite3")
+            proj = store.create_project(name="VerifyCheck", workspace_path=str(repo))
+
+            # 1) Disallowed executable, path-separator allowlist bypass, shell injection & malformed dict rejected UPFRONT
+            for bad_cmd in (
+                ["powershell -c echo hi"],
+                ["python -c 'print(1)' && whoami"],
+                ["npm --version&&whoami"],
+                [["npm", "--version&whoami"]],
+                [[r"C:\evil\pytest.exe", "-q"]],
+                [{"command": "python -m pytest", "cwd": ".."}],
+                [{"command": [""]}],
+                [{"command": "python -V", "timeoutSeconds": []}],
+            ):
+                with self.assertRaises(StoreError) as ctx:
+                    store._validate_dag_and_paths([{"cardId": "c1", "title": "C1", "paths": ["app.py"], "verifyCommands": bad_cmd}])
+                self.assertEqual(ctx.exception.code, "invalid_cli_card_verify_commands")
+
+            # 2) Valid string verifyCommands (including JS tool inside mounted junction) accepted and pass natively!
+            shared_deps = tmp_p / "shared_deps"
+            shared_deps.mkdir()
+            (shared_deps / "check_ok.js").write_text("console.log('JUNCTION_OK');\n", encoding="utf-8")
+            valid_cmds = [
+                "python -m pytest -q test_app.py",
+                "node .deps/check_ok.js",
+            ]
+            norm = store._validate_dag_and_paths([{"cardId": "c1", "title": "C1", "paths": ["app.py"], "verifyCommands": valid_cmds}])
+            self.assertEqual(len(norm[0]["verifyCommands"]), 2)
+
+            handle = rt.prepare_worktree(repo, base, tmp_p / "wt_str", "teamup/v/str", [{"target": ".deps", "source": str(shared_deps)}])
+            try:
+                vres = rt.run_verification(handle, valid_cmds, [])
+                self.assertTrue(vres.ok, vres.failure)
+                self.assertEqual(vres.passed_count, 2)
+            finally:
+                rt.cleanup_worktree(handle)
+
+    def test_p0_2_agy_flags_salvage_verify_and_turbo_auto_merge(self) -> None:
+        # 1) agy argv uses --dangerously-skip-permissions + --print-timeout (timeout+30s) and drops --mode auto
+        agy_cli = HostCliInfo(role="antigravity", configured=True, exe=r"C:\fake\agy.exe", status="ready")
+        argv = build_worker_argv(agy_cli, workspace=Path(r"D:\tmp\wt"), prompt="hello", timeout_seconds=900)
+        self.assertIn("--dangerously-skip-permissions", argv)
+        self.assertIn("--print-timeout", argv)
+        self.assertIn("930s", argv)
+        self.assertNotIn("--mode", argv)
+        self.assertNotIn("--sandbox", argv)
+        # opencode intermediate tool-calls step_finish must NOT mark parsed_completed=True
+        oc_mid, _, _, _ = parse_worker_output("opencode", b'{"type":"step_finish","sessionID":"s1","part":{"reason":"tool-calls"}}\n')
+        self.assertFalse(oc_mid)
+
+        # 2) Timed-out worker with 100% green code -> Salvage Verify promotes to green -> turbo auto-merges to accepted!
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            repo = tmp_p / "repo"
+            base = _init_git_repo(repo)
+            data_dir = tmp_p / "data"
+            store = TeamUpStore(data_dir / "teamup.sqlite3")
+            proj = store.create_project(name="TurboSalvage", workspace_path=str(repo))
+            rt = LocalWorktreeRuntime()
+            qb = QuotaAndModelBridge()
+
+            def hanging_worker(cli, *, workspace, prompt, **kw):
+                (workspace / "app.py").write_text("def add(a, b):\n    return a + b\ndef salvaged():\n    return 42\n", encoding="utf-8")
+                return WorkerRunOutcome(
+                    completed=False, exit_code=1, reason_code="headless_timed_out",
+                    elapsed_sec=1200.0, cpu_seconds=42.0, fs_changes=8,
+                    stdout_tail="wrote salvaged() and hung on mcp\n", stderr_tail="",
+                )
+
+            fake_clis = {"antigravity": HostCliInfo(role="antigravity", configured=True, exe="agy.exe", status="ready")}
+            sched = DispatchScheduler(store=store, runtime=rt, data_root=data_dir, quota_bridge=qb, clis=fake_clis, worker_runner=hanging_worker)
+            sched.start()
+            try:
+                run = store.create_run(
+                    project_id=proj["project_id"], title="Turbo Salvage", base_commit=base,
+                    approval_mode="turbo",
+                    cards=[{
+                        "cardId": "c-salvage", "title": "Salvage", "paths": ["app.py"],
+                        "eligibleRoles": ["antigravity"],
+                        "verifyCommands": ["python -m pytest -q test_app.py"],
+                    }],
+                )
+                sched.wake()
+                deadline = time.monotonic() + 20.0
+                detail = None
+                while time.monotonic() < deadline:
+                    detail = store.get_run_detail(run["taskRef"])
+                    if detail["status"] == "accepted":
+                        break
+                    time.sleep(0.15)
+                self.assertEqual(detail["status"], "accepted", detail)
+                self.assertIn("def salvaged", (repo / "app.py").read_text(encoding="utf-8"))
+
+                # P1-4 inspect endpoint data has salvaged=True & persisted stdoutTail!
+                insp = store.get_run_inspect(run["taskRef"], card_id="c-salvage")
+                self.assertEqual(len(insp["cards"]), 1)
+                d0 = insp["cards"][0]["dispatches"][0]
+                self.assertTrue(d0["salvaged"])
+                self.assertIn("wrote salvaged()", d0["stdoutTail"])
+
+                # Negative guard: timed-out worker with NO verifyCommands and parsed_completed=False MUST NOT salvage!
+                def unverified_hang(cli, *, workspace, prompt, **kw):
+                    (workspace / "other.py").write_text("UNVERIFIED = 1\n", encoding="utf-8")
+                    return WorkerRunOutcome(
+                        completed=False, exit_code=1, reason_code="headless_timed_out",
+                        parsed_completed=False, elapsed_sec=1200.0, fs_changes=3, stdout_tail="halfway\n",
+                    )
+
+                sched._worker_runner = unverified_hang
+                run2 = store.create_run(
+                    project_id=proj["project_id"], title="NoVerifyHang", base_commit=base,
+                    approval_mode="auto",
+                    cards=[{
+                        "cardId": "c-noverify", "title": "NoVerify", "paths": ["other.py"],
+                        "eligibleRoles": ["antigravity"], "maxAttempts": 1, "verifyCommands": [],
+                    }],
+                )
+                sched.wake()
+                deadline = time.monotonic() + 15.0
+                d2 = None
+                while time.monotonic() < deadline:
+                    d2 = store.get_run_detail(run2["taskRef"])
+                    if d2["poolTerminal"]:
+                        break
+                    time.sleep(0.15)
+                self.assertEqual(d2["status"], "failed", d2)
+            finally:
+                sched.stop()
+
+    def test_p0_3_role_circuit_breaker_and_fast_crash_attempt_refund(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            repo = tmp_p / "repo"
+            base = _init_git_repo(repo)
+            data_dir = tmp_p / "data"
+            store = TeamUpStore(data_dir / "teamup.sqlite3")
+            proj = store.create_project(name="CircuitBreaker", workspace_path=str(repo))
+            rt = LocalWorktreeRuntime()
+            qb = QuotaAndModelBridge()
+
+            def mixed_worker(cli, *, workspace, prompt, **kw):
+                if cli.role == "zcode":
+                    return WorkerRunOutcome(
+                        completed=False, exit_code=1, reason_code="headless_cli_exit_1",
+                        elapsed_sec=8.4, fs_changes=1, stderr_tail="TypeError: fetch failed\n",
+                    )
+                (workspace / "app.py").write_text("def add(a, b):\n    return a + b\nOK = True\n", encoding="utf-8")
+                return WorkerRunOutcome(completed=True, exit_code=0, summary="opencode ok", elapsed_sec=35.0, fs_changes=2)
+
+            fake_clis = {
+                "zcode": HostCliInfo(role="zcode", configured=True, exe="zcode.exe", status="ready"),
+                "opencode": HostCliInfo(role="opencode", configured=True, exe="oc.exe", status="ready"),
+            }
+            # Trip after 1 fast crash for test speed? Use production threshold=2 across 2 cards or direct record
+            sched = DispatchScheduler(
+                store=store, runtime=rt, data_root=data_dir, quota_bridge=qb,
+                clis=fake_clis, worker_runner=mixed_worker,
+                fast_crash_threshold=2, cooldown_sec=600.0,
+            )
+            # Force zcode priority first so it claims c1 and crashes in 8.4s -> attempt refunded -> opencode wins!
+            sched._role_priority = lambda r: (0 if r == "zcode" else 1, 0)
+            sched.start()
+            try:
+                run = store.create_run(
+                    project_id=proj["project_id"], title="CB Test", base_commit=base,
+                    approval_mode="auto",
+                    cards=[
+                        {"cardId": "c1", "title": "C1", "paths": ["app.py"], "eligibleRoles": ["zcode", "opencode"], "maxAttempts": 1},
+                        {"cardId": "c2", "title": "C2", "paths": ["other.py"], "eligibleRoles": ["zcode"], "maxAttempts": 1, "dependsOn": ["c1"]},
+                    ],
+                )
+                sched.wake()
+                # Wait until c1 passes on opencode (proving zcode's 8.4s crash did NOT burn maxAttempts=1!)
+                deadline = time.monotonic() + 20.0
+                c1_passed = False
+                while time.monotonic() < deadline:
+                    det = store.get_run_detail(run["taskRef"])
+                    if det["cards"][0]["status"] == "passed":
+                        c1_passed = True
+                        break
+                    time.sleep(0.15)
+                self.assertTrue(c1_passed)
+                self.assertEqual(det["cards"][0]["assignedRole"], "opencode")
+                # Wait briefly for zcode to crash once more on c2 -> trips zcode into cooldown!
+                deadline2 = time.monotonic() + 10.0
+                while time.monotonic() < deadline2:
+                    if sched.clis()["zcode"].status == "cooldown":
+                        break
+                    time.sleep(0.15)
+                self.assertEqual(sched.clis()["zcode"].status, "cooldown")
+                # c2 must stay queued during temporary cooldown (not prematurely failed!)
+                det2 = store.get_run_detail(run["taskRef"])
+                self.assertEqual(det2["cards"][1]["status"], "queued")
+            finally:
+                sched.stop()
 
 
 if __name__ == "__main__":

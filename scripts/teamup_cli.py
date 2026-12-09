@@ -153,6 +153,9 @@ def parser():
     tail = tasks.add_parser("tail", help="只读查看运行中卡片的实时进度摘要与尾部输出")
     tail.add_argument("--task", required=True)
     tail.add_argument("--card", help="可选指定单张卡片 ID")
+    insp = tasks.add_parser("inspect", help="只读诊断任务单卡失败原因、verifyFailure、worktree diff --stat 与日志尾部")
+    insp.add_argument("--task", required=True)
+    insp.add_argument("--card", help="可选指定单张卡片 ID")
     for action in ("rename", "archive", "unarchive", "say", "cancel", "accept"):
         task = tasks.add_parser(action)
         task.add_argument("--task", required=True)
@@ -935,6 +938,15 @@ def run(args, wb):
             query = {"list": "1", "archived": "1" if args.archived else "0"}
             if args.project:
                 query["project_id"] = args.project
+            return wb.call("/api/cli/tasks", query=query)
+        if args.action == "inspect":
+            if not re.fullmatch(r"(?:TASK-[A-F0-9]{8}|start-[0-9a-fA-F]{32})", args.task):
+                raise CliError("bad_task_query")
+            query = {"task": args.task, "inspect": "1"}
+            if args.card is not None:
+                if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", args.card):
+                    raise CliError("bad_task_query")
+                query["card"] = args.card
             return wb.call("/api/cli/tasks", query=query)
         if args.action == "retry-failed":
             if not re.fullmatch(r"TASK-[A-F0-9]{8}", args.task):

@@ -20,8 +20,10 @@ from typing import Any, Callable
 import uuid
 
 from trisession.dispatch_spec import normalize_exclusive_path, paths_overlap
+from trisession.readable_diff import redact_secrets_only
 
 from . import DEPLOYMENT_ID, SUPPORTED_ROLES
+from .runtime import ALLOWED_VERIFY_EXECUTABLES, validate_verify_commands
 
 TERMINAL_TASK_STATES = frozenset(("passed", "failed_exhausted", "blocked_failed", "cancelled"))
 TERMINAL_RUN_STATES = frozenset(("accepted", "failed", "cancelled"))
@@ -30,7 +32,7 @@ NON_RETRYABLE_REASONS = frozenset((
     "upstream_dependency_failed",
     "task_cancelled",
 ))
-MAX_INFRA_RETRIES = 2
+MAX_INFRA_RETRIES = 3
 
 REASON_ZH: dict[str, str] = {
     "completed": "已完成",
@@ -294,6 +296,8 @@ class TeamUpStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._accept_locks_guard = threading.Lock()
+        self._accept_locks: dict[str, threading.Lock] = {}
         self._on_event = on_event
         self._live_progress: dict[str, dict[str, Any]] = {}
         self._init_db()
@@ -644,9 +648,15 @@ class TeamUpStore:
             if not eligible:
                 eligible = list(SUPPORTED_ROLES)
             deps = [str(d).strip() for d in (raw.get("dependsOn") or []) if str(d).strip()]
-            v_cmds = raw.get("verifyCommands") or []
-            if not isinstance(v_cmds, list):
-                raise StoreError("invalid_cli_card_verify_commands", f"卡片 {cid} 的 verifyCommands 必须是数组")
+            v_cmds = raw["verifyCommands"] if "verifyCommands" in raw else []
+            try:
+                v_cmds = validate_verify_commands(v_cmds)
+            except ValueError as exc:
+                raise StoreError(
+                    "invalid_cli_card_verify_commands",
+                    f"卡片 {cid} 的 verifyCommands 配置无效: {exc}",
+                    details={"cardId": cid, "allowedExecutables": sorted(ALLOWED_VERIFY_EXECUTABLES)},
+                ) from exc
             v_py = raw.get("verifyPythonPath") or []
             if isinstance(v_py, str):
                 v_py = [v_py]
@@ -725,7 +735,7 @@ class TeamUpStore:
         base_commit: str = "",
         cards: list[dict[str, Any]],
         request_id: str = "",
-        approval_mode: str = "auto",
+        approval_mode: str | None = None,
         allow_partial: bool = True,
         spec: dict[str, Any] | None = None,
         model_overrides: dict[str, str] | None = None,
@@ -742,7 +752,14 @@ class TeamUpStore:
         run_id = uuid.uuid4().hex
         task_ref = _new_ref("TASK", 8)
         now = utcnow()
-        policy = str(approval_mode or self.get_setting("approval_policy", "auto") or "auto").lower()
+        raw_policy = approval_mode if (approval_mode is not None and str(approval_mode).strip()) else (
+            self.get_setting("approval_policy", "auto") or "auto"
+        )
+        policy = str(raw_policy).strip().lower()
+        if policy == "default":
+            policy = "auto"
+        if policy not in ("auto", "strict", "turbo"):
+            raise StoreError("invalid_policy", f"无效的审批策略: {raw_policy}")
         initial_status = "pending_approval" if policy == "strict" else "running"
 
         with self._tx() as (conn, pending):
@@ -899,7 +916,9 @@ class TeamUpStore:
                     if not candidates:
                         continue
 
-                    # Role rotation: strongly prefer roles that haven't failed on this card yet
+                    # Role rotation: strongly prefer roles that haven't failed on this card yet.
+                    # If fresh eligible roles exist in available_roles (just currently busy), wait instead of
+                    # immediately re-feeding the card back to the role that just failed on it.
                     failed_roles = {
                         d["role"]
                         for d in conn.execute(
@@ -909,7 +928,16 @@ class TeamUpStore:
                         ).fetchall()
                     }
                     fresh_candidates = [r for r in candidates if r not in failed_roles]
-                    pool = fresh_candidates or candidates
+                    if fresh_candidates:
+                        pool = fresh_candidates
+                    else:
+                        has_busy_fresh = any(
+                            r in available_roles and r not in excluded and r not in failed_roles
+                            for r in eligible
+                        )
+                        if has_busy_fresh:
+                            continue
+                        pool = candidates
                     if role_priority:
                         pool.sort(key=role_priority)
                     chosen_role = pool[0]
@@ -1018,6 +1046,7 @@ class TeamUpStore:
         verify_failure: dict[str, Any] | None = None,
         delivery: dict[str, Any] | None = None,
         stats: dict[str, Any] | None = None,
+        is_infra_crash: bool = False,
     ) -> dict[str, Any]:
         """Single-transaction settlement of dispatch -> task -> downstream DAG -> run."""
         self.clear_live_progress(dispatch_id)
@@ -1081,18 +1110,27 @@ class TeamUpStore:
                         meta={"cardId": card_id, "dispatchId": dispatch_id, "commitSha": commit_sha},
                     )
                 else:
-                    infra = code_norm == "headless_runner_interrupted" and int(task["infra_retries"]) < MAX_INFRA_RETRIES
+                    infra = (
+                        (code_norm == "headless_runner_interrupted" or is_infra_crash)
+                        and code_norm not in NON_RETRYABLE_REASONS
+                        and int(task["infra_retries"]) < MAX_INFRA_RETRIES
+                    )
                     can_retry = (
                         code_norm not in NON_RETRYABLE_REASONS
                         and int(task["attempt"]) < int(task["max_attempts"])
                     )
                     if infra:
-                        # Do not burn a worker attempt on daemon restart interruption
+                        # Do not burn a worker attempt on daemon restart or <30s fast host infra crash
                         conn.execute(
                             "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
                             "attempt = MAX(0, attempt - 1), infra_retries = infra_retries + 1, "
-                            "reason_code = ?, reason_zh = ?, updated_at = ? WHERE run_id = ? AND card_id = ?",
-                            (code_norm, zh_norm, now, run_id, card_id),
+                            "reason_code = ?, reason_zh = ?, verify_failure_json = ?, updated_at = ? "
+                            "WHERE run_id = ? AND card_id = ?",
+                            (
+                                code_norm, zh_norm,
+                                _json_dumps(verify_failure) if verify_failure else None,
+                                now, run_id, card_id,
+                            ),
                         )
                     elif can_retry:
                         conn.execute(
@@ -1369,7 +1407,7 @@ class TeamUpStore:
             conn.execute(
                 "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
                 "delivery_json = NULL, verify_failure_json = NULL, excluded_roles_json = ?, "
-                "max_attempts = ?, reason_code = 'pool_card_retry_requested', reason_zh = '人工单卡重试切池', "
+                "max_attempts = ?, infra_retries = 0, reason_code = 'pool_card_retry_requested', reason_zh = '人工单卡重试切池', "
                 "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
                 (_json_dumps(sorted(excluded)), new_max, now, run_id, card_id),
             )
@@ -1399,6 +1437,61 @@ class TeamUpStore:
             )
             detail = self._project_run_detail_conn(conn, row["task_ref"])
         return detail, pids, cancelled_ids
+
+    def _get_accept_lock(self, task_ref: str) -> threading.Lock:
+        with self._accept_locks_guard:
+            lk = self._accept_locks.get(task_ref)
+            if lk is None:
+                lk = threading.Lock()
+                self._accept_locks[task_ref] = lk
+            return lk
+
+    def accept_run_safely(
+        self,
+        ref: str,
+        runtime: Any,
+        *,
+        require_turbo_all_green: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
+        """Serialized, race-free accept + merge shared by manual Accept and turbo auto-accept.
+
+        Returns (detail, merge_result_or_none, newly_accepted).
+        """
+        initial = self.get_run_detail(ref)
+        if not initial:
+            raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+        lk = self._get_accept_lock(initial["taskRef"])
+        with lk:
+            detail = self.get_run_detail(initial["taskRef"])
+            if not detail:
+                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+            if detail["status"] == "accepted":
+                return detail, detail.get("mergeResult"), False
+            if detail["status"] != "ready_to_accept":
+                if require_turbo_all_green:
+                    return detail, None, False
+                raise StoreError("task_not_collect_ready", "任务尚未就绪，无法验收合入", status=409)
+            if require_turbo_all_green:
+                if (
+                    detail.get("approvalMode") != "turbo"
+                    or int(detail.get("failedCount") or 0) != 0
+                    or int(detail.get("passedCount") or 0) <= 0
+                    or int(detail.get("passedCount") or 0) != int(detail.get("totalCards") or 0)
+                ):
+                    return detail, None, False
+            proj = self.get_project(detail["projectId"])
+            if not proj:
+                raise StoreError("project_not_found", f"项目不存在: {detail['projectId']}", status=404)
+            repo_path = Path(proj["workspace_path"])
+            base_commit = detail.get("baseCommit") or runtime.resolve_head_commit(repo_path)
+            passed_cards = [c for c in detail["cards"] if c["status"] == "passed" and c.get("commitSha")]
+            if not passed_cards:
+                if require_turbo_all_green:
+                    return detail, None, False
+                raise StoreError("task_not_collect_ready", "没有可合入的通过卡片", status=409)
+            merge_res = runtime.merge_commits(repo_path, base_commit, passed_cards)
+            updated = self.mark_run_accepted(detail["taskRef"], merge_result=merge_res)
+            return updated, merge_res, True
 
     def mark_run_accepted(self, ref: str, *, merge_result: dict[str, Any]) -> dict[str, Any]:
         now = utcnow()
@@ -1735,7 +1828,7 @@ class TeamUpStore:
         for t in tasks:
             states.append(t["status"])
             dispatches = conn.execute(
-                "SELECT * FROM dispatches WHERE run_id = ? AND card_id = ? ORDER BY attempt ASC, started_at ASC",
+                "SELECT * FROM dispatches WHERE run_id = ? AND card_id = ? ORDER BY rowid ASC",
                 (run["run_id"], t["card_id"]),
             ).fetchall()
             ui_status = {
@@ -1842,6 +1935,7 @@ class TeamUpStore:
             ),
             "terminalState": run["status"] if run["status"] in TERMINAL_RUN_STATES else None,
             "originDeployment": DEPLOYMENT_ID,
+            "approvalMode": run["approval_mode"],
             "status": run["status"],
             "phase": self._run_phase(run["status"]),
             "collectReady": collect_ready,
@@ -1943,6 +2037,103 @@ class TeamUpStore:
                 },
                 dict(t),
             )
+
+    def get_run_inspect(self, ref: str, *, card_id: str = "") -> dict[str, Any]:
+        """Rich per-card diagnostic dump including verifyCommands, verifyFailure, worktreePath, and dispatch log tails."""
+        clean_card = str(card_id or "").strip()
+        if clean_card and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", clean_card):
+            raise StoreError("bad_task_query", f"无效的卡片 ID: {clean_card}", status=400)
+        ui_status_map = {
+            "queued": "queued",
+            "running": "executing",
+            "verifying": "verifying",
+            "passed": "passed",
+            "failed_exhausted": "failed_exhausted",
+            "blocked_failed": "blocked_non_retryable",
+            "cancelled": "blocked_non_retryable",
+        }
+        with self._read() as conn:
+            run = self._resolve_run_row(conn, ref)
+            if not run:
+                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+            proj = conn.execute("SELECT readonly_mounts_json FROM projects WHERE project_id = ?", (run["project_id"],)).fetchone()
+            mount_targets = [
+                str(m.get("target") or "")
+                for m in (_json_loads(proj["readonly_mounts_json"], []) if proj else [])
+                if isinstance(m, dict) and m.get("target")
+            ]
+            tasks = conn.execute(
+                "SELECT * FROM tasks WHERE run_id = ? ORDER BY ordinal ASC",
+                (run["run_id"],),
+            ).fetchall()
+            cards_out: list[dict[str, Any]] = []
+            for t in tasks:
+                if clean_card and t["card_id"] != clean_card:
+                    continue
+                disps = conn.execute(
+                    "SELECT * FROM dispatches WHERE run_id = ? AND card_id = ? ORDER BY rowid DESC LIMIT 10",
+                    (run["run_id"], t["card_id"]),
+                ).fetchall()
+                disps.reverse()
+                disp_list = []
+                for d in disps:
+                    st = _json_loads(d["stats_json"], {}) or {}
+                    raw_sum = str(d["summary"] or "")
+                    disp_list.append({
+                        "dispatchId": d["dispatch_id"],
+                        "attempt": int(d["attempt"]),
+                        "role": d["role"],
+                        "status": "executing" if d["status"] == "running" else d["status"],
+                        "exitCode": d["exit_code"],
+                        "reasonCode": d["reason_code"],
+                        "reasonZh": d["reason_zh"],
+                        "startedAt": _iso_to_epoch_ms(d["started_at"]),
+                        "endedAt": _iso_to_epoch_ms(d["ended_at"]),
+                        "startedAtIso": d["started_at"],
+                        "endedAtIso": d["ended_at"],
+                        "actualModel": d["actual_model"],
+                        "commitSha": d["commit_sha"],
+                        "summary": redact_secrets_only(raw_sum)[:600] if raw_sum else "",
+                        "elapsedSec": st.get("elapsedSec"),
+                        "cpuSeconds": st.get("cpuSeconds"),
+                        "fsChanges": st.get("fsChanges"),
+                        "salvaged": bool(st.get("salvaged")),
+                        "stdoutTail": str(st.get("stdoutTail") or "")[-2048:],
+                        "stderrTail": str(st.get("stderrTail") or "")[-2048:],
+                        "verifyFailure": _json_loads(d["verify_failure_json"], None),
+                    })
+                cards_out.append({
+                    "cardId": t["card_id"],
+                    "title": t["title"],
+                    "status": ui_status_map.get(t["status"], t["status"]),
+                    "dbStatus": t["status"],
+                    "assignedRole": t["assigned_role"],
+                    "attempt": int(t["attempt"]),
+                    "maxAttempts": int(t["max_attempts"]),
+                    "infraRetries": int(t["infra_retries"]),
+                    "paths": _json_loads(t["paths_json"], []),
+                    "dependsOn": _json_loads(t["depends_on_json"], []),
+                    "verifyCommands": _json_loads(t["verify_commands_json"], []),
+                    "reasonCode": t["reason_code"],
+                    "reasonZh": t["reason_zh"],
+                    "commitSha": t["commit_sha"],
+                    "worktreePath": t["worktree_path"] or "",
+                    "verifyFailure": _json_loads(t["verify_failure_json"], None),
+                    "delivery": _json_loads(t["delivery_json"], None),
+                    "dispatches": disp_list,
+                })
+            if clean_card and not cards_out:
+                raise StoreError("card_not_found", f"未找到卡片: {clean_card}", status=404)
+            return {
+                "ok": True,
+                "taskRef": run["task_ref"],
+                "projectId": run["project_id"],
+                "title": run["title"],
+                "status": run["status"],
+                "approvalMode": run["approval_mode"],
+                "readonlyMountTargets": mount_targets,
+                "cards": cards_out,
+            }
 
     # ── Legacy R9 Workbench SQLite Migration (Idempotent, Read-Only Source) ────
 

@@ -33,9 +33,105 @@ ALLOWED_VERIFY_EXECUTABLES = frozenset((
     "python", "python.exe", "python3", "pytest", "pytest.exe",
     "node", "node.exe", "npm", "npm.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd",
     "npx", "npx.cmd", "tsc", "tsc.cmd", "vite", "vite.cmd",
+    "vitest", "vitest.cmd", "jest", "jest.cmd",
     "ruff", "ruff.exe", "mypy", "mypy.exe", "flake8", "flake8.exe",
     "cargo", "cargo.exe", "go", "go.exe", "git", "git.exe",
 ))
+
+_DISALLOWED_SHELL_TOKENS = frozenset(("&&", "||", ";", "|", ">", ">>", "<", "&"))
+_EMBEDDED_SHELL_CHARS = ("&&", "||", "&", "|", ";", ">", "<", "`", "\n", "\r", "\x00")
+_CMD_WRAPPER_FORBIDDEN = ("&", "|", ";", ">", "<", "%", "^", "`", "\n", "\r", "\x00")
+
+
+def _split_command_str(raw_cmd: str) -> list[str]:
+    text = raw_cmd.strip()
+    if not text or "\n" in text or "\r" in text or "\x00" in text:
+        raise ValueError("verify command must be a non-empty single line")
+    parts = shlex.split(text, posix=(os.name != "nt"))
+    cleaned: list[str] = []
+    for tok in parts:
+        if os.name == "nt" and len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            tok = tok[1:-1]
+        if tok in _DISALLOWED_SHELL_TOKENS or any(ch in tok for ch in _EMBEDDED_SHELL_CHARS):
+            raise ValueError(f"shell operator not allowed in verifyCommands: {tok[:40]}")
+        cleaned.append(tok)
+    if not cleaned:
+        raise ValueError("empty verify command")
+    return cleaned
+
+
+def parse_verify_command(raw: Any, *, idx: int = 0, timeout_default: int = 180) -> tuple[str, list[str], str, int]:
+    """Parse string, argv list, or dict verify command into (name, argv, cwd_rel, timeout_s)."""
+    if isinstance(raw, str):
+        name = f"verify-{idx + 1}"
+        argv = _split_command_str(raw)
+        cwd_rel = "."
+        timeout_s = timeout_default
+    elif isinstance(raw, list):
+        name = f"verify-{idx + 1}"
+        argv = [str(x) for x in raw if str(x) != ""]
+        if not argv:
+            raise ValueError("empty verify command list")
+        cwd_rel = "."
+        timeout_s = timeout_default
+    elif isinstance(raw, dict):
+        name = str(raw.get("name") or f"verify-{idx + 1}").strip()[:80] or f"verify-{idx + 1}"
+        raw_cmd = raw.get("command") if "command" in raw else (raw.get("argv") if "argv" in raw else raw.get("cmd"))
+        if isinstance(raw_cmd, str):
+            argv = _split_command_str(raw_cmd)
+        elif isinstance(raw_cmd, list) and raw_cmd:
+            argv = [str(x) for x in raw_cmd if str(x) != ""]
+        else:
+            raise ValueError("verify command dict requires non-empty command/argv")
+        if not argv:
+            raise ValueError("empty verify command list")
+        cwd_rel = str(raw.get("cwd") or raw.get("cwdRel") or ".").strip() or "."
+        raw_to = raw.get("timeoutSeconds") if "timeoutSeconds" in raw else raw.get("timeoutSec")
+        try:
+            timeout_s = max(10, min(600, int(raw_to if raw_to is not None else timeout_default)))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid timeoutSeconds") from exc
+    else:
+        raise ValueError(f"unsupported verify command type: {type(raw).__name__}")
+
+    # Enforce bare allowlisted command name (no path separators -> prevents arbitrary binary allowlist bypass)
+    exe_raw = argv[0].strip()
+    if not exe_raw or "/" in exe_raw or "\\" in exe_raw or ":" in exe_raw:
+        raise ValueError(f"verify executable must be a bare allowlisted command name: {exe_raw}")
+    exe_base = exe_raw.lower()
+    if exe_base not in ALLOWED_VERIFY_EXECUTABLES:
+        raise ValueError(f"executable not allowlisted: {exe_raw}")
+
+    is_cmd_tool = exe_base in (
+        "npm", "npm.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd",
+        "npx", "npx.cmd", "tsc", "tsc.cmd", "vite", "vite.cmd",
+        "vitest", "vitest.cmd", "jest", "jest.cmd",
+    )
+    for tok in argv:
+        if "\n" in tok or "\r" in tok or "\x00" in tok:
+            raise ValueError("control character not allowed in verifyCommands")
+        if tok in _DISALLOWED_SHELL_TOKENS or any(op in tok for op in ("&&", "||")):
+            raise ValueError(f"shell operator not allowed in verifyCommands: {tok[:40]}")
+        if is_cmd_tool and any(ch in tok for ch in _CMD_WRAPPER_FORBIDDEN):
+            raise ValueError(f"cmd metacharacter not allowed in {exe_base} verifyCommands: {tok[:40]}")
+
+    norm_cwd = cwd_rel.replace("\\", "/")
+    if norm_cwd.startswith("/") or (len(norm_cwd) >= 2 and norm_cwd[1] == ":") or ".." in norm_cwd.split("/"):
+        raise ValueError(f"cwd outside worktree: {cwd_rel}")
+    return name, argv, cwd_rel, timeout_s
+
+
+def validate_verify_commands(commands: Any) -> list[Any]:
+    """Validate card verifyCommands upfront (used by both dispatch and --dry-run)."""
+    if commands is None:
+        return []
+    if not isinstance(commands, list):
+        raise ValueError("verifyCommands must be a list")
+    if len(commands) > 12:
+        raise ValueError("verifyCommands max 12 entries")
+    for idx, raw in enumerate(commands):
+        parse_verify_command(raw, idx=idx)
+    return commands
 
 
 def _git_exe() -> str:
@@ -160,6 +256,8 @@ class RuntimeAdapter(Protocol):
         timeout_default: int = 180,
         cancel_check: Callable[[], bool] | None = None,
     ) -> VerifyResult: ...
+    def has_worktree_changes(self, handle: WorktreeHandle) -> bool: ...
+    def worktree_diff_stat(self, worktree_dir: Path | str, linked_mounts: list[str] | None = None) -> str: ...
     def commit_scoped_changes(
         self,
         handle: WorktreeHandle,
@@ -304,11 +402,13 @@ class LocalWorktreeRuntime:
         for rel in handle.linked_mounts:
             self._unlink_mount(handle.worktree_dir / rel)
 
-    def _resolve_command(self, cmd: list[str], worktree_dir: Path) -> list[str] | None:
+    def _resolve_command(self, cmd: list[str], worktree_dir: Path, cwd: Path | None = None) -> list[str] | None:
         if not cmd:
             return None
-        exe = cmd[0]
-        base_name = Path(exe).name.lower()
+        exe = cmd[0].strip()
+        if not exe or "/" in exe or "\\" in exe or ":" in exe:
+            return None
+        base_name = exe.lower()
         if base_name not in ALLOWED_VERIFY_EXECUTABLES:
             return None
         if base_name in ("python", "python.exe", "python3"):
@@ -323,12 +423,25 @@ class LocalWorktreeRuntime:
         if base_name in ("node", "node.exe"):
             found = shutil.which("node") or r"C:\Program Files\nodejs\node.exe"
             return [found, *cmd[1:]] if Path(found).is_file() else None
-        resolved = exe if Path(exe).is_absolute() and Path(exe).is_file() else shutil.which(exe)
+        resolved: str | None = None
+        if base_name in ("tsc", "tsc.cmd", "vite", "vite.cmd", "vitest", "vitest.cmd", "jest", "jest.cmd"):
+            stem = base_name[:-4] if base_name.endswith(".cmd") else base_name
+            bin_name = f"{stem}.cmd" if os.name == "nt" else stem
+            for root in (cwd, worktree_dir):
+                if root is None:
+                    continue
+                cand = root / "node_modules" / ".bin" / bin_name
+                if cand.is_file():
+                    resolved = str(cand)
+                    break
+        if not resolved:
+            resolved = shutil.which(exe)
         if not resolved:
             return None
         if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
             comspec = os.environ.get("ComSpec") or r"C:\Windows\System32\cmd.exe"
-            return [comspec, "/d", "/c", resolved, *cmd[1:]]
+            # Prefixing `call` prevents cmd.exe /c outer-quote stripping when resolved & last arg both have spaces
+            return [comspec, "/d", "/c", "call", resolved, *cmd[1:]]
         return [resolved, *cmd[1:]]
 
     def run_verification(
@@ -340,6 +453,8 @@ class LocalWorktreeRuntime:
         timeout_default: int = 180,
         cancel_check: Callable[[], bool] | None = None,
     ) -> VerifyResult:
+        if cancel_check and cancel_check():
+            return VerifyResult(ok=False, passed_count=0, total_count=len(commands), reason_code="task_cancelled")
         if not commands:
             return VerifyResult(ok=True, passed_count=0, total_count=0)
 
@@ -367,25 +482,14 @@ class LocalWorktreeRuntime:
         for idx, raw in enumerate(commands):
             if cancel_check and cancel_check():
                 return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
-            if isinstance(raw, list):
-                name = f"verify-{idx + 1}"
-                argv = [str(x) for x in raw]
-                cwd_rel = "."
-                timeout_s = timeout_default
-            elif isinstance(raw, dict):
-                name = str(raw.get("name") or f"verify-{idx + 1}")
-                raw_cmd = raw.get("command") or raw.get("argv") or []
-                if isinstance(raw_cmd, str):
-                    try:
-                        argv = shlex.split(raw_cmd, posix=(os.name != "nt"))
-                    except ValueError:
-                        return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="verify_hook_config_invalid")
-                else:
-                    argv = [str(x) for x in raw_cmd]
-                cwd_rel = str(raw.get("cwd") or raw.get("cwdRel") or ".")
-                timeout_s = max(10, min(600, int(raw.get("timeoutSeconds") or raw.get("timeoutSec") or timeout_default)))
-            else:
-                return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="verify_hook_config_invalid")
+            try:
+                name, argv, cwd_rel, timeout_s = parse_verify_command(raw, idx=idx, timeout_default=timeout_default)
+            except ValueError as exc:
+                return VerifyResult(
+                    ok=False, passed_count=passed, total_count=len(commands),
+                    reason_code="verify_hook_config_invalid",
+                    failure={"checkName": f"verify-{idx + 1}", "exitCode": -1, "outputPreview": str(exc)},
+                )
 
             cwd = (wt_resolved / cwd_rel).resolve()
             try:
@@ -402,7 +506,7 @@ class LocalWorktreeRuntime:
                     reason_code="verify_hook_config_invalid",
                     failure={"checkName": name, "exitCode": -1, "outputPreview": f"cwd not found: {cwd_rel}"},
                 )
-            resolved_argv = self._resolve_command(argv, wt_resolved)
+            resolved_argv = self._resolve_command(argv, wt_resolved, cwd)
             if not resolved_argv:
                 return VerifyResult(
                     ok=False, passed_count=passed, total_count=len(commands),
@@ -442,9 +546,23 @@ class LocalWorktreeRuntime:
         """List all modified/added/deleted repo-relative paths excluding mounted shared dirs and temp caches."""
         proc = _run_git(handle.worktree_dir, "status", "--porcelain=v1", "-uall", "-z")
         raw = proc.stdout
-        mount_prefixes = tuple(m.rstrip("/") + "/" for m in handle.linked_mounts)
-        mount_exact = set(handle.linked_mounts)
+        mount_prefixes = tuple(m.rstrip("/").casefold() + "/" for m in handle.linked_mounts)
+        mount_exact = {m.rstrip("/").casefold() for m in handle.linked_mounts}
         ignore_prefixes = (".pytest_cache/", "__pycache__/", ".mypy_cache/", ".ruff_cache/")
+
+        def _excluded(path_rel: str) -> bool:
+            if not path_rel:
+                return True
+            low = path_rel.casefold()
+            if low in mount_exact or low.startswith(mount_prefixes):
+                return True
+            if low == ".teamup" or low.startswith(".teamup/"):
+                return True
+            if any(low.startswith(p) or f"/{p}" in low for p in ignore_prefixes):
+                return True
+            if low.endswith(".pyc"):
+                return True
+            return False
 
         changed: set[str] = set()
         entries = raw.split("\0")
@@ -459,20 +577,74 @@ class LocalWorktreeRuntime:
             if status[0] in ("R", "C") and i < len(entries):
                 old_rel = _strip_dot_slash(entries[i])
                 i += 1
-                if old_rel:
+                if not _excluded(old_rel):
                     changed.add(old_rel)
-            if not rel:
-                continue
-            if rel in mount_exact or rel.startswith(mount_prefixes):
-                continue
-            if rel == ".teamup" or rel.startswith(".teamup/"):
-                continue
-            if any(rel.startswith(p) or f"/{p}" in rel for p in ignore_prefixes):
-                continue
-            if rel.endswith(".pyc"):
-                continue
-            changed.add(rel)
+            if not _excluded(rel):
+                changed.add(rel)
         return sorted(changed)
+
+    def has_worktree_changes(self, handle: WorktreeHandle) -> bool:
+        """Non-destructive check for whether the worker wrote any real file changes (or non-empty local commits)."""
+        try:
+            eff_base = handle.effective_base or handle.base_commit
+            head_proc = _run_git(handle.worktree_dir, "rev-parse", "HEAD", check=False)
+            if head_proc.returncode == 0 and eff_base and head_proc.stdout.strip() != eff_base:
+                diff_chk = _run_git(handle.worktree_dir, "diff", "--quiet", eff_base, "HEAD", check=False)
+                if diff_chk.returncode != 0:
+                    return True
+            return bool(self._collect_worktree_changes(handle))
+        except Exception:
+            return False
+
+    @staticmethod
+    def worktree_diff_stat(worktree_dir: Path | str, linked_mounts: list[str] | None = None) -> str:
+        wt = Path(worktree_dir)
+        if not wt.is_dir():
+            return ""
+        parts: list[str] = []
+        try:
+            proc = _run_git(wt, "diff", "--stat", "HEAD", check=False, timeout=3.0)
+            stat_txt = (proc.stdout or "").strip()
+            if stat_txt:
+                parts.append(stat_txt)
+        except Exception:
+            pass
+        try:
+            untracked = _run_git(wt, "ls-files", "--others", "--exclude-standard", check=False, timeout=3.0)
+            mount_exact = {m.rstrip("/").casefold() for m in (linked_mounts or [])}
+            mount_prefixes = tuple(m.rstrip("/").casefold() + "/" for m in (linked_mounts or []))
+            ignore_parts = (".pytest_cache/", "__pycache__/", ".mypy_cache/", ".ruff_cache/")
+            extra: list[str] = []
+            for x in (untracked.stdout or "").splitlines():
+                rel = x.strip().replace("\\", "/")
+                low = rel.casefold()
+                if not rel or low == ".teamup" or low.startswith(".teamup/"):
+                    continue
+                if low in mount_exact or low.startswith(mount_prefixes):
+                    continue
+                if low.endswith(".pyc") or any(low.startswith(p) or f"/{p}" in low for p in ignore_parts):
+                    continue
+                extra.append(rel)
+            if extra:
+                parts.append("Untracked: " + ", ".join(extra[:10]) + (f" (+{len(extra) - 10})" if len(extra) > 10 else ""))
+        except Exception:
+            pass
+        return "\n".join(parts)[:1500]
+
+    @staticmethod
+    def _clear_stale_worktree_index_lock(worktree_dir: Path) -> None:
+        """Remove stale git index.lock inside this isolated worktree after worker termination."""
+        try:
+            gd = _run_git(worktree_dir, "rev-parse", "--git-dir", check=False, timeout=5.0)
+            if gd.returncode == 0 and gd.stdout.strip():
+                git_dir = Path(gd.stdout.strip())
+                if not git_dir.is_absolute():
+                    git_dir = (worktree_dir / git_dir).resolve()
+                lock = git_dir / "index.lock"
+                if lock.is_file():
+                    lock.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def commit_scoped_changes(
         self,
@@ -480,8 +652,9 @@ class LocalWorktreeRuntime:
         exclusive_paths: list[str],
         message: str,
     ) -> ScopedDiffResult:
-        # 1. Detach shared dependency junctions cleanly BEFORE inspecting status/committing
+        # 1. Detach shared dependency junctions & clear any stale worktree index.lock from killed worker
         self.detach_mounts(handle)
+        self._clear_stale_worktree_index_lock(handle.worktree_dir)
 
         # 2. Prevent worker `git commit` or `git add -f` bypass: reset HEAD & index to effective_base!
         eff_base = handle.effective_base or handle.base_commit
