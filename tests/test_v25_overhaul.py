@@ -437,6 +437,46 @@ class V25OverhaulTests(unittest.TestCase):
             teamup_cli.run(bad_args, _FakeWb())
         self.assertEqual(ctx.exception.code, "invalid_readonly_mounts")
 
+    @unittest.skipUnless(os.name == "nt", "Windows verify_hooks & verifier_sandbox xonsh immunity test")
+    def test_v252_verify_hooks_and_sandbox_disable_xonsh_pytest_plugin(self):
+        from trisession.verifier_sandbox import appcontainer_profile, verification_environment
+
+        # 1) AppContainer verification_environment always carries -p no:xonsh
+        win_root = Path(os.environ["SystemRoot"])
+        with appcontainer_profile("TeamUpVerify." + uuid.uuid4().hex, provision=True, disposable=True) as box:
+            venv = verification_environment(box, win_root)
+            self.assertIn("-p no:xonsh", venv.get("PYTEST_ADDOPTS", ""))
+
+        # 2) Desktop verify_hooks.run_lease_verify_hooks runs real `python -m pytest` without NoConsoleScreenBufferError
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Path(raw).resolve()
+            (ws / "backend").mkdir()
+            (ws / ".teamup-pydeps").mkdir()
+            (ws / "backend" / "math_ops.py").write_text("def mul(a, b):\n    return a * b\n", encoding="utf-8")
+            (ws / "backend" / "test_math_ops.py").write_text(
+                "from backend.math_ops import mul\ndef test_mul():\n    assert mul(6, 7) == 42\n",
+                encoding="utf-8",
+            )
+            material = {
+                "configSha256": "a" * 64,
+                "minRequired": 1,
+                "verifyPythonPath": [".teamup-pydeps"],
+                "checks": [
+                    {
+                        "name": "card-verify-1",
+                        "command": ["python", "-m", "pytest", "-q", "backend/test_math_ops.py"],
+                        "cwdRel": ".",
+                        "timeoutSec": 30,
+                        "required": True,
+                    }
+                ],
+            }
+            res = verify_hooks.run_lease_verify_hooks(ws, material)
+            self.assertTrue(res.get("configured"), res)
+            self.assertTrue(res.get("ok"), res)
+            self.assertFalse(res.get("blockedHandback"), res)
+            self.assertEqual(res.get("passedCount"), 1, res)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -150,6 +150,7 @@ def verification_environment(box: AppContainer, system_root: Path) -> dict[str, 
         "PATH": str(system_root / "System32"),
         "LOCALAPPDATA": str(local), "TEMP": str(local / "Temp"), "TMP": str(local / "Temp"),
         "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1",
+        "PYTEST_ADDOPTS": "-p no:xonsh -p no:cacheprovider",
         "NPM_CONFIG_CACHE": str(local / "Temp" / "npm-cache"), "NODE_DISABLE_COMPILE_CACHE": "1",
     }
 

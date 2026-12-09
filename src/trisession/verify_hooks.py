@@ -957,6 +957,14 @@ def _run_bounded_check(
             resolved_cmd[0] = which
 
     check_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    existing_pytest = check_env.get("PYTEST_ADDOPTS", "").strip()
+    extra_pytest = []
+    if os.name == "nt" and "no:xonsh" not in existing_pytest:
+        extra_pytest.append("-p no:xonsh")
+    if "no:cacheprovider" not in existing_pytest and "cache_dir" not in existing_pytest:
+        extra_pytest.append("-p no:cacheprovider")
+    if extra_pytest:
+        check_env["PYTEST_ADDOPTS"] = " ".join([*( [existing_pytest] if existing_pytest else [] ), *extra_pytest])
     python_paths = check.get("python_paths")
     mount_bindings = check.get("python_mount_bindings") or ()
     if python_paths:
