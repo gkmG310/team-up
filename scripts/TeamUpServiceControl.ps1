@@ -3,11 +3,57 @@ param(
     [Parameter(Mandatory)][string]$Root
 )
 $ErrorActionPreference = 'Stop'
-$common = [Environment]::GetFolderPath('CommonApplicationData')
-$full = [IO.Path]::GetFullPath($Root)
-if ((Split-Path -Parent $full) -cne $common -or
+$common = [IO.Path]::GetFullPath([Environment]::GetFolderPath('CommonApplicationData')).TrimEnd('\')
+function Test-NoReparseChain([string]$TargetPath) {
+    $p = [IO.Path]::GetFullPath($TargetPath)
+    $anchor = [IO.Path]::GetPathRoot($p)
+    $cur = $anchor.TrimEnd('\')
+    if (-not $cur) { $cur = $anchor }
+    $rootItem = Get-Item -LiteralPath $anchor -Force -ErrorAction SilentlyContinue
+    if ($null -ne $rootItem -and ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    foreach ($seg in @($p.Substring($anchor.Length).Split('\') | Where-Object { $_ })) {
+        $cur = Join-Path $cur $seg
+        if (Test-Path -LiteralPath $cur) {
+            $it = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+            if ($null -ne $it -and ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        }
+    }
+    return $true
+}
+$allowedRoots = [System.Collections.Generic.List[string]]::new()
+if (Test-NoReparseChain $common) { $allowedRoots.Add($common) }
+try {
+    $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $sub = $hklm.OpenSubKey('SOFTWARE\TeamUp', $false)
+        if ($null -ne $sub) {
+            try {
+                if ($sub.GetValueKind('ProtectedDataRoot') -eq [Microsoft.Win32.RegistryValueKind]::String) {
+                    $rawRoot = $sub.GetValue('ProtectedDataRoot', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                    if ($rawRoot -is [string] -and $rawRoot.Trim()) {
+                        $cand = $rawRoot.Trim().TrimEnd('\', '/')
+                        if ($cand -match '^[A-Za-z]:\\[^<>:"/|?*\x00-\x1f]+$' -and ($cand -split '[\\/]') -notcontains '..') {
+                            $candFull = [IO.Path]::GetFullPath($cand).TrimEnd('\')
+                            if ($candFull -ieq $cand) {
+                                $drv = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($candFull))
+                                if ($drv.DriveType -eq [IO.DriveType]::Fixed -and $drv.DriveFormat -ieq 'NTFS' -and
+                                    (Test-Path -LiteralPath $candFull -PathType Container) -and (Test-NoReparseChain $candFull)) {
+                                    if ($allowedRoots -notcontains $candFull) { $allowedRoots.Add($candFull) }
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally { $sub.Dispose() }
+        }
+    } finally { $hklm.Dispose() }
+} catch { }
+$full = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+$parent = (Split-Path -Parent $full).TrimEnd('\')
+if (-not ($allowedRoots | Where-Object { $_ -ieq $parent }) -or
     (Split-Path -Leaf $full) -cnotmatch '^TeamUpR9SixProd-[a-f0-9]{8}$' -or
-    ((Get-Item -LiteralPath $full -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    -not (Test-Path -LiteralPath $full -PathType Container) -or
+    -not (Test-NoReparseChain $full)) {
     throw 'Installed Team up production root is required.'
 }
 $units = @(
@@ -187,7 +233,7 @@ function Get-TeamUpDesktopTask($Scheduler) {
             $principal.RunLevel -eq 0 -and
             $principal.LogonType -eq 3 -and
             [string]$actions[0].Path -ieq $boardPython -and
-            [string]$actions[0].Arguments -ceq $supervisorArgs) {
+            [string]$actions[0].Arguments -ieq $supervisorArgs) {
             return $task
         }
     } catch {}

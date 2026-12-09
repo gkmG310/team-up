@@ -27,7 +27,12 @@ def _utc_now_iso() -> str:
 
 
 def default_journal_path(program_data: Path | str | None = None) -> Path:
-    root = Path(program_data) if program_data is not None else Path(r"C:\ProgramData")
+    if program_data is not None:
+        root = Path(program_data)
+    else:
+        from .admin_auth import protected_data_root
+
+        root = protected_data_root()
     return root / "TeamUpR9SixUpgrade" / "teamup-upgrade-journal.json"
 
 

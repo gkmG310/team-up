@@ -10,7 +10,7 @@ import re
 import threading
 
 from .admin_auth import (_K32, INVALID_HANDLE_VALUE, GENERIC_READ, GENERIC_WRITE, SIX_DEPLOYMENT_RE,
-                         get_current_windows_token_identity, verify_protected_path)
+                         get_current_windows_token_identity, is_allowed_protected_data_root, verify_protected_path)
 
 _OPEN_ALWAYS = 4
 _OPEN_EXISTING = 3
@@ -269,7 +269,7 @@ def transition_lifecycle(deployment: dict, config_dir: Path, *, desktop_sid: str
             or not root.is_absolute() or not config_dir.is_absolute()
             or root.name != "six-" + match[1].lower() + "-" + match[2]
             or root.parent.name != "TeamUpR9Six" + match[1].title() + "-" + match[2]
-            or root.parent.parent.resolve() != Path("C:/ProgramData").resolve()
+            or not is_allowed_protected_data_root(root.parent.parent)
             or config_dir != root.parent / "private"
             or config_dir != Path(deployment.get("protected_config_root", ""))
             or not token.identity_complete or token.source != "windows_process_token"
@@ -310,7 +310,7 @@ def coordinator_lifecycle(deployment: dict, config_dir: Path):
             or not root.is_absolute() or not config_dir.is_absolute()
             or root.name != "six-" + match[1].lower() + "-" + match[2]
             or root.parent.name != "TeamUpR9Six" + match[1].title() + "-" + match[2]
-            or root.parent.parent.resolve() != Path("C:/ProgramData").resolve()
+            or not is_allowed_protected_data_root(root.parent.parent)
             or config_dir != root.parent / "private"
             or config_dir != Path(deployment.get("protected_config_root", ""))
             or not matches_service_worker_identity(token, sid, production=match[1] == "PROD")):

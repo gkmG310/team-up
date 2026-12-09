@@ -40,10 +40,34 @@ def _external_path(raw: str) -> Path:
             protected = os.environ.get(variable)
             if protected and path.is_relative_to(Path(protected)):
                 raise ProjectRepositoryError("project_repo_invalid")
-        data = Path(os.environ.get("ProgramData") or "C:/ProgramData")
-        if path.is_relative_to(data):
-            relative = path.relative_to(data)
-            if not relative.parts or relative.parts[0].casefold().startswith("teamup"):
+        from .admin_auth import (
+            _DEFAULT_PROTECTED_DATA_ROOT,
+            _read_raw_configured_protected_data_root,
+            allowed_protected_data_roots,
+        )
+
+        default_data = _DEFAULT_PROTECTED_DATA_ROOT
+        default_norm = os.path.normcase(os.path.abspath(default_data))
+        for pd_root in (default_data, Path(os.environ.get("ProgramData") or str(default_data))):
+            if path.is_relative_to(pd_root):
+                relative = path.relative_to(pd_root)
+                if not relative.parts or relative.parts[0].casefold().startswith("teamup"):
+                    raise ProjectRepositoryError("project_repo_invalid")
+        extra_roots: list[Path] = list(allowed_protected_data_roots())
+        raw_configured = _read_raw_configured_protected_data_root()
+        if raw_configured:
+            raw_path = Path(raw_configured)
+            extra_roots.append(raw_path)
+            try:
+                real_raw = Path(os.path.realpath(raw_path))
+                if real_raw.is_absolute():
+                    extra_roots.append(real_raw)
+            except OSError:
+                pass
+        for protected_root in extra_roots:
+            if os.path.normcase(os.path.abspath(protected_root)) == default_norm:
+                continue
+            if path.is_relative_to(protected_root):
                 raise ProjectRepositoryError("project_repo_invalid")
     return path
 

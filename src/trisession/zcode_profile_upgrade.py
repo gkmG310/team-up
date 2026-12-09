@@ -49,17 +49,24 @@ def _read_pair(root, desktop_sid):
 
 
 def newest_verified_pair(program_data, desktop_sid):
+    roots = (Path(program_data),) if isinstance(program_data, (str, Path)) else tuple(Path(r) for r in program_data)
     candidates = []
-    paths._assert_no_reparse_ancestors(program_data)
-    for root in program_data.iterdir():
-        if not _RETIRED.fullmatch(root.name):
+    seen = set()
+    for base in roots:
+        key = os.path.normcase(os.path.abspath(base))
+        if key in seen:
             continue
-        status_path = root / "zcode-profile" / _STATUS
-        try:
-            paths._assert_no_reparse_ancestors(status_path)
-            candidates.append((status_path.stat().st_mtime_ns, root))
-        except OSError:
-            continue
+        seen.add(key)
+        paths._assert_no_reparse_ancestors(base)
+        for root in base.iterdir():
+            if not _RETIRED.fullmatch(root.name):
+                continue
+            status_path = root / "zcode-profile" / _STATUS
+            try:
+                paths._assert_no_reparse_ancestors(status_path)
+                candidates.append((status_path.stat().st_mtime_ns, root))
+            except OSError:
+                continue
     for _, root in sorted(candidates, reverse=True):
         try:
             pair = _read_pair(root, desktop_sid)

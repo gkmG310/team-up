@@ -544,13 +544,13 @@ def verify(root, public, destination):
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
     if mode in ('shared-sign', 'shared-sign-wait', 'shared-reapply'):
-        from trisession.admin_auth import verify_protected_path
+        from trisession.admin_auth import is_allowed_protected_data_root, verify_protected_path
         if len(args) not in ((2, 3) if mode == 'shared-reapply' else (2,)):
             raise SystemExit('shared signer requires a protected root and task ID')
         root, task_id = Path(args[0]), args[1]
         identity = get_current_windows_token_identity()
         signer_dir = root / 'signer-output'
-        if (not root.is_absolute() or root.parent.resolve() != Path('C:/ProgramData').resolve()
+        if (not root.is_absolute() or not is_allowed_protected_data_root(root.parent)
                 or not re.fullmatch(r'TeamUpR9Six(?:Test|Prod)-[a-f0-9]{8}', root.name)
                 or not matches_service_worker_identity(identity, identity.user_sid,
                                                        production=root.name.startswith('TeamUpR9SixProd-'))

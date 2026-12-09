@@ -21,7 +21,11 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from trisession.admin_auth import active_console_session_id, get_current_windows_token_identity
+from trisession.admin_auth import (
+    active_console_session_id,
+    get_current_windows_token_identity,
+    is_allowed_protected_data_root,
+)
 
 _TAG_RE = re.compile(r"^TeamUpR9SixProd-([a-f0-9]{8})$")
 _BACKOFF_STEPS = (2.0, 4.0, 8.0, 15.0, 30.0)
@@ -37,11 +41,10 @@ _CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 
 def _validate_production_root(raw_root: str) -> tuple[Path, str]:
-    common = os.environ.get("ProgramData") or r"C:\ProgramData"
     full = Path(os.path.abspath(raw_root))
     match = _TAG_RE.fullmatch(full.name)
     if (
-        os.path.normcase(str(full.parent)) != os.path.normcase(os.path.abspath(common))
+        not is_allowed_protected_data_root(full.parent)
         or not match
         or not full.is_dir()
     ):

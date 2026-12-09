@@ -29,7 +29,7 @@ _INSTALL = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path[:0] = [str(_INSTALL), str(_INSTALL / "src")]
 
-from trisession.admin_auth import SIX_DEPLOYMENT_RE
+from trisession.admin_auth import SIX_DEPLOYMENT_RE, allowed_protected_data_roots, is_allowed_protected_data_root
 
 _SID = re.compile(r"S-1-5-21(?:-[0-9]+){4}\Z")
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -222,7 +222,7 @@ def load_pinned_targets(paths: dict, *, test_root: Path, codex_workspace: Path, 
         raise ValueError("six pinned target files are required")
     test_root, codex_workspace = Path(test_root), Path(codex_workspace)
     if (not test_root.is_absolute() or ".." in test_root.parts
-            or test_root.parent.resolve() != _PROGRAM_DATA.resolve()
+            or not is_allowed_protected_data_root(test_root.parent)
             or not _SHARED_ROOT_RE.fullmatch(test_root.name)
             or not codex_workspace.is_absolute() or codex_workspace.resolve() != _CODEX_WORKSPACE.resolve()):
         raise ValueError("test or Codex workspace differs from the pinned boundary")
@@ -1452,8 +1452,10 @@ def make_dsh_shared_plugin(*, tag: str, config_path: Path, install: Path) -> byt
     """Bundle only the pinned guard and bridge with a fresh isolated config path."""
     if (not re.fullmatch(r'[a-f0-9]{8}', tag) or not config_path.is_absolute()
             or not install.is_absolute() or install != _INSTALL
-            or config_path not in tuple(_PROGRAM_DATA / (f'TeamUpR9Six{kind}-' + tag) /
-                                       'public' / 'dsh-shared-config.json' for kind in ('Test', 'Prod'))):
+            or config_path.name != 'dsh-shared-config.json'
+            or config_path.parent.name != 'public'
+            or config_path.parent.parent.name not in (f'TeamUpR9SixTest-{tag}', f'TeamUpR9SixProd-{tag}')
+            or not is_allowed_protected_data_root(config_path.parent.parent.parent)):
         raise ValueError('DSH shared plugin paths are invalid')
     name = 'trisession-dsh-shared-' + tag
     wrapper = ("import { readFileSync } from 'node:fs'\nimport * as guard from './guard.js'\n"
@@ -1501,7 +1503,7 @@ def preflight_targets_to_protected_file(request: dict, destination: Path) -> dic
     profile = _SHARED_PREP_RE.fullmatch(destination.parent.name)
     if (not isinstance(request, dict) or set(request) != {'paths', 'test_root', 'codex_workspace', 'codex_evidence'}
             or not destination.is_absolute() or destination.name != 'preflight-targets.json'
-            or destination.parent.parent.resolve() != _PROGRAM_DATA.resolve()
+            or not is_allowed_protected_data_root(destination.parent.parent)
             or not profile
             or not caller.identity_complete or caller.source != 'windows_process_token'
             or caller.integrity_level != 'High' or caller.elevated is not True
@@ -1510,7 +1512,9 @@ def preflight_targets_to_protected_file(request: dict, destination: Path) -> dic
             or not verify_protected_path(destination.parent, private=True, exact_trust=True)):
         raise PermissionError('protected target preflight is unavailable')
     root = Path(request['test_root'])
-    if root.name != f"TeamUpR9Six{profile[1]}-{profile[2]}":
+    if (root.name != f"TeamUpR9Six{profile[1]}-{profile[2]}"
+            or os.path.normcase(os.path.abspath(root.parent))
+            != os.path.normcase(os.path.abspath(destination.parent.parent))):
         raise ValueError('preflight and deployment tags differ')
     targets = load_pinned_targets(request['paths'], test_root=root,
                                   codex_workspace=Path(request['codex_workspace']),
@@ -1537,7 +1541,7 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
     optional_fields = {'headless_cli', 'verifier_sid'}
     if (not isinstance(request, dict) or not (fields <= set(request) <= fields | optional_fields)
             or not root.is_absolute()
-            or root.parent.resolve() != _PROGRAM_DATA.resolve()
+            or not is_allowed_protected_data_root(root.parent)
             or not profile
             or not caller.identity_complete or caller.source != 'windows_process_token'
             or caller.user_sid != request['desktop_sid'] or caller.session_id != request['desktop_session']
@@ -1547,7 +1551,7 @@ def publish_prepared_shared(request: dict, *, root: Path) -> dict:
         raise PermissionError('shared configuration publication requires the pinned High desktop')
     tag = profile[2]
     target_file = Path(request['targets_file'])
-    if target_file != _PROGRAM_DATA / f'TeamUpR9Six{profile[1]}Prep-{tag}' / 'preflight-targets.json':
+    if target_file != root.parent / f'TeamUpR9Six{profile[1]}Prep-{tag}' / 'preflight-targets.json':
         raise ValueError('protected target snapshot path differs')
     raw = _read_initial_phase_input(target_file)
     targets = _strict_phase_json(raw)
@@ -1706,7 +1710,7 @@ def prepare_shared_base(root: Path, service_sid: str, *, project_bundle: Path | 
     caller = get_current_windows_token_identity()
     root = Path(root)
     profile = _SHARED_ROOT_RE.fullmatch(root.name)
-    if (not root.is_absolute() or root.parent.resolve() != _PROGRAM_DATA.resolve()
+    if (not root.is_absolute() or not is_allowed_protected_data_root(root.parent)
             or not profile
             or not _SID.fullmatch(service_sid) or not caller.identity_complete
             or caller.source != 'windows_process_token' or caller.integrity_level != 'High'
@@ -1756,8 +1760,8 @@ def publish_dsh_tls(root: Path, prep: Path, *, desktop_sid: str, service_sid: st
     caller = get_current_windows_token_identity()
     root, prep = Path(root), Path(prep)
     profile = _SHARED_ROOT_RE.fullmatch(root.name)
-    if (not root.is_absolute() or root.parent.resolve() != _PROGRAM_DATA.resolve()
-            or not profile or prep != _PROGRAM_DATA / f'TeamUpR9Six{profile[1]}Prep-{profile[2]}'
+    if (not root.is_absolute() or not is_allowed_protected_data_root(root.parent)
+            or not profile or prep != root.parent / f'TeamUpR9Six{profile[1]}Prep-{profile[2]}'
             or not _SID.fullmatch(desktop_sid) or not _SID.fullmatch(service_sid) or desktop_sid == service_sid
             or not caller.identity_complete or caller.source != 'windows_process_token'
             or caller.user_sid != desktop_sid or caller.integrity_level != 'High'
@@ -1955,7 +1959,7 @@ def _seal_shared_worktrees_after_stopped(shared: dict) -> dict:
     root = Path(shared["state_root"]).parent
     attempts = Path(shared["attempt_worktree"]["worktree_parent"])
     ledger = Path(shared["state_root"]) / "real" / "hub.sqlite3"
-    if (not root.is_absolute() or root.parent.resolve() != _PROGRAM_DATA.resolve()
+    if (not root.is_absolute() or not is_allowed_protected_data_root(root.parent)
             or root.name != f"TeamUpR9Six{profile}-{tag}" or attempts != root / "attempts"
             or Path(shared["state_root"]) != root / f"six-{profile.lower()}-{tag}"):
         raise ValueError("shared closeout paths do not match the isolated deployment")
@@ -2306,18 +2310,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == 'inherit-zcode-profile':
         from trisession.zcode_profile_upgrade import inherit
 
-        if (not profile or profile[1] != "Prod" or root.parent != _PROGRAM_DATA
+        if (not profile or profile[1] != "Prod" or not is_allowed_protected_data_root(root.parent)
                 or config_dir.name != "private" or not caller.identity_complete
                 or caller.integrity_level != "High" or caller.elevated is not True
                 or caller.is_admin is not True or caller.ui_access is not False
                 or not caller.user_sid or not isinstance(caller.session_id, int) or caller.session_id < 1):
             raise PermissionError("credential inheritance requires the original elevated desktop")
-        print(json.dumps({"ok": True, "inherited": inherit(_PROGRAM_DATA, root, caller.user_sid)}))
+        print(json.dumps({"ok": True, "inherited": inherit(allowed_protected_data_roots(), root, caller.user_sid)}))
         return 0
     if args.action in ('stage-transition', 'switch-transition', 'recover-transition', 'enroll-bootstrap',
                        'pilot-step', 'closeout-seal', 'retire-check'):
         if (not config_dir.is_absolute() or config_dir.name != 'private'
-                or root.parent.resolve() != _PROGRAM_DATA.resolve()
+                or not is_allowed_protected_data_root(root.parent)
                 or not profile
                 or not caller.identity_complete or caller.source != 'windows_process_token'
                 or caller.integrity_level != 'High' or caller.elevated is not True
@@ -2330,7 +2334,8 @@ def main(argv: list[str] | None = None) -> int:
         sid = shared.get('service_sid', '')
         if (not _SID.fullmatch(str(sid)) or _read_protected_phase_file(shared_input, sid) != raw
                 or shared.get('deployment_id') != f'DEP-SIX-{profile[1].upper()}-{profile[2]}'
-                or shared.get('protected_config_root') != str(config_dir)
+                or os.path.normcase(os.path.abspath(str(shared.get('protected_config_root') or '')))
+                != os.path.normcase(os.path.abspath(config_dir))
                 or shared.get('approval_client_sid') != caller.user_sid):
             raise PermissionError('phase transition input is not protected or does not match the desktop')
         if args.action in ('stage-transition', 'enroll-bootstrap', 'switch-transition', 'recover-transition'):
@@ -2387,7 +2392,7 @@ def main(argv: list[str] | None = None) -> int:
     from trisession.admin_auth import matches_service_worker_identity
 
     if (not config_dir.is_absolute() or config_dir.name != "private"
-            or root.parent.resolve() != _PROGRAM_DATA.resolve()
+            or not is_allowed_protected_data_root(root.parent)
             or not profile
             or not matches_service_worker_identity(caller, caller.user_sid, production=profile[1] == "Prod")
             or not verify_protected_path(config_dir / "deployment.json", service_sid=caller.user_sid,
@@ -2396,7 +2401,8 @@ def main(argv: list[str] | None = None) -> int:
     bootstrap = json.loads((config_dir / "deployment.json").read_text(encoding="utf-8"))
     if (bootstrap.get("service_sid") != caller.user_sid
             or bootstrap.get("deployment_id") != f"DEP-SIX-{profile[1].upper()}-{profile[2]}"
-            or bootstrap.get("state_root") != str(root / f"six-{profile[1].lower()}-{profile[2]}")):
+            or os.path.normcase(os.path.abspath(str(bootstrap.get("state_root") or "")))
+            != os.path.normcase(os.path.abspath(root / f"six-{profile[1].lower()}-{profile[2]}"))):
         raise PermissionError("coordinator entry deployment does not match its isolated root")
     if args.action == "bootstrap":
         return run_bootstrap_coordinator(bootstrap, config_dir=config_dir)

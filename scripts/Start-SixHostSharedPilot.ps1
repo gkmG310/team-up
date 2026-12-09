@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Bundle,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}\z')][string]$ManifestSha256,
     [string]$RuntimeArchive = 'C:\ProgramData\TeamUpR9Pilot-7e8d3a41\runtime.zip',
+    [string]$DataRoot = '',
     [switch]$ValidateOnly,
     [switch]$InstallProduction
 )
@@ -11,12 +12,178 @@ param(
 $ErrorActionPreference = 'Stop'
 $adminSid = 'S-1-5-32-544'
 $systemSid = 'S-1-5-18'
+$trustedInstallerSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $desktopSid = $identity.User.Value
 $desktopSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
-$data = [Environment]::GetFolderPath('CommonApplicationData')
+$commonData = [IO.Path]::GetFullPath([Environment]::GetFolderPath('CommonApplicationData')).TrimEnd('\')
+
+function Get-CanonicalFinalDirectoryPath([string]$Path) {
+    if (-not ('TeamUpPathCanonV1' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class TeamUpPathCanonV1 {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(IntPtr handle, StringBuilder buf, uint len, uint flags);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+    public static string Resolve(string path) {
+        IntPtr h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (h == IntPtr.Zero || h == new IntPtr(-1)) return null;
+        try {
+            var sb = new StringBuilder(32768);
+            uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+            if (n == 0 || n >= sb.Capacity) return null;
+            string s = sb.ToString();
+            if (s.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return null;
+            if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) s = s.Substring(4);
+            return s.TrimEnd('\\');
+        } finally { CloseHandle(h); }
+    }
+}
+'@
+    }
+    return [TeamUpPathCanonV1]::Resolve($Path)
+}
+
+function Test-ProtectedDataRootCandidate([string]$Candidate) {
+    if ([string]::IsNullOrWhiteSpace($Candidate)) { return $null }
+    $trimmed = $Candidate.Trim().TrimEnd('\', '/')
+    if ($trimmed -notmatch '^[A-Za-z]:\\[^<>:"/|?*\x00-\x1f]+$' -or ($trimmed -split '[\\/]') -contains '..') {
+        return $null
+    }
+    $full = [IO.Path]::GetFullPath($trimmed).TrimEnd('\')
+    if ($full -ine $trimmed) { return $null }
+    $anchor = [IO.Path]::GetPathRoot($full)
+    try {
+        $drv = [IO.DriveInfo]::new($anchor)
+        if ($drv.DriveType -ne [IO.DriveType]::Fixed -or $drv.DriveFormat -ine 'NTFS') { return $null }
+    } catch { return $null }
+    if (-not (Test-Path -LiteralPath $full -PathType Container)) { return $null }
+    # Resolve via GetFinalPathNameByHandleW to reject subst/8.3/reparse and capture exact NTFS casing.
+    $canon = Get-CanonicalFinalDirectoryPath $full
+    if (-not $canon -or $canon -ine $full) { return $null }
+    $ancestors = [System.Collections.Generic.List[string]]::new()
+    $cursor = $canon
+    while ($cursor) {
+        $ancestors.Add($cursor)
+        $parent = Split-Path -Parent $cursor
+        if (-not $parent -or $parent -eq $cursor) { break }
+        $cursor = $parent
+    }
+    $modifyMask = [int64]0x500D0156
+    $replaceChildMask = [int64]0x500D0040
+    $usersReadMask = [int64]0x200A0
+    $usersSids = @('S-1-5-32-545', 'S-1-5-11', 'S-1-1-0')
+    $sidType = [Security.Principal.SecurityIdentifier]
+    for ($i = 0; $i -lt $ancestors.Count; $i++) {
+        $node = $ancestors[$i]
+        $item = Get-Item -LiteralPath $node -Force -ErrorAction SilentlyContinue
+        if ($null -eq $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+        $acl = Get-Acl -LiteralPath $node -ErrorAction SilentlyContinue
+        if ($null -eq $acl) { return $null }
+        $rawSd = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+        if ($null -eq $rawSd.DiscretionaryAcl) { return $null }
+        foreach ($rawAce in $rawSd.DiscretionaryAcl) {
+            if ($rawAce.AceType -ne [Security.AccessControl.AceType]::AccessAllowed -and
+                $rawAce.AceType -ne [Security.AccessControl.AceType]::AccessDenied) {
+                return $null
+            }
+        }
+        $ownerSid = $acl.GetOwner($sidType).Value
+        $isTarget = ($i -eq 0)
+        $trusted = if ($isTarget) { @($systemSid, $adminSid) } else { @($systemSid, $adminSid, $trustedInstallerSid) }
+        if ($trusted -notcontains $ownerSid) { return $null }
+        $deniedMask = if ($isTarget) { $modifyMask } else { $replaceChildMask }
+        $usersGranted = [int64]0
+        foreach ($rule in @($acl.GetAccessRules($true, $true, $sidType))) {
+            $inheritOnly = ([int]$rule.PropagationFlags -band [int][Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0
+            $ruleSid = $rule.IdentityReference.Value
+            $rights = ([int64]$rule.FileSystemRights) -band [int64]0xFFFFFFFF
+            if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny) {
+                if (-not $inheritOnly -and $usersSids -contains $ruleSid -and (($rights -band $usersReadMask) -ne 0)) {
+                    return $null
+                }
+                continue
+            }
+            if (-not $inheritOnly -and $usersSids -contains $ruleSid) {
+                $usersGranted = $usersGranted -bor $rights
+            }
+            if (-not $isTarget -and $inheritOnly) { continue }
+            if ($trusted -contains $ruleSid) { continue }
+            if (($rights -band $deniedMask) -ne 0) { return $null }
+        }
+        if (($usersGranted -band $usersReadMask) -ne $usersReadMask) { return $null }
+    }
+    return $canon
+}
+
+function Get-ConfiguredProtectedDataRootState {
+    $state = [ordered]@{ Exists=$false; Raw=''; Kind=$null; Valid='' }
+    try {
+        $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        try {
+            $sub = $hklm.OpenSubKey('SOFTWARE\TeamUp', $false)
+            if ($null -eq $sub) { return [pscustomobject]$state }
+            try {
+                if ($sub.GetValueNames() -notcontains 'ProtectedDataRoot') { return [pscustomobject]$state }
+                $state.Exists = $true
+                $state.Kind = $sub.GetValueKind('ProtectedDataRoot')
+                $raw = $sub.GetValue('ProtectedDataRoot', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                $state.Raw = $raw
+                if ($state.Kind -eq [Microsoft.Win32.RegistryValueKind]::String -and $raw -is [string] -and -not [string]::IsNullOrWhiteSpace($raw)) {
+                    $valid = Test-ProtectedDataRootCandidate $raw
+                    if ($null -ne $valid) { $state.Valid = $valid }
+                }
+                return [pscustomobject]$state
+            } finally { $sub.Dispose() }
+        } finally { $hklm.Dispose() }
+    } catch { return [pscustomobject]$state }
+}
+
+$priorDataRootState = Get-ConfiguredProtectedDataRootState
+$explicitDataRoot = ''
+$resetDataRootToCommon = $false
+if (-not [string]::IsNullOrWhiteSpace($DataRoot)) {
+    $trimmedArg = $DataRoot.Trim().TrimEnd('\', '/')
+    if ($trimmedArg -ieq $commonData) {
+        $resetDataRootToCommon = $true
+        $data = $commonData
+    } elseif ($ValidateOnly) {
+        if ($trimmedArg -notmatch '^[A-Za-z]:\\[^<>:"/|?*\x00-\x1f]+$' -or ($trimmedArg -split '[\\/]') -contains '..' -or
+            ([IO.Path]::GetFullPath($trimmedArg).TrimEnd('\') -ine $trimmedArg)) {
+            throw ('Invalid -DataRoot path format: ' + $DataRoot)
+        }
+        $data = $commonData
+    } else {
+        $validated = Test-ProtectedDataRootCandidate $DataRoot
+        if ($null -eq $validated) {
+            throw ('Protected -DataRoot failed NTFS/canonical/non-reparse/ACL verification (ensure drive root and target directory restrict non-admin write/delete and grant BUILTIN\Users Read&Execute): ' + $DataRoot)
+        }
+        $explicitDataRoot = $validated
+        $data = $validated
+    }
+} else {
+    if ($priorDataRootState.Exists -and -not [string]::IsNullOrWhiteSpace([string]$priorDataRootState.Raw)) {
+        if (-not $priorDataRootState.Valid) {
+            if ($ValidateOnly) {
+                $data = $commonData
+            } else {
+                throw ('HKLM\SOFTWARE\TeamUp\ProtectedDataRoot is set but failed protected path/ACL verification: ' + [string]$priorDataRootState.Raw)
+            }
+        } else {
+            $data = $priorDataRootState.Valid
+        }
+    } else {
+        $data = $commonData
+    }
+}
 if ((Get-Item -LiteralPath $data -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-    throw 'ProgramData is a reparse point.'
+    throw ('Protected data root is a reparse point: ' + $data)
 }
 $deploymentProfile = if ($InstallProduction) {'Prod'} else {'Test'}
 $root = Join-Path $data ('TeamUpR9Six' + $deploymentProfile + '-' + $Tag)
@@ -570,6 +737,10 @@ if ($desktopSession -lt 1 -or -not ([Security.Principal.WindowsPrincipal]::new($
         [Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run once as the original elevated interactive desktop user.'
 }
+if (-not $InstallProduction -and ($explicitDataRoot -or $resetDataRootToCommon) -and
+    $priorDataRootState.Valid -and $priorDataRootState.Valid -ine $data) {
+    throw ('Refusing to overwrite existing HKLM ProtectedDataRoot (' + $priorDataRootState.Valid + ') during a non-production test pilot.')
+}
 if ($InstallProduction) {
     $scheduler = New-Object -ComObject 'Schedule.Service'
     $scheduler.Connect()
@@ -578,11 +749,24 @@ if ($InstallProduction) {
         throw 'Production installation already exists (TeamUpCoordinator, TeamUpSigner, TeamUpVerifier, TeamUpApproval or TeamUpDesktop).'
     }
 }
-if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $prep) -or
+$tagScanRoots = @($data, $commonData)
+if ($priorDataRootState.Valid -and $tagScanRoots -notcontains $priorDataRootState.Valid) {
+    $tagScanRoots += $priorDataRootState.Valid
+}
+$tagCollision = $false
+foreach ($scanDir in ($tagScanRoots | Select-Object -Unique)) {
+    if (-not (Test-Path -LiteralPath $scanDir -PathType Container)) { continue }
+    $hit = Get-ChildItem -LiteralPath $scanDir -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -imatch ('^TeamUpR9Six(?:Prod|Test)(?:Prep)?-' + [regex]::Escape($Tag) + '(?:-retired(?:-[^-]+)*)?$') } |
+        Select-Object -First 1
+    if ($hit) { $tagCollision = $true; break }
+}
+if ($tagCollision -or (Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $prep) -or
     (Get-LocalUser -Name $serviceName -ErrorAction SilentlyContinue) -or
     (Get-LocalUser -Name $signerName -ErrorAction SilentlyContinue) -or
     (Get-LocalUser -Name $verifierName -ErrorAction SilentlyContinue) -or
     ([IO.Directory]::GetFiles('\\.\pipe\') -contains $pipe)) { throw 'Pilot tag is already in use.' }
+$dataRootRegistryMutated = $false
 $serviceAccount = $null
 $signerAccount = $null
 $verifierAccount = $null
@@ -603,6 +787,23 @@ $bridgeStopped = $false
 $startupError = $null
 $cleanupErrors = [System.Collections.Generic.List[string]]::new()
 try {
+    if ($InstallProduction -and ($explicitDataRoot -or $resetDataRootToCommon)) {
+        $hklmWrite = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        try {
+            $regSub = $hklmWrite.CreateSubKey('SOFTWARE\TeamUp', $true)
+            try {
+                if ($resetDataRootToCommon) {
+                    if ($regSub.GetValueNames() -contains 'ProtectedDataRoot') {
+                        $regSub.DeleteValue('ProtectedDataRoot', $false)
+                        $dataRootRegistryMutated = $true
+                    }
+                } else {
+                    $regSub.SetValue('ProtectedDataRoot', $explicitDataRoot, [Microsoft.Win32.RegistryValueKind]::String)
+                    $dataRootRegistryMutated = $true
+                }
+            } finally { $regSub.Dispose() }
+        } finally { $hklmWrite.Dispose() }
+    }
     New-ProtectedDirectory $prep
     Copy-Pinned (Join-Path $Bundle 'candidate.zip') (Join-Path $prep 'candidate.zip') $pins.files.'candidate.zip'
     Copy-Pinned (Join-Path $Bundle 'LabLauncher.R9.dll') (Join-Path $prep 'LabLauncher.R9.dll') $pins.files.'LabLauncher.R9.dll'
@@ -1049,6 +1250,23 @@ try {
                 }
             } catch { $cleanupErrors.Add("Account rollback requires review: $($entry.Account.Name)") }
         }
+    }
+    if ($dataRootRegistryMutated) {
+        try {
+            $hklmRb = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+            try {
+                $rbSub = $hklmRb.OpenSubKey('SOFTWARE\TeamUp', $true)
+                if ($null -ne $rbSub) {
+                    try {
+                        if ($priorDataRootState.Exists -and $null -ne $priorDataRootState.Kind) {
+                            $rbSub.SetValue('ProtectedDataRoot', $priorDataRootState.Raw, $priorDataRootState.Kind)
+                        } elseif ($rbSub.GetValueNames() -contains 'ProtectedDataRoot') {
+                            $rbSub.DeleteValue('ProtectedDataRoot', $false)
+                        }
+                    } finally { $rbSub.Dispose() }
+                }
+            } finally { $hklmRb.Dispose() }
+        } catch { $cleanupErrors.Add('ProtectedDataRoot registry rollback requires review.') }
     }
     if ($InstallProduction) {
         foreach ($path in @($root, $prep)) {

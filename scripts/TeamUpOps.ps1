@@ -32,6 +32,8 @@ param(
 
     [string]$Root = '',
 
+    [string]$DataRoot = '',
+
     [switch]$ElevatedAttempt,
 
     [switch]$Json
@@ -107,6 +109,47 @@ function Assert-SafeProgramData {
         throw ('ProgramData directory not found: ' + $ProgramData)
     }
     Assert-NoReparseAncestors -Path $ProgramData -Label 'ProgramData'
+}
+
+function Get-TeamUpConfiguredDataRoot {
+    try {
+        $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        try {
+            $sub = $hklm.OpenSubKey('SOFTWARE\TeamUp', $false)
+            if ($null -eq $sub) { return '' }
+            try {
+                if ($sub.GetValueNames() -notcontains 'ProtectedDataRoot') { return '' }
+                if ($sub.GetValueKind('ProtectedDataRoot') -ne [Microsoft.Win32.RegistryValueKind]::String) { return '' }
+                $raw = $sub.GetValue('ProtectedDataRoot', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if ($raw -isnot [string] -or [string]::IsNullOrWhiteSpace($raw)) { return '' }
+                $cand = $raw.Trim().TrimEnd('\', '/')
+                if ($cand -notmatch '^[A-Za-z]:\\[^<>:"/|?*\x00-\x1f]+$' -or ($cand -split '[\\/]') -contains '..') { return '' }
+                $full = [IO.Path]::GetFullPath($cand).TrimEnd('\')
+                if ($full -ine $cand) { return '' }
+                $drv = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($full))
+                if ($drv.DriveType -ne [IO.DriveType]::Fixed -or $drv.DriveFormat -ine 'NTFS') { return '' }
+                if (-not (Test-Path -LiteralPath $full -PathType Container)) { return '' }
+                Assert-TrustedProtectedPath -Path $full -ExpectContainer
+                return $full
+            } finally { $sub.Dispose() }
+        } finally { $hklm.Dispose() }
+    } catch {
+        return ''
+    }
+}
+
+function Get-TeamUpAllowedDataRoots {
+    Assert-SafeProgramData
+    $roots = [System.Collections.Generic.List[string]]::new()
+    $configured = Get-TeamUpConfiguredDataRoot
+    if ($configured) {
+        $roots.Add($configured)
+    }
+    $defaultRoot = [IO.Path]::GetFullPath($ProgramData).TrimEnd('\')
+    if (-not ($roots | Where-Object { $_ -ieq $defaultRoot })) {
+        $roots.Add($defaultRoot)
+    }
+    return ,@($roots.ToArray())
 }
 
 function Read-VerifiedFileBytes {
@@ -317,7 +360,7 @@ function New-ElevatedBootstrapScript {
     $pairs.Add('ElevatedAttempt = $true')
     $pairs.Add('ScriptPath = $p')
     $pairs.Add('SelfSha256 = ' + (ConvertTo-PsSingleQuoted $pin))
-    foreach ($name in @('Tag', 'ActiveTag', 'Bundle', 'RuntimeArchive', 'ManifestSha256', 'LauncherSha256', 'ServiceControlSha256', 'CloseoutHelperSha256', 'Root')) {
+    foreach ($name in @('Tag', 'ActiveTag', 'Bundle', 'RuntimeArchive', 'ManifestSha256', 'LauncherSha256', 'ServiceControlSha256', 'CloseoutHelperSha256', 'Root', 'DataRoot')) {
         $val = [string]$ForwardParams[$name]
         if ($val) {
             $pairs.Add(($name + ' = ' + (ConvertTo-PsSingleQuoted $val)))
@@ -365,6 +408,7 @@ function Invoke-SingleUacElevation {
         ServiceControlSha256 = $ServiceControlSha256
         CloseoutHelperSha256 = $CloseoutHelperSha256
         Root                 = $Root
+        DataRoot             = $DataRoot
         Json                 = [bool]$Json
     }
     $payload = New-ElevatedBootstrapScript -TargetScriptPath $selfData.Path -ExpectedSha256 $selfData.Sha256 -ForwardParams $forward
@@ -384,17 +428,22 @@ function Resolve-ActiveProductionRoot {
     param(
         [string]$RequestedRoot,
         [string]$RequestedTag,
-        [string]$BaseDir = $ProgramData
+        [string]$BaseDir = ''
     )
-    if ($BaseDir -eq $ProgramData) {
-        Assert-SafeProgramData
+    $searchRoots = if ($BaseDir) {
+        if ($BaseDir -ieq $ProgramData) {
+            Assert-SafeProgramData
+        } else {
+            Assert-NoReparseAncestors -Path $BaseDir -Label 'BaseDir'
+        }
+        @([IO.Path]::GetFullPath($BaseDir).TrimEnd('\'))
     } else {
-        Assert-NoReparseAncestors -Path $BaseDir -Label 'BaseDir'
+        Get-TeamUpAllowedDataRoots
     }
     if ($RequestedRoot) {
-        $full = [IO.Path]::GetFullPath($RequestedRoot)
-        $baseFull = [IO.Path]::GetFullPath($BaseDir)
-        if ((Split-Path -Parent $full) -ine $baseFull -or
+        $full = [IO.Path]::GetFullPath($RequestedRoot).TrimEnd('\')
+        $parent = (Split-Path -Parent $full).TrimEnd('\')
+        if (-not ($searchRoots | Where-Object { $_ -ieq $parent }) -or
             (Split-Path -Leaf $full) -cnotmatch '^TeamUpR9SixProd-[a-f0-9]{8}$') {
             throw ('Invalid production root path: ' + $RequestedRoot)
         }
@@ -408,25 +457,39 @@ function Resolve-ActiveProductionRoot {
         if ($RequestedTag -cnotmatch '^[a-f0-9]{8}$') {
             throw 'Tag must be 8 lowercase hexadecimal characters.'
         }
-        $candidate = Join-Path $BaseDir ('TeamUpR9SixProd-' + $RequestedTag)
-        if (Test-Path -LiteralPath $candidate) {
-            Assert-NotReparsePoint -Path $candidate -Label 'Production root'
-            return $candidate
+        $matchedRoots = [System.Collections.Generic.List[string]]::new()
+        foreach ($dirRoot in $searchRoots) {
+            $candidate = Join-Path $dirRoot ('TeamUpR9SixProd-' + $RequestedTag)
+            if (Test-Path -LiteralPath $candidate) {
+                Assert-NotReparsePoint -Path $candidate -Label 'Production root'
+                $matchedRoots.Add($candidate)
+            }
+        }
+        if ($matchedRoots.Count -gt 1) {
+            throw ('Duplicate active deployments for tag ' + $RequestedTag + '; pass -Root explicitly: ' + ($matchedRoots -join ', '))
+        }
+        if ($matchedRoots.Count -eq 1) {
+            return $matchedRoots[0]
         }
         return ''
     }
-    $found = @(Get-ChildItem -LiteralPath $BaseDir -Directory -Force -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.Name -cmatch '^TeamUpR9SixProd-[a-f0-9]{8}$' -and
-            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
-        } |
-        Sort-Object LastWriteTimeUtc -Descending)
-    if ($found.Count -gt 1) {
-        throw ('Multiple active TeamUpR9SixProd-* deployments found; pass -ActiveTag or -Root explicitly: ' +
-            (($found | ForEach-Object { $_.Name }) -join ', '))
+    $found = [System.Collections.Generic.List[object]]::new()
+    foreach ($dirRoot in $searchRoots) {
+        foreach ($entry in @(Get-ChildItem -LiteralPath $dirRoot -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Name -cmatch '^TeamUpR9SixProd-[a-f0-9]{8}$' -and
+                -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+            })) {
+            $found.Add($entry)
+        }
     }
-    if ($found.Count -eq 1) {
-        return $found[0].FullName
+    $ordered = @($found | Sort-Object LastWriteTimeUtc -Descending)
+    if ($ordered.Count -gt 1) {
+        throw ('Multiple active TeamUpR9SixProd-* deployments found; pass -ActiveTag or -Root explicitly: ' +
+            (($ordered | ForEach-Object { $_.FullName }) -join ', '))
+    }
+    if ($ordered.Count -eq 1) {
+        return $ordered[0].FullName
     }
     return ''
 }
@@ -437,7 +500,7 @@ function Resolve-ActionTargets {
         [string]$RequestedRoot = '',
         [string]$RequestedActiveTag = '',
         [string]$RequestedTag = '',
-        [string]$BaseDir = $ProgramData
+        [string]$BaseDir = ''
     )
     if ($ActionName -in @('Install', 'Upgrade')) {
         $active = if ($ActionName -eq 'Install') {
@@ -460,19 +523,37 @@ function Resolve-ActionTargets {
 
 function Get-UsedPilotTags {
     param(
-        [string]$BaseDir = $ProgramData,
+        [string]$BaseDir = '',
+        [string[]]$ExtraDirs = @(),
         [switch]$SkipSystemProbes
     )
-    if ($BaseDir -eq $ProgramData) {
-        Assert-SafeProgramData
-    } elseif (Test-Path -LiteralPath $BaseDir) {
-        Assert-NoReparseAncestors -Path $BaseDir -Label 'BaseDir'
+    $scanRoots = [System.Collections.Generic.List[string]]::new()
+    if ($BaseDir) {
+        if ($BaseDir -ieq $ProgramData) {
+            Assert-SafeProgramData
+        } elseif (Test-Path -LiteralPath $BaseDir) {
+            Assert-NoReparseAncestors -Path $BaseDir -Label 'BaseDir'
+        }
+        $scanRoots.Add($BaseDir)
+    } else {
+        foreach ($r in (Get-TeamUpAllowedDataRoots)) { $scanRoots.Add($r) }
+    }
+    foreach ($extra in @($ExtraDirs)) {
+        if (-not [string]::IsNullOrWhiteSpace($extra) -and (Test-Path -LiteralPath $extra -PathType Container)) {
+            $normExtra = [IO.Path]::GetFullPath($extra).TrimEnd('\')
+            Assert-NoReparseAncestors -Path $normExtra -Label 'ExtraDataRoot'
+            if (-not ($scanRoots | Where-Object { $_ -ieq $normExtra })) {
+                $scanRoots.Add($normExtra)
+            }
+        }
     }
     $used = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $dirs = Get-ChildItem -LiteralPath $BaseDir -Directory -Force -ErrorAction SilentlyContinue
-    foreach ($dir in $dirs) {
-        if ($dir.Name -match '^TeamUpR9Six(?:Prod|Test)(?:Prep)?-([a-fA-F0-9]{8})(?:-retired(?:-[^-]+)*)?$') {
-            [void]$used.Add($Matches[1].ToLowerInvariant())
+    foreach ($scanRoot in $scanRoots) {
+        $dirs = Get-ChildItem -LiteralPath $scanRoot -Directory -Force -ErrorAction SilentlyContinue
+        foreach ($dir in $dirs) {
+            if ($dir.Name -match '^TeamUpR9Six(?:Prod|Test)(?:Prep)?-([a-fA-F0-9]{8})(?:-retired(?:-[^-]+)*)?$') {
+                [void]$used.Add($Matches[1].ToLowerInvariant())
+            }
         }
     }
     if (-not $SkipSystemProbes) {
@@ -498,10 +579,11 @@ function New-UniquePilotTag {
     param(
         [string]$PreferredTag = '',
         [string[]]$ExcludeTags = @(),
-        [string]$BaseDir = $ProgramData,
+        [string]$BaseDir = '',
+        [string[]]$ExtraDirs = @(),
         [switch]$SkipSystemProbes
     )
-    $rawUsed = Get-UsedPilotTags -BaseDir $BaseDir -SkipSystemProbes:$SkipSystemProbes
+    $rawUsed = Get-UsedPilotTags -BaseDir $BaseDir -ExtraDirs $ExtraDirs -SkipSystemProbes:$SkipSystemProbes
     $used = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     if ($null -ne $rawUsed) {
         foreach ($item in $rawUsed) {
@@ -1006,8 +1088,10 @@ function Assert-ProductionDeploymentIdentity {
         [Parameter(Mandatory)][string]$DeploymentRoot,
         [switch]$RequireCurrentApprover
     )
-    $rootFull = [IO.Path]::GetFullPath($DeploymentRoot)
-    if ((Split-Path -Parent $rootFull) -cne $ProgramData -or
+    $rootFull = [IO.Path]::GetFullPath($DeploymentRoot).TrimEnd('\')
+    $parentFull = (Split-Path -Parent $rootFull).TrimEnd('\')
+    $allowedDataRoots = Get-TeamUpAllowedDataRoots
+    if (-not ($allowedDataRoots | Where-Object { $_ -ieq $parentFull }) -or
         (Split-Path -Leaf $rootFull) -cnotmatch '^TeamUpR9SixProd-([a-f0-9]{8})$') {
         throw 'Refusing to operate on a non-production or out-of-scope directory.'
     }
@@ -1083,7 +1167,7 @@ function Assert-ProductionDeploymentIdentity {
             $expectedImage = '"' + (Join-Path $pkgPath 'runtime\python.exe') + '" -I -S -B "' +
                 (Join-Path $pkgPath 'scripts\shared_service.py') + '" ' + $unit.Worker + ' --root "' + $rootFull + '"'
             $expectedAccounts = @(('.\' + $unit.Account), ($env:COMPUTERNAME + '\' + $unit.Account))
-            if ($registered.ImagePath -cne $expectedImage -or $expectedAccounts -notcontains $registered.ObjectName) {
+            if ($registered.ImagePath -ine $expectedImage -or $expectedAccounts -notcontains $registered.ObjectName) {
                 throw ('SCM registration does not match protected deployment root for ' + $unit.Name)
             }
             $existingServices += $unit.Name
@@ -1101,7 +1185,7 @@ function Assert-ProductionDeploymentIdentity {
             '" --config-dir "' + $publicDir + '" window --same-desktop-high --detach-console'
         if ($actions.Count -ne 1 -or
             [string]$actions[0].Path -ine $expectedExec -or
-            [string]$actions[0].Arguments -cne $expectedArgs) {
+            [string]$actions[0].Arguments -ine $expectedArgs) {
             throw 'TeamUpApproval task does not match protected deployment root.'
         }
     }
@@ -1117,7 +1201,7 @@ function Assert-ProductionDeploymentIdentity {
             $dPrincipal.LogonType -ne 3 -or
             -not (Test-TeamUpDesktopPrincipalSid -Task $desktopTask -ExpectedSid ([string]$d.approval_client_sid)) -or
             [string]$dActions[0].Path -ine $clientPython -or
-            [string]$dActions[0].Arguments -cne $expectedDesktopArgs) {
+            [string]$dActions[0].Arguments -ine $expectedDesktopArgs) {
             throw 'TeamUpDesktop task does not match protected deployment root.'
         }
     }
@@ -1371,18 +1455,54 @@ function Invoke-TeamUpRetire {
             }
         }
     }
+    $usersDir = Join-Path $env:SystemDrive 'Users'
     foreach ($acct in $id.LocalAccounts) {
         Disable-LocalUser -SID $acct.Sid -ErrorAction Stop
         Remove-LocalUser -SID $acct.Sid -ErrorAction Stop
+        try {
+            $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $acct.Sid + "'") -ErrorAction SilentlyContinue
+            if ($prof -and -not $prof.Special -and $prof.LocalPath -and
+                ((Split-Path -Parent $prof.LocalPath) -ieq $usersDir) -and
+                ((Split-Path -Leaf $prof.LocalPath) -imatch '^teamup_(coord|signer|verifier)(\.|$)')) {
+                if ($prof.Loaded) {
+                    Write-Warning ('Retired service profile for ' + $acct.Sid + ' is still loaded by ProfSvc and will be swept on the next retire after reboot.')
+                } else {
+                    Assert-NotReparsePoint -Path $prof.LocalPath -Label $prof.LocalPath
+                    Remove-CimInstance -InputObject $prof -ErrorAction Stop
+                }
+            }
+        } catch {
+            Write-Warning ('Retired service profile cleanup skipped for ' + $acct.Sid + ': ' + $_.Exception.Message)
+        }
+    }
+    try {
+        $liveLocalSids = @((Get-LocalUser -ErrorAction SilentlyContinue) | ForEach-Object { $_.SID.Value })
+        $orphanProfiles = @(Get-CimInstance -ClassName Win32_UserProfile -ErrorAction SilentlyContinue | Where-Object {
+            -not $_.Special -and -not $_.Loaded -and $_.LocalPath -and
+            ((Split-Path -Parent $_.LocalPath) -ieq $usersDir) -and
+            ((Split-Path -Leaf $_.LocalPath) -imatch '^teamup_(coord|signer|verifier)(\.|$)') -and
+            ($liveLocalSids -notcontains $_.SID)
+        })
+        foreach ($orphan in $orphanProfiles) {
+            try {
+                Assert-NotReparsePoint -Path $orphan.LocalPath -Label $orphan.LocalPath
+                Remove-CimInstance -InputObject $orphan -ErrorAction Stop
+            } catch {
+                Write-Warning ('Orphaned service profile cleanup skipped for ' + $orphan.LocalPath + ': ' + $_.Exception.Message)
+            }
+        }
+    } catch {
+        Write-Warning ('Orphaned service profile sweep skipped: ' + $_.Exception.Message)
     }
 
     Assert-NotReparsePoint -Path $rootFull -Label $rootFull
+    $parentDir = Split-Path -Parent $rootFull
     $retiredName = (Split-Path -Leaf $rootFull) + '-retired'
-    $retiredPath = Join-Path $ProgramData $retiredName
+    $retiredPath = Join-Path $parentDir $retiredName
     if (Test-Path -LiteralPath $retiredPath) {
         $stamp = [DateTime]::UtcNow.ToString('yyyyMMddHHmmss')
         $retiredName = (Split-Path -Leaf $rootFull) + '-retired-' + $stamp
-        $retiredPath = Join-Path $ProgramData $retiredName
+        $retiredPath = Join-Path $parentDir $retiredName
     }
     # Desktop-local Antigravity launchers degrade safely when these target paths disappear.
     Rename-Item -LiteralPath $rootFull -NewName $retiredName -ErrorAction Stop
@@ -1449,11 +1569,22 @@ function Invoke-TeamUpInstall {
     if ($ExcludeTags -contains $manifestTag) {
         throw ('Pinned manifest tag ' + $manifestTag + ' collides with retired deployment; provide a fresh bundle.')
     }
-    $allocated = New-UniquePilotTag -PreferredTag $manifestTag -ExcludeTags $ExcludeTags
+    $extraTagDirs = if ($DataRoot) { @($DataRoot) } else { @() }
+    $allocated = New-UniquePilotTag -PreferredTag $manifestTag -ExcludeTags $ExcludeTags -ExtraDirs $extraTagDirs
     if ($allocated -cne $manifestTag) {
         throw ('Pinned manifest tag ' + $manifestTag + ' is already in use; supply a fresh candidate bundle.')
     }
-    & ([scriptblock]::Create($prereq.LauncherText)) -Tag $manifestTag -Bundle $BundlePath -ManifestSha256 $prereq.ManifestHash -RuntimeArchive $RuntimeArchive -InstallProduction
+    $installParams = @{
+        Tag               = $manifestTag
+        Bundle            = $BundlePath
+        ManifestSha256    = $prereq.ManifestHash
+        RuntimeArchive    = $RuntimeArchive
+        InstallProduction = $true
+    }
+    if ($DataRoot) {
+        $installParams['DataRoot'] = $DataRoot
+    }
+    & ([scriptblock]::Create($prereq.LauncherText)) @installParams
     if ($LASTEXITCODE -ne 0) {
         throw ('Start-SixHostSharedPilot.ps1 failed with exit code ' + $LASTEXITCODE)
     }

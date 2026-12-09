@@ -28,6 +28,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+try:
+    import winreg
+except ImportError:  # pragma: no cover - non-Windows
+    winreg = None  # type: ignore[assignment]
+
 
 def detach_console() -> None:
     """Detach a Windows GUI process after replacing Python's console streams."""
@@ -155,6 +160,11 @@ if os.name == "nt":
     _K32.LocalFree.restype = ctypes.c_void_p
     _K32.GetDriveTypeW.argtypes = [wt.LPCWSTR]
     _K32.GetDriveTypeW.restype = wt.UINT
+    _K32.GetVolumeInformationW.argtypes = [
+        wt.LPCWSTR, wt.LPWSTR, wt.DWORD, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, wt.LPWSTR, wt.DWORD,
+    ]
+    _K32.GetVolumeInformationW.restype = wt.BOOL
     _K32.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
     _K32.GetFileAttributesW.restype = wt.DWORD
     _K32.GetCurrentThread.restype = ctypes.c_void_p
@@ -822,6 +832,92 @@ def verify_protected_path(path: Path, *, service_sid: str = "", private: bool = 
             for parent in path.parents
         )
     )
+
+
+_DEFAULT_PROTECTED_DATA_ROOT = Path("C:/ProgramData")
+_PROTECTED_DATA_ROOT_REG_KEY = r"SOFTWARE\TeamUp"
+_PROTECTED_DATA_ROOT_REG_VALUE = "ProtectedDataRoot"
+_PROTECTED_DATA_ROOT_RE = re.compile(r"^[A-Za-z]:\\[^<>:\"/|?*\x00-\x1f]+$")
+
+
+def _is_ntfs_volume(path: Path) -> bool:
+    if os.name != "nt" or _K32 is None:
+        return False
+    anchor = str(path.anchor)
+    if not anchor:
+        return False
+    fs_buf = ctypes.create_unicode_buffer(64)
+    return bool(_K32.GetVolumeInformationW(anchor, None, 0, None, None, None, fs_buf, len(fs_buf))) and fs_buf.value.upper() == "NTFS"
+
+
+def _read_raw_configured_protected_data_root() -> str | None:
+    if os.name != "nt" or winreg is None:
+        return None
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            _PROTECTED_DATA_ROOT_REG_KEY,
+            0,
+            winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+        ) as key:
+            value, reg_type = winreg.QueryValueEx(key, _PROTECTED_DATA_ROOT_REG_VALUE)
+    except OSError:
+        return None
+    if reg_type != winreg.REG_SZ or not isinstance(value, str):
+        return None
+    cleaned = value.strip().rstrip("\\/")
+    if not cleaned or not _PROTECTED_DATA_ROOT_RE.fullmatch(cleaned):
+        return None
+    candidate = Path(cleaned)
+    if not candidate.is_absolute() or candidate.parent == candidate or ".." in candidate.parts:
+        return None
+    return cleaned
+
+
+def _configured_protected_data_root() -> Path | None:
+    raw = _read_raw_configured_protected_data_root()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if not _is_ntfs_volume(candidate) or not verify_protected_path(candidate) or not candidate.is_dir():
+        return None
+    return candidate
+
+
+def protected_data_root() -> Path:
+    """Return the admin-anchored protected deployment data root, defaulting to C:\\ProgramData."""
+    return _configured_protected_data_root() or _DEFAULT_PROTECTED_DATA_ROOT
+
+
+def allowed_protected_data_roots() -> tuple[Path, ...]:
+    """Return valid protected deployment data roots (configured HKLM root + C:\\ProgramData)."""
+    configured = _configured_protected_data_root()
+    if configured is None:
+        return (_DEFAULT_PROTECTED_DATA_ROOT,)
+    if os.path.normcase(os.path.abspath(configured)) == os.path.normcase(os.path.abspath(_DEFAULT_PROTECTED_DATA_ROOT)):
+        return (_DEFAULT_PROTECTED_DATA_ROOT,)
+    return (configured, _DEFAULT_PROTECTED_DATA_ROOT)
+
+
+def is_allowed_protected_data_root(path: Path | str) -> bool:
+    """Verify whether *path* is an allowed, canonical, non-reparse protected data root."""
+    candidate = Path(path)
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        return False
+    try:
+        resolved = os.path.normcase(os.path.abspath(candidate))
+    except OSError:
+        return False
+    for allowed in allowed_protected_data_roots():
+        if resolved == os.path.normcase(os.path.abspath(allowed)):
+            if os.name == "nt":
+                info = read_path_security_info(candidate)
+                if (not info["exists"] or not info["isDir"] or info["isReparse"]
+                        or info["reparseAncestors"]
+                        or os.path.normcase(info["realPath"]) != resolved):
+                    return False
+            return True
+    return False
 
 
 def load_coordinator_client(config_dir: Path, requested_pipe: str = "") -> dict[str, Any] | None:

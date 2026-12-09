@@ -10,8 +10,8 @@ import threading
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PACKAGE), str(PACKAGE / "src")]
 
-from trisession.admin_auth import (get_current_windows_token_identity, load_deployment_config,
-                                 matches_service_worker_identity, verify_protected_path)
+from trisession.admin_auth import (get_current_windows_token_identity, is_allowed_protected_data_root,
+                                 load_deployment_config, matches_service_worker_identity, verify_protected_path)
 from trisession.windows_service import ServiceExit, run_service
 
 
@@ -225,7 +225,7 @@ def main() -> int:
         if not matches_service_worker_identity(token, token.user_sid, production=True):
             return ServiceExit.WORKER_IDENTITY_REJECTED
         try:
-            if (not root.is_absolute() or root.parent.resolve() != Path("C:/ProgramData").resolve()
+            if (not root.is_absolute() or not is_allowed_protected_data_root(root.parent)
                     or not re.fullmatch(r"TeamUpR9SixProd-[a-f0-9]{8}", root.name)
                     or PACKAGE != (root / package_name).resolve()
                     or not verify_protected_path(Path(__file__).resolve(), service_sid=token.user_sid,
