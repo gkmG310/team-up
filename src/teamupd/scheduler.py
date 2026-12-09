@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace as dc_replace
 import os
+import re
 from pathlib import Path
 import subprocess
 import threading
@@ -16,7 +17,7 @@ from typing import Any, Callable
 from trisession.readable_diff import redact_secrets_only
 
 from .quota_bridge import QuotaAndModelBridge
-from .runtime import RuntimeAdapter, WorktreeHandle
+from .runtime import RuntimeAdapter, WorktreeHandle, _run_git
 from .store import TeamUpStore
 from .workers import HostCliInfo, build_worker_prompt, discover_host_clis, run_worker_cli
 
@@ -96,6 +97,7 @@ class DispatchScheduler:
         self._cancel_events: dict[str, threading.Event] = {}
         self._role_fast_crashes: dict[str, list[float]] = {}
         self._role_cooldown_until: dict[str, tuple[float, str]] = {}
+        self._handoff_context: dict[tuple[str, str], dict[str, Any]] = {}
         self._loop_thread: threading.Thread | None = None
 
     def clis(self) -> dict[str, HostCliInfo]:
@@ -204,6 +206,147 @@ class DispatchScheduler:
             st["salvaged"] = True
         return st
 
+    @staticmethod
+    def _truncate_handoff(text: str, max_chars: int) -> str:
+        text = redact_secrets_only(text)
+        if len(text) <= max_chars:
+            return text
+        return text[: max_chars - 3].rstrip() + "..."
+
+    def _capture_handoff(
+        self,
+        job: dict[str, Any],
+        handle: WorktreeHandle,
+        *,
+        reason_code: str,
+        verify_failure: dict[str, Any] | None,
+    ) -> None:
+        """Snapshot a failed worktree as bounded, redacted feedback before mounts detach."""
+        try:
+            if not self.runtime.has_worktree_changes(handle):
+                return
+            wt = handle.worktree_dir
+            base = handle.effective_base or handle.base_commit
+            approved = [
+                p.replace("\\", "/").removesuffix("/**").rstrip("/")
+                for p in job["paths"] if isinstance(p, str) and p.strip()
+            ]
+            if not approved:
+                return
+            approved_folded = {p.casefold() for p in approved}
+            mount_exact = {m.replace("\\", "/").strip("./").rstrip("/").casefold() for m in handle.linked_mounts}
+            mount_prefixes = tuple(m + "/" for m in mount_exact)
+
+            def excluded(rel: str) -> bool:
+                low = rel.replace("\\", "/").casefold()
+                allowed = "*" in approved_folded or any(
+                    low == path or low.startswith(path.rstrip("/") + "/") for path in approved_folded
+                )
+                return (
+                    not allowed or not low or low == ".teamup" or low.startswith(".teamup/")
+                    or low in mount_exact or low.startswith(mount_prefixes)
+                    or low.endswith(".pyc") or "__pycache__/" in low
+                )
+
+            pathspec = ["."] if "*" in approved_folded else approved.copy()
+            for rel in (".teamup", *sorted(mount_exact)):
+                if rel:
+                    pathspec.extend((f":(exclude){rel}", f":(exclude){rel}/**"))
+            stat_proc = _run_git(
+                wt, "diff", "--no-color", "--stat", base, "--", *pathspec, check=False, timeout=5.0,
+            )
+            diff_proc = _run_git(
+                wt, "diff", "--no-color", "--unified=3", base, "--", *pathspec, check=False, timeout=5.0,
+            )
+            diff_stat = stat_proc.stdout if stat_proc.returncode == 0 else ""
+            unified_diff = diff_proc.stdout if diff_proc.returncode == 0 else ""
+
+            untracked_proc = _run_git(
+                wt, "ls-files", "--others", "--exclude-standard", "-z", check=False, timeout=3.0,
+            )
+            untracked = [
+                rel.replace("\\", "/") for rel in (untracked_proc.stdout or "").split("\0")
+                if not excluded(rel)
+            ] if untracked_proc.returncode == 0 else []
+            if untracked:
+                suffix = "Untracked: " + ", ".join(untracked[:10])
+                if len(untracked) > 10:
+                    suffix += f" (+{len(untracked) - 10})"
+                diff_stat = (diff_stat.rstrip() + "\n" + suffix).strip()
+            for rel in untracked:
+                if len(unified_diff) >= 2500:
+                    break
+                try:
+                    proc = _run_git(
+                        wt, "diff", "--no-index", "--no-color", "--unified=3", "--", "/dev/null", rel,
+                        check=False, timeout=3.0,
+                    )
+                    if proc.returncode in (0, 1) and proc.stdout:
+                        unified_diff += ("\n" if unified_diff else "") + proc.stdout
+                except Exception:
+                    continue
+
+            verify_summary = ""
+            if verify_failure:
+                check = redact_secrets_only(str(verify_failure.get("checkName") or "verify"))[:80]
+                exit_code = verify_failure.get("exitCode")
+                preview = redact_secrets_only(str(verify_failure.get("outputPreview") or ""))[:700]
+                verify_summary = f"{check} (exitCode={exit_code})"
+                if preview:
+                    verify_summary += f"\n{preview}"
+            entry = {
+                "taskRef": job["taskRef"],
+                "attempt": int(job["attempt"]),
+                "role": job["role"],
+                "reasonCode": redact_secrets_only(str(reason_code or "failed"))[:120],
+                "diffStat": self._truncate_handoff(diff_stat.strip(), 1200),
+                "diff": self._truncate_handoff(unified_diff.strip(), 2500),
+                "verifyFailure": verify_summary,
+            }
+            if not entry["diffStat"] and not entry["diff"]:
+                return
+            with self._lock:
+                self._handoff_context[(job["runId"], job["cardId"])] = entry
+        except Exception:
+            # Handoff is best-effort; failure settlement and mount cleanup must still proceed.
+            return
+
+    @staticmethod
+    def _format_handoff(entry: dict[str, Any] | None) -> str:
+        if not entry:
+            return ""
+        parts = [
+            f"跨 Attempt Warm Handoff（Attempt {entry.get('attempt')} / {entry.get('role')}；"
+            "以下是上一轮 worktree 现场，当前 worktree 未自动应用这些改动）:",
+            f"失败原因: {entry.get('reasonCode') or 'failed'}",
+        ]
+        if entry.get("verifyFailure"):
+            parts.append(f"verifyFailure 摘要:\n{entry['verifyFailure']}")
+        if entry.get("diffStat"):
+            parts.append(f"git diff --stat:\n{entry['diffStat']}")
+        if entry.get("diff"):
+            parts.append(f"截断统一 diff（<= 2500 字符）:\n{entry['diff']}")
+        parts.append("请复用上述现场定位根因并继续修复，不要修改批准路径外的文件。")
+        return "\n".join(parts)
+
+    def _clear_handoff(self, run_id: str, card_id: str) -> None:
+        with self._lock:
+            self._handoff_context.pop((run_id, card_id), None)
+
+    def _cleanup_terminal_handoffs(self) -> None:
+        with self._lock:
+            entries = [(key, str(value.get("taskRef") or "")) for key, value in self._handoff_context.items()]
+        for (run_id, card_id), task_ref in entries:
+            if not task_ref:
+                continue
+            try:
+                detail = self.store.get_run_detail(task_ref)
+                card = next((c for c in detail.get("cards", []) if c.get("cardId") == card_id), None)
+                if detail.get("status") == "cancelled" or (card and card.get("status") in ("passed", "cancelled")):
+                    self._clear_handoff(run_id, card_id)
+            except Exception:
+                continue
+
     def start(self) -> None:
         _, orphan_pids = self.store.recover_orphaned_dispatches(
             is_pid_alive=_is_pid_alive,
@@ -247,6 +390,7 @@ class DispatchScheduler:
                         ev = threading.Event()
                         self._cancel_events[did] = ev
                     ev.set()
+        self._cleanup_terminal_handoffs()
         self.wake()
 
     def _configured_roles(self) -> set[str]:
@@ -348,13 +492,18 @@ class DispatchScheduler:
 
             # Up to 2 turns inside one dispatch: turn 1 + 1 targeted verify-rework turn (same session!)
             session_id = ""
-            rework_feedback = ""
+            handoff_key = (job["runId"], job["cardId"])
+            with self._lock:
+                prior_handoff = self._handoff_context.get(handoff_key)
+                prior_handoff = dict(prior_handoff) if prior_handoff else None
+            rework_feedback = self._format_handoff(prior_handoff) if int(job["attempt"]) > 1 else ""
             last_outcome = None
             last_verify = None
             salvaged = False
 
             for turn in range(2):
                 if self._is_cancelled(dispatch_id, cancel_ev):
+                    self._clear_handoff(*handoff_key)
                     self.store.finish_dispatch(dispatch_id, passed=False, reason_code="task_cancelled")
                     return
 
@@ -452,6 +601,12 @@ class DispatchScheduler:
                             if salvage_verify.reason_code in ("task_cancelled", "verify_hook_config_invalid")
                             else (outcome.reason_code or "headless_timed_out")
                         )
+                        if fail_code == "task_cancelled":
+                            self._clear_handoff(*handoff_key)
+                        else:
+                            self._capture_handoff(
+                                job, handle, reason_code=fail_code, verify_failure=salvage_verify.failure,
+                            )
                         self.store.finish_dispatch(
                             dispatch_id,
                             passed=False,
@@ -465,6 +620,19 @@ class DispatchScheduler:
                         )
                         return
 
+                    should_handoff = outcome.reason_code in ("headless_timed_out", "headless_stalled") or (
+                        turn > 0 and last_verify and not last_verify.ok
+                    )
+                    if should_handoff:
+                        if self._is_cancelled(dispatch_id, cancel_ev):
+                            self._clear_handoff(*handoff_key)
+                        else:
+                            self._capture_handoff(
+                                job,
+                                handle,
+                                reason_code=outcome.reason_code or "headless_cli_failed",
+                                verify_failure=(last_verify.failure if turn > 0 and last_verify else None),
+                            )
                     self.store.finish_dispatch(
                         dispatch_id,
                         passed=False,
@@ -499,6 +667,15 @@ class DispatchScheduler:
                     )
                     self.store.mark_dispatch_runtime(dispatch_id, status="running")
                     continue
+                if verify_res.reason_code == "task_cancelled":
+                    self._clear_handoff(*handoff_key)
+                elif verify_res.reason_code != "verify_hook_config_invalid":
+                    self._capture_handoff(
+                        job,
+                        handle,
+                        reason_code=verify_res.reason_code or "verify_hook_failed",
+                        verify_failure=verify_res.failure,
+                    )
                 self.store.finish_dispatch(
                     dispatch_id,
                     passed=False,
@@ -513,6 +690,7 @@ class DispatchScheduler:
                 return
 
             if self._is_cancelled(dispatch_id, cancel_ev):
+                self._clear_handoff(*handoff_key)
                 self.store.finish_dispatch(dispatch_id, passed=False, reason_code="task_cancelled")
                 return
 
@@ -539,6 +717,7 @@ class DispatchScheduler:
                 return
 
             if self._is_cancelled(dispatch_id, cancel_ev):
+                self._clear_handoff(*handoff_key)
                 self.store.finish_dispatch(dispatch_id, passed=False, reason_code="task_cancelled")
                 return
 
@@ -566,6 +745,7 @@ class DispatchScheduler:
                 },
                 stats=self._build_stats(last_outcome, salvaged=salvaged),
             )
+            self._clear_handoff(*handoff_key)
             if not self._is_cancelled(dispatch_id, cancel_ev):
                 self._maybe_auto_accept_turbo(settled)
         except Exception as exc:

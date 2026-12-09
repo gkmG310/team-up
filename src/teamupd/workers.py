@@ -385,6 +385,30 @@ def parse_jsonl_events(raw_stdout: bytes) -> list[dict[str, Any]]:
     return events
 
 
+def _is_terminal_worker_event(role: str, event: dict[str, Any]) -> bool:
+    event_type = event.get("type")
+    if role == "antigravity":
+        result = event.get("result") if isinstance(event.get("result"), dict) else {}
+        return event.get("event") == "result" and result.get("status") in ("SUCCESS", "FAILED", "ERROR")
+    if role == "dsh":
+        return event_type == "final" and bool(event.get("sessionId"))
+    if role == "codex":
+        return event_type == "turn.completed"
+    if role == "opencode":
+        if event_type in ("message.completed", "session.idle"):
+            return True
+        if event_type == "step_finish":
+            part = event.get("part") if isinstance(event.get("part"), dict) else {}
+            reason = str(part.get("reason") or event.get("reason") or "").lower()
+            return reason not in ("tool-calls", "tool_calls", "length", "error", "cancelled")
+        return False
+    if role == "kimicode":
+        return event_type == "session.resume_hint"
+    if role == "zcode":
+        return event_type == "result"
+    return False
+
+
 def parse_worker_output(role: str, raw_stdout: bytes) -> tuple[bool, str, str, str]:
     """Return (completed_event_seen, session_id, actual_model, summary)."""
     events = parse_jsonl_events(raw_stdout)
@@ -566,6 +590,36 @@ def run_worker_cli(
     started = time.monotonic()
     last_stats = {"cpu": 0.0, "bytes": 0, "fs": 0}
     pid_reported = {"done": False}
+    early_done_at: list[float | None] = [None]
+    early_stop_requested = {"done": False}
+    partial_line = [""]
+
+    def _output_cb(label: str, chunk: bytes) -> None:
+        if label != "stdout" or early_done_at[0] is not None:
+            return
+        text = partial_line[0] + chunk.decode("utf-8", errors="replace")
+        lines = text.split("\n")
+        partial_line[0] = lines.pop()[-16 * 1024:]
+        for line in lines:
+            candidate = line.strip()
+            if not candidate.startswith("{"):
+                continue
+            try:
+                event = json.loads(candidate)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and _is_terminal_worker_event(cli.role, event):
+                early_done_at[0] = time.monotonic()
+                break
+
+    def _cancelled() -> bool:
+        if cancel_check and cancel_check():
+            return True
+        done_at = early_done_at[0]
+        if done_at is not None and time.monotonic() - done_at >= 5.0:
+            early_stop_requested["done"] = True
+            return True
+        return False
 
     def _progress_cb(info: dict[str, Any]) -> None:
         if on_pid and info.get("pid") and not pid_reported["done"]:
@@ -596,10 +650,14 @@ def run_worker_cli(
         output_limit=out_limit,
         env=env,
         use_default_desktop=(cli.role == "codex"),
+        on_output=_output_cb,
         on_progress=_progress_cb,
-        cancelled=cancel_check,
+        cancelled=_cancelled,
     )
 
+    early_stopped = res.status == "cancelled" and early_stop_requested["done"]
+    status = "exited" if early_stopped else res.status
+    exit_code = 0 if early_stopped else res.exit_code
     elapsed = round(time.monotonic() - started, 1)
     stdout_bytes = res.stdout or b""
     stderr_bytes = res.stderr or b""
@@ -610,52 +668,52 @@ def run_worker_cli(
     parsed_ok, sid, actual_model, raw_summary = parse_worker_output(cli.role, stdout_bytes)
     summary = redact_secrets_only(raw_summary)[:600] if raw_summary else ""
 
-    if res.status == "cancelled":
+    if status == "cancelled":
         return WorkerRunOutcome(
-            completed=False, exit_code=res.exit_code, reason_code="task_cancelled",
+            completed=False, exit_code=exit_code, reason_code="task_cancelled",
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
-    if res.status in ("timeout", "timed_out"):
+    if status in ("timeout", "timed_out"):
         return WorkerRunOutcome(
-            completed=False, exit_code=res.exit_code, reason_code="headless_timed_out",
+            completed=False, exit_code=exit_code, reason_code="headless_timed_out",
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
-    if res.status == "stalled":
+    if status == "stalled":
         return WorkerRunOutcome(
-            completed=False, exit_code=res.exit_code, reason_code="headless_stalled",
+            completed=False, exit_code=exit_code, reason_code="headless_stalled",
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
-    if res.status == "output_limit":
+    if status == "output_limit":
         return WorkerRunOutcome(
-            completed=False, exit_code=res.exit_code, reason_code="headless_output_limit",
+            completed=False, exit_code=exit_code, reason_code="headless_output_limit",
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
-    if res.status != "exited":
+    if status != "exited":
         return WorkerRunOutcome(
-            completed=False, exit_code=res.exit_code, reason_code="headless_launch_failed",
+            completed=False, exit_code=exit_code, reason_code="headless_launch_failed",
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
         )
 
     combined_low = (stdout_tail + "\n" + stderr_tail).lower()
-    if res.exit_code != 0:
+    if exit_code != 0:
         if "permission denied" in combined_low or "tool call denied" in combined_low:
             rc = "headless_tool_permission_denied"
         elif "windows-acl workspace grant failed" in combined_low or ("mxc" in combined_low and "0xc0000142" in combined_low):
             rc = "headless_sandbox_failed"
         else:
-            rc = f"headless_cli_exit_{res.exit_code}" if (res.exit_code or 0) > 0 else "headless_cli_failed"
+            rc = f"headless_cli_exit_{exit_code}" if (exit_code or 0) > 0 else "headless_cli_failed"
         return WorkerRunOutcome(
-            completed=False, exit_code=res.exit_code, reason_code=rc,
+            completed=False, exit_code=exit_code, reason_code=rc,
             session_id=sid, actual_model=actual_model, summary=summary, parsed_completed=parsed_ok,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,
