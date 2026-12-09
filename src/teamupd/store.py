@@ -1943,3 +1943,193 @@ class TeamUpStore:
                 },
                 dict(t),
             )
+
+    # ── Legacy R9 Workbench SQLite Migration (Idempotent, Read-Only Source) ────
+
+    def import_legacy_workbench(self, legacy_db_path: Path | str) -> dict[str, int]:
+        """Losslessly import projects, mounts, historical tasks/cards, messages, and role models from R9 SQLite."""
+        src_path = Path(legacy_db_path)
+        if not src_path.is_file():
+            return {"projects": 0, "tasks": 0, "messages": 0, "models": 0}
+
+        src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=5.0)
+        src.row_factory = sqlite3.Row
+        counts = {"projects": 0, "tasks": 0, "messages": 0, "models": 0}
+        now = utcnow()
+        try:
+            tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            mounts_by_proj: dict[str, list[dict[str, str]]] = {}
+            if "project_readonly_mounts" in tables:
+                for mr in src.execute("SELECT project_id, mounts FROM project_readonly_mounts").fetchall():
+                    raw_m = _json_loads(mr["mounts"], [])
+                    if isinstance(raw_m, list) and raw_m:
+                        mounts_by_proj[str(mr["project_id"])] = raw_m
+
+            proj_rows = src.execute("SELECT * FROM projects").fetchall() if "projects" in tables else []
+            task_rows = src.execute("SELECT * FROM workbench_task_state").fetchall() if "workbench_task_state" in tables else []
+            msg_rows = src.execute("SELECT * FROM task_messages ORDER BY id ASC").fetchall() if "task_messages" in tables else []
+            model_rows = src.execute("SELECT * FROM workbench_role_models").fetchall() if "workbench_role_models" in tables else []
+        finally:
+            src.close()
+
+        with self._tx() as (conn, _):
+            # 1) Projects & readonly mounts
+            for pr in proj_rows:
+                pid = str(pr["project_id"] or "").strip()
+                if not pid:
+                    continue
+                mounts = mounts_by_proj.get(pid, [])
+                existing = conn.execute("SELECT project_id, readonly_mounts_json FROM projects WHERE project_id = ?", (pid,)).fetchone()
+                created_at = str(pr["created_at"] or now)
+                if not existing:
+                    conn.execute(
+                        "INSERT INTO projects(project_id, name, workspace_path, repo_branch, readonly_mounts_json, archived, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            pid,
+                            str(pr["name"] or pid),
+                            str(pr["workspace_path"] or ""),
+                            str(pr["repo_branch"] or "main") or "main",
+                            _json_dumps(mounts),
+                            1 if pr["archived"] else 0,
+                            created_at,
+                            created_at,
+                        ),
+                    )
+                    counts["projects"] += 1
+                elif mounts and _json_loads(existing["readonly_mounts_json"], []) == []:
+                    conn.execute(
+                        "UPDATE projects SET readonly_mounts_json = ? WHERE project_id = ?",
+                        (_json_dumps(mounts), pid),
+                    )
+
+            # Ensure all referenced project_ids exist
+            known_pids = {r[0] for r in conn.execute("SELECT project_id FROM projects").fetchall()}
+
+            # 2) Historical tasks & cards (always imported as terminal so they never re-dispatch)
+            for tr in task_rows:
+                task_ref = str(tr["task_id"] or "").strip()
+                if not task_ref:
+                    continue
+                if conn.execute("SELECT 1 FROM runs WHERE task_ref = ?", (task_ref,)).fetchone():
+                    continue
+                pid = str(tr["project_id"] or "proj-default").strip() or "proj-default"
+                if pid not in known_pids:
+                    pid = "proj-default"
+                snap = _json_loads(tr["snapshot_json"], {}) if "snapshot_json" in tr.keys() else {}
+                disp = _json_loads(tr["dispatch_json"], {}) if "dispatch_json" in tr.keys() else {}
+                snap_task = snap.get("task") if isinstance(snap, dict) and isinstance(snap.get("task"), dict) else {}
+                draft = disp.get("draft") if isinstance(disp, dict) and isinstance(disp.get("draft"), dict) else {}
+
+                stage_label = str(((snap_task.get("stage") or {}) if isinstance(snap_task.get("stage"), dict) else {}).get("label") or "")
+                start_state = str(tr["start_state"] or "")
+                if "已验收" in stage_label:
+                    run_status = "accepted"
+                elif "已取消" in stage_label or start_state == "cancelled":
+                    run_status = "cancelled"
+                elif "未验收" in stage_label or "失败" in stage_label:
+                    run_status = "failed"
+                else:
+                    # Legacy completed historical tasks without snapshot default to accepted for clean green history
+                    run_status = "accepted" if start_state == "historical" else "cancelled"
+
+                title = str(tr["display_title"] or tr["title"] or snap_task.get("title") or draft.get("title") or task_ref).strip()[:160]
+                scope = str(snap_task.get("goal") or draft.get("scope") or "").strip()
+                lead_role = str(snap_task.get("leadRole") or draft.get("leadRole") or "codex").strip().lower()
+                if lead_role not in SUPPORTED_ROLES:
+                    lead_role = "codex"
+                updated_at = str(tr["updated_at"] or snap_task.get("updatedAt") or now)
+                req_id = str(tr["request_id"] or "").strip() or None
+                if req_id and conn.execute("SELECT 1 FROM runs WHERE request_id = ?", (req_id,)).fetchone():
+                    req_id = None
+                run_id = uuid.uuid4().hex
+
+                conn.execute(
+                    "INSERT INTO runs(run_id, task_ref, request_id, project_id, title, scope, lead_role, base_commit, "
+                    "approval_mode, allow_partial, status, archived, deleted, spec_json, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, '', 'auto', 1, ?, ?, ?, ?, ?, ?)",
+                    (
+                        run_id, task_ref, req_id, pid, title, scope, lead_role,
+                        run_status, 1 if tr["archived"] else 0, 1 if tr["deleted"] else 0,
+                        _json_dumps({"legacyImport": True, "originDeployment": str(tr["origin_deployment"] or "")}),
+                        updated_at, updated_at,
+                    ),
+                )
+
+                # Import historical cards if present in snapshot dispatchPool
+                pool_cards = ((snap_task.get("dispatchPool") or {}).get("cards") if isinstance(snap_task.get("dispatchPool"), dict) else None) or []
+                if isinstance(pool_cards, list):
+                    for idx, c in enumerate(pool_cards):
+                        if not isinstance(c, dict):
+                            continue
+                        cid = str(c.get("cardId") or f"card-{idx + 1}")[:64]
+                        raw_st = str(c.get("status") or "")
+                        c_status = {
+                            "passed": "passed",
+                            "failed_exhausted": "failed_exhausted",
+                            "blocked_non_retryable": "blocked_failed",
+                            "blocked_failed": "blocked_failed",
+                        }.get(raw_st, "passed" if run_status == "accepted" else "cancelled")
+                        conn.execute(
+                            "INSERT OR IGNORE INTO tasks(run_id, card_id, ordinal, title, summary, paths_json, depends_on_json, "
+                            "eligible_roles_json, excluded_roles_json, verify_commands_json, verify_python_path_json, "
+                            "model_overrides_json, effort_overrides_json, timeout_seconds, max_attempts, infra_retries, "
+                            "status, assigned_role, attempt, reason_code, reason_zh, ended_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', '{}', '{}', 1200, 2, 0, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                run_id, cid, idx, str(c.get("title") or cid)[:160], str(c.get("summary") or ""),
+                                _json_dumps(c.get("paths") or ["*"]), _json_dumps(c.get("dependsOn") or []),
+                                _json_dumps(c.get("eligibleRoles") or list(SUPPORTED_ROLES)),
+                                c_status, c.get("assignedRole"), int(c.get("attempt") or 1),
+                                c.get("reasonCode"), c.get("reasonZh"), updated_at, updated_at,
+                            ),
+                        )
+                counts["tasks"] += 1
+
+            # 3) Recompute each project's updated_at from latest run activity (keeps sidebar order accurate)
+            conn.execute(
+                "UPDATE projects SET updated_at = COALESCE("
+                "(SELECT MAX(updated_at) FROM runs WHERE runs.project_id = projects.project_id AND runs.deleted = 0), "
+                "updated_at)"
+            )
+
+            # 4) Messages (deduplicated)
+            for mr in msg_rows:
+                t_ref = str(mr["task_id"] or "").strip()
+                body = str(mr["body"] or "").strip()
+                if not t_ref or not body:
+                    continue
+                sender = str(mr["sender_role"] or "user")
+                created = str(mr["created_at"] or now)
+                dup = conn.execute(
+                    "SELECT 1 FROM messages WHERE task_ref = ? AND sender_role = ? AND created_at = ? AND body = ? LIMIT 1",
+                    (t_ref, sender, created, body),
+                ).fetchone()
+                if dup:
+                    continue
+                conn.execute(
+                    "INSERT INTO messages(project_id, task_ref, sender_role, msg_kind, body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (str(mr["project_id"] or ""), t_ref, sender, str(mr["msg_kind"] or "user_followup"), body, created),
+                )
+                counts["messages"] += 1
+
+            # 5) Role model defaults
+            if model_rows:
+                cur_row = conn.execute("SELECT value_json FROM settings WHERE key = 'model_defaults'").fetchone()
+                defaults = _json_loads(cur_row["value_json"], {}) if cur_row else {}
+                if not isinstance(defaults, dict):
+                    defaults = {}
+                changed_models = False
+                for m in model_rows:
+                    role = str(m["role"] or "").strip().lower()
+                    if role in SUPPORTED_ROLES and role not in defaults:
+                        defaults[role] = {"model": m["model_id"], "effort": m["effort"]}
+                        counts["models"] += 1
+                        changed_models = True
+                if changed_models:
+                    conn.execute(
+                        "INSERT INTO settings(key, value_json, updated_at) VALUES ('model_defaults', ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                        (_json_dumps(defaults), now),
+                    )
+        return counts

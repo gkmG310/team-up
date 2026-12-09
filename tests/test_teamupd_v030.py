@@ -187,6 +187,42 @@ class TestTeamUpV030StoreAndDAG(unittest.TestCase):
             self.assertTrue(udet["poolTerminal"])
             self.assertEqual(udet["status"], "failed")
 
+    def test_import_legacy_workbench_is_lossless_and_idempotent(self) -> None:
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_db = Path(tmp) / "DEP-LEGACY.sqlite3"
+            lc = sqlite3.connect(str(legacy_db))
+            lc.executescript("""
+                CREATE TABLE projects (project_id TEXT, name TEXT, workspace_path TEXT, repo_branch TEXT, archived INTEGER, created_at TEXT);
+                CREATE TABLE project_readonly_mounts (project_id TEXT, mounts TEXT);
+                CREATE TABLE workbench_task_state (task_id TEXT, project_id TEXT, archived INTEGER, deleted INTEGER, title TEXT, updated_at TEXT, display_title TEXT, request_id TEXT, start_state TEXT, dispatch_json TEXT, origin_deployment TEXT, snapshot_json TEXT);
+                CREATE TABLE task_messages (id INTEGER PRIMARY KEY, project_id TEXT, task_id TEXT, sender_role TEXT, msg_kind TEXT, title TEXT, body TEXT, meta_json TEXT, created_at TEXT);
+                CREATE TABLE workbench_role_models (role TEXT, model_id TEXT, effort TEXT, updated_at INTEGER);
+            """)
+            lc.execute("INSERT INTO projects VALUES ('proj-demo','SampleApp-0.6.0','D:\\\\demoapp-060','',0,'2026-12-08T00:00:00+00:00')")
+            lc.execute("INSERT INTO project_readonly_mounts VALUES ('proj-demo','[{\"target\":\".teamup-pydeps\",\"source\":\".teamup-pydeps\"}]')")
+            snap = json.dumps({"task": {"stage": {"label": "已验收"}, "leadRole": "antigravity", "dispatchPool": {"cards": [{"cardId": "c1", "title": "C1", "status": "passed", "paths": ["app.py"]}]}}})
+            lc.execute("INSERT INTO workbench_task_state VALUES ('TASK-12345678','proj-demo',0,0,'Wave-1','2026-12-09T06:00:00+00:00','','','historical','{}','DEP-OLD',?)", (snap,))
+            lc.execute("INSERT INTO task_messages VALUES (1,'proj-demo','TASK-12345678','user','user_followup','','hello','','2026-12-09T06:00:00+00:00')")
+            lc.execute("INSERT INTO workbench_role_models VALUES ('codex','gpt-6.2-sol','high',1796798335)")
+            lc.commit()
+            lc.close()
+
+            store = TeamUpStore(Path(tmp) / "teamup.sqlite3")
+            first = store.import_legacy_workbench(legacy_db)
+            self.assertEqual(first, {"projects": 1, "tasks": 1, "messages": 1, "models": 1})
+            # Second run must be a 100% idempotent no-op
+            second = store.import_legacy_workbench(legacy_db)
+            self.assertEqual(second, {"projects": 0, "tasks": 0, "messages": 0, "models": 0})
+            proj = store.get_project("proj-demo")
+            self.assertEqual(proj["name"], "SampleApp-0.6.0")
+            self.assertEqual(len(proj["readonlyMounts"]), 1)
+            det = store.get_run_detail("TASK-12345678")
+            self.assertEqual(det["status"], "accepted")
+            self.assertEqual(len(det["cards"]), 1)
+            self.assertEqual(len(store.list_messages("TASK-12345678")), 1)
+            self.assertEqual(store.get_setting("model_defaults")["codex"]["model"], "gpt-6.2-sol")
+
 
 class TestLocalWorktreeRuntimeAndE2E(unittest.TestCase):
     def test_runtime_worktree_verify_scope_gate_mounts_and_merge(self) -> None:

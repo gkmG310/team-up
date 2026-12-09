@@ -784,7 +784,10 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/cli/profile/import-legacy":
             if not is_cli:
                 raise StoreError("cli_access_denied", "仅允许持有 CLI 会话令牌访问", status=403)
-            self._send_json({"ok": True, "imported": 0, "message": "v0.3.0 使用单一持久化账本，无需跨部署导入"}, close=is_cli)
+            from .daemon import _find_latest_legacy_workbench_db
+            legacy_db = _find_latest_legacy_workbench_db()
+            imported = self.app.store.import_legacy_workbench(legacy_db) if legacy_db else {"projects": 0, "tasks": 0, "messages": 0, "models": 0}
+            self._send_json({"ok": True, "source": str(legacy_db) if legacy_db else "", "imported": imported}, close=is_cli)
             return
 
         if path == "/api/cli/dispatch":

@@ -87,6 +87,19 @@ def _publish_cli_session_and_shim(*, repo_root: Path, port: int, cli_token: str)
     return session_file
 
 
+def _find_latest_legacy_workbench_db() -> Path | None:
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    wb_dir = local_app / "TeamUp" / "workbench"
+    if not wb_dir.is_dir():
+        return None
+    candidates = sorted(
+        (p for p in wb_dir.glob("DEP-*.sqlite3") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return candidates[0] if candidates else None
+
+
 def run_daemon(
     *,
     data_root: Path = DEFAULT_DATA_ROOT,
@@ -109,6 +122,14 @@ def run_daemon(
         cli_token = secrets.token_hex(32)
 
         store = TeamUpStore(data_root / "teamup.sqlite3")
+        if not store.get_setting("legacy_import_done", False):
+            legacy_db = _find_latest_legacy_workbench_db()
+            if legacy_db is not None:
+                try:
+                    imported = store.import_legacy_workbench(legacy_db)
+                    store.set_setting("legacy_import_done", {"source": str(legacy_db), **imported})
+                except Exception:
+                    pass
         runtime = MicroVMRuntime() if runtime_mode == "microvm_sbx" else LocalWorktreeRuntime()
         quota_bridge = QuotaAndModelBridge()
         scheduler = DispatchScheduler(
