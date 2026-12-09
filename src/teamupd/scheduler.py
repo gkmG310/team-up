@@ -368,6 +368,38 @@ class DispatchScheduler:
                     verify_commands=job["verifyCommands"],
                     rework_feedback=rework_feedback,
                 )
+                live_state: dict[str, Any] = {
+                    "last_diff_at": 0.0,
+                    "last_push_at": 0.0,
+                    "last_fs": -1,
+                    "diff": {"files": 0, "insertions": 0, "deletions": 0, "changedPaths": []},
+                }
+
+                def _on_live_progress(p: dict[str, Any]) -> None:
+                    now_m = time.monotonic()
+                    fs_now = int(p.get("fsChanges") or 0)
+                    need_diff = (
+                        (now_m - live_state["last_diff_at"]) >= 6.0
+                        or (fs_now > live_state["last_fs"] and (now_m - live_state["last_diff_at"]) >= 2.5)
+                    )
+                    if need_diff and handle is not None:
+                        live_state["last_diff_at"] = now_m
+                        live_state["last_fs"] = fs_now
+                        live_state["diff"] = self.runtime.live_diff_metrics(handle.worktree_dir, handle.linked_mounts)
+                    d_m = live_state["diff"]
+                    enriched = {
+                        **p,
+                        "diffStats": {"files": d_m["files"], "insertions": d_m["insertions"], "deletions": d_m["deletions"]},
+                        "changedFiles": d_m["files"],
+                        "insertions": d_m["insertions"],
+                        "deletions": d_m["deletions"],
+                        "changedPaths": d_m["changedPaths"],
+                    }
+                    should_push = (now_m - live_state["last_push_at"]) >= 5.0
+                    if should_push:
+                        live_state["last_push_at"] = now_m
+                    self.store.update_live_progress(dispatch_id, enriched, notify=should_push)
+
                 outcome = self._worker_runner(
                     cli,
                     workspace=handle.worktree_dir,
@@ -377,7 +409,7 @@ class DispatchScheduler:
                     effort=effort,
                     resume_session_id=session_id,
                     on_pid=lambda pid: self.store.mark_dispatch_runtime(dispatch_id, pid=pid),
-                    on_progress=lambda p: self.store.update_live_progress(dispatch_id, p),
+                    on_progress=_on_live_progress,
                     cancel_check=lambda: self._is_cancelled(dispatch_id, cancel_ev),
                 )
                 last_outcome = outcome
@@ -523,9 +555,13 @@ class DispatchScheduler:
                 summary=final_summary,
                 delivery={
                     "changedPaths": diff_res.changed_paths,
+                    "changedFiles": diff_res.changed_paths,
                     "changedCount": len(diff_res.changed_paths),
+                    "changedFileCount": len(diff_res.changed_paths),
                     "diffStats": diff_res.diff_stats,
                     "verifiedCount": last_verify.passed_count if last_verify else 0,
+                    "verifyPassedCount": last_verify.passed_count if last_verify else 0,
+                    "deliverySummary": final_summary,
                     "salvaged": salvaged,
                 },
                 stats=self._build_stats(last_outcome, salvaged=salvaged),

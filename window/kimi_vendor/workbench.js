@@ -986,8 +986,16 @@
     const parts = [];
     const elapsed = formatElapsedSec(lp.elapsedSec);
     if (elapsed) parts.push(`已运行 ${elapsed}`);
-    if (typeof lp.fsChanges === "number" && lp.fsChanges > 0) {
-      parts.push(`改动 ${lp.fsChanges} 处`);
+    const ds = lp.diffStats && typeof lp.diffStats === "object" ? lp.diffStats : null;
+    const files = Number(ds?.files ?? lp.changedFiles ?? 0);
+    const ins = Number(ds?.insertions ?? lp.insertions ?? 0);
+    const dels = Number(ds?.deletions ?? lp.deletions ?? 0);
+    if (Number.isFinite(files) && files > 0) {
+      parts.push(ins > 0 || dels > 0 ? `改动 ${files} 文件 (+${ins}/-${dels})` : `改动 ${files} 文件`);
+    } else if (typeof lp.fsChanges === "number" && lp.fsChanges > 0) {
+      parts.push(`文件事件 ${lp.fsChanges} 次`);
+    } else if (elapsed) {
+      parts.push("尚无代码改动");
     }
     const tail = Array.isArray(lp.tailLines) && lp.tailLines.length
       ? String(lp.tailLines[lp.tailLines.length - 1] || "").trim()
@@ -1123,8 +1131,8 @@
         continue;
       }
 
-      if (card.status === "executing" || card.status === "rescuing") {
-        const badgePrefix = card.status === "rescuing" ? "兜底执行中" : "执行中";
+      if (card.status === "executing" || card.status === "rescuing" || card.status === "verifying") {
+        const badgePrefix = card.status === "rescuing" ? "兜底执行中" : (card.status === "verifying" ? "验收中" : "执行中");
         upsertPoolEvent(cardKey, {
           kind: "worker-report",
           roleId,
@@ -1132,7 +1140,7 @@
           executionMode: "cli",
           tone: "executing",
           badgeText: `${badgePrefix} · ${cardId}`,
-          summaryText: `正在推进「${cardTitle}」`,
+          summaryText: card.status === "verifying" ? `正在验收「${cardTitle}」` : `正在推进「${cardTitle}」`,
           liveProgress: card.liveProgress || null,
           timeText: formatShortTime(card.startedAt || card.claimedAt || snapshot.snapshotAt),
           canDiff: false,

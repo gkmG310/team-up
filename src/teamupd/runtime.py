@@ -597,6 +597,77 @@ class LocalWorktreeRuntime:
             return False
 
     @staticmethod
+    def live_diff_metrics(worktree_dir: Path | str, linked_mounts: list[str] | None = None) -> dict[str, Any]:
+        """Fast read-only snapshot of live worktree code change volume: {files, insertions, deletions, changedPaths}."""
+        wt = Path(worktree_dir)
+        if not wt.is_dir():
+            return {"files": 0, "insertions": 0, "deletions": 0, "changedPaths": []}
+        mount_exact = {m.rstrip("/").casefold() for m in (linked_mounts or [])}
+        mount_prefixes = tuple(m.rstrip("/").casefold() + "/" for m in (linked_mounts or []))
+        ignore_parts = (".pytest_cache/", "__pycache__/", ".mypy_cache/", ".ruff_cache/")
+
+        def _excluded(rel: str) -> bool:
+            low = rel.replace("\\", "/").casefold()
+            if not low or low == ".teamup" or low.startswith(".teamup/"):
+                return True
+            if low in mount_exact or low.startswith(mount_prefixes):
+                return True
+            if low.endswith(".pyc") or any(low.startswith(p) or f"/{p}" in low for p in ignore_parts):
+                return True
+            return False
+
+        files_seen: list[str] = []
+        seen_set: set[str] = set()
+        ins_total = 0
+        del_total = 0
+
+        try:
+            proc = _run_git(wt, "diff", "--numstat", "HEAD", check=False, timeout=2.5)
+            for line in (proc.stdout or "").splitlines():
+                parts = line.split("\t", 2)
+                if len(parts) != 3:
+                    continue
+                add_s, rem_s, rel = parts
+                rel = _strip_dot_slash(rel.strip())
+                if _excluded(rel):
+                    continue
+                if rel.casefold() not in seen_set:
+                    seen_set.add(rel.casefold())
+                    files_seen.append(rel)
+                if add_s.isdigit():
+                    ins_total += int(add_s)
+                if rem_s.isdigit():
+                    del_total += int(rem_s)
+        except Exception:
+            pass
+
+        try:
+            untracked = _run_git(wt, "ls-files", "--others", "--exclude-standard", check=False, timeout=2.5)
+            for raw in (untracked.stdout or "").splitlines():
+                rel = _strip_dot_slash(raw.strip())
+                if _excluded(rel) or rel.casefold() in seen_set:
+                    continue
+                seen_set.add(rel.casefold())
+                files_seen.append(rel)
+                fp = wt / rel
+                try:
+                    if fp.is_file() and fp.stat().st_size <= 512 * 1024:
+                        raw_b = fp.read_bytes()
+                        if b"\x00" not in raw_b[:4096]:
+                            ins_total += raw_b.count(b"\n") + (1 if raw_b and not raw_b.endswith(b"\n") else 0)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+        return {
+            "files": len(files_seen),
+            "insertions": ins_total,
+            "deletions": del_total,
+            "changedPaths": files_seen[:6],
+        }
+
+    @staticmethod
     def worktree_diff_stat(worktree_dir: Path | str, linked_mounts: list[str] | None = None) -> str:
         wt = Path(worktree_dir)
         if not wt.is_dir():

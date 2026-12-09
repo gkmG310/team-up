@@ -591,7 +591,7 @@ def run_worker_cli(
         argv,
         workspace,
         timeout=max(60, int(timeout_seconds)),
-        stall_timeout=300,
+        stall_timeout=480 if cli.role == "dsh" else 300,
         no_fs_change_timeout=None,  # Never kill active readers with 0 fs changes
         output_limit=out_limit,
         env=env,

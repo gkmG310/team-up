@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -391,17 +392,30 @@ def _query_agy_catalog(cli: Path) -> dict[str, Any]:
 
 def _probe_antigravity(home: Path, pin: object) -> dict[str, Any]:
     global _AGY_CATALOG_CACHE
-    if not isinstance(pin, Mapping):
-        return _parse_agy_catalog(b"", b"")
     with _AGY_CATALOG_LOCK:
         try:
-            with verify_antigravity_cli_pin(home, pin) as cli:
-                identity = cli["pin_digest"]
+            if isinstance(pin, Mapping):
+                with verify_antigravity_cli_pin(home, pin) as cli:
+                    identity: tuple[str, ...] = (str(cli["pin_digest"]),)
+                    if _AGY_CATALOG_CACHE is not None:
+                        cached_id, expires, previous = _AGY_CATALOG_CACHE
+                        if cached_id == identity and expires > time.monotonic():
+                            return deepcopy(previous)
+                    result = _query_agy_catalog(cli["path"])
+            else:
+                cli_path = home / ANTIGRAVITY_EXE
+                if not cli_path.is_file():
+                    found = shutil.which("agy.exe") or shutil.which("agy")
+                    if not found:
+                        return _parse_agy_catalog(b"", b"")
+                    cli_path = Path(found)
+                st = cli_path.stat()
+                identity = (str(cli_path.resolve()), str(st.st_mtime_ns), str(st.st_size))
                 if _AGY_CATALOG_CACHE is not None:
                     cached_id, expires, previous = _AGY_CATALOG_CACHE
                     if cached_id == identity and expires > time.monotonic():
                         return deepcopy(previous)
-                result = _query_agy_catalog(cli["path"])
+                result = _query_agy_catalog(cli_path)
         except (OSError, ValueError, RuntimeError):
             return _parse_agy_catalog(b"", b"")
         _AGY_CATALOG_CACHE = (identity, time.monotonic() + (15 if result["stale"] else 120), result)
@@ -1065,35 +1079,143 @@ def _zcode_reasoning_metadata(config: Mapping[str, Any], pid: str, mid: str,
             "effortLocked": len(supported) < 2}
 
 
-def _probe_zcode(profile: Path, pin: object = None) -> dict[str, Any]:
+def _zcode_local_builtin_rules() -> Mapping[str, Any]:
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    candidates = [
+        Path(r"D:\Zcode\resources\config\provider\zcode-builtin.json"),
+        Path(r"C:\Program Files\ZCode\resources\config\provider\zcode-builtin.json"),
+        local_app / "Programs" / "ZCode" / "resources" / "config" / "provider" / "zcode-builtin.json",
+    ]
+    for path in candidates:
+        if path.is_file():
+            data, err = _safe_read_json(path)
+            if not err and isinstance(data, Mapping):
+                rules = (data.get("config") or {}).get("modelConfigRules") if isinstance(data.get("config"), Mapping) else None
+                if isinstance(rules, Mapping):
+                    return rules
+    return {}
+
+
+def _zcode_local_models(profile: Path) -> tuple[str | None, list[str], dict[str, dict[str, Any]]]:
+    """Read local ZCode ~/.zcode/v2/{provider_config,config}.json models & reasoning metadata (strictly read-only)."""
+    models: list[str] = []
+    meta_by_model: dict[str, dict[str, Any]] = {}
+    default_model: str | None = None
+
+    pdata, perr = _safe_read_json(profile / ".zcode" / "v2" / "provider_config.json")
+    if not perr and isinstance(pdata, Mapping):
+        cfg = pdata.get("config") if isinstance(pdata.get("config"), Mapping) else {}
+        sel = cfg.get("defaultModelSelection") if isinstance(cfg.get("defaultModelSelection"), Mapping) else {}
+        dm = _valid_model_id(sel.get("modelId"))
+        if dm:
+            default_model = dm
+            models.append(dm)
+        prules = ((cfg.get("providerConfigRules") or {}).get("providerRules")
+                  if isinstance(cfg.get("providerConfigRules"), Mapping) else None)
+        if isinstance(prules, list):
+            for rule in prules[:64]:
+                if not isinstance(rule, Mapping) or rule.get("enabled") is False:
+                    continue
+                rcfg = rule.get("config") if isinstance(rule.get("config"), Mapping) else {}
+                for field in ("personalModelIds", "builtinModelIds"):
+                    for mid in _extract_model_ids(rcfg.get(field)):
+                        if mid not in models:
+                            models.append(mid)
+
+    cdata, cerr = _safe_read_json(profile / ".zcode" / "v2" / "config.json")
+    if not cerr and isinstance(cdata, Mapping):
+        provs = cdata.get("provider") if isinstance(cdata.get("provider"), Mapping) else {}
+        for pcfg in provs.values():
+            if not isinstance(pcfg, Mapping):
+                continue
+            pmodels = pcfg.get("models") if isinstance(pcfg.get("models"), Mapping) else {}
+            for mid_raw, mcfg in pmodels.items():
+                mid = _valid_model_id(mid_raw)
+                if not mid:
+                    continue
+                if mid not in models:
+                    models.append(mid)
+                if isinstance(mcfg, Mapping) and isinstance(mcfg.get("reasoning"), Mapping):
+                    variants = _supported_efforts(mcfg["reasoning"].get("variants"))
+                    def_v = mcfg["reasoning"].get("defaultVariant")
+                    if variants and mid not in meta_by_model:
+                        meta_by_model[mid] = {
+                            "supportedEfforts": variants,
+                            "defaultEffort": def_v if def_v in variants else variants[0],
+                            "effortLocked": len(variants) < 2,
+                        }
+
+    if not default_model and models:
+        default_model = models[0]
+    return default_model, models, meta_by_model
+
+
+def _probe_zcode(profile: Path, pin: object = None, *, local_direct: bool = False) -> dict[str, Any]:
     data, error = _safe_read_json(profile / ".zcode" / "v2" / "provider_config.json")
     selection = None if error else _zcode_provider_selection(data)
     status, status_error = _safe_read_json(profile / "host-credentials-status.json")
     verified = None if status_error else _verified_zcode_selection(selection, status)
     effort_verified = _verified_zcode_selection(selection, status, data=data) if verified else None
-    default_model = verified[1] if verified else None
-    candidates = _dedup_models([default_model, *selection[3]]) if verified else []
+
     if verified:
+        default_model = verified[1]
+        candidates = _dedup_models([default_model, *selection[3]])
         builtin = _zcode_pinned_builtin_rules(pin)
         for entry in candidates:
             entry.update(_zcode_reasoning_metadata(data["config"], verified[0], entry["id"], builtin))
             if entry["id"] != default_model or not effort_verified:
                 entry["effortLocked"] = True
-    primary = _model_entry(candidates, default_model)
-    selection_binding = {}
-    if primary.get("effortLocked") is False:
-        selection_binding["effortSelectionDigest"] = _canonical_digest(data)
+        primary = _model_entry(candidates, default_model)
+        selection_binding = {"effortSelectionDigest": _canonical_digest(data)} if primary.get("effortLocked") is False else {}
+        return {
+            "defaultModel": default_model,
+            "defaultEffort": primary.get("defaultEffort"),
+            "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
+            "availableModels": candidates,
+            "supportsCliOverride": False,
+            "supportsEffortOverride": primary.get("effortLocked") is False,
+            **selection_binding,
+            "cliFlag": None,
+            "source": "zcode_verified_profile",
+            "stale": False,
+        }
+
+    if local_direct:
+        default_model, raw_models, meta_by_model = _zcode_local_models(profile)
+        candidates = _dedup_models(([default_model] if default_model else []) + raw_models)
+        builtin = _zcode_local_builtin_rules()
+        cfg = (data.get("config") if isinstance(data, Mapping) and isinstance(data.get("config"), Mapping) else {})
+        for entry in candidates:
+            mid = entry["id"]
+            if mid in meta_by_model:
+                entry.update(meta_by_model[mid])
+            else:
+                meta = _zcode_reasoning_metadata(cfg, "", mid, builtin)
+                if meta:
+                    entry.update(meta)
+        primary = _model_entry(candidates, default_model)
+        return {
+            "defaultModel": default_model,
+            "defaultEffort": primary.get("defaultEffort"),
+            "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
+            "availableModels": candidates,
+            "supportsCliOverride": False,
+            "supportsEffortOverride": any(e.get("supportedEfforts") and not e.get("effortLocked") for e in candidates),
+            "cliFlag": None,
+            "source": "zcode_local_config" if candidates else "unavailable",
+            "stale": not bool(candidates),
+        }
+
     return {
-        "defaultModel": default_model,
-        "defaultEffort": primary.get("defaultEffort"),
-        "defaultDisplayName": display_name_for_model(default_model) if default_model else None,
-        "availableModels": candidates,
+        "defaultModel": None,
+        "defaultEffort": None,
+        "defaultDisplayName": None,
+        "availableModels": [],
         "supportsCliOverride": False,
-        "supportsEffortOverride": primary.get("effortLocked") is False,
-        **selection_binding,
+        "supportsEffortOverride": False,
         "cliFlag": None,
-        "source": "zcode_verified_profile" if verified else "zcode_unverified_profile" if selection else "unavailable",
-        "stale": not verified,
+        "source": "zcode_unverified_profile" if selection else "unavailable",
+        "stale": True,
     }
 
 
@@ -1142,6 +1264,8 @@ def probe_host_models(
     }
     if zprof is not None and zprof.is_dir():
         roles["zcode"] = _probe_zcode(zprof, pins.get("zcode"))
+    elif (home / ".zcode" / "v2" / "provider_config.json").is_file():
+        roles["zcode"] = _probe_zcode(home, pins.get("zcode"), local_direct=True)
     for role, item in roles.items():
         item.setdefault("supportsEffortOverride", (
             role in ROLE_EFFORT_OVERRIDES and bool(item.get("supportsCliOverride")) and not item.get("stale")

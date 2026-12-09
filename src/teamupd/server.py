@@ -34,23 +34,29 @@ _CLI_PROOF_PREFIX = "teamup.cli_session.v1:"
 
 
 class EventBroadcaster:
-    """Lightweight condition-variable broadcaster for instant SSE wake-ups."""
+    """Lightweight condition-variable broadcaster for instant SSE wake-ups (persisted + ephemeral live progress)."""
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._seq = 0
+        self._live_tick = 0
 
     def notify(self, ev: dict[str, Any]) -> None:
         with self._cond:
             self._seq = max(self._seq, int(ev.get("seq") or 0))
             self._cond.notify_all()
 
-    def wait_after(self, seq: int, timeout: float = 15.0) -> int:
+    def notify_live_progress(self) -> None:
         with self._cond:
-            if self._seq > seq:
-                return self._seq
+            self._live_tick += 1
+            self._cond.notify_all()
+
+    def wait_after(self, seq: int, live_tick: int = 0, timeout: float = 15.0) -> tuple[int, int]:
+        with self._cond:
+            if self._seq > seq or self._live_tick > live_tick:
+                return self._seq, self._live_tick
             self._cond.wait(timeout=timeout)
-            return self._seq
+            return self._seq, self._live_tick
 
 
 class TeamUpApp:
@@ -77,6 +83,7 @@ class TeamUpApp:
         self.server_epoch = f"ep-{os.getpid()}-{uuid.uuid4().hex[:12]}"
         self.broadcaster = EventBroadcaster()
         self.store._on_event = self.broadcaster.notify
+        self.store._on_live_progress = self.broadcaster.notify_live_progress
 
     def build_status_card(self, *, for_cli: bool = False) -> dict[str, Any]:
         clis = self.scheduler.clis()
@@ -400,6 +407,7 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         cursor = since
+        live_tick = self.app.broadcaster._live_tick
         deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline:
             events, latest = self.app.store.list_events(since=cursor, limit=100, project_id=project_id)
@@ -416,8 +424,12 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 cursor = max(cursor, latest)
             else:
                 continue
-            new_seq = self.app.broadcaster.wait_after(cursor, timeout=15.0)
-            if new_seq <= cursor:
+            new_seq, new_tick = self.app.broadcaster.wait_after(cursor, live_tick, timeout=15.0)
+            if new_seq <= cursor and new_tick > live_tick:
+                live_tick = new_tick
+                if not write_chunk('event: workbench_sync\ndata: {"kind":"workbench_sync","ephemeral":true}\n\n'):
+                    return
+            elif new_seq <= cursor:
                 if not write_chunk(": keepalive\n\n"):
                     return
 

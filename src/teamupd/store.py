@@ -299,6 +299,7 @@ class TeamUpStore:
         self._accept_locks_guard = threading.Lock()
         self._accept_locks: dict[str, threading.Lock] = {}
         self._on_event = on_event
+        self._on_live_progress: Callable[[], None] | None = None
         self._live_progress: dict[str, dict[str, Any]] = {}
         self._init_db()
 
@@ -373,9 +374,14 @@ class TeamUpStore:
 
     # ── Live progress (in-memory, non-persistent) ──────────────────────────────
 
-    def update_live_progress(self, dispatch_id: str, progress: dict[str, Any]) -> None:
+    def update_live_progress(self, dispatch_id: str, progress: dict[str, Any], *, notify: bool = False) -> None:
         with self._lock:
             self._live_progress[dispatch_id] = dict(progress)
+        if notify and self._on_live_progress:
+            try:
+                self._on_live_progress()
+            except Exception:
+                pass
 
     def clear_live_progress(self, dispatch_id: str) -> None:
         with self._lock:

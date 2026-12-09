@@ -555,6 +555,28 @@ class TestLocalWorktreeRuntimeAndE2E(unittest.TestCase):
         md = qb.get_models(force_refresh=False)
         self.assertTrue(md["ok"])
 
+    def test_live_diff_metrics_counts_tracked_and_untracked_lines(self) -> None:
+        rt = LocalWorktreeRuntime()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            repo = tmp_p / "repo"
+            base = _init_git_repo(repo)
+            shared = tmp_p / "shared_deps"
+            shared.mkdir()
+            (shared / "big.txt").write_text("x\n" * 50, encoding="utf-8")
+            h = rt.prepare_worktree(repo, base, tmp_p / "wt_live", "teamup/live/m1", [{"target": ".deps", "source": str(shared)}])
+            try:
+                m0 = rt.live_diff_metrics(h.worktree_dir, h.linked_mounts)
+                self.assertEqual((m0["files"], m0["insertions"], m0["deletions"]), (0, 0, 0))
+                (h.worktree_dir / "app.py").write_text("def add(a, b):\n    return a + b\ndef mul(a, b):\n    return a * b\n", encoding="utf-8")
+                (h.worktree_dir / "new_mod.py").write_text("A = 1\nB = 2\nC = 3\n", encoding="utf-8")
+                m1 = rt.live_diff_metrics(h.worktree_dir, h.linked_mounts)
+                self.assertEqual(m1["files"], 2)
+                self.assertEqual(m1["insertions"], 5)
+                self.assertEqual(m1["deletions"], 0)
+            finally:
+                rt.cleanup_worktree(h)
+
     def test_p0_1_string_verify_commands_junction_node_and_upfront_dryrun_validation(self) -> None:
         rt = LocalWorktreeRuntime()
         with tempfile.TemporaryDirectory() as tmp:
