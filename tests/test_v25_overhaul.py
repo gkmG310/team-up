@@ -24,7 +24,7 @@ from trisession.headless_job import run_headless_process
 class V25OverhaulTests(unittest.TestCase):
     def test_repo_map_is_deterministic_bounded_and_skips_junctions(self):
         with tempfile.TemporaryDirectory() as raw:
-            ws = Path(raw)
+            ws = Path(raw).resolve()
             (ws / "backend").mkdir()
             (ws / "backend" / "app.py").write_text("x=1\n", encoding="utf-8")
             (ws / "backend" / "test_app.py").write_text("assert True\n", encoding="utf-8")
@@ -361,6 +361,81 @@ class V25OverhaulTests(unittest.TestCase):
             t.join(timeout=20)
         self.assertEqual(len(results), 3)
         self.assertTrue(all(st == "exited" and ec == 0 for st, ec in results), results)
+
+    def test_v251_pydeps_repo_root_syspath_xonsh_guard_and_cli_mount_parse(self):
+        from scripts import headless_desktop, teamup_cli
+        from trisession.verifier_sandbox import isolated_python_argv
+
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Path(raw).resolve()
+            (ws / "backend").mkdir()
+            (ws / "backend" / "math_ops.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+            (ws / "backend" / "check_imp.py").write_text("from backend.math_ops import add; assert add(2, 3) == 5; print('ROOT_OK')\n", encoding="utf-8")
+            (ws / ".teamup-pydeps").mkdir()
+            (ws / ".teamup-pydeps" / "dummy.py").write_text("X = 1\n", encoding="utf-8")
+
+            # 1) repo_map skips .teamup-pydeps files and emits pydeps hint
+            rmap = repo_map.build_repo_map_summary(ws, ["backend/math_ops.py"])
+            self.assertNotIn("dummy.py", rmap)
+            self.assertIn("pydeps: .teamup-pydeps", rmap)
+
+            # 2) isolated_python_argv with python_paths=[.teamup-pydeps] automatically includes repo root on sys.path
+            argv = isolated_python_argv(
+                Path(sys.executable),
+                ["backend/check_imp.py"],
+                python_paths=[ws / ".teamup-pydeps"],
+                root=ws,
+                cwd=ws,
+            )
+            res = run_headless_process(argv, ws, timeout=10)
+            self.assertEqual(res.status, "exited")
+            self.assertEqual(res.exit_code, 0, res.stderr.decode("utf-8", errors="replace"))
+            self.assertIn(b"ROOT_OK", res.stdout)
+
+        # 3) _child_env injects -p no:xonsh on Windows without clobbering existing PYTEST_ADDOPTS
+        if os.name == "nt":
+            old_val = os.environ.get("PYTEST_ADDOPTS")
+            try:
+                os.environ.pop("PYTEST_ADDOPTS", None)
+                e1 = headless_desktop._child_env("opencode")
+                self.assertIn("-p no:xonsh", e1.get("PYTEST_ADDOPTS", ""))
+                os.environ["PYTEST_ADDOPTS"] = "-q"
+                e2 = headless_desktop._child_env("opencode")
+                self.assertEqual(e2.get("PYTEST_ADDOPTS"), "-q -p no:xonsh")
+                os.environ["PYTEST_ADDOPTS"] = "-q -p no:xonsh"
+                e3 = headless_desktop._child_env("opencode")
+                self.assertEqual(e3.get("PYTEST_ADDOPTS"), "-q -p no:xonsh")
+            finally:
+                if old_val is None:
+                    os.environ.pop("PYTEST_ADDOPTS", None)
+                else:
+                    os.environ["PYTEST_ADDOPTS"] = old_val
+
+        # 4) teamup_cli projects create --readonly-mount accepts both target=source and bare path
+        captured = {}
+        class _FakeWb:
+            def call(self, path, *, data=None, query=None, **_kw):
+                captured["path"] = path
+                captured["data"] = data
+                return {"ok": True}
+
+        args = teamup_cli.parser().parse_args([
+            "projects", "create", "--name", "P", "--workspace", r"D:\repo",
+            "--readonly-mount", ".teamup-pydeps=.teamup-pydeps",
+            "--readonly-mount", "node_modules",
+        ])
+        teamup_cli.run(args, _FakeWb())
+        self.assertEqual(captured["data"]["readonlyMounts"], [
+            {"target": ".teamup-pydeps", "source": ".teamup-pydeps"},
+            {"target": "node_modules", "source": "node_modules"},
+        ])
+        bad_args = teamup_cli.parser().parse_args([
+            "projects", "create", "--name", "P", "--workspace", r"D:\repo",
+            "--readonly-mount", "=onlysource",
+        ])
+        with self.assertRaises(teamup_cli.CliError) as ctx:
+            teamup_cli.run(bad_args, _FakeWb())
+        self.assertEqual(ctx.exception.code, "invalid_readonly_mounts")
 
 
 if __name__ == "__main__":

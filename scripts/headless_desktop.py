@@ -112,6 +112,10 @@ def _child_env(role: str, *, zcode_profile: Path | None = None, zcode_config: Pa
         "NODE_V8_COVERAGE", "PYTHONSTARTUP", "PYTHONPATH", "ELECTRON_NO_ASAR",
     ):
         env.pop(key, None)
+    if os.name == "nt":
+        existing_pytest = env.get("PYTEST_ADDOPTS", "").strip()
+        if "no:xonsh" not in existing_pytest:
+            env["PYTEST_ADDOPTS"] = f"{existing_pytest} -p no:xonsh".strip() if existing_pytest else "-p no:xonsh"
     if role in ("dsh", "zcode"):
         env["ELECTRON_RUN_AS_NODE"] = "1"
     if role == "kimicode":

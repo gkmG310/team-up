@@ -82,6 +82,8 @@ def build_repo_map_summary(
         lines.append("dirs: " + summary_dirs)
     if config_files:
         lines.append("configs: " + ", ".join(config_files))
+    if os.path.lexists(workspace / ".teamup-pydeps"):
+        lines.append("pydeps: .teamup-pydeps (for local pytest use PYTHONPATH=.teamup-pydeps)")
     if neighborhood:
         lines.append("target_files: " + ", ".join(neighborhood))
     text = "\n".join(lines)

@@ -860,10 +860,20 @@ def run(args, wb):
                     raise CliError("invalid_readonly_mounts")
                 mounts.append({"target": target, "source": source})
             return wb.call(endpoint, data={"project_id": args.project, "readonlyMounts": mounts})
+        create_mounts = []
+        for spec in getattr(args, "readonly_mount", ()):
+            if "=" in spec:
+                target, _, source = spec.partition("=")
+                if not target or not source:
+                    raise CliError("invalid_readonly_mounts")
+                create_mounts.append({"target": target, "source": source})
+            elif spec:
+                create_mounts.append({"target": spec, "source": spec})
+            else:
+                raise CliError("invalid_readonly_mounts")
         return wb.call("/api/projects", data=None if args.action == "list" else {
             "name": args.name, "workspace_path": args.workspace,
-            **({"readonlyMounts": [{"target": path, "source": path} for path in args.readonly_mount]}
-               if args.readonly_mount else {}),
+            **({"readonlyMounts": create_mounts} if create_mounts else {}),
         })
     if args.command == "models":
         models = wb.call("/api/models")

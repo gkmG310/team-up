@@ -189,7 +189,11 @@ def checked(raw, directory, *, allow_mirror=False):
     elif not resolved.is_relative_to(root) or resolved.is_dir() != directory:
         raise PermissionError("verify_python_path_changed")
     return str(resolved) if matched_mirror is not None else raw
-sys.path[:0] = [checked(path, True, allow_mirror=True) for path in json.loads(paths)]
+checked_paths = [checked(path, True, allow_mirror=True) for path in json.loads(paths)]
+root_entry = checked(raw_root, True, allow_mirror=False)
+if root_entry not in checked_paths:
+    checked_paths.append(root_entry)
+sys.path[:0] = checked_paths
 if operation != "-m":
     checked(target, False, allow_mirror=False)
 sys.argv = [target, *args]
