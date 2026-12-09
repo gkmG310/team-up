@@ -1457,7 +1457,9 @@ def _probe_codex_mxc_sandbox(cli_path: Path, *, cache_key: tuple[str, str] | Non
             "-c", 'sandbox_mode="workspace-write"',
             "--", str(ps_exe), "-NoProfile", "-Command", "Write-Output TEAMUP_MXC_OK",
         ]
-        res = run_headless_process(argv, tmp_dir, timeout=8.0, output_limit=65536)
+        # MXC PowerShell requires the session default desktop on affected Windows builds.
+        res = run_headless_process(argv, tmp_dir, timeout=8.0, output_limit=65536,
+                                   use_default_desktop=True)
         ok = (
             res.status == "exited"
             and res.exit_code == 0
@@ -1777,6 +1779,8 @@ def run_job(role, pin, root, run, stop, on_event=None, *, allow_opt_in: bool = F
                 progress_tracker.begin_turn()
                 kwargs["on_progress"] = progress_tracker.observe_progress
                 kwargs["is_waiting_background"] = progress_tracker.is_waiting_background
+            if role == "codex":
+                kwargs["use_default_desktop"] = True
             is_cancelled = (lambda: stop.is_set() or sandbox_abort.is_set()) if sandbox_abort is not None else stop.is_set
             try:
                 res = run_headless_process(argv, workspace, timeout=remaining,

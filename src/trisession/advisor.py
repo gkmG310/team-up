@@ -367,6 +367,7 @@ def consult_read_only_advisor(
         res = run_headless_process(
             argv, advisor_dir, timeout=max(10.0, min(90.0, float(timeout_sec))),
             output_limit=4 * 1024 * 1024, cancelled=cancelled, env=env,
+            use_default_desktop=advisor_role == "codex",
         )
     elapsed = round(time.monotonic() - started, 2)
     write_paths = list(run.get("writePaths") or ())

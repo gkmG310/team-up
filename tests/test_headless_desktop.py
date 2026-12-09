@@ -1763,9 +1763,10 @@ class HeadlessDesktopTests(unittest.TestCase):
             ]).encode("utf-8")
             with patch.object(Path, "home", return_value=root), \
                  patch.dict(os.environ, {"ProgramFiles": str(prog_files)}), \
-                 patch.object(desktop, "run_headless_process", return_value=HeadlessProcessResult("exited", 0, codex_out, b"")):
+                 patch.object(desktop, "run_headless_process", return_value=HeadlessProcessResult("exited", 0, codex_out, b"")) as launch:
                 session_cache = {}
                 rec = desktop.run_job("codex", cfg["cli"]["codex"], root, run, threading.Event(), allow_opt_in=True, session_cache=session_cache)
+            self.assertTrue(launch.call_args.kwargs["use_default_desktop"])
             self.assertEqual(rec["outcome"], "completed")
             self.assertEqual(session_cache["codex"]["sessionId"], "thr-abc-123")
 

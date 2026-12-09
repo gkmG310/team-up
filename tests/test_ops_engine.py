@@ -1035,6 +1035,28 @@ if ($cardLocked.overallStatus -ne 'locked' -or $cardLocked.lockCount -ne 1 -or $
             )
             self.assertEqual(card_down["hosts"]["codex"]["status"], "needs_attention")
 
+            health_data["roles"]["codex"] = {
+                "status": "unavailable", "pinVerified": False, "errorCode": "sandbox_unhealthy",
+            }
+            health.write_text(json.dumps(health_data), encoding="utf-8")
+            probed_sandbox = ops_engine.probe_local_ops_state(
+                pub,
+                deployment_id="DEP-SIX-PROD-62b3fb19",
+                cli_health_path=health,
+                service_querier=lambda _name: "Running",
+            )
+            hosts = probed_sandbox["host_configs"]
+            for host_summary in (hosts, ops_engine.host_self_check(hosts)):
+                card_sandbox = ops_engine.build_ops_status_card(
+                    deployment_id="DEP-SIX-PROD-62b3fb19",
+                    ledger_id="LEDGER-1",
+                    services_ok=True,
+                    host_summary=host_summary,
+                )
+                codex_check = card_sandbox["hosts"]["codex"]
+                self.assertEqual(codex_check["status"], "needs_attention")
+                self.assertIn("MXC can start PowerShell", codex_check["suggestedAction"])
+
             # Missing CLI health probe cannot claim hostsVerified=True
             probed_no_cli = ops_engine.probe_local_ops_state(
                 pub,

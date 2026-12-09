@@ -128,12 +128,15 @@ def _build_unicode_env_block(env: Mapping[str, str]):
     return ctypes.create_string_buffer(payload.encode("utf-16-le"))
 
 
-def _create_suspended(api, job, argv, workspace, streams, process, env=None, appcontainer=None):
+def _create_suspended(api, job, argv, workspace, streams, process, env=None, appcontainer=None,
+                      use_default_desktop=False):
     import msvcrt
 
     handles = [msvcrt.get_osfhandle(stream.fileno()) for stream in streams]
     startup = _StartupInfoEx()
     startup.info.size = ctypes.sizeof(startup)
+    if use_default_desktop:
+        startup.info.desktop = r"WinSta0\Default"
     startup.info.flags = 0x100  # STARTF_USESTDHANDLES
     startup.info.stdin, startup.info.stdout, startup.info.stderr = handles
     size = ctypes.c_size_t()
@@ -265,10 +268,12 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                          env: Mapping[str, str] | None = None, appcontainer=None, job_name: str | None = None,
                          on_output=None, stall_timeout: float | None = None,
                          on_progress=None, is_waiting_background=None,
-                         no_fs_change_timeout: float | None = None) -> HeadlessProcessResult:
+                         no_fs_change_timeout: float | None = None,
+                         use_default_desktop: bool = False) -> HeadlessProcessResult:
     """Run an approved command after enrolling it in a non-breakaway job."""
     if (os.name != "nt" or not argv or not Path(argv[0]).is_absolute() or not workspace.is_absolute()
             or not 0 < timeout <= 3600 or not 0 < output_limit <= 64 * 1024 * 1024
+            or (use_default_desktop and appcontainer is not None)
             or (env is not None and not isinstance(env, Mapping))
             or (on_output is not None and not callable(on_output))
             or (on_progress is not None and not callable(on_progress))
@@ -302,8 +307,13 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         _checked(api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
         with open(os.devnull, "rb") as stdin, _output_streams(on_output) as ((stdout, stderr), readers):
+            launch_options = {}
+            if appcontainer is not None:
+                launch_options["appcontainer"] = appcontainer
+            if use_default_desktop:
+                launch_options["use_default_desktop"] = True
             _create_suspended(api, job, argv, workspace, (stdin, stdout, stderr), process, env=env,
-                              **({"appcontainer": appcontainer} if appcontainer is not None else {}))
+                              **launch_options)
             if readers:
                 stdout.close()
                 stderr.close()

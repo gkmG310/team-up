@@ -620,8 +620,12 @@ _CLI_TRUST_MODES = frozenset({"pinned_sha256", "authenticode_publisher", "re_pin
 def _cli_host_config(item: Mapping[str, Any], ready_reason: str) -> dict[str, Any]:
     if item["status"] == "ready":
         return {"present": True, "reason": ready_reason}
-    return {"present": True, "needs_attention": True,
-            "reason": _CLI_ERROR_LABELS[item["errorCode"]]}
+    error_code = item["errorCode"]
+    config = {"present": True, "needs_attention": True,
+              "reason": _CLI_ERROR_LABELS[error_code]}
+    if error_code == "sandbox_unhealthy":
+        config["suggestedAction"] = "Check whether Codex MXC can start PowerShell from the Team Up desktop runner."
+    return config
 
 def cli_version_label(value: Any) -> str:
     if isinstance(value, str) and re.fullmatch(
@@ -872,7 +876,10 @@ def _normalize_host_summary_inputs(host_summary: Any) -> dict[str, dict[str, Any
         if status == "missing":
             normalized[str(host)] = {"present": False, "reason": reason}
         elif status == "needs_attention":
-            normalized[str(host)] = {"present": True, "needs_attention": True, "reason": reason}
+            normalized[str(host)] = {
+                "present": True, "needs_attention": True, "reason": reason,
+                "suggestedAction": item.get("suggestedAction"),
+            }
         elif status == "unverified":
             normalized[str(host)] = {"present": True, "unverified": True, "reason": reason}
         elif status == "ready":
