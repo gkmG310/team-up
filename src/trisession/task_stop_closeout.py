@@ -44,7 +44,10 @@ def runner_interrupted_sealed(lease):
         lease.get("state") == "failed"
         and lease.get("result") is None
         and lease.get("interruptedRecovery") is True
-        and (lease.get("diagnostic") or {}).get("reasonCode") == "headless_runner_interrupted"
+        and (lease.get("diagnostic") or {}).get("reasonCode") in (
+            "headless_runner_interrupted",
+            "readonly_mount_tampered",
+        )
     )
 
 

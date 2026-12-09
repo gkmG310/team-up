@@ -8071,13 +8071,24 @@ class Service:
         from .readonly_mounts import MountError
 
         try:
+            wt_meta = json.loads(attempt.get("worktree_json") or "{}")
+        except (ValueError, TypeError):
+            wt_meta = {}
+        has_readonly_mounts = bool(isinstance(wt_meta, dict) and wt_meta.get("readonly_mounts"))
+        acl_detached = bool(mounts_already_detached and has_readonly_mounts)
+        acl = None
+        try:
             root, acl, frozen = self._manual_worktree_acl(attempt)
             if mounts_already_detached:
                 acl.expect_mounted = False
             acl.seal(root, require_no_write_handles=True, expected_root=frozen)
+            if has_readonly_mounts and not acl.expect_mounted:
+                acl_detached = True
             acl.verify(root, writable=False, expected_root=frozen)
             sealed = True
         except (DomainError, OSError, ValueError, TypeError) as exc:
+            if has_readonly_mounts and acl is not None and not acl.expect_mounted:
+                acl_detached = True
             if isinstance(exc, MountError) and str(exc) == "readonly_mount_tampered":
                 reason_code = str(exc)
             sealed = False
@@ -8085,12 +8096,18 @@ class Service:
         reason = "手动领取中断，目录已封存并保锁" if sealed else "手动领取中断，目录或写权未核实，保锁"
         frozen_attempt = dict(attempt, state="needs_verification", write_state="unknown",
                               detail=reason, updated_at=utcnow())
-        if reason_code == "readonly_mount_tampered":
-            lease = json.loads(attempt.get("native_delivery_json") or "{}")
+        if reason_code == "readonly_mount_tampered" or acl_detached:
+            try:
+                lease = json.loads(attempt.get("native_delivery_json") or "{}")
+            except (ValueError, TypeError):
+                lease = {}
             if isinstance(lease, dict) and lease.get("run"):
-                frozen_attempt["native_delivery_json"] = canonical({
-                    **lease, "diagnostic": {"reasonCode": reason_code},
-                })
+                updated_lease = dict(lease)
+                if acl_detached:
+                    updated_lease["readonlyMountsDetached"] = True
+                if reason_code == "readonly_mount_tampered":
+                    updated_lease["diagnostic"] = {"reasonCode": reason_code}
+                frozen_attempt["native_delivery_json"] = canonical(updated_lease)
         rows = {"attempts": frozen_attempt}
         if str(self.branch(task_id, role)["current_attempt"]) == str(attempt["attempt_no"]):
             rows["branches"] = self._branch_put(task_id, role, status="blocked", blocker=reason_code or reason)

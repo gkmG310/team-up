@@ -710,21 +710,48 @@ def reclaim_orphaned_leases(
         )
         if not orphaned:
             continue
+        from .readonly_mounts import MountError
+
+        try:
+            wt_meta = json.loads(attempt.get("worktree_json") or "{}")
+        except (ValueError, TypeError):
+            wt_meta = {}
+        has_mounts = bool(isinstance(wt_meta, dict) and wt_meta.get("readonly_mounts"))
+        reclaim_reason = "headless_runner_interrupted"
+        mounts_detached = {}
+        acl = None
         try:
             root, acl, frozen = service._manual_worktree_acl(attempt)
             acl.seal(root, require_no_write_handles=True, expected_root=frozen)
+            if has_mounts and not acl.expect_mounted:
+                mounts_detached = {"readonlyMountsDetached": True}
             acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
+        except MountError as exc:
+            if str(exc) != "readonly_mount_tampered" or acl is None or acl.expect_mounted:
+                continue
+            try:
+                acl.verify(root, writable=False, expected_root=frozen, require_no_write_handles=True)
+            except (DomainError, OSError, ValueError):
+                continue
+            reclaim_reason = "readonly_mount_tampered"
+            if has_mounts:
+                mounts_detached = {"readonlyMountsDetached": True}
         except (DomainError, OSError, ValueError):
             # Fail closed: an open handle remains or worktree identity could not be verified.
             continue
         failed_lease = {
             **lease,
+            **mounts_detached,
             "state": "failed",
-            "diagnostic": {"reasonCode": "headless_runner_interrupted"},
+            "diagnostic": {"reasonCode": reclaim_reason},
             "interruptedRecovery": True,
         }
         held = _record(service, attempt, failed_lease, "headless.runner_interrupted")
-        service._hold_manual_worktree(held, reason_code="headless_runner_interrupted")
+        service._hold_manual_worktree(
+            held,
+            reason_code=reclaim_reason,
+            mounts_already_detached=bool(mounts_detached),
+        )
         heartbeats.pop(run_id, None)
         clear_live_progress(service, run_id)
         _emit_event(
@@ -732,8 +759,8 @@ def reclaim_orphaned_leases(
             task_id=attempt["task_id"],
             role=attempt["role"],
             kind="worker_blocked",
-            text=f"{attempt['role']} headless runner interrupted; worktree sealed and requeued",
-            meta={"reasonCode": "headless_runner_interrupted", "poolCardId": lease.get("poolCardId")},
+            text=f"{attempt['role']} headless runner interrupted; worktree sealed ({reclaim_reason})",
+            meta={"reasonCode": reclaim_reason, "poolCardId": lease.get("poolCardId")},
         )
         if deployment:
             try:
@@ -1415,13 +1442,17 @@ def _finish(service, runtime, caller, attempt, lease, result):
     stage = "headless_seal_unverified"
     mounts_detached = {}
     has_deadline = isinstance(lease, dict) and ("deadline" in lease or "desktopSession" in lease)
+    seal_acl = None
+    seal_has_mounts = False
     try:
         meta = service._worktree_validate(attempt, at_base=True)
+        seal_has_mounts = bool(meta.get("readonly_mounts"))
         root, acl, frozen = service._manual_worktree_acl(attempt)
+        seal_acl = acl
         acl.seal(root, require_no_write_handles=True, expected_root=frozen)
-        acl.verify(root, writable=False, expected_root=frozen)
-        if meta.get("readonly_mounts"):
+        if seal_has_mounts and not acl.expect_mounted:
             mounts_detached = {"readonlyMountsDetached": True}
+        acl.verify(root, writable=False, expected_root=frozen)
         dl_mono, dl_epoch = _require_lease_active(lease) if has_deadline else (None, None)
         stage = "headless_diff_unverified"
         _verify_tree_paths(root)
@@ -1552,6 +1583,8 @@ def _finish(service, runtime, caller, attempt, lease, result):
                     text=summary, meta=handback_meta)
         return {"ok": True, "state": stored["state"], "receiptId": stored["receiptId"]}
     except (DomainError, EndpointError, IntentError, OSError, ValueError, sqlite3.Error, RecursionError) as exc:
+        if seal_has_mounts and seal_acl is not None and not seal_acl.expect_mounted:
+            mounts_detached = {"readonlyMountsDetached": True}
         if isinstance(exc, DomainError) and exc.code in {
                 "verify_hook_failed", "verify_hook_config_invalid", "verify_hook_timeout", "headless_result_overdue",
                 "readonly_mount_tampered"}:
@@ -1572,7 +1605,11 @@ def _finish(service, runtime, caller, attempt, lease, result):
             recovery_state = "finished" if saved_lease.get("state") == "finished" else "failed"
             latest = _record(service, latest, {**saved_lease, **mounts_detached, "state": recovery_state, "result": result,
                                                "diagnostic": diagnostic}, "headless.handback_failed")
-            service._hold_manual_worktree(latest, reason_code=stage)
+            service._hold_manual_worktree(
+                latest,
+                reason_code=stage,
+                mounts_already_detached=bool(mounts_detached),
+            )
         _emit_event(service, task_id=task_id, role=role, kind="worker_blocked",
                     text=f"{role} headless handback blocked: {stage}", meta=diagnostic)
         raise

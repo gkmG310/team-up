@@ -477,6 +477,127 @@ class V25OverhaulTests(unittest.TestCase):
             self.assertFalse(res.get("blockedHandback"), res)
             self.assertEqual(res.get("passedCount"), 1, res)
 
+    def test_v254_reclaim_orphaned_lease_with_readonly_mounts_does_not_false_tamper(self):
+        import time
+        from trisession import headless_coordinator, task_stop_closeout
+        from trisession.readonly_mounts import MountError
+
+        run_id = "a" * 64
+        old_runner = "1" * 32
+        new_runner = "2" * 32
+        mounts_present = {"val": True}
+        recorded_attempts = []
+
+        class _FakeAcl:
+            def __init__(self, expect_mounted: bool):
+                self.expect_mounted = expect_mounted
+
+            def seal(self, root, *, require_no_write_handles=False, expected_root=None):
+                was_present = mounts_present["val"]
+                mounts_present["val"] = False
+                tampered = self.expect_mounted and not was_present
+                self.expect_mounted = False
+                if tampered:
+                    raise MountError("readonly_mount_tampered")
+
+            def verify(self, root, *, writable=False, expected_root=None, require_no_write_handles=False):
+                pass
+
+        attempt_state = {
+            "task_id": "T-20261209-151500-abc123",
+            "role": "zcode",
+            "attempt_no": "1",
+            "state": "claimed",
+            "write_state": "writing",
+            "target_workspace": r"D:\TeamUpData\attempts\wt1",
+            "target_workspace_dev": "1",
+            "target_workspace_ino": "2",
+            "worktree_json": json.dumps({
+                "execution_origin": "headless_cli",
+                "dispatch_mode": "manual_wake",
+                "readonly_mounts": [{"target": ".teamup-pydeps", "mirror": r"D:\m"}],
+            }),
+            "native_delivery_json": json.dumps({
+                "source": "headless_cli_job",
+                "state": "issued",
+                "run": run_id,
+                "poolCardId": "card-1",
+                "runnerInstanceId": old_runner,
+                "issuedAt": time.time() - 600,
+            }),
+        }
+
+        class _FakeStore:
+            def rows(self, table, role=None):
+                return [dict(attempt_state)] if table == "attempts" else []
+
+            def record(self, event, *, rows=None, **kwargs):
+                if rows and "attempts" in rows:
+                    attempt_state.update(rows["attempts"])
+                    recorded_attempts.append(dict(attempt_state))
+
+        class _FakeService:
+            control_role = "codex"
+            store = _FakeStore()
+
+            def _load_deployment(self):
+                return None, None
+
+            def _record(self, event, *, rows=None, **kw):
+                self.store.record(event, rows=rows, **kw)
+
+            def _manual_worktree_acl(self, attempt):
+                lease = json.loads(attempt.get("native_delivery_json") or "{}")
+                expect = (
+                    attempt.get("state") == "claimed"
+                    and attempt.get("write_state") == "writing"
+                    and not lease.get("salvageVerifierLeaseId")
+                    and lease.get("readonlyMountsDetached") is not True
+                )
+                return Path(attempt["target_workspace"]), _FakeAcl(expect), (1, 2)
+
+            def branch(self, task_id, role):
+                return {"current_attempt": "1", "blocker": ""}
+
+            def _branch_put(self, task_id, role, **kw):
+                return {"task_id": task_id, "role": role, **kw}
+
+            def _hold_manual_worktree(self, attempt, *, reason_code="", mounts_already_detached=False):
+                from trisession.core import Service
+                return Service._hold_manual_worktree(
+                    self, attempt, reason_code=reason_code, mounts_already_detached=mounts_already_detached
+                )
+
+        svc = _FakeService()
+        reclaimed = headless_coordinator.reclaim_orphaned_leases(svc, runner_instance_id=new_runner)
+        self.assertEqual(reclaimed, 1)
+        final_lease = json.loads(attempt_state["native_delivery_json"])
+        self.assertEqual(final_lease.get("diagnostic", {}).get("reasonCode"), "headless_runner_interrupted")
+        self.assertTrue(final_lease.get("readonlyMountsDetached"))
+        self.assertTrue(final_lease.get("interruptedRecovery"))
+        self.assertTrue(task_stop_closeout.runner_interrupted_sealed(final_lease))
+
+        # Genuine tamper on interrupted run: still seals, marks readonlyMountsDetached + interruptedRecovery,
+        # and satisfies runner_interrupted_sealed so pool_runtime never deadlocks poolTerminal=false.
+        mounts_present["val"] = False
+        attempt_state["state"] = "claimed"
+        attempt_state["write_state"] = "writing"
+        attempt_state["native_delivery_json"] = json.dumps({
+            "source": "headless_cli_job",
+            "state": "issued",
+            "run": "c" * 64,
+            "poolCardId": "card-2",
+            "runnerInstanceId": old_runner,
+            "issuedAt": time.time() - 600,
+        })
+        reclaimed2 = headless_coordinator.reclaim_orphaned_leases(svc, runner_instance_id=new_runner)
+        self.assertEqual(reclaimed2, 1)
+        tamper_lease = json.loads(attempt_state["native_delivery_json"])
+        self.assertEqual(tamper_lease.get("diagnostic", {}).get("reasonCode"), "readonly_mount_tampered")
+        self.assertTrue(tamper_lease.get("readonlyMountsDetached"))
+        self.assertTrue(tamper_lease.get("interruptedRecovery"))
+        self.assertTrue(task_stop_closeout.runner_interrupted_sealed(tamper_lease))
+
 
 if __name__ == "__main__":
     unittest.main()
