@@ -1,6 +1,7 @@
 """Thin R9-free bridge to Team Up's quota pool and model catalog modules."""
 from __future__ import annotations
 
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -26,7 +27,9 @@ class QuotaAndModelBridge:
         try:
             from trisession.quota_pool import read_quota_pools
 
-            data = read_quota_pools(force_refresh=force_refresh)
+            data = read_quota_pools(
+                force_refresh=force_refresh, zcode_profile_dir=Path.home(),
+            )
             if isinstance(data, dict):
                 data = dict(data)
                 data.setdefault("ok", True)

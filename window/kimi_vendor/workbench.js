@@ -1012,7 +1012,8 @@
     const planMap = {};
     const subtaskStates = {};
     for (const agent of active) {
-      const roleId = agent.id;
+      const roleId = agent?.id || agent?.role;
+      if (!roleId) continue;
       const cls = classifyLiveAgentState(agent, taskAcceptance, snapshot);
       subtaskStates[roleId] = cls.planState;
       if (roleId === leadRole) {
@@ -1251,6 +1252,16 @@
     return "";
   }
 
+  function isServerBackedTask(task) {
+    if (!task) return false;
+    const ref = resolveTaskRef(task);
+    const reqId = typeof task.requestId === "string" ? task.requestId : "";
+    const hasSubmittedReq = /^start-[a-f0-9]{32}$/.test(reqId)
+      && (Boolean(task._hasSubmittedDraft) || requests.has(reqId) || task.cliStartState === "pending");
+    return /^TASK-[A-F0-9]{8}$/.test(ref) || /^start-[a-f0-9]{32}$/.test(ref)
+      || hasSubmittedReq || task.kind === "live" || serverTaskStates.has(ref);
+  }
+
   function taskOwnerProjectId(task) {
     if (!task) return "";
     const owner = projects.find((p) => p.tasks.includes(task));
@@ -1284,16 +1295,27 @@
     return activeLiveTaskRefs.has(ref);
   }
 
+  function canLoadTaskDiff(task = findActiveTask()) {
+    if (!task) return false;
+    if (isActiveLiveSnapshotTask(task)) return true;
+    return /^TASK-[A-F0-9]{8}$/.test(resolveTaskRef(task));
+  }
+
   function taskHasPendingApproval(task, snapshot = null) {
     if (!task || task.archived) return false;
     const ref = resolveTaskRef(task);
+    const snapTask = snapshot?.task || null;
+    const faState = snapTask?.finalApproval?.state || "";
+    const directPendingFinal = faState === "pending" || faState === "pending_human_approval"
+      || snapTask?.collectReady === true || snapTask?.status === "ready_to_accept";
+    const directPendingStart = snapTask?.status === "pending_approval" || snapTask?.startState === "pending"
+      || task.cliStartState === "pending";
+    if (directPendingFinal || directPendingStart) return true;
     if (Array.isArray(globalPendingApprovals) && globalPendingApprovals.length > 0) {
       if (ref && globalPendingApprovals.some((item) => item?.taskRef === ref)) return true;
       if (task.requestId && globalPendingApprovals.some((item) => item?.requestId === task.requestId)) return true;
-      if (snapshot?.task?.finalApproval?.state === "pending") return true;
       return false;
     }
-    if (snapshot?.task?.finalApproval?.state === "pending") return true;
     if (!isPrimaryLiveSnapshotTask(task)) return false;
     const live = !isSnapshotStale();
     const pending = (live ? queueCounts?.pending : 0) || 0;
@@ -1944,7 +1966,7 @@
       const activeExistsAnywhere = projects.some((p) => p.tasks.some((t) => t.id === activeTaskId));
       if (isPrimary && (wasViewingLive || !activeExistsAnywhere)) {
         reviewRequestSeq += 1;
-        if (reviewRunBtn) reviewRunBtn.disabled = false;
+        if (reviewRunBtn) reviewRunBtn.disabled = latestOpsCard?.capabilities?.reviewCommittee?.wired === false;
         activeProjectId = destProj.id;
         activeTaskId = liveTask.id;
         if (reviewStatus) reviewStatus.textContent = "";
@@ -2315,7 +2337,7 @@
   let renameTarget = null;
   function openTaskRename(proj, task) {
     if (!proj || !task || !taskRenameDialog || taskRenameDialog.open) return;
-    renameTarget = { kind: "task", projectId: proj.id, ref: resolveTaskRef(task) || task.id };
+    renameTarget = { kind: "task", projectId: proj.id, ref: resolveTaskRef(task) || task.requestId || task.id };
     if (taskRenameLabel) taskRenameLabel.textContent = "重命名任务";
     taskRenameInput.value = displayTaskTitle(task);
     taskRenameStatus.hidden = true;
@@ -2363,11 +2385,11 @@
             canReapply: false,
           };
         }
-        if (result.data.reapplied === false) {
-          const msg = result.data.state === "approved"
-            ? `终验单（${result.data.requestId}）已批准，等待独立签发落账`
-            : `已有进行中的终验单（${result.data.requestId}），请在系统终验窗确认`;
-          showToast(msg, "ok");
+        if (result.data.state === "approved") {
+          applyLiveTerminal(task, "accepted");
+          showToast("已验收并合入代码", "ok");
+        } else if (result.data.reapplied === false) {
+          showToast(`已有进行中的终验单（${result.data.requestId}），请在系统终验窗确认`, "ok");
         } else {
           showToast(`已重新发起终验（${result.data.requestId}），请在系统终验窗确认`, "ok");
         }
@@ -2478,6 +2500,17 @@
       }
       return;
     }
+    const targetProj = projects.find((p) => p.id === projectId);
+    const targetTask = targetProj?.tasks.find((task) => task.id === ref || resolveTaskRef(task) === ref);
+    if (targetTask && !isServerBackedTask(targetTask)) {
+      targetTask.title = title;
+      taskRenameStatus.hidden = true;
+      renderSidebarTree();
+      if (activeView === "task") renderActiveWorkspace();
+      taskRenameDialog.close();
+      showToast("已重命名会话", "ok");
+      return;
+    }
     const manageSeq = ++taskManageSeq;
     taskRenameStatus.hidden = true;
     taskRenameSave.disabled = taskRenameCancel.disabled = true;
@@ -2514,8 +2547,47 @@
       showToast(action === "delete" ? "运行中的当前主任务不能删除" : "运行中的当前主任务不能归档", "warn");
       return;
     }
+    if (action === "delete" && window.confirm?.(`确定删除会话「${displayTaskTitle(task)}」？此操作无法撤销。`) !== true) return;
     const manageSeq = ++taskManageSeq;
-    const manageRef = resolveTaskRef(task) || task.id;
+    const manageRef = resolveTaskRef(task) || task.requestId || task.id;
+    if (!isServerBackedTask(task)) {
+      if (action === "move" && targetProjectId) {
+        const destProj = projects.find((p) => p.id === targetProjectId);
+        if (!destProj || destProj === proj) return;
+        proj.tasks = proj.tasks.filter((item) => item !== task);
+        task.projectId = destProj.id;
+        task.archived = false;
+        destProj.collapsed = false;
+        destProj.tasks.unshift(task);
+        selectTask(destProj.id, task.id);
+        showToast(`已移动至「${destProj.name}」`, "ok");
+        return;
+      }
+      if (action === "archive" || action === "unarchive") {
+        const nextArchived = action === "archive";
+        task.archived = nextArchived;
+        if (nextArchived) proj.showArchived = true;
+        renderSidebarTree();
+        if (activeView === "task") renderActiveWorkspace();
+        if (activeDrawer === "archive") renderArchiveDrawer();
+        showToast(nextArchived ? "已归档会话" : "已恢复会话", "ok");
+        return;
+      }
+      if (action === "delete") {
+        proj.tasks = proj.tasks.filter((item) => item !== task);
+        archivedLiveTasks.delete(task.id);
+        if (activeTaskId === task.id) {
+          const nextTask = proj.tasks.find((item) => !item.archived);
+          if (nextTask) selectTask(proj.id, nextTask.id);
+          else createTaskInProject(proj.id);
+        } else {
+          renderSidebarTree();
+        }
+        if (activeDrawer === "archive") renderArchiveDrawer();
+        showToast("已删除会话", "ok");
+      }
+      return;
+    }
     const res = await apiJson(`/api/tasks/${encodeURIComponent(manageRef)}/manage`, {
       method: "POST",
       body: {
@@ -2963,7 +3035,6 @@
         button.setAttribute("aria-label", text + "：" + displayTaskTitle(task));
         button.addEventListener("click", async () => {
           if (button.disabled || activeArchiveActions.has(task.id)) return;
-          if (action === "delete" && window.confirm?.(`删除「${displayTaskTitle(task)}」的工作台记录？`) !== true) return;
           activeArchiveActions.add(task.id);
           renderArchiveDrawer();
           try { await manageTaskSession(project, task, action); }
@@ -3026,7 +3097,8 @@
           row.append(node("p", "执行方式暂无法读取", "chat-msg-meta"));
         } else if (current === "desktop" && entry.desktopReady !== true) {
           row.append(node("p", "桌面端未连接，请先换绑或切回 CLI", "host-mode-warning"));
-          if (opsRebindRoleSelect && Array.from(opsRebindRoleSelect.options).some((option) => option.value === role)) {
+          if (latestOpsCard?.capabilities?.providerSwitch?.wired !== false
+              && opsRebindRoleSelect && Array.from(opsRebindRoleSelect.options).some((option) => option.value === role)) {
             const bind = node("button", "去换绑", "button button-secondary");
             bind.type = "button";
             bind.addEventListener("click", () => jumpToHostBinding(role));
@@ -3125,7 +3197,7 @@
     status.textContent = "";
     const targetTask = findActiveTask();
     reviewRequestSeq += 1;
-    if (reviewRunBtn) reviewRunBtn.disabled = false;
+    if (reviewRunBtn) reviewRunBtn.disabled = latestOpsCard?.capabilities?.reviewCommittee?.wired === false;
     if (reviewStatus) reviewStatus.textContent = "";
     renderReviewResults();
     clearDiff();
@@ -3888,7 +3960,7 @@
     const signature = JSON.stringify([roleId, avail, curId, defId, canExecOverride, canSelectEffort, isDesktop,
       Boolean(modelsCatalog), modelCatalogReadFailed,
       Boolean(roleEntry.workbenchOverride), Boolean(roleEntry.workbenchEffortOverride),
-      roleEntry.selectedEffort, roleEntry.defaultEffort]);
+      roleEntry.selectedEffort, roleEntry.defaultEffort, latestOpsCard?.capabilities?.providerSwitch?.wired]);
     if (composerModelFlyoutEl.dataset.signature === signature) return;
     composerModelFlyoutEl.dataset.signature = signature;
 
@@ -3905,10 +3977,8 @@
       const defBtn = node("button", "", "composer-model-opt" + (followSelected ? " is-selected" : ""));
       defBtn.type = "button";
       defBtn.setAttribute("aria-pressed", String(followSelected));
-      defBtn.append(
-        node("span", defId ? `跟随端默认 (${defId})` : "跟随端默认"),
-        followSelected ? svgIcon("icon-check") : node("span", ""),
-      );
+      defBtn.append(node("span", defId ? `跟随端默认 (${defId})` : "跟随端默认"));
+      if (followSelected) defBtn.append(svgIcon("icon-check"));
       defBtn.addEventListener("click", () => void applyRoleDefaultModel(roleId, null));
       list.append(defBtn);
     }
@@ -3940,8 +4010,9 @@
           void applyRoleDefaultModel(roleId, mid);
         });
       }
-      const rightTag = selected ? svgIcon("icon-check") : node("span", defId === mid ? "端默认" : "", "composer-model-opt-sub");
-      option.append(node("span", disp), rightTag);
+      option.append(node("span", disp));
+      if (selected) option.append(svgIcon("icon-check"));
+      else if (defId === mid) option.append(node("span", "端默认", "composer-model-opt-sub"));
       if (!isVariant) {
         list.append(option);
         continue;
@@ -3964,7 +4035,7 @@
         : modelsCatalog ? "暂无可用模型记录" : modelCatalogReadFailed ? "暂无法读取本机模型" : "正在读取本机模型…";
       list.append(node("p", curId || empty, "composer-model-empty"));
     }
-    if (roleId === "zcode") {
+    if (roleId === "zcode" && latestOpsCard?.capabilities?.providerSwitch?.wired !== false) {
       const connect = node("button", "管理 Z-Code 连接", "composer-model-opt");
       connect.type = "button";
       connect.addEventListener("click", () => {
@@ -5418,6 +5489,7 @@
   }
 
   async function requestPoolLogin(pool, region, mode = "", confirmation = "") {
+    if (latestOpsCard?.capabilities?.providerSwitch?.wired === false) return;
     const role = pool.reauthRole;
     const current = poolLoginActivity.get(pool.id);
     if (!reauthRoles.has(role) || current?.busy) return;
@@ -5724,23 +5796,26 @@
       }
 
       const choices = node("div", "", "quota-account-actions");
+      const canUseLegacyOpsDialogs = latestOpsCard?.capabilities?.providerSwitch?.wired === true;
       if (pool.provider === "kimiwork") {
         card.append(node("p", "月度总额度（Kimi / Code 拆分）无官方公开 API。", "chat-msg-meta"));
-        const subscription = node("button", "查看官方订阅页", "button button-secondary");
-        subscription.type = "button";
-        subscription.addEventListener("click", async () => {
-          subscription.disabled = true;
-          try {
-            const result = await apiJson("/api/ops/kimi-subscription", { method: "POST", body: {} });
-            showToast(result.ok ? "已请求打开 Kimi 官方订阅页" : "无法打开 Kimi 官方订阅页",
-              result.ok ? "ok" : "warn");
-          } finally {
-            subscription.disabled = false;
-          }
-        });
-        choices.append(subscription);
+        if (canUseLegacyOpsDialogs) {
+          const subscription = node("button", "查看官方订阅页", "button button-secondary");
+          subscription.type = "button";
+          subscription.addEventListener("click", async () => {
+            subscription.disabled = true;
+            try {
+              const result = await apiJson("/api/ops/kimi-subscription", { method: "POST", body: {} });
+              showToast(result.ok ? "已请求打开 Kimi 官方订阅页" : "无法打开 Kimi 官方订阅页",
+                result.ok ? "ok" : "warn");
+            } finally {
+              subscription.disabled = false;
+            }
+          });
+          choices.append(subscription);
+        }
       }
-      if (reauthRoles.has(pool.reauthRole)) {
+      if (canUseLegacyOpsDialogs && reauthRoles.has(pool.reauthRole)) {
         if (kimiLogin) {
           const region = pool.reauthRegion;
           const renew = node("button", "立即续期", "button button-secondary");
@@ -6137,6 +6212,39 @@
 
   let lastRenderedChatTaskId = "";
 
+  function appendDeliverySummary(parent, text) {
+    const raw = String(text || "").replace(/\r\n?/g, "\n");
+    const fencePattern = /```([\s\S]*?)```/g;
+    let cursor = 0;
+    let match;
+    const unescapeOutsideCode = (segment) => {
+      if (segment.includes("\n")) return segment;
+      return segment.replace(/(?<![A-Za-z]:)\\n(?![A-Za-z0-9_.-]+(?:[\\/]|[.](?:py|ts|tsx|js|jsx|json|md|txt|ps1|yaml|yml|css|html|exe|dll)\b))/g, "\n");
+    };
+    const appendText = (value) => {
+      const content = unescapeOutsideCode(value).trim();
+      if (!content) return;
+      const paragraph = node("p", "", "conc-line");
+      paragraph.textContent = content;
+      parent.append(paragraph);
+    };
+    while ((match = fencePattern.exec(raw)) !== null) {
+      appendText(raw.slice(cursor, match.index));
+      const codeText = match[1]
+        .replace(/^[ \t]*[\w+#.-]+[ \t]*\n/, "")
+        .replace(/^\n/, "")
+        .replace(/\n$/, "");
+      const pre = document.createElement("pre");
+      pre.className = "conc-line conc-code";
+      const code = document.createElement("code");
+      code.textContent = codeText;
+      pre.append(code);
+      parent.append(pre);
+      cursor = fencePattern.lastIndex;
+    }
+    appendText(raw.slice(cursor));
+  }
+
   function renderTaskChatHistory(task) {
     const switchingTask = (task?.id || "") !== lastRenderedChatTaskId;
     const prevScrollTop = stream ? stream.scrollTop : 0;
@@ -6219,11 +6327,11 @@
         if (liveLine) {
           body.append(node("p", liveLine, "chat-live-strip"));
         }
-        if (ev.canDiff && isActiveLiveSnapshotTask(task)) {
+        if (ev.canDiff && canLoadTaskDiff(task)) {
           const acts = node("div", "", "chat-msg-actions");
           const diffBtn = node("button", "看改动 →", "chat-link-btn");
           diffBtn.type = "button";
-          diffBtn.addEventListener("click", () => openDiffForRole(ev.roleId));
+          diffBtn.addEventListener("click", () => openDiffForRole(ev.roleId, ev.cardId || ""));
           acts.append(diffBtn);
           body.append(acts);
         }
@@ -6486,11 +6594,11 @@
         if (ev.cardTitle) {
           bubble.append(node("p", ev.cardTitle, "conc-title"));
         }
-        bubble.append(node("p", ev.summaryText || "已完成本阶段工作", "conc-line"));
+        appendDeliverySummary(bubble, ev.summaryText || "已完成本阶段工作");
 
         if (Array.isArray(ev.files) && ev.files.length) {
           const filesRow = node("div", "", "conc-meta-row");
-          const filesClickable = ev.canDiff !== false && isActiveLiveSnapshotTask(task);
+          const filesClickable = ev.canDiff !== false && canLoadTaskDiff(task);
           for (const f of ev.files.slice(0, 6)) {
             if (filesClickable) {
               const fBtn = node("button", "", "conc-file-btn");
@@ -6499,7 +6607,7 @@
               fBtn.append(svgIcon("icon-git-compare"), node("span", f.label || f.path));
               fBtn.addEventListener("click", () => {
                 diffPendingFilePath = f.path;
-                openDiffForRole(ev.roleId);
+                openDiffForRole(ev.roleId, ev.cardId || "");
               });
               filesRow.append(fBtn);
             } else {
@@ -6533,11 +6641,11 @@
           bubble.append(citeRow);
         }
 
-        if (ev.canDiff && (!Array.isArray(ev.files) || !ev.files.length) && isActiveLiveSnapshotTask(task)) {
+        if (ev.canDiff && (!Array.isArray(ev.files) || !ev.files.length) && canLoadTaskDiff(task)) {
           const acts = node("div", "", "chat-msg-actions");
           const diffBtn = node("button", "看改动 →", "chat-link-btn");
           diffBtn.type = "button";
-          diffBtn.addEventListener("click", () => openDiffForRole(ev.roleId));
+          diffBtn.addEventListener("click", () => openDiffForRole(ev.roleId, ev.cardId || ""));
           acts.append(diffBtn);
           bubble.append(acts);
         }
@@ -7790,7 +7898,7 @@
     if (chatBakeoffBtn) {
       chatBakeoffBtn.hidden = Boolean(task?.archived) || !(isActiveLiveSnapshotTask(task) && isBoundBakeoff && (snapshotAgents.length >= 2 || (diffRole?.options.length || 0) >= 2));
     }
-    if (chatDiffBtn) chatDiffBtn.hidden = !(isActiveLiveSnapshotTask(task) && diffRole?.options.length);
+    if (chatDiffBtn) chatDiffBtn.hidden = !(canLoadTaskDiff(task) && diffRole?.options.length);
     renderNoticeAudit(task);
     renderTaskChatHistory(task);
     renderKanban();
@@ -7868,6 +7976,7 @@
     modalFinalTaskRef = "";
     modalOpenedAt = Date.now();
     approvalModalConfirm.disabled = false;
+    approvalModalConfirm.removeAttribute("title");
     approvalModalFeedback.hidden = true;
     approvalModalFeedback.textContent = "";
     approvalModalFeedback.className = "approval-modal-feedback";
@@ -7875,6 +7984,7 @@
     const effectiveTargetForSnap = targetTask || findActiveTask();
     const effSnapCtx = getEffectiveSnapshot(effectiveTargetForSnap);
     const snapshot = effSnapCtx.snapshot || window.SANYUAN_SAMPLE || {};
+    const directApproval = latestOpsCard?.capabilities?.approvalFocus?.wired !== true;
     const active = Array.isArray(snapshot.agents) ? snapshot.agents : [];
     const tierText = tierLabels[approvalTier || "auto"] || "常规自动 · 关键确认";
     approvalModalBadge.textContent = tierText;
@@ -7883,11 +7993,13 @@
       strictPendingDraft = cloneDraftSnapshot(draftObj);
       strictPendingTask = targetTask || findActiveTask();
       approvalModalTitle.textContent = "核对分工";
-      approvalModalSummary.textContent = `核对「${draftObj.title}」的分工。提交后由桌面确认窗批准起跑。`;
+      approvalModalSummary.textContent = directApproval
+        ? `核对「${draftObj.title}」的分工，提交后可直接在本机工作台批准起跑。`
+        : `核对「${draftObj.title}」的分工。提交后由桌面确认窗批准起跑。`;
       renderModalPlanRows(draftObj.plan, targetTask?.blueprint?.executionModes);
       if (approvalModalBoundary) approvalModalBoundary.hidden = true;
       approvalModalDiff.hidden = true;
-      approvalModalConfirm.textContent = "提交到确认窗";
+      approvalModalConfirm.textContent = directApproval ? "提交并等待批准" : "提交到确认窗";
     } else {
       strictPendingDraft = null;
       strictPendingTask = null;
@@ -7902,33 +8014,62 @@
         if (approvalModalBoundary) approvalModalBoundary.hidden = false;
         approvalModalDiff.hidden = true;
         approvalModalConfirm.textContent = "去系统确认窗处理";
+        if (directApproval) {
+          approvalModalConfirm.disabled = true;
+          approvalModalConfirm.title = "当前事项缺少任务标识，无法直接处理";
+        }
       } else {
         approvalModalTitle.textContent = "需要你确认";
         const taskLabel = cleanText(effectiveTarget?.title || snapshot.task?.title, "当前协作任务");
         const startRequest = requests.get(effectiveTarget?.requestId);
-        const isPendingDraft = effectiveTarget?.kind !== "live" && startRequest?.state === "pending"
-          && startRequest.task === effectiveTarget;
-        if (isPendingDraft) modalStartRequestId = effectiveTarget.requestId;
+        const isPendingDraft = (effectiveTarget?.kind !== "live" && startRequest?.state === "pending"
+          && startRequest.task === effectiveTarget)
+          || effectiveTarget?.cliStartState === "pending"
+          || (targetIsLiveSnapshot && (snapshot.task?.status === "pending_approval" || snapshot.task?.startState === "pending"));
+        if (isPendingDraft) {
+          modalStartRequestId = effectiveTarget?.requestId
+            || snapshot.task?.startRequestId
+            || snapshot.task?.id
+            || resolveTaskRef(effectiveTarget)
+            || "";
+        }
         const leadRole = getSnapshotLeadRole(snapshot);
         const workers = active.filter((a) => a.id !== leadRole);
         const allReturned = workers.length > 0 && workers.every((a) => (a.receipts || []).some((r) => r?.kind === "returned")
           || ["returned", "accepted"].includes(a.activity?.state));
-        const readyToReview = targetIsLiveSnapshot && (snapshot.task?.dispatchPool?.mode === "dynamic_pool"
-          ? snapshot.task.historyVerification?.collectReady === true : allReturned);
-        if (readyToReview) modalFinalTaskRef = snapshot.task?.id || "";
+        const readyToReview = !isPendingDraft && targetIsLiveSnapshot && (
+          snapshot.task?.collectReady === true
+          || snapshot.task?.status === "ready_to_accept"
+          || (snapshot.task?.dispatchPool?.mode === "dynamic_pool"
+            ? snapshot.task.historyVerification?.collectReady === true
+            : allReturned)
+        );
+        if (readyToReview) modalFinalTaskRef = snapshot.task?.id || resolveTaskRef(effectiveTarget) || "";
         approvalModalSummary.textContent = isPendingDraft
-          ? "该草案已提交，请切换到桌面 Team up 确认窗批准后加入队列或开始执行："
+          ? directApproval
+            ? "该任务已提交，确认后将直接在本机工作台批准并开始执行："
+            : "该草案已提交，请切换到桌面 Team up 确认窗批准后加入队列或开始执行："
           : readyToReview
-            ? `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后再确认放行：`
-            : `「${taskLabel}」当前有待确认事项，请切换到桌面 Team up 确认窗核对后决定是否批准：`;
+            ? directApproval
+              ? `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后直接在本机工作台验收并合入代码：`
+              : `「${taskLabel}」已完成阶段工作，请核对下方各成员产出后再确认放行：`
+            : `「${taskLabel}」当前有待确认事项，请核对任务状态后决定是否批准：`;
         const planSummary = effectiveTarget?.draft?.plan
           ? { ...effectiveTarget.draft.plan }
           : Object.fromEntries(active.map((a) => [a.id, humanDeliverable(a.id, a, a.receipts?.[a.receipts.length - 1], taskAcceptance, snapshot)]));
         const actualModes = targetIsLiveSnapshot ? Object.fromEntries(active.map((agent) => [agent.id, agent.executionMode])) : null;
         renderModalPlanRows(planSummary, actualModes || effectiveTarget?.blueprint?.executionModes);
-        if (approvalModalBoundary) approvalModalBoundary.hidden = false;
+        if (approvalModalBoundary) approvalModalBoundary.hidden = directApproval;
         approvalModalDiff.hidden = !diffRole?.options.length;
-        approvalModalConfirm.textContent = "去系统确认窗批准";
+        approvalModalConfirm.textContent = directApproval && isPendingDraft
+          ? "批准并开始执行"
+          : directApproval && readyToReview
+            ? "验收并合入代码"
+            : "去系统确认窗批准";
+        if (directApproval && !modalStartRequestId && !modalFinalTaskRef) {
+          approvalModalConfirm.disabled = true;
+          approvalModalConfirm.title = "当前事项缺少可直接处理的任务标识";
+        }
       }
     }
 
@@ -7954,7 +8095,8 @@
     openDiffForRole(firstNonCodex);
   });
   approvalModalConfirm?.addEventListener("click", async () => {
-    trackUiEvent("ui", "approval_focus", {
+    const directApproval = latestOpsCard?.capabilities?.approvalFocus?.wired !== true;
+    trackUiEvent("ui", directApproval ? "approval_manage" : "approval_focus", {
       mode: modalMode === "strict-dispatch" ? "strict" : "high_il",
     });
     if (modalMode === "strict-dispatch" && strictPendingDraft) {
@@ -7971,6 +8113,42 @@
       strictPendingTask = null;
       closeApprovalModal();
       await submitDraft(reviewedDraft, false, targetTask);
+      return;
+    }
+
+    if (directApproval) {
+      const action = modalStartRequestId ? "approve" : modalFinalTaskRef ? "accept" : "";
+      const ref = modalStartRequestId || modalFinalTaskRef;
+      if (!action || !ref) {
+        showToast("请在桌面确认窗处理当前事项", "warn");
+        return;
+      }
+      const manageGeneration = modalGeneration;
+      approvalModalConfirm.disabled = true;
+      const res = await apiJson(`/api/tasks/${encodeURIComponent(ref)}/manage`, {
+        method: "POST",
+        body: { action },
+      });
+      if (manageGeneration !== modalGeneration) return;
+      approvalModalConfirm.disabled = false;
+      if (res.ok) {
+        if (action === "approve") {
+          report(ref, { state: "committed", taskId: res.data?.taskRef || "", taskRef: res.data?.taskRef || "" });
+          showToast("已批准，任务开始执行", "ok");
+        } else {
+          applyLiveTerminal(findTaskByRef(ref), "accepted");
+          showToast("已验收并合入代码", "ok");
+        }
+        closeApprovalModal();
+        await loadProjects();
+        if (action === "approve") await loadPendingDrafts();
+        return;
+      }
+      const hint = res.data?.hint || (action === "approve" ? "批准未完成，请刷新任务状态后重试。" : "验收合入未完成，请核对任务状态后重试。");
+      approvalModalFeedback.textContent = hint;
+      approvalModalFeedback.className = "approval-modal-feedback is-warn";
+      approvalModalFeedback.hidden = false;
+      showToast(hint, "warn");
       return;
     }
 
@@ -8222,7 +8400,7 @@
       if (meters) details.append(meters);
     }
     if (railSessionsBadge) {
-      const badgeCount = active.length || verifiedCount;
+      const badgeCount = verifiedCount || active.length;
       railSessionsBadge.textContent = badgeCount ? String(badgeCount) : "";
       railSessionsBadge.hidden = !badgeCount;
     }
@@ -8288,7 +8466,7 @@
     diffTruncated = false;
     diffResults.replaceChildren();
     setDiffStatus("");
-    diffLoad.disabled = !isActiveLiveSnapshotTask() || (!diffRole.value && !activeDiffCardId);
+    diffLoad.disabled = !canLoadTaskDiff() || (!diffRole.value && !activeDiffCardId);
     split.disabled = true;
     unified.disabled = true;
   }
@@ -8370,7 +8548,7 @@
       const patchText = typeof file.unified === "string" && file.unified ? file.unified : (file.diff || "");
       if (file.truncated === true) {
         const truncNote = node("p", "该文件内容较大或已按预算截断。", "diff-truncated-note");
-        if (!file._singleLoaded && isActiveLiveSnapshotTask() && typeof file.path === "string" && file.path) {
+        if (!file._singleLoaded && canLoadTaskDiff() && typeof file.path === "string" && file.path) {
           const loadOneBtn = node("button", "加载此文件", "kanban-card-action");
           loadOneBtn.type = "button";
           loadOneBtn.style.marginLeft = "8px";
@@ -8479,7 +8657,7 @@
     const safeRole = typeof roleId === "string" ? roleId : "";
     const safeCard = typeof cardId === "string" ? cardId.trim() : "";
     trackUiEvent("ui", "diff_open", { role: safeRole, ...(safeCard ? { card: safeCard } : {}) });
-    if (!isActiveLiveSnapshotTask()) {
+    if (!canLoadTaskDiff()) {
       activeDiffCardId = "";
       diffPendingFilePath = "";
       clearDiff();
@@ -8508,7 +8686,7 @@
   });
   diffLoad.addEventListener("click", async () => {
     const activeTask = findActiveTask();
-    if (!isActiveLiveSnapshotTask(activeTask)) {
+    if (!canLoadTaskDiff(activeTask)) {
       clearDiff(true);
       setDiffStatus("当前为本地草案，暂无已保存改动。");
       return;
@@ -8565,7 +8743,7 @@
       }
     } finally {
       if (sequence === diffSequence && isCurrentlyViewing(sentProjectId, sentTaskId, taskRef)) {
-        diffLoad.disabled = !isActiveLiveSnapshotTask() || (!diffRole.value && !activeDiffCardId);
+        diffLoad.disabled = !canLoadTaskDiff() || (!diffRole.value && !activeDiffCardId);
       }
     }
   });
@@ -8642,6 +8820,10 @@
   }
 
   reviewRunBtn?.addEventListener("click", async () => {
+    if (latestOpsCard?.capabilities?.reviewCommittee?.wired !== true) {
+      if (reviewStatus) reviewStatus.textContent = "当前版本暂未接入独立审查引擎。";
+      return;
+    }
     const task = findActiveTask();
     const taskRef = resolveTaskRef(task);
     if (task?.archived) {
@@ -8665,7 +8847,7 @@
       body: { task_ref: sentTaskRef, project_id: sentProjectId, mode },
       timeoutMs: 12000,
     });
-    if (reqSeq === reviewRequestSeq) reviewRunBtn.disabled = false;
+    if (reqSeq === reviewRequestSeq) reviewRunBtn.disabled = latestOpsCard?.capabilities?.reviewCommittee?.wired === false;
     const stillViewing = isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef);
 
     if (res.ok && res.data && (res.data.verdict || res.data.review?.verdict)) {
@@ -8775,6 +8957,15 @@
 
   function renderOpsCard(card) {
     if (!opsStatusCard) return;
+    const providerSwitchWired = card?.capabilities?.providerSwitch?.wired !== false;
+    const reviewCommitteeWired = card?.capabilities?.reviewCommittee?.wired !== false;
+    if (reviewRunBtn) {
+      reviewRunBtn.disabled = !reviewCommitteeWired;
+      if (reviewCommitteeWired) reviewRunBtn.removeAttribute("title");
+      else reviewRunBtn.title = "当前版本未接入只读审查接口";
+    }
+    const rebindRow = opsRebindRequestBtn?.closest(".ops-admin-row");
+    if (rebindRow) rebindRow.hidden = !providerSwitchWired;
     if (!card || typeof card !== "object") {
       opsStatusCard.replaceChildren();
       return;
@@ -8793,7 +8984,7 @@
     }
 
     const blocks = [overview];
-    if (Array.isArray(card.credentialHosts) && card.credentialHosts.length) {
+    if (providerSwitchWired && Array.isArray(card.credentialHosts) && card.credentialHosts.length) {
       const credList = node("div", "", "ops-lock-list");
       credList.append(node("strong", "端侧接入与凭据"));
       for (const ch of card.credentialHosts) {
@@ -8864,7 +9055,7 @@
     const cliRoles = cliHealth?.schema === "teamup.cli_health.v1" && cliHealth.deploymentId === card.deploymentId
       && typeof cliHealth.checkedAt === "number"
       && cliAgeMs >= 0 && cliAgeMs <= 180000 ? cliHealth.roles : null;
-    syncOpsRebindZcodeOption(Object.hasOwn(hostsMap, "zcode"));
+    syncOpsRebindZcodeOption(providerSwitchWired && Object.hasOwn(hostsMap, "zcode"));
     for (const [roleId, roleName] of activeDisplayRoles([hostsMap])) {
       const info = hostsMap[roleId];
       if (!info) continue;
@@ -8878,7 +9069,7 @@
         row.append(node("span", cliHealthLine(cliRoles?.[roleId]), "ops-host-reason"));
       }
       const cli = cliRoles?.[roleId];
-      if (["dsh", "zcode"].includes(roleId) && cli?.status === "needs_review" && cli.errorCode === "repin_required") {
+      if (providerSwitchWired && ["dsh", "zcode"].includes(roleId) && cli?.status === "needs_review" && cli.errorCode === "repin_required") {
         const confirm = node("button", "申请确认新版", "button button-secondary");
         confirm.type = "button";
         confirm.disabled = cliRepinSending.has(roleId);
@@ -9100,6 +9291,10 @@
 
   async function requestSessionRebind() {
     if (!opsRebindRoleSelect || !opsAdminFeedback) return;
+    if (latestOpsCard?.capabilities?.providerSwitch?.wired === false) {
+      opsAdminFeedback.textContent = "当前版本未接入会话换绑与凭据配置接口。";
+      return;
+    }
     const role = String(opsRebindRoleSelect.value || "").trim().toLowerCase();
     if (role === "zcode") {
       opsAdminFeedback.textContent = "正在打开本地安全凭据配置窗…";
@@ -10184,7 +10379,7 @@
         if (findActiveTask() === task && window.SANYUAN_SAMPLE?.task?.id === value.taskRef) updateSessions();
       }
     }
-    if (value.state === "pending" && approvalModal?.hidden) {
+    if (value.state === "pending" && (!approvalModal || approvalModal.hidden || !approvalModal.classList.contains("is-open"))) {
       openApprovalModal("high-il-pending", null, task || findActiveTask());
     }
     if (["rejected", "expired", "stale", "cancelled"].includes(value.state)) requests.delete(id);

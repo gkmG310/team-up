@@ -16,6 +16,7 @@ import http.client
 import ipaddress
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
@@ -990,6 +991,10 @@ def _zcode_go_credential(profile: Path | None, model_probe) -> tuple[bool, str]:
     if profile is None:
         return False, ""
     selection = model_probe.read_verified_zcode_selection(profile)
+    if selection is None and not os.path.lexists(profile / "host-credentials-status.json"):
+        # v0.3.0 local-direct profiles have no host verification status file.
+        unverified = model_probe.read_zcode_provider_selection(profile)
+        selection = unverified[:3] if unverified else None
     if not selection or not model_probe._OPENCODE_GO_URL.fullmatch(selection[2]):
         return False, ""
     # Read the exact deployment-selected config, and rebind this read to the
@@ -1000,7 +1005,7 @@ def _zcode_go_credential(profile: Path | None, model_probe) -> tuple[bool, str]:
     if (default.get("providerId"), default.get("modelId")) != selection[:2] or not isinstance(rules, list):
         return False, ""
     matching = [_mapping(x.get("config")) for x in rules if isinstance(x, Mapping)
-                and x.get("providerId") == selection[0] and x.get("enabled") is True]
+                and x.get("providerId") == selection[0] and x.get("enabled") is not False]
     if len(matching) != 1:
         return False, ""
     api = _mapping(matching[0].get("api"))

@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Iterable, Protocol
 import uuid
 
 from trisession.dispatch_spec import normalize_exclusive_path
@@ -368,7 +368,7 @@ class LocalWorktreeRuntime:
         if os.name == "nt":
             proc = subprocess.run(
                 ["cmd.exe", "/c", "mklink", "/J", str(dst), str(src)],
-                capture_output=True, text=True, timeout=15,
+                capture_output=True, timeout=15,
             )
             return proc.returncode == 0
         try:
@@ -401,6 +401,62 @@ class LocalWorktreeRuntime:
     def detach_mounts(self, handle: WorktreeHandle) -> None:
         for rel in handle.linked_mounts:
             self._unlink_mount(handle.worktree_dir / rel)
+
+    @staticmethod
+    def _is_link_or_reparse(st: os.stat_result) -> bool:
+        return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+    def _detach_tree_links(self, root: Path) -> None:
+        with os.scandir(root) as scan:
+            entries = list(scan)
+        for entry in entries:
+            path = Path(entry.path)
+            st = path.lstat()
+            if self._is_link_or_reparse(st):
+                if os.name == "nt" and stat.S_ISDIR(st.st_mode):
+                    os.rmdir(path)
+                else:
+                    os.unlink(path)
+            elif stat.S_ISDIR(st.st_mode):
+                self._detach_tree_links(path)
+
+    def prune_worktree(
+        self,
+        repo_path: Path | str,
+        worktree_path: Path | str,
+        branch_name: str = "",
+    ) -> None:
+        """Detach every linked directory before removal; retain branches so recorded commits stay readable."""
+        del branch_name
+        repo = Path(repo_path).resolve()
+        worktree = Path(worktree_path).absolute()
+        if os.path.lexists(worktree):
+            st = worktree.lstat()
+            if self._is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+                raise ValueError("worktree root must be a real directory")
+            resolved_worktree = worktree.resolve()
+            if resolved_worktree == repo or resolved_worktree in repo.parents:
+                raise ValueError("refusing to prune repository root")
+            self._detach_tree_links(worktree)
+
+        _run_git(repo, "worktree", "remove", "--force", str(worktree), check=False)
+        if os.path.lexists(worktree):
+            st = worktree.lstat()
+            if self._is_link_or_reparse(st):
+                raise ValueError("worktree root became a link during pruning")
+            self._remove_dir(worktree)
+        _run_git(repo, "worktree", "prune", check=False)
+
+    def prune_terminal_worktrees(self, worktrees: Iterable[dict[str, Any]] = ()) -> None:
+        for item in worktrees:
+            try:
+                self.prune_worktree(
+                    item["repo_path"],
+                    item["worktree_path"],
+                    str(item.get("branch_name") or ""),
+                )
+            except Exception:
+                pass
 
     def _resolve_command(self, cmd: list[str], worktree_dir: Path, cwd: Path | None = None) -> list[str] | None:
         if not cmd:
@@ -933,10 +989,7 @@ class LocalWorktreeRuntime:
         }
 
     def cleanup_worktree(self, handle: WorktreeHandle) -> None:
-        self.detach_mounts(handle)
-        _run_git(handle.repo_path, "worktree", "remove", "--force", str(handle.worktree_dir), check=False)
-        if handle.worktree_dir.exists():
-            self._remove_dir(handle.worktree_dir)
+        self.prune_worktree(handle.repo_path, handle.worktree_dir, handle.branch_name)
 
 
 class MicroVMRuntime:

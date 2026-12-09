@@ -432,7 +432,7 @@ def parse_worker_output(role: str, raw_stdout: bytes) -> tuple[bool, str, str, s
                     model = str(ev.get("actualModel") or ev.get("model") or "")
             item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
             if not summary and item.get("type") in ("agent_message", "message"):
-                summary = str(item.get("text") or item.get("content") or "")[:600]
+                summary = str(item.get("text") or item.get("content") or "")
         if has_error:
             completed = False
 
@@ -450,7 +450,7 @@ def parse_worker_output(role: str, raw_stdout: bytes) -> tuple[bool, str, str, s
                 if not model:
                     model = str(res.get("actualModel") or res.get("model") or "")
                 if not summary:
-                    summary = str(res.get("response") or res.get("result") or res.get("text") or res.get("message") or "")[:600]
+                    summary = str(res.get("response") or res.get("result") or res.get("text") or res.get("message") or "")
                 break
 
     elif role == "opencode":
@@ -482,7 +482,7 @@ def parse_worker_output(role: str, raw_stdout: bytes) -> tuple[bool, str, str, s
         if has_error:
             completed = False
         if text_chunks:
-            summary = "\n".join(text_chunks[-3:])[:600]
+            summary = "\n".join(text_chunks[-3:])
 
     elif role == "kimicode":
         if events and events[-1].get("type") == "session.resume_hint":
@@ -495,9 +495,9 @@ def parse_worker_output(role: str, raw_stdout: bytes) -> tuple[bool, str, str, s
                     if isinstance(raw_c, list):
                         summary = "\n".join(
                             str(b.get("text") or "") for b in raw_c if isinstance(b, dict) and b.get("text")
-                        )[:600]
+                        )
                     else:
-                        summary = str(raw_c)[:600]
+                        summary = str(raw_c)
                     break
 
     elif role == "dsh":
@@ -508,7 +508,7 @@ def parse_worker_output(role: str, raw_stdout: bytes) -> tuple[bool, str, str, s
                 completed = True
                 sid = str(last["sessionId"])
                 model = str(last.get("actualModel") or last.get("model") or "")
-                summary = str(last.get("result") or last.get("response") or last.get("text") or "")[:600]
+                summary = str(last.get("result") or last.get("response") or last.get("text") or "")
 
     elif role == "zcode":
         if events and events[-1].get("type") == "result":
@@ -521,7 +521,7 @@ def parse_worker_output(role: str, raw_stdout: bytes) -> tuple[bool, str, str, s
                 completed = True
                 sid = str(last.get("sessionId") or "")
                 model = str(last.get("actualModel") or last.get("model") or "")
-                summary = last["response"][:600]
+                summary = last["response"]
 
     return completed, sid, model, summary
 
@@ -558,6 +558,64 @@ def _fit_win32_cmdline(
         else:
             hi = mid - 1
     return best
+
+
+def clean_worker_summary(raw: str, max_chars: int = 500) -> str:
+    """Remove model reasoning artifacts and return a bounded delivery summary."""
+    if not raw:
+        return ""
+    text = raw
+    if "\n" not in text and "\r" not in text:
+        text = re.sub(
+            r"(?<![A-Za-z]:)\\n(?![A-Za-z0-9_.-]+(?:[\\/]|[.](?:py|ts|tsx|js|jsx|json|md|txt|ps1|yaml|yml|css|html|exe|dll)\b))",
+            "\n",
+            text,
+        )
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"(?is)<think\b[^>]*>.*?</think\s*>", "", text)
+    text = re.sub(r"(?is)^.*?</think\s*>", "", text)
+    text = re.sub(r"(?is)<think\b[^>]*>.*$", "", text).strip()
+
+    # Remove reasoning only when a later Chinese or structured delivery makes
+    # the boundary clear. Lowercase alone is not evidence of internal reasoning.
+    paragraphs = re.split(r"\n[ \t]*\n+", text)
+    while len(paragraphs) > 1:
+        has_delivery = any(
+            re.search(r"[\u3400-\u9fff]", paragraph) or re.match(
+                r"(?i)(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|summary\s*:|result\s*:|changes\s*:|tests\s*:)",
+                paragraph.strip(),
+            )
+            for paragraph in paragraphs[1:]
+        )
+        if not has_delivery:
+            break
+        prefix = paragraphs[0].strip()
+        ascii_only = not re.search(r"[^\x00-\x7f]", prefix)
+        fragment_start = re.match(r"(?:[.,;:!?)\]}]|[a-z]\b)", prefix) and re.search(
+            r"(?i)\b(?:final\s+(?:response|answer)|should|need|must|thinking|reasoning|"
+            r"analy(?:sis|ze|zing)|verify|make sure|provide)\b",
+            prefix,
+        )
+        deliberation = re.match(
+            r"(?i)(?:(?:i|we)\s+(?:need|should|must)\s+to\b|"
+            r"(?:i|we)\s+(?:need|should|must)\b|"
+            r"(?:i|we)\s+(?:have|am|are)\s+(?:to|going\s+to)\b|"
+            r"(?:i|we)'(?:ll|re)\b|let(?:'s| us)\b|now,\s+let(?:'s| us)\b)",
+            prefix,
+        )
+        if not ascii_only or not (fragment_start or deliberation):
+            break
+        paragraphs.pop(0)
+    text = "\n\n".join(paragraphs)
+
+    text = "\n".join(line.rstrip() for line in text.split("\n"))
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    limit = max(0, int(max_chars))
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    return text[:limit - 3].rstrip() + "..."
 
 
 def run_worker_cli(
@@ -666,7 +724,7 @@ def run_worker_cli(
     stdout_tail = redact_secrets_only(stdout_bytes[-16384:].decode("utf-8", errors="replace"))[-3072:] if stdout_bytes else ""
     stderr_tail = redact_secrets_only(stderr_bytes[-16384:].decode("utf-8", errors="replace"))[-3072:] if stderr_bytes else ""
     parsed_ok, sid, actual_model, raw_summary = parse_worker_output(cli.role, stdout_bytes)
-    summary = redact_secrets_only(raw_summary)[:600] if raw_summary else ""
+    summary = clean_worker_summary(redact_secrets_only(raw_summary)) if raw_summary else ""
 
     if status == "cancelled":
         return WorkerRunOutcome(
@@ -724,7 +782,8 @@ def run_worker_cli(
     if raw_events and not parsed_ok:
         return WorkerRunOutcome(
             completed=False, exit_code=0, reason_code="headless_cli_failed",
-            session_id=sid, actual_model=actual_model, summary=summary or stdout_tail[-400:],
+            session_id=sid, actual_model=actual_model,
+            summary=summary or clean_worker_summary(stdout_tail[-400:]),
             parsed_completed=False,
             elapsed_sec=elapsed, cpu_seconds=last_stats["cpu"], output_bytes=out_bytes,
             fs_changes=last_stats["fs"], stdout_tail=stdout_tail, stderr_tail=stderr_tail,

@@ -975,7 +975,7 @@ def _zcode_provider_selection(data: object) -> tuple[str, str, str, list[str]] |
     if not isinstance(base_url, str) or len(base_url) > 400:
         return None
     models = []
-    for field in ("personalModelIds", "builtinModelIds"):
+    for field in ("personalModelIds", "builtinModelIds", "modelOrder"):
         models.extend(_extract_model_ids(provider_cfg.get(field)))
     if model not in models:
         return None

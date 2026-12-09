@@ -40,6 +40,10 @@ _SENSITIVE_WORD_PATTERN = (
     r"client_secret|private_key|authorization|auth_token|secret_key|credential)"
 )
 _SENSITIVE_KEY_RE = re.compile(_SENSITIVE_WORD_PATTERN, re.IGNORECASE)
+_NUMERIC_TOKEN_METRIC_KEYS = frozenset((
+    "inputtokens", "outputtokens", "cachedtokens", "totaltokens",
+    "total_tokens", "token_count", "max_tokens",
+))
 
 _STRING_PREFIX_RE_PART = r"(?:[rRuUbBfF]|[fF][rR]|[rR][fF]|[bB][rR]|[rR][bB])"
 _TRIPLE_QUOTE_START_RE = re.compile(
@@ -58,7 +62,7 @@ _YAML_KV_RE = re.compile(
 )
 _ASSIGN_KV_RE = re.compile(
     rf'(\b(?:[A-Za-z0-9_]*{_SENSITIVE_WORD_PATTERN}[A-Za-z0-9_]*|[A-Z0-9_]+_KEY))'
-    rf'(\s*(?::?=|:)\s*)(?:{_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;#"\\\'`]+)',
+    rf'(\s*(?::?=|:)\s*)({_STRING_PREFIX_RE_PART}?(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\')|`(?:\\.|[^`\\\r\n])*`|[^\s,;#"\\\'`]+)',
     re.IGNORECASE,
 )
 _UNCLOSED_KV_RE = re.compile(
@@ -92,6 +96,17 @@ _PEM_BASE64_LINE_RE = re.compile(
     r'(?<![A-Za-z0-9_+/=-])(?=[A-Za-z0-9+/]*[0-9+/])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9_+/=-])'
 )
 _YAML_BLOCK_INDICATOR_RE = re.compile(r'^[|>][0-9+-]*(?:\s+#.*)?$|^[0-9]*[|>][+-]?(?:\s+#.*)?$')
+
+
+def _is_numeric_token_metric(key: str | None, value: str) -> bool:
+    return bool(key and key.casefold() in _NUMERIC_TOKEN_METRIC_KEYS and re.fullmatch(r"[0-9]+", value))
+
+
+def _redact_assignment_kv(match: re.Match[str]) -> str:
+    key, sep, value = match.groups()
+    if _is_numeric_token_metric(key, value):
+        return match.group(0)
+    return f"{key}{sep}{_REDACTED}"
 
 
 def safe_path(path: str) -> str:
@@ -284,7 +299,12 @@ def _redact_json_kv_line_ex(text: str) -> tuple[str, bool, int]:
                 break
         else:
             val_m = _UNQUOTED_JSON_VAL_RE.match(text, val_start)
-            parts.append(f"{raw_key}{sep}{_REDACTED}")
+            tail = text[val_m.end():] if val_m is not None else ""
+            safe_num_tail = bool(re.match(r"^(?:$|[ \t]*(?:[,;}\]]+|(?://|#).*|$))", tail))
+            if val_m is not None and safe_num_tail and _is_numeric_token_metric(decoded_key, val_m.group(0)):
+                parts.append(f"{raw_key}{sep}{val_m.group(0)}")
+            else:
+                parts.append(f"{raw_key}{sep}{_REDACTED}")
             if val_m is not None:
                 i = val_m.end()
             else:
@@ -306,7 +326,7 @@ def _redact_line_checked_ex(text: str) -> tuple[str, bool, int]:
     out = _PEM_END_RE.sub(_REDACTED, out)
     out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", out)
     out, json_ambig, unclosed_depth = _redact_json_kv_line_ex(out)
-    out = _ASSIGN_KV_RE.sub(rf"\1\2{_REDACTED}", out)
+    out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub(_REDACTED, out)
@@ -330,7 +350,7 @@ def _redact_secrets_in_segment(seg: str) -> str:
     out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", seg)
     out, _, _ = _redact_json_kv_line_ex(out)
     out = _AUTH_SCHEME_RE.sub(rf"\1{_REDACTED}", out)
-    out = _ASSIGN_KV_RE.sub(rf"\1\2{_REDACTED}", out)
+    out = _ASSIGN_KV_RE.sub(_redact_assignment_kv, out)
     out = _UNCLOSED_KV_RE.sub(rf"\1\2{_REDACTED}", out)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub(_REDACTED, out)
@@ -427,6 +447,9 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
     in_backtick = False
     yaml_block_indent: int | None = None
     plain_yaml_indent: int | None = None
+    numeric_yaml_indent: int | None = None
+    numeric_yaml_line_index = -1
+    numeric_yaml_redacted = ""
     continuation_mode: str | None = None
     bracket_depth = 0
 
@@ -505,6 +528,20 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                 continue
             plain_yaml_indent = None
 
+        if numeric_yaml_indent is not None:
+            stripped = line.strip()
+            if not stripped:
+                out_lines.append("")
+                continue
+            if _indent_width(line) > numeric_yaml_indent and not re.fullmatch(r"[}\]],?", stripped):
+                out_lines[numeric_yaml_line_index] = numeric_yaml_redacted
+                out_lines.append(_REDACTED)
+                ambiguous = True
+                plain_yaml_indent = numeric_yaml_indent
+                numeric_yaml_indent = None
+                continue
+            numeric_yaml_indent = None
+
         assign_m = _ASSIGN_START_RE.match(line)
         if assign_m:
             lhs, sep, rhs = assign_m.groups()
@@ -566,8 +603,18 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                 decoded_key, key_ambig = _decode_key_token(raw_key)
                 if key_ambig:
                     ambiguous = True
-                if decoded_key and _SENSITIVE_KEY_RE.search(decoded_key):
-                    rhs_trim = rhs.strip()
+                rhs_trim = rhs.strip()
+                num_rhs_re = (
+                    r"([0-9]+)(?:[ \t]*(?:[,;}\]]+|(?://|#).*))?"
+                    if suffix in _CODE_SUFFIXES
+                    else r"([0-9]+)(?:[ \t]+#.*)?"
+                )
+                numeric_val_m = re.fullmatch(num_rhs_re, rhs_trim)
+                is_numeric_metric = bool(
+                    numeric_val_m
+                    and _is_numeric_token_metric(decoded_key, numeric_val_m.group(1))
+                )
+                if decoded_key and _SENSITIVE_KEY_RE.search(decoded_key) and not is_numeric_metric:
                     if _YAML_BLOCK_INDICATOR_RE.match(rhs_trim) or rhs_trim == "" or rhs_trim.startswith("#"):
                         yaml_block_indent = _indent_width(line)
                         out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
@@ -599,6 +646,14 @@ def _redact_document_checked(text: str, suffix: str = "") -> tuple[str, bool]:
                         plain_yaml_indent = _indent_width(line)
                         out_lines.append(f"{prefix}{raw_key}{sep}{_REDACTED}")
                         continue
+                elif (
+                    decoded_key
+                    and _SENSITIVE_KEY_RE.search(decoded_key)
+                    and re.fullmatch(r"[0-9]+(?:\s+#.*)?", rhs_trim)
+                ):
+                    numeric_yaml_indent = _indent_width(line)
+                    numeric_yaml_line_index = len(out_lines)
+                    numeric_yaml_redacted = f"{prefix}{raw_key}{sep}{_REDACTED}"
 
         redacted_line, line_ambig, unclosed_depth = _redact_line_checked_ex(line)
         if line_ambig:

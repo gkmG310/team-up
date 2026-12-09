@@ -1,0 +1,956 @@
+"""Local-only usage telemetry, relational KPIs, and breakpoint reports."""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import html
+import json
+import math
+from pathlib import Path
+import re
+import sqlite3
+from typing import Any, Iterable
+
+from . import SUPPORTED_ROLES
+from trisession.readable_diff import redact_secrets_only
+
+
+_SUCCESS_OUTCOMES = frozenset({"ok", "pass", "passed", "success", "reused"})
+_FAILURE_OUTCOMES = frozenset({"blocked", "error", "fail", "failed", "failure", "cancelled", "canceled"})
+_VERIFY_REASONS = frozenset({"verify_hook_failed", "verify_hook_timeout", "verify_hook_config_invalid"})
+_TIMEOUT_REASONS = frozenset({
+    "headless_timed_out",
+    "headless_stalled",
+    "headless_zero_progress_stalled",
+    "verify_hook_timeout",
+    "lead_timeout",
+    "timeout",
+})
+_EARLY_CRASH_REASONS = frozenset({
+    "headless_launch_failed",
+    "headless_sandbox_failed",
+    "headless_output_parse",
+    "headless_runner_interrupted",
+    "headless_zero_progress_stalled",
+})
+_META_KEYS = frozenset({
+    "branchName",
+    "cardId",
+    "checkCount",
+    "contextRatio",
+    "controllerUsed",
+    "discussionId",
+    "dispatchId",
+    "durationMs",
+    "entityId",
+    "exitCode",
+    "failedCount",
+    "fromMode",
+    "latencyMs",
+    "leadLatencyMs",
+    "participantCount",
+    "passedCount",
+    "position",
+    "prefixHash",
+    "prefixSha256",
+    "prefixStable",
+    "readyToDispatch",
+    "reasonCode",
+    "recommendedRole",
+    "requestId",
+    "roleCount",
+    "runId",
+    "salvaged",
+    "sessionReused",
+    "source",
+    "status",
+    "taskKind",
+    "toMode",
+    "turnCount",
+    "verdict",
+    "view",
+    "windowHours",
+})
+_META_ALIASES = {
+    "card_id": "cardId",
+    "discussion_id": "discussionId",
+    "dispatch_id": "dispatchId",
+    "duration_ms": "durationMs",
+    "entity_id": "entityId",
+    "exit_code": "exitCode",
+    "latency_ms": "latencyMs",
+    "lead_latency_ms": "leadLatencyMs",
+    "prefix_hash": "prefixHash",
+    "prefix_sha256": "prefixSha256",
+    "prefix_stable": "prefixStable",
+    "reason_code": "reasonCode",
+    "request_id": "requestId",
+    "run_id": "runId",
+    "session_reused": "sessionReused",
+}
+_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_ts(value: object) -> datetime | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, (int, float)) and math.isfinite(float(value)):
+        stamp = float(value)
+        if abs(stamp) >= 100_000_000_000:
+            stamp /= 1000.0
+        try:
+            return datetime.fromtimestamp(stamp, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            try:
+                return _parse_ts(float(raw))
+            except ValueError:
+                return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _iso_ts(value: object) -> str:
+    return (_parse_ts(value) or _utcnow()).isoformat()
+
+
+def _in_window(value: object, cutoff: datetime, end: datetime) -> bool:
+    parsed = _parse_ts(value)
+    return parsed is not None and cutoff <= parsed <= end
+
+
+def _clean_token(value: object, max_len: int = 64, *, lower: bool = False) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if lower:
+        text = text.lower()
+    return _TOKEN_RE.sub("_", text)[:max_len].strip("_")
+
+
+def _json_obj(raw: object) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _clean_meta(raw: object) -> dict[str, Any]:
+    source = _json_obj(raw)
+    clean: dict[str, Any] = {}
+    for raw_key, value in source.items():
+        if not isinstance(raw_key, str):
+            continue
+        key = _META_ALIASES.get(raw_key, raw_key)
+        if key not in _META_KEYS:
+            continue
+        if isinstance(value, bool):
+            clean[key] = value
+        elif isinstance(value, int):
+            clean[key] = max(-1_000_000_000, min(1_000_000_000, value))
+        elif isinstance(value, float) and math.isfinite(value):
+            clean[key] = max(-1_000_000_000.0, min(1_000_000_000.0, value))
+        elif isinstance(value, str):
+            # Metadata is deliberately token-only: no prompts, titles, logs, or diffs.
+            token = _clean_token(value, 96)
+            if token:
+                clean[key] = token
+        if len(clean) >= 32:
+            break
+    return clean
+
+
+def ensure_telemetry_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently create the compact, raw-text-free telemetry event table."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS telemetry_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category TEXT NOT NULL,
+            event_name TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT '',
+            mode TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            task_id TEXT NOT NULL DEFAULT '',
+            session_id TEXT NOT NULL DEFAULT '',
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_telemetry_events_created_at "
+        "ON telemetry_events(created_at)"
+    )
+
+
+def record_telemetry_event(db_path: Path | str, payload: dict[str, Any]) -> int:
+    """Sanitize and persist one event; unknown payload/meta fields are discarded."""
+    if not isinstance(payload, dict):
+        raise ValueError("telemetry_payload_must_be_object")
+    category = _clean_token(payload.get("category") or "ui", 32, lower=True)
+    event_name = _clean_token(
+        payload.get("event_name") or payload.get("eventName") or payload.get("action"),
+        64,
+        lower=True,
+    )
+    if not category or not event_name:
+        raise ValueError("telemetry_category_and_event_name_required")
+    outcome = _clean_token(payload.get("outcome") or "ok", 24, lower=True)
+    meta = _clean_meta(payload.get("meta") if "meta" in payload else payload.get("meta_json"))
+    for source_key, meta_key in (
+        ("reason_code", "reasonCode"),
+        ("reasonCode", "reasonCode"),
+        ("duration_ms", "durationMs"),
+        ("durationMs", "durationMs"),
+        ("entity_id", "entityId"),
+        ("entityId", "entityId"),
+    ):
+        if source_key in payload and meta_key not in meta:
+            meta.update(_clean_meta({meta_key: payload[source_key]}))
+
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(path), timeout=5.0, isolation_level=None)) as conn:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            ensure_telemetry_schema(conn)
+            cursor = conn.execute(
+                """
+                INSERT INTO telemetry_events(
+                    category, event_name, outcome, role, mode, project_id,
+                    task_id, session_id, meta_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    category,
+                    event_name,
+                    outcome,
+                    _clean_token(payload.get("role"), 32, lower=True),
+                    _clean_token(payload.get("mode"), 32, lower=True),
+                    _clean_token(payload.get("project_id") or payload.get("projectId"), 64),
+                    _clean_token(payload.get("task_id") or payload.get("taskId"), 96),
+                    _clean_token(payload.get("session_id") or payload.get("sessionId"), 96),
+                    json.dumps(meta, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
+                    _iso_ts(payload.get("created_at") or payload.get("createdAt")),
+                ),
+            )
+            rowid = int(cursor.lastrowid or 0)
+            conn.execute("COMMIT")
+            return rowid
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def _clamp_window(value: object) -> int:
+    try:
+        hours = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        hours = 168
+    return max(1, min(2160, hours))
+
+
+def _percentile(values: Iterable[int], pct: float) -> int:
+    ordered = sorted(values)
+    if not ordered:
+        return 0
+    index = min(len(ordered) - 1, max(0, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return int(ordered[index])
+
+
+def _fetch_window(
+    conn: sqlite3.Connection,
+    table: str,
+    columns: str,
+    time_columns: tuple[str, ...],
+    cutoff_iso: str,
+    end_iso: str,
+) -> list[sqlite3.Row]:
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone()
+    if not exists:
+        return []
+    clauses = " OR ".join(
+        f"(julianday({column}) >= julianday(?) AND julianday({column}) <= julianday(?))"
+        for column in time_columns
+    )
+    params: list[str] = []
+    for _ in time_columns:
+        params.extend((cutoff_iso, end_iso))
+    return list(conn.execute(
+        f"SELECT {columns} FROM {table} WHERE {clauses} ORDER BY rowid ASC", params
+    ).fetchall())
+
+
+def _event_identity(row: sqlite3.Row, meta: dict[str, Any], *, discussion: bool) -> str:
+    if discussion:
+        explicit = str(meta.get("discussionId") or meta.get("entityId") or "").strip()
+        if explicit:
+            return explicit
+    else:
+        explicit = str(meta.get("entityId") or meta.get("requestId") or "").strip()
+        if explicit:
+            return explicit
+    task_id = str(row["task_id"] or "").strip()
+    if task_id:
+        return task_id
+    session_id = str(row["session_id"] or "").strip()
+    if session_id and session_id != "workbench-v4":
+        return session_id
+    if discussion:
+        explicit = str(meta.get("discussionId") or "").strip()
+        if explicit:
+            return explicit
+    return f"event:{int(row['id'])}"
+
+
+def _duration_ms(meta: dict[str, Any]) -> int:
+    for key in ("durationMs", "leadLatencyMs", "latencyMs"):
+        value = meta.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            return max(0, min(2_147_483_647, int(value)))
+    return 0
+
+
+def _new_host(role: str) -> dict[str, Any]:
+    return {
+        "role": role,
+        "total": 0,
+        "passedCount": 0,
+        "blockedCount": 0,
+        "timeoutCount": 0,
+        "reusedCount": 0,
+        "salvagedCount": 0,
+        "_reasons": Counter(),
+    }
+
+
+def _breakpoint(code: str, title: str, severity: str, metric: str, recommendation: str) -> dict[str, str]:
+    return {
+        "code": code,
+        "title": title,
+        "severity": severity,
+        "metric": metric,
+        "recommendation": recommendation,
+    }
+
+
+def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    hours = _clamp_window(window_hours)
+    end = _utcnow()
+    cutoff = end - timedelta(hours=hours)
+    cutoff_iso, end_iso = cutoff.isoformat(), end.isoformat()
+
+    telemetry = _fetch_window(
+        conn,
+        "telemetry_events",
+        "id, category, event_name, outcome, role, mode, project_id, task_id, session_id, meta_json, created_at",
+        ("created_at",),
+        cutoff_iso,
+        end_iso,
+    )
+    runs = _fetch_window(
+        conn,
+        "runs",
+        "run_id, task_ref, project_id, lead_role, status, created_at, updated_at",
+        ("created_at", "updated_at"),
+        cutoff_iso,
+        end_iso,
+    )
+    tasks = _fetch_window(
+        conn,
+        "tasks",
+        "run_id, card_id, status, assigned_role, reason_code, delivery_json, started_at, ended_at, updated_at",
+        ("started_at", "ended_at", "updated_at"),
+        cutoff_iso,
+        end_iso,
+    )
+    dispatches = _fetch_window(
+        conn,
+        "dispatches",
+        "dispatch_id, run_id, card_id, kind, role, status, exit_code, session_id, reason_code, stats_json, started_at, ended_at",
+        ("started_at", "ended_at"),
+        cutoff_iso,
+        end_iso,
+    )
+    events = _fetch_window(
+        conn,
+        "events",
+        "seq, ts, task_ref, sender_role, kind, meta_json",
+        ("ts",),
+        cutoff_iso,
+        end_iso,
+    )
+
+    created_runs = [row for row in runs if _in_window(row["created_at"], cutoff, end)]
+    accepted_runs = [
+        row for row in runs
+        if row["status"] == "accepted" and _in_window(row["updated_at"], cutoff, end)
+    ]
+    run_refs = {str(row["run_id"]): str(row["task_ref"] or row["run_id"]) for row in runs}
+
+    active_dispatches = [
+        row for row in dispatches
+        if _in_window(row["ended_at"] or row["started_at"], cutoff, end)
+    ]
+    started_dispatches = [row for row in dispatches if _in_window(row["started_at"], cutoff, end)]
+    dispatched_cards = {(str(row["run_id"]), str(row["card_id"])) for row in started_dispatches}
+    passed_dispatches = [row for row in active_dispatches if row["status"] == "passed"]
+    failed_verify_dispatches = [
+        row for row in active_dispatches if str(row["reason_code"] or "") in _VERIFY_REASONS
+    ]
+    verify_passed = len(passed_dispatches)
+    verify_failed = len(failed_verify_dispatches)
+    counted_verify_dispatch_ids = {
+        str(row["dispatch_id"]) for row in passed_dispatches + failed_verify_dispatches
+    }
+
+    passed_tasks: dict[tuple[str, str], sqlite3.Row] = {}
+    failed_tasks: dict[tuple[str, str], sqlite3.Row] = {}
+    for row in tasks:
+        activity = row["ended_at"] or row["updated_at"]
+        if not _in_window(activity, cutoff, end):
+            continue
+        key = (str(row["run_id"]), str(row["card_id"]))
+        if row["status"] == "passed":
+            passed_tasks[key] = row
+        elif row["status"] in ("failed_exhausted", "blocked_failed", "cancelled"):
+            failed_tasks[key] = row
+
+    hosts: dict[str, dict[str, Any]] = {role: _new_host(role) for role in SUPPORTED_ROLES}
+    for row in active_dispatches:
+        role = _clean_token(row["role"] or "unknown", 32, lower=True) or "unknown"
+        host = hosts.setdefault(role, _new_host(role))
+        reason = str(row["reason_code"] or "")
+        host["total"] += 1
+        if row["status"] == "passed":
+            host["passedCount"] += 1
+        elif reason in _TIMEOUT_REASONS or "timed_out" in reason or "stalled" in reason:
+            host["timeoutCount"] += 1
+        elif row["status"] in ("failed", "cancelled"):
+            host["blockedCount"] += 1
+        if row["status"] in ("failed", "cancelled"):
+            host["_reasons"][reason or str(row["status"])] += 1
+        stats = _json_obj(row["stats_json"])
+        if stats.get("salvaged") is True:
+            host["salvagedCount"] += 1
+
+    # A repeated non-empty session on the same role/card is direct evidence of reuse.
+    session_groups: dict[tuple[str, str, str], list[sqlite3.Row]] = defaultdict(list)
+    for row in active_dispatches:
+        if row["session_id"]:
+            session_groups[(str(row["role"]), str(row["run_id"]), str(row["card_id"]))].append(row)
+    session_reuse_checks = 0
+    session_reuse_hits = 0
+    reused_dispatch_ids: set[str] = set()
+    for group in session_groups.values():
+        if len(group) < 2:
+            continue
+        group.sort(key=lambda row: (str(row["started_at"] or ""), str(row["dispatch_id"])))
+        seen: set[str] = set()
+        for row in group:
+            session_reuse_checks += 1
+            session_id = str(row["session_id"])
+            if session_id in seen:
+                session_reuse_hits += 1
+                reused_dispatch_ids.add(str(row["dispatch_id"]))
+                role = _clean_token(row["role"] or "unknown", 32, lower=True) or "unknown"
+                hosts.setdefault(role, _new_host(role))["reusedCount"] += 1
+            seen.add(session_id)
+
+    discuss_entities: set[str] = set()
+    discuss_by_task: dict[str, set[str]] = defaultdict(set)
+    draft_entities: set[str] = set()
+    draft_links: list[tuple[str, str, str]] = []
+    lead_latencies: list[int] = []
+    lead_timeouts = 0
+    prefix_groups: dict[str, list[str]] = defaultdict(list)
+    prefix_checks = 0
+    prefix_matches = 0
+    completed_event_ids: set[str] = set()
+    handback_event_keys: set[tuple[str, str]] = set()
+    early_crash_ids: set[str] = set()
+    active_dispatch_ids = {str(item["dispatch_id"]) for item in active_dispatches}
+
+    for row in telemetry:
+        category = str(row["category"] or "").lower()
+        name = str(row["event_name"] or "").lower()
+        outcome = str(row["outcome"] or "").lower()
+        role = _clean_token(row["role"], 32, lower=True)
+        task_id = str(row["task_id"] or "")
+        meta = _json_obj(row["meta_json"])
+        reason = str(meta.get("reasonCode") or "")
+        dispatch_id = str(meta.get("dispatchId") or "")
+        entity = _event_identity(row, meta, discussion=True)
+
+        is_discuss = (
+            (category == "lead" and name in ("discuss", "discussion", "turn", "message"))
+            or (category in ("discuss", "discussion") and name not in ("plan",))
+        )
+        if is_discuss:
+            discuss_entities.add(entity)
+            if task_id:
+                discuss_by_task[task_id].add(entity)
+
+        if category == "lead" or name.startswith("lead_"):
+            duration = _duration_ms(meta)
+            if duration > 0:
+                lead_latencies.append(duration)
+            if outcome == "timeout" or "timeout" in name or "timed_out" in name:
+                lead_timeouts += 1
+
+        if category == "draft" and name in ("propose", "submit", "launch", "committed") and outcome in _SUCCESS_OUTCOMES:
+            draft_key = _event_identity(row, meta, discussion=False)
+            draft_entities.add(draft_key)
+            draft_links.append((draft_key, task_id, str(meta.get("discussionId") or "")))
+
+        if category == "ops" and name in ("task_completed", "run_accepted") and outcome in _SUCCESS_OUTCOMES:
+            completed_event_ids.add(str(meta.get("runId") or task_id or entity))
+        if category in ("ops", "session", "worker") and name in ("worker_handback", "handback") and outcome in _SUCCESS_OUTCOMES:
+            handback_event_keys.add((task_id, str(meta.get("cardId") or role or entity)))
+
+        is_verify = category == "verify" or name.startswith("verify_")
+        if is_verify and (not dispatch_id or dispatch_id not in counted_verify_dispatch_ids):
+            if outcome in _SUCCESS_OUTCOMES:
+                verify_passed += 1
+            elif outcome in _FAILURE_OUTCOMES or outcome == "timeout" or reason in _VERIFY_REASONS:
+                verify_failed += 1
+
+        prefix = str(meta.get("prefixSha256") or meta.get("prefixHash") or "")
+        if prefix:
+            prefix_groups[task_id or entity].append(prefix)
+        if isinstance(meta.get("prefixStable"), bool):
+            prefix_checks += 1
+            prefix_matches += int(meta["prefixStable"])
+        if isinstance(meta.get("sessionReused"), bool):
+            session_reuse_checks += 1
+            session_reuse_hits += int(meta["sessionReused"])
+            if meta["sessionReused"] and role:
+                hosts.setdefault(role, _new_host(role))["reusedCount"] += 1
+        elif outcome == "reused" and not dispatch_id:
+            session_reuse_checks += 1
+            session_reuse_hits += 1
+            if role:
+                hosts.setdefault(role, _new_host(role))["reusedCount"] += 1
+
+        if (
+            role
+            and category in ("dispatch", "ops", "session", "verify", "worker")
+            and (not dispatch_id or dispatch_id not in active_dispatch_ids)
+        ):
+            host = hosts.setdefault(role, _new_host(role))
+            host["total"] += 1
+            if outcome in _SUCCESS_OUTCOMES:
+                host["passedCount"] += 1
+            elif outcome == "timeout" or reason in _TIMEOUT_REASONS:
+                host["timeoutCount"] += 1
+            elif outcome in _FAILURE_OUTCOMES:
+                host["blockedCount"] += 1
+            if outcome in _FAILURE_OUTCOMES or outcome == "timeout":
+                host["_reasons"][reason or outcome] += 1
+            if meta.get("salvaged") is True:
+                host["salvagedCount"] += 1
+            exit_code = meta.get("exitCode")
+            if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+                early_crash_ids.add(dispatch_id or f"telemetry:{int(row['id'])}")
+
+    for row in events:
+        kind = str(row["kind"] or "").lower()
+        meta = _json_obj(row["meta_json"])
+        task_ref = str(row["task_ref"] or "")
+        if kind == "worker_handback":
+            handback_event_keys.add((task_ref, str(meta.get("cardId") or row["sender_role"] or "")))
+        elif kind == "approval_decided" and str(meta.get("status") or "") == "accepted":
+            completed_event_ids.add(str(meta.get("runId") or task_ref))
+        elif kind in ("lead_timeout", "lead_timed_out"):
+            lead_timeouts += 1
+        if kind.startswith("lead_"):
+            duration = _duration_ms(meta)
+            if duration > 0:
+                lead_latencies.append(duration)
+
+    for sequence in prefix_groups.values():
+        for previous, current in zip(sequence, sequence[1:]):
+            prefix_checks += 1
+            prefix_matches += int(previous == current)
+
+    converted_discuss: set[str] = set()
+    for draft_key, task_id, explicit_discussion in draft_links:
+        if explicit_discussion in discuss_entities:
+            converted_discuss.add(explicit_discussion)
+        elif draft_key in discuss_entities:
+            converted_discuss.add(draft_key)
+        elif task_id and len(discuss_by_task.get(task_id, ())) == 1:
+            converted_discuss.add(next(iter(discuss_by_task[task_id])))
+
+    accepted_keys = {str(row["run_id"]) for row in accepted_runs}
+    accepted_refs = {str(row["task_ref"]) for row in accepted_runs}
+    completed_count = len(accepted_runs) + sum(
+        1 for item in completed_event_ids if item not in accepted_keys and item not in accepted_refs
+    )
+    handback_count = len(passed_tasks) + sum(
+        1 for key in handback_event_keys if key not in passed_tasks
+    )
+    # Event task_refs and relational run_ids differ; avoid obvious handback duplicates by card/task_ref.
+    if handback_event_keys:
+        passed_ref_keys = {
+            (run_refs.get(run_id, run_id), card_id) for run_id, card_id in passed_tasks
+        }
+        handback_count = len(passed_tasks) + sum(
+            1 for key in handback_event_keys
+            if key not in passed_tasks and key not in passed_ref_keys
+        )
+
+    early_crash_count = len(early_crash_ids)
+    for row in active_dispatches:
+        reason = str(row["reason_code"] or "")
+        exit_code = row["exit_code"]
+        stats = _json_obj(row["stats_json"])
+        elapsed = stats.get("elapsedSec")
+        fast = isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) and elapsed <= 30
+        nonzero_exit = isinstance(exit_code, int) and exit_code != 0
+        explicit_crash = reason.startswith("headless_cli_exit_")
+        early_reason = reason in _EARLY_CRASH_REASONS and (fast or reason != "headless_zero_progress_stalled")
+        cli_crash = reason == "headless_cli_failed" and fast
+        if row["status"] == "failed" and reason not in _VERIFY_REASONS and (
+            nonzero_exit or explicit_crash or early_reason or cli_crash
+        ):
+            early_crash_count += 1
+
+    discuss_count = len(discuss_entities)
+    converted_count = len(converted_discuss)
+    verify_total = verify_passed + verify_failed
+    dispatch_conversion = round(converted_count / discuss_count, 4) if discuss_count else None
+    verify_pass_rate = round(verify_passed / verify_total, 4) if verify_total else None
+    prefix_stability = round(prefix_matches / prefix_checks, 4) if prefix_checks else None
+    session_reuse_rate = round(session_reuse_hits / session_reuse_checks, 4) if session_reuse_checks else None
+
+    kpis = {
+        "dispatchConversionRate": dispatch_conversion,
+        "convertedDiscussCount": converted_count,
+        "draftProposeCount": len(draft_entities),
+        "discussCount": discuss_count,
+        "verifyPassRate": verify_pass_rate,
+        "verifyTotalCount": verify_total,
+        "verifyFailedCount": verify_failed,
+        "prefixStabilityRate": prefix_stability,
+        "sessionReuseRate": session_reuse_rate,
+        "completedTaskCount": completed_count,
+        "handbackBranchCount": handback_count,
+        "leadLatencyP50Ms": _percentile(lead_latencies, 50),
+        "leadLatencyP95Ms": _percentile(lead_latencies, 95),
+        "leadTimeoutCount": lead_timeouts,
+    }
+
+    created_count = len(created_runs)
+
+    def funnel_pct(count: int) -> int:
+        return round(min(100, count / created_count * 100)) if created_count else 0
+
+    funnel = [
+        {
+            "key": "task_created",
+            "label": "创建任务",
+            "count": created_count,
+            "pct": 100 if created_count else 0,
+            "rawCount": created_count,
+            "rawUnit": "单",
+        },
+        {
+            "key": "cards_dispatched",
+            "label": "派发卡片",
+            "count": len(dispatched_cards),
+            "pct": funnel_pct(len(dispatched_cards)),
+            "rawCount": len(started_dispatches),
+            "rawUnit": "次",
+        },
+        {
+            "key": "verify_passed",
+            "label": "验证通过",
+            "count": handback_count,
+            "pct": funnel_pct(handback_count),
+            "rawCount": verify_passed,
+            "rawUnit": "次",
+        },
+        {
+            "key": "run_accepted",
+            "label": "验收合入",
+            "count": completed_count,
+            "pct": funnel_pct(completed_count),
+            "rawCount": completed_count,
+            "rawUnit": "单",
+        },
+    ]
+
+    worker_timeouts = sum(int(host["timeoutCount"]) for host in hosts.values())
+    salvaged_count = sum(int(host["salvagedCount"]) for host in hosts.values())
+    failed_run_count = sum(
+        1 for row in runs
+        if row["status"] in ("failed", "cancelled") and _in_window(row["updated_at"], cutoff, end)
+    )
+    breakpoints: list[dict[str, str]] = []
+    if verify_failed:
+        severity = "high" if (verify_pass_rate is not None and verify_pass_rate < 0.7) or verify_failed >= 3 else "medium"
+        breakpoints.append(_breakpoint(
+            "verify_hook_rework",
+            "验证门禁拦截交回",
+            severity,
+            f"拦截 {verify_failed} / {verify_total} 次（通过率 {round((verify_pass_rate or 0) * 100)}%）",
+            "把失败检查项写入返工上下文，并要求执行端交回前运行同一组验证命令。",
+        ))
+    total_timeouts = worker_timeouts + lead_timeouts
+    if total_timeouts:
+        breakpoints.append(_breakpoint(
+            "timeout_or_stall",
+            "主控或执行端超时/静默",
+            "high" if total_timeouts >= 2 else "medium",
+            f"超时/静默 {total_timeouts} 次（主控 {lead_timeouts} · 执行 {worker_timeouts}）",
+            "检查宿主负载与配额，保留静态提示前缀，并对长时间零进展任务缩短看门狗间隔。",
+        ))
+    if early_crash_count:
+        breakpoints.append(_breakpoint(
+            "early_crash_or_nonzero_exit",
+            "执行端早崩或退出码非零",
+            "high" if early_crash_count >= 2 else "medium",
+            f"异常退出 {early_crash_count} 次",
+            "优先检查 CLI 启动、沙箱和会话恢复链路；按退出码与 reasonCode 分流，避免盲目重试。",
+        ))
+    if salvaged_count:
+        breakpoints.append(_breakpoint(
+            "salvage_verify_fallback",
+            "超时/静默兜底验收被触发",
+            "medium",
+            f"兜底验收通过 {salvaged_count} 次",
+            "保留兜底验证，同时排查正常完成信号缺失原因，避免把兜底通过当作宿主稳定。",
+        ))
+    if failed_tasks or failed_run_count:
+        cancelled_cards = sum(1 for row in failed_tasks.values() if row["status"] == "cancelled")
+        failed_cards = len(failed_tasks) - cancelled_cards
+        breakpoints.append(_breakpoint(
+            "task_failed_or_cancelled",
+            "失败/取消单阻断协作流转",
+            "high" if failed_run_count or failed_cards >= 2 else "medium",
+            f"失败卡 {failed_cards} · 取消卡 {cancelled_cards} · 失败/取消整单 {failed_run_count}",
+            "先处理不可重试原因与上游依赖失败，再决定是否单卡重试；取消单需确认是否为主动中止。",
+        ))
+    if discuss_count >= 3 and dispatch_conversion is not None and dispatch_conversion < 0.45:
+        breakpoints.append(_breakpoint(
+            "discuss_abandon_high",
+            "讨论后未转化为正式派工",
+            "high",
+            f"{converted_count}/{discuss_count}（{round(dispatch_conversion * 100)}%）",
+            "减少重复澄清，让主控更早给出可直接派发的结构化草案。",
+        ))
+    if prefix_checks >= 3 and prefix_stability is not None and prefix_stability < 0.60:
+        breakpoints.append(_breakpoint(
+            "prefix_cache_thrash",
+            "提示词前缀抖动影响缓存命中",
+            "medium",
+            f"前缀稳定率 {round(prefix_stability * 100)}%（{prefix_checks} 次检查）",
+            "固定静态指令与任务约束前部，只把新轮次和动态摘要追加到尾部。",
+        ))
+    for role, host in hosts.items():
+        bad = int(host["blockedCount"]) + int(host["timeoutCount"])
+        if bad >= 2 and host["total"] and bad / host["total"] >= 0.25:
+            top_reason = host["_reasons"].most_common(1)[0][0] if host["_reasons"] else "unknown"
+            breakpoints.append(_breakpoint(
+                f"host_unstable_{role}",
+                f"{role} 端失败/阻断率偏高",
+                "medium",
+                f"{bad}/{host['total']}（主因：{top_reason}）",
+                f"检查 {role} 宿主登录、配额与写域授权，恢复前将新卡片分流到健康端。",
+            ))
+    severity_rank = {"high": 0, "medium": 1, "low": 2}
+    breakpoints.sort(key=lambda item: (severity_rank[item["severity"]], item["code"]))
+
+    core_order = {role: index for index, role in enumerate(SUPPORTED_ROLES)}
+    host_reliability = []
+    for role in sorted(hosts, key=lambda item: (core_order.get(item, len(core_order)), item)):
+        host = hosts[role]
+        host_reliability.append({
+            "role": role,
+            "total": int(host["total"]),
+            "passedCount": int(host["passedCount"]),
+            "blockedCount": int(host["blockedCount"]),
+            "timeoutCount": int(host["timeoutCount"]),
+            "reusedCount": int(host["reusedCount"]),
+            "salvagedCount": int(host["salvagedCount"]),
+            "topReason": host["_reasons"].most_common(1)[0][0] if host["_reasons"] else "",
+        })
+
+    recent_by_card: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in active_dispatches:
+        if row["status"] not in ("failed", "cancelled"):
+            continue
+        run_id, card_id = str(row["run_id"]), str(row["card_id"])
+        recent_by_card[(run_id, card_id)] = {
+            "taskRef": run_refs.get(run_id, run_id),
+            "cardId": card_id,
+            "role": str(row["role"] or ""),
+            "reasonCode": str(row["reason_code"] or row["status"]),
+            "exitCode": row["exit_code"],
+            "status": str(row["status"]),
+            "at": str(row["ended_at"] or row["started_at"] or ""),
+        }
+    for (run_id, card_id), row in failed_tasks.items():
+        key = (run_id, card_id)
+        previous = recent_by_card.get(key, {})
+        recent_by_card[key] = {
+            "taskRef": run_refs.get(run_id, run_id),
+            "cardId": card_id,
+            "role": previous.get("role") or str(row["assigned_role"] or ""),
+            "reasonCode": str(row["reason_code"] or previous.get("reasonCode") or row["status"]),
+            "exitCode": previous.get("exitCode"),
+            "status": str(row["status"]),
+            "at": str(row["ended_at"] or row["updated_at"] or previous.get("at") or ""),
+        }
+    recent_failures = sorted(
+        recent_by_card.values(),
+        key=lambda item: _parse_ts(item["at"]) or datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )[:8]
+
+    summary = {
+        "windowHours": hours,
+        "generatedAt": end.isoformat(),
+        "kpis": kpis,
+        "funnel": funnel,
+        "breakpoints": breakpoints,
+        "hostReliability": host_reliability,
+    }
+    return summary, recent_failures
+
+
+def build_telemetry_summary(db_path: Path | str, *, window_hours: int = 168) -> dict[str, Any]:
+    """Build the exact analytics structure consumed by workbench.js."""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(path), timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        summary, _ = _build_from_conn(conn, window_hours)
+        return summary
+
+
+def _fmt_pct(value: object) -> str:
+    if value is None:
+        return "暂无样本"
+    try:
+        return f"{round(float(value) * 100)}%"
+    except (TypeError, ValueError):
+        return "暂无样本"
+
+
+def _md(value: object, max_len: int = 240) -> str:
+    raw = str(value if value is not None else "-")
+    text = redact_secrets_only(raw).replace("\r", " ").replace("\n", " ").replace("`", "'")
+    return text.replace("|", "\\|")[:max_len]
+
+
+def render_telemetry_report(db_path: Path | str, *, window_hours: int = 168) -> str:
+    """Render a Chinese Markdown report without titles, prompt text, or log tails."""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(path), timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        summary, recent_failures = _build_from_conn(conn, window_hours)
+
+    k = summary["kpis"]
+    lines = [
+        f"# Team Up 数据洞察与断点分析报告（近 {summary['windowHours']} 小时）",
+        "",
+        f"- 生成时间：`{_md(summary['generatedAt'])}`",
+        "- 数据范围：本地 SQLite 真实任务、派发、事件与脱敏行为记录。",
+        "",
+        "## 核心 KPI",
+        "",
+        "| 指标 | 数值 | 样本说明 |",
+        "| --- | ---: | --- |",
+        f"| 讨论 → 派工转化率 | {_fmt_pct(k['dispatchConversionRate'])} | {k['convertedDiscussCount']} / {k['discussCount']} 会话；草案 {k['draftProposeCount']} 个 |",
+        f"| 验证门禁通过率 | {_fmt_pct(k['verifyPassRate'])} | 共 {k['verifyTotalCount']} 次；拦截 {k['verifyFailedCount']} 次 |",
+        f"| 前缀稳定率 | {_fmt_pct(k['prefixStabilityRate'])} | 仅统计可比较的前后缀或显式稳定检查 |",
+        f"| 会话复用率 | {_fmt_pct(k['sessionReuseRate'])} | 仅统计有复用证据的会话检查 |",
+        f"| 验收合入 / 分支交回 | {k['completedTaskCount']} 单 / {k['handbackBranchCount']} 分支 | 以 runs / tasks 真实状态为准 |",
+        f"| 主控耗时 P50 / P95 | {k['leadLatencyP50Ms']}ms / {k['leadLatencyP95Ms']}ms | 超时 {k['leadTimeoutCount']} 次 |",
+        "",
+        "## 协作漏斗",
+        "",
+        "| 阶段 | 数量 | 占比 | 原始执行记录 |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for stage in summary["funnel"]:
+        raw = f"{stage.get('rawCount', stage['count'])} {stage.get('rawUnit', '')}".strip()
+        lines.append(f"| {_md(stage['label'])} | {stage['count']} | {stage['pct']}% | {_md(raw)} |")
+
+    lines.extend(["", "## 自动断点与修复建议", ""])
+    if not summary["breakpoints"]:
+        lines.append("当前时间窗内暂未检测到异常断点。")
+    else:
+        lines.extend(["| 严重度 | 断点 | 指标 | 修复建议 |", "| --- | --- | --- | --- |"])
+        for item in summary["breakpoints"]:
+            lines.append(
+                f"| {item['severity'].upper()} | {_md(item['title'])} (`{_md(item['code'])}`) "
+                f"| {_md(item['metric'])} | {_md(item['recommendation'])} |"
+            )
+
+    lines.extend([
+        "",
+        "## 各端稳定性",
+        "",
+        "| 角色 | 总数 | 通过 | 阻断 | 超时 | 复用 | 兜底验收 | 首要原因 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ])
+    for host in summary["hostReliability"]:
+        lines.append(
+            f"| {_md(host['role'])} | {host['total']} | {host['passedCount']} | {host['blockedCount']} "
+            f"| {host['timeoutCount']} | {host['reusedCount']} | {host['salvagedCount']} "
+            f"| `{_md(host['topReason'] or '-')}` |"
+        )
+
+    lines.extend([
+        "",
+        "## 最近失败卡片（脱敏摘要）",
+        "",
+        "仅展示标识符、角色、结构化原因和退出码；不包含需求原文、卡片标题、执行摘要或日志。",
+        "",
+    ])
+    if not recent_failures:
+        lines.append("当前时间窗内没有失败或取消卡片。")
+    else:
+        lines.extend(["| 时间 | 任务 / 卡片 | 角色 | 状态 | 原因 | 退出码 |", "| --- | --- | --- | --- | --- | ---: |"])
+        for item in recent_failures:
+            identity = f"{item['taskRef']} / {item['cardId']}"
+            exit_code = item["exitCode"] if item["exitCode"] is not None else "-"
+            lines.append(
+                f"| `{_md(item['at'])}` | `{_md(identity)}` | {_md(item['role'] or '-')} "
+                f"| {_md(item['status'])} | `{_md(item['reasonCode'])}` | {exit_code} |"
+            )
+    lines.append("")
+    return "\n".join(lines)

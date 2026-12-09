@@ -28,6 +28,7 @@ from .quota_bridge import QuotaAndModelBridge
 from .runtime import RuntimeAdapter
 from .scheduler import DispatchScheduler, terminate_pids
 from .store import StoreError, TeamUpStore, utcnow
+from .telemetry import build_telemetry_summary, record_telemetry_event, render_telemetry_report
 
 _HEX64 = re.compile(r"^[a-f0-9]{64}$", re.I)
 _CLI_PROOF_PREFIX = "teamup.cli_session.v1:"
@@ -152,18 +153,23 @@ class TeamUpApp:
             },
             "capabilities": {
                 "readableDiff": {"wired": True, "source": "local_git"},
-                "approvalFocus": {"wired": False},
-                "policyChange": {"wired": True},
-                "reviewCommittee": {"wired": False},
-                "declarativeVerifyHooks": {"wired": True},
-                "usageTelemetry": {"wired": True},
-                "quotaTelemetry": {"wired": True},
+                "approvalFocus": {"wired": False, "source": "workbench_inline_v030"},
+                "policyChange": {"wired": True, "wiredToCoordinator": True},
+                "reviewCommittee": {"wired": False, "readOnly": True, "source": "planned_v03x"},
+                "declarativeVerifyHooks": {"wired": True, "wiredToProduction": True, "isolatedFromCoordinator": True},
+                "usageTelemetry": {"wired": True, "storage": "local_sqlite"},
+                "quotaTelemetry": {"wired": True, "source": "local_quota_pool"},
                 "providerSwitch": {"wired": False},
                 "notifySinks": {"wired": False},
                 "leadDiscuss": {"wired": False},
-                "workerSessionReuse": {"wired": True},
+                "workerSessionReuse": {
+                    "wired": True,
+                    "withinLeaseRework": True,
+                    "maxReworkTurns": 2,
+                    "contextResetThreshold": 0.7,
+                },
                 "bakeoffSynthesis": {"wired": False},
-                "nativeVerifyHooks": {"wired": True},
+                "nativeVerifyHooks": {"wired": True, "isolatedIdentity": "local_worktree"},
             },
             "lockHolders": [],
             "activeTasks": active_tasks,
@@ -175,6 +181,31 @@ class TeamUpApp:
             card["approvalPolicy"] = policy
             card["controlRole"] = ctrl
         return card
+
+    def _build_binding_sessions(self) -> list[dict[str, Any]]:
+        """Report all 7 collaboration ends so the members drawer and rail badge show real state."""
+        clis = self.scheduler.clis()
+        sessions: list[dict[str, Any]] = []
+        for role in ALL_ROLES:
+            if role == "kimiwork":
+                sessions.append({
+                    "id": role,
+                    "role": role,
+                    "state": "verified",
+                    "executionMode": "desktop",
+                })
+                continue
+            info = clis.get(role)
+            cli_status = info.status if info else "missing"
+            is_ready = bool(info and info.configured and cli_status == "ready")
+            state = "verified" if is_ready else ("expired" if cli_status == "cooldown" else "unbound")
+            sessions.append({
+                "id": role,
+                "role": role,
+                "state": state,
+                "executionMode": "cli",
+            })
+        return sessions
 
     def build_snapshot(self, task_ref: str = "") -> dict[str, Any]:
         active_tasks, running_roles = self.store.get_active_summary()
@@ -193,6 +224,14 @@ class TeamUpApp:
         }
         task_view: dict[str, Any] | None = None
         agents: list[dict[str, Any]] = []
+        activity_states = {
+            "queued": "pending",
+            "executing": "executing",
+            "verifying": "needs-verification",
+            "passed": "returned",
+            "failed_exhausted": "blocked",
+            "blocked_non_retryable": "blocked",
+        }
         if detail:
             st = detail["status"]
             task_view = {
@@ -200,20 +239,33 @@ class TeamUpApp:
                 "id": detail["taskRef"],
                 "stage": {"code": detail["phase"], "label": stage_labels.get(st, st)},
             }
+            activity_priority = {
+                "executing": 0,
+                "needs-verification": 1,
+                "blocked": 2,
+                "pending": 3,
+                "returned": 4,
+            }
             for c in detail.get("cards") or []:
                 role = c.get("assignedRole") or (c.get("eligibleRoles") or ["worker"])[0]
+                act_state = activity_states.get(c["status"], "pending")
                 agents.append({
+                    "id": role,
                     "role": role,
                     "cardId": c["cardId"],
                     "title": c["title"],
                     "status": c["status"],
                     "state": c["status"],
+                    "executionMode": "cli",
+                    "activity": {"state": act_state},
                     "attempt": c["attempt"],
                     "paths": c.get("paths") or [],
                     "commitSha": c.get("commitSha"),
                     "reasonCode": c.get("reasonCode"),
                     "reasonZh": c.get("reasonZh"),
                 })
+            # Ensure active/in-progress cards surface before completed cards when a role owns multiple cards
+            agents.sort(key=lambda a: activity_priority.get((a.get("activity") or {}).get("state", "pending"), 5))
         return {
             "ok": True,
             "online": True,
@@ -228,6 +280,7 @@ class TeamUpApp:
             "updatedAt": utcnow(),
             "task": task_view,
             "agents": agents,
+            "bindingSessions": self._build_binding_sessions(),
             "dispatchPool": (detail.get("dispatchPool") if detail else None),
             "activeTasks": active_tasks,
             "runningRoles": running_roles,
@@ -725,11 +778,20 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/telemetry/summary":
-            self._send_json({"ok": True, "summary": {}, "breakpoints": [], "hostReliability": {}}, close=is_cli)
+            window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
+            summary = build_telemetry_summary(self.app.store.db_path, window_hours=window_hours)
+            self._send_json({
+                "ok": True,
+                "summary": summary,
+                "breakpoints": summary["breakpoints"],
+                "hostReliability": summary["hostReliability"],
+            }, close=is_cli)
             return
 
         if path == "/api/telemetry/report":
-            self._send_json({"ok": True, "markdown": f"# Team Up v{VERSION}\n"}, close=is_cli)
+            window_hours = self._parse_int_param(q1("window_hours", "168"), 168, min_val=1, max_val=2160)
+            markdown = render_telemetry_report(self.app.store.db_path, window_hours=window_hours)
+            self._send_json({"ok": True, "markdown": markdown}, close=is_cli)
             return
 
         if path == "/api/events":
@@ -1051,7 +1113,11 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/telemetry/event":
-            self._send_json({"ok": True}, close=is_cli)
+            try:
+                event_id = record_telemetry_event(self.app.store.db_path, body)
+            except ValueError as exc:
+                raise StoreError("invalid_telemetry_event", str(exc)[:200]) from exc
+            self._send_json({"ok": True, "id": event_id}, close=is_cli)
             return
 
         # Parameterized task POSTs
@@ -1062,9 +1128,15 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             if is_cli and action in ("delete", "move"):
                 raise StoreError("cli_access_denied", "CLI 不允许执行删除/移动操作", status=403)
             if action == "cancel":
-                detail, pids, cancelled_ids = self.app.store.cancel_run(ref, reason=str(body.get("reason") or "task_cancelled"))
+                detail, pids, cancelled_ids = self.app.store.cancel_run(
+                    ref,
+                    runtime=self.app.runtime,
+                    reason=str(body.get("reason") or "task_cancelled"),
+                    prune=False,
+                )
                 self.app.scheduler.mark_cancelled(cancelled_ids)
                 terminate_pids(pids)
+                self.app.store.prune_terminal_worktrees(self.app.runtime, detail["taskRef"])
                 resp = {"ok": True, "state": "cancelled", "taskRef": detail["taskRef"]}
                 if ref.startswith("start-"):
                     resp["requestId"] = ref

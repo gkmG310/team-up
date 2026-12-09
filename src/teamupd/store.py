@@ -22,8 +22,8 @@ import uuid
 from trisession.dispatch_spec import normalize_exclusive_path, paths_overlap
 from trisession.readable_diff import redact_secrets_only
 
-from . import DEPLOYMENT_ID, SUPPORTED_ROLES
-from .runtime import ALLOWED_VERIFY_EXECUTABLES, validate_verify_commands
+from . import SUPPORTED_ROLES
+from .runtime import ALLOWED_VERIFY_EXECUTABLES, LocalWorktreeRuntime, validate_verify_commands
 
 TERMINAL_TASK_STATES = frozenset(("passed", "failed_exhausted", "blocked_failed", "cancelled"))
 TERMINAL_RUN_STATES = frozenset(("accepted", "failed", "cancelled"))
@@ -272,11 +272,26 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS telemetry_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL,
+    event_name TEXT NOT NULL,
+    outcome TEXT NOT NULL DEFAULT 'ok',
+    role TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL DEFAULT '',
+    task_id TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id, archived, deleted);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, run_id);
 CREATE INDEX IF NOT EXISTS idx_dispatches_task ON dispatches(run_id, card_id, attempt);
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_ref, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_ref, id);
+CREATE INDEX IF NOT EXISTS idx_telemetry_events_created_at ON telemetry_events(created_at);
 """
 
 
@@ -1309,7 +1324,78 @@ class TeamUpStore:
             (clean, clean, clean),
         ).fetchone()
 
-    def cancel_run(self, ref: str, *, reason: str = "task_cancelled") -> tuple[dict[str, Any], list[int], list[str]]:
+    def prune_terminal_worktrees(self, runtime: Any, ref: str = "") -> None:
+        params: list[Any] = []
+        ref_clause = ""
+        if ref:
+            ref_clause = " AND (r.task_ref = ? OR r.request_id = ? OR r.run_id = ?)"
+            params.extend((ref, ref, ref))
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT p.workspace_path AS repo_path, t.worktree_path AS task_worktree_path, "
+                "t.branch_name AS task_branch_name, d.worktree_path AS dispatch_worktree_path, "
+                "d.branch_name AS dispatch_branch_name "
+                "FROM runs r "
+                "JOIN projects p ON p.project_id = r.project_id "
+                "JOIN tasks t ON t.run_id = r.run_id "
+                "LEFT JOIN dispatches d ON d.run_id = t.run_id AND d.card_id = t.card_id "
+                "WHERE r.status IN ('accepted','failed','cancelled') "
+                "AND t.status IN ('passed','failed_exhausted','blocked_failed','cancelled') "
+                "AND (r.status = 'accepted' OR t.status != 'passed')" + ref_clause,
+                params,
+            ).fetchall()
+
+        candidates: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for row in rows:
+            for worktree_path, branch_name in (
+                (row["task_worktree_path"], row["task_branch_name"]),
+                (row["dispatch_worktree_path"], row["dispatch_branch_name"]),
+            ):
+                if not worktree_path:
+                    continue
+                key = (str(row["repo_path"]), str(worktree_path))
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append({
+                    "repo_path": row["repo_path"],
+                    "worktree_path": worktree_path,
+                    "branch_name": branch_name or "",
+                })
+        if not candidates:
+            return
+
+        try:
+            prune_many = getattr(runtime, "prune_terminal_worktrees", None)
+        except (AttributeError, NotImplementedError):
+            prune_many = None
+        if prune_many is not None:
+            try:
+                prune_many(candidates)
+            except Exception:
+                pass
+            return
+        try:
+            prune_one = getattr(runtime, "prune_worktree", None)
+        except (AttributeError, NotImplementedError):
+            return
+        if prune_one is None:
+            return
+        for item in candidates:
+            try:
+                prune_one(**item)
+            except Exception:
+                pass
+
+    def cancel_run(
+        self,
+        ref: str,
+        runtime: Any | None = None,
+        *,
+        reason: str = "task_cancelled",
+        prune: bool = True,
+    ) -> tuple[dict[str, Any], list[int], list[str]]:
         """Cancel a run atomically and return (detail, active_pids_to_terminate, cancelled_dispatch_ids)."""
         now = utcnow()
         pids: list[int] = []
@@ -1352,6 +1438,9 @@ class TeamUpStore:
                 text=f"任务已取消 ({reason})", meta={"status": "cancelled", "reason": reason},
             )
             detail = self._project_run_detail_conn(conn, row["task_ref"])
+            task_ref = row["task_ref"]
+        if prune:
+            self.prune_terminal_worktrees(runtime or LocalWorktreeRuntime(), task_ref)
         return detail, pids, cancelled_ids
 
     def retry_card(self, ref: str, *, card_id: str, exclude_role: str = "") -> tuple[dict[str, Any], list[int], list[str]]:
@@ -1472,6 +1561,7 @@ class TeamUpStore:
             if not detail:
                 raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
             if detail["status"] == "accepted":
+                self.prune_terminal_worktrees(runtime, detail["taskRef"])
                 return detail, detail.get("mergeResult"), False
             if detail["status"] != "ready_to_accept":
                 if require_turbo_all_green:
@@ -1497,6 +1587,7 @@ class TeamUpStore:
                 raise StoreError("task_not_collect_ready", "没有可合入的通过卡片", status=409)
             merge_res = runtime.merge_commits(repo_path, base_commit, passed_cards)
             updated = self.mark_run_accepted(detail["taskRef"], merge_result=merge_res)
+            self.prune_terminal_worktrees(runtime, detail["taskRef"])
             return updated, merge_res, True
 
     def mark_run_accepted(self, ref: str, *, merge_result: dict[str, Any]) -> dict[str, Any]:
@@ -1717,7 +1808,9 @@ class TeamUpStore:
             "terminal_state": term,
             "updated_at": r["updated_at"],
             "last_activity_at": r["updated_at"],
-            "origin_deployment": DEPLOYMENT_ID,
+            # v0.3.0 local workbench owns every task; an empty origin keeps the UI
+            # from treating local tasks as historical read-only deployments.
+            "origin_deployment": "",
             "has_snapshot": True,
         }
 
@@ -1751,7 +1844,7 @@ class TeamUpStore:
                     "startRequestId": r["request_id"],
                     "startState": "pending" if r["status"] == "pending_approval" else "committed",
                     "archived": bool(r["archived"]),
-                    "originDeployment": DEPLOYMENT_ID,
+                    "originDeployment": "",
                     "active": r["status"] in ("pending_approval", "running", "ready_to_accept"),
                     "phase": self._run_phase(r["status"]),
                     "collectReady": r["status"] == "ready_to_accept",
@@ -1940,7 +2033,7 @@ class TeamUpStore:
                 "cancelled" if run["status"] == "cancelled" else "committed"
             ),
             "terminalState": run["status"] if run["status"] in TERMINAL_RUN_STATES else None,
-            "originDeployment": DEPLOYMENT_ID,
+            "originDeployment": "",
             "approvalMode": run["approval_mode"],
             "status": run["status"],
             "phase": self._run_phase(run["status"]),
