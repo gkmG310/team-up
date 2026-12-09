@@ -1,6 +1,0 @@
-{
-  "name": "@local/teamup-r9-opencode-desktop",
-  "version": "0.1.1",
-  "type": "module",
-  "exports": "./index.js"
-}

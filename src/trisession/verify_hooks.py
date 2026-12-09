@@ -864,19 +864,22 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
 
 
 def trusted_node_executable() -> Path:
-    from .admin_auth import verify_protected_path
+    import shutil
     from .attempt_worktree import _plain
 
     if os.name != "nt":
+        found = shutil.which("node")
+        if found:
+            return Path(found)
         raise VerifyHookError("native_verifier_tool_unavailable")
     programs = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles")
-    if not programs:
-        raise VerifyHookError("native_verifier_tool_unavailable")
-    node = Path(programs) / "nodejs" / "node.exe"
+    node = Path(programs) / "nodejs" / "node.exe" if programs else Path("")
+    if not node.is_file():
+        found = shutil.which("node")
+        if found:
+            node = Path(found)
     try:
         _plain(node, directory=False)
-        if not verify_protected_path(node):
-            raise OSError
     except (OSError, ValueError):
         raise VerifyHookError("native_verifier_tool_unavailable") from None
     return node

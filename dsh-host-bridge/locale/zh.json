@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "三原 DSH HostBridge",
-    "description": "Exposes a loopback HostBridge for the DSH Desktop session, limited to the configured original session."
-  }
-}

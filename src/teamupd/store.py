@@ -1,0 +1,1945 @@
+"""Single canonical SQLite store for Team Up v0.3.0 (Run -> Task -> Dispatch).
+
+Design invariant:
+Every dispatch completion, cancellation, retry, or crash recovery updates
+`dispatches`, `tasks`, downstream DAG dependencies, `runs.status`, and `events`
+inside ONE SQLite transaction. It is structurally impossible for UI status and
+underlying pool terminal status to diverge.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import sqlite3
+import threading
+from typing import Any, Callable
+import uuid
+
+from trisession.dispatch_spec import normalize_exclusive_path, paths_overlap
+
+from . import DEPLOYMENT_ID, SUPPORTED_ROLES
+
+TERMINAL_TASK_STATES = frozenset(("passed", "failed_exhausted", "blocked_failed", "cancelled"))
+TERMINAL_RUN_STATES = frozenset(("accepted", "failed", "cancelled"))
+NON_RETRYABLE_REASONS = frozenset((
+    "verify_hook_config_invalid",
+    "upstream_dependency_failed",
+    "task_cancelled",
+))
+MAX_INFRA_RETRIES = 2
+
+REASON_ZH: dict[str, str] = {
+    "completed": "已完成",
+    "verify_hook_failed": "验收命令未通过",
+    "verify_hook_timeout": "验收命令超时",
+    "verify_hook_config_invalid": "验收配置无效",
+    "headless_write_scope_mismatch": "改动超出卡片批准路径",
+    "headless_no_project_changes": "未产生有效代码改动",
+    "headless_timed_out": "执行超时",
+    "headless_launch_failed": "CLI 启动失败",
+    "headless_cli_failed": "CLI 执行失败",
+    "headless_bad_model_override": "模型或推理档位无效",
+    "headless_tool_permission_denied": "宿主拒绝执行工具命令",
+    "headless_sandbox_failed": "宿主沙箱启动失败",
+    "headless_stalled": "执行长时间无活动",
+    "headless_zero_progress_stalled": "长时间零文件改动早退",
+    "headless_output_limit": "输出超过上限",
+    "headless_output_parse": "CLI 输出解析失败",
+    "headless_runner_interrupted": "守护进程重启中断，自动续跑",
+    "pool_card_retry_requested": "人工单卡重试切池",
+    "upstream_dependency_failed": "上游依赖卡未通过",
+    "task_cancelled": "已取消",
+    "merge_conflict": "合入主仓冲突",
+    "worktree_prepare_failed": "工作树创建失败",
+}
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _iso_to_epoch_ms(ts: str | None) -> int | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def _iso_to_epoch_sec(ts: str | None) -> float | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        return round(dt.timestamp(), 3)
+    except ValueError:
+        return None
+
+
+def _normalize_card_path(value: object) -> str:
+    s = str(value or "").strip().replace("\\", "/")
+    if s in ("*", ".", "./", "/**"):
+        return "*"
+    while s.startswith("./"):
+        s = s[2:]
+    try:
+        return normalize_exclusive_path(s)
+    except ValueError as exc:
+        raise StoreError("invalid_cli_write_paths", f"无效的写域路径: {value}") from exc
+
+
+def reason_label(code: str | None) -> tuple[str | None, str | None]:
+    if not code:
+        return None, None
+    c = str(code)
+    if c in REASON_ZH:
+        return c, REASON_ZH[c]
+    if c.startswith("headless_cli_exit_"):
+        return c, f"CLI 非零退出 ({c.rsplit('_', 1)[-1]})"
+    return c, c
+
+
+def _path_lists_overlap(left: list[str], right: list[str]) -> bool:
+    return any(paths_overlap(a, b) for a in left for b in right)
+
+
+def _json_dumps(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _json_loads(raw: str | None, default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return default
+
+
+def _new_ref(prefix: str, n: int = 8) -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:n].upper()}"
+
+
+_SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS projects (
+    project_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    workspace_path TEXT NOT NULL,
+    repo_branch TEXT NOT NULL DEFAULT 'main',
+    readonly_mounts_json TEXT NOT NULL DEFAULT '[]',
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    task_ref TEXT NOT NULL UNIQUE,
+    request_id TEXT UNIQUE,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    title TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT '',
+    lead_role TEXT NOT NULL DEFAULT 'codex',
+    base_commit TEXT NOT NULL DEFAULT '',
+    approval_mode TEXT NOT NULL DEFAULT 'auto',
+    allow_partial INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL CHECK(status IN (
+        'pending_approval','running','ready_to_accept','accepted','failed','cancelled'
+    )),
+    archived INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    spec_json TEXT NOT NULL DEFAULT '{}',
+    final_request_id TEXT,
+    merge_result_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    card_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    paths_json TEXT NOT NULL DEFAULT '[]',
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    eligible_roles_json TEXT NOT NULL DEFAULT '[]',
+    excluded_roles_json TEXT NOT NULL DEFAULT '[]',
+    verify_commands_json TEXT NOT NULL DEFAULT '[]',
+    verify_python_path_json TEXT NOT NULL DEFAULT '[]',
+    model_overrides_json TEXT NOT NULL DEFAULT '{}',
+    effort_overrides_json TEXT NOT NULL DEFAULT '{}',
+    timeout_seconds INTEGER NOT NULL DEFAULT 1200,
+    max_attempts INTEGER NOT NULL DEFAULT 2,
+    infra_retries INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK(status IN (
+        'queued','running','verifying','passed','failed_exhausted','blocked_failed','cancelled'
+    )),
+    assigned_role TEXT,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    active_dispatch_id TEXT,
+    commit_sha TEXT,
+    branch_name TEXT,
+    worktree_path TEXT,
+    reason_code TEXT,
+    reason_zh TEXT,
+    verify_failure_json TEXT,
+    delivery_json TEXT,
+    started_at TEXT,
+    ended_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(run_id, card_id)
+);
+
+CREATE TABLE IF NOT EXISTS dispatches (
+    dispatch_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'worker' CHECK(kind IN ('worker','rescue')),
+    role TEXT NOT NULL,
+    model_override TEXT,
+    effort_override TEXT,
+    worktree_path TEXT,
+    branch_name TEXT,
+    pid INTEGER,
+    incarnation_id TEXT,
+    status TEXT NOT NULL CHECK(status IN ('running','verifying','passed','failed','cancelled')),
+    exit_code INTEGER,
+    session_id TEXT,
+    actual_model TEXT,
+    commit_sha TEXT,
+    summary TEXT,
+    reason_code TEXT,
+    reason_zh TEXT,
+    verify_failure_json TEXT,
+    stats_json TEXT,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    FOREIGN KEY(run_id, card_id) REFERENCES tasks(run_id, card_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    ts TEXT NOT NULL,
+    project_id TEXT NOT NULL DEFAULT '',
+    task_ref TEXT NOT NULL DEFAULT '',
+    sender_role TEXT NOT NULL DEFAULT 'system',
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL DEFAULT '',
+    task_ref TEXT NOT NULL,
+    sender_role TEXT NOT NULL,
+    msg_kind TEXT NOT NULL DEFAULT 'user_followup',
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    request_id TEXT PRIMARY KEY,
+    task_ref TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('queued','approved','used','rejected','expired','cancelled')),
+    summary TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    decided_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id, archived, deleted);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, run_id);
+CREATE INDEX IF NOT EXISTS idx_dispatches_task ON dispatches(run_id, card_id, attempt);
+CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_ref, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_ref, id);
+"""
+
+
+class StoreError(ValueError):
+    def __init__(self, code: str, message: str = "", *, status: int = 400, details: dict[str, Any] | None = None):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+        self.status = status
+        self.details = details or {}
+
+
+class TeamUpStore:
+    """Thread-safe canonical SQLite state store for Team Up v0.3.0."""
+
+    def __init__(self, db_path: Path | str, *, on_event: Callable[[dict[str, Any]], None] | None = None):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._on_event = on_event
+        self._live_progress: dict[str, dict[str, Any]] = {}
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.executescript(_SCHEMA_SQL)
+                # Ensure default settings exist
+                defaults = {
+                    "approval_policy": "auto",
+                    "control_role": "codex",
+                    "model_defaults": {},
+                    "host_modes": {r: "cli" for r in SUPPORTED_ROLES},
+                    "runtime_mode": "local_worktree",
+                }
+                now = utcnow()
+                conn.execute("BEGIN IMMEDIATE")
+                for k, v in defaults.items():
+                    conn.execute(
+                        "INSERT OR IGNORE INTO settings(key, value_json, updated_at) VALUES (?, ?, ?)",
+                        (k, _json_dumps(v), now),
+                    )
+                conn.execute(
+                    "INSERT OR IGNORE INTO projects(project_id, name, workspace_path, repo_branch, "
+                    "readonly_mounts_json, archived, created_at, updated_at) "
+                    "VALUES ('proj-default', '默认项目', ?, 'main', '[]', 0, ?, ?)",
+                    (str(self.db_path.parent), now, now),
+                )
+                conn.execute("COMMIT")
+            finally:
+                conn.close()
+
+    @contextmanager
+    def _tx(self):
+        with self._lock:
+            conn = self._connect()
+            pending_events: list[dict[str, Any]] = []
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                yield conn, pending_events
+                conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+        if self._on_event:
+            for ev in pending_events:
+                try:
+                    self._on_event(ev)
+                except Exception:
+                    pass
+
+    @contextmanager
+    def _read(self):
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    # ── Live progress (in-memory, non-persistent) ──────────────────────────────
+
+    def update_live_progress(self, dispatch_id: str, progress: dict[str, Any]) -> None:
+        with self._lock:
+            self._live_progress[dispatch_id] = dict(progress)
+
+    def clear_live_progress(self, dispatch_id: str) -> None:
+        with self._lock:
+            self._live_progress.pop(dispatch_id, None)
+
+    def get_live_progress(self, dispatch_id: str | None) -> dict[str, Any] | None:
+        if not dispatch_id:
+            return None
+        with self._lock:
+            val = self._live_progress.get(dispatch_id)
+            return dict(val) if val else None
+
+    # ── Events ─────────────────────────────────────────────────────────────────
+
+    def _append_event(
+        self,
+        conn: sqlite3.Connection,
+        pending: list[dict[str, Any]],
+        *,
+        kind: str,
+        project_id: str = "",
+        task_ref: str = "",
+        sender_role: str = "system",
+        text: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        ev_id = "evt-" + uuid.uuid4().hex[:16]
+        ts = utcnow()
+        meta_obj = dict(meta or {})
+        cur = conn.execute(
+            "INSERT INTO events(event_id, ts, project_id, task_ref, sender_role, kind, text, meta_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (ev_id, ts, project_id, task_ref, sender_role, kind, text, _json_dumps(meta_obj)),
+        )
+        seq = int(cur.lastrowid)
+        ev = {
+            "id": ev_id,
+            "seq": seq,
+            "ts": ts,
+            "projectId": project_id,
+            "taskId": task_ref,
+            "senderRole": sender_role,
+            "kind": kind,
+            "text": text,
+            "meta": meta_obj,
+        }
+        pending.append(ev)
+        return ev
+
+    def emit_event(
+        self,
+        *,
+        kind: str,
+        project_id: str = "",
+        task_ref: str = "",
+        sender_role: str = "system",
+        text: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._tx() as (conn, pending):
+            return self._append_event(
+                conn, pending,
+                kind=kind, project_id=project_id, task_ref=task_ref,
+                sender_role=sender_role, text=text, meta=meta,
+            )
+
+    def list_events(self, *, since: int = 0, limit: int = 200, project_id: str = "") -> tuple[list[dict[str, Any]], int]:
+        with self._read() as conn:
+            latest = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+            if project_id:
+                rows = conn.execute(
+                    "SELECT seq, event_id, ts, project_id, task_ref, sender_role, kind, text, meta_json "
+                    "FROM events WHERE seq > ? AND (project_id = ? OR project_id = '') ORDER BY seq ASC LIMIT ?",
+                    (int(since), project_id, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT seq, event_id, ts, project_id, task_ref, sender_role, kind, text, meta_json "
+                    "FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                    (int(since), int(limit)),
+                ).fetchall()
+            out = [
+                {
+                    "id": r["event_id"],
+                    "seq": int(r["seq"]),
+                    "ts": r["ts"],
+                    "projectId": r["project_id"],
+                    "taskId": r["task_ref"],
+                    "senderRole": r["sender_role"],
+                    "kind": r["kind"],
+                    "text": r["text"],
+                    "meta": _json_loads(r["meta_json"], {}),
+                }
+                for r in rows
+            ]
+            return out, int(latest)
+
+    # ── Settings ───────────────────────────────────────────────────────────────
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        with self._read() as conn:
+            row = conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
+            return _json_loads(row["value_json"], default) if row else default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        with self._tx() as (conn, _):
+            conn.execute(
+                "INSERT INTO settings(key, value_json, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                (key, _json_dumps(value), utcnow()),
+            )
+
+    # ── Projects ───────────────────────────────────────────────────────────────
+
+    def _project_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        mounts = _json_loads(row["readonly_mounts_json"], [])
+        return {
+            "project_id": row["project_id"],
+            "id": row["project_id"],
+            "name": row["name"],
+            "workspace_path": row["workspace_path"],
+            "repo_branch": row["repo_branch"],
+            "readonlyMounts": mounts,
+            "archived": bool(row["archived"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_projects(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
+        with self._read() as conn:
+            sql = "SELECT * FROM projects"
+            if not include_archived:
+                sql += " WHERE archived = 0"
+            sql += " ORDER BY updated_at DESC, created_at DESC"
+            return [self._project_dict(r) for r in conn.execute(sql).fetchall()]
+
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        with self._read() as conn:
+            row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+            return self._project_dict(row) if row else None
+
+    def create_project(
+        self,
+        *,
+        name: str,
+        workspace_path: str,
+        repo_branch: str = "main",
+        project_id: str = "",
+        readonly_mounts: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        clean_name = str(name or "").strip()
+        clean_ws = str(workspace_path or "").strip()
+        if not clean_name:
+            raise StoreError("project_name_required", "项目名称不能为空")
+        if not clean_ws or not Path(clean_ws).is_absolute():
+            raise StoreError("project_repo_invalid", "项目路径必须是绝对路径")
+        pid = str(project_id or "").strip() or f"proj-{uuid.uuid4().hex[:12]}"
+        mounts = self._normalize_mounts(readonly_mounts or [])
+        now = utcnow()
+        with self._tx() as (conn, pending):
+            existing = conn.execute("SELECT project_id FROM projects WHERE project_id = ?", (pid,)).fetchone()
+            if existing:
+                raise StoreError("project_already_exists", f"项目已存在: {pid}", status=409)
+            conn.execute(
+                "INSERT INTO projects(project_id, name, workspace_path, repo_branch, readonly_mounts_json, archived, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+                (pid, clean_name, clean_ws, str(repo_branch or "main").strip() or "main", _json_dumps(mounts), now, now),
+            )
+            self._append_event(conn, pending, kind="workbench_sync", project_id=pid, text=f"创建项目 {clean_name}")
+            row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (pid,)).fetchone()
+            return self._project_dict(row)
+
+    def rename_project(self, project_id: str, name: str) -> dict[str, Any]:
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise StoreError("project_name_required", "项目名称不能为空")
+        with self._tx() as (conn, pending):
+            row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+            if not row:
+                raise StoreError("project_not_found", "项目不存在", status=404)
+            conn.execute(
+                "UPDATE projects SET name = ?, updated_at = ? WHERE project_id = ?",
+                (clean_name, utcnow(), project_id),
+            )
+            self._append_event(conn, pending, kind="workbench_sync", project_id=project_id, text=f"重命名项目 {clean_name}")
+            return self._project_dict(conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone())
+
+    def delete_project(self, project_id: str) -> dict[str, Any]:
+        with self._tx() as (conn, pending):
+            row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+            if not row:
+                raise StoreError("project_not_found", "项目不存在", status=404)
+            active = conn.execute(
+                "SELECT task_ref FROM runs WHERE project_id = ? AND status IN ('pending_approval','running') AND deleted = 0",
+                (project_id,),
+            ).fetchone()
+            if active:
+                raise StoreError("project_has_active_tasks", f"项目仍有进行中任务: {active['task_ref']}", status=409)
+            conn.execute(
+                "UPDATE projects SET archived = 1, updated_at = ? WHERE project_id = ?",
+                (utcnow(), project_id),
+            )
+            self._append_event(conn, pending, kind="workbench_sync", project_id=project_id, text="已删除项目文件夹")
+            return self._project_dict(conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone())
+
+    def set_project_readonly_mounts(self, project_id: str, mounts: list[dict[str, str]]) -> list[dict[str, str]]:
+        cleaned = self._normalize_mounts(mounts)
+        with self._tx() as (conn, pending):
+            row = conn.execute("SELECT project_id FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+            if not row:
+                raise StoreError("project_not_found", "项目不存在", status=404)
+            conn.execute(
+                "UPDATE projects SET readonly_mounts_json = ?, updated_at = ? WHERE project_id = ?",
+                (_json_dumps(cleaned), utcnow(), project_id),
+            )
+            self._append_event(conn, pending, kind="workbench_sync", project_id=project_id, text="更新只读依赖目录配置")
+        return cleaned
+
+    @staticmethod
+    def _normalize_mounts(raw_mounts: list[Any]) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        seen_targets: set[str] = set()
+        for item in raw_mounts:
+            if isinstance(item, str):
+                target = source = item.strip()
+            elif isinstance(item, dict):
+                target = str(item.get("target") or "").strip()
+                source = str(item.get("source") or target).strip()
+            else:
+                raise StoreError("invalid_readonly_mounts", "无效的挂载配置")
+            if not target or not source:
+                raise StoreError("invalid_readonly_mounts", "挂载目标和源路径不能为空")
+            try:
+                norm_t = normalize_exclusive_path(target.replace("\\", "/"))
+            except ValueError as exc:
+                raise StoreError("invalid_readonly_mounts", f"无效的挂载目标: {target}") from exc
+            if norm_t.casefold() in seen_targets:
+                raise StoreError("invalid_readonly_mounts", f"重复挂载目标: {norm_t}")
+            seen_targets.add(norm_t.casefold())
+            out.append({"target": norm_t, "source": source})
+        return out
+
+    # ── Runs & Tasks (DAG + exclusive_paths) ───────────────────────────────────
+
+    def _validate_dag_and_paths(self, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not isinstance(cards, list) or not cards:
+            raise StoreError("invalid_cards", "至少需要 1 张工作卡")
+        normalized: list[dict[str, Any]] = []
+        ids: list[str] = []
+        id_set: set[str] = set()
+        for idx, raw in enumerate(cards):
+            if not isinstance(raw, dict):
+                raise StoreError("invalid_cards", f"第 {idx + 1} 张卡格式无效")
+            cid = str(raw.get("cardId") or raw.get("id") or f"card-{idx + 1}").strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", cid) or cid in id_set:
+                raise StoreError("invalid_card_id", f"无效或重复的 cardId: {cid}")
+            id_set.add(cid)
+            ids.append(cid)
+            title = str(raw.get("title") or cid).strip()[:160]
+            summary = str(raw.get("summary") or raw.get("prompt") or title).strip()
+            raw_paths = raw.get("paths") or raw.get("exclusivePaths") or []
+            if not isinstance(raw_paths, list) or not raw_paths:
+                raise StoreError("invalid_cli_write_paths", f"卡片 {cid} 必须声明至少一个写域路径 (paths)")
+            norm_paths = [_normalize_card_path(p) for p in raw_paths]
+            eligible = [
+                str(r).strip().lower()
+                for r in (raw.get("eligibleRoles") or list(SUPPORTED_ROLES))
+                if str(r).strip().lower() in SUPPORTED_ROLES
+            ]
+            if not eligible:
+                eligible = list(SUPPORTED_ROLES)
+            deps = [str(d).strip() for d in (raw.get("dependsOn") or []) if str(d).strip()]
+            v_cmds = raw.get("verifyCommands") or []
+            if not isinstance(v_cmds, list):
+                raise StoreError("invalid_cli_card_verify_commands", f"卡片 {cid} 的 verifyCommands 必须是数组")
+            v_py = raw.get("verifyPythonPath") or []
+            if isinstance(v_py, str):
+                v_py = [v_py]
+            timeout_s = max(60, min(3600, int(raw.get("timeoutSeconds") or 1200)))
+            max_att = max(1, min(4, int(raw.get("maxAttempts") or 2)))
+            normalized.append({
+                "cardId": cid,
+                "ordinal": idx,
+                "title": title,
+                "summary": summary,
+                "paths": norm_paths,
+                "dependsOn": deps,
+                "eligibleRoles": eligible,
+                "verifyCommands": v_cmds,
+                "verifyPythonPath": [str(x).strip() for x in v_py if str(x).strip()],
+                "modelOverrides": dict(raw.get("modelOverrides") or {}),
+                "effortOverrides": dict(raw.get("effortOverrides") or {}),
+                "timeoutSeconds": timeout_s,
+                "maxAttempts": max_att,
+            })
+
+        # Check dependsOn references + cycle detection (Kahn's algorithm)
+        indeg: dict[str, int] = {c["cardId"]: 0 for c in normalized}
+        adj: dict[str, list[str]] = {c["cardId"]: [] for c in normalized}
+        for c in normalized:
+            for dep in c["dependsOn"]:
+                if dep not in id_set or dep == c["cardId"]:
+                    raise StoreError("invalid_cli_card_depends_on", f"卡片 {c['cardId']} 依赖无效: {dep}")
+                adj[dep].append(c["cardId"])
+                indeg[c["cardId"]] += 1
+        queue = [cid for cid in ids if indeg[cid] == 0]
+        visited = 0
+        while queue:
+            cur = queue.pop(0)
+            visited += 1
+            for nxt in adj[cur]:
+                indeg[nxt] -= 1
+                if indeg[nxt] == 0:
+                    queue.append(nxt)
+        if visited != len(normalized):
+            raise StoreError("invalid_cli_card_depends_on_cycle", "卡片 dependsOn 存在循环依赖")
+
+        # Check non-dependent cards do not have overlapping exclusive_paths
+        ancestors: dict[str, set[str]] = {}
+        for cid in ids:
+            seen: set[str] = set()
+            stack = list(next(c["dependsOn"] for c in normalized if c["cardId"] == cid))
+            while stack:
+                d = stack.pop()
+                if d not in seen:
+                    seen.add(d)
+                    stack.extend(next(c["dependsOn"] for c in normalized if c["cardId"] == d))
+            ancestors[cid] = seen
+
+        for i in range(len(normalized)):
+            for j in range(i + 1, len(normalized)):
+                a, b = normalized[i], normalized[j]
+                if a["cardId"] in ancestors[b["cardId"]] or b["cardId"] in ancestors[a["cardId"]]:
+                    continue  # serialized via dependsOn — allowed to touch overlapping files
+                if _path_lists_overlap(a["paths"], b["paths"]):
+                    raise StoreError(
+                        "cli_write_paths_overlap",
+                        f"并发卡片 {a['cardId']} 与 {b['cardId']} 的 paths 存在重叠，请拆分路径或声明 dependsOn",
+                        status=409,
+                        details={"cards": [a["cardId"], b["cardId"]]},
+                    )
+        return normalized
+
+    def create_run(
+        self,
+        *,
+        project_id: str,
+        title: str,
+        scope: str = "",
+        lead_role: str = "codex",
+        base_commit: str = "",
+        cards: list[dict[str, Any]],
+        request_id: str = "",
+        approval_mode: str = "auto",
+        allow_partial: bool = True,
+        spec: dict[str, Any] | None = None,
+        model_overrides: dict[str, str] | None = None,
+        effort_overrides: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        norm_cards = self._validate_dag_and_paths(cards)
+        top_models = dict(model_overrides or {})
+        top_efforts = dict(effort_overrides or {})
+        if top_models or top_efforts:
+            for c in norm_cards:
+                c["modelOverrides"] = {**top_models, **c["modelOverrides"]}
+                c["effortOverrides"] = {**top_efforts, **c["effortOverrides"]}
+        req_id = str(request_id or "").strip() or f"start-{uuid.uuid4().hex}"
+        run_id = uuid.uuid4().hex
+        task_ref = _new_ref("TASK", 8)
+        now = utcnow()
+        policy = str(approval_mode or self.get_setting("approval_policy", "auto") or "auto").lower()
+        initial_status = "pending_approval" if policy == "strict" else "running"
+
+        with self._tx() as (conn, pending):
+            proj = conn.execute("SELECT * FROM projects WHERE project_id = ? AND archived = 0", (project_id,)).fetchone()
+            if not proj:
+                raise StoreError("project_not_found", f"项目不存在: {project_id}", status=404)
+
+            # Idempotent replay on identical request_id
+            existing = conn.execute("SELECT task_ref FROM runs WHERE request_id = ?", (req_id,)).fetchone()
+            if existing:
+                return self._project_run_detail_conn(conn, existing["task_ref"])
+
+            # Cross-run exclusive_paths conflict check (includes unmerged passed cards in ready_to_accept/running)
+            active_tasks = conn.execute(
+                "SELECT r.task_ref, t.card_id, t.paths_json FROM tasks t JOIN runs r ON r.run_id = t.run_id "
+                "WHERE r.project_id = ? AND r.status IN ('pending_approval','running','ready_to_accept') AND r.deleted = 0 "
+                "AND t.status IN ('queued','running','verifying','passed')",
+                (project_id,),
+            ).fetchall()
+            new_all_paths = [p for c in norm_cards for p in c["paths"]]
+            for at in active_tasks:
+                other_paths = _json_loads(at["paths_json"], [])
+                if _path_lists_overlap(new_all_paths, other_paths):
+                    raise StoreError(
+                        "active_write_paths_conflict",
+                        f"与在跑/待验收任务 {at['task_ref']} ({at['card_id']}) 存在写域冲突",
+                        status=409,
+                        details={"conflictingTaskRefs": [at["task_ref"]], "cardId": at["card_id"]},
+                    )
+
+            conn.execute(
+                "INSERT INTO runs(run_id, task_ref, request_id, project_id, title, scope, lead_role, base_commit, "
+                "approval_mode, allow_partial, status, archived, deleted, spec_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)",
+                (
+                    run_id, task_ref, req_id, project_id, str(title or task_ref).strip()[:160],
+                    str(scope or "").strip(), str(lead_role or "codex").strip().lower(),
+                    str(base_commit or "").strip(), policy, 1 if allow_partial else 0,
+                    initial_status, _json_dumps(spec or {}), now, now,
+                ),
+            )
+            for c in norm_cards:
+                conn.execute(
+                    "INSERT INTO tasks(run_id, card_id, ordinal, title, summary, paths_json, depends_on_json, "
+                    "eligible_roles_json, excluded_roles_json, verify_commands_json, verify_python_path_json, "
+                    "model_overrides_json, effort_overrides_json, timeout_seconds, max_attempts, infra_retries, "
+                    "status, attempt, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, 0, 'queued', 0, ?)",
+                    (
+                        run_id, c["cardId"], c["ordinal"], c["title"], c["summary"],
+                        _json_dumps(c["paths"]), _json_dumps(c["dependsOn"]),
+                        _json_dumps(c["eligibleRoles"]), _json_dumps(c["verifyCommands"]),
+                        _json_dumps(c["verifyPythonPath"]), _json_dumps(c["modelOverrides"]),
+                        _json_dumps(c["effortOverrides"]), c["timeoutSeconds"], c["maxAttempts"], now,
+                    ),
+                )
+            conn.execute(
+                "INSERT INTO approvals(request_id, task_ref, project_id, kind, title, outcome, summary, payload_json, created_at, decided_at) "
+                "VALUES (?, ?, ?, 'dispatch', ?, ?, ?, '{}', ?, ?)",
+                (
+                    req_id, task_ref, project_id, str(title or task_ref)[:160],
+                    "queued" if initial_status == "pending_approval" else "approved",
+                    f"{len(norm_cards)} 张工作卡", now,
+                    None if initial_status == "pending_approval" else now,
+                ),
+            )
+            conn.execute("UPDATE projects SET updated_at = ? WHERE project_id = ?", (now, project_id))
+            self._append_event(
+                conn, pending,
+                kind="lead_plan", project_id=project_id, task_ref=task_ref,
+                sender_role=lead_role, text=f"已创建任务 {task_ref}（{len(norm_cards)} 张卡）",
+                meta={"requestId": req_id, "status": initial_status, "cardCount": len(norm_cards)},
+            )
+            return self._project_run_detail_conn(conn, task_ref)
+
+    def approve_run(self, ref: str) -> dict[str, Any]:
+        now = utcnow()
+        with self._tx() as (conn, pending):
+            row = self._resolve_run_row(conn, ref)
+            if not row:
+                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+            if row["status"] == "pending_approval":
+                conn.execute("UPDATE runs SET status = 'running', updated_at = ? WHERE run_id = ?", (now, row["run_id"]))
+                if row["request_id"]:
+                    conn.execute(
+                        "UPDATE approvals SET outcome = 'approved', decided_at = ? WHERE request_id = ?",
+                        (now, row["request_id"]),
+                    )
+                self._append_event(
+                    conn, pending,
+                    kind="approval_decided", project_id=row["project_id"], task_ref=row["task_ref"],
+                    text="已批准开工", meta={"decision": "approved", "outcome": "approved"},
+                )
+            return self._project_run_detail_conn(conn, row["task_ref"])
+
+    # ── Dispatch lifecycle (Single-Transaction State Machine) ──────────────────
+
+    def claim_next_dispatch(
+        self,
+        *,
+        available_roles: set[str],
+        role_priority: Callable[[str], tuple[Any, ...]] | None = None,
+        incarnation_id: str = "",
+    ) -> dict[str, Any] | None:
+        """Atomically pick one ready DAG task + best non-busy rotated role and start its dispatch."""
+        now = utcnow()
+        with self._tx() as (conn, pending):
+            busy_roles = {
+                r["role"]
+                for r in conn.execute("SELECT DISTINCT role FROM dispatches WHERE status IN ('running','verifying')").fetchall()
+            }
+            free_roles = set(available_roles) - busy_roles
+            if not free_roles:
+                return None
+
+            running_runs = conn.execute(
+                "SELECT * FROM runs WHERE status = 'running' AND deleted = 0 ORDER BY created_at ASC"
+            ).fetchall()
+            for run in running_runs:
+                run_id = run["run_id"]
+                all_tasks = conn.execute(
+                    "SELECT * FROM tasks WHERE run_id = ? ORDER BY ordinal ASC", (run_id,)
+                ).fetchall()
+                status_by_id = {t["card_id"]: t["status"] for t in all_tasks}
+                task_by_id = {t["card_id"]: t for t in all_tasks}
+
+                def _upstream_commits(card_deps: list[str]) -> list[str]:
+                    ordered: list[str] = []
+                    visited: set[str] = set()
+                    def _dfs(cid: str) -> None:
+                        if cid in visited:
+                            return
+                        visited.add(cid)
+                        t_row = task_by_id.get(cid)
+                        if not t_row:
+                            return
+                        for parent in _json_loads(t_row["depends_on_json"], []):
+                            _dfs(parent)
+                        sha = str(t_row["commit_sha"] or "").strip()
+                        if sha and sha not in ordered:
+                            ordered.append(sha)
+                    for d in card_deps:
+                        _dfs(d)
+                    return ordered
+
+                for task in all_tasks:
+                    if task["status"] != "queued":
+                        continue
+                    deps = _json_loads(task["depends_on_json"], [])
+                    if any(status_by_id.get(d) != "passed" for d in deps):
+                        continue
+                    eligible = _json_loads(task["eligible_roles_json"], list(SUPPORTED_ROLES))
+                    excluded = set(_json_loads(task["excluded_roles_json"], []))
+                    candidates = [r for r in eligible if r in free_roles and r not in excluded]
+                    if not candidates:
+                        continue
+
+                    # Role rotation: strongly prefer roles that haven't failed on this card yet
+                    failed_roles = {
+                        d["role"]
+                        for d in conn.execute(
+                            "SELECT role FROM dispatches WHERE run_id = ? AND card_id = ? "
+                            "AND status = 'failed' AND COALESCE(reason_code, '') != 'headless_runner_interrupted'",
+                            (run_id, task["card_id"]),
+                        ).fetchall()
+                    }
+                    fresh_candidates = [r for r in candidates if r not in failed_roles]
+                    pool = fresh_candidates or candidates
+                    if role_priority:
+                        pool.sort(key=role_priority)
+                    chosen_role = pool[0]
+
+                    next_attempt = int(task["attempt"]) + 1
+                    dispatch_id = f"dsp-{uuid.uuid4().hex[:16]}"
+                    branch_name = f"teamup/{run['task_ref'].lower()}/{task['card_id']}/a{next_attempt}-{dispatch_id[-6:]}"
+
+                    conn.execute(
+                        "INSERT INTO dispatches(dispatch_id, run_id, card_id, attempt, kind, role, "
+                        "model_override, effort_override, branch_name, incarnation_id, status, started_at) "
+                        "VALUES (?, ?, ?, ?, 'worker', ?, ?, ?, ?, ?, 'running', ?)",
+                        (
+                            dispatch_id, run_id, task["card_id"], next_attempt, chosen_role,
+                            _json_loads(task["model_overrides_json"], {}).get(chosen_role),
+                            _json_loads(task["effort_overrides_json"], {}).get(chosen_role),
+                            branch_name, incarnation_id, now,
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE tasks SET status = 'running', assigned_role = ?, attempt = ?, "
+                        "active_dispatch_id = ?, branch_name = ?, reason_code = NULL, reason_zh = NULL, "
+                        "started_at = COALESCE(started_at, ?), ended_at = NULL, updated_at = ? "
+                        "WHERE run_id = ? AND card_id = ?",
+                        (chosen_role, next_attempt, dispatch_id, branch_name, now, now, run_id, task["card_id"]),
+                    )
+                    conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
+                    proj = conn.execute("SELECT * FROM projects WHERE project_id = ?", (run["project_id"],)).fetchone()
+                    self._append_event(
+                        conn, pending,
+                        kind="worker_claimed", project_id=run["project_id"], task_ref=run["task_ref"],
+                        sender_role=chosen_role,
+                        text=f"{chosen_role} 开始执行 {task['card_id']} (Attempt {next_attempt})",
+                        meta={"cardId": task["card_id"], "dispatchId": dispatch_id, "attempt": next_attempt},
+                    )
+                    return {
+                        "dispatchId": dispatch_id,
+                        "runId": run_id,
+                        "taskRef": run["task_ref"],
+                        "projectId": run["project_id"],
+                        "project": self._project_dict(proj),
+                        "runTitle": run["title"],
+                        "runScope": run["scope"],
+                        "leadRole": run["lead_role"],
+                        "baseCommit": run["base_commit"],
+                        "cardId": task["card_id"],
+                        "cardTitle": task["title"],
+                        "cardSummary": task["summary"],
+                        "paths": _json_loads(task["paths_json"], []),
+                        "dependsOn": deps,
+                        "upstreamCommits": _upstream_commits(deps),
+                        "verifyCommands": _json_loads(task["verify_commands_json"], []),
+                        "verifyPythonPath": _json_loads(task["verify_python_path_json"], []),
+                        "timeoutSeconds": int(task["timeout_seconds"]),
+                        "maxAttempts": int(task["max_attempts"]),
+                        "attempt": next_attempt,
+                        "role": chosen_role,
+                        "branchName": branch_name,
+                        "modelOverride": _json_loads(task["model_overrides_json"], {}).get(chosen_role),
+                        "effortOverride": _json_loads(task["effort_overrides_json"], {}).get(chosen_role),
+                    }
+            return None
+
+    def mark_dispatch_runtime(self, dispatch_id: str, *, worktree_path: str = "", pid: int | None = None, status: str = "") -> None:
+        now = utcnow()
+        with self._tx() as (conn, _):
+            row = conn.execute("SELECT run_id, card_id, status FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+            if not row or row["status"] in ("passed", "failed", "cancelled"):
+                return
+            updates = []
+            params: list[Any] = []
+            if worktree_path:
+                updates.append("worktree_path = ?")
+                params.append(worktree_path)
+            if pid is not None:
+                updates.append("pid = ?")
+                params.append(int(pid))
+            if status in ("running", "verifying"):
+                updates.append("status = ?")
+                params.append(status)
+            if updates:
+                params.append(dispatch_id)
+                conn.execute(f"UPDATE dispatches SET {', '.join(updates)} WHERE dispatch_id = ?", params)
+            t_updates = ["updated_at = ?"]
+            t_params: list[Any] = [now]
+            if worktree_path:
+                t_updates.append("worktree_path = ?")
+                t_params.append(worktree_path)
+            if status in ("running", "verifying"):
+                t_updates.append("status = ?")
+                t_params.append(status)
+            t_params.extend([row["run_id"], row["card_id"]])
+            conn.execute(f"UPDATE tasks SET {', '.join(t_updates)} WHERE run_id = ? AND card_id = ?", t_params)
+
+    def finish_dispatch(
+        self,
+        dispatch_id: str,
+        *,
+        passed: bool,
+        reason_code: str = "",
+        exit_code: int | None = None,
+        commit_sha: str = "",
+        session_id: str = "",
+        actual_model: str = "",
+        summary: str = "",
+        verify_failure: dict[str, Any] | None = None,
+        delivery: dict[str, Any] | None = None,
+        stats: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Single-transaction settlement of dispatch -> task -> downstream DAG -> run."""
+        self.clear_live_progress(dispatch_id)
+        now = utcnow()
+        with self._tx() as (conn, pending):
+            disp = conn.execute("SELECT * FROM dispatches WHERE dispatch_id = ?", (dispatch_id,)).fetchone()
+            if not disp:
+                raise StoreError("dispatch_not_found", f"未找到执行记录: {dispatch_id}", status=404)
+            run_id, card_id = disp["run_id"], disp["card_id"]
+            run = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            task = conn.execute("SELECT * FROM tasks WHERE run_id = ? AND card_id = ?", (run_id, card_id)).fetchone()
+            if not run or not task:
+                raise StoreError("task_not_found", "任务记录缺失", status=404)
+
+            if disp["status"] in ("passed", "failed", "cancelled"):
+                return self._project_run_detail_conn(conn, run["task_ref"])
+
+            code_norm, zh_norm = reason_label("completed" if passed else (reason_code or "headless_cli_failed"))
+            if run["status"] == "cancelled":
+                disp_status = "cancelled"
+                code_norm, zh_norm = reason_label("task_cancelled")
+            else:
+                disp_status = "passed" if passed else "failed"
+
+            conn.execute(
+                "UPDATE dispatches SET status = ?, exit_code = ?, session_id = ?, actual_model = ?, "
+                "commit_sha = ?, summary = ?, reason_code = ?, reason_zh = ?, verify_failure_json = ?, "
+                "stats_json = ?, ended_at = ? WHERE dispatch_id = ?",
+                (
+                    disp_status, exit_code, session_id or None, actual_model or None,
+                    commit_sha or None, summary or None, code_norm, zh_norm,
+                    _json_dumps(verify_failure) if verify_failure else None,
+                    _json_dumps(stats) if stats else None, now, dispatch_id,
+                ),
+            )
+
+            # Only advance task state if this dispatch is still the active dispatch
+            if task["active_dispatch_id"] == dispatch_id:
+                if run["status"] == "cancelled":
+                    conn.execute(
+                        "UPDATE tasks SET status = 'cancelled', active_dispatch_id = NULL, "
+                        "reason_code = 'task_cancelled', reason_zh = '已取消', ended_at = ?, updated_at = ? "
+                        "WHERE run_id = ? AND card_id = ?",
+                        (now, now, run_id, card_id),
+                    )
+                elif passed:
+                    conn.execute(
+                        "UPDATE tasks SET status = 'passed', active_dispatch_id = NULL, commit_sha = ?, "
+                        "reason_code = 'completed', reason_zh = '已完成', verify_failure_json = NULL, "
+                        "delivery_json = ?, ended_at = ?, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                        (
+                            commit_sha or None,
+                            _json_dumps(delivery) if delivery else None,
+                            now, now, run_id, card_id,
+                        ),
+                    )
+                    self._append_event(
+                        conn, pending,
+                        kind="worker_handback", project_id=run["project_id"], task_ref=run["task_ref"],
+                        sender_role=disp["role"], text=f"{disp['role']} 完成 {card_id}",
+                        meta={"cardId": card_id, "dispatchId": dispatch_id, "commitSha": commit_sha},
+                    )
+                else:
+                    infra = code_norm == "headless_runner_interrupted" and int(task["infra_retries"]) < MAX_INFRA_RETRIES
+                    can_retry = (
+                        code_norm not in NON_RETRYABLE_REASONS
+                        and int(task["attempt"]) < int(task["max_attempts"])
+                    )
+                    if infra:
+                        # Do not burn a worker attempt on daemon restart interruption
+                        conn.execute(
+                            "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
+                            "attempt = MAX(0, attempt - 1), infra_retries = infra_retries + 1, "
+                            "reason_code = ?, reason_zh = ?, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                            (code_norm, zh_norm, now, run_id, card_id),
+                        )
+                    elif can_retry:
+                        conn.execute(
+                            "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, "
+                            "reason_code = ?, reason_zh = ?, verify_failure_json = ?, updated_at = ? "
+                            "WHERE run_id = ? AND card_id = ?",
+                            (
+                                code_norm, zh_norm,
+                                _json_dumps(verify_failure) if verify_failure else None,
+                                now, run_id, card_id,
+                            ),
+                        )
+                    else:
+                        term_state = "blocked_failed" if code_norm in NON_RETRYABLE_REASONS else "failed_exhausted"
+                        conn.execute(
+                            "UPDATE tasks SET status = ?, active_dispatch_id = NULL, "
+                            "reason_code = ?, reason_zh = ?, verify_failure_json = ?, ended_at = ?, updated_at = ? "
+                            "WHERE run_id = ? AND card_id = ?",
+                            (
+                                term_state, code_norm, zh_norm,
+                                _json_dumps(verify_failure) if verify_failure else None,
+                                now, now, run_id, card_id,
+                            ),
+                        )
+                        self._cascade_upstream_failure(conn, run_id, now)
+                    self._append_event(
+                        conn, pending,
+                        kind="worker_blocked", project_id=run["project_id"], task_ref=run["task_ref"],
+                        sender_role=disp["role"], text=f"{disp['role']} 在 {card_id} 失败：{zh_norm}",
+                        meta={"cardId": card_id, "dispatchId": dispatch_id, "reasonCode": code_norm},
+                    )
+
+            self._recompute_run_status(conn, pending, run_id, now)
+            return self._project_run_detail_conn(conn, run["task_ref"])
+
+    def _cascade_upstream_failure(self, conn: sqlite3.Connection, run_id: str, now: str) -> None:
+        while True:
+            rows = conn.execute("SELECT card_id, status, depends_on_json FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
+            failed_ids = {r["card_id"] for r in rows if r["status"] in ("failed_exhausted", "blocked_failed", "cancelled")}
+            changed = False
+            for r in rows:
+                if r["status"] != "queued":
+                    continue
+                deps = _json_loads(r["depends_on_json"], [])
+                if any(d in failed_ids for d in deps):
+                    conn.execute(
+                        "UPDATE tasks SET status = 'blocked_failed', reason_code = 'upstream_dependency_failed', "
+                        "reason_zh = '上游依赖卡未通过', ended_at = ?, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                        (now, now, run_id, r["card_id"]),
+                    )
+                    changed = True
+            if not changed:
+                break
+
+    def _recompute_run_status(
+        self,
+        conn: sqlite3.Connection,
+        pending: list[dict[str, Any]],
+        run_id: str,
+        now: str,
+    ) -> None:
+        run = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if not run or run["status"] in ("pending_approval", "accepted", "cancelled"):
+            return
+        tasks = conn.execute("SELECT status FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
+        states = [t["status"] for t in tasks]
+        if any(s in ("queued", "running", "verifying") for s in states):
+            new_status = "running"
+        else:
+            passed_cnt = sum(1 for s in states if s == "passed")
+            if passed_cnt == len(states) and len(states) > 0:
+                new_status = "ready_to_accept"
+            elif passed_cnt > 0 and bool(run["allow_partial"]):
+                new_status = "ready_to_accept"
+            else:
+                new_status = "failed"
+        if new_status != run["status"]:
+            conn.execute("UPDATE runs SET status = ?, updated_at = ? WHERE run_id = ?", (new_status, now, run_id))
+            conn.execute("UPDATE projects SET updated_at = ? WHERE project_id = ?", (now, run["project_id"]))
+            self._append_event(
+                conn, pending,
+                kind="workbench_sync", project_id=run["project_id"], task_ref=run["task_ref"],
+                text=f"任务状态更新为 {new_status}", meta={"status": new_status},
+            )
+
+    def is_dispatch_cancelled(self, dispatch_id: str) -> bool:
+        """Lightweight single-row check used by worker threads."""
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT d.status AS d_status, r.status AS r_status FROM dispatches d "
+                "JOIN runs r ON r.run_id = d.run_id WHERE d.dispatch_id = ?",
+                (dispatch_id,),
+            ).fetchone()
+            if not row:
+                return True
+            return row["d_status"] == "cancelled" or row["r_status"] == "cancelled"
+
+    def fail_unclaimable_tasks(self, available_roles: set[str]) -> int:
+        """Mark queued cards whose remaining eligible roles have zero ready CLIs so runs never stall forever."""
+        now = utcnow()
+        changed_count = 0
+        with self._tx() as (conn, pending):
+            runs = conn.execute("SELECT * FROM runs WHERE status = 'running' AND deleted = 0").fetchall()
+            for run in runs:
+                run_id = run["run_id"]
+                tasks = conn.execute("SELECT * FROM tasks WHERE run_id = ? ORDER BY ordinal ASC", (run_id,)).fetchall()
+                status_by_id = {t["card_id"]: t["status"] for t in tasks}
+                run_touched = False
+                for t in tasks:
+                    if t["status"] != "queued":
+                        continue
+                    deps = _json_loads(t["depends_on_json"], [])
+                    if any(status_by_id.get(d) != "passed" for d in deps):
+                        continue
+                    eligible = set(_json_loads(t["eligible_roles_json"], list(SUPPORTED_ROLES)))
+                    excluded = set(_json_loads(t["excluded_roles_json"], []))
+                    remaining = eligible - excluded
+                    if not (remaining & available_roles):
+                        conn.execute(
+                            "UPDATE tasks SET status = 'blocked_failed', active_dispatch_id = NULL, "
+                            "reason_code = 'headless_launch_failed', reason_zh = '无可用就绪 CLI 角色可执行该卡片', "
+                            "ended_at = ?, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                            (now, now, run_id, t["card_id"]),
+                        )
+                        self._append_event(
+                            conn, pending,
+                            kind="worker_blocked", project_id=run["project_id"], task_ref=run["task_ref"],
+                            text=f"卡片 {t['card_id']} 无可用 CLI 角色，已标记失败",
+                            meta={"cardId": t["card_id"], "reasonCode": "headless_launch_failed"},
+                        )
+                        run_touched = True
+                        changed_count += 1
+                if run_touched:
+                    self._cascade_upstream_failure(conn, run_id, now)
+                    self._recompute_run_status(conn, pending, run_id, now)
+        return changed_count
+
+    def recover_orphaned_dispatches(
+        self,
+        *,
+        is_pid_alive: Callable[[int], bool] | None = None,
+        current_incarnation_id: str = "",
+    ) -> tuple[int, list[int]]:
+        """On daemon startup, settle ALL prior-incarnation running dispatches and return orphan PIDs to kill."""
+        with self._read() as conn:
+            stale = conn.execute(
+                "SELECT dispatch_id, pid, incarnation_id FROM dispatches WHERE status IN ('running','verifying')"
+            ).fetchall()
+        recovered = 0
+        orphan_pids: list[int] = []
+        for row in stale:
+            inc = str(row["incarnation_id"] or "")
+            if current_incarnation_id and inc == current_incarnation_id:
+                continue
+            pid = row["pid"]
+            if pid and (is_pid_alive is None or is_pid_alive(int(pid))):
+                orphan_pids.append(int(pid))
+            self.finish_dispatch(row["dispatch_id"], passed=False, reason_code="headless_runner_interrupted")
+            recovered += 1
+        return recovered, orphan_pids
+
+    # ── Task management actions (cancel / retry_card / accept / archive / rename / delete / move) ──
+
+    def _resolve_run_row(self, conn: sqlite3.Connection, ref: str) -> sqlite3.Row | None:
+        clean = str(ref or "").strip()
+        if not clean:
+            return None
+        return conn.execute(
+            "SELECT * FROM runs WHERE (task_ref = ? OR request_id = ? OR run_id = ?) AND deleted = 0",
+            (clean, clean, clean),
+        ).fetchone()
+
+    def cancel_run(self, ref: str, *, reason: str = "task_cancelled") -> tuple[dict[str, Any], list[int], list[str]]:
+        """Cancel a run atomically and return (detail, active_pids_to_terminate, cancelled_dispatch_ids)."""
+        now = utcnow()
+        pids: list[int] = []
+        cancelled_ids: list[str] = []
+        with self._tx() as (conn, pending):
+            row = self._resolve_run_row(conn, ref)
+            if not row:
+                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+            if row["status"] == "accepted":
+                raise StoreError("cannot_cancel_accepted", "已验收合入的任务不能取消", status=409)
+            run_id = row["run_id"]
+            for d in conn.execute(
+                "SELECT dispatch_id, pid FROM dispatches WHERE run_id = ? AND status IN ('running','verifying')",
+                (run_id,),
+            ).fetchall():
+                cancelled_ids.append(str(d["dispatch_id"]))
+                if d["pid"]:
+                    pids.append(int(d["pid"]))
+                self.clear_live_progress(d["dispatch_id"])
+            conn.execute(
+                "UPDATE dispatches SET status = 'cancelled', reason_code = 'task_cancelled', reason_zh = '已取消', "
+                "ended_at = ? WHERE run_id = ? AND status IN ('running','verifying')",
+                (now, run_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'cancelled', active_dispatch_id = NULL, "
+                "reason_code = 'task_cancelled', reason_zh = '已取消', ended_at = ?, updated_at = ? "
+                "WHERE run_id = ? AND status IN ('queued','running','verifying')",
+                (now, now, run_id),
+            )
+            conn.execute("UPDATE runs SET status = 'cancelled', updated_at = ? WHERE run_id = ?", (now, run_id))
+            if row["request_id"]:
+                conn.execute(
+                    "UPDATE approvals SET outcome = 'cancelled', decided_at = COALESCE(decided_at, ?) WHERE request_id = ?",
+                    (now, row["request_id"]),
+                )
+            self._append_event(
+                conn, pending,
+                kind="workbench_sync", project_id=row["project_id"], task_ref=row["task_ref"],
+                text=f"任务已取消 ({reason})", meta={"status": "cancelled", "reason": reason},
+            )
+            detail = self._project_run_detail_conn(conn, row["task_ref"])
+        return detail, pids, cancelled_ids
+
+    def retry_card(self, ref: str, *, card_id: str, exclude_role: str = "") -> tuple[dict[str, Any], list[int], list[str]]:
+        now = utcnow()
+        pids: list[int] = []
+        cancelled_ids: list[str] = []
+        with self._tx() as (conn, pending):
+            row = self._resolve_run_row(conn, ref)
+            if not row:
+                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+            if row["status"] == "pending_approval":
+                raise StoreError("cannot_retry_unapproved", "待批准任务请先批准开工", status=409)
+            if row["status"] in ("accepted", "cancelled"):
+                raise StoreError("run_already_terminal", "已验收或已取消的任务无法重试单卡", status=409)
+            run_id = row["run_id"]
+            task = conn.execute("SELECT * FROM tasks WHERE run_id = ? AND card_id = ?", (run_id, card_id)).fetchone()
+            if not task:
+                raise StoreError("card_not_found", f"未找到卡片: {card_id}", status=404)
+
+            # Check cross-run write-path conflict if reopening a non-running run
+            if row["status"] != "running":
+                card_paths = _json_loads(task["paths_json"], [])
+                other_active = conn.execute(
+                    "SELECT r.task_ref, t.card_id, t.paths_json FROM tasks t JOIN runs r ON r.run_id = t.run_id "
+                    "WHERE r.project_id = ? AND r.run_id != ? AND r.deleted = 0 "
+                    "AND r.status IN ('pending_approval','running','ready_to_accept') "
+                    "AND t.status IN ('queued','running','verifying','passed')",
+                    (row["project_id"], run_id),
+                ).fetchall()
+                for at in other_active:
+                    if _path_lists_overlap(card_paths, _json_loads(at["paths_json"], [])):
+                        raise StoreError(
+                            "active_write_paths_conflict",
+                            f"重试路径与任务 {at['task_ref']} ({at['card_id']}) 冲突",
+                            status=409,
+                            details={"conflictingTaskRefs": [at["task_ref"]]},
+                        )
+
+            if task["active_dispatch_id"]:
+                cancelled_ids.append(str(task["active_dispatch_id"]))
+                d = conn.execute("SELECT pid FROM dispatches WHERE dispatch_id = ?", (task["active_dispatch_id"],)).fetchone()
+                if d and d["pid"]:
+                    pids.append(int(d["pid"]))
+                self.clear_live_progress(task["active_dispatch_id"])
+                conn.execute(
+                    "UPDATE dispatches SET status = 'cancelled', reason_code = 'pool_card_retry_requested', "
+                    "reason_zh = '人工单卡重试切池', ended_at = ? WHERE dispatch_id = ?",
+                    (now, task["active_dispatch_id"]),
+                )
+            excluded = set(_json_loads(task["excluded_roles_json"], []))
+            if exclude_role:
+                excluded.add(exclude_role.strip().lower())
+            elif task["assigned_role"]:
+                excluded.add(str(task["assigned_role"]).lower())
+            eligible = _json_loads(task["eligible_roles_json"], list(SUPPORTED_ROLES))
+            if not (set(eligible) - excluded):
+                excluded = set()  # reset exclusions if all roles exhausted
+            new_max = max(int(task["max_attempts"]), int(task["attempt"]) + 1)
+            conn.execute(
+                "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
+                "delivery_json = NULL, verify_failure_json = NULL, excluded_roles_json = ?, "
+                "max_attempts = ?, reason_code = 'pool_card_retry_requested', reason_zh = '人工单卡重试切池', "
+                "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                (_json_dumps(sorted(excluded)), new_max, now, run_id, card_id),
+            )
+            # Re-open ONLY downstream cards whose upstream_dependency_failed block is now cleared
+            # (i.e., none of their dependencies remain failed_exhausted/blocked_failed/cancelled)
+            while True:
+                all_rows = conn.execute("SELECT card_id, status, reason_code, depends_on_json FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
+                bad_ids = {r["card_id"] for r in all_rows if r["status"] in ("failed_exhausted", "blocked_failed", "cancelled")}
+                reopened = False
+                for r in all_rows:
+                    if r["status"] == "blocked_failed" and r["reason_code"] == "upstream_dependency_failed":
+                        deps = _json_loads(r["depends_on_json"], [])
+                        if not any(d in bad_ids for d in deps):
+                            conn.execute(
+                                "UPDATE tasks SET status = 'queued', reason_code = NULL, reason_zh = NULL, "
+                                "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                                (now, run_id, r["card_id"]),
+                            )
+                            reopened = True
+                if not reopened:
+                    break
+            conn.execute("UPDATE runs SET status = 'running', updated_at = ? WHERE run_id = ?", (now, run_id))
+            self._append_event(
+                conn, pending,
+                kind="workbench_sync", project_id=row["project_id"], task_ref=row["task_ref"],
+                text=f"重新排队卡片 {card_id}", meta={"cardId": card_id, "excludedRoles": sorted(excluded)},
+            )
+            detail = self._project_run_detail_conn(conn, row["task_ref"])
+        return detail, pids, cancelled_ids
+
+    def mark_run_accepted(self, ref: str, *, merge_result: dict[str, Any]) -> dict[str, Any]:
+        now = utcnow()
+        final_req = f"final-{uuid.uuid4().hex[:24]}"
+        with self._tx() as (conn, pending):
+            row = self._resolve_run_row(conn, ref)
+            if not row:
+                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+            if row["status"] == "accepted":
+                return self._project_run_detail_conn(conn, row["task_ref"])
+            if row["status"] != "ready_to_accept":
+                raise StoreError("task_not_collect_ready", f"任务当前状态 ({row['status']}) 不可验收合入", status=409)
+            conn.execute(
+                "UPDATE runs SET status = 'accepted', final_request_id = ?, merge_result_json = ?, updated_at = ? "
+                "WHERE run_id = ?",
+                (final_req, _json_dumps(merge_result), now, row["run_id"]),
+            )
+            conn.execute(
+                "INSERT INTO approvals(request_id, task_ref, project_id, kind, title, outcome, summary, payload_json, created_at, decided_at) "
+                "VALUES (?, ?, ?, 'final_accept', ?, 'approved', ?, ?, ?, ?)",
+                (
+                    final_req, row["task_ref"], row["project_id"], row["title"],
+                    f"已合入 {len(merge_result.get('mergedCards') or [])} 张通过卡",
+                    _json_dumps(merge_result), now, now,
+                ),
+            )
+            self._append_event(
+                conn, pending,
+                kind="approval_decided", project_id=row["project_id"], task_ref=row["task_ref"],
+                text=f"任务 {row['task_ref']} 验收合入完成",
+                meta={"finalRequestId": final_req, "status": "accepted", "outcome": "approved"},
+            )
+            return self._project_run_detail_conn(conn, row["task_ref"])
+
+    def update_run_meta(
+        self,
+        ref: str,
+        *,
+        action: str,
+        title: str = "",
+        target_project_id: str = "",
+    ) -> dict[str, Any]:
+        now = utcnow()
+        with self._tx() as (conn, pending):
+            row = self._resolve_run_row(conn, ref)
+            if not row:
+                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+            run_id = row["run_id"]
+            if action == "rename":
+                if not title.strip():
+                    raise StoreError("title_required", "标题不能为空")
+                conn.execute("UPDATE runs SET title = ?, updated_at = ? WHERE run_id = ?", (title.strip()[:160], now, run_id))
+            elif action == "archive":
+                conn.execute("UPDATE runs SET archived = 1, updated_at = ? WHERE run_id = ?", (now, run_id))
+            elif action == "unarchive":
+                conn.execute("UPDATE runs SET archived = 0, updated_at = ? WHERE run_id = ?", (now, run_id))
+            elif action == "delete":
+                if row["status"] in ("pending_approval", "running"):
+                    raise StoreError("cannot_delete_active_task", "进行中的任务请先取消", status=409)
+                conn.execute("UPDATE runs SET deleted = 1, updated_at = ? WHERE run_id = ?", (now, run_id))
+            elif action == "move":
+                if row["status"] in ("pending_approval", "running"):
+                    raise StoreError("cannot_move_active_task", "进行中的任务不能移动项目", status=409)
+                proj = conn.execute("SELECT project_id FROM projects WHERE project_id = ? AND archived = 0", (target_project_id,)).fetchone()
+                if not proj:
+                    raise StoreError("project_not_found", "目标项目不存在", status=404)
+                conn.execute("UPDATE runs SET project_id = ?, updated_at = ? WHERE run_id = ?", (target_project_id, now, run_id))
+            else:
+                raise StoreError("unsupported_action", f"不支持的操作: {action}")
+            self._append_event(
+                conn, pending,
+                kind="workbench_sync", project_id=row["project_id"], task_ref=row["task_ref"],
+                text=f"任务操作 {action}", meta={"action": action},
+            )
+            updated = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            return self._task_state_row(updated)
+
+    # ── Messages & Approvals ───────────────────────────────────────────────────
+
+    def add_message(self, task_ref: str, *, project_id: str = "", sender_role: str = "user", msg_kind: str = "user_followup", body: str) -> dict[str, Any]:
+        clean = str(body or "").strip()
+        if not clean:
+            raise StoreError("message_empty", "消息不能为空")
+        now = utcnow()
+        with self._tx() as (conn, pending):
+            row = self._resolve_run_row(conn, task_ref)
+            pid = project_id or (row["project_id"] if row else "")
+            ref = row["task_ref"] if row else task_ref
+            cur = conn.execute(
+                "INSERT INTO messages(project_id, task_ref, sender_role, msg_kind, body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (pid, ref, sender_role, msg_kind, clean, now),
+            )
+            msg = {
+                "id": int(cur.lastrowid),
+                "projectId": pid,
+                "taskRef": ref,
+                "senderRole": sender_role,
+                "sender_role": sender_role,
+                "msgKind": msg_kind,
+                "msg_kind": msg_kind,
+                "kind": msg_kind,
+                "body": clean,
+                "createdAt": now,
+                "created_at": now,
+            }
+            if row:
+                conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, row["run_id"]))
+            self._append_event(
+                conn, pending,
+                kind="user_followup" if sender_role == "user" else "lead_summary",
+                project_id=pid, task_ref=ref, sender_role=sender_role, text=clean[:400],
+                meta={"messageId": msg["id"]},
+            )
+            return msg
+
+    def list_messages(self, task_ref: str, *, since_id: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM messages WHERE task_ref = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                (task_ref, int(since_id), int(limit)),
+            ).fetchall()
+            return [
+                {
+                    "id": int(r["id"]),
+                    "projectId": r["project_id"],
+                    "taskRef": r["task_ref"],
+                    "senderRole": r["sender_role"],
+                    "sender_role": r["sender_role"],
+                    "msgKind": r["msg_kind"],
+                    "msg_kind": r["msg_kind"],
+                    "kind": r["msg_kind"],
+                    "body": r["body"],
+                    "createdAt": r["created_at"],
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def record_admin_approval(
+        self,
+        *,
+        request_id: str,
+        kind: str,
+        title: str,
+        summary: str = "",
+        outcome: str = "approved",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        now = utcnow()
+        with self._tx() as (conn, _):
+            conn.execute(
+                "INSERT OR REPLACE INTO approvals(request_id, task_ref, project_id, kind, title, outcome, summary, payload_json, created_at, decided_at) "
+                "VALUES (?, '', '', ?, ?, ?, ?, ?, ?, ?)",
+                (request_id, kind, title[:160], outcome, summary[:400], _json_dumps(payload or {}), now, now),
+            )
+
+    def list_approvals(self, *, limit: int = 30, outcome: str = "all", project_id: str = "", task_ref: str = "") -> list[dict[str, Any]]:
+        with self._read() as conn:
+            clauses = ["1=1"]
+            params: list[Any] = []
+            if outcome and outcome != "all":
+                clauses.append("outcome = ?")
+                params.append(outcome)
+            if project_id:
+                clauses.append("project_id = ?")
+                params.append(project_id)
+            if task_ref:
+                clauses.append("(task_ref = ? OR request_id = ?)")
+                params.extend([task_ref, task_ref])
+            params.append(max(1, min(50, int(limit))))
+            rows = conn.execute(
+                f"SELECT * FROM approvals WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            kind_labels = {"dispatch": "开工审批", "final_accept": "终验合入", "policy": "策略变更"}
+            out_labels = {"queued": "待确认", "approved": "已通过", "used": "已使用", "rejected": "已拒绝", "expired": "已过期", "cancelled": "已取消"}
+            return [
+                {
+                    "request_id": r["request_id"],
+                    "requestId": r["request_id"],
+                    "id": r["request_id"],
+                    "taskRef": r["task_ref"],
+                    "projectId": r["project_id"],
+                    "title": r["title"],
+                    "kind": r["kind"],
+                    "kind_label": kind_labels.get(r["kind"], r["kind"]),
+                    "outcome": r["outcome"],
+                    "outcome_label": out_labels.get(r["outcome"], r["outcome"]),
+                    "decided_at": _iso_to_epoch_sec(r["decided_at"] or r["created_at"]),
+                    "decidedAt": r["decided_at"] or r["created_at"],
+                    "summary": r["summary"],
+                }
+                for r in rows
+            ]
+
+    # ── Projections matching window/kimi_vendor & scripts/teamup_cli.py ────────
+
+    def _task_state_row(self, r: sqlite3.Row) -> dict[str, Any]:
+        start_state_map = {
+            "pending_approval": "pending",
+            "running": "committed",
+            "ready_to_accept": "committed",
+            "accepted": "committed",
+            "failed": "committed",
+            "cancelled": "cancelled",
+        }
+        term = r["status"] if r["status"] in ("accepted", "failed", "cancelled") else None
+        return {
+            "task_id": r["task_ref"],
+            "project_id": r["project_id"],
+            "title": r["title"],
+            "display_title": r["title"],
+            "archived": bool(r["archived"]),
+            "deleted": bool(r["deleted"]),
+            "request_id": r["request_id"] or "",
+            "start_state": start_state_map.get(r["status"], "committed"),
+            "terminal_state": term,
+            "updated_at": r["updated_at"],
+            "last_activity_at": r["updated_at"],
+            "origin_deployment": DEPLOYMENT_ID,
+            "has_snapshot": True,
+        }
+
+    def task_states_map(self, *, include_archived: bool = True) -> dict[str, dict[str, Any]]:
+        with self._read() as conn:
+            sql = "SELECT * FROM runs WHERE deleted = 0"
+            if not include_archived:
+                sql += " AND archived = 0"
+            sql += " ORDER BY updated_at DESC"
+            return {r["task_ref"]: self._task_state_row(r) for r in conn.execute(sql).fetchall()}
+
+    def list_runs(self, *, archived: bool = False, project_id: str = "") -> list[dict[str, Any]]:
+        with self._read() as conn:
+            clauses = ["deleted = 0", "archived = ?"]
+            params: list[Any] = [1 if archived else 0]
+            if project_id:
+                clauses.append("project_id = ?")
+                params.append(project_id)
+            rows = conn.execute(
+                f"SELECT * FROM runs WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC",
+                params,
+            ).fetchall()
+            out = []
+            for r in rows:
+                tasks = conn.execute("SELECT status FROM tasks WHERE run_id = ?", (r["run_id"],)).fetchall()
+                counts = self._counts_from_states([t["status"] for t in tasks])
+                out.append({
+                    "taskRef": r["task_ref"],
+                    "projectId": r["project_id"],
+                    "title": r["title"],
+                    "startRequestId": r["request_id"],
+                    "startState": "pending" if r["status"] == "pending_approval" else "committed",
+                    "archived": bool(r["archived"]),
+                    "originDeployment": DEPLOYMENT_ID,
+                    "active": r["status"] in ("pending_approval", "running", "ready_to_accept"),
+                    "phase": self._run_phase(r["status"]),
+                    "collectReady": r["status"] == "ready_to_accept",
+                    "counts": counts,
+                })
+            return out
+
+    def get_active_summary(self) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        with self._read() as conn:
+            runs = conn.execute(
+                "SELECT * FROM runs WHERE deleted = 0 AND archived = 0 "
+                "AND status IN ('pending_approval','running','ready_to_accept') ORDER BY updated_at DESC"
+            ).fetchall()
+            active_tasks = []
+            for r in runs:
+                tasks = conn.execute("SELECT status FROM tasks WHERE run_id = ?", (r["run_id"],)).fetchall()
+                counts = self._counts_from_states([t["status"] for t in tasks])
+                stage_map = {
+                    "pending_approval": "待批准",
+                    "running": "执行中",
+                    "ready_to_accept": "待验收",
+                }
+                active_tasks.append({
+                    "taskRef": r["task_ref"],
+                    "projectId": r["project_id"],
+                    "title": r["title"],
+                    "phase": self._run_phase(r["status"]),
+                    "stageLabel": stage_map.get(r["status"], r["status"]),
+                    "leadRole": r["lead_role"],
+                    "collectReady": r["status"] == "ready_to_accept",
+                    "hasPendingFinal": r["status"] == "ready_to_accept",
+                    "counts": counts,
+                })
+            running_roles: dict[str, dict[str, Any]] = {}
+            for d in conn.execute(
+                "SELECT d.role, d.card_id, d.status, r.task_ref FROM dispatches d "
+                "JOIN runs r ON r.run_id = d.run_id WHERE d.status IN ('running','verifying')"
+            ).fetchall():
+                running_roles[d["role"]] = {
+                    "taskRef": d["task_ref"],
+                    "cardId": d["card_id"],
+                    "state": "verifying" if d["status"] == "verifying" else "executing",
+                }
+            return active_tasks, running_roles
+
+    @staticmethod
+    def _counts_from_states(states: list[str]) -> dict[str, int]:
+        return {
+            "total": len(states),
+            "green": sum(1 for s in states if s == "passed"),
+            "red": sum(1 for s in states if s in ("failed_exhausted", "blocked_failed", "cancelled")),
+            "running": sum(1 for s in states if s in ("running", "verifying")),
+            "queued": sum(1 for s in states if s == "queued"),
+        }
+
+    @staticmethod
+    def _run_phase(status: str) -> str:
+        return {
+            "pending_approval": "pending_approval",
+            "running": "open",
+            "ready_to_accept": "collect_ready",
+            "accepted": "accepted",
+            "failed": "failed",
+            "cancelled": "cancelled",
+        }.get(status, status)
+
+    def get_run_detail(self, ref: str) -> dict[str, Any] | None:
+        with self._read() as conn:
+            row = self._resolve_run_row(conn, ref)
+            if not row:
+                return None
+            return self._project_run_detail_conn(conn, row["task_ref"])
+
+    def _project_run_detail_conn(self, conn: sqlite3.Connection, task_ref: str) -> dict[str, Any]:
+        run = conn.execute("SELECT * FROM runs WHERE task_ref = ?", (task_ref,)).fetchone()
+        tasks = conn.execute("SELECT * FROM tasks WHERE run_id = ? ORDER BY ordinal ASC", (run["run_id"],)).fetchall()
+        cards_out = []
+        branches_out = []
+        states = []
+        for t in tasks:
+            states.append(t["status"])
+            dispatches = conn.execute(
+                "SELECT * FROM dispatches WHERE run_id = ? AND card_id = ? ORDER BY attempt ASC, started_at ASC",
+                (run["run_id"], t["card_id"]),
+            ).fetchall()
+            ui_status = {
+                "queued": "queued",
+                "running": "executing",
+                "verifying": "verifying",
+                "passed": "passed",
+                "failed_exhausted": "failed_exhausted",
+                "blocked_failed": "blocked_non_retryable",
+                "cancelled": "blocked_non_retryable",
+            }.get(t["status"], t["status"])
+            runs_list = []
+            for d in dispatches:
+                d_vf = _json_loads(d["verify_failure_json"], None)
+                runs_list.append({
+                    "dispatchId": d["dispatch_id"],
+                    "attempt": int(d["attempt"]),
+                    "kind": d["kind"],
+                    "role": d["role"],
+                    "status": "executing" if d["status"] == "running" else d["status"],
+                    "startedAt": _iso_to_epoch_ms(d["started_at"]),
+                    "endedAt": _iso_to_epoch_ms(d["ended_at"]),
+                    "startedAtIso": d["started_at"],
+                    "endedAtIso": d["ended_at"],
+                    "commitSha": d["commit_sha"],
+                    "actualModel": d["actual_model"],
+                    "reasonCode": d["reason_code"],
+                    "reasonZh": d["reason_zh"],
+                    **({"verifyFailure": d_vf} if d_vf else {}),
+                })
+            live_prog = self.get_live_progress(t["active_dispatch_id"]) if t["status"] in ("running", "verifying") else None
+            vf = _json_loads(t["verify_failure_json"], None)
+            delivery = _json_loads(t["delivery_json"], None)
+            card_obj = {
+                "cardId": t["card_id"],
+                "title": t["title"],
+                "summary": t["summary"],
+                "paths": _json_loads(t["paths_json"], []),
+                "dependsOn": _json_loads(t["depends_on_json"], []),
+                "status": ui_status,
+                "assignedRole": t["assigned_role"],
+                "eligibleRoles": _json_loads(t["eligible_roles_json"], []),
+                "attempt": int(t["attempt"]),
+                "maxAttempts": int(t["max_attempts"]),
+                "startedAt": _iso_to_epoch_ms(t["started_at"]),
+                "endedAt": _iso_to_epoch_ms(t["ended_at"]),
+                "commitSha": t["commit_sha"],
+                "branchName": t["branch_name"],
+                "worktreePath": t["worktree_path"],
+                "reasonCode": t["reason_code"],
+                "reasonZh": t["reason_zh"],
+                "runs": runs_list,
+                **({"verifyFailure": vf} if vf else {}),
+                **({"delivery": delivery} if delivery else {}),
+                **({"liveProgress": live_prog} if live_prog else {}),
+            }
+            cards_out.append(card_obj)
+            branches_out.append({
+                "role": t["assigned_role"] or t["card_id"],
+                "cardId": t["card_id"],
+                "state": ui_status,
+                "writeRequired": True,
+                "handedBack": t["status"] == "passed",
+                "commitSha": t["commit_sha"],
+                "receipts": [],
+            })
+
+        counts = self._counts_from_states(states)
+        pool_terminal = all(s in TERMINAL_TASK_STATES for s in states) and len(states) > 0
+        passed_cnt = counts["green"]
+        failed_cnt = counts["red"]
+        partial_success = pool_terminal and passed_cnt > 0 and failed_cnt > 0
+        collect_ready = run["status"] == "ready_to_accept"
+        final_approval = None
+        if run["status"] in ("ready_to_accept", "accepted"):
+            exp_iso = (datetime.now(timezone.utc) + timedelta(hours=24)).replace(microsecond=0).isoformat()
+            final_approval = {
+                "requestId": run["final_request_id"] or f"final-{run['run_id'][:24]}",
+                "state": "approved" if run["status"] == "accepted" else "pending_human_approval",
+                "canReapply": run["status"] == "ready_to_accept",
+                "expiresAt": exp_iso,
+            }
+        by_role: dict[str, dict[str, Any]] = {}
+        for c in cards_out:
+            r_name = c.get("assignedRole")
+            if r_name:
+                by_role[r_name] = {
+                    "cardId": c["cardId"],
+                    "status": c["status"],
+                    "attempt": c["attempt"],
+                }
+        return {
+            "runId": run["run_id"],
+            "taskRef": run["task_ref"],
+            "projectId": run["project_id"],
+            "title": run["title"],
+            "scope": run["scope"],
+            "leadRole": run["lead_role"],
+            "baseCommit": run["base_commit"],
+            "archived": bool(run["archived"]),
+            "startRequestId": run["request_id"],
+            "startState": "pending" if run["status"] == "pending_approval" else (
+                "cancelled" if run["status"] == "cancelled" else "committed"
+            ),
+            "terminalState": run["status"] if run["status"] in TERMINAL_RUN_STATES else None,
+            "originDeployment": DEPLOYMENT_ID,
+            "status": run["status"],
+            "phase": self._run_phase(run["status"]),
+            "collectReady": collect_ready,
+            "poolTerminal": pool_terminal,
+            "poolAllowsPartial": bool(run["allow_partial"]),
+            "partialSuccess": partial_success,
+            "passedCount": passed_cnt,
+            "failedCount": failed_cnt,
+            "totalCards": counts["total"],
+            "cards": cards_out,
+            "branches": branches_out,
+            "finalApproval": final_approval,
+            "dispatchPool": {
+                "mode": "dynamic_pool",
+                "terminal": pool_terminal,
+                "counts": {
+                    **counts,
+                    "claimed": counts["running"] + counts["green"] + counts["red"],
+                    "unclaimed": counts["queued"],
+                    "rework": 0,
+                },
+                "byRole": by_role,
+                "cards": cards_out,
+            },
+            "mergeResult": _json_loads(run["merge_result_json"], None),
+            "createdAt": run["created_at"],
+            "updatedAt": run["updated_at"],
+        }
+
+    def get_retry_failed_spec(self, ref: str) -> dict[str, Any]:
+        with self._read() as conn:
+            row = self._resolve_run_row(conn, ref)
+            if not row:
+                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+            failed_rows = conn.execute(
+                "SELECT * FROM tasks WHERE run_id = ? AND status IN ('failed_exhausted','blocked_failed') ORDER BY ordinal ASC",
+                (row["run_id"],),
+            ).fetchall()
+            if not failed_rows:
+                raise StoreError("no_failed_cards", "该任务没有失败卡片可重试", status=409)
+            cards = [
+                {
+                    "cardId": t["card_id"],
+                    "title": t["title"],
+                    "summary": t["summary"],
+                    "paths": _json_loads(t["paths_json"], []),
+                    "dependsOn": [d for d in _json_loads(t["depends_on_json"], []) if any(f["card_id"] == d for f in failed_rows)],
+                    "eligibleRoles": _json_loads(t["eligible_roles_json"], list(SUPPORTED_ROLES)),
+                    "verifyCommands": _json_loads(t["verify_commands_json"], []),
+                    "verifyPythonPath": _json_loads(t["verify_python_path_json"], []),
+                    "timeoutSeconds": int(t["timeout_seconds"]),
+                    "maxAttempts": int(t["max_attempts"]),
+                }
+                for t in failed_rows
+            ]
+            return {
+                "ok": True,
+                "taskRef": row["task_ref"],
+                "projectId": row["project_id"],
+                "leadRole": row["lead_role"],
+                "spec": {
+                    "title": f"{row['title']}（失败卡重跑）",
+                    "scope": row["scope"],
+                    "cards": cards,
+                },
+            }
+
+    def get_card_record(self, ref: str, *, card_id: str = "", role: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
+        with self._read() as conn:
+            run = self._resolve_run_row(conn, ref)
+            if not run:
+                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+            proj = conn.execute("SELECT * FROM projects WHERE project_id = ?", (run["project_id"],)).fetchone()
+            tasks = conn.execute("SELECT * FROM tasks WHERE run_id = ? ORDER BY ordinal ASC", (run["run_id"],)).fetchall()
+            matched = []
+            for t in tasks:
+                if card_id and t["card_id"] == card_id:
+                    matched.append(t)
+                elif not card_id and role and t["assigned_role"] == role:
+                    matched.append(t)
+                elif not card_id and not role:
+                    matched.append(t)
+            if not matched:
+                raise StoreError("diff_unavailable", "未找到对应卡片记录", status=404)
+            if len(matched) > 1 and not card_id:
+                raise StoreError(
+                    "diff_card_selector_required",
+                    "存在多张卡片，请指定 cardId",
+                    status=409,
+                    details={"cards": [m["card_id"] for m in matched]},
+                )
+            t = matched[0]
+            return (
+                {
+                    "runId": run["run_id"],
+                    "taskRef": run["task_ref"],
+                    "baseCommit": run["base_commit"],
+                    "project": self._project_dict(proj),
+                },
+                dict(t),
+            )

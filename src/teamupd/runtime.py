@@ -1,0 +1,704 @@
+"""Pluggable RuntimeAdapter + LocalWorktreeRuntime (A-grade default) & MicroVM stub.
+
+Hardened against every adversarial audit finding:
+- Unidirectional `exclusive_paths` containment (never matches parent dir to child file).
+- Resets worker-created git commits & pre-staged `git add -f` files back to base before scope check.
+- Rejects symlinks/NTFS reparse points inside changed files; preserves dotfiles (no `.lstrip("./")`).
+- Inherits upstream `dependsOn` passed commits into downstream worktrees cleanly.
+- Windows `.cmd`/`.bat` tool wrapping + safe allowlist + `cwd` containment + live cancellation in `run_verification`.
+- Binary-safe, lock-protected, `--check`-preflighted atomic `merge_commits` + nonce-isolated `export_bundle`.
+"""
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+import hashlib
+import os
+from pathlib import Path
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+from typing import Any, Callable, Protocol
+import uuid
+
+from trisession.dispatch_spec import normalize_exclusive_path
+from trisession.headless_job import run_headless_process
+from trisession.readable_diff import redact_secrets_only
+
+ALLOWED_VERIFY_EXECUTABLES = frozenset((
+    "python", "python.exe", "python3", "pytest", "pytest.exe",
+    "node", "node.exe", "npm", "npm.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd",
+    "npx", "npx.cmd", "tsc", "tsc.cmd", "vite", "vite.cmd",
+    "ruff", "ruff.exe", "mypy", "mypy.exe", "flake8", "flake8.exe",
+    "cargo", "cargo.exe", "go", "go.exe", "git", "git.exe",
+))
+
+
+def _git_exe() -> str:
+    found = shutil.which("git")
+    if found:
+        return found
+    for cand in (r"C:\Program Files\Git\cmd\git.exe", r"C:\Program Files (x86)\Git\cmd\git.exe"):
+        if Path(cand).is_file():
+            return cand
+    raise RuntimeError("git_not_found")
+
+
+def _run_git(cwd: Path, *args: str, check: bool = True, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C.UTF-8"}
+    proc = subprocess.run(
+        [_git_exe(), *args],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args[:2])} failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:400]}")
+    return proc
+
+
+def _run_git_bytes(cwd: Path, *args: str, check: bool = True, timeout: float = 60.0) -> subprocess.CompletedProcess[bytes]:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C.UTF-8"}
+    proc = subprocess.run(
+        [_git_exe(), *args],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        timeout=timeout,
+    )
+    if check and proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()[:400]
+        raise RuntimeError(f"git {' '.join(args[:2])} failed ({proc.returncode}): {err}")
+    return proc
+
+
+def _strip_dot_slash(rel: str) -> str:
+    s = rel.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
+def _path_within_allowed(rel: str, allowed_patterns: list[str]) -> bool:
+    """Unidirectional containment: changed file *rel* must be inside one of *allowed_patterns*."""
+    clean = _strip_dot_slash(rel)
+    if not clean or clean.startswith("/") or ".." in clean.split("/") or clean.casefold() == ".git" or clean.casefold().startswith(".git/"):
+        return False
+    low = clean.casefold()
+    for pat in allowed_patterns:
+        p = str(pat or "").strip().replace("\\", "/")
+        if p in ("*", ".", "./", "**"):
+            return True
+        if p.endswith("/**"):
+            p = p[:-3]
+        p = p.rstrip("/")
+        if not p:
+            continue
+        p_low = p.casefold()
+        if low == p_low or low.startswith(p_low + "/"):
+            return True
+    return False
+
+
+@dataclass
+class WorktreeHandle:
+    repo_path: Path
+    worktree_dir: Path
+    branch_name: str
+    base_commit: str
+    effective_base: str = ""
+    linked_mounts: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ScopedDiffResult:
+    ok: bool
+    changed_paths: list[str] = field(default_factory=list)
+    out_of_scope_paths: list[str] = field(default_factory=list)
+    commit_sha: str = ""
+    reason_code: str = ""
+    diff_stats: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class VerifyResult:
+    ok: bool
+    passed_count: int = 0
+    total_count: int = 0
+    reason_code: str = ""
+    failure: dict[str, Any] | None = None
+
+
+class RuntimeAdapter(Protocol):
+    name: str
+
+    def resolve_head_commit(self, repo_path: Path) -> str: ...
+    def prepare_worktree(
+        self,
+        repo_path: Path,
+        base_commit: str,
+        worktree_dir: Path,
+        branch_name: str,
+        shared_dirs: list[dict[str, str]] | None = None,
+        *,
+        upstream_commits: list[str] | None = None,
+    ) -> WorktreeHandle: ...
+    def run_verification(
+        self,
+        handle: WorktreeHandle,
+        commands: list[Any],
+        python_paths: list[str],
+        *,
+        timeout_default: int = 180,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> VerifyResult: ...
+    def commit_scoped_changes(
+        self,
+        handle: WorktreeHandle,
+        exclusive_paths: list[str],
+        message: str,
+    ) -> ScopedDiffResult: ...
+    def read_diff(
+        self,
+        repo_path: Path,
+        base_commit: str,
+        commit_sha: str,
+        *,
+        worktree_dir: Path | None = None,
+        file_filter: str = "",
+    ) -> dict[str, Any]: ...
+    def merge_commits(
+        self,
+        repo_path: Path,
+        base_commit: str,
+        cards: list[dict[str, Any]],
+    ) -> dict[str, Any]: ...
+    def export_bundle(self, repo_path: Path, base_commit: str, refs: dict[str, str]) -> dict[str, Any]: ...
+    def cleanup_worktree(self, handle: WorktreeHandle) -> None: ...
+
+
+class LocalWorktreeRuntime:
+    """A-grade local-first runtime: native Git worktrees + native verification + strict exclusive_paths gate."""
+
+    name = "local_worktree"
+
+    def __init__(self) -> None:
+        self._merge_lock = threading.Lock()
+
+    def resolve_head_commit(self, repo_path: Path) -> str:
+        return _run_git(repo_path, "rev-parse", "HEAD").stdout.strip()
+
+    def prepare_worktree(
+        self,
+        repo_path: Path,
+        base_commit: str,
+        worktree_dir: Path,
+        branch_name: str,
+        shared_dirs: list[dict[str, str]] | None = None,
+        *,
+        upstream_commits: list[str] | None = None,
+    ) -> WorktreeHandle:
+        repo_path = Path(repo_path).resolve()
+        worktree_dir = Path(worktree_dir).resolve()
+        if worktree_dir.exists():
+            self._remove_dir(worktree_dir)
+        worktree_dir.parent.mkdir(parents=True, exist_ok=True)
+        _run_git(repo_path, "worktree", "prune", check=False)
+        _run_git(repo_path, "worktree", "add", "-f", "-B", branch_name, str(worktree_dir), base_commit)
+
+        effective_base = base_commit
+        # Inherit upstream DAG dependency commits cleanly so downstream cards see upstream changes
+        if upstream_commits:
+            for up_sha in upstream_commits:
+                if not up_sha:
+                    continue
+                parent_chk = _run_git(repo_path, "rev-parse", "--verify", f"{up_sha}^", check=False)
+                diff_from = f"{up_sha}^" if parent_chk.returncode == 0 else base_commit
+                patch_bytes = _run_git_bytes(repo_path, "diff", "--binary", diff_from, up_sha).stdout
+                if not patch_bytes.strip():
+                    continue
+                with tempfile.NamedTemporaryFile("wb", suffix=".patch", delete=False) as tf:
+                    tf.write(patch_bytes)
+                    p_file = Path(tf.name)
+                try:
+                    _run_git(worktree_dir, "apply", "--3way", "--index", str(p_file))
+                finally:
+                    p_file.unlink(missing_ok=True)
+            diff_cached = _run_git(worktree_dir, "diff", "--cached", "--quiet", check=False)
+            if diff_cached.returncode != 0:
+                _run_git(
+                    worktree_dir,
+                    "-c", "user.name=Team Up Base",
+                    "-c", "user.email=teamup-base@localhost",
+                    "commit", "--no-verify", "-m", "teamup: inherit upstream DAG commits",
+                )
+                effective_base = _run_git(worktree_dir, "rev-parse", "HEAD").stdout.strip()
+
+        linked: list[str] = []
+        for item in shared_dirs or []:
+            target_rel = normalize_exclusive_path(str(item.get("target") or ""))
+            src_raw = str(item.get("source") or target_rel)
+            src_path = Path(src_raw) if Path(src_raw).is_absolute() else (repo_path / src_raw)
+            if not src_path.exists() or not src_path.is_dir():
+                continue
+            dst_path = worktree_dir / target_rel
+            if dst_path.exists() or os.path.lexists(dst_path):
+                continue
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            if self._link_directory(src_path.resolve(), dst_path):
+                linked.append(target_rel)
+
+        return WorktreeHandle(
+            repo_path=repo_path,
+            worktree_dir=worktree_dir,
+            branch_name=branch_name,
+            base_commit=base_commit,
+            effective_base=effective_base,
+            linked_mounts=linked,
+        )
+
+    @staticmethod
+    def _link_directory(src: Path, dst: Path) -> bool:
+        if os.name == "nt":
+            proc = subprocess.run(
+                ["cmd.exe", "/c", "mklink", "/J", str(dst), str(src)],
+                capture_output=True, text=True, timeout=15,
+            )
+            return proc.returncode == 0
+        try:
+            os.symlink(str(src), str(dst), target_is_directory=True)
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _unlink_mount(path: Path) -> None:
+        if not os.path.lexists(path):
+            return
+        try:
+            if os.name == "nt":
+                os.rmdir(path)
+            else:
+                os.unlink(path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _remove_dir(path: Path) -> None:
+        if not os.path.lexists(path):
+            return
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/c", "rd", "/s", "/q", str(path)], capture_output=True, timeout=30)
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+
+    def detach_mounts(self, handle: WorktreeHandle) -> None:
+        for rel in handle.linked_mounts:
+            self._unlink_mount(handle.worktree_dir / rel)
+
+    def _resolve_command(self, cmd: list[str], worktree_dir: Path) -> list[str] | None:
+        if not cmd:
+            return None
+        exe = cmd[0]
+        base_name = Path(exe).name.lower()
+        if base_name not in ALLOWED_VERIFY_EXECUTABLES:
+            return None
+        if base_name in ("python", "python.exe", "python3"):
+            for venv_py in (
+                worktree_dir / ".venv" / "Scripts" / "python.exe",
+                worktree_dir / "venv" / "Scripts" / "python.exe",
+                worktree_dir / ".venv" / "bin" / "python",
+            ):
+                if venv_py.is_file():
+                    return [str(venv_py), *cmd[1:]]
+            return [sys.executable, *cmd[1:]]
+        if base_name in ("node", "node.exe"):
+            found = shutil.which("node") or r"C:\Program Files\nodejs\node.exe"
+            return [found, *cmd[1:]] if Path(found).is_file() else None
+        resolved = exe if Path(exe).is_absolute() and Path(exe).is_file() else shutil.which(exe)
+        if not resolved:
+            return None
+        if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
+            comspec = os.environ.get("ComSpec") or r"C:\Windows\System32\cmd.exe"
+            return [comspec, "/d", "/c", resolved, *cmd[1:]]
+        return [resolved, *cmd[1:]]
+
+    def run_verification(
+        self,
+        handle: WorktreeHandle,
+        commands: list[Any],
+        python_paths: list[str],
+        *,
+        timeout_default: int = 180,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> VerifyResult:
+        if not commands:
+            return VerifyResult(ok=True, passed_count=0, total_count=0)
+
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["NO_COLOR"] = "1"
+        env["FORCE_COLOR"] = "0"
+        existing_opts = env.get("PYTEST_ADDOPTS", "").strip()
+        extra_opts = [opt for opt in ("-p no:xonsh", "-p no:cacheprovider") if opt not in existing_opts]
+        env["PYTEST_ADDOPTS"] = " ".join([x for x in (existing_opts, *extra_opts) if x]).strip()
+
+        py_entries = [str(handle.worktree_dir)]
+        for rel in python_paths or []:
+            p = Path(rel) if Path(rel).is_absolute() else (handle.worktree_dir / rel)
+            if p.exists():
+                py_entries.append(str(p.resolve()))
+        if env.get("PYTHONPATH"):
+            py_entries.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(py_entries)
+
+        wt_resolved = handle.worktree_dir.resolve()
+        passed = 0
+        for idx, raw in enumerate(commands):
+            if cancel_check and cancel_check():
+                return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
+            if isinstance(raw, list):
+                name = f"verify-{idx + 1}"
+                argv = [str(x) for x in raw]
+                cwd_rel = "."
+                timeout_s = timeout_default
+            elif isinstance(raw, dict):
+                name = str(raw.get("name") or f"verify-{idx + 1}")
+                raw_cmd = raw.get("command") or raw.get("argv") or []
+                if isinstance(raw_cmd, str):
+                    try:
+                        argv = shlex.split(raw_cmd, posix=(os.name != "nt"))
+                    except ValueError:
+                        return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="verify_hook_config_invalid")
+                else:
+                    argv = [str(x) for x in raw_cmd]
+                cwd_rel = str(raw.get("cwd") or raw.get("cwdRel") or ".")
+                timeout_s = max(10, min(600, int(raw.get("timeoutSeconds") or raw.get("timeoutSec") or timeout_default)))
+            else:
+                return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="verify_hook_config_invalid")
+
+            cwd = (wt_resolved / cwd_rel).resolve()
+            try:
+                cwd.relative_to(wt_resolved)
+            except ValueError:
+                return VerifyResult(
+                    ok=False, passed_count=passed, total_count=len(commands),
+                    reason_code="verify_hook_config_invalid",
+                    failure={"checkName": name, "exitCode": -1, "outputPreview": f"cwd outside worktree: {cwd_rel}"},
+                )
+            if not cwd.is_dir():
+                return VerifyResult(
+                    ok=False, passed_count=passed, total_count=len(commands),
+                    reason_code="verify_hook_config_invalid",
+                    failure={"checkName": name, "exitCode": -1, "outputPreview": f"cwd not found: {cwd_rel}"},
+                )
+            resolved_argv = self._resolve_command(argv, wt_resolved)
+            if not resolved_argv:
+                return VerifyResult(
+                    ok=False, passed_count=passed, total_count=len(commands),
+                    reason_code="verify_hook_config_invalid",
+                    failure={"checkName": name, "exitCode": -1, "outputPreview": f"disallowed or missing executable: {argv[0] if argv else ''}"},
+                )
+            res = run_headless_process(
+                resolved_argv,
+                cwd,
+                timeout=timeout_s,
+                stall_timeout=timeout_s,
+                output_limit=2 * 1024 * 1024,
+                env=env,
+                cancelled=cancel_check,
+            )
+            combined = ((res.stdout or b"") + b"\n" + (res.stderr or b"")).decode("utf-8", errors="replace").strip()
+            preview = redact_secrets_only(combined[-1200:]) if combined else ""
+            if res.status == "cancelled":
+                return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
+            if res.status in ("timeout", "timed_out"):
+                return VerifyResult(
+                    ok=False, passed_count=passed, total_count=len(commands),
+                    reason_code="verify_hook_timeout",
+                    failure={"checkName": name, "exitCode": None, "outputPreview": preview or "verification timed out"},
+                )
+            if res.status != "exited" or res.exit_code != 0:
+                return VerifyResult(
+                    ok=False, passed_count=passed, total_count=len(commands),
+                    reason_code="verify_hook_failed",
+                    failure={"checkName": name, "exitCode": res.exit_code, "outputPreview": preview},
+                )
+            passed += 1
+
+        return VerifyResult(ok=True, passed_count=passed, total_count=len(commands))
+
+    def _collect_worktree_changes(self, handle: WorktreeHandle) -> list[str]:
+        """List all modified/added/deleted repo-relative paths excluding mounted shared dirs and temp caches."""
+        proc = _run_git(handle.worktree_dir, "status", "--porcelain=v1", "-uall", "-z")
+        raw = proc.stdout
+        mount_prefixes = tuple(m.rstrip("/") + "/" for m in handle.linked_mounts)
+        mount_exact = set(handle.linked_mounts)
+        ignore_prefixes = (".pytest_cache/", "__pycache__/", ".mypy_cache/", ".ruff_cache/")
+
+        changed: set[str] = set()
+        entries = raw.split("\0")
+        i = 0
+        while i < len(entries):
+            item = entries[i]
+            i += 1
+            if not item or len(item) < 4:
+                continue
+            status = item[:2]
+            rel = _strip_dot_slash(item[3:])
+            if status[0] in ("R", "C") and i < len(entries):
+                old_rel = _strip_dot_slash(entries[i])
+                i += 1
+                if old_rel:
+                    changed.add(old_rel)
+            if not rel:
+                continue
+            if rel in mount_exact or rel.startswith(mount_prefixes):
+                continue
+            if rel == ".teamup" or rel.startswith(".teamup/"):
+                continue
+            if any(rel.startswith(p) or f"/{p}" in rel for p in ignore_prefixes):
+                continue
+            if rel.endswith(".pyc"):
+                continue
+            changed.add(rel)
+        return sorted(changed)
+
+    def commit_scoped_changes(
+        self,
+        handle: WorktreeHandle,
+        exclusive_paths: list[str],
+        message: str,
+    ) -> ScopedDiffResult:
+        # 1. Detach shared dependency junctions cleanly BEFORE inspecting status/committing
+        self.detach_mounts(handle)
+
+        # 2. Prevent worker `git commit` or `git add -f` bypass: reset HEAD & index to effective_base!
+        eff_base = handle.effective_base or handle.base_commit
+        cur_head = _run_git(handle.worktree_dir, "rev-parse", "HEAD").stdout.strip()
+        if cur_head != eff_base:
+            _run_git(handle.worktree_dir, "reset", "--mixed", eff_base)
+        else:
+            _run_git(handle.worktree_dir, "reset", "--quiet", check=False)
+
+        changed = self._collect_worktree_changes(handle)
+        if not changed:
+            return ScopedDiffResult(ok=False, reason_code="headless_no_project_changes")
+
+        out_of_scope: list[str] = []
+        for rel in changed:
+            # Reject symlinks / NTFS reparse points inside changed files
+            full_p = handle.worktree_dir / rel
+            if os.path.lexists(full_p):
+                st = full_p.lstat()
+                if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+                    out_of_scope.append(rel)
+                    continue
+            if not _path_within_allowed(rel, exclusive_paths):
+                out_of_scope.append(rel)
+
+        if out_of_scope:
+            return ScopedDiffResult(
+                ok=False,
+                changed_paths=changed,
+                out_of_scope_paths=out_of_scope,
+                reason_code="headless_write_scope_mismatch",
+            )
+
+        # Stage ONLY the verified in-scope paths
+        _run_git(handle.worktree_dir, "add", "--all", "--", *changed)
+        diff_check = _run_git(handle.worktree_dir, "diff", "--cached", "--quiet", check=False)
+        if diff_check.returncode == 0:
+            return ScopedDiffResult(ok=False, reason_code="headless_no_project_changes")
+
+        _run_git(
+            handle.worktree_dir,
+            "-c", "user.name=Team Up Worker",
+            "-c", "user.email=teamup-worker@localhost",
+            "commit", "--no-verify", "-m", message,
+        )
+        sha = _run_git(handle.worktree_dir, "rev-parse", "HEAD").stdout.strip()
+        numstat = _run_git(handle.worktree_dir, "diff", "--numstat", eff_base, sha).stdout
+        adds = dels = 0
+        for line in numstat.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                adds += int(parts[0])
+                dels += int(parts[1])
+        return ScopedDiffResult(
+            ok=True,
+            changed_paths=changed,
+            commit_sha=sha,
+            diff_stats={"files": len(changed), "additions": adds, "insertions": adds, "deletions": dels},
+        )
+
+    def read_diff(
+        self,
+        repo_path: Path,
+        base_commit: str,
+        commit_sha: str,
+        *,
+        worktree_dir: Path | None = None,
+        file_filter: str = "",
+    ) -> dict[str, Any]:
+        cwd = worktree_dir if (worktree_dir and worktree_dir.exists()) else repo_path
+        args = ["diff", "--name-status", base_commit, commit_sha]
+        if file_filter:
+            args.extend(["--", file_filter])
+        status_out = _run_git(cwd, *args, check=False).stdout
+        files: list[dict[str, Any]] = []
+        status_map = {"A": "added", "M": "modified", "D": "deleted", "R": "modified"}
+        for line in status_out.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            st_code = parts[0][:1].upper()
+            rel = parts[-1]
+            patch_proc = _run_git(cwd, "diff", "--unified=3", base_commit, commit_sha, "--", rel, check=False)
+            patch = redact_secrets_only(patch_proc.stdout)
+            truncated = len(patch) > 64_000
+            if truncated:
+                patch = patch[:64_000] + "\n... [truncated]"
+            adds = sum(1 for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+            dels = sum(1 for ln in patch.splitlines() if ln.startswith("-") and not ln.startswith("---"))
+            files.append({
+                "path": rel,
+                "status": status_map.get(st_code, "modified"),
+                "additions": adds,
+                "insertions": adds,
+                "deletions": dels,
+                "unified": patch,
+                "diff": patch,
+                "truncated": truncated,
+            })
+        return {"files": files, "truncated": any(f["truncated"] for f in files)}
+
+    def merge_commits(
+        self,
+        repo_path: Path,
+        base_commit: str,
+        cards: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Atomically compose DAG card deltas in an isolated staging worktree, preflight, and apply once."""
+        repo_path = Path(repo_path).resolve()
+        with self._merge_lock:
+            valid_cards = [c for c in cards if (c.get("commit_sha") or c.get("commitSha"))]
+            if not valid_cards:
+                return {"mergedCards": [], "appliedToWorkingTree": True}
+
+            # Topological sort by dependsOn (preserving original order for independent cards)
+            by_id = {(c.get("card_id") or c.get("cardId") or f"c-{i}"): c for i, c in enumerate(valid_cards)}
+            ordered: list[tuple[str, dict[str, Any]]] = []
+            visited: set[str] = set()
+
+            def _visit(cid: str) -> None:
+                if cid in visited or cid not in by_id:
+                    return
+                visited.add(cid)
+                for dep in (by_id[cid].get("dependsOn") or []):
+                    _visit(str(dep))
+                ordered.append((cid, by_id[cid]))
+
+            for cid in by_id:
+                _visit(cid)
+
+            # Compose incremental per-card commits (`sha~1..sha`) sequentially in a temp staging worktree
+            # so chains, fan-outs (c1 -> c2, c3), and diamonds never duplicate upstream diffs.
+            merged: list[dict[str, str]] = []
+            final_patch = b""
+            with tempfile.TemporaryDirectory(prefix="teamup-merge-") as tmp_dir:
+                stage_wt = Path(tmp_dir) / "stage"
+                _run_git(repo_path, "worktree", "add", "--detach", str(stage_wt), base_commit)
+                try:
+                    for cid, card in ordered:
+                        sha = str(card.get("commit_sha") or card.get("commitSha") or "").strip()
+                        parent_chk = _run_git(repo_path, "rev-parse", "--verify", f"{sha}^", check=False)
+                        diff_from = f"{sha}^" if parent_chk.returncode == 0 else base_commit
+                        patch_bytes = _run_git_bytes(repo_path, "diff", "--binary", diff_from, sha).stdout
+                        if not patch_bytes.strip():
+                            continue
+                        p_file = Path(tmp_dir) / f"{cid}.patch"
+                        p_file.write_bytes(patch_bytes)
+                        ap = _run_git(stage_wt, "apply", "--3way", "--index", str(p_file), check=False)
+                        if ap.returncode != 0:
+                            raise RuntimeError(f"merge_conflict({cid}): {(ap.stderr or ap.stdout).strip()[:300]}")
+                        merged.append({"cardId": cid, "commitSha": sha})
+                    if merged:
+                        final_patch = _run_git_bytes(stage_wt, "diff", "--binary", "--cached", base_commit).stdout
+                finally:
+                    _run_git(repo_path, "worktree", "remove", "--force", str(stage_wt), check=False)
+                    self._remove_dir(stage_wt)
+
+            if not final_patch.strip():
+                return {"mergedCards": merged, "appliedToWorkingTree": True}
+
+            with tempfile.NamedTemporaryFile("wb", suffix=".patch", delete=False) as tf:
+                tf.write(final_patch)
+                combined_path = Path(tf.name)
+            try:
+                chk = _run_git(repo_path, "apply", "--check", "--3way", str(combined_path), check=False)
+                if chk.returncode != 0:
+                    raise RuntimeError(f"merge_conflict: {(chk.stderr or chk.stdout).strip()[:300]}")
+                apply_proc = _run_git(repo_path, "apply", "--3way", "--index", str(combined_path), check=False)
+                if apply_proc.returncode != 0:
+                    raise RuntimeError(f"merge_conflict: {(apply_proc.stderr or apply_proc.stdout).strip()[:300]}")
+            finally:
+                combined_path.unlink(missing_ok=True)
+
+            return {"mergedCards": merged, "appliedToWorkingTree": True}
+
+    def export_bundle(self, repo_path: Path, base_commit: str, refs: dict[str, str]) -> dict[str, Any]:
+        repo_path = Path(repo_path).resolve()
+        if not refs:
+            raise RuntimeError("no_accepted_commits_to_export")
+        nonce = uuid.uuid4().hex[:10]
+        temp_refs: list[str] = []
+        exported_refs: dict[str, str] = {}
+        try:
+            rev_args: list[str] = []
+            for key, sha in refs.items():
+                if not sha:
+                    continue
+                safe_key = key.rsplit("/", 1)[-1]
+                ref_name = f"refs/heads/teamup-export/{nonce}/{safe_key}"
+                _run_git(repo_path, "update-ref", ref_name, sha)
+                temp_refs.append(ref_name)
+                exported_refs[ref_name] = sha
+                rev_args.append(f"{base_commit}..{ref_name}")
+            with tempfile.TemporaryDirectory() as tmp:
+                bundle_path = Path(tmp) / "export.bundle"
+                _run_git(repo_path, "bundle", "create", str(bundle_path), *rev_args)
+                raw = bundle_path.read_bytes()
+        finally:
+            for ref_name in temp_refs:
+                _run_git(repo_path, "update-ref", "-d", ref_name, check=False)
+        return {
+            "bundleBase64": base64.b64encode(raw).decode("ascii"),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "refs": exported_refs,
+        }
+
+    def cleanup_worktree(self, handle: WorktreeHandle) -> None:
+        self.detach_mounts(handle)
+        _run_git(handle.repo_path, "worktree", "remove", "--force", str(handle.worktree_dir), check=False)
+        if handle.worktree_dir.exists():
+            self._remove_dir(handle.worktree_dir)
+
+
+class MicroVMRuntime:
+    """Future B/C tier RuntimeAdapter placeholder (Docker `sbx` / WSL2 MicroVM)."""
+
+    name = "microvm_sbx"
+
+    def __getattr__(self, item: str) -> Any:
+        raise NotImplementedError("microvm_runtime_not_configured: install Docker sbx / WSL2 runtime to enable B/C MicroVM mode")

@@ -310,32 +310,14 @@ def _probe_cockpit_codex_models(cockpit_dir: Path | None) -> list[str]:
     return out
 
 
+def _canonical_digest(value: Any) -> str:
+    raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _registered_desktop_pins(public_dir: Path | None) -> Mapping[str, Any]:
-    """Read only enrollment for this Medium desktop session."""
-    from .admin_auth import active_console_session_id, get_current_windows_token_identity, verify_protected_path
-
-    if os.name != "nt" or public_dir is None:
-        return {}
-    reg = public_dir / "headless-runner.json"
-    if not verify_protected_path(reg):
-        return {}
-    token = get_current_windows_token_identity()
-    if (not cc_switch_engine._medium_desktop_identity(token)
-            or token.session_id != active_console_session_id()):
-        return {}
-    data, error = _safe_read_json(reg)
-    cli = data.get("cli") if data and not error and token.user_sid == data.get("desktopSid") else None
-    if not isinstance(cli, Mapping):
-        return {}
-    if "zcode" in cli:
-        from .cli_repin import desktop_pin
-
-        cli = dict(cli)
-        try:
-            cli["zcode"], _ = desktop_pin(public_dir, "zcode")
-        except (OSError, ValueError, RuntimeError, KeyError):
-            cli.pop("zcode")
-    return cli
+    """Optional desktop pin lookup (unused in v0.3.0 local-first daemon)."""
+    return {}
 
 
 @contextmanager
@@ -996,9 +978,7 @@ def _verified_zcode_selection(selected, status: object, *, data=None) -> tuple[s
     if not selected or not isinstance(status, Mapping):
         return None
     if data is not None:
-        from .core import digest
-
-        if status.get("profileDigest") != digest(data):
+        if status.get("profileDigest") != _canonical_digest(data):
             return None
     pid, model, url, _ = selected
     if (status.get("role") == "zcode" and status.get("configured") is True
@@ -1102,9 +1082,7 @@ def _probe_zcode(profile: Path, pin: object = None) -> dict[str, Any]:
     primary = _model_entry(candidates, default_model)
     selection_binding = {}
     if primary.get("effortLocked") is False:
-        from .core import digest
-
-        selection_binding["effortSelectionDigest"] = digest(data)
+        selection_binding["effortSelectionDigest"] = _canonical_digest(data)
     return {
         "defaultModel": default_model,
         "defaultEffort": primary.get("defaultEffort"),

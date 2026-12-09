@@ -326,6 +326,11 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                 return HeadlessProcessResult("timeout", 1, b"", b"")
             if api.ResumeThread(process.thread) == 0xFFFFFFFF:
                 raise ctypes.WinError(ctypes.get_last_error())
+            if on_progress is not None:
+                try:
+                    on_progress({"pid": int(process.pid), "cpuSeconds": 0.0, "fsChanges": 0, "outputBytes": 0, "elapsedSec": 0.0})
+                except Exception:
+                    pass
             status = "exited"
             loop_started = time.monotonic()
             last_io_activity = loop_started
@@ -387,6 +392,7 @@ def run_headless_process(argv: list[str], workspace: Path, *, timeout: float,
                     if on_progress is not None:
                         try:
                             on_progress({
+                                "pid": int(process.pid),
                                 "cpuSeconds": round(cpu_seconds, 2),
                                 "fsChanges": fs_changes,
                                 "outputBytes": output_size,
