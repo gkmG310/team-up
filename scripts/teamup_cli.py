@@ -11,7 +11,9 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -354,7 +356,68 @@ class Workbench:
     def __init__(self):
         self.port = 0
         self.token = ""
+        try:
+            self._reload_session()
+        except CliError:
+            if self._try_autostart_daemon():
+                self._wait_for_session_refresh("")
+            else:
+                raise
+        if self.port == 8766 and not self._loopback_listening(self.port):
+            old_token = self.token
+            if self._try_autostart_daemon():
+                self._wait_for_session_refresh(old_token)
+
+    def _wait_for_session_refresh(self, previous_token):
+        deadline = time.monotonic() + 2.5
+        last_err = None
+        while time.monotonic() < deadline:
+            try:
+                self._reload_session()
+                if not previous_token or self.token != previous_token:
+                    return
+            except CliError as exc:
+                last_err = exc
+            time.sleep(0.05)
+        if last_err is not None and not self.token:
+            raise last_err
         self._reload_session()
+
+    @staticmethod
+    def _loopback_listening(port):
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.25):
+                return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _try_autostart_daemon():
+        if os.name != "nt" or os.environ.get("TEAMUP_NO_AUTO_START") == "1":
+            return False
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if not local_app or local_app.lower().startswith(tempfile.gettempdir().lower()):
+            return False
+        start_ps1 = Path(__file__).resolve().parent / "start_teamupd.ps1"
+        if not start_ps1.is_file():
+            return False
+        data_dir = os.environ.get("TEAMUP_DATA_ROOT") or r"D:\Teamup\data"
+        try:
+            res = subprocess.run(
+                [
+                    "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
+                    "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+                    "-File", str(start_ps1), "-DataDir", data_dir, "-Port", "8766",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=45,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
 
     def _reload_session(self):
         try:

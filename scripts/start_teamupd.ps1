@@ -154,7 +154,7 @@ if ($null -eq $daemonPid) {
     $daemonPid = $proc.Id
 }
 
-for ($i = 0; $i -lt 30; $i++) {
+for ($i = 0; $i -lt 60; $i++) {
     Start-Sleep -Milliseconds 250
     if ($proc) {
         $hasExited = $proc.HasExited
