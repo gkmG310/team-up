@@ -1289,6 +1289,45 @@ class TeamUpStore:
                     self._recompute_run_status(conn, pending, run_id, now)
         return changed_count
 
+    def list_orphaned_dispatches(self, *, current_incarnation_id: str = "") -> list[dict[str, Any]]:
+        """Inspect prior-incarnation active dispatches so scheduler can preserve worktree handoff diffs."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT d.dispatch_id, d.run_id, d.card_id, d.attempt, d.role, d.incarnation_id, "
+                "d.worktree_path, d.branch_name, r.task_ref, r.base_commit, t.paths_json, "
+                "p.workspace_path, p.readonly_mounts_json "
+                "FROM dispatches d "
+                "JOIN runs r ON r.run_id = d.run_id "
+                "JOIN tasks t ON t.run_id = d.run_id AND t.card_id = d.card_id "
+                "JOIN projects p ON p.project_id = r.project_id "
+                "WHERE d.status IN ('running','verifying') AND r.deleted = 0 AND r.status = 'running'"
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            inc = str(row["incarnation_id"] or "")
+            if current_incarnation_id and inc == current_incarnation_id:
+                continue
+            mounts = [
+                str(m.get("target") or "")
+                for m in _json_loads(row["readonly_mounts_json"], [])
+                if isinstance(m, dict) and m.get("target")
+            ]
+            out.append({
+                "dispatchId": str(row["dispatch_id"]),
+                "runId": str(row["run_id"]),
+                "taskRef": str(row["task_ref"]),
+                "cardId": str(row["card_id"]),
+                "attempt": int(row["attempt"] or 1),
+                "role": str(row["role"] or ""),
+                "repoPath": str(row["workspace_path"] or ""),
+                "baseCommit": str(row["base_commit"] or "HEAD"),
+                "paths": _json_loads(row["paths_json"], []),
+                "worktreePath": str(row["worktree_path"] or ""),
+                "branchName": str(row["branch_name"] or ""),
+                "mountTargets": mounts,
+            })
+        return out
+
     def recover_orphaned_dispatches(
         self,
         *,
@@ -2195,6 +2234,7 @@ class TeamUpStore:
                         "summary": redact_secrets_only(raw_sum)[:600] if raw_sum else "",
                         "elapsedSec": st.get("elapsedSec"),
                         "cpuSeconds": st.get("cpuSeconds"),
+                        "outputBytes": st.get("outputBytes"),
                         "fsChanges": st.get("fsChanges"),
                         "salvaged": bool(st.get("salvaged")),
                         "stdoutTail": str(st.get("stdoutTail") or "")[-2048:],

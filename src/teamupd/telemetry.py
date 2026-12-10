@@ -31,8 +31,12 @@ _EARLY_CRASH_REASONS = frozenset({
     "headless_launch_failed",
     "headless_sandbox_failed",
     "headless_output_parse",
-    "headless_runner_interrupted",
     "headless_zero_progress_stalled",
+})
+_INFRA_OR_MANUAL_REASONS = frozenset({
+    "headless_runner_interrupted",
+    "task_cancelled",
+    "superseded_landed_3_of_4",
 })
 _META_KEYS = frozenset({
     "branchName",
@@ -420,7 +424,6 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
         if _in_window(row["ended_at"] or row["started_at"], cutoff, end)
     ]
     started_dispatches = [row for row in dispatches if _in_window(row["started_at"], cutoff, end)]
-    dispatched_cards = {(str(row["run_id"]), str(row["card_id"])) for row in started_dispatches}
     passed_dispatches = [row for row in active_dispatches if row["status"] == "passed"]
     failed_verify_dispatches = [
         row for row in active_dispatches if str(row["reason_code"] or "") in _VERIFY_REASONS
@@ -444,18 +447,24 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
             failed_tasks[key] = row
 
     hosts: dict[str, dict[str, Any]] = {role: _new_host(role) for role in SUPPORTED_ROLES}
+    infra_interrupted_count = 0
     for row in active_dispatches:
         role = _clean_token(row["role"] or "unknown", 32, lower=True) or "unknown"
         host = hosts.setdefault(role, _new_host(role))
         reason = str(row["reason_code"] or "")
+        if reason == "headless_runner_interrupted":
+            infra_interrupted_count += 1
+            continue
+        if row["status"] == "cancelled" or reason in _INFRA_OR_MANUAL_REASONS:
+            continue
         host["total"] += 1
         if row["status"] == "passed":
             host["passedCount"] += 1
         elif reason in _TIMEOUT_REASONS or "timed_out" in reason or "stalled" in reason:
             host["timeoutCount"] += 1
-        elif row["status"] in ("failed", "cancelled"):
+        elif row["status"] == "failed":
             host["blockedCount"] += 1
-        if row["status"] in ("failed", "cancelled"):
+        if row["status"] == "failed":
             host["_reasons"][reason or str(row["status"])] += 1
         stats = _json_obj(row["stats_json"])
         if stats.get("salvaged") is True:
@@ -539,7 +548,11 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
         if is_verify and (not dispatch_id or dispatch_id not in counted_verify_dispatch_ids):
             if outcome in _SUCCESS_OUTCOMES:
                 verify_passed += 1
-            elif outcome in _FAILURE_OUTCOMES or outcome == "timeout" or reason in _VERIFY_REASONS:
+            elif (
+                outcome not in ("cancelled", "canceled")
+                and reason not in _INFRA_OR_MANUAL_REASONS
+                and (outcome in _FAILURE_OUTCOMES or outcome == "timeout" or reason in _VERIFY_REASONS)
+            ):
                 verify_failed += 1
 
         prefix = str(meta.get("prefixSha256") or meta.get("prefixHash") or "")
@@ -564,21 +577,24 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
             and category in ("dispatch", "ops", "session", "verify", "worker")
             and (not dispatch_id or dispatch_id not in active_dispatch_ids)
         ):
-            host = hosts.setdefault(role, _new_host(role))
-            host["total"] += 1
-            if outcome in _SUCCESS_OUTCOMES:
-                host["passedCount"] += 1
-            elif outcome == "timeout" or reason in _TIMEOUT_REASONS:
-                host["timeoutCount"] += 1
-            elif outcome in _FAILURE_OUTCOMES:
-                host["blockedCount"] += 1
-            if outcome in _FAILURE_OUTCOMES or outcome == "timeout":
-                host["_reasons"][reason or outcome] += 1
-            if meta.get("salvaged") is True:
-                host["salvagedCount"] += 1
-            exit_code = meta.get("exitCode")
-            if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
-                early_crash_ids.add(dispatch_id or f"telemetry:{int(row['id'])}")
+            if reason == "headless_runner_interrupted":
+                infra_interrupted_count += 1
+            elif outcome not in ("cancelled", "canceled") and reason not in _INFRA_OR_MANUAL_REASONS:
+                host = hosts.setdefault(role, _new_host(role))
+                host["total"] += 1
+                if outcome in _SUCCESS_OUTCOMES:
+                    host["passedCount"] += 1
+                elif outcome == "timeout" or reason in _TIMEOUT_REASONS:
+                    host["timeoutCount"] += 1
+                elif outcome in _FAILURE_OUTCOMES:
+                    host["blockedCount"] += 1
+                if outcome in _FAILURE_OUTCOMES or outcome == "timeout":
+                    host["_reasons"][reason or outcome] += 1
+                if meta.get("salvaged") is True:
+                    host["salvagedCount"] += 1
+                exit_code = meta.get("exitCode")
+                if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+                    early_crash_ids.add(dispatch_id or f"telemetry:{int(row['id'])}")
 
     for row in events:
         kind = str(row["kind"] or "").lower()
@@ -630,6 +646,8 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
     early_crash_count = len(early_crash_ids)
     for row in active_dispatches:
         reason = str(row["reason_code"] or "")
+        if reason in _INFRA_OR_MANUAL_REASONS:
+            continue
         exit_code = row["exit_code"]
         stats = _json_obj(row["stats_json"])
         elapsed = stats.get("elapsedSec")
@@ -668,7 +686,17 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
         "leadTimeoutCount": lead_timeouts,
     }
 
+    created_run_ids = {str(row["run_id"]) for row in created_runs}
     created_count = len(created_runs)
+    dispatched_runs = {str(row["run_id"]) for row in started_dispatches if str(row["run_id"]) in created_run_ids}
+    passed_runs = {
+        run_id for (run_id, _card_id) in passed_tasks if run_id in created_run_ids
+    } | {str(row["run_id"]) for row in accepted_runs if str(row["run_id"]) in created_run_ids}
+    accepted_in_created = {str(row["run_id"]) for row in accepted_runs if str(row["run_id"]) in created_run_ids}
+    # Keep funnel strictly monotonic on created runs while reporting raw card/dispatch counts alongside
+    step2_runs = min(created_count, len(dispatched_runs | passed_runs | accepted_in_created))
+    step3_runs = min(step2_runs, len(passed_runs | accepted_in_created))
+    step4_runs = min(step3_runs, len(accepted_in_created))
 
     def funnel_pct(count: int) -> int:
         return round(min(100, count / created_count * 100)) if created_count else 0
@@ -685,24 +713,24 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
         {
             "key": "cards_dispatched",
             "label": "派发卡片",
-            "count": len(dispatched_cards),
-            "pct": funnel_pct(len(dispatched_cards)),
+            "count": step2_runs,
+            "pct": funnel_pct(step2_runs),
             "rawCount": len(started_dispatches),
-            "rawUnit": "次",
+            "rawUnit": "次派发",
         },
         {
             "key": "verify_passed",
             "label": "验证通过",
-            "count": handback_count,
-            "pct": funnel_pct(handback_count),
-            "rawCount": verify_passed,
-            "rawUnit": "次",
+            "count": step3_runs,
+            "pct": funnel_pct(step3_runs),
+            "rawCount": handback_count,
+            "rawUnit": "张绿卡",
         },
         {
             "key": "run_accepted",
             "label": "验收合入",
-            "count": completed_count,
-            "pct": funnel_pct(completed_count),
+            "count": step4_runs,
+            "pct": funnel_pct(step4_runs),
             "rawCount": completed_count,
             "rawUnit": "单",
         },
@@ -732,6 +760,14 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
             "high" if total_timeouts >= 2 else "medium",
             f"超时/静默 {total_timeouts} 次（主控 {lead_timeouts} · 执行 {worker_timeouts}）",
             "检查宿主负载与配额，保留静态提示前缀，并对长时间零进展任务缩短看门狗间隔。",
+        ))
+    if infra_interrupted_count:
+        breakpoints.append(_breakpoint(
+            "infra_runner_interrupted",
+            "守护进程重启中断执行（非宿主故障）",
+            "low",
+            f"重启中断 {infra_interrupted_count} 次（已从各端故障率中剔除）",
+            "确认 teamupd 已通过 start_teamupd.ps1 -InstallStartup 脱离会话常驻运行，避免任务进行中重启服务。",
         ))
     if early_crash_count:
         breakpoints.append(_breakpoint(
@@ -808,7 +844,12 @@ def _build_from_conn(conn: sqlite3.Connection, window_hours: object) -> tuple[di
     for row in active_dispatches:
         if row["status"] not in ("failed", "cancelled"):
             continue
+        reason = str(row["reason_code"] or "")
+        if reason == "headless_runner_interrupted":
+            continue
         run_id, card_id = str(row["run_id"]), str(row["card_id"])
+        if (run_id, card_id) in passed_tasks:
+            continue
         recent_by_card[(run_id, card_id)] = {
             "taskRef": run_refs.get(run_id, run_id),
             "cardId": card_id,

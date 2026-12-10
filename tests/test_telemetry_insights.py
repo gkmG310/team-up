@@ -256,10 +256,13 @@ class TelemetryInsightsTests(unittest.TestCase):
 
         funnel = {row["key"]: row for row in summary["funnel"]}
         self.assertEqual(funnel["task_created"]["count"], 4)
-        self.assertEqual(funnel["cards_dispatched"]["count"], 4)
+        self.assertEqual(funnel["cards_dispatched"]["count"], 3)
         self.assertEqual(funnel["cards_dispatched"]["rawCount"], 5)
         self.assertEqual(funnel["verify_passed"]["count"], 1)
         self.assertEqual(funnel["run_accepted"]["count"], 1)
+        self.assertGreaterEqual(funnel["task_created"]["count"], funnel["cards_dispatched"]["count"])
+        self.assertGreaterEqual(funnel["cards_dispatched"]["count"], funnel["verify_passed"]["count"])
+        self.assertGreaterEqual(funnel["verify_passed"]["count"], funnel["run_accepted"]["count"])
 
         codes = {item["code"] for item in summary["breakpoints"]}
         self.assertEqual(
@@ -339,6 +342,26 @@ class TelemetryInsightsTests(unittest.TestCase):
         self.assertEqual(wide_summary["kpis"]["completedTaskCount"], 1)
         self.assertEqual(wide_summary["kpis"]["handbackBranchCount"], 1)
         self.assertEqual(wide_summary["funnel"][0]["count"], 1)
+
+    def test_infra_interrupts_do_not_penalize_host_reliability(self) -> None:
+        store = self._store()
+        project = store.create_project(name="Infra", workspace_path=str(self.root))
+        run = self._create_run(store, project["project_id"], "INFRA_TEST", [self._card("c1", "dsh", attempts=2)])
+        job1 = store.claim_next_dispatch(available_roles={"dsh"})
+        self.assertIsNotNone(job1)
+        store.finish_dispatch(job1["dispatchId"], passed=False, reason_code="headless_runner_interrupted")
+        job2 = store.claim_next_dispatch(available_roles={"dsh"})
+        self.assertIsNotNone(job2)
+        store.finish_dispatch(job2["dispatchId"], passed=True, commit_sha="d" * 40)
+
+        summary = build_telemetry_summary(self.db_path, window_hours=24)
+        hosts = {h["role"]: h for h in summary["hostReliability"]}
+        self.assertEqual(hosts["dsh"]["total"], 1)
+        self.assertEqual(hosts["dsh"]["passedCount"], 1)
+        self.assertEqual(hosts["dsh"]["blockedCount"], 0)
+        codes = {b["code"] for b in summary["breakpoints"]}
+        self.assertIn("infra_runner_interrupted", codes)
+        self.assertNotIn("host_unstable_dsh", codes)
 
 
 if __name__ == "__main__":

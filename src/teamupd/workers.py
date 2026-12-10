@@ -202,7 +202,8 @@ def build_worker_prompt(
         "硬性约束:\n"
         "1. 直接落盘代码改动，非交互执行，不要提问澄清。\n"
         "2. 禁止执行 git commit / git push，也禁止修改批准路径之外的文件。\n"
-        "3. 完成后自行运行必要的本地检查并简要汇报改动。",
+        "3. 当前为 Team Up 无头单卡 Worker 批处理模式：严格禁止派生子 Agent，也禁止在单卡内发起多 Agent 对抗性审查（整批合入后由主控端统一执行全局对抗性审查）。\n"
+        "4. 落盘后运行本卡验收门禁命令确认通过，随即输出简洁改动摘要并立即结束，不要做额外发散审查。",
     ]
     if verify_commands:
         cmds_txt = "\n".join(f"- {c}" for c in verify_commands[:6])
@@ -464,6 +465,8 @@ def parse_worker_output(role: str, raw_stdout: bytes) -> tuple[bool, str, str, s
                 has_error = True
             if t in ("message.completed", "session.idle") or ev.get("status") in ("completed", "SUCCESS"):
                 completed = True
+            elif t == "background_wait":
+                completed = False
             elif t == "step_finish":
                 step_reason = str(part.get("reason") or ev.get("reason") or "").lower()
                 # Intermediate tool-call steps emit reason="tool-calls"; do not treat them as turn completion
@@ -576,6 +579,19 @@ def clean_worker_summary(raw: str, max_chars: int = 500) -> str:
     text = re.sub(r"(?is)^.*?</think\s*>", "", text)
     text = re.sub(r"(?is)<think\b[^>]*>.*$", "", text).strip()
 
+    # Drop CLI harness noise lines (e.g. ZCode built-in skip spam or raw JSON tool_call/tool_result envelopes)
+    filtered_lines: list[str] = []
+    for ln in text.split("\n"):
+        stripped = ln.strip()
+        if re.fullmatch(r"ZCode Built-in skipped\s*\([^)]*\)", stripped, flags=re.I):
+            continue
+        if stripped.startswith("{") and any(
+            tok in stripped for tok in ('"type":"tool_result"', '"type":"tool_call"', '"type": "tool_result"', '"type": "tool_call"', '"role":"tool"', '"role": "tool"')
+        ):
+            continue
+        filtered_lines.append(ln)
+    text = "\n".join(filtered_lines).strip()
+
     # Remove reasoning only when a later Chinese or structured delivery makes
     # the boundary clear. Lowercase alone is not evidence of internal reasoning.
     paragraphs = re.split(r"\n[ \t]*\n+", text)
@@ -653,7 +669,9 @@ def run_worker_cli(
     partial_line = [""]
 
     def _output_cb(label: str, chunk: bytes) -> None:
-        if label != "stdout" or early_done_at[0] is not None:
+        if label != "stdout":
+            return
+        if early_done_at[0] is not None and cli.role != "opencode":
             return
         text = partial_line[0] + chunk.decode("utf-8", errors="replace")
         lines = text.split("\n")
@@ -666,9 +684,15 @@ def run_worker_cli(
                 event = json.loads(candidate)
             except ValueError:
                 continue
-            if isinstance(event, dict) and _is_terminal_worker_event(cli.role, event):
+            if not isinstance(event, dict):
+                continue
+            if cli.role == "opencode" and event.get("type") == "background_wait":
+                early_done_at[0] = None
+                continue
+            if early_done_at[0] is None and _is_terminal_worker_event(cli.role, event):
                 early_done_at[0] = time.monotonic()
-                break
+                if cli.role != "opencode":
+                    break
 
     def _cancelled() -> bool:
         if cancel_check and cancel_check():
@@ -724,6 +748,8 @@ def run_worker_cli(
     stdout_tail = redact_secrets_only(stdout_bytes[-16384:].decode("utf-8", errors="replace"))[-3072:] if stdout_bytes else ""
     stderr_tail = redact_secrets_only(stderr_bytes[-16384:].decode("utf-8", errors="replace"))[-3072:] if stderr_bytes else ""
     parsed_ok, sid, actual_model, raw_summary = parse_worker_output(cli.role, stdout_bytes)
+    if not actual_model and model and cli.role != "zcode":
+        actual_model = str(model).strip()
     summary = clean_worker_summary(redact_secrets_only(raw_summary)) if raw_summary else ""
 
     if status == "cancelled":

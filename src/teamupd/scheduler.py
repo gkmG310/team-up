@@ -19,7 +19,7 @@ from trisession.readable_diff import redact_secrets_only
 from .quota_bridge import QuotaAndModelBridge
 from .runtime import RuntimeAdapter, WorktreeHandle, _run_git
 from .store import TeamUpStore
-from .workers import HostCliInfo, build_worker_prompt, discover_host_clis, run_worker_cli
+from .workers import HostCliInfo, build_worker_prompt, clean_worker_summary, discover_host_clis, run_worker_cli
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -183,13 +183,29 @@ class DispatchScheduler:
         if outcome is None:
             return ""
         if (outcome.summary or "").strip():
-            return redact_secrets_only(str(outcome.summary).strip())[:600]
-        for tail in (outcome.stderr_tail, outcome.stdout_tail):
-            if tail and tail.strip():
-                lines = [ln.strip() for ln in tail.strip().splitlines() if ln.strip()]
-                if lines:
-                    return redact_secrets_only("\n".join(lines[-4:]))[:600]
-        return ""
+            cleaned = clean_worker_summary(redact_secrets_only(str(outcome.summary).strip()), max_chars=600)
+            if cleaned:
+                return cleaned
+        # Prefer cleaned stdout lines before stderr so CLI harness warnings don't mask output
+        fallback_lines: list[str] = []
+        for tail in (outcome.stdout_tail, outcome.stderr_tail):
+            if not tail or not tail.strip():
+                continue
+            raw_tail = tail
+            if len(raw_tail) >= 3072 and "\n" in raw_tail:
+                # Drop leading truncated fragment from fixed-window tail slicing
+                raw_tail = raw_tail.split("\n", 1)[1]
+            cleaned = clean_worker_summary(
+                redact_secrets_only(raw_tail.strip()),
+                max_chars=max(len(raw_tail), 4096),
+            )
+            all_lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+            plain_lines = [ln for ln in all_lines if not ln.startswith("{")]
+            if plain_lines:
+                return "\n".join(plain_lines[-4:])[:600]
+            if all_lines and not fallback_lines:
+                fallback_lines = all_lines[-4:]
+        return "\n".join(fallback_lines)[:600] if fallback_lines else ""
 
     @staticmethod
     def _build_stats(outcome: Any, *, salvaged: bool = False) -> dict[str, Any]:
@@ -198,6 +214,7 @@ class DispatchScheduler:
         st: dict[str, Any] = {
             "elapsedSec": outcome.elapsed_sec,
             "cpuSeconds": outcome.cpu_seconds,
+            "outputBytes": outcome.output_bytes,
             "fsChanges": outcome.fs_changes,
             "stdoutTail": (outcome.stdout_tail or "")[-3072:],
             "stderrTail": (outcome.stderr_tail or "")[-3072:],
@@ -348,12 +365,49 @@ class DispatchScheduler:
                 continue
 
     def start(self) -> None:
+        orphan_jobs = self.store.list_orphaned_dispatches(current_incarnation_id=self.incarnation_id)
         _, orphan_pids = self.store.recover_orphaned_dispatches(
             is_pid_alive=_is_pid_alive,
             current_incarnation_id=self.incarnation_id,
         )
         if orphan_pids:
             terminate_pids(orphan_pids)
+        for item in orphan_jobs:
+            try:
+                wt_raw = str(item.get("worktreePath") or "").strip()
+                if not wt_raw:
+                    continue
+                wt = Path(wt_raw)
+                if not wt.is_dir():
+                    continue
+                base_commit = str(item.get("baseCommit") or "HEAD")
+                effective_base = base_commit
+                inh = _run_git(
+                    wt,
+                    "log",
+                    "--format=%H",
+                    "--grep=^teamup: inherit upstream DAG commits$",
+                    "-n",
+                    "1",
+                    f"{base_commit}..HEAD",
+                    check=False,
+                    timeout=3.0,
+                )
+                if inh.returncode == 0 and (inh.stdout or "").strip():
+                    effective_base = inh.stdout.strip().splitlines()[0].strip()
+                handle = WorktreeHandle(
+                    repo_path=Path(str(item.get("repoPath") or wt_raw)),
+                    worktree_dir=wt,
+                    branch_name=str(item.get("branchName") or ""),
+                    base_commit=base_commit,
+                    effective_base=effective_base,
+                    linked_mounts=list(item.get("mountTargets") or []),
+                )
+                self._capture_handoff(
+                    item, handle, reason_code="headless_runner_interrupted", verify_failure=None,
+                )
+            except Exception:
+                continue
         if self._loop_thread and self._loop_thread.is_alive():
             return
         self._stop.clear()
@@ -496,7 +550,9 @@ class DispatchScheduler:
             with self._lock:
                 prior_handoff = self._handoff_context.get(handoff_key)
                 prior_handoff = dict(prior_handoff) if prior_handoff else None
-            rework_feedback = self._format_handoff(prior_handoff) if int(job["attempt"]) > 1 else ""
+            rework_feedback = self._format_handoff(prior_handoff) if (
+                prior_handoff and (int(job["attempt"]) > 1 or prior_handoff.get("reasonCode") == "headless_runner_interrupted")
+            ) else ""
             last_outcome = None
             last_verify = None
             salvaged = False

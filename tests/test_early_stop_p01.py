@@ -192,6 +192,35 @@ class TestEarlyStopP01(unittest.TestCase):
         self.assertFalse(outcome.completed)
         self.assertEqual(outcome.reason_code, "task_cancelled")
 
+    def test_opencode_background_wait_cancels_early_stop_and_noise_filter(self) -> None:
+        step_stop = b'{"type":"step_finish","part":{"reason":"stop"}}\n'
+        bg_wait = b'{"type":"background_wait","jobs":[{"id":"sub1"}]}\n'
+        final_done = b'{"type":"session.idle","sessionID":"s1"}\n'
+
+        def fake_process(_argv, _workspace, **kwargs):
+            on_output = kwargs["on_output"]
+            on_output("stdout", step_stop)
+            self.clock.now = 2.0
+            on_output("stdout", bg_wait)
+            self.clock.now = 20.0
+            self.assertFalse(kwargs["cancelled"]())
+            on_output("stdout", final_done)
+            self.clock.now = 25.0
+            self.assertTrue(kwargs["cancelled"]())
+            return HeadlessProcessResult("cancelled", 1, step_stop + bg_wait + final_done, b"")
+
+        outcome = self._run_fake("opencode", fake_process)
+        self.assertTrue(outcome.completed)
+        cleaned = workers.clean_worker_summary(
+            'ZCode Built-in skipped (not-due)\n{"type":"tool_result","result":"started"}\n已完成全部改动。'
+        )
+        self.assertEqual(cleaned, "已完成全部改动。")
+        prompt = workers.build_worker_prompt(
+            task_ref="TASK-12345678", card_id="c1", card_title="t",
+            card_summary="s", workspace=Path("."), exclusive_paths=["a.py"], verify_commands=[],
+        )
+        self.assertIn("严格禁止派生子 Agent", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
