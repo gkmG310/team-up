@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import codecs
 import glob
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 
@@ -52,6 +55,16 @@ class WorkerRunOutcome:
     early_stopped: bool = False
 
 
+_CODEX_PKG_VER_RE = re.compile(r"OpenAI\.Codex_(\d+(?:\.\d+)*)_", re.IGNORECASE)
+
+
+def _codex_package_sort_key(text: str) -> tuple[tuple[int, ...], str]:
+    m = _CODEX_PKG_VER_RE.search(str(text or ""))
+    if m:
+        return (tuple(int(part) for part in m.group(1).split(".")), str(text).casefold())
+    return ((), str(text).casefold())
+
+
 def _discover_codex_exe() -> str:
     # 1) Query HKCU AppModel Repository via winreg (<1ms, works without listing C:\Program Files\WindowsApps)
     if os.name == "nt":
@@ -59,7 +72,7 @@ def _discover_codex_exe() -> str:
             import winreg
             reg_path = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
-                matches: list[str] = []
+                matches: list[tuple[tuple[tuple[int, ...], str], str]] = []
                 idx = 0
                 while True:
                     try:
@@ -73,18 +86,22 @@ def _discover_codex_exe() -> str:
                                 root_dir, _ = winreg.QueryValueEx(sk, "PackageRootFolder")
                             cand = Path(str(root_dir)) / "app" / "resources" / "codex.exe"
                             if cand.is_file():
-                                matches.append(str(cand))
+                                sort_key = _codex_package_sort_key(sub)
+                                if not sort_key[0]:
+                                    sort_key = _codex_package_sort_key(str(cand))
+                                matches.append((sort_key, str(cand)))
                         except OSError:
                             continue
                 if matches:
-                    matches.sort(reverse=True)
-                    return matches[0]
+                    matches.sort(key=lambda item: item[0], reverse=True)
+                    return matches[0][1]
         except OSError:
             pass
     # 2) Fallback: direct glob (works when elevated) or PATH
     winapps = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
     candidates = sorted(
         glob.glob(str(winapps / "OpenAI.Codex_*_x64__2p2nqsd0c76g0" / "app" / "resources" / "codex.exe")),
+        key=_codex_package_sort_key,
         reverse=True,
     )
     for c in candidates:
@@ -188,12 +205,15 @@ def build_worker_prompt(
     exclusive_paths: list[str],
     verify_commands: list[Any],
     rework_feedback: str = "",
+    repo_map_file: Path | None = None,
 ) -> str:
+    has_repo_map_file = bool(repo_map_file and Path(repo_map_file).is_file())
     repo_map = ""
-    try:
-        repo_map = build_repo_map_summary(workspace, exclusive_paths)
-    except Exception:
-        repo_map = ""
+    if not has_repo_map_file:
+        try:
+            repo_map = build_repo_map_summary(workspace, exclusive_paths)
+        except Exception:
+            repo_map = ""
 
     parts = [
         f"任务: {task_ref} / 卡片: {card_id} — {card_title}",
@@ -211,7 +231,9 @@ def build_worker_prompt(
         parts.append(f"验收门禁命令（落盘后系统将自动运行）:\n{cmds_txt}")
     if rework_feedback:
         parts.append(f"上轮失败反馈与修复建议:\n{rework_feedback[:6000]}")
-    if repo_map:
+    if has_repo_map_file:
+        parts.append("仓库结构速览: 已生成只读文件 `.teamup/repo-map.md`（优先读取该文件了解目录骨架、入口与目标符号，严禁修改）。")
+    elif repo_map:
         parts.append(f"仓库结构速览:\n{repo_map}")
 
     prompt = "\n\n".join(parts)
@@ -744,6 +766,245 @@ def clean_worker_summary(raw: str, max_chars: int = 500) -> str:
     return text[:limit - 3].rstrip() + "..."
 
 
+_TEST_CMD_RE = re.compile(
+    r"(?i)\b(?:pytest|tsc|vitest|jest|mocha|unittest|mypy|ruff|eslint|cargo\s+test|go\s+test|npm\s+test|pnpm\s+test|node\s+--check)\b"
+)
+_READ_TOOL_RE = re.compile(r"(?i)(?:read|view|cat|grep|glob|find|search|list|ls|outline|ripgrep)")
+_EDIT_TOOL_RE = re.compile(r"(?i)(?:edit|write|replace|patch|apply|create|delete|str_replace|multi_edit|update_file)")
+_CMD_TOOL_RE = re.compile(r"(?i)(?:bash|shell|run|exec|command|powershell|terminal|cmd)")
+_AUTH_HEADER_RE = re.compile(
+    r"""(?i)(authorization\s*:\s*)(?:[A-Za-z0-9._-]+\s+(?:"[^"\r\n]*(?:"|$)|'[^'\r\n]*(?:'|$)|[^\s'"`,;]+)|"[^"\r\n]*(?:"|$)|'[^'\r\n]*(?:'|$))"""
+)
+_HYPHEN_SECRET_HEADER_RE = re.compile(
+    r"""(?i)(\b(?:x-api-key|api-key|x-auth-token|x-secret-key|x-access-token|cookie|set-cookie)\s*:\s*)(?:"[^"\r\n]*(?:"|$)|'[^'\r\n]*(?:'|$)|[^\r\n;'"]+)"""
+)
+_CLI_SECRET_FLAG_RE = re.compile(
+    r"""(?i)((?:--?(?:token|api[-_]?key|password|passwd|secret|auth)|-u|--user)(?:\s*=|\s+))(?:"[^"\r\n]*(?:"|$)|'[^'\r\n]*(?:'|$)|[^\s'"`,;]+)"""
+)
+_KNOWN_SAFE_CMD_PROGS = frozenset((
+    "pytest", "python", "python3", "tsc", "node", "npm", "pnpm", "yarn",
+    "vitest", "jest", "mocha", "ruff", "mypy", "eslint", "flake8",
+    "git", "cargo", "go", "curl", "rg", "grep", "ls", "dir", "cp", "mv",
+))
+
+
+def _extract_safe_cmd_program(cmd_text: str) -> str:
+    """Return a known benign tool name ONLY when cleanly parsed from the command head.
+
+    Any env-assignment prefix, ambiguous quoting, or unknown token returns "" so no
+    shell argument/value fragment can ever appear in live UI progress.
+    """
+    raw = str(cmd_text or "").strip()
+    if not raw or any(ch in raw for ch in ("\n", "\r")):
+        return ""
+    try:
+        tokens = shlex.split(raw, posix=True)
+    except ValueError:
+        return ""
+    if not tokens:
+        return ""
+    first = tokens[0].strip()
+    # Refuse commands starting with env assignments (FOO="bar" ...) or flags/operators
+    if not first or "=" in first or first.startswith("-"):
+        return ""
+    base = first.replace("\\", "/").rsplit("/", 1)[-1]
+    base_no_ext = re.sub(r"(?i)\.(?:exe|cmd|bat|ps1)$", "", base).casefold()
+    if base_no_ext in _KNOWN_SAFE_CMD_PROGS:
+        return base_no_ext
+    return ""
+
+
+def _compact_activity_text(raw: str, workspace: Path | None = None, max_chars: int = 88) -> str:
+    txt = str(raw or "")
+    txt = _AUTH_HEADER_RE.sub(r"\1[SECRET_REDACTED]", txt)
+    txt = _HYPHEN_SECRET_HEADER_RE.sub(r"\1[SECRET_REDACTED]", txt)
+    txt = _CLI_SECRET_FLAG_RE.sub(r"\1[SECRET_REDACTED]", txt)
+    txt = redact_secrets_only(txt)
+    if workspace is not None:
+        ws_str = str(workspace).replace("\\", "/").rstrip("/")
+        txt_norm = txt.replace("\\", "/")
+        if ws_str:
+            ws_re = re.compile(re.escape(ws_str) + r"(?:/+|(?=$|[\s'\"`,;)\]}]))", re.IGNORECASE)
+            txt = ws_re.sub("", txt_norm)
+    txt = re.sub(r"[\r\n\t\x00-\x1f]+", " ", txt).strip()
+    txt = re.sub(r"\s{2,}", " ", txt)
+    if len(txt) <= max_chars:
+        return txt
+    return txt[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+def _classify_tool_activity(tool_name: str, args_obj: Any, workspace: Path | None = None) -> tuple[str, str]:
+    name = str(tool_name or "").strip()
+    target = ""
+    if isinstance(args_obj, str):
+        raw_s = args_obj.strip()
+        if raw_s.startswith("{"):
+            try:
+                parsed = json.loads(raw_s)
+                if isinstance(parsed, dict):
+                    args_obj = parsed
+                else:
+                    args_obj = None
+            except ValueError:
+                # Never dump raw unparsed JSON arguments (may contain env/headers/secrets) into UI activity
+                args_obj = None
+    if isinstance(args_obj, dict):
+        for key in (
+            "file_path", "filePath", "path", "Path", "target_file", "TargetFile",
+            "command", "CommandLine", "cmd", "query", "pattern", "SearchPath",
+        ):
+            val = args_obj.get(key)
+            if isinstance(val, str) and val.strip():
+                target = val.strip()
+                break
+    elif isinstance(args_obj, str) and args_obj.strip():
+        target = args_obj.strip()
+
+    if _CMD_TOOL_RE.search(name):
+        # Emit ONLY structured safe command phase + executable basename (never raw args, flags, headers, or cookies)
+        prog = _extract_safe_cmd_program(target)
+        if _TEST_CMD_RE.search(target):
+            return "testing", f"验测 ({prog})" if prog else "运行验收测试"
+        return "running_cmd", f"执行命令 ({prog})" if prog else f"执行命令 ({name[:20]})"
+    short_target = _compact_activity_text(target, workspace, max_chars=64) if target else ""
+    if _EDIT_TOOL_RE.search(name):
+        return "editing", _compact_activity_text(f"修改 {short_target}" if short_target else f"修改代码 ({name[:20]})", workspace)
+    if _READ_TOOL_RE.search(name):
+        return "reading", _compact_activity_text(f"读取 {short_target}" if short_target else f"检索代码 ({name[:20]})", workspace)
+    return "running_cmd", _compact_activity_text(f"调用工具 {name[:24]}" if name else "调用工具", workspace)
+
+
+def extract_live_activity(role: str, event: dict[str, Any], workspace: Path | None = None) -> tuple[str, str, int] | None:
+    """Extract sanitized `(phase, current_action, tool_call_delta)` from one 6-role JSONL event."""
+    if not isinstance(event, dict):
+        return None
+    ev_type = str(event.get("type") or event.get("event") or "").strip()
+
+    if role == "codex":
+        if ev_type == "turn.started":
+            return "thinking", "分析任务与仓库上下文", 0
+        if ev_type in ("item.started", "item.completed"):
+            item = event.get("item") if isinstance(event.get("item"), dict) else {}
+            itype = str(item.get("type") or "").strip()
+            delta = 1 if ev_type == "item.started" else 0
+            if itype == "reasoning":
+                return "thinking", "推理方案中", 0
+            if itype == "command_execution":
+                cmd = str(item.get("command") or "")
+                phase, action = _classify_tool_activity("command_execution", {"command": cmd}, workspace)
+                return phase, action, delta
+            if itype in ("file_change", "patch", "edit"):
+                changes = item.get("changes") if isinstance(item.get("changes"), list) else []
+                first_path = ""
+                if changes and isinstance(changes[0], dict):
+                    first_path = str(changes[0].get("path") or "")
+                target = first_path or str(item.get("path") or "")
+                phase, action = _classify_tool_activity("edit", {"path": target}, workspace)
+                return phase, action, delta
+            if itype in ("mcp_tool_call", "tool_call"):
+                tname = str(item.get("tool") or item.get("name") or "tool")
+                phase, action = _classify_tool_activity(tname, item.get("arguments") or item.get("input"), workspace)
+                return phase, action, delta
+            if itype in ("agent_message", "message"):
+                return "responding", "整理改动摘要", 0
+        return None
+
+    if role == "antigravity":
+        low_t = ev_type.lower()
+        if low_t == "step_update":
+            su = event.get("step_update") if isinstance(event.get("step_update"), dict) else {}
+            st = str(su.get("step_type") or "").strip().lower()
+            if st in ("thought", "thinking", "reasoning"):
+                return "thinking", "思考实现方案", 0
+            if st == "agent_response":
+                return "responding", "输出执行摘要", 0
+            if st in ("tool_call", "tool_use", "function_call") or su.get("tool_name") or su.get("name"):
+                tname = str(su.get("tool_name") or su.get("name") or su.get("tool") or "tool")
+                args = su.get("arguments") or su.get("input") or su.get("args") or su.get("parameters")
+                phase, action = _classify_tool_activity(tname, args, workspace)
+                return phase, action, 1
+            return None
+        if low_t in ("thought", "thinking", "reasoning"):
+            return "thinking", "思考实现方案", 0
+        if low_t in ("tool_call", "tool_use", "function_call"):
+            tname = str(event.get("name") or event.get("tool") or event.get("tool_name") or "tool")
+            args = event.get("arguments") or event.get("input") or event.get("args") or event.get("parameters")
+            phase, action = _classify_tool_activity(tname, args, workspace)
+            return phase, action, 1
+        if low_t in ("message", "assistant", "text", "content_block_delta"):
+            return "responding", "输出执行摘要", 0
+        return None
+
+    if role == "opencode":
+        part = event.get("part") if isinstance(event.get("part"), dict) else {}
+        if ev_type == "reasoning":
+            return "thinking", "推理分析中", 0
+        if ev_type == "step_start":
+            return "thinking", "规划下一步操作", 0
+        if ev_type == "tool_use":
+            tname = str(part.get("tool") or event.get("tool") or "tool")
+            st = part.get("state") if isinstance(part.get("state"), dict) else {}
+            inp = st.get("input") if isinstance(st.get("input"), dict) else part.get("input")
+            phase, action = _classify_tool_activity(tname, inp, workspace)
+            return phase, action, 1
+        if ev_type == "text":
+            return "responding", "整理输出摘要", 0
+        return None
+
+    if role == "kimicode":
+        if event.get("role") == "assistant":
+            tcs = event.get("tool_calls") if isinstance(event.get("tool_calls"), list) else []
+            valid_tcs = [tc for tc in tcs if isinstance(tc, dict)]
+            if valid_tcs:
+                seen_ids: set[str] = set()
+                anon_cnt = 0
+                for tc in valid_tcs:
+                    tid = tc.get("id")
+                    if isinstance(tid, str) and tid.strip():
+                        seen_ids.add(tid.strip())
+                    else:
+                        anon_cnt += 1
+                tc_count = len(seen_ids) + anon_cnt
+                first = valid_tcs[0]
+                fn = first.get("function") if isinstance(first.get("function"), dict) else {}
+                tname = str(fn.get("name") or first.get("name") or "tool")
+                args = fn.get("arguments") if fn else first.get("arguments")
+                phase, action = _classify_tool_activity(tname, args, workspace)
+                return phase, action, max(1, tc_count)
+            if _kimi_has_content(event):
+                return "responding", "输出执行进展", 0
+        return None
+
+    if role == "zcode":
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        part = event.get("part") if isinstance(event.get("part"), dict) else {}
+        if ev_type in ("tool.updated", "tool_call", "part.started", "part.upserted"):
+            tname = str(
+                payload.get("tool") or payload.get("name") or payload.get("toolName")
+                or part.get("tool") or part.get("name") or ""
+            )
+            if tname:
+                args = payload.get("input") or payload.get("arguments") or part.get("input") or payload
+                phase, action = _classify_tool_activity(tname, args, workspace)
+                return phase, action, (1 if ev_type in ("tool_call", "part.started") else 0)
+        if ev_type in ("turn.started", "model.streaming"):
+            return "thinking", "分析代码中", 0
+        return None
+
+    if role == "dsh":
+        if ev_type in ("tool_call", "tool.start", "tool_use", "item.started"):
+            item = event.get("item") if isinstance(event.get("item"), dict) else {}
+            tname = str(event.get("name") or event.get("tool") or item.get("name") or "tool")
+            args = event.get("arguments") or event.get("input") or item.get("input")
+            phase, action = _classify_tool_activity(tname, args, workspace)
+            return phase, action, 1
+        if ev_type in ("reasoning", "thinking", "thought"):
+            return "thinking", "推理分析中", 0
+        return None
+
+    return None
+
+
 def run_worker_cli(
     cli: HostCliInfo,
     *,
@@ -773,6 +1034,13 @@ def run_worker_cli(
     out_limit = 64 * 1024 * 1024 if cli.role in ("antigravity", "kimicode", "zcode") else 8 * 1024 * 1024
     started = time.monotonic()
     last_stats = {"cpu": 0.0, "bytes": 0, "fs": 0}
+    activity_lock = threading.Lock()
+    live_activity: dict[str, Any] = {
+        "phase": "thinking",
+        "currentAction": "启动中",
+        "toolCallCount": 0,
+        "lastEventAt": None,
+    }
     pid_reported = {"done": False}
     early_done_at: list[float | None] = [None]
     early_done_provisional = [False]
@@ -783,6 +1051,7 @@ def run_worker_cli(
     partial_line = [""]
     discarding_oversized = [False]
     max_partial_chars = 2 * 1024 * 1024
+    stdout_utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def _inspect_jsonl_candidate(raw_line: str, *, provisional: bool = False) -> tuple[bool, bool]:
         """Inspect one JSONL candidate line; return (stop_scanning, is_terminal).
@@ -801,6 +1070,20 @@ def run_worker_cli(
             return False, False
         if not isinstance(event, dict):
             return False, False
+        if not provisional:
+            try:
+                act = extract_live_activity(cli.role, event, workspace)
+            except Exception:
+                act = None
+            if act is not None:
+                a_phase, a_action, a_tool_delta = act
+                with activity_lock:
+                    live_activity["phase"] = a_phase
+                    if a_action:
+                        live_activity["currentAction"] = a_action
+                    if a_tool_delta:
+                        live_activity["toolCallCount"] = int(live_activity["toolCallCount"]) + int(a_tool_delta)
+                    live_activity["lastEventAt"] = time.time()
         ev_type = event.get("type")
         if cli.role == "opencode":
             target_state = dict(opencode_state) if provisional else opencode_state
@@ -857,7 +1140,7 @@ def run_worker_cli(
             return
         if early_done_at[0] is not None and not early_done_provisional[0] and cli.role not in ("opencode", "kimicode"):
             return
-        decoded = chunk.decode("utf-8", errors="replace")
+        decoded = stdout_utf8_dec.decode(chunk, final=False)
         if discarding_oversized[0]:
             nl_idx = decoded.find("\n")
             if nl_idx < 0:
@@ -914,13 +1197,19 @@ def run_worker_cli(
         last_stats["bytes"] = int(info.get("outputBytes") or last_stats["bytes"])
         last_stats["fs"] = int(info.get("fsChanges") or last_stats["fs"])
         if on_progress:
+            with activity_lock:
+                act_snap = dict(live_activity)
             on_progress({
                 "elapsedSec": round(time.monotonic() - started, 1),
                 "cpuSeconds": last_stats["cpu"],
                 "outputBytes": last_stats["bytes"],
                 "fsChanges": last_stats["fs"],
                 "lastActivityAt": info.get("lastActivityAt"),
-                "lastTool": info.get("lastTool") or "",
+                "lastTool": act_snap.get("currentAction") or info.get("lastTool") or "",
+                "phase": act_snap.get("phase") or "thinking",
+                "currentAction": act_snap.get("currentAction") or "",
+                "toolCallCount": int(act_snap.get("toolCallCount") or 0),
+                "lastEventAt": act_snap.get("lastEventAt"),
             })
 
     res = run_headless_process(

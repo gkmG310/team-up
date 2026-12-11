@@ -131,7 +131,7 @@ def run_daemon(
                     store.set_setting("legacy_import_done", {"source": str(legacy_db), **imported})
                 except Exception:
                     pass
-        runtime = MicroVMRuntime() if runtime_mode == "microvm_sbx" else LocalWorktreeRuntime()
+        runtime = MicroVMRuntime() if runtime_mode == "microvm_sbx" else LocalWorktreeRuntime(cache_dir=data_root / "cache")
         quota_bridge = QuotaAndModelBridge()
         scheduler = DispatchScheduler(
             store=store,

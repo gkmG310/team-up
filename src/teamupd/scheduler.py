@@ -6,6 +6,7 @@ created/approved/retried or a worker finishes, so downstream DAG cards unlock in
 from __future__ import annotations
 
 from dataclasses import replace as dc_replace
+import math
 import os
 import re
 from pathlib import Path
@@ -16,9 +17,11 @@ from typing import Any, Callable
 
 from trisession.readable_diff import redact_secrets_only
 
+from .advisor import AdvisorOutcome, run_advisor_consult, select_advisor_role, warm_advisor_contracts
 from .quota_bridge import QuotaAndModelBridge
-from .runtime import RuntimeAdapter, WorktreeHandle, _run_git
+from .runtime import RuntimeAdapter, WorktreeHandle, _run_git, _strip_dot_slash
 from .store import TeamUpStore
+from .telemetry import record_telemetry_event
 from .workers import HostCliInfo, build_worker_prompt, clean_worker_summary, discover_host_clis, run_worker_cli
 
 
@@ -70,6 +73,9 @@ class DispatchScheduler:
         quota_bridge: QuotaAndModelBridge | None = None,
         clis: dict[str, HostCliInfo] | None = None,
         worker_runner: Callable[..., Any] | None = None,
+        advisor_runner: Callable[..., AdvisorOutcome] | None = None,
+        advisor_contract_verifier: Callable[[HostCliInfo], tuple[bool, str]] | None = None,
+        advisor_timeout_sec: int = 60,
         incarnation_id: str = "",
         max_concurrency: int = 4,
         fast_crash_window_sec: float = 600.0,
@@ -83,7 +89,11 @@ class DispatchScheduler:
         self.worktrees_root.mkdir(parents=True, exist_ok=True)
         self.quota_bridge = quota_bridge or QuotaAndModelBridge()
         self._clis = clis if clis is not None else discover_host_clis()
+        self._custom_clis = clis is not None
         self._worker_runner = worker_runner or run_worker_cli
+        self._advisor_runner = advisor_runner or run_advisor_consult
+        self._advisor_contract_verifier = advisor_contract_verifier
+        self._advisor_timeout_sec = max(15, int(advisor_timeout_sec))
         self.incarnation_id = incarnation_id
         self.max_concurrency = max(1, int(max_concurrency))
         self._fast_crash_window_sec = float(fast_crash_window_sec)
@@ -97,6 +107,7 @@ class DispatchScheduler:
         self._cancel_events: dict[str, threading.Event] = {}
         self._role_fast_crashes: dict[str, list[float]] = {}
         self._role_cooldown_until: dict[str, tuple[float, str]] = {}
+        self._dispatch_reliability: dict[str, dict[str, Any]] = {}
         self._handoff_context: dict[tuple[str, str], dict[str, Any]] = {}
         self._loop_thread: threading.Thread | None = None
 
@@ -120,7 +131,9 @@ class DispatchScheduler:
             return out
 
     def refresh_clis(self) -> dict[str, HostCliInfo]:
-        self._clis = discover_host_clis()
+        fresh = discover_host_clis()
+        with self._lock:
+            self._clis = fresh
         return self.clis()
 
     @staticmethod
@@ -213,6 +226,7 @@ class DispatchScheduler:
         *,
         salvaged: bool = False,
         early_stopped: bool = False,
+        advisor_consult: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if outcome is None:
             st_empty: dict[str, Any] = {}
@@ -220,6 +234,8 @@ class DispatchScheduler:
                 st_empty["salvaged"] = True
             if early_stopped:
                 st_empty["earlyStopped"] = True
+            if advisor_consult:
+                st_empty["advisorConsult"] = dict(advisor_consult)
             return st_empty
         st: dict[str, Any] = {
             "elapsedSec": outcome.elapsed_sec,
@@ -233,6 +249,8 @@ class DispatchScheduler:
             st["salvaged"] = True
         if early_stopped or getattr(outcome, "early_stopped", False):
             st["earlyStopped"] = True
+        if advisor_consult:
+            st["advisorConsult"] = dict(advisor_consult)
         return st
 
     @staticmethod
@@ -263,7 +281,10 @@ class DispatchScheduler:
             if not approved:
                 return
             approved_folded = {p.casefold() for p in approved}
-            mount_exact = {m.replace("\\", "/").strip("./").rstrip("/").casefold() for m in handle.linked_mounts}
+            mount_exact = {
+                _strip_dot_slash(m.replace("\\", "/")).rstrip("/").casefold()
+                for m in handle.linked_mounts if m and _strip_dot_slash(m.replace("\\", "/")).rstrip("/")
+            }
             mount_prefixes = tuple(m + "/" for m in mount_exact)
 
             def excluded(rel: str) -> bool:
@@ -423,6 +444,13 @@ class DispatchScheduler:
         if self._loop_thread and self._loop_thread.is_alive():
             return
         self._stop.clear()
+        # Warm advisor CLI contract attestations off the HTTP request thread when using default verifier
+        if self._advisor_contract_verifier is None:
+            threading.Thread(
+                target=lambda: warm_advisor_contracts(dict(self._clis)),
+                name="teamupd-advisor-warm",
+                daemon=True,
+            ).start()
         self._loop_thread = threading.Thread(target=self._loop, name="teamupd-scheduler", daemon=True)
         self._loop_thread.start()
         self.wake()
@@ -465,11 +493,35 @@ class DispatchScheduler:
     def _ready_roles(self) -> set[str]:
         return {role for role, info in self.clis().items() if info.configured and info.status == "ready"}
 
-    def _role_priority(self, role: str) -> tuple[float, int]:
-        # Higher quota first (negative for ascending sort), prefer non-zero quota
-        score = self.quota_bridge.role_quota_score(role)
+    def _role_priority(
+        self,
+        role: str,
+        reliability_map: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[float, int]:
+        # Combine normalized remaining quota (0..1) and 7-day Bayesian pass rate (0..1)
+        try:
+            quota_raw = float(self.quota_bridge.role_quota_score(role))
+        except Exception:
+            quota_raw = 50.0
+        if not math.isfinite(quota_raw):
+            quota_raw = 50.0
+        quota_norm = max(0.0, min(1.0, quota_raw / 100.0))
+        rel_source = reliability_map if reliability_map is not None else self._dispatch_reliability
+        rel_entry = (rel_source or {}).get(role) or {}
+        try:
+            rel_raw = float(rel_entry.get("score", 2.0 / 3.0))
+        except Exception:
+            rel_raw = 2.0 / 3.0
+        if not math.isfinite(rel_raw):
+            rel_raw = 2.0 / 3.0
+        rel_norm = max(0.0, min(1.0, rel_raw))
+        if quota_norm <= 0.02:
+            # Keep exhausted roles strictly below healthy roles while breaking ties by reliability
+            combined = round(quota_norm * 0.2 + rel_norm * 0.001, 6)
+        else:
+            combined = round(0.55 * quota_norm + 0.45 * rel_norm, 6)
         preferred_order = {"antigravity": 0, "opencode": 1, "kimicode": 2, "codex": 3, "zcode": 4, "dsh": 5}
-        return (-score, preferred_order.get(role, 9))
+        return (-combined, preferred_order.get(role, 9))
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -485,7 +537,11 @@ class DispatchScheduler:
         ready = self._ready_roles()
         if not ready:
             return
-        # Pre-compute role priorities OUTSIDE the SQLite write lock so quota I/O never blocks DB tx
+        # Pre-compute role priorities OUTSIDE the SQLite write lock so quota/reliability I/O never blocks DB tx
+        try:
+            self._dispatch_reliability = self.store.role_recent_reliability(window_days=7)
+        except Exception:
+            self._dispatch_reliability = {}
         priorities = {role: self._role_priority(role) for role in ready}
         while not self._stop.is_set():
             with self._lock:
@@ -529,6 +585,7 @@ class DispatchScheduler:
         keep_worktree_mounts_detached = False
         last_outcome = None
         any_early_stopped = False
+        advisor_info: dict[str, Any] | None = None
 
         try:
             try:
@@ -542,6 +599,18 @@ class DispatchScheduler:
                     shared_dirs=shared_dirs,
                     upstream_commits=job.get("upstreamCommits") or [],
                 )
+                repo_map_file: Path | None = None
+                repo_map_text = ""
+                if hasattr(self.runtime, "build_repo_map_text"):
+                    try:
+                        repo_map_text = self.runtime.build_repo_map_text(handle, job["paths"])
+                    except Exception:
+                        repo_map_text = ""
+                if hasattr(self.runtime, "ensure_repo_map_file"):
+                    try:
+                        repo_map_file = self.runtime.ensure_repo_map_file(handle, job["paths"])
+                    except Exception:
+                        repo_map_file = None
                 self.store.mark_dispatch_runtime(dispatch_id, worktree_path=str(handle.worktree_dir), status="running")
             except Exception as exc:
                 self.store.finish_dispatch(
@@ -558,7 +627,10 @@ class DispatchScheduler:
             model = job.get("modelOverride") or role_def.get("model")
             effort = job.get("effortOverride") or role_def.get("effort")
 
-            # Up to 2 turns inside one dispatch: turn 1 + 1 targeted verify-rework turn (same session!)
+            # Three-stage funnel inside one dispatch:
+            # Turn 0: initial work -> verify
+            # Turn 1 (Stage 1): warm in-session self-rework -> verify
+            # Turn 2 (Stage 2): cross-role read-only advisor consult -> warm in-session patch -> verify (max 1 consult)
             session_id = ""
             handoff_key = (job["runId"], job["cardId"])
             with self._lock:
@@ -569,15 +641,16 @@ class DispatchScheduler:
             ) else ""
             last_verify = None
             salvaged = False
+            advisor_used = False
 
-            for turn in range(2):
+            for turn in range(3):
                 if self._is_cancelled(dispatch_id, cancel_ev):
                     self._clear_handoff(*handoff_key)
                     self.store.finish_dispatch(
                         dispatch_id,
                         passed=False,
                         reason_code="task_cancelled",
-                        stats=self._build_stats(last_outcome, early_stopped=any_early_stopped),
+                        stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                     )
                     return
 
@@ -590,11 +663,13 @@ class DispatchScheduler:
                     exclusive_paths=job["paths"],
                     verify_commands=job["verifyCommands"],
                     rework_feedback=rework_feedback,
+                    repo_map_file=repo_map_file,
                 )
                 live_state: dict[str, Any] = {
                     "last_diff_at": 0.0,
                     "last_push_at": 0.0,
                     "last_fs": -1,
+                    "last_phase": "",
                     "diff": {"files": 0, "insertions": 0, "deletions": 0, "changedPaths": []},
                 }
 
@@ -610,17 +685,24 @@ class DispatchScheduler:
                         live_state["last_fs"] = fs_now
                         live_state["diff"] = self.runtime.live_diff_metrics(handle.worktree_dir, handle.linked_mounts)
                     d_m = live_state["diff"]
+                    cur_phase = str(p.get("phase") or "thinking")
                     enriched = {
                         **p,
+                        "turn": turn,
+                        "phase": cur_phase,
+                        "currentAction": str(p.get("currentAction") or p.get("lastTool") or ""),
+                        "toolCallCount": int(p.get("toolCallCount") or 0),
                         "diffStats": {"files": d_m["files"], "insertions": d_m["insertions"], "deletions": d_m["deletions"]},
                         "changedFiles": d_m["files"],
                         "insertions": d_m["insertions"],
                         "deletions": d_m["deletions"],
                         "changedPaths": d_m["changedPaths"],
                     }
-                    should_push = (now_m - live_state["last_push_at"]) >= 5.0
+                    phase_changed = cur_phase != live_state["last_phase"]
+                    should_push = phase_changed or (now_m - live_state["last_push_at"]) >= 2.5
                     if should_push:
                         live_state["last_push_at"] = now_m
+                        live_state["last_phase"] = cur_phase
                     self.store.update_live_progress(dispatch_id, enriched, notify=should_push)
 
                 outcome = self._worker_runner(
@@ -659,7 +741,25 @@ class DispatchScheduler:
                         and (bool(job["verifyCommands"]) or bool(getattr(outcome, "parsed_completed", False)))
                     )
                     if can_salvage:
+                        if hasattr(self.runtime, "detach_repo_map"):
+                            if not self.runtime.detach_repo_map(handle):
+                                time.sleep(0.05)
+                                self.runtime.detach_repo_map(handle)
                         self.store.mark_dispatch_runtime(dispatch_id, status="verifying")
+                        self.store.update_live_progress(
+                            dispatch_id,
+                            {
+                                "turn": turn,
+                                "phase": "verifying",
+                                "currentAction": "运行兜底门禁验收",
+                                "elapsedSec": round(float(outcome.elapsed_sec or 0.0), 1),
+                                "diffStats": live_state["diff"],
+                                "changedFiles": live_state["diff"]["files"],
+                                "insertions": live_state["diff"]["insertions"],
+                                "deletions": live_state["diff"]["deletions"],
+                            },
+                            notify=True,
+                        )
                         salvage_verify = self.runtime.run_verification(
                             handle,
                             job["verifyCommands"],
@@ -691,7 +791,7 @@ class DispatchScheduler:
                             actual_model=outcome.actual_model,
                             summary=self._best_summary(outcome),
                             verify_failure=salvage_verify.failure,
-                            stats=self._build_stats(outcome, early_stopped=any_early_stopped),
+                            stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                         )
                         return
 
@@ -717,13 +817,45 @@ class DispatchScheduler:
                         actual_model=outcome.actual_model,
                         summary=self._best_summary(outcome),
                         verify_failure=(last_verify.failure if turn > 0 and last_verify else None),
-                        stats=self._build_stats(outcome, early_stopped=any_early_stopped),
+                        stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                         is_infra_crash=is_fast_crash,
                     )
                     return
 
+                # Remove Team Up's injected `.teamup/repo-map.md` BEFORE verification so git-cleanliness tests never see it
+                if hasattr(self.runtime, "detach_repo_map"):
+                    detached_ok = self.runtime.detach_repo_map(handle)
+                    if not detached_ok:
+                        time.sleep(0.05)
+                        detached_ok = self.runtime.detach_repo_map(handle)
+                    if not detached_ok:
+                        self.store.finish_dispatch(
+                            dispatch_id,
+                            passed=False,
+                            reason_code="worktree_prepare_failed",
+                            exit_code=outcome.exit_code,
+                            session_id=session_id,
+                            actual_model=outcome.actual_model,
+                            summary="无法在验收前清理临时 .teamup/repo-map.md",
+                            stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                        )
+                        return
                 # Run native verification commands BEFORE committing
                 self.store.mark_dispatch_runtime(dispatch_id, status="verifying")
+                self.store.update_live_progress(
+                    dispatch_id,
+                    {
+                        "turn": turn,
+                        "phase": "verifying",
+                        "currentAction": "运行门禁验收命令",
+                        "elapsedSec": round(float(outcome.elapsed_sec or 0.0), 1),
+                        "diffStats": live_state["diff"],
+                        "changedFiles": live_state["diff"]["files"],
+                        "insertions": live_state["diff"]["insertions"],
+                        "deletions": live_state["diff"]["deletions"],
+                    },
+                    notify=True,
+                )
                 verify_res = self.runtime.run_verification(
                     handle,
                     job["verifyCommands"],
@@ -733,15 +865,186 @@ class DispatchScheduler:
                 last_verify = verify_res
                 if verify_res.ok:
                     break
-                if turn == 0 and verify_res.reason_code == "verify_hook_failed" and not self._is_cancelled(dispatch_id, cancel_ev):
-                    # Give the same warm worker 1 fast in-session fix turn with exact traceback
+                if (
+                    turn == 0
+                    and bool(session_id)
+                    and verify_res.reason_code == "verify_hook_failed"
+                    and not self._is_cancelled(dispatch_id, cancel_ev)
+                ):
+                    # Stage 1: Give the same warm worker 1 fast in-session fix turn with exact traceback
                     fail = verify_res.failure or {}
                     rework_feedback = (
                         f"验收命令 {fail.get('checkName', 'verify')} 退出码 {fail.get('exitCode')}:\n"
                         f"{fail.get('outputPreview', '')}\n请直接定位根因并修复，不要修改批准路径外的文件。"
                     )
                     self.store.mark_dispatch_runtime(dispatch_id, status="running")
+                    if hasattr(self.runtime, "ensure_repo_map_file"):
+                        try:
+                            repo_map_file = self.runtime.ensure_repo_map_file(handle, job["paths"])
+                        except Exception:
+                            repo_map_file = None
+                    self.store.update_live_progress(
+                        dispatch_id,
+                        {
+                            "turn": turn + 1,
+                            "phase": "thinking",
+                            "currentAction": "原端热会话自修验收问题",
+                            "elapsedSec": round(float(outcome.elapsed_sec or 0.0), 1),
+                            "diffStats": live_state["diff"],
+                            "changedFiles": live_state["diff"]["files"],
+                            "insertions": live_state["diff"]["insertions"],
+                            "deletions": live_state["diff"]["deletions"],
+                        },
+                        notify=True,
+                    )
                     continue
+
+                if (
+                    turn == 1
+                    and bool(session_id)
+                    and not advisor_used
+                    and verify_res.reason_code == "verify_hook_failed"
+                    and not self._is_cancelled(dispatch_id, cancel_ev)
+                ):
+                    # Stage 2: Cross-role read-only technical advisor consult (max 1 per attempt)
+                    advisor_used = True
+                    clis_now = self.clis()
+                    advisor_role = select_advisor_role(
+                        clis_now,
+                        failing_role=role,
+                        quota_score_fn=self.quota_bridge.role_quota_score,
+                        contract_verifier=self._advisor_contract_verifier,
+                    )
+                    if advisor_role and clis_now.get(advisor_role):
+                        self.store.update_live_progress(
+                            dispatch_id,
+                            {
+                                "turn": turn,
+                                "phase": "advising",
+                                "currentAction": f"只读顾问会诊中 ({advisor_role})",
+                                "advisorRole": advisor_role,
+                                "elapsedSec": round(float(outcome.elapsed_sec or 0.0), 1),
+                                "diffStats": live_state["diff"],
+                                "changedFiles": live_state["diff"]["files"],
+                                "insertions": live_state["diff"]["insertions"],
+                                "deletions": live_state["diff"]["deletions"],
+                            },
+                            notify=True,
+                        )
+                        try:
+                            adv_kwargs: dict[str, Any] = {
+                                "job": job,
+                                "handle": handle,
+                                "verify_failure": verify_res.failure,
+                                "timeout_seconds": self._advisor_timeout_sec,
+                                "cancel_check": lambda: self._is_cancelled(dispatch_id, cancel_ev),
+                            }
+                            if self._advisor_runner is run_advisor_consult:
+                                adv_kwargs["repo_map_text"] = repo_map_text
+                                adv_kwargs["contract_verifier"] = self._advisor_contract_verifier
+                            adv_out = self._advisor_runner(clis_now[advisor_role], **adv_kwargs)
+                        except Exception as adv_exc:
+                            adv_out = AdvisorOutcome(
+                                ok=False,
+                                advisor_role=advisor_role,
+                                verdict="fallback_escalate",
+                                reason_code="advisor_error",
+                                raw_summary=redact_secrets_only(str(adv_exc))[:200],
+                            )
+                        # Check cancellation BEFORE emitting telemetry/events so cancelled runs never pollute failure metrics
+                        if self._is_cancelled(dispatch_id, cancel_ev) or adv_out.reason_code == "task_cancelled":
+                            self._clear_handoff(*handoff_key)
+                            self.store.finish_dispatch(
+                                dispatch_id,
+                                passed=False,
+                                reason_code="task_cancelled",
+                                stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
+                            )
+                            return
+                        advisor_info = {
+                            "role": advisor_role,
+                            "verdict": adv_out.verdict,
+                            "reasonCode": adv_out.reason_code,
+                            "durationSec": adv_out.duration_sec,
+                            "rootCause": adv_out.root_cause[:240],
+                            "rescued": False,
+                        }
+                        try:
+                            record_telemetry_event(
+                                self.store.db_path,
+                                {
+                                    "category": "advisor",
+                                    "event_name": "advisor_consult",
+                                    "outcome": "ok" if (adv_out.ok and adv_out.verdict == "patch_plan") else ("blocked" if adv_out.verdict == "escalate_execution" else "failed"),
+                                    "role": advisor_role,
+                                    "mode": "cli",
+                                    "project_id": job["projectId"],
+                                    "task_id": job["taskRef"],
+                                    "meta": {
+                                        "cardId": job["cardId"],
+                                        "dispatchId": dispatch_id,
+                                        "verdict": adv_out.verdict,
+                                        "reasonCode": adv_out.reason_code,
+                                        "durationMs": int(round(adv_out.duration_sec * 1000)),
+                                        "recommendedRole": role,
+                                    },
+                                },
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            verdict_zh = (
+                                "已给出精确修补方案，原端热会话微修中"
+                                if adv_out.verdict == "patch_plan"
+                                else ("建议直接换端执行" if adv_out.verdict == "escalate_execution" else f"会诊降级 ({adv_out.reason_code})")
+                            )
+                            self.store.emit_event(
+                                kind="advisor_consult",
+                                project_id=job["projectId"],
+                                task_ref=job["taskRef"],
+                                sender_role=advisor_role,
+                                text=f"只读顾问 {advisor_role} 会诊 {job['cardId']}：{verdict_zh}",
+                                meta={
+                                    "cardId": job["cardId"],
+                                    "dispatchId": dispatch_id,
+                                    "advisorRole": advisor_role,
+                                    "workerRole": role,
+                                    "verdict": adv_out.verdict,
+                                    "reasonCode": adv_out.reason_code,
+                                },
+                            )
+                        except Exception:
+                            pass
+                        if adv_out.ok and adv_out.verdict == "patch_plan" and adv_out.plan_text:
+                            fail = verify_res.failure or {}
+                            rework_feedback = (
+                                f"验收命令 {fail.get('checkName', 'verify')} 退出码 {fail.get('exitCode')}:\n"
+                                f"{fail.get('outputPreview', '')[:1200]}\n\n"
+                                f"{adv_out.plan_text}\n"
+                                "请严格按上述技术方案在批准路径内做最小修改并重跑验收。"
+                            )
+                            self.store.mark_dispatch_runtime(dispatch_id, status="running")
+                            if hasattr(self.runtime, "ensure_repo_map_file"):
+                                try:
+                                    repo_map_file = self.runtime.ensure_repo_map_file(handle, job["paths"])
+                                except Exception:
+                                    repo_map_file = None
+                            self.store.update_live_progress(
+                                dispatch_id,
+                                {
+                                    "turn": turn + 1,
+                                    "phase": "thinking",
+                                    "currentAction": f"按顾问方案微修中 ({advisor_role})",
+                                    "elapsedSec": round(float(outcome.elapsed_sec or 0.0), 1),
+                                    "diffStats": live_state["diff"],
+                                    "changedFiles": live_state["diff"]["files"],
+                                    "insertions": live_state["diff"]["insertions"],
+                                    "deletions": live_state["diff"]["deletions"],
+                                },
+                                notify=True,
+                            )
+                            continue
+
                 if verify_res.reason_code == "task_cancelled":
                     self._clear_handoff(*handoff_key)
                 elif verify_res.reason_code != "verify_hook_config_invalid":
@@ -760,7 +1063,7 @@ class DispatchScheduler:
                     actual_model=outcome.actual_model,
                     summary=self._best_summary(outcome),
                     verify_failure=verify_res.failure,
-                    stats=self._build_stats(outcome, early_stopped=any_early_stopped),
+                    stats=self._build_stats(outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                 )
                 return
 
@@ -770,7 +1073,7 @@ class DispatchScheduler:
                     dispatch_id,
                     passed=False,
                     reason_code="task_cancelled",
-                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped),
+                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                 )
                 return
 
@@ -792,7 +1095,7 @@ class DispatchScheduler:
                     session_id=session_id,
                     actual_model=last_outcome.actual_model if last_outcome else "",
                     summary=summary_msg,
-                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped),
+                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                 )
                 return
 
@@ -802,10 +1105,12 @@ class DispatchScheduler:
                     dispatch_id,
                     passed=False,
                     reason_code="task_cancelled",
-                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped),
+                    stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
                 )
                 return
 
+            if advisor_info is not None:
+                advisor_info["rescued"] = True
             final_summary = self._best_summary(last_outcome)
             if salvaged:
                 final_summary = f"[超时/静默兜底验收通过] {final_summary}".strip()[:600]
@@ -827,8 +1132,9 @@ class DispatchScheduler:
                     "verifyPassedCount": last_verify.passed_count if last_verify else 0,
                     "deliverySummary": final_summary,
                     "salvaged": salvaged,
+                    **({"advisorConsult": advisor_info} if advisor_info else {}),
                 },
-                stats=self._build_stats(last_outcome, salvaged=salvaged, early_stopped=any_early_stopped),
+                stats=self._build_stats(last_outcome, salvaged=salvaged, early_stopped=any_early_stopped, advisor_consult=advisor_info),
             )
             self._clear_handoff(*handoff_key)
             if not self._is_cancelled(dispatch_id, cancel_ev):
@@ -839,7 +1145,7 @@ class DispatchScheduler:
                 passed=False,
                 reason_code="headless_cli_failed",
                 summary=redact_secrets_only(str(exc))[:400],
-                stats=self._build_stats(last_outcome, early_stopped=any_early_stopped),
+                stats=self._build_stats(last_outcome, early_stopped=any_early_stopped, advisor_consult=advisor_info),
             )
         finally:
             if handle is not None and not keep_worktree_mounts_detached:

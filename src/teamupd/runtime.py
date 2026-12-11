@@ -28,6 +28,7 @@ import uuid
 from trisession.dispatch_spec import normalize_exclusive_path
 from trisession.headless_job import run_headless_process
 from trisession.readable_diff import redact_secrets_only
+from trisession.repo_map import build_repo_map_base, build_repo_map_base_from_paths, build_repo_map_focus
 
 ALLOWED_VERIFY_EXECUTABLES = frozenset((
     "python", "python.exe", "python3", "pytest", "pytest.exe",
@@ -212,6 +213,7 @@ class WorktreeHandle:
     base_commit: str
     effective_base: str = ""
     linked_mounts: list[str] = field(default_factory=list)
+    repo_map_injected: bool = False
 
 
 @dataclass
@@ -283,13 +285,270 @@ class RuntimeAdapter(Protocol):
     def cleanup_worktree(self, handle: WorktreeHandle) -> None: ...
 
 
+def _is_link_or_reparse_path(path: Path) -> bool:
+    try:
+        st = path.lstat()
+        return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return True
+
+
+def safe_remove_tree_no_follow(path: Path) -> None:
+    """Remove a directory tree without ever following/chmodding symlinks, NTFS junctions, or hardlinks."""
+    if not os.path.lexists(path):
+        return
+    try:
+        if _is_link_or_reparse_path(path):
+            return
+    except OSError:
+        return
+    safe_dirs: list[Path] = []
+    for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
+        rp = Path(root)
+        pruned_dirs: list[str] = []
+        for dname in list(dirs):
+            dp = rp / dname
+            try:
+                if _is_link_or_reparse_path(dp):
+                    # Detach junction/symlink BEFORE descending so cleanup never crosses boundary
+                    try:
+                        os.rmdir(dp) if os.name == "nt" else dp.unlink(missing_ok=True)
+                    except OSError:
+                        try:
+                            dp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    continue
+                pruned_dirs.append(dname)
+                safe_dirs.append(dp)
+            except OSError:
+                continue
+        dirs[:] = pruned_dirs
+        for fname in files:
+            fp = rp / fname
+            try:
+                if _is_link_or_reparse_path(fp):
+                    fp.unlink(missing_ok=True)
+                    continue
+                st_f = fp.lstat()
+                # Only chmod owned single-link files; never mutate attributes on shared hardlinks (st_nlink > 1)!
+                if stat.S_ISREG(st_f.st_mode) and st_f.st_nlink == 1:
+                    try:
+                        os.chmod(fp, stat.S_IWRITE | stat.S_IREAD)
+                    except OSError:
+                        pass
+                fp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    for dp in reversed(safe_dirs):
+        try:
+            os.chmod(dp, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        except OSError:
+            pass
+        try:
+            dp.rmdir()
+        except OSError:
+            pass
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+    except OSError:
+        pass
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+
+
 class LocalWorktreeRuntime:
     """A-grade local-first runtime: native Git worktrees + native verification + strict exclusive_paths gate."""
 
     name = "local_worktree"
 
-    def __init__(self) -> None:
+    def __init__(self, *, cache_dir: Path | None = None) -> None:
         self._merge_lock = threading.Lock()
+        self._repo_map_lock = threading.Lock()
+        self._repo_map_cache: dict[tuple[str, str], str] = {}
+        self._cache_dir = Path(cache_dir) if cache_dir is not None else None
+
+    def _get_cached_repo_map_base(self, repo_path: Path, tree_oid: str, worktree_dir: Path) -> str:
+        repo_key = hashlib.sha256(str(repo_path.resolve()).casefold().encode("utf-8")).hexdigest()[:12]
+        oid_clean = "".join(ch for ch in str(tree_oid or "").lower() if ch in "0123456789abcdef")
+        # Only cache when we have a real immutable 40-hex Git tree OID (never cache mutable working tree or "HEAD")
+        cacheable = len(oid_clean) == 40
+        mem_key = (repo_key, oid_clean[:16])
+        base_txt = ""
+        if cacheable:
+            with self._repo_map_lock:
+                cached = self._repo_map_cache.get(mem_key)
+            if cached is not None:
+                base_txt = cached
+
+        disk_file: Path | None = None
+        if not base_txt and cacheable and self._cache_dir is not None:
+            disk_dir = self._cache_dir / "repo-maps"
+            disk_file = disk_dir / f"{repo_key}-{oid_clean[:16]}.md"
+            try:
+                if disk_file.is_file() and not self._is_link_or_reparse(disk_file.lstat()):
+                    raw = disk_file.read_text(encoding="utf-8", errors="replace")
+                    if raw.strip():
+                        with self._repo_map_lock:
+                            if len(self._repo_map_cache) >= 64:
+                                self._repo_map_cache.pop(next(iter(self._repo_map_cache)))
+                            self._repo_map_cache[mem_key] = raw
+                        base_txt = raw
+            except OSError:
+                pass
+
+        if not base_txt:
+            # Build immutable base strictly from Git tree entries (immune to post-checkout hooks & untracked files)
+            built = ""
+            if cacheable:
+                ls_proc = _run_git(worktree_dir, "ls-tree", "-r", "--name-only", "-z", oid_clean, check=False, timeout=8.0)
+                if ls_proc.returncode == 0:
+                    tree_paths = [p for p in (ls_proc.stdout or "").split("\0") if p]
+                    built = build_repo_map_base_from_paths(tree_paths, max_chars=3600)
+            if not built:
+                built = build_repo_map_base(worktree_dir, max_chars=3600)
+                cacheable = False  # Never cache mutable filesystem scan under a tree OID
+            if built and cacheable:
+                with self._repo_map_lock:
+                    if len(self._repo_map_cache) >= 64:
+                        self._repo_map_cache.pop(next(iter(self._repo_map_cache)))
+                    self._repo_map_cache[mem_key] = built
+                if disk_file is not None:
+                    tmp: Path | None = None
+                    try:
+                        disk_file.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = disk_file.with_name(f"{disk_file.name}.{uuid.uuid4().hex[:8]}.tmp")
+                        tmp.write_text(built, encoding="utf-8")
+                        os.replace(tmp, disk_file)
+                        tmp = None
+                    except OSError:
+                        if tmp is not None:
+                            try:
+                                tmp.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+            base_txt = built
+
+        # Append worktree-local mount hint OUTSIDE the pure tree cache so mount config never poisons tree OID
+        if base_txt and os.path.lexists(worktree_dir / ".teamup-pydeps") and "pydeps:" not in base_txt:
+            base_txt = f"{base_txt}\npydeps: .teamup-pydeps (for local pytest use PYTHONPATH=.teamup-pydeps)"
+        return base_txt
+
+    def build_repo_map_text(
+        self,
+        handle: WorktreeHandle,
+        exclusive_paths: list[str] | None = None,
+    ) -> str:
+        """Build cached repo-map markdown text without mutating the worktree."""
+        wt = Path(handle.worktree_dir)
+        if not wt.is_dir():
+            return ""
+        tree_proc = _run_git(wt, "rev-parse", "HEAD^{tree}", check=False, timeout=5.0)
+        tree_oid = tree_proc.stdout.strip() if tree_proc.returncode == 0 else ""
+        commit_key = handle.effective_base or handle.base_commit or "head"
+        base_map = self._get_cached_repo_map_base(handle.repo_path, tree_oid, wt)
+        focus_map = build_repo_map_focus(wt, exclusive_paths or (), max_chars=4400) if exclusive_paths else ""
+        sections = [s for s in (base_map.strip(), focus_map.strip()) if s]
+        if not sections:
+            return ""
+        return (
+            "# Team Up Read-Only Repo Map (auto-generated, do not edit)\n"
+            f"# base_commit: {commit_key[:16]}\n\n"
+            + "\n\n".join(sections)
+            + "\n"
+        )[:8000]
+
+    def ensure_repo_map_file(
+        self,
+        handle: WorktreeHandle,
+        exclusive_paths: list[str] | None = None,
+    ) -> Path | None:
+        """Materialize a read-only `.teamup/repo-map.md` inside the worktree using the tree-OID cache."""
+        wt = Path(handle.worktree_dir)
+        if not wt.is_dir():
+            return None
+        try:
+            # Case-insensitive index check so `.Teamup/repo-map.md` on Windows is never overwritten or deleted
+            tracked = _run_git(wt, "ls-files", "--error-unmatch", ":(icase).teamup/repo-map.md", check=False, timeout=5.0)
+            if tracked.returncode == 0:
+                return None
+        except Exception:
+            return None
+
+        teamup_dir = wt / ".teamup"
+        target = teamup_dir / "repo-map.md"
+        # Refuse to overwrite any pre-existing untracked file, symlink, or NTFS hardlink
+        if os.path.lexists(target):
+            return None
+
+        body = self.build_repo_map_text(handle, exclusive_paths)
+        if not body:
+            return None
+
+        try:
+            if os.path.lexists(teamup_dir):
+                st_dir = teamup_dir.lstat()
+                if self._is_link_or_reparse(st_dir) or not stat.S_ISDIR(st_dir.st_mode):
+                    return None
+            else:
+                teamup_dir.mkdir(parents=True, exist_ok=True)
+            if os.path.lexists(target):
+                return None
+            target.write_text(body, encoding="utf-8")
+            # Record ownership immediately once file is materialized, even if chmod subsequently fails
+            handle.repo_map_injected = True
+            try:
+                os.chmod(target, stat.S_IREAD)
+            except OSError:
+                pass
+            return target
+        except OSError:
+            return None
+
+    def detach_repo_map(self, handle: WorktreeHandle) -> bool:
+        """Remove Team Up's injected `.teamup/repo-map.md`; retain ownership until confirmed absent."""
+        if not handle.repo_map_injected:
+            return True
+        if self._cleanup_injected_repo_map(handle.worktree_dir):
+            handle.repo_map_injected = False
+            return True
+        return False
+
+    def _cleanup_injected_repo_map(self, worktree_dir: Path) -> bool:
+        """Verify `.teamup` ancestor safety BEFORE touching `.teamup/repo-map.md`; return True iff confirmed absent."""
+        wt_resolved = Path(worktree_dir).resolve()
+        teamup_dir = wt_resolved / ".teamup"
+        target = teamup_dir / "repo-map.md"
+        try:
+            if not os.path.lexists(teamup_dir):
+                return True
+            st_d = teamup_dir.lstat()
+            if self._is_link_or_reparse(st_d) or not stat.S_ISDIR(st_d.st_mode):
+                # Never traverse or chmod inside a junction/symlink `.teamup` directory
+                return False
+            if teamup_dir.resolve(strict=True).parent != wt_resolved:
+                return False
+            if os.path.lexists(target):
+                st_f = target.lstat()
+                if self._is_link_or_reparse(st_f) or not stat.S_ISREG(st_f.st_mode):
+                    return False
+                if st_f.st_nlink == 1:
+                    try:
+                        os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+                    except OSError:
+                        pass
+                target.unlink()
+            if os.path.lexists(target):
+                return False
+            try:
+                teamup_dir.rmdir()  # Only removes if empty
+            except OSError:
+                pass
+            return True
+        except OSError:
+            return not os.path.lexists(target)
 
     def resolve_head_commit(self, repo_path: Path) -> str:
         return _run_git(repo_path, "rev-parse", "HEAD").stdout.strip()
@@ -389,18 +648,14 @@ class LocalWorktreeRuntime:
         except OSError:
             pass
 
-    @staticmethod
-    def _remove_dir(path: Path) -> None:
-        if not os.path.lexists(path):
-            return
-        if os.name == "nt":
-            subprocess.run(["cmd.exe", "/c", "rd", "/s", "/q", str(path)], capture_output=True, timeout=30)
-        else:
-            shutil.rmtree(path, ignore_errors=True)
+    @classmethod
+    def _remove_dir(cls, path: Path) -> None:
+        safe_remove_tree_no_follow(path)
 
     def detach_mounts(self, handle: WorktreeHandle) -> None:
         for rel in handle.linked_mounts:
             self._unlink_mount(handle.worktree_dir / rel)
+        self.detach_repo_map(handle)
 
     @staticmethod
     def _is_link_or_reparse(st: os.stat_result) -> bool:
@@ -438,6 +693,13 @@ class LocalWorktreeRuntime:
             if resolved_worktree == repo or resolved_worktree in repo.parents:
                 raise ValueError("refusing to prune repository root")
             self._detach_tree_links(worktree)
+            # Clear read-only attribute on untracked injected `.teamup/repo-map.md` so Windows rd/rm succeeds
+            try:
+                tracked = _run_git(worktree, "ls-files", "--error-unmatch", ":(icase).teamup/repo-map.md", check=False, timeout=5.0)
+                if tracked.returncode != 0:
+                    self._cleanup_injected_repo_map(worktree)
+            except Exception:
+                pass
 
         _run_git(repo, "worktree", "remove", "--force", str(worktree), check=False)
         if os.path.lexists(worktree):
@@ -579,7 +841,8 @@ class LocalWorktreeRuntime:
                 cancelled=cancel_check,
             )
             combined = ((res.stdout or b"") + b"\n" + (res.stderr or b"")).decode("utf-8", errors="replace").strip()
-            preview = redact_secrets_only(combined[-1200:]) if combined else ""
+            # Redact a wider 16 KiB window BEFORE taking the final 1200 chars so boundary-straddling secrets/PEMs are redacted
+            preview = redact_secrets_only(combined[-16384:])[-1200:] if combined else ""
             if res.status == "cancelled":
                 return VerifyResult(ok=False, passed_count=passed, total_count=len(commands), reason_code="task_cancelled")
             if res.status in ("timeout", "timed_out"):

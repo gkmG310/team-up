@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, urlparse
 import uuid
 
 from . import ALL_ROLES, DEPLOYMENT_ID, SUPPORTED_ROLES, VERSION
+from .advisor import get_cached_advisor_readiness
 from .quota_bridge import QuotaAndModelBridge
 from .runtime import RuntimeAdapter, _path_within_allowed
 from .scheduler import DispatchScheduler, terminate_pids
@@ -266,6 +267,10 @@ class TeamUpApp:
 
     def build_status_card(self, *, for_cli: bool = False) -> dict[str, Any]:
         clis = self.scheduler.clis()
+        try:
+            reliability_7d = self.store.role_recent_reliability(window_days=7)
+        except Exception:
+            reliability_7d = {}
         active_tasks, running_roles = self.store.get_active_summary()
         policy = self.store.get_setting("approval_policy", "auto") or "auto"
         ctrl = self.store.get_setting("control_role", "codex") or "codex"
@@ -283,10 +288,12 @@ class TeamUpApp:
             if st == "ready":
                 ready_count += 1
             action_hint = "none" if st == "ready" else ("wait_cooldown" if st == "cooldown" else "install_cli")
+            rel_info = reliability_7d.get(role) or {"passed": 0, "failed": 0, "total": 0, "rawRate": None, "score": 0.6667, "windowDays": 7}
             hosts[role] = {
                 "status": st,
                 "reason": info.reason if info else "未检测到 CLI",
                 "suggestedAction": action_hint,
+                "reliability7d": rel_info,
             }
             cli_roles[role] = {
                 "configured": bool(info and info.configured),
@@ -299,6 +306,7 @@ class TeamUpApp:
                 "cacheStrategy": "task_scoped_session_reuse",
                 "version": (info.version if info and info.version else "local"),
                 "pinnedVersion": (info.version if info and info.version else "local"),
+                "reliability7d": rel_info,
             }
             cred_hosts.append({
                 "role": role,
@@ -312,6 +320,14 @@ class TeamUpApp:
         overall_status = "degraded" if (configured_count > 0 and ready_count == 0) else "healthy"
         lead_pins = self.lead_cli_pins() if self.enable_local_lead_cli else {}
         lead_cli_ready = bool(lead_pins)
+        advisor_verifier = getattr(self.scheduler, "_advisor_contract_verifier", None)
+        refresh_fn = None if getattr(self.scheduler, "_custom_clis", False) else self.scheduler.refresh_clis
+        advisor_verified_roles = get_cached_advisor_readiness(
+            clis,
+            contract_verifier=advisor_verifier,
+            trigger_refresh=True,
+            refresh_clis_fn=refresh_fn,
+        )
         card: dict[str, Any] = {
             "deploymentId": DEPLOYMENT_ID,
             "version": VERSION,
@@ -366,6 +382,18 @@ class TeamUpApp:
                     "source": "local_cli" if (self.enable_local_lead_cli and lead_cli_ready) else "rules_fallback",
                 },
                 "nativeVerifyHooks": {"wired": True, "isolatedIdentity": "local_worktree"},
+                "advisorConsult": {
+                    "wired": True,
+                    "ready": bool(advisor_verified_roles),
+                    "verifiedRoles": advisor_verified_roles,
+                    "readOnly": True,
+                    "contractAttested": True,
+                    "maxPerAttempt": 1,
+                    "timeoutSeconds": int(getattr(self.scheduler, "_advisor_timeout_sec", 60)),
+                },
+                "smartRouting": {"wired": True, "windowDays": 7, "bayesianPrior": [2, 3]},
+                "repoMapCache": {"wired": True, "mode": "worktree_readonly_file"},
+                "liveObservability": {"wired": True, "source": "jsonl_activity_stream"},
             },
             "lockHolders": [],
             "activeTasks": active_tasks,

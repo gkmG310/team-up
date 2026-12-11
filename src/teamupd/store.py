@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+import time
 from typing import Any, Callable, Iterable
 import uuid
 
@@ -317,6 +318,7 @@ CREATE INDEX IF NOT EXISTS idx_telemetry_events_created_at ON telemetry_events(c
 CREATE INDEX IF NOT EXISTS idx_discussion_states_disc_id ON discussion_states(discussion_id);
 CREATE INDEX IF NOT EXISTS idx_discussion_states_updated ON discussion_states(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_blueprints_project ON blueprints(project_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dispatches_reliability ON dispatches(kind, status, ended_at);
 """
 
 
@@ -341,6 +343,8 @@ class TeamUpStore:
         self._on_event = on_event
         self._on_live_progress: Callable[[], None] | None = None
         self._live_progress: dict[str, dict[str, Any]] = {}
+        self._reliability_cache: dict[tuple[int, float, float], tuple[float, dict[str, dict[str, Any]]]] = {}
+        self._reliability_gen: int = 0
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -436,6 +440,92 @@ class TeamUpStore:
         with self._lock:
             val = self._live_progress.get(dispatch_id)
             return dict(val) if val else None
+
+    def role_recent_reliability(
+        self,
+        *,
+        window_days: int = 7,
+        prior_passed: float = 2.0,
+        prior_total: float = 3.0,
+        use_cache: bool = True,
+    ) -> dict[str, dict[str, Any]]:
+        """Compute Bayesian-smoothed per-role pass rate over recent worker dispatches.
+
+        Non-host failures (daemon restart interruption, user cancellation, bad verify config,
+        worktree prep errors, superseded runs) are strictly excluded.
+        """
+        days = max(1, int(window_days))
+        p_pass = max(0.0, float(prior_passed))
+        raw_pt = float(prior_total)
+        p_tot = max(p_pass, raw_pt if raw_pt > 0 else 1.0, 1e-9)
+        cache_key = (days, p_pass, p_tot)
+        now_m = time.monotonic()
+        with self._lock:
+            gen_before = self._reliability_gen
+            if use_cache:
+                cached = self._reliability_cache.get(cache_key)
+                if cached and (now_m - cached[0]) < 15.0:
+                    return {r: dict(v) for r, v in cached[1].items()}
+
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        # Coarse SQL lower bound with 1-day buffer for ±14h timezone safety; exact check below
+        sql_floor = (cutoff - timedelta(days=1)).isoformat()
+        excluded_reasons = frozenset((
+            "headless_runner_interrupted",
+            "task_cancelled",
+            "verify_hook_config_invalid",
+            "worktree_prepare_failed",
+        ))
+        counts: dict[str, list[int]] = {r: [0, 0] for r in SUPPORTED_ROLES}  # [passed, failed]
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT role, status, reason_code, ended_at, started_at FROM dispatches "
+                "WHERE kind = 'worker' AND status IN ('passed', 'failed') "
+                "AND COALESCE(ended_at, started_at) >= ?",
+                (sql_floor,),
+            ).fetchall()
+        for row in rows:
+            role = str(row["role"] or "").strip().lower()
+            if role not in counts:
+                continue
+            ts_raw = str(row["ended_at"] or row["started_at"] or "").strip()
+            if not ts_raw:
+                continue
+            try:
+                ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if ts < cutoff:
+                continue
+            if row["status"] == "passed":
+                counts[role][0] += 1
+            else:
+                reason = str(row["reason_code"] or "").strip().lower()
+                if reason in excluded_reasons or reason.startswith("superseded_"):
+                    continue
+                counts[role][1] += 1
+
+        out: dict[str, dict[str, Any]] = {}
+        for role in SUPPORTED_ROLES:
+            passed, failed = counts[role]
+            total = passed + failed
+            score = round(max(0.0, min(1.0, (passed + p_pass) / (total + p_tot))), 4)
+            raw_rate = round(passed / total, 4) if total > 0 else None
+            out[role] = {
+                "passed": passed,
+                "failed": failed,
+                "total": total,
+                "rawRate": raw_rate,
+                "score": score,
+                "windowDays": days,
+            }
+        with self._lock:
+            # Publish only if no finish_dispatch settlement advanced the generation during our read
+            if self._reliability_gen == gen_before:
+                self._reliability_cache[cache_key] = (time.monotonic(), {r: dict(v) for r, v in out.items()})
+        return out
 
     # ── Events ─────────────────────────────────────────────────────────────────
 
@@ -1724,6 +1814,9 @@ class TeamUpStore:
                     )
 
             self._recompute_run_status(conn, pending, run_id, now)
+            # Advance generation inside the _tx() lock before COMMIT so concurrent pre-commit readers cannot repopulate stale cache
+            self._reliability_gen += 1
+            self._reliability_cache.clear()
             return self._project_run_detail_conn(conn, run["task_ref"])
 
     def _cascade_upstream_failure(self, conn: sqlite3.Connection, run_id: str, now: str) -> None:

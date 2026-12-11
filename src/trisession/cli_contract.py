@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 
 from .headless_job import run_headless_process
 
@@ -101,21 +102,30 @@ def observe_cli_contract(role, cli):
         raise ValueError("cli_incompatible_flags") from None
 
 
+_NEGATIVE_CACHE_TTL_SEC = 30.0
+
+
 def verified_cli_version(role, identity):
-    """Probe only changed verified bytes. Cache syntax results, not trust."""
+    """Probe only changed verified bytes. Cache syntax results, with bounded TTL on failures."""
     current = identity["version"]
     if identity["trust_mode"] == "pinned_sha256" and current != "unprobed":
         return current
     key = (role, identity["pin_digest"])
+    now = time.monotonic()
     with _lock:
-        if key not in _cache:
-            if len(_cache) >= 48:
+        entry = _cache.get(key)
+        need_probe = (
+            entry is None
+            or (entry[0] is None and (now - entry[1]) >= _NEGATIVE_CACHE_TTL_SEC)
+        )
+        if need_probe:
+            if len(_cache) >= 48 and key not in _cache:
                 _cache.popitem(last=False)
             try:
-                _cache[key] = observe_cli_contract(role, identity["path"])
+                _cache[key] = (observe_cli_contract(role, identity["path"]), time.monotonic())
             except ValueError:
-                _cache[key] = None
-        version = _cache[key]
+                _cache[key] = (None, time.monotonic())
+        version = _cache[key][0]
     if version is None:
         raise ValueError("cli_incompatible_flags")
     return version

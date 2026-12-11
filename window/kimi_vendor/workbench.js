@@ -69,6 +69,7 @@
     "worker_progress",
     "worker_blocked",
     "worker_handback",
+    "advisor_consult",
     "user_followup",
     "lead_summary",
     "workbench_sync",
@@ -1018,9 +1019,35 @@
     return `改动 ${files} 个文件`;
   }
 
+  const LIVE_PHASE_LABELS = {
+    thinking: "思考中",
+    reading: "阅读代码",
+    editing: "修改代码",
+    testing: "自测验证",
+    running_cmd: "执行命令",
+    advising: "顾问会诊",
+    verifying: "门禁验收",
+    responding: "整理输出",
+  };
+
   function formatLiveProgressLine(lp) {
     if (!lp || typeof lp !== "object") return "";
     const parts = [];
+    const phaseKey = typeof lp.phase === "string" ? lp.phase.trim().toLowerCase() : "";
+    const phaseLabel = Object.prototype.hasOwnProperty.call(LIVE_PHASE_LABELS, phaseKey) ? LIVE_PHASE_LABELS[phaseKey] : "";
+    const tail = Array.isArray(lp.tailLines) && lp.tailLines.length
+      ? String(lp.tailLines[lp.tailLines.length - 1] || "").trim()
+      : "";
+    const activity = String(lp.currentAction || lp.lastTool || tail || "").trim();
+    if (phaseLabel) {
+      parts.push(activity && activity.includes(phaseLabel) ? activity : (activity ? `${phaseLabel}：${activity}` : phaseLabel));
+    } else if (activity) {
+      parts.push(activity);
+    }
+    const toolCount = Number(lp.toolCallCount || 0);
+    if (Number.isFinite(toolCount) && toolCount > 0) {
+      parts.push(`工具 ${toolCount} 次`);
+    }
     const elapsed = formatElapsedSec(lp.elapsedSec);
     if (elapsed) parts.push(`已运行 ${elapsed}`);
     const ds = lp.diffStats && typeof lp.diffStats === "object" ? lp.diffStats : null;
@@ -1031,14 +1058,9 @@
       parts.push(ins > 0 || dels > 0 ? `改动 ${files} 文件 (+${ins}/-${dels})` : `改动 ${files} 文件`);
     } else if (typeof lp.fsChanges === "number" && lp.fsChanges > 0) {
       parts.push(`文件事件 ${lp.fsChanges} 次`);
-    } else if (elapsed) {
+    } else if (elapsed && phaseKey !== "advising") {
       parts.push("尚无代码改动");
     }
-    const tail = Array.isArray(lp.tailLines) && lp.tailLines.length
-      ? String(lp.tailLines[lp.tailLines.length - 1] || "").trim()
-      : "";
-    const activity = String(lp.lastTool || tail || "").trim();
-    if (activity) parts.push(activity);
     return parts.join(" · ");
   }
 
@@ -1170,7 +1192,10 @@
       }
 
       if (card.status === "executing" || card.status === "rescuing" || card.status === "verifying") {
-        const badgePrefix = card.status === "rescuing" ? "兜底执行中" : (card.status === "verifying" ? "验收中" : "执行中");
+        const isAdvising = String(card.liveProgress?.phase || "").trim().toLowerCase() === "advising";
+        const badgePrefix = isAdvising
+          ? "顾问会诊"
+          : (card.status === "rescuing" ? "兜底执行中" : (card.status === "verifying" ? "验收中" : "执行中"));
         upsertPoolEvent(cardKey, {
           kind: "worker-report",
           roleId,
@@ -1178,7 +1203,9 @@
           executionMode: "cli",
           tone: "executing",
           badgeText: `${badgePrefix} · ${cardId}`,
-          summaryText: card.status === "verifying" ? `正在验收「${cardTitle}」` : `正在推进「${cardTitle}」`,
+          summaryText: isAdvising
+            ? `只读顾问会诊「${cardTitle}」`
+            : (card.status === "verifying" ? `正在验收「${cardTitle}」` : `正在推进「${cardTitle}」`),
           liveProgress: card.liveProgress || null,
           timeText: formatShortTime(card.startedAt || card.claimedAt || snapshot.snapshotAt),
           canDiff: false,
@@ -1194,7 +1221,11 @@
           : [];
         const diffStatsText = formatDeliveryDiffStats(delivery);
         const verifyPassed = Number(delivery.verifyPassedCount || 0);
-        const checkText = verifyPassed > 0 ? `验证通过 (${verifyPassed} 项)` : "封存核验通过";
+        const advisorInfo = delivery.advisorConsult && typeof delivery.advisorConsult === "object" ? delivery.advisorConsult : null;
+        const advisorTag = advisorInfo?.rescued && advisorInfo.role
+          ? ` · 顾问会诊(${humanRoleName(advisorInfo.role)})`
+          : "";
+        const checkText = (verifyPassed > 0 ? `验证通过 (${verifyPassed} 项)` : "封存核验通过") + advisorTag;
         const citations = typeof card.commitSha === "string" && card.commitSha.length >= 7
           ? [card.commitSha.slice(0, 8)]
           : [];
@@ -1664,6 +1695,21 @@
         verdict: meta.verdict || "",
         blocksRelease,
         advisoryOnly: meta.advisoryOnly === true || meta.reviewSource === "snapshot_state_rules",
+      });
+      return true;
+    }
+
+    if (kind === "advisor_consult") {
+      const advisorRole = String(meta.advisorRole || sender || "").trim() || "codex";
+      task.events.push({
+        kind: "worker-report",
+        roleId: advisorRole,
+        roleName: humanRoleName(advisorRole),
+        tone: "executing",
+        badgeText: meta.cardId ? `只读顾问会诊 · ${meta.cardId}` : "只读顾问会诊",
+        summaryText: text || title || "只读顾问已完成诊断",
+        timeText,
+        canDiff: false,
       });
       return true;
     }
@@ -6526,7 +6572,9 @@
         body.append(head, node("p", ev.summaryText, "chat-text"));
         const liveLine = formatLiveProgressLine(ev.liveProgress);
         if (liveLine) {
-          body.append(node("p", liveLine, "chat-live-strip"));
+          const livePhase = String(ev.liveProgress?.phase || "").trim().toLowerCase();
+          const liveCls = livePhase === "advising" ? "chat-live-strip is-advising" : "chat-live-strip";
+          body.append(node("p", liveLine, liveCls));
         }
         if (ev.canDiff && canLoadTaskDiff(task)) {
           const acts = node("div", "", "chat-msg-actions");
