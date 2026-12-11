@@ -17,10 +17,18 @@ from typing import Any, Callable
 
 from trisession.readable_diff import redact_secrets_only
 
-from .advisor import AdvisorOutcome, run_advisor_consult, select_advisor_role, warm_advisor_contracts
+from .advisor import (
+    ADVISOR_PRIORITY_ORDER,
+    AdvisorOutcome,
+    run_advisor_consult,
+    select_advisor_role,
+    verify_advisor_cli_contract,
+    warm_advisor_contracts,
+)
 from .quota_bridge import QuotaAndModelBridge
+from .review_committee import run_review_committee, select_review_roles, should_auto_review_turbo
 from .runtime import RuntimeAdapter, WorktreeHandle, _run_git, _strip_dot_slash
-from .store import TeamUpStore
+from .store import StoreError, TeamUpStore
 from .telemetry import record_telemetry_event
 from .workers import HostCliInfo, build_worker_prompt, clean_worker_summary, discover_host_clis, run_worker_cli
 
@@ -76,6 +84,7 @@ class DispatchScheduler:
         advisor_runner: Callable[..., AdvisorOutcome] | None = None,
         advisor_contract_verifier: Callable[[HostCliInfo], tuple[bool, str]] | None = None,
         advisor_timeout_sec: int = 60,
+        review_runner: Callable[..., dict[str, Any]] | None = None,
         incarnation_id: str = "",
         max_concurrency: int = 4,
         fast_crash_window_sec: float = 600.0,
@@ -94,6 +103,8 @@ class DispatchScheduler:
         self._advisor_runner = advisor_runner or run_advisor_consult
         self._advisor_contract_verifier = advisor_contract_verifier
         self._advisor_timeout_sec = max(15, int(advisor_timeout_sec))
+        self._review_runner = review_runner or run_review_committee
+        self._custom_review_runner = review_runner is not None
         self.incarnation_id = incarnation_id
         self.max_concurrency = max(1, int(max_concurrency))
         self._fast_crash_window_sec = float(fast_crash_window_sec)
@@ -109,6 +120,11 @@ class DispatchScheduler:
         self._role_cooldown_until: dict[str, tuple[float, str]] = {}
         self._dispatch_reliability: dict[str, dict[str, Any]] = {}
         self._handoff_context: dict[tuple[str, str], dict[str, Any]] = {}
+        self._review_locks_guard = threading.Lock()
+        self._review_locks: dict[str, threading.Lock] = {}
+        self._review_inflight: set[str] = set()
+        self._turbo_resume_refs: set[str] = set()
+        self._turbo_resume_threads: dict[str, threading.Thread] = {}
         self._loop_thread: threading.Thread | None = None
 
     def clis(self) -> dict[str, HostCliInfo]:
@@ -462,6 +478,8 @@ class DispatchScheduler:
             for ev in self._cancel_events.values():
                 ev.set()
             threads = list(self._active_threads.values())
+        with self._review_locks_guard:
+            threads.extend(list(self._turbo_resume_threads.values()))
         if self._loop_thread:
             self._loop_thread.join(timeout=timeout)
         deadline = time.monotonic() + max(0.5, timeout)
@@ -531,7 +549,64 @@ class DispatchScheduler:
                 break
             self._dispatch_available()
 
+    def _run_deferred_turbo_accept(self, task_ref: str) -> None:
+        try:
+            if self._stop.is_set():
+                return
+            detail = self.store.get_run_detail(task_ref)
+            if (
+                detail
+                and detail.get("approvalMode") == "turbo"
+                and detail.get("status") == "ready_to_accept"
+                and int(detail.get("failedCount") or 0) == 0
+                and int(detail.get("passedCount") or 0) > 0
+                and int(detail.get("passedCount") or 0) == int(detail.get("totalCards") or 0)
+            ):
+                self._maybe_auto_accept_turbo(detail)
+        finally:
+            more_pending = False
+            with self._review_locks_guard:
+                self._turbo_resume_threads.pop(task_ref, None)
+                more_pending = bool(self._turbo_resume_refs)
+            if more_pending and not self._stop.is_set():
+                self.wake()
+
+    def _drain_deferred_turbo_accepts(self) -> None:
+        """Spawn bounded, per-task-deduped background lanes for deferred turbo auto-accept gates.
+
+        Runs asynchronously so a replacement review on one task NEVER blocks claiming unrelated ready cards.
+        """
+        max_resume_lanes = max(2, self.max_concurrency)
+        to_spawn: list[str] = []
+        with self._review_locks_guard:
+            # Prune any finished threads defensively
+            for ref, th in list(self._turbo_resume_threads.items()):
+                if not th.is_alive():
+                    self._turbo_resume_threads.pop(ref, None)
+            avail_slots = max(0, max_resume_lanes - len(self._turbo_resume_threads))
+            if avail_slots <= 0:
+                return
+            for ref in list(self._turbo_resume_refs):
+                if len(to_spawn) >= avail_slots:
+                    break
+                if ref in self._review_inflight or ref in self._turbo_resume_threads:
+                    continue
+                self._turbo_resume_refs.discard(ref)
+                t = threading.Thread(
+                    target=self._run_deferred_turbo_accept,
+                    args=(ref,),
+                    name=f"teamup-turbo-resume-{ref[-8:]}",
+                    daemon=True,
+                )
+                self._turbo_resume_threads[ref] = t
+                to_spawn.append(ref)
+            threads_to_start = [self._turbo_resume_threads[ref] for ref in to_spawn]
+        for t in threads_to_start:
+            t.start()
+
     def _dispatch_available(self) -> None:
+        # Spawn non-blocking background resume lanes for any deferred turbo gates once their review settles
+        self._drain_deferred_turbo_accepts()
         # Only fail cards permanently when NO configured CLI exists (temporary cooldown keeps cards queued)
         self.store.fail_unclaimable_tasks(self._configured_roles())
         ready = self._ready_roles()
@@ -636,9 +711,15 @@ class DispatchScheduler:
             with self._lock:
                 prior_handoff = self._handoff_context.get(handoff_key)
                 prior_handoff = dict(prior_handoff) if prior_handoff else None
-            rework_feedback = self._format_handoff(prior_handoff) if (
-                prior_handoff and (int(job["attempt"]) > 1 or prior_handoff.get("reasonCode") == "headless_runner_interrupted")
-            ) else ""
+            rework_parts: list[str] = []
+            review_fb = str(job.get("reviewFeedback") or "").strip()
+            if review_fb:
+                rework_parts.append(review_fb)
+            if prior_handoff and (int(job["attempt"]) > 1 or prior_handoff.get("reasonCode") == "headless_runner_interrupted"):
+                fmt_handoff = self._format_handoff(prior_handoff)
+                if fmt_handoff:
+                    rework_parts.append(fmt_handoff)
+            rework_feedback = "\n\n".join(rework_parts)
             last_verify = None
             salvaged = False
             advisor_used = False
@@ -1157,8 +1238,113 @@ class DispatchScheduler:
                 self._cancel_events.pop(dispatch_id, None)
             self.wake()
 
+    def _get_review_lock(self, task_ref: str) -> threading.Lock:
+        with self._review_locks_guard:
+            lk = self._review_locks.get(task_ref)
+            if lk is None:
+                lk = threading.Lock()
+                self._review_locks[task_ref] = lk
+            return lk
+
+    def run_review_for_task(
+        self,
+        ref: str,
+        *,
+        mode: str = "committee",
+        triggered_by: str = "manual",
+        timeout_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """Run serialized, handle-bound read-only review committee for a task and persist result."""
+        initial = self.store.get_run_detail(ref)
+        if not initial:
+            raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+        if initial.get("archived"):
+            raise StoreError("task_archived", "归档任务不支持发起新的审查", status=409)
+        if initial.get("status") in ("accepted", "cancelled"):
+            raise StoreError("run_already_terminal", "已验收或已取消的任务不支持发起新的审查", status=409)
+        task_ref = str(initial["taskRef"])
+        if not initial.get("diffFingerprint"):
+            raise StoreError("review_no_committed_changes", "当前任务尚无已提交的代码改动可供审查", status=409)
+
+        with self._review_locks_guard:
+            if task_ref in self._review_inflight:
+                raise StoreError("review_already_running", "该任务已有只读审查正在运行，请稍候", status=409)
+            self._review_inflight.add(task_ref)
+
+        lk = self._get_review_lock(task_ref)
+        try:
+            with lk:
+                detail = self.store.get_run_detail(task_ref)
+                if not detail:
+                    raise StoreError("task_not_found", f"未找到任务: {task_ref}", status=404)
+                if detail.get("archived"):
+                    raise StoreError("task_archived", "归档任务不支持发起新的审查", status=409)
+                if detail.get("status") in ("accepted", "cancelled"):
+                    raise StoreError("run_already_terminal", "已验收或已取消的任务不支持发起新的审查", status=409)
+                expected_fp = str(detail.get("diffFingerprint") or "")
+                if not expected_fp:
+                    raise StoreError("review_no_committed_changes", "当前任务尚无已提交的代码改动可供审查", status=409)
+                proj = self.store.get_project(detail["projectId"])
+                if not proj:
+                    raise StoreError("project_not_found", f"项目不存在: {detail['projectId']}", status=404)
+                repo_path = Path(proj["workspace_path"])
+                clis = self.clis()
+                try:
+                    review_res = self._review_runner(
+                        detail,
+                        repo_path,
+                        clis,
+                        mode=mode,
+                        triggered_by=triggered_by,
+                        timeout_seconds=int(timeout_seconds or self._advisor_timeout_sec),
+                        cancel_check=self._stop.is_set,
+                        contract_verifier=self._advisor_contract_verifier,
+                    )
+                except ValueError as exc:
+                    code = str(exc) or "review_failed"
+                    if code == "review_no_verified_reviewer":
+                        raise StoreError("review_no_verified_reviewer", "当前无就绪且通过签名核验的只读评审端（需 Codex 或 Antigravity）", status=503) from exc
+                    if code == "review_no_committed_changes":
+                        raise StoreError("review_no_committed_changes", "当前任务尚无已提交的代码改动可供审查", status=409) from exc
+                    raise StoreError("review_failed", redact_secrets_only(code)[:240], status=500) from exc
+
+                updated_detail = self.store.save_run_review_result(
+                    task_ref,
+                    review_res,
+                    expected_fingerprint=expected_fp,
+                )
+                try:
+                    record_telemetry_event(
+                        self.store.db_path,
+                        {
+                            "category": "review",
+                            "event_name": "review_committee",
+                            "outcome": "blocked" if review_res.get("blocksRelease") else "ok",
+                            "mode": str(review_res.get("mode") or mode),
+                            "task_id": task_ref,
+                            "meta": {
+                                "verdict": str(review_res.get("verdict") or ""),
+                                "blocksRelease": bool(review_res.get("blocksRelease")),
+                                "triggeredBy": str(triggered_by),
+                                "blockerCount": int(review_res.get("blockerCount") or 0),
+                                "concernCount": int(review_res.get("concernCount") or 0),
+                                "reviewerCount": len(review_res.get("reviewers") or []),
+                            },
+                        },
+                    )
+                except Exception:
+                    pass
+                return updated_detail.get("reviewResult") or review_res
+        finally:
+            should_wake = False
+            with self._review_locks_guard:
+                self._review_inflight.discard(task_ref)
+                should_wake = task_ref in self._turbo_resume_refs
+            if should_wake:
+                self.wake()
+
     def _maybe_auto_accept_turbo(self, detail: dict[str, Any]) -> None:
-        """In `turbo` mode, atomically auto-merge and accept when 100% of cards passed (0 failed)."""
+        """In `turbo` mode, run Option-A read-only committee gate on multi-card or large diffs before auto-merging."""
         if (
             detail.get("approvalMode") != "turbo"
             or detail.get("status") != "ready_to_accept"
@@ -1167,14 +1353,100 @@ class DispatchScheduler:
             or int(detail.get("passedCount") or 0) != int(detail.get("totalCards") or 0)
         ):
             return
+        task_ref = str(detail.get("taskRef") or "")
+        expected_fp = str(detail.get("diffFingerprint") or "")
+        proj = self.store.get_project(detail.get("projectId") or "")
+        repo_path = Path(proj["workspace_path"]) if proj and proj.get("workspace_path") else None
+        need_auto_review, gate_metrics = should_auto_review_turbo(detail, repo_path=repo_path)
+        if need_auto_review:
+            cur_rev = detail.get("reviewResult") if isinstance(detail.get("reviewResult"), dict) else None
+            has_fresh_review = bool(cur_rev and not cur_rev.get("stale") and cur_rev.get("diffFingerprint") == expected_fp)
+            if has_fresh_review:
+                if cur_rev.get("blocksRelease") is True:
+                    return
+            else:
+                clis = self.clis()
+                # Worker thread (not HTTP): always allow live contract probe so cold cache / Store upgrade cannot bypass the gate!
+                probe_verifier = self._advisor_contract_verifier or (lambda c: verify_advisor_cli_contract(c, allow_probe=True))
+                has_reviewer = self._custom_review_runner or bool(
+                    select_review_roles(clis, mode="committee", contract_verifier=probe_verifier)
+                )
+                if has_reviewer:
+                    try:
+                        rev_res = self.run_review_for_task(task_ref, mode="committee", triggered_by="turbo_auto_gate")
+                        if rev_res.get("blocksRelease") is True:
+                            return
+                        expected_fp = str(rev_res.get("diffFingerprint") or expected_fp)
+                    except StoreError as exc:
+                        if exc.code == "review_already_running":
+                            # Concurrent manual review is already in flight: register a continuation so the
+                            # scheduler resumes the turbo gate as soon as the in-flight review settles!
+                            with self._review_locks_guard:
+                                self._turbo_resume_refs.add(task_ref)
+                                still_inflight = task_ref in self._review_inflight
+                            if not still_inflight:
+                                self.wake()
+                            return
+                        try:
+                            self.store.emit_event(
+                                kind="review_blocked",
+                                project_id=detail.get("projectId") or "",
+                                task_ref=task_ref,
+                                text=f"turbo 合入前只读评审未能完成，已暂停自动合入: {redact_secrets_only(str(exc))[:240]}",
+                                meta={"autoReviewError": redact_secrets_only(str(exc))[:300], "gateMetrics": gate_metrics},
+                            )
+                        except Exception:
+                            pass
+                        return
+                    except Exception as exc:
+                        try:
+                            self.store.emit_event(
+                                kind="review_blocked",
+                                project_id=detail.get("projectId") or "",
+                                task_ref=task_ref,
+                                text=f"turbo 合入前只读评审未能完成，已暂停自动合入: {redact_secrets_only(str(exc))[:240]}",
+                                meta={"autoReviewError": redact_secrets_only(str(exc))[:300], "gateMetrics": gate_metrics},
+                            )
+                        except Exception:
+                            pass
+                        return
+                else:
+                    # Option A gate requires review: NEVER auto-merge without a verified review,
+                    # whether reviewers are in cooldown/unverified OR zero reviewer CLIs are configured.
+                    any_configured = any(
+                        bool(clis.get(r) and clis[r].configured and clis[r].exe)
+                        for r in ADVISOR_PRIORITY_ORDER
+                    )
+                    err_code = "review_no_verified_reviewer" if any_configured else "review_no_configured_reviewer"
+                    err_text = (
+                        "只读评审端暂不可用（冷却或未通过签名核验），已暂停 turbo 自动合入，请人工复核。"
+                        if any_configured
+                        else "未配置可用的只读评审端（Codex 或 Antigravity），已暂停 turbo 自动合入，请人工复核或配置评审端。"
+                    )
+                    try:
+                        self.store.emit_event(
+                            kind="review_blocked",
+                            project_id=detail.get("projectId") or "",
+                            task_ref=task_ref,
+                            text=err_text,
+                            meta={"autoReviewError": err_code, "gateMetrics": gate_metrics},
+                        )
+                    except Exception:
+                        pass
+                    return
         try:
-            self.store.accept_run_safely(detail["taskRef"], self.runtime, require_turbo_all_green=True)
+            self.store.accept_run_safely(
+                task_ref,
+                self.runtime,
+                require_turbo_all_green=True,
+                expected_fingerprint=expected_fp,
+            )
         except Exception as exc:
             try:
                 self.store.emit_event(
                     kind="workbench_sync",
                     project_id=detail.get("projectId") or "",
-                    task_ref=detail.get("taskRef") or "",
+                    task_ref=task_ref,
                     text=f"turbo 自动合入冲突，保留在待验收状态: {redact_secrets_only(str(exc))[:240]}",
                     meta={"autoAcceptError": redact_secrets_only(str(exc))[:300]},
                 )

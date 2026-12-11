@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS runs (
     spec_json TEXT NOT NULL DEFAULT '{}',
     final_request_id TEXT,
     merge_result_json TEXT,
+    review_result_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -198,6 +199,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     reason_zh TEXT,
     verify_failure_json TEXT,
     delivery_json TEXT,
+    review_feedback TEXT,
     started_at TEXT,
     ended_at TEXT,
     updated_at TEXT NOT NULL,
@@ -362,6 +364,12 @@ class TeamUpStore:
                 bp_cols = {r[1] for r in conn.execute("PRAGMA table_info(blueprints)").fetchall()}
                 if "committed_task_ref" not in bp_cols:
                     conn.execute("ALTER TABLE blueprints ADD COLUMN committed_task_ref TEXT NOT NULL DEFAULT ''")
+                run_cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
+                if "review_result_json" not in run_cols:
+                    conn.execute("ALTER TABLE runs ADD COLUMN review_result_json TEXT")
+                task_cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+                if "review_feedback" not in task_cols:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN review_feedback TEXT")
                 # Ensure default settings exist
                 defaults = {
                     "approval_policy": "auto",
@@ -415,8 +423,16 @@ class TeamUpStore:
     def _read(self):
         conn = self._connect()
         try:
+            # Pin a single consistent WAL MVCC read snapshot across all SELECTs in the block
+            # (runs + tasks + dispatches + per-task MAX(events.seq) never mix across commits).
+            conn.execute("BEGIN DEFERRED")
             yield conn
         finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             conn.close()
 
     # ── Live progress (in-memory, non-persistent) ──────────────────────────────
@@ -1639,6 +1655,7 @@ class TeamUpStore:
                         "branchName": branch_name,
                         "modelOverride": _json_loads(task["model_overrides_json"], {}).get(chosen_role),
                         "effortOverride": _json_loads(task["effort_overrides_json"], {}).get(chosen_role),
+                        "reviewFeedback": str(task["review_feedback"] or ""),
                     }
             return None
 
@@ -1746,12 +1763,16 @@ class TeamUpStore:
                     conn.execute(
                         "UPDATE tasks SET status = 'passed', active_dispatch_id = NULL, commit_sha = ?, "
                         "reason_code = 'completed', reason_zh = '已完成', verify_failure_json = NULL, "
-                        "delivery_json = ?, ended_at = ?, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                        "review_feedback = NULL, delivery_json = ?, ended_at = ?, updated_at = ? WHERE run_id = ? AND card_id = ?",
                         (
                             commit_sha or None,
                             _json_dumps(delivery) if delivery else None,
                             now, now, run_id, card_id,
                         ),
+                    )
+                    conn.execute(
+                        "UPDATE runs SET review_result_json = NULL, updated_at = ? WHERE run_id = ?",
+                        (now, run_id),
                     )
                     self._append_event(
                         conn, pending,
@@ -2059,6 +2080,11 @@ class TeamUpStore:
             except Exception:
                 pass
 
+    def _resolve_task_ref_unlocked(self, ref: str) -> str:
+        with self._read() as conn:
+            row = self._resolve_run_row(conn, ref)
+            return str(row["task_ref"]) if row else ""
+
     def cancel_run(
         self,
         ref: str,
@@ -2067,148 +2093,500 @@ class TeamUpStore:
         reason: str = "task_cancelled",
         prune: bool = True,
     ) -> tuple[dict[str, Any], list[int], list[str]]:
-        """Cancel a run atomically and return (detail, active_pids_to_terminate, cancelled_dispatch_ids)."""
+        """Cancel a run atomically (serialized with accept/merge) and return (detail, active_pids, cancelled_ids)."""
+        resolved_ref = self._resolve_task_ref_unlocked(ref)
+        if not resolved_ref:
+            raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
         now = utcnow()
         pids: list[int] = []
         cancelled_ids: list[str] = []
-        with self._tx() as (conn, pending):
-            row = self._resolve_run_row(conn, ref)
-            if not row:
-                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
-            if row["status"] == "accepted":
-                raise StoreError("cannot_cancel_accepted", "已验收合入的任务不能取消", status=409)
-            if row["status"] == "cancelled":
-                detail = self._project_run_detail_conn(conn, row["task_ref"])
-                task_ref = row["task_ref"]
-                already_cancelled = True
-            else:
-                already_cancelled = False
-                run_id = row["run_id"]
-                for d in conn.execute(
-                    "SELECT dispatch_id, pid FROM dispatches WHERE run_id = ? AND status IN ('running','verifying')",
-                    (run_id,),
-                ).fetchall():
-                    cancelled_ids.append(str(d["dispatch_id"]))
-                    if d["pid"]:
-                        pids.append(int(d["pid"]))
-                    self.clear_live_progress(d["dispatch_id"])
-                conn.execute(
-                    "UPDATE dispatches SET status = 'cancelled', reason_code = 'task_cancelled', reason_zh = '已取消', "
-                    "ended_at = ? WHERE run_id = ? AND status IN ('running','verifying')",
-                    (now, run_id),
-                )
-                conn.execute(
-                    "UPDATE tasks SET status = 'cancelled', active_dispatch_id = NULL, "
-                    "reason_code = 'task_cancelled', reason_zh = '已取消', ended_at = ?, updated_at = ? "
-                    "WHERE run_id = ? AND status IN ('queued','running','verifying')",
-                    (now, now, run_id),
-                )
-                conn.execute("UPDATE runs SET status = 'cancelled', updated_at = ? WHERE run_id = ?", (now, run_id))
-                if row["request_id"]:
+        with self._get_accept_lock(resolved_ref):
+            with self._tx() as (conn, pending):
+                row = self._resolve_run_row(conn, resolved_ref)
+                if not row:
+                    raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+                if row["status"] == "accepted":
+                    raise StoreError("cannot_cancel_accepted", "已验收合入的任务不能取消", status=409)
+                if row["status"] == "cancelled":
+                    detail = self._project_run_detail_conn(conn, row["task_ref"])
+                    task_ref = row["task_ref"]
+                else:
+                    run_id = row["run_id"]
+                    for d in conn.execute(
+                        "SELECT dispatch_id, pid FROM dispatches WHERE run_id = ? AND status IN ('running','verifying')",
+                        (run_id,),
+                    ).fetchall():
+                        cancelled_ids.append(str(d["dispatch_id"]))
+                        if d["pid"]:
+                            pids.append(int(d["pid"]))
+                        self.clear_live_progress(d["dispatch_id"])
                     conn.execute(
-                        "UPDATE approvals SET outcome = 'cancelled', decided_at = COALESCE(decided_at, ?) WHERE request_id = ?",
-                        (now, row["request_id"]),
+                        "UPDATE dispatches SET status = 'cancelled', reason_code = 'task_cancelled', reason_zh = '已取消', "
+                        "ended_at = ? WHERE run_id = ? AND status IN ('running','verifying')",
+                        (now, run_id),
                     )
-                self._append_event(
-                    conn, pending,
-                    kind="workbench_sync", project_id=row["project_id"], task_ref=row["task_ref"],
-                    text=f"任务已取消 ({reason})", meta={"status": "cancelled", "reason": reason},
-                )
-                detail = self._project_run_detail_conn(conn, row["task_ref"])
-                task_ref = row["task_ref"]
+                    conn.execute(
+                        "UPDATE tasks SET status = 'cancelled', active_dispatch_id = NULL, "
+                        "reason_code = 'task_cancelled', reason_zh = '已取消', ended_at = ?, updated_at = ? "
+                        "WHERE run_id = ? AND status IN ('queued','running','verifying')",
+                        (now, now, run_id),
+                    )
+                    conn.execute("UPDATE runs SET status = 'cancelled', updated_at = ? WHERE run_id = ?", (now, run_id))
+                    if row["request_id"]:
+                        conn.execute(
+                            "UPDATE approvals SET outcome = 'cancelled', decided_at = COALESCE(decided_at, ?) WHERE request_id = ?",
+                            (now, row["request_id"]),
+                        )
+                    self._append_event(
+                        conn, pending,
+                        kind="workbench_sync", project_id=row["project_id"], task_ref=row["task_ref"],
+                        text=f"任务已取消 ({reason})", meta={"status": "cancelled", "reason": reason},
+                    )
+                    detail = self._project_run_detail_conn(conn, row["task_ref"])
+                    task_ref = row["task_ref"]
         if prune:
             self.prune_terminal_worktrees(runtime or LocalWorktreeRuntime(), task_ref)
         return detail, pids, cancelled_ids
 
+    @staticmethod
+    def _collect_transitive_dependents(all_rows: list[sqlite3.Row], root_ids: set[str]) -> list[sqlite3.Row]:
+        affected = set(root_ids)
+        while True:
+            added = False
+            for r in all_rows:
+                cid = str(r["card_id"])
+                if cid in affected:
+                    continue
+                deps = _json_loads(r["depends_on_json"], [])
+                if any(str(d) in affected for d in deps):
+                    affected.add(cid)
+                    added = True
+            if not added:
+                break
+        return [r for r in all_rows if str(r["card_id"]) in affected and str(r["card_id"]) not in root_ids]
+
+    @staticmethod
+    def _collect_reacquired_paths(
+        all_rows: list[sqlite3.Row],
+        root_ids: set[str],
+        downstream_rows: list[sqlite3.Row],
+    ) -> list[str]:
+        """Collect write paths for all cards that will be active/requeued (roots + reset/reopened dependents)."""
+        by_id = {str(r["card_id"]): r for r in all_rows}
+        sim_status: dict[str, str] = {str(r["card_id"]): str(r["status"]) for r in all_rows}
+        sim_reason: dict[str, str] = {str(r["card_id"]): str(r["reason_code"] or "") for r in all_rows}
+        active_ids: set[str] = set()
+        for cid in root_ids:
+            if cid in by_id:
+                sim_status[cid] = "queued"
+                sim_reason[cid] = "rework"
+                active_ids.add(cid)
+        for dr in downstream_rows:
+            dcid = str(dr["card_id"])
+            if sim_status.get(dcid) in ("queued", "running", "verifying", "passed"):
+                sim_status[dcid] = "queued"
+                sim_reason[dcid] = "upstream_rework_reset"
+                active_ids.add(dcid)
+        # Simulate reopening blocked_failed cards whose upstream_dependency_failed block clears
+        while True:
+            bad_ids = {cid for cid, st in sim_status.items() if st in ("failed_exhausted", "blocked_failed", "cancelled")}
+            reopened = False
+            for r in all_rows:
+                cid = str(r["card_id"])
+                if sim_status.get(cid) == "blocked_failed" and sim_reason.get(cid) == "upstream_dependency_failed":
+                    deps = _json_loads(r["depends_on_json"], [])
+                    if not any(d in bad_ids for d in deps):
+                        sim_status[cid] = "queued"
+                        sim_reason[cid] = ""
+                        active_ids.add(cid)
+                        reopened = True
+            if not reopened:
+                break
+        paths: list[str] = []
+        for cid in active_ids:
+            r = by_id.get(cid)
+            if r is not None:
+                paths.extend(_json_loads(r["paths_json"], []))
+        return paths
+
     def retry_card(self, ref: str, *, card_id: str, exclude_role: str = "") -> tuple[dict[str, Any], list[int], list[str]]:
+        resolved_ref = self._resolve_task_ref_unlocked(ref)
+        if not resolved_ref:
+            raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
         now = utcnow()
         pids: list[int] = []
         cancelled_ids: list[str] = []
-        with self._tx() as (conn, pending):
-            row = self._resolve_run_row(conn, ref)
-            if not row:
-                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
-            if row["status"] == "pending_approval":
-                raise StoreError("cannot_retry_unapproved", "待批准任务请先批准开工", status=409)
-            if row["status"] in ("accepted", "cancelled"):
-                raise StoreError("run_already_terminal", "已验收或已取消的任务无法重试单卡", status=409)
-            run_id = row["run_id"]
-            task = conn.execute("SELECT * FROM tasks WHERE run_id = ? AND card_id = ?", (run_id, card_id)).fetchone()
-            if not task:
-                raise StoreError("card_not_found", f"未找到卡片: {card_id}", status=404)
+        with self._get_accept_lock(resolved_ref):
+            with self._tx() as (conn, pending):
+                row = self._resolve_run_row(conn, resolved_ref)
+                if not row:
+                    raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+                if row["status"] == "pending_approval":
+                    raise StoreError("cannot_retry_unapproved", "待批准任务请先批准开工", status=409)
+                if row["status"] in ("accepted", "cancelled"):
+                    raise StoreError("run_already_terminal", "已验收或已取消的任务无法重试单卡", status=409)
+                run_id = row["run_id"]
+                task = conn.execute("SELECT * FROM tasks WHERE run_id = ? AND card_id = ?", (run_id, card_id)).fetchone()
+                if not task:
+                    raise StoreError("card_not_found", f"未找到卡片: {card_id}", status=404)
 
-            # Check cross-run write-path conflict if reopening a non-running run
-            if row["status"] != "running":
-                card_paths = _json_loads(task["paths_json"], [])
-                other_active = conn.execute(
-                    "SELECT r.task_ref, t.card_id, t.paths_json FROM tasks t JOIN runs r ON r.run_id = t.run_id "
-                    "WHERE r.project_id = ? AND r.run_id != ? AND r.deleted = 0 "
-                    "AND r.status IN ('pending_approval','running','ready_to_accept') "
-                    "AND t.status IN ('queued','running','verifying','passed')",
-                    (row["project_id"], run_id),
-                ).fetchall()
-                for at in other_active:
-                    if _path_lists_overlap(card_paths, _json_loads(at["paths_json"], [])):
-                        raise StoreError(
-                            "active_write_paths_conflict",
-                            f"重试路径与任务 {at['task_ref']} ({at['card_id']}) 冲突",
-                            status=409,
-                            details={"conflictingTaskRefs": [at["task_ref"]]},
+                all_rows = conn.execute("SELECT * FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
+                downstream_rows = self._collect_transitive_dependents(all_rows, {card_id})
+
+                # Always check cross-run write-path conflict for all reacquired root + reset/reopened dependent paths
+                # (never exempt `running` parent runs — failed cards may have been legitimately claimed by another run!)
+                check_paths = self._collect_reacquired_paths(all_rows, {card_id}, downstream_rows)
+                if check_paths:
+                    other_active = conn.execute(
+                        "SELECT r.task_ref, t.card_id, t.paths_json FROM tasks t JOIN runs r ON r.run_id = t.run_id "
+                        "WHERE r.project_id = ? AND r.run_id != ? AND r.deleted = 0 "
+                        "AND r.status IN ('pending_approval','running','ready_to_accept') "
+                        "AND t.status IN ('queued','running','verifying','passed')",
+                        (row["project_id"], run_id),
+                    ).fetchall()
+                    for at in other_active:
+                        if _path_lists_overlap(check_paths, _json_loads(at["paths_json"], [])):
+                            raise StoreError(
+                                "active_write_paths_conflict",
+                                f"重试路径与任务 {at['task_ref']} ({at['card_id']}) 冲突",
+                                status=409,
+                                details={"conflictingTaskRefs": [at["task_ref"]]},
+                            )
+
+                if task["active_dispatch_id"]:
+                    cancelled_ids.append(str(task["active_dispatch_id"]))
+                    d = conn.execute("SELECT pid FROM dispatches WHERE dispatch_id = ?", (task["active_dispatch_id"],)).fetchone()
+                    if d and d["pid"]:
+                        pids.append(int(d["pid"]))
+                    self.clear_live_progress(task["active_dispatch_id"])
+                    conn.execute(
+                        "UPDATE dispatches SET status = 'cancelled', reason_code = 'pool_card_retry_requested', "
+                        "reason_zh = '人工单卡重试切池', ended_at = ? WHERE dispatch_id = ?",
+                        (now, task["active_dispatch_id"]),
+                    )
+                excluded = set(_json_loads(task["excluded_roles_json"], []))
+                if exclude_role:
+                    excluded.add(exclude_role.strip().lower())
+                elif task["assigned_role"]:
+                    excluded.add(str(task["assigned_role"]).lower())
+                eligible = _json_loads(task["eligible_roles_json"], list(SUPPORTED_ROLES))
+                if not (set(eligible) - excluded):
+                    excluded = set()  # reset exclusions if all roles exhausted
+                new_max = max(int(task["max_attempts"]), int(task["attempt"]) + 1)
+                conn.execute(
+                    "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
+                    "delivery_json = NULL, verify_failure_json = NULL, excluded_roles_json = ?, "
+                    "max_attempts = ?, infra_retries = 0, reason_code = 'pool_card_retry_requested', reason_zh = '人工单卡重试切池', "
+                    "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                    (_json_dumps(sorted(excluded)), new_max, now, run_id, card_id),
+                )
+                # Reset any transitive downstream cards that depended on this card (even if previously passed/running)
+                for dr in downstream_rows:
+                    dr_cid = str(dr["card_id"])
+                    if dr["active_dispatch_id"]:
+                        cancelled_ids.append(str(dr["active_dispatch_id"]))
+                        dd = conn.execute("SELECT pid FROM dispatches WHERE dispatch_id = ?", (dr["active_dispatch_id"],)).fetchone()
+                        if dd and dd["pid"]:
+                            pids.append(int(dd["pid"]))
+                        self.clear_live_progress(dr["active_dispatch_id"])
+                        conn.execute(
+                            "UPDATE dispatches SET status = 'cancelled', reason_code = 'upstream_rework_reset', "
+                            "reason_zh = '上游卡片重试，重新排队', ended_at = ? WHERE dispatch_id = ?",
+                            (now, dr["active_dispatch_id"]),
+                        )
+                    if dr["status"] in ("passed", "running", "verifying"):
+                        dr_max = max(int(dr["max_attempts"]), int(dr["attempt"]) + 1)
+                        conn.execute(
+                            "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
+                            "delivery_json = NULL, verify_failure_json = NULL, max_attempts = ?, infra_retries = 0, "
+                            "reason_code = 'upstream_rework_reset', reason_zh = '上游卡片重试，重新排队', "
+                            "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                            (dr_max, now, run_id, dr_cid),
+                        )
+                # Re-open ONLY downstream cards whose upstream_dependency_failed block is now cleared
+                while True:
+                    cur_rows = conn.execute("SELECT card_id, status, reason_code, depends_on_json FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
+                    bad_ids = {r["card_id"] for r in cur_rows if r["status"] in ("failed_exhausted", "blocked_failed", "cancelled")}
+                    reopened = False
+                    for r in cur_rows:
+                        if r["status"] == "blocked_failed" and r["reason_code"] == "upstream_dependency_failed":
+                            deps = _json_loads(r["depends_on_json"], [])
+                            if not any(d in bad_ids for d in deps):
+                                conn.execute(
+                                    "UPDATE tasks SET status = 'queued', reason_code = NULL, reason_zh = NULL, "
+                                    "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                                    (now, run_id, r["card_id"]),
+                                )
+                                reopened = True
+                    if not reopened:
+                        break
+                conn.execute(
+                    "UPDATE runs SET status = 'running', review_result_json = NULL, updated_at = ? WHERE run_id = ?",
+                    (now, run_id),
+                )
+                self._append_event(
+                    conn, pending,
+                    kind="workbench_sync", project_id=row["project_id"], task_ref=row["task_ref"],
+                    text=f"重新排队卡片 {card_id}", meta={"cardId": card_id, "excludedRoles": sorted(excluded)},
+                )
+                detail = self._project_run_detail_conn(conn, row["task_ref"])
+        return detail, pids, cancelled_ids
+
+    def save_run_review_result(
+        self,
+        ref: str,
+        review_result: dict[str, Any],
+        *,
+        expected_fingerprint: str = "",
+    ) -> dict[str, Any]:
+        """Atomically persist a read-only committee review bound to `expected_fingerprint`."""
+        resolved_ref = self._resolve_task_ref_unlocked(ref)
+        if not resolved_ref:
+            raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+        now = utcnow()
+        with self._get_accept_lock(resolved_ref):
+            with self._tx() as (conn, pending):
+                row = self._resolve_run_row(conn, resolved_ref)
+                if not row:
+                    raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+                if row["archived"]:
+                    raise StoreError("task_archived", "归档任务不可写入新的审查结果", status=409)
+                if row["status"] in ("accepted", "cancelled"):
+                    raise StoreError("run_already_terminal", "已验收或已取消的任务不可写入新的审查结果", status=409)
+                cur_detail = self._project_run_detail_conn(conn, row["task_ref"])
+                cur_fp = str(cur_detail.get("diffFingerprint") or "")
+                if expected_fingerprint and cur_fp != expected_fingerprint:
+                    raise StoreError("review_diff_stale", "代码提交在审查期间已变化，本次审查结果已失效，请重新审查", status=409)
+                stored = dict(review_result)
+                review_id = f"rev-{uuid.uuid4().hex[:16]}"
+                stored["reviewId"] = review_id
+                stored["taskRef"] = row["task_ref"]
+                stored["projectId"] = row["project_id"]
+                stored["diffFingerprint"] = cur_fp
+                stored.setdefault("createdAt", now)
+                ev_kind = "review_blocked" if stored.get("blocksRelease") else "review_committee"
+                ev = self._append_event(
+                    conn, pending,
+                    kind=ev_kind,
+                    project_id=row["project_id"],
+                    task_ref=row["task_ref"],
+                    sender_role=row["lead_role"] or "codex",
+                    text=str(stored.get("summary") or "只读对抗审查已完成"),
+                    meta={
+                        "reviewId": review_id,
+                        "taskRef": row["task_ref"],
+                        "projectId": row["project_id"],
+                        "createdAt": stored["createdAt"],
+                        "mode": stored.get("mode", "committee"),
+                        "verdict": stored.get("verdict", "concern"),
+                        "blocksRelease": bool(stored.get("blocksRelease")),
+                        "independentReview": True,
+                        "advisoryOnly": False,
+                        "reviewSource": stored.get("reviewSource", "local_readonly_committee"),
+                        "triggeredBy": stored.get("triggeredBy", "manual"),
+                        "diffFingerprint": stored.get("diffFingerprint", ""),
+                        "incomplete": bool(stored.get("incomplete")),
+                        "degradedSingleReviewer": bool(stored.get("degradedSingleReviewer")),
+                        "blockerCount": int(stored.get("blockerCount") or 0),
+                        "concernCount": int(stored.get("concernCount") or 0),
+                        "findings": stored.get("findings") or [],
+                        "reviewers": stored.get("reviewers") or [],
+                    },
+                )
+                review_seq = int(ev["seq"])
+                stored["reviewSeq"] = review_seq
+                ev["meta"]["reviewSeq"] = review_seq
+                conn.execute(
+                    "UPDATE events SET meta_json = ? WHERE seq = ?",
+                    (_json_dumps(ev["meta"]), review_seq),
+                )
+                conn.execute(
+                    "UPDATE runs SET review_result_json = ?, updated_at = ? WHERE run_id = ?",
+                    (_json_dumps(stored), now, row["run_id"]),
+                )
+                return self._project_run_detail_conn(conn, row["task_ref"])
+
+    def rework_cards_from_review(
+        self,
+        ref: str,
+        *,
+        feedback_by_card: dict[str, str] | None = None,
+        requested_card_ids: list[str] | None = None,
+        expected_review_id: str = "",
+        expected_review_fingerprint: str = "",
+        require_review_identity: bool = False,
+        exclude_previous_role: bool = False,
+    ) -> tuple[dict[str, Any], list[int], list[str], list[str]]:
+        """Re-queue targeted cards (plus transitive downstream DAG dependents) with `[REVIEW_COMMITTEE_FEEDBACK]`.
+
+        Verifies client-bound `(expected_review_id, expected_review_fingerprint)` and computes rework feedback
+        atomically inside `_get_accept_lock` + `_tx()` so stale tabs can never act on an unseen review/diff.
+        """
+        if require_review_identity and (not expected_review_id or not expected_review_fingerprint):
+            raise StoreError("review_identity_required", "缺少评审标识（reviewId / diffFingerprint），请刷新页面后重试", status=400)
+        if feedback_by_card is not None and not feedback_by_card:
+            raise StoreError("review_no_rework_targets", "没有可转返工的卡片", status=400)
+        resolved_ref = self._resolve_task_ref_unlocked(ref)
+        if not resolved_ref:
+            raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+        now = utcnow()
+        pids: list[int] = []
+        cancelled_ids: list[str] = []
+        reworked: list[str] = []
+        with self._get_accept_lock(resolved_ref):
+            with self._tx() as (conn, pending):
+                row = self._resolve_run_row(conn, resolved_ref)
+                if not row:
+                    raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+                if row["archived"]:
+                    raise StoreError("task_archived", "归档任务不可按评审意见转返工", status=409)
+                if row["status"] in ("accepted", "cancelled", "pending_approval"):
+                    raise StoreError("run_not_reworkable", f"当前任务状态 ({row['status']}) 不可按评审意见返工", status=409)
+                if expected_review_id or expected_review_fingerprint or feedback_by_card is None:
+                    cur_detail = self._project_run_detail_conn(conn, row["task_ref"])
+                    cur_fp = str(cur_detail.get("diffFingerprint") or "")
+                    cur_rev = cur_detail.get("reviewResult") if isinstance(cur_detail.get("reviewResult"), dict) else None
+                    if not cur_rev:
+                        raise StoreError("review_not_found", "当前任务暂无可转返工的只读评审记录", status=409)
+                    if cur_rev.get("stale") is True:
+                        raise StoreError("review_diff_stale", "评审记录已过期或已触发返工，请先重新审查", status=409)
+                    if expected_review_fingerprint and (
+                        cur_fp != expected_review_fingerprint
+                        or str(cur_rev.get("diffFingerprint") or "") != expected_review_fingerprint
+                    ):
+                        raise StoreError("review_diff_stale", "代码提交已变化，评审记录已过期，请刷新后重新审查", status=409)
+                    if expected_review_id and str(cur_rev.get("reviewId") or "") != expected_review_id:
+                        raise StoreError("review_identity_mismatch", "当前页面展示的评审记录已更新，请刷新核对后再转返工", status=409)
+                    if feedback_by_card is None:
+                        from .review_committee import build_rework_plan_from_review
+                        feedback_by_card = build_rework_plan_from_review(
+                            cur_detail,
+                            cur_rev,
+                            requested_card_ids=requested_card_ids,
+                        )
+                        if not feedback_by_card:
+                            raise StoreError("review_no_rework_targets", "评审意见未命中可返工的卡片", status=409)
+                run_id = row["run_id"]
+
+                all_rows = conn.execute("SELECT * FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
+                by_id = {str(r["card_id"]): r for r in all_rows}
+                target_rows: list[tuple[sqlite3.Row, str]] = []
+                root_ids: set[str] = set()
+                for cid, fb_text in feedback_by_card.items():
+                    t = by_id.get(cid)
+                    if not t:
+                        raise StoreError("card_not_found", f"未找到卡片: {cid}", status=404)
+                    target_rows.append((t, str(fb_text or "")[:2000]))
+                    root_ids.add(cid)
+
+                downstream_rows = self._collect_transitive_dependents(all_rows, root_ids)
+                # Always check cross-run write-path conflicts transactionally for all reacquired root + dependent paths
+                # (never exempt `running` parent runs — failed cards may have been legitimately claimed by another run!)
+                all_target_paths = self._collect_reacquired_paths(all_rows, root_ids, downstream_rows)
+                if all_target_paths:
+                    other_active = conn.execute(
+                        "SELECT r.task_ref, t.card_id, t.paths_json FROM tasks t JOIN runs r ON r.run_id = t.run_id "
+                        "WHERE r.project_id = ? AND r.run_id != ? AND r.deleted = 0 "
+                        "AND r.status IN ('pending_approval','running','ready_to_accept') "
+                        "AND t.status IN ('queued','running','verifying','passed')",
+                        (row["project_id"], run_id),
+                    ).fetchall()
+                    for at in other_active:
+                        if _path_lists_overlap(all_target_paths, _json_loads(at["paths_json"], [])):
+                            raise StoreError(
+                                "active_write_paths_conflict",
+                                f"返工路径与任务 {at['task_ref']} ({at['card_id']}) 冲突",
+                                status=409,
+                                details={"conflictingTaskRefs": [at["task_ref"]]},
+                            )
+
+                for t, fb_text in target_rows:
+                    cid = str(t["card_id"])
+                    if t["active_dispatch_id"]:
+                        cancelled_ids.append(str(t["active_dispatch_id"]))
+                        d = conn.execute("SELECT pid FROM dispatches WHERE dispatch_id = ?", (t["active_dispatch_id"],)).fetchone()
+                        if d and d["pid"]:
+                            pids.append(int(d["pid"]))
+                        self.clear_live_progress(t["active_dispatch_id"])
+                        conn.execute(
+                            "UPDATE dispatches SET status = 'cancelled', reason_code = 'review_rework_requested', "
+                            "reason_zh = '按评审意见转返工', ended_at = ? WHERE dispatch_id = ?",
+                            (now, t["active_dispatch_id"]),
+                        )
+                    excluded = set(_json_loads(t["excluded_roles_json"], []))
+                    if exclude_previous_role and t["assigned_role"]:
+                        excluded.add(str(t["assigned_role"]).lower())
+                        eligible = _json_loads(t["eligible_roles_json"], list(SUPPORTED_ROLES))
+                        if not (set(eligible) - excluded):
+                            excluded = set()
+                    new_max = max(int(t["max_attempts"]), int(t["attempt"]) + 1)
+                    conn.execute(
+                        "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
+                        "delivery_json = NULL, verify_failure_json = NULL, review_feedback = ?, "
+                        "excluded_roles_json = ?, max_attempts = ?, infra_retries = 0, "
+                        "reason_code = 'review_rework_requested', reason_zh = '按评审意见转返工', "
+                        "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                        (fb_text, _json_dumps(sorted(excluded)), new_max, now, run_id, cid),
+                    )
+                    reworked.append(cid)
+
+                # Transitively reset all downstream DAG cards depending on reworked cards (even if already passed/running)
+                for dr in downstream_rows:
+                    dr_cid = str(dr["card_id"])
+                    if dr["active_dispatch_id"]:
+                        cancelled_ids.append(str(dr["active_dispatch_id"]))
+                        dd = conn.execute("SELECT pid FROM dispatches WHERE dispatch_id = ?", (dr["active_dispatch_id"],)).fetchone()
+                        if dd and dd["pid"]:
+                            pids.append(int(dd["pid"]))
+                        self.clear_live_progress(dr["active_dispatch_id"])
+                        conn.execute(
+                            "UPDATE dispatches SET status = 'cancelled', reason_code = 'upstream_rework_reset', "
+                            "reason_zh = '上游卡片返工，等待重新执行', ended_at = ? WHERE dispatch_id = ?",
+                            (now, dr["active_dispatch_id"]),
+                        )
+                    if dr["status"] in ("passed", "running", "verifying"):
+                        dr_max = max(int(dr["max_attempts"]), int(dr["attempt"]) + 1)
+                        conn.execute(
+                            "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
+                            "delivery_json = NULL, verify_failure_json = NULL, review_feedback = NULL, "
+                            "max_attempts = ?, infra_retries = 0, reason_code = 'upstream_rework_reset', "
+                            "reason_zh = '上游卡片返工，等待重新执行', ended_at = NULL, updated_at = ? "
+                            "WHERE run_id = ? AND card_id = ?",
+                            (dr_max, now, run_id, dr_cid),
                         )
 
-            if task["active_dispatch_id"]:
-                cancelled_ids.append(str(task["active_dispatch_id"]))
-                d = conn.execute("SELECT pid FROM dispatches WHERE dispatch_id = ?", (task["active_dispatch_id"],)).fetchone()
-                if d and d["pid"]:
-                    pids.append(int(d["pid"]))
-                self.clear_live_progress(task["active_dispatch_id"])
+                # Re-open any downstream cards blocked only by upstream failure
+                while True:
+                    cur_rows = conn.execute("SELECT card_id, status, reason_code, depends_on_json FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
+                    bad_ids = {r["card_id"] for r in cur_rows if r["status"] in ("failed_exhausted", "blocked_failed", "cancelled")}
+                    reopened = False
+                    for r in cur_rows:
+                        if r["status"] == "blocked_failed" and r["reason_code"] == "upstream_dependency_failed":
+                            deps = _json_loads(r["depends_on_json"], [])
+                            if not any(d in bad_ids for d in deps):
+                                conn.execute(
+                                    "UPDATE tasks SET status = 'queued', reason_code = NULL, reason_zh = NULL, "
+                                    "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
+                                    (now, run_id, r["card_id"]),
+                                )
+                                reopened = True
+                    if not reopened:
+                        break
+
                 conn.execute(
-                    "UPDATE dispatches SET status = 'cancelled', reason_code = 'pool_card_retry_requested', "
-                    "reason_zh = '人工单卡重试切池', ended_at = ? WHERE dispatch_id = ?",
-                    (now, task["active_dispatch_id"]),
+                    "UPDATE runs SET status = 'running', review_result_json = NULL, updated_at = ? WHERE run_id = ?",
+                    (now, run_id),
                 )
-            excluded = set(_json_loads(task["excluded_roles_json"], []))
-            if exclude_role:
-                excluded.add(exclude_role.strip().lower())
-            elif task["assigned_role"]:
-                excluded.add(str(task["assigned_role"]).lower())
-            eligible = _json_loads(task["eligible_roles_json"], list(SUPPORTED_ROLES))
-            if not (set(eligible) - excluded):
-                excluded = set()  # reset exclusions if all roles exhausted
-            new_max = max(int(task["max_attempts"]), int(task["attempt"]) + 1)
-            conn.execute(
-                "UPDATE tasks SET status = 'queued', active_dispatch_id = NULL, commit_sha = NULL, "
-                "delivery_json = NULL, verify_failure_json = NULL, excluded_roles_json = ?, "
-                "max_attempts = ?, infra_retries = 0, reason_code = 'pool_card_retry_requested', reason_zh = '人工单卡重试切池', "
-                "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
-                (_json_dumps(sorted(excluded)), new_max, now, run_id, card_id),
-            )
-            # Re-open ONLY downstream cards whose upstream_dependency_failed block is now cleared
-            # (i.e., none of their dependencies remain failed_exhausted/blocked_failed/cancelled)
-            while True:
-                all_rows = conn.execute("SELECT card_id, status, reason_code, depends_on_json FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
-                bad_ids = {r["card_id"] for r in all_rows if r["status"] in ("failed_exhausted", "blocked_failed", "cancelled")}
-                reopened = False
-                for r in all_rows:
-                    if r["status"] == "blocked_failed" and r["reason_code"] == "upstream_dependency_failed":
-                        deps = _json_loads(r["depends_on_json"], [])
-                        if not any(d in bad_ids for d in deps):
-                            conn.execute(
-                                "UPDATE tasks SET status = 'queued', reason_code = NULL, reason_zh = NULL, "
-                                "ended_at = NULL, updated_at = ? WHERE run_id = ? AND card_id = ?",
-                                (now, run_id, r["card_id"]),
-                            )
-                            reopened = True
-                if not reopened:
-                    break
-            conn.execute("UPDATE runs SET status = 'running', updated_at = ? WHERE run_id = ?", (now, run_id))
-            self._append_event(
-                conn, pending,
-                kind="workbench_sync", project_id=row["project_id"], task_ref=row["task_ref"],
-                text=f"重新排队卡片 {card_id}", meta={"cardId": card_id, "excludedRoles": sorted(excluded)},
-            )
-            detail = self._project_run_detail_conn(conn, row["task_ref"])
-        return detail, pids, cancelled_ids
+                self._append_event(
+                    conn, pending,
+                    kind="workbench_sync",
+                    project_id=row["project_id"],
+                    task_ref=row["task_ref"],
+                    text=f"已按只读对抗评审意见重新排队 {len(reworked)} 张卡片（{', '.join(reworked)}）",
+                    meta={"reworkedCards": reworked, "source": "review_committee"},
+                )
+                detail = self._project_run_detail_conn(conn, row["task_ref"])
+        return detail, pids, cancelled_ids, reworked
 
     def _get_accept_lock(self, task_ref: str) -> threading.Lock:
         with self._accept_locks_guard:
@@ -2224,11 +2602,21 @@ class TeamUpStore:
         runtime: Any,
         *,
         require_turbo_all_green: bool = False,
+        force_override_review: bool = False,
+        expected_fingerprint: str = "",
+        expected_review_id: str = "",
+        require_override_identity: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
         """Serialized, race-free accept + merge shared by manual Accept and turbo auto-accept.
 
         Returns (detail, merge_result_or_none, newly_accepted).
         """
+        if force_override_review and require_override_identity and (not expected_review_id or not expected_fingerprint):
+            raise StoreError(
+                "review_identity_required",
+                "人工复核放行必须绑定当前展示的评审标识（reviewId 与 diffFingerprint），请刷新页面后重试。",
+                status=400,
+            )
         initial = self.get_run_detail(ref)
         if not initial:
             raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
@@ -2244,6 +2632,11 @@ class TeamUpStore:
                 if require_turbo_all_green:
                     return detail, None, False
                 raise StoreError("task_not_collect_ready", "任务尚未就绪，无法验收合入", status=409)
+            cur_fp = str(detail.get("diffFingerprint") or "")
+            if expected_fingerprint and cur_fp != expected_fingerprint:
+                if require_turbo_all_green:
+                    return detail, None, False
+                raise StoreError("review_diff_stale", "代码提交已变化，请重新核对后再验收合入", status=409)
             if require_turbo_all_green:
                 if (
                     detail.get("approvalMode") != "turbo"
@@ -2252,6 +2645,33 @@ class TeamUpStore:
                     or int(detail.get("passedCount") or 0) != int(detail.get("totalCards") or 0)
                 ):
                     return detail, None, False
+            # Enforce active non-stale review blocker gate and client-bound review identity under the acceptance lock
+            rev = detail.get("reviewResult") if isinstance(detail.get("reviewResult"), dict) else None
+            review_override_used = False
+            if force_override_review and expected_review_id:
+                if not rev or rev.get("stale") is True or str(rev.get("reviewId") or "") != expected_review_id:
+                    raise StoreError(
+                        "review_identity_mismatch",
+                        "评审记录已更新或已失效，请刷新页面复核最新评审意见后再放行合入。",
+                        status=409,
+                    )
+                if expected_fingerprint and str(rev.get("diffFingerprint") or "") != expected_fingerprint:
+                    raise StoreError(
+                        "review_diff_stale",
+                        "评审记录与当前代码提交不匹配，请刷新页面后重新核对。",
+                        status=409,
+                    )
+            if rev and not rev.get("stale") and rev.get("blocksRelease") is True:
+                if require_turbo_all_green:
+                    return detail, None, False
+                if not force_override_review:
+                    raise StoreError(
+                        "review_blocker_requires_override",
+                        "只读对抗评审存在阻断项，请先按意见转返工，或在确认风险后点击「人工复核放行合入」。",
+                        status=409,
+                        details={"verdict": rev.get("verdict"), "blockerCount": rev.get("blockerCount", 0)},
+                    )
+                review_override_used = True
             proj = self.get_project(detail["projectId"])
             if not proj:
                 raise StoreError("project_not_found", f"项目不存在: {detail['projectId']}", status=404)
@@ -2263,11 +2683,32 @@ class TeamUpStore:
                     return detail, None, False
                 raise StoreError("task_not_collect_ready", "没有可合入的通过卡片", status=409)
             merge_res = runtime.merge_commits(repo_path, base_commit, passed_cards)
-            updated = self.mark_run_accepted(detail["taskRef"], merge_result=merge_res)
+            if review_override_used and isinstance(merge_res, dict):
+                merge_res = {
+                    **merge_res,
+                    "reviewBlockerOverridden": True,
+                    "overriddenReviewId": str((rev or {}).get("reviewId") or ""),
+                    "overriddenDiffFingerprint": cur_fp,
+                }
+            updated = self.mark_run_accepted(
+                detail["taskRef"],
+                merge_result=merge_res,
+                force_override_review=force_override_review,
+                expected_fingerprint=expected_fingerprint or cur_fp,
+                expected_review_id=expected_review_id if force_override_review else "",
+            )
             self.prune_terminal_worktrees(runtime, detail["taskRef"])
             return updated, merge_res, True
 
-    def mark_run_accepted(self, ref: str, *, merge_result: dict[str, Any]) -> dict[str, Any]:
+    def mark_run_accepted(
+        self,
+        ref: str,
+        *,
+        merge_result: dict[str, Any],
+        force_override_review: bool = False,
+        expected_fingerprint: str = "",
+        expected_review_id: str = "",
+    ) -> dict[str, Any]:
         now = utcnow()
         final_req = f"final-{uuid.uuid4().hex[:24]}"
         with self._tx() as (conn, pending):
@@ -2278,6 +2719,20 @@ class TeamUpStore:
                 return self._project_run_detail_conn(conn, row["task_ref"])
             if row["status"] != "ready_to_accept":
                 raise StoreError("task_not_collect_ready", f"任务当前状态 ({row['status']}) 不可验收合入", status=409)
+            cur_detail = self._project_run_detail_conn(conn, row["task_ref"])
+            cur_fp = str(cur_detail.get("diffFingerprint") or "")
+            if expected_fingerprint and cur_fp != expected_fingerprint:
+                raise StoreError("review_diff_stale", "代码提交已变化，请重新核对后再验收合入", status=409)
+            cur_rev = cur_detail.get("reviewResult") if isinstance(cur_detail.get("reviewResult"), dict) else None
+            if force_override_review and expected_review_id:
+                if not cur_rev or cur_rev.get("stale") is True or str(cur_rev.get("reviewId") or "") != expected_review_id:
+                    raise StoreError("review_identity_mismatch", "评审记录在合入期间已变化，请刷新后复核", status=409)
+            if cur_rev and not cur_rev.get("stale") and cur_rev.get("blocksRelease") is True and not force_override_review:
+                raise StoreError(
+                    "review_blocker_requires_override",
+                    "只读对抗评审存在阻断项，请先按意见转返工，或在确认风险后点击「人工复核放行合入」。",
+                    status=409,
+                )
             conn.execute(
                 "UPDATE runs SET status = 'accepted', final_request_id = ?, merge_result_json = ?, updated_at = ? "
                 "WHERE run_id = ?",
@@ -2308,40 +2763,52 @@ class TeamUpStore:
         title: str = "",
         target_project_id: str = "",
     ) -> dict[str, Any]:
+        resolved_ref = self._resolve_task_ref_unlocked(ref)
+        if not resolved_ref:
+            raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
         now = utcnow()
-        with self._tx() as (conn, pending):
-            row = self._resolve_run_row(conn, ref)
-            if not row:
-                raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
-            run_id = row["run_id"]
-            if action == "rename":
-                if not title.strip():
-                    raise StoreError("title_required", "标题不能为空")
-                conn.execute("UPDATE runs SET title = ?, updated_at = ? WHERE run_id = ?", (title.strip()[:160], now, run_id))
-            elif action == "archive":
-                conn.execute("UPDATE runs SET archived = 1, updated_at = ? WHERE run_id = ?", (now, run_id))
-            elif action == "unarchive":
-                conn.execute("UPDATE runs SET archived = 0, updated_at = ? WHERE run_id = ?", (now, run_id))
-            elif action == "delete":
-                if row["status"] in ("pending_approval", "running"):
-                    raise StoreError("cannot_delete_active_task", "进行中的任务请先取消", status=409)
-                conn.execute("UPDATE runs SET deleted = 1, updated_at = ? WHERE run_id = ?", (now, run_id))
-            elif action == "move":
-                if row["status"] in ("pending_approval", "running"):
-                    raise StoreError("cannot_move_active_task", "进行中的任务不能移动项目", status=409)
-                proj = conn.execute("SELECT project_id FROM projects WHERE project_id = ? AND archived = 0", (target_project_id,)).fetchone()
-                if not proj:
-                    raise StoreError("project_not_found", "目标项目不存在", status=404)
-                conn.execute("UPDATE runs SET project_id = ?, updated_at = ? WHERE run_id = ?", (target_project_id, now, run_id))
-            else:
-                raise StoreError("unsupported_action", f"不支持的操作: {action}")
-            self._append_event(
-                conn, pending,
-                kind="workbench_sync", project_id=row["project_id"], task_ref=row["task_ref"],
-                text=f"任务操作 {action}", meta={"action": action},
-            )
-            updated = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-            return self._task_state_row(updated)
+        # Serialize move / delete / archive under the acceptance lock so a pending merge or
+        # review acceptance can never race with project reassignment or archiving.
+        with self._get_accept_lock(resolved_ref):
+            with self._tx() as (conn, pending):
+                row = self._resolve_run_row(conn, resolved_ref)
+                if not row:
+                    raise StoreError("task_not_found", f"未找到任务: {ref}", status=404)
+                run_id = row["run_id"]
+                if action == "rename":
+                    if not title.strip():
+                        raise StoreError("title_required", "标题不能为空")
+                    conn.execute("UPDATE runs SET title = ?, updated_at = ? WHERE run_id = ?", (title.strip()[:160], now, run_id))
+                elif action == "archive":
+                    conn.execute("UPDATE runs SET archived = 1, updated_at = ? WHERE run_id = ?", (now, run_id))
+                elif action == "unarchive":
+                    conn.execute("UPDATE runs SET archived = 0, updated_at = ? WHERE run_id = ?", (now, run_id))
+                elif action == "delete":
+                    if row["status"] in ("pending_approval", "running"):
+                        raise StoreError("cannot_delete_active_task", "进行中的任务请先取消", status=409)
+                    conn.execute("UPDATE runs SET deleted = 1, updated_at = ? WHERE run_id = ?", (now, run_id))
+                elif action == "move":
+                    if row["status"] in ("pending_approval", "running", "ready_to_accept"):
+                        raise StoreError("cannot_move_active_task", "进行中或待验收合入的任务不能移动项目", status=409)
+                    proj = conn.execute("SELECT project_id FROM projects WHERE project_id = ? AND archived = 0", (target_project_id,)).fetchone()
+                    if not proj:
+                        raise StoreError("project_not_found", "目标项目不存在", status=404)
+                    if target_project_id != row["project_id"]:
+                        conn.execute(
+                            "UPDATE runs SET project_id = ?, review_result_json = NULL, updated_at = ? WHERE run_id = ?",
+                            (target_project_id, now, run_id),
+                        )
+                    else:
+                        conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
+                else:
+                    raise StoreError("unsupported_action", f"不支持的操作: {action}")
+                self._append_event(
+                    conn, pending,
+                    kind="workbench_sync", project_id=row["project_id"], task_ref=row["task_ref"],
+                    text=f"任务操作 {action}", meta={"action": action},
+                )
+                updated = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+                return self._task_state_row(updated)
 
     # ── Messages & Approvals ───────────────────────────────────────────────────
 
@@ -2744,6 +3211,22 @@ class TeamUpStore:
             "createdAt": run["created_at"],
             "updatedAt": run["updated_at"],
         }
+        from .review_committee import compute_diff_fingerprint
+        cur_fp = compute_diff_fingerprint(out_detail)
+        out_detail["diffFingerprint"] = cur_fp
+        ev_seq_row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE task_ref = ?",
+            (run["task_ref"],),
+        ).fetchone()
+        out_detail["eventSeq"] = int(ev_seq_row[0]) if ev_seq_row else 0
+        raw_rev = _json_loads(run["review_result_json"], None) if "review_result_json" in run.keys() else None
+        if isinstance(raw_rev, dict):
+            saved_fp = str(raw_rev.get("diffFingerprint") or "")
+            rev_copy = dict(raw_rev)
+            rev_copy["stale"] = (not saved_fp) or (saved_fp != cur_fp)
+            out_detail["reviewResult"] = rev_copy
+        else:
+            out_detail["reviewResult"] = None
         if bakeoff_meta and bakeoff_meta.get("enabled") is True:
             out_detail["taskKind"] = "bakeoff"
             out_detail["bakeoff"] = bakeoff_meta

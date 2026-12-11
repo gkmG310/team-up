@@ -30,6 +30,11 @@ import uuid
 from . import ALL_ROLES, DEPLOYMENT_ID, SUPPORTED_ROLES, VERSION
 from .advisor import get_cached_advisor_readiness
 from .quota_bridge import QuotaAndModelBridge
+from .review_committee import (
+    AUTO_REVIEW_MIN_CARDS,
+    AUTO_REVIEW_MIN_FILES,
+    AUTO_REVIEW_MIN_LINES,
+)
 from .runtime import RuntimeAdapter, _path_within_allowed
 from .scheduler import DispatchScheduler, terminate_pids
 from .store import StoreError, TeamUpStore, utcnow
@@ -351,12 +356,29 @@ class TeamUpApp:
                 "readableDiff": {"wired": True, "source": "local_git"},
                 "approvalFocus": {"wired": False, "source": "workbench_inline_v030"},
                 "policyChange": {"wired": True, "wiredToCoordinator": True},
-                "reviewCommittee": {"wired": False, "readOnly": True, "source": "planned_v03x"},
+                "reviewCommittee": {
+                    "wired": True,
+                    "ready": bool(advisor_verified_roles),
+                    "readOnly": True,
+                    "verifiedRoles": advisor_verified_roles,
+                    "modes": ["committee", "advisor"],
+                    "autoTurboGate": {
+                        "enabled": True,
+                        "minCards": AUTO_REVIEW_MIN_CARDS,
+                        "minFiles": AUTO_REVIEW_MIN_FILES,
+                        "minLines": AUTO_REVIEW_MIN_LINES,
+                    },
+                    "source": "local_readonly_committee",
+                },
                 "declarativeVerifyHooks": {"wired": True, "wiredToProduction": True, "isolatedFromCoordinator": True},
                 "usageTelemetry": {"wired": True, "storage": "local_sqlite"},
                 "quotaTelemetry": {"wired": True, "source": "local_quota_pool"},
                 "providerSwitch": {"wired": False},
-                "notifySinks": {"wired": False},
+                "notifySinks": {
+                    "wired": True,
+                    "wiredToProduction": True,
+                    "mode": "browser_notification",
+                },
                 "leadDiscuss": {
                     "wired": True,
                     "streaming": True,
@@ -689,14 +711,16 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 return
 
         cursor = since
+        _, initial_latest = self.app.store.list_events(since=0, limit=1, project_id=project_id)
         live_tick = self.app.broadcaster._live_tick
         deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline:
             events, latest = self.app.store.list_events(since=cursor, limit=100, project_id=project_id)
             for ev in events:
+                out_ev = {**ev, "replayed": True} if int(ev.get("seq") or 0) <= initial_latest else ev
                 frame = (
                     f"retry: 3000\nid: {ev['seq']}\nevent: {ev['kind']}\n"
-                    f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    f"data: {json.dumps(out_ev, ensure_ascii=False)}\n\n"
                 )
                 if not write_chunk(frame):
                     return
@@ -1064,6 +1088,8 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 self._handle_sse(since, pid)
                 return
             events, latest = self.app.store.list_events(since=since, project_id=pid)
+            if since == 0 and events:
+                events = [{**ev, "replayed": True} for ev in events]
             self._send_json({
                 "ok": True,
                 "events": events,
@@ -1456,6 +1482,75 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "requestId": req_id, "state": "applied", "applied": True, "requiresHighIl": False}, close=is_cli)
             return
 
+        if path == "/api/reviews/run":
+            task_ref = str(body.get("task_ref") or body.get("taskRef") or "").strip()
+            if not task_ref:
+                raise StoreError("task_ref_required", "缺少 task_ref", status=400)
+            mode = str(body.get("mode") or "committee").strip().lower()
+            if mode not in ("committee", "advisor"):
+                raise StoreError("invalid_review_mode", f"不支持的审查模式: {mode}", status=400)
+            review_res = self.app.scheduler.run_review_for_task(
+                task_ref,
+                mode=mode,
+                triggered_by="cli" if is_cli else "manual",
+            )
+            self._send_json({
+                "ok": True,
+                **review_res,
+                "review": review_res,
+            }, close=is_cli)
+            return
+
+        if path == "/api/reviews/rework":
+            task_ref = str(body.get("task_ref") or body.get("taskRef") or "").strip()
+            if not task_ref:
+                raise StoreError("task_ref_required", "缺少 task_ref", status=400)
+            exp_review_id = str(body.get("expected_review_id") or body.get("expectedReviewId") or "").strip()
+            exp_fp = str(
+                body.get("expected_diff_fingerprint")
+                or body.get("expectedDiffFingerprint")
+                or body.get("expected_review_fingerprint")
+                or body.get("expectedReviewFingerprint")
+                or ""
+            ).strip()
+            has_snake_cids = "card_ids" in body
+            has_camel_cids = "cardIds" in body
+            req_cids: list[str] | None = None
+            if has_snake_cids or has_camel_cids:
+                if has_snake_cids and has_camel_cids and body.get("card_ids") != body.get("cardIds"):
+                    raise StoreError("invalid_card_ids", "card_ids 与 cardIds 参数不一致", status=400)
+                raw_cids = body.get("card_ids") if has_snake_cids else body.get("cardIds")
+                if not isinstance(raw_cids, list) or len(raw_cids) == 0:
+                    raise StoreError("invalid_card_ids", "card_ids 必须为非空字符串数组", status=400)
+                parsed_cids: list[str] = []
+                for item in raw_cids:
+                    if not isinstance(item, str) or not item.strip():
+                        raise StoreError("invalid_card_ids", "card_ids 中的每一项都必须为非空字符串", status=400)
+                    cid_s = item.strip()
+                    if cid_s not in parsed_cids:
+                        parsed_cids.append(cid_s)
+                req_cids = parsed_cids
+            exclude_prev = (body.get("exclude_previous_role") is True) or (body.get("excludePreviousRole") is True)
+            updated, pids, cancelled_ids, reworked = self.app.store.rework_cards_from_review(
+                task_ref,
+                requested_card_ids=req_cids,
+                expected_review_id=exp_review_id,
+                expected_review_fingerprint=exp_fp,
+                require_review_identity=True,
+                exclude_previous_role=exclude_prev,
+            )
+            self.app.scheduler.mark_cancelled(cancelled_ids)
+            terminate_pids(pids)
+            self.app.scheduler.wake()
+            self._send_json({
+                "ok": True,
+                "taskRef": updated["taskRef"],
+                "reworkedCards": reworked,
+                "state": updated["status"],
+                "task": updated,
+            }, close=is_cli)
+            return
+
         if path == "/api/telemetry/event":
             try:
                 event_id = record_telemetry_event(self.app.store.db_path, body)
@@ -1499,7 +1594,23 @@ class TeamUpRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "state": "queued", "taskRef": detail["taskRef"], "cardId": cid}, close=is_cli)
                 return
             if action == "accept":
-                updated, merge_res, newly_accepted = self.app.store.accept_run_safely(ref, self.app.runtime)
+                override_review = (body.get("override_review_blocker") is True) or (body.get("overrideReviewBlocker") is True)
+                exp_review_id = str(body.get("expected_review_id") or body.get("expectedReviewId") or "").strip()
+                exp_fp = str(
+                    body.get("expected_diff_fingerprint")
+                    or body.get("expectedDiffFingerprint")
+                    or body.get("expected_fingerprint")
+                    or body.get("expectedFingerprint")
+                    or ""
+                ).strip()
+                updated, merge_res, newly_accepted = self.app.store.accept_run_safely(
+                    ref,
+                    self.app.runtime,
+                    force_override_review=override_review,
+                    expected_fingerprint=exp_fp,
+                    expected_review_id=exp_review_id,
+                    require_override_identity=override_review,
+                )
                 self._send_json({
                     "ok": True,
                     "taskRef": updated["taskRef"],

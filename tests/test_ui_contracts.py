@@ -214,8 +214,10 @@ class UiContractProjectionTests(unittest.TestCase):
         self.assertTrue(caps["declarativeVerifyHooks"]["isolatedFromCoordinator"])
         self.assertTrue(caps["policyChange"]["wiredToCoordinator"])
         self.assertEqual(caps["approvalFocus"]["source"], "workbench_inline_v030")
+        self.assertTrue(caps["reviewCommittee"]["wired"])
         self.assertTrue(caps["reviewCommittee"]["readOnly"])
-        self.assertEqual(caps["reviewCommittee"]["source"], "planned_v03x")
+        self.assertEqual(caps["reviewCommittee"]["source"], "local_readonly_committee")
+        self.assertTrue(caps["notifySinks"]["wired"])
         self.assertEqual(caps["usageTelemetry"]["storage"], "local_sqlite")
         self.assertEqual(caps["quotaTelemetry"]["source"], "local_quota_pool")
         self.assertTrue(caps["workerSessionReuse"]["withinLeaseRework"])
@@ -398,8 +400,10 @@ class UiContractHttpTests(unittest.TestCase):
         self.assertTrue(caps["declarativeVerifyHooks"]["isolatedFromCoordinator"])
         self.assertTrue(caps["policyChange"]["wiredToCoordinator"])
         self.assertEqual(caps["approvalFocus"]["source"], "workbench_inline_v030")
+        self.assertTrue(caps["reviewCommittee"]["wired"])
         self.assertTrue(caps["reviewCommittee"]["readOnly"])
-        self.assertEqual(caps["reviewCommittee"]["source"], "planned_v03x")
+        self.assertEqual(caps["reviewCommittee"]["source"], "local_readonly_committee")
+        self.assertTrue(caps["notifySinks"]["wired"])
         self.assertEqual(caps["usageTelemetry"]["storage"], "local_sqlite")
         self.assertEqual(caps["quotaTelemetry"]["source"], "local_quota_pool")
         self.assertTrue(caps["workerSessionReuse"]["withinLeaseRework"])
@@ -2804,8 +2808,8 @@ class UiContractHttpTests(unittest.TestCase):
     def test_v031_version_deployment_and_locked_discuss_telemetry_no_false_alarm(self) -> None:
         from teamupd import DEPLOYMENT_ID, VERSION
 
-        self.assertEqual(VERSION, "0.3.3")
-        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V033-LOCAL")
+        self.assertEqual(VERSION, "0.3.4")
+        self.assertEqual(DEPLOYMENT_ID, "TEAMUP-V034-LOCAL")
 
         st_ops, ops_body = self._request("GET", "/api/ops/status")
         self.assertEqual(st_ops, 200)

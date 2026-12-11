@@ -1105,6 +1105,17 @@ main { padding: 16px 0 32px; }
 .review-finding-item.is-blocker { border-color: rgba(185, 28, 28, 0.35); background: var(--danger-soft); }
 .review-finding-item.is-concern { border-color: rgba(180, 83, 9, 0.3); }
 .review-finding-meta { font-size: 11px; color: var(--ink-tertiary); font-weight: 600; }
+.review-finding-loc {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px; color: var(--ink-secondary); word-break: break-all;
+}
+.review-finding-suggestion { font-size: 11px; color: var(--ink-secondary); }
+.review-stale-note {
+  font-size: 11px; color: var(--warn); background: var(--warn-soft);
+  padding: 5px 8px; border-radius: 6px;
+}
+.review-actions-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.notice-toggle-row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
 .review-reviewer-row {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   font-size: 11px; color: var(--ink-secondary); padding: 3px 0; border-top: 1px solid var(--line);

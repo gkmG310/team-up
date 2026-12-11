@@ -70,6 +70,8 @@
     "worker_blocked",
     "worker_handback",
     "advisor_consult",
+    "review_committee",
+    "review_blocked",
     "user_followup",
     "lead_summary",
     "workbench_sync",
@@ -307,6 +309,8 @@
   const draftsDrawerBody = document.getElementById("drafts-drawer-body");
   const draftsDrawerFoot = document.getElementById("drafts-drawer-foot");
   const noticeAudit = document.getElementById("workbench-notice-audit");
+  const notifyToggleBtn = document.getElementById("notify-toggle-btn");
+  const reviewRunnerPanel = document.getElementById("review-runner-panel");
   const diffRole = document.getElementById("diff-role");
   const diffLoad = document.getElementById("diff-load");
   const diffStatus = document.getElementById("diff-status");
@@ -764,7 +768,9 @@
     const agents = Array.isArray(snapshot?.agents) ? snapshot.agents : [];
     const historicalAccepted = Boolean(hv ? hv.historicalAccepted === true : stageLabel === "已验收");
     if (!historicalAccepted) {
-      const stopped = ["已取消", "工单已结束 · 未验收"].includes(stageLabel);
+      const stopped = ["已取消", "已失败", "工单已结束 · 未验收"].includes(stageLabel)
+        || snapshot?.task?.status === "failed"
+        || snapshot?.task?.status === "cancelled";
       return {
         kind: "none",
         historicalAccepted: false,
@@ -772,8 +778,8 @@
         current: hv?.current || "pending",
         gaps: [],
         hasDrift: false,
-        statusLabel: stopped ? stageLabel : "",
-        statusNote: stopped ? stageLabel : "",
+        statusLabel: stopped ? (stageLabel || (snapshot?.task?.status === "failed" ? "已失败" : "已取消")) : "",
+        statusNote: stopped ? (stageLabel || (snapshot?.task?.status === "failed" ? "已失败" : "已取消")) : "",
       };
     }
     const gaps = sanitizePublicGaps(hv?.gaps);
@@ -1699,6 +1705,162 @@
       return true;
     }
 
+    if (kind === "review_committee" || kind === "review_blocked") {
+      const blocksRelease = kind === "review_blocked" || meta.blocksRelease === true || meta.verdict === "blocker";
+      const isReplayed = rec._replayed === true || rec.replayed === true || meta._replayed === true;
+      const targetTaskRef = resolveTaskRef(task);
+      const verdictTaskRef = typeof meta.taskRef === "string" && meta.taskRef ? meta.taskRef : targetTaskRef;
+      const expectedSnapTaskId = verdictTaskRef || targetTaskRef;
+      const rawSnapObj = getEffectiveSnapshot(task).snapshot || null;
+      const rawSnapTask = rawSnapObj?.task || null;
+      const rawSnapTaskId = String(rawSnapTask?.id || rawSnapTask?.taskRef || rawSnapTask?.taskId || "");
+      // ONLY compare against a cached snapshot whose task ID matches the event target!
+      // Never compare a secondary uncached task against another primary task's fallback snapshot.
+      const snapMatchesTarget = Boolean(rawSnapTask && expectedSnapTaskId && rawSnapTaskId === expectedSnapTaskId);
+      const effSnapObj = snapMatchesTarget ? rawSnapObj : null;
+      const effSnapTask = snapMatchesTarget ? rawSnapTask : null;
+      const hasAuthoritativeFp = Boolean(effSnapTask && Object.prototype.hasOwnProperty.call(effSnapTask, "diffFingerprint"));
+      const curSnapFp = hasAuthoritativeFp ? String(effSnapTask.diffFingerprint || "") : "";
+      const evFp = String(meta.diffFingerprint || "");
+      const evSeq = Number(meta.reviewSeq || rec.seq || 0);
+      const snapSeq = Number(effSnapTask?.eventSeq || 0);
+      const evTs = Date.parse(String(meta.createdAt || rec.ts || "")) || 0;
+      const rawSnapAt = effSnapTask?.updatedAt || effSnapObj?.snapshotAt;
+      const snapTs = typeof rawSnapAt === "number"
+        ? (rawSnapAt >= 1e12 ? rawSnapAt : 0)
+        : (Date.parse(String(rawSnapAt || "")) || 0);
+      const evRevId = String(meta.reviewId || "");
+      const snapStatus = String(effSnapTask?.status || "").toLowerCase();
+
+      // Determine relative freshness between this live event and the cached snapshot:
+      // - When both have authoritative SQLite eventSeq watermarks, evSeq > snapSeq proves the event
+      //   is strictly newer than the cached pre-handback snapshot (e.g. cached diffFingerprint="").
+      // - Conversely snapSeq >= evSeq proves the cached snapshot (including post-rework diffFingerprint="")
+      //   is at least as new as the event, so any mismatch is definitively stale!
+      // - When watermarks are absent and cached diffFingerprint is "", treat as ambiguous until
+      //   readback confirms server truth (never blindly resurrect or alert on a delayed old event).
+      const hasSeqWatermark = snapSeq > 0 && evSeq > 0;
+      const eventNewerThanSnap = hasSeqWatermark
+        ? (evSeq > snapSeq)
+        : Boolean(snapTs > 0 && evTs > 0 && evTs > snapTs);
+      const snapAtLeastEvent = hasSeqWatermark
+        ? (snapSeq >= evSeq)
+        : Boolean(snapTs > 0 && evTs > 0 && snapTs >= evTs);
+      const ambiguousEmptySnap = Boolean(
+        hasAuthoritativeFp && !curSnapFp && evFp && !eventNewerThanSnap && !snapAtLeastEvent,
+      );
+      const isFpMismatch = Boolean(
+        hasAuthoritativeFp && evFp && curSnapFp !== evFp && !eventNewerThanSnap
+        && (Boolean(curSnapFp) || snapAtLeastEvent),
+      );
+      let isSupersededEv = Boolean(
+        snapStatus === "accepted" || snapStatus === "cancelled" || task.status === "done" || task.status === "cancelled",
+      );
+      if (!isSupersededEv) {
+        const authRev = (effSnapTask && Object.prototype.hasOwnProperty.call(effSnapTask, "reviewResult"))
+          ? effSnapTask.reviewResult
+          : undefined;
+        if (snapAtLeastEvent && authRev === null && hasAuthoritativeFp && !curSnapFp) {
+          isSupersededEv = true;
+        }
+        const compareRevs = [];
+        if (task.reviewResult && typeof task.reviewResult === "object" && task.reviewResult.stale !== true) {
+          compareRevs.push({ rev: task.reviewResult, fromSnap: false });
+        }
+        if (authRev && typeof authRev === "object" && authRev.stale !== true && !eventNewerThanSnap) {
+          compareRevs.push({ rev: authRev, fromSnap: true });
+        }
+        for (const { rev: refRev, fromSnap } of compareRevs) {
+          const refSeq = Number(refRev.reviewSeq || 0);
+          const refTs = Date.parse(String(refRev.createdAt || "")) || 0;
+          const refId = String(refRev.reviewId || "");
+          if (evSeq > 0 && refSeq > 0) {
+            if (evSeq < refSeq) {
+              isSupersededEv = true;
+              break;
+            }
+          } else if (refTs > 0 && evTs > 0 && evTs < refTs) {
+            isSupersededEv = true;
+            break;
+          } else if (fromSnap && refId && evRevId && refId !== evRevId && evSeq === 0 && refSeq === 0 && (!evTs || (refTs > 0 && evTs <= refTs))) {
+            isSupersededEv = true;
+            break;
+          }
+        }
+      }
+      const isStaleEv = isFpMismatch || isSupersededEv;
+      if (!isReplayed && !isStaleEv && !ambiguousEmptySnap && (!verdictTaskRef || !targetTaskRef || verdictTaskRef === targetTaskRef)) {
+        if (meta.verdict || Array.isArray(meta.findings)) {
+          task.reviewResult = {
+            reviewId: evRevId,
+            reviewSeq: evSeq,
+            createdAt: String(meta.createdAt || rec.ts || ""),
+            mode: meta.mode || "committee",
+            taskRef: verdictTaskRef || targetTaskRef,
+            verdict: meta.verdict || (blocksRelease ? "blocker" : "concern"),
+            blocksRelease,
+            reviewSource: meta.reviewSource || "local_readonly_committee",
+            triggeredBy: meta.triggeredBy || "manual",
+            diffFingerprint: evFp,
+            stale: false,
+            incomplete: meta.incomplete === true,
+            degradedSingleReviewer: meta.degradedSingleReviewer === true,
+            blockerCount: Number(meta.blockerCount || 0),
+            concernCount: Number(meta.concernCount || 0),
+            advisoryOnly: false,
+            independentReview: true,
+            summary: text || "",
+            findings: Array.isArray(meta.findings) ? meta.findings : [],
+            reviewers: Array.isArray(meta.reviewers) ? meta.reviewers : [],
+          };
+          if (findActiveTask() === task) renderReviewResults();
+        }
+        // Refresh snapshot immediately on live non-stale review_blocked so ready_to_accept / finalApproval action buttons appear without waiting 8s
+        if (blocksRelease && verdictTaskRef && effSnapTask?.status !== "ready_to_accept") {
+          void loadHistoricalSnapshot(task);
+        }
+      } else if (!isReplayed && ambiguousEmptySnap && verdictTaskRef && (!targetTaskRef || verdictTaskRef === targetTaskRef)) {
+        // Ambiguous pre-handback vs post-rework empty snapshot with no comparable watermark:
+        // read back authoritative snapshot before accepting/alerting or dropping.
+        void apiJson(`/api/snapshot?task_ref=${encodeURIComponent(verdictTaskRef)}`).then((rb) => {
+          const rbTask = rb.ok && rb.data?.snapshot?.task?.id === verdictTaskRef ? rb.data.snapshot.task : null;
+          if (!rbTask || findTaskByRef(verdictTaskRef) !== task) return;
+          cacheHistoricalSnapshot(verdictTaskRef, rb.data.snapshot);
+          const rbRev = rbTask.reviewResult && typeof rbTask.reviewResult === "object" ? rbTask.reviewResult : null;
+          if (rbRev && rbRev.stale !== true && String(rbTask.diffFingerprint || "") === String(rbRev.diffFingerprint || "")) {
+            task.reviewResult = rbRev;
+            if (findActiveTask() === task) renderReviewResults();
+            if (blocksRelease && rbRev.blocksRelease === true) {
+              maybeSendDesktopNotification(
+                `review_blocked:${verdictTaskRef || task.id}:${rbRev.reviewId || rbRev.diffFingerprint || rec.id || ""}`,
+                `评审阻断 · ${task.title || verdictTaskRef || "任务"}`,
+                rbRev.summary || text || "只读对抗评审发现阻断项，请复核处理。",
+                verdictTaskRef || targetTaskRef,
+              );
+            }
+          }
+        }).catch(() => {});
+      }
+      task.events.push({
+        kind: "lead-summary",
+        text: text || (blocksRelease ? "只读对抗评审发现阻断项，已暂停自动放行。" : "只读对抗评审已完成。"),
+        actionKind: blocksRelease ? "blocker" : "confirm",
+        verdict: meta.verdict || (blocksRelease ? "blocker" : "pass"),
+        blocksRelease,
+        stale: isStaleEv,
+        advisoryOnly: false,
+      });
+      if (blocksRelease && !isReplayed && !isStaleEv && !ambiguousEmptySnap) {
+        maybeSendDesktopNotification(
+          `review_blocked:${verdictTaskRef || task.id}:${evRevId || meta.diffFingerprint || rec.id || ""}`,
+          `评审阻断 · ${task.title || verdictTaskRef || "任务"}`,
+          text || "只读对抗评审发现阻断项，请复核处理。",
+          verdictTaskRef || targetTaskRef,
+        );
+      }
+      return true;
+    }
+
     if (kind === "advisor_consult") {
       const advisorRole = String(meta.advisorRole || sender || "").trim() || "codex";
       task.events.push({
@@ -1968,7 +2130,7 @@
           const ts = parseActivityTs(item.created_at);
           if (ts > parseActivityTs(task.lastActivityAt)) task.lastActivityAt = item.created_at;
         }
-        if (ingestChatRecord(task, item)) added = true;
+        if (ingestChatRecord(task, { ...item, _replayed: true })) added = true;
       }
       if (!Number.isInteger(res.data.cursor) || res.data.cursor <= cursor) break;
       cursor = task.messageCursor = res.data.cursor;
@@ -2023,10 +2185,16 @@
     const liveId = snapshot.task.id;
     const liveKey = "live:" + liveId;
     const savedState = serverTaskStates.get(liveId) || serverTaskStates.get(liveKey) || null;
-    const isTerminalLabel = Boolean(taskAcceptance?.isTerminal || ["已验收", "已取消", "工单已结束 · 未验收"].includes(snapshot.task?.stage?.label || ""));
+    const stageLabelNow = snapshot.task?.stage?.label || "";
+    const backendStatusNow = snapshot.task?.status || "";
+    const isTerminalLabel = Boolean(
+      taskAcceptance?.isTerminal
+      || ["已验收", "已取消", "已失败", "工单已结束 · 未验收"].includes(stageLabelNow)
+      || ["accepted", "cancelled", "failed"].includes(backendStatusNow)
+    );
     const effectiveWaitingApproval = !isTerminalLabel && waitingApproval;
-    const terminalStatus = snapshot.task?.stage?.label === "已取消" ? "cancelled"
-      : snapshot.task?.stage?.label === "工单已结束 · 未验收" ? "failed" : "done";
+    const terminalStatus = (stageLabelNow === "已取消" || backendStatusNow === "cancelled") ? "cancelled"
+      : (["已失败", "工单已结束 · 未验收"].includes(stageLabelNow) || backendStatusNow === "failed") ? "failed" : "done";
     const nextLiveStatus = isTerminalLabel ? terminalStatus : (effectiveWaitingApproval ? "approval" : "executing");
     const desiredProjId = (savedState?.project_id && projects.some((p) => p.id === savedState.project_id))
       ? savedState.project_id
@@ -2102,7 +2270,9 @@
           gateStates: {},
           leadPlan: null,
           pinnedRoles: new Set(),
-          reviewResult: null,
+          reviewResult: (snapshot?.task && Object.prototype.hasOwnProperty.call(snapshot.task, "reviewResult"))
+            ? (snapshot.task.reviewResult || null)
+            : null,
           cards: {},
         };
       }
@@ -2110,9 +2280,9 @@
       const activeExistsAnywhere = projects.some((p) => p.tasks.some((t) => t.id === activeTaskId));
       if (isPrimary && (wasViewingLive || !activeExistsAnywhere)) {
         reviewRequestSeq += 1;
-        if (reviewRunBtn) reviewRunBtn.disabled = latestOpsCard?.capabilities?.reviewCommittee?.wired === false;
         activeProjectId = destProj.id;
         activeTaskId = liveTask.id;
+        syncReviewRunButtonState();
         if (reviewStatus) reviewStatus.textContent = "";
         clearDiff();
         renderReviewResults();
@@ -2124,6 +2294,11 @@
         liveTask.acceptanceState = taskAcceptance?.historicalAccepted ? taskAcceptance.kind : "";
         liveTask.statusNote = taskAcceptance?.statusNote || "";
       }
+      if (Object.prototype.hasOwnProperty.call(snapshot?.task || {}, "reviewResult")) {
+        liveTask.reviewResult = snapshot.task.reviewResult || null;
+        if (findActiveTask() === liveTask) renderReviewResults();
+      }
+      notifyTaskLifecycleTransition(liveId, cleanedTitle, snapshot?.task, liveTask.statusNote);
       if (savedState?.project_id && liveOwnerProj && savedState.project_id !== liveOwnerProj.id && destProj !== liveOwnerProj) {
         liveOwnerProj.tasks = liveOwnerProj.tasks.filter((t) => t !== liveTask);
         liveTask.projectId = destProj.id;
@@ -2349,6 +2524,12 @@
       if (title) task.title = title;
       task.status = nextStatus;
       if (entry.stageLabel) task.statusNote = cleanText(entry.stageLabel, task.statusNote);
+      notifyTaskLifecycleTransition(
+        ref,
+        task.title || ref,
+        { status: entry.status || (nextStatus === "approval" ? "ready_to_accept" : ""), collectReady: entry.collectReady === true || nextStatus === "approval" },
+        task.statusNote,
+      );
     }
     return task;
   }
@@ -2399,8 +2580,10 @@
     cacheHistoricalSnapshot(ref, snapshot);
     const phase = snapshot.task.stage?.label;
     const acceptance = classifyTaskAcceptance(snapshot);
-    const terminal = acceptance.historicalAccepted || ["已验收", "已验收 · 当前待核"].includes(phase)
-      ? "accepted" : phase === "已取消" ? "cancelled" : phase === "工单已结束 · 未验收" ? "failed" : "";
+    const terminal = acceptance.historicalAccepted || ["已验收", "已验收 · 当前待核"].includes(phase) || snapshot.task?.status === "accepted"
+      ? "accepted" : (phase === "已取消" || snapshot.task?.status === "cancelled") ? "cancelled"
+      : (["已失败", "工单已结束 · 未验收"].includes(phase) || snapshot.task?.status === "failed") ? "failed" : "";
+    notifyTaskLifecycleTransition(ref, task.title || snapshot.task?.title || ref, snapshot.task, acceptance.statusNote || phase);
     if (!applyLiveTerminal(task, terminal, acceptance.statusNote || phase)) return false;
     if (findActiveTask() === task && activeView === "task") renderActiveWorkspace();
     renderSidebarTree();
@@ -2423,20 +2606,26 @@
     }
     const phase = snapshot.task.stage?.label;
     const acceptance = classifyTaskAcceptance(snapshot);
-    const terminal = acceptance.historicalAccepted || ["已验收", "已验收 · 当前待核"].includes(phase)
-      ? "accepted" : phase === "已取消" ? "cancelled" : ["工单已结束 · 未验收", "工单已结束", "失败"].includes(phase) ? "failed" : "";
+    const terminal = acceptance.historicalAccepted || ["已验收", "已验收 · 当前待核"].includes(phase) || snapshot.task?.status === "accepted"
+      ? "accepted" : (phase === "已取消" || snapshot.task?.status === "cancelled") ? "cancelled"
+      : (["已失败", "工单已结束 · 未验收", "工单已结束", "失败"].includes(phase) || snapshot.task?.status === "failed") ? "failed" : "";
     if (activeLiveTaskRefs.has(ref)) {
       liveSnapshots.set(ref, snapshot);
       ensureLiveTaskSession(snapshot, taskHasPendingApproval(task, snapshot), acceptance, { isPrimary: false });
     }
+    notifyTaskLifecycleTransition(ref, task.title || snapshot.task?.title || ref, snapshot.task, acceptance.statusNote || phase);
     if (terminal) {
       applyLiveTerminal(task, terminal, acceptance.statusNote || phase);
       if (modalFinalTaskRef && modalFinalTaskRef === ref) {
         closeApprovalModal();
       }
     }
+    if (Object.prototype.hasOwnProperty.call(snapshot?.task || {}, "reviewResult")) {
+      task.reviewResult = snapshot.task.reviewResult || null;
+    }
     if (findActiveTask() === task && activeView === "task") {
       updateDiff(snapshot, Array.isArray(snapshot.agents) ? snapshot.agents : []);
+      renderReviewResults();
       renderActiveWorkspace();
     }
     renderSidebarTree();
@@ -2543,6 +2732,10 @@
         await loadPendingDrafts();
       } else if (result.data?.code === "task_already_accepted") {
         showToast("任务已完成终验", "ok");
+      } else if (result.data?.code === "review_blocker_requires_override") {
+        showToast(result.data?.error || "只读对抗评审存在阻断项，请在右侧评审面板按意见转返工或人工复核放行", "warn");
+        if (activeDrawer !== "review") setDrawer("review");
+        if (reviewRunnerPanel) reviewRunnerPanel.open = true;
       } else if (result.data?.code === "final_approval_not_ready") {
         showToast("当前任务未处于可终验状态", "warn");
       } else {
@@ -3355,7 +3548,7 @@
     const targetTask = findActiveTask();
     syncComposerModeForTask(targetTask);
     reviewRequestSeq += 1;
-    if (reviewRunBtn) reviewRunBtn.disabled = latestOpsCard?.capabilities?.reviewCommittee?.wired === false;
+    syncReviewRunButtonState();
     if (reviewStatus) reviewStatus.textContent = "";
     renderReviewResults();
     clearDiff();
@@ -8060,7 +8253,13 @@
     }
 
     const activeReview = activeTask?.reviewResult || null;
-    if (activeReview?.blocksRelease) {
+    const activeReviewBlocking = Boolean(
+      activeReview?.blocksRelease
+      && !activeReview?.stale
+      && !isTerminalTaskStatus(activeTask)
+      && !taskAcceptance.historicalAccepted
+    );
+    if (activeReviewBlocking) {
       const blockerAdvisory = activeReview.advisoryOnly === true
         || activeReview.reviewSource === "snapshot_state_rules"
         || activeReview.independentReview === false;
@@ -8083,11 +8282,13 @@
     let reviewEmptyHint = "暂无待确认事项";
     const stageLabel = hasSnapshotView ? (snapshot?.task?.stage?.label || "") : "";
     const taskIsCancelled = activeTask?.status === "cancelled" || activeTask?.confirmedTerminal === "cancelled" || stageLabel === "已取消";
-    const taskIsFailed = activeTask?.status === "failed" || activeTask?.confirmedTerminal === "failed" || stageLabel === "工单已结束 · 未验收";
+    const taskIsFailed = activeTask?.status === "failed" || activeTask?.confirmedTerminal === "failed"
+      || ["已失败", "工单已结束 · 未验收"].includes(stageLabel)
+      || snapshot?.task?.status === "failed";
     const allAgentsAccepted = reviewCards.length > 0 && reviewCards.every((el) => el?.dataset?.state === "accepted");
     const poolAcceptedClean = isDynamicPoolView
       && (taskAcceptance.kind === "accepted_verified" || taskAcceptance.kind === "accepted_historical")
-      && !activeReview?.blocksRelease;
+      && !activeReviewBlocking;
     const poolHasRedCards = isDynamicPoolView && (
       (typeof dispatchPool.counts?.red === "number" && dispatchPool.counts.red > 0)
       || dispatchPool.cards.some((c) => classifyPoolGroup(c.status) === "red")
@@ -8105,7 +8306,7 @@
       reviewDotClass = "col-dot is-done";
       reviewEmptyHint = "暂无已验收记录";
     } else if ((taskAcceptance.kind === "accepted_verified" || taskAcceptance.kind === "accepted_historical")
-      && !activeReview?.blocksRelease && (!reviewCards.length || allAgentsAccepted)) {
+      && !activeReviewBlocking && (!reviewCards.length || allAgentsAccepted)) {
       reviewHeadingText = "已验收";
       reviewDotClass = "col-dot is-done";
       reviewEmptyHint = "暂无已验收记录";
@@ -8148,9 +8349,147 @@
     return startState === "queued" ? "queued" : (startState === "pending" ? "approval" : (startState === "cancelled" ? "cancelled" : "draft"));
   }
 
+  const DESKTOP_NOTIFY_KEY = "teamup_desktop_notify_v1";
+  let desktopNotifyEnabled = (() => {
+    try { return window.localStorage.getItem(DESKTOP_NOTIFY_KEY) === "1"; } catch { return false; }
+  })();
+  const sentDesktopNotifyKeys = new Set();
+  const desktopNotifyAuditLog = [];
+  const lastNotifiedTaskStatus = new Map();
+  let initialSnapshotSeeded = false;
+  let reviewInFlightTaskRef = "";
+  let reviewActionInFlight = false;
+
+  function notifyTaskLifecycleTransition(taskRef, title, snapTask, note = "") {
+    if (!taskRef || !snapTask || typeof snapTask !== "object") return;
+    const status = String(snapTask.status || "").trim()
+      || (snapTask.stage?.label === "已验收" ? "accepted"
+        : snapTask.stage?.label === "已失败" ? "failed"
+        : snapTask.collectReady === true ? "ready_to_accept" : "");
+    if (!status) return;
+    const prev = lastNotifiedTaskStatus.get(taskRef);
+    lastNotifiedTaskStatus.set(taskRef, status);
+    // Do not spam notifications when seeding statuses on initial page load
+    if (!initialSnapshotSeeded || !prev || prev === status) return;
+    if (status === "accepted") {
+      maybeSendDesktopNotification(
+        `task_accepted:${taskRef}`,
+        `已完成合入 · ${title || taskRef}`,
+        "任务已验收并合入代码。",
+        taskRef,
+      );
+    } else if (status === "failed") {
+      maybeSendDesktopNotification(
+        `task_failed:${taskRef}`,
+        `任务执行失败 · ${title || taskRef}`,
+        note || "部分或全部子卡执行失败，请检查。",
+        taskRef,
+      );
+    } else if (status === "ready_to_accept") {
+      maybeSendDesktopNotification(
+        `task_ready:${taskRef}:${snapTask.diffFingerprint || ""}`,
+        `待验收 · ${title || taskRef}`,
+        "任务已产出可合入代码，等待确认。",
+        taskRef,
+      );
+    }
+  }
+
+  function syncNotifyToggleBtn() {
+    if (!notifyToggleBtn) return;
+    if (typeof window.Notification !== "function") {
+      notifyToggleBtn.disabled = true;
+      notifyToggleBtn.textContent = "浏览器不支持桌面通知";
+      return;
+    }
+    const perm = window.Notification.permission;
+    if (perm === "denied") {
+      notifyToggleBtn.disabled = false;
+      notifyToggleBtn.textContent = "桌面通知已被浏览器拦截";
+    } else if (desktopNotifyEnabled && perm === "granted") {
+      notifyToggleBtn.disabled = false;
+      notifyToggleBtn.textContent = "桌面通知已开启";
+    } else {
+      notifyToggleBtn.disabled = false;
+      notifyToggleBtn.textContent = "开启桌面通知";
+    }
+  }
+
+  function maybeSendDesktopNotification(dedupeKey, title, body, taskRef = "") {
+    const key = String(dedupeKey || "").trim();
+    if (!key || sentDesktopNotifyKeys.has(key)) return false;
+    sentDesktopNotifyKeys.add(key);
+    if (sentDesktopNotifyKeys.size > 200) {
+      const oldest = sentDesktopNotifyKeys.values().next().value;
+      if (oldest !== undefined) sentDesktopNotifyKeys.delete(oldest);
+    }
+    const stamp = new Date().toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    desktopNotifyAuditLog.unshift(`${stamp} · ${title}`);
+    if (desktopNotifyAuditLog.length > 8) desktopNotifyAuditLog.length = 8;
+    const active = findActiveTask();
+    if (active) renderNoticeAudit(active);
+
+    if (!desktopNotifyEnabled || typeof window.Notification !== "function" || window.Notification.permission !== "granted") {
+      return false;
+    }
+    if (document.hidden !== true) return false;
+    try {
+      const n = new window.Notification(String(title || "Team Up"), {
+        body: String(body || "").slice(0, 180),
+        tag: key,
+      });
+      n.onclick = () => {
+        try { window.focus(); } catch {}
+        if (taskRef) {
+          const target = findTaskByRef(taskRef);
+          if (target) {
+            const ownerPid = taskOwnerProjectId(target) || activeProjectId;
+            if (ownerPid) selectTask(ownerPid, target.id);
+          }
+        }
+        try { n.close(); } catch {}
+      };
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  notifyToggleBtn?.addEventListener("click", async () => {
+    if (typeof window.Notification !== "function") {
+      showToast("当前浏览器不支持桌面通知", "warn");
+      syncNotifyToggleBtn();
+      return;
+    }
+    if (desktopNotifyEnabled && window.Notification.permission === "granted") {
+      desktopNotifyEnabled = false;
+      try { window.localStorage.setItem(DESKTOP_NOTIFY_KEY, "0"); } catch {}
+      syncNotifyToggleBtn();
+      showToast("已关闭后台桌面通知", "ok");
+      return;
+    }
+    let perm = window.Notification.permission;
+    if (perm === "default" && typeof window.Notification.requestPermission === "function") {
+      try { perm = await window.Notification.requestPermission(); } catch { perm = "denied"; }
+    }
+    if (perm === "granted") {
+      desktopNotifyEnabled = true;
+      try { window.localStorage.setItem(DESKTOP_NOTIFY_KEY, "1"); } catch {}
+      syncNotifyToggleBtn();
+      showToast("已开启后台桌面通知（切离页面时在完成/阻断/失败时提醒）", "ok");
+    } else {
+      desktopNotifyEnabled = false;
+      try { window.localStorage.setItem(DESKTOP_NOTIFY_KEY, "0"); } catch {}
+      syncNotifyToggleBtn();
+      showToast("浏览器拒绝了通知权限，请在地址栏站点设置中放行", "warn");
+    }
+  });
+  syncNotifyToggleBtn();
+
   function renderNoticeAudit(task) {
     const { snapshot } = getEffectiveSnapshot(task);
     const lines = new Set();
+    for (const entry of desktopNotifyAuditLog.slice(0, 4)) lines.add(entry);
     const general = !isSnapshotStale() && notificationStates[snapshot?.stardust?.notification]?.[0];
     if (general) lines.add(general);
     if (snapshot?.task?.id && task?.kind === "live" && resolveTaskRef(task) === snapshot.task.id) {
@@ -8208,6 +8547,7 @@
       chatCancelBtn.disabled = cancellingTask;
     }
     if (chatArchivedBadge) chatArchivedBadge.hidden = !task?.archived;
+    syncReviewRunButtonState();
     if (draftModeHelp) draftModeHelp.hidden = !task?.hostModeError || Boolean(task.archived);
     const { snapshot: effSnap } = getEffectiveSnapshot(task);
     const activePool = isActiveLiveSnapshotTask(task) ? effSnap?.task?.dispatchPool : null;
@@ -8483,7 +8823,15 @@
         if (action === "approve") await loadPendingDrafts();
         return;
       }
-      const hint = res.data?.hint || (action === "approve" ? "批准未完成，请刷新任务状态后重试。" : "验收合入未完成，请核对任务状态后重试。");
+      if (res.data?.code === "review_blocker_requires_override") {
+        const msg = res.data?.error || "只读对抗评审存在阻断项，请在右侧评审面板按意见转返工或人工复核放行。";
+        closeApprovalModal();
+        if (activeDrawer !== "review") setDrawer("review");
+        if (reviewRunnerPanel) reviewRunnerPanel.open = true;
+        showToast(msg, "warn");
+        return;
+      }
+      const hint = res.data?.hint || res.data?.error || res.data?.message || (action === "approve" ? "批准未完成，请刷新任务状态后重试。" : "验收合入未完成，请核对任务状态后重试。");
       approvalModalFeedback.textContent = hint;
       approvalModalFeedback.className = "approval-modal-feedback is-warn";
       approvalModalFeedback.hidden = false;
@@ -8657,7 +9005,8 @@
       }
     }
     if (primaryLiveTaskRef && !taskAcceptance.isTerminal
-        && !["已验收", "已取消", "工单已结束 · 未验收"].includes(snapshot.task?.stage?.label || "")) {
+        && !["已验收", "已取消", "已失败", "工单已结束 · 未验收"].includes(snapshot.task?.stage?.label || "")
+        && !["accepted", "cancelled", "failed"].includes(snapshot.task?.status || "")) {
       activeLiveTaskRefs.add(primaryLiveTaskRef);
     }
     const departedRefs = live
@@ -8695,7 +9044,13 @@
     }
     const primaryHasApproval = globalPendingApprovals.length > 0
       ? globalPendingApprovals.some((item) => item?.taskRef === primaryLiveTaskRef)
-      : (pending > 0 || stardust?.notification === "pending_approval");
+      : (
+        pending > 0
+        || stardust?.notification === "pending_approval"
+        || snapshot.task?.collectReady === true
+        || snapshot.task?.status === "ready_to_accept"
+        || snapshot.task?.status === "pending_approval"
+      );
     const waitingApproval = taskAcceptance.historicalAccepted ? false : primaryHasApproval;
     ensureLiveTaskSession(snapshot, waitingApproval, taskAcceptance, { isPrimary: true });
     for (const entry of activeTasksList) {
@@ -8703,6 +9058,7 @@
         ensureActiveTaskStub(entry);
       }
     }
+    initialSnapshotSeeded = true;
     const viewedForPoll = findActiveTask();
     const viewedRefForPoll = resolveTaskRef(viewedForPoll);
     if (live && viewedForPoll && viewedRefForPoll && viewedRefForPoll !== primaryLiveTaskRef
@@ -9087,7 +9443,32 @@
     }
   });
 
+  function isTaskTerminalForReview(task) {
+    if (!task) return true;
+    if (task.archived || task.kind !== "live" || !resolveTaskRef(task)) return true;
+    const snapStatus = String(getEffectiveSnapshot(task).snapshot?.task?.status || "").toLowerCase();
+    if (snapStatus === "accepted" || snapStatus === "cancelled") return true;
+    if (task.status === "done" || task.status === "cancelled") return true;
+    return false;
+  }
+
+  function syncReviewRunButtonState() {
+    if (!reviewRunBtn) return;
+    const wired = latestOpsCard?.capabilities?.reviewCommittee?.wired !== false;
+    const activeTask = findActiveTask();
+    const blockedByState = !wired || Boolean(reviewInFlightTaskRef) || reviewActionInFlight || isTaskTerminalForReview(activeTask);
+    reviewRunBtn.disabled = blockedByState;
+    if (!wired) {
+      reviewRunBtn.title = "当前版本未接入只读审查接口";
+    } else if (activeTask && isTaskTerminalForReview(activeTask)) {
+      reviewRunBtn.title = "已验收、已取消、归档或草案任务不支持发起新的审查";
+    } else {
+      reviewRunBtn.removeAttribute("title");
+    }
+  }
+
   function renderReviewResults() {
+    syncReviewRunButtonState();
     if (!reviewResults || !reviewBlockerBanner) return;
     const activeTask = findActiveTask();
     const res = activeTask?.reviewResult || null;
@@ -9125,15 +9506,24 @@
     if (res.summary) card.append(node("p", res.summary));
 
     const findings = Array.isArray(res.findings) ? res.findings : [];
+    if (res.stale === true) {
+      card.append(node("div", "提示：代码在本次审查后已有新提交，当前结论已过期，请重新发起审查。", "review-stale-note"));
+    }
     if (findings.length) {
       const flist = node("div", "", "review-finding-list");
       for (const f of findings) {
         const sev = f.severity === "blocker" ? "blocker" : f.severity === "concern" ? "concern" : "info";
         const item = node("div", "", `review-finding-item is-${sev}`);
-        item.append(
-          node("span", `${humanRoleName(f.role || "")} · ${f.lens || "review"} · ${sev}`, "review-finding-meta"),
-          node("span", f.summary || ""),
-        );
+        const lensTxt = f.lensLabel || f.lens || "review";
+        item.append(node("span", `${humanRoleName(f.role || "")} · ${lensTxt} · ${sev}`, "review-finding-meta"));
+        if (f.file) {
+          const locTxt = f.line ? `${f.file}:${f.line}` : f.file;
+          item.append(node("span", locTxt, "review-finding-loc"));
+        }
+        item.append(node("span", f.summary || ""));
+        if (f.suggestion) {
+          item.append(node("span", `建议：${f.suggestion}`, "review-finding-suggestion"));
+        }
         flist.append(item);
       }
       card.append(flist);
@@ -9149,20 +9539,169 @@
           : (r.status === "completed" ? (reviewVerdictLabels[r.verdict]?.[0] || r.verdict)
             : r.status === "timed_out" ? "超时"
             : r.status === "error" ? "异常" : "无效输出");
-        row.append(node("span", `${humanRoleName(r.role)}（${r.lens || "review"}）`), node("span", stText));
+        row.append(node("span", `${humanRoleName(r.role)}（${r.lensLabel || r.lens || "review"}）`), node("span", stText));
         rlist.append(row);
       }
       card.append(rlist);
+    }
+
+    const effSnap = activeTask ? getEffectiveSnapshot(activeTask).snapshot : null;
+    const isOverriddenAccepted = Boolean(
+      effSnap?.task?.mergeResult?.reviewBlockerOverridden === true
+      && (isTerminalTaskStatus(activeTask) || effSnap?.task?.status === "accepted")
+    );
+    if (isOverriddenAccepted) {
+      card.append(node("div", "已由人工复核放行合入（原评审记录仅作审计留痕）。", "review-stale-note"));
+    }
+
+    const displayedReviewId = String(res.reviewId || "");
+    const displayedDiffFp = String(res.diffFingerprint || effSnap?.task?.diffFingerprint || "");
+    const hasBoundIdentity = Boolean(displayedReviewId && displayedDiffFp);
+    const taskBackendStatus = String(effSnap?.task?.status || "");
+    const baseActionable = Boolean(
+      activeTask
+      && activeTask.kind === "live"
+      && !activeTask.archived
+      && res.stale !== true
+      && !isAdvisory
+      && hasBoundIdentity
+      && !["accepted", "cancelled", "pending_approval"].includes(taskBackendStatus)
+      && activeTask.status !== "done"
+      && activeTask.status !== "cancelled"
+    );
+    const hasActionableFindings = findings.some((f) => f && (f.severity === "blocker" || f.severity === "concern"));
+    const canRework = baseActionable && (hasActionableFindings || res.blocksRelease);
+    const canOverrideAccept = baseActionable && res.blocksRelease === true
+      && Boolean(reacceptableTaskRef(activeTask) || taskBackendStatus === "ready_to_accept");
+
+    if (canRework || canOverrideAccept) {
+      const actionsRow = node("div", "", "review-actions-row");
+      const sentTask = activeTask;
+      const sentTaskId = activeTask.id;
+      const sentProjectId = taskOwnerProjectId(activeTask) || activeProjectId;
+      const activeRef = resolveTaskRef(activeTask);
+      let reworkBtn = null;
+      let overrideBtn = null;
+      const setActionsBusy = (busy) => {
+        reviewActionInFlight = busy;
+        if (reworkBtn) reworkBtn.disabled = busy;
+        if (overrideBtn) overrideBtn.disabled = busy;
+        syncReviewRunButtonState();
+      };
+
+      if (canRework) {
+        reworkBtn = node("button", "按评审意见转返工", "button button-secondary");
+        reworkBtn.type = "button";
+        reworkBtn.disabled = reviewActionInFlight;
+        reworkBtn.addEventListener("click", async () => {
+          if (reviewActionInFlight) return;
+          setActionsBusy(true);
+          if (reviewStatus && isCurrentlyViewing(sentProjectId, sentTaskId, activeRef)) {
+            reviewStatus.textContent = "正在按评审意见重新排队受影响卡片…";
+          }
+          try {
+            const rw = await apiJson("/api/reviews/rework", {
+              method: "POST",
+              body: {
+                task_ref: activeRef,
+                expected_review_id: displayedReviewId,
+                expected_diff_fingerprint: displayedDiffFp,
+              },
+              timeoutMs: 20000,
+            });
+            const stillViewing = isCurrentlyViewing(sentProjectId, sentTaskId, activeRef);
+            if (rw.ok && rw.data?.ok) {
+              sentTask.reviewResult = null;
+              sentTask.status = "executing";
+              const snapNow = getEffectiveSnapshot(sentTask).snapshot;
+              if (snapNow?.task?.finalApproval) snapNow.task.finalApproval.canReapply = false;
+              if (snapNow?.task) snapNow.task.status = "running";
+              showToast(`已按评审意见转返工（${(rw.data.reworkedCards || []).join(", ")}）`, "ok");
+              if (stillViewing && reviewStatus) reviewStatus.textContent = "已重新排队返工。";
+              await syncWorkbench();
+              if (stillViewing) {
+                renderReviewResults();
+                renderActiveWorkspace();
+              }
+            } else {
+              const errMsg = rw.data?.error || rw.data?.message || "转返工失败，请检查任务状态";
+              showToast(errMsg, "warn");
+              if (stillViewing && reviewStatus) reviewStatus.textContent = errMsg;
+            }
+          } finally {
+            setActionsBusy(false);
+          }
+        });
+        actionsRow.append(reworkBtn);
+      }
+      if (canOverrideAccept) {
+        overrideBtn = node("button", "人工复核放行合入", "button button-primary");
+        overrideBtn.type = "button";
+        overrideBtn.disabled = reviewActionInFlight;
+        overrideBtn.addEventListener("click", async () => {
+          if (reviewActionInFlight) return;
+          setActionsBusy(true);
+          if (reviewStatus && isCurrentlyViewing(sentProjectId, sentTaskId, activeRef)) {
+            reviewStatus.textContent = "正在人工复核放行并合入代码…";
+          }
+          try {
+            const acc = await apiJson(`/api/tasks/${encodeURIComponent(activeRef)}/manage`, {
+              method: "POST",
+              body: {
+                action: "accept",
+                overrideReviewBlocker: true,
+                expectedReviewId: displayedReviewId,
+                expectedDiffFingerprint: displayedDiffFp,
+              },
+              timeoutMs: 30000,
+            });
+            const stillViewing = isCurrentlyViewing(sentProjectId, sentTaskId, activeRef);
+            if (acc.ok && acc.data?.ok) {
+              applyLiveTerminal(sentTask, "accepted");
+              const snapNow = getEffectiveSnapshot(sentTask).snapshot;
+              const returnedMerge = acc.data.mergeResult && typeof acc.data.mergeResult === "object"
+                ? acc.data.mergeResult
+                : null;
+              const overrideConfirmed = returnedMerge?.reviewBlockerOverridden === true;
+              if (snapNow?.task) {
+                snapNow.task.status = "accepted";
+                if (returnedMerge) {
+                  snapNow.task.mergeResult = returnedMerge;
+                }
+                if (snapNow.task.finalApproval) snapNow.task.finalApproval.canReapply = false;
+              }
+              showToast(overrideConfirmed ? "已人工复核放行并合入代码" : "任务已验收合入", "ok");
+              if (stillViewing && reviewStatus) {
+                reviewStatus.textContent = overrideConfirmed ? "已人工复核放行合入。" : "任务已验收合入。";
+              }
+              await loadProjects();
+              if (stillViewing) {
+                renderReviewResults();
+                renderActiveWorkspace();
+              }
+            } else {
+              const errMsg = acc.data?.error || acc.data?.message || "人工放行合入失败";
+              showToast(errMsg, "warn");
+              if (stillViewing && reviewStatus) reviewStatus.textContent = errMsg;
+            }
+          } finally {
+            setActionsBusy(false);
+          }
+        });
+        actionsRow.append(overrideBtn);
+      }
+      card.append(actionsRow);
     }
 
     reviewResults.replaceChildren(card);
   }
 
   reviewRunBtn?.addEventListener("click", async () => {
-    if (latestOpsCard?.capabilities?.reviewCommittee?.wired !== true) {
+    if (latestOpsCard?.capabilities?.reviewCommittee?.wired === false) {
       if (reviewStatus) reviewStatus.textContent = "当前版本暂未接入独立审查引擎。";
       return;
     }
+    if (reviewActionInFlight) return;
     const task = findActiveTask();
     const taskRef = resolveTaskRef(task);
     if (task?.archived) {
@@ -9173,20 +9712,31 @@
       if (reviewStatus) reviewStatus.textContent = "当前为本地草案，尚无已落账任务可供审查。";
       return;
     }
+    if (isTaskTerminalForReview(task)) {
+      if (reviewStatus) reviewStatus.textContent = "已验收或已取消的任务只能查看已有审查记录。";
+      syncReviewRunButtonState();
+      return;
+    }
     const sentTask = task;
     const sentTaskId = task.id;
     const sentProjectId = taskOwnerProjectId(task) || activeProjectId;
     const sentTaskRef = taskRef;
     const mode = reviewModeSelect?.value || "committee";
     const reqSeq = ++reviewRequestSeq;
-    reviewRunBtn.disabled = true;
-    if (reviewStatus) reviewStatus.textContent = "正在运行快照审查检查…";
+    reviewInFlightTaskRef = sentTaskRef;
+    syncReviewRunButtonState();
+    if (reviewStatus) {
+      reviewStatus.textContent = mode === "advisor" ? "正在运行单端只读对抗审查…" : "正在并行运行多端只读对抗审查…";
+    }
     const res = await apiJson("/api/reviews/run", {
       method: "POST",
       body: { task_ref: sentTaskRef, project_id: sentProjectId, mode },
-      timeoutMs: 12000,
+      timeoutMs: 135000,
     });
-    if (reqSeq === reviewRequestSeq) reviewRunBtn.disabled = latestOpsCard?.capabilities?.reviewCommittee?.wired === false;
+    if (reviewInFlightTaskRef === sentTaskRef) reviewInFlightTaskRef = "";
+    if (reqSeq === reviewRequestSeq) {
+      syncReviewRunButtonState();
+    }
     const stillViewing = isCurrentlyViewing(sentProjectId, sentTaskId, sentTaskRef);
 
     if (res.ok && res.data && (res.data.verdict || res.data.review?.verdict)) {
@@ -9209,7 +9759,9 @@
       };
       if (stillViewing) {
         if (reviewStatus) {
-          reviewStatus.textContent = isAdvisory ? "已生成快照状态规则建议（非独立审查）" : "独立审查已完成";
+          reviewStatus.textContent = isAdvisory
+            ? "已生成快照状态规则建议（非独立审查）"
+            : (sentTask.reviewResult.blocksRelease ? "独立只读对抗审查发现阻断项" : "独立只读对抗审查已完成");
         }
         renderReviewResults();
         renderKanban();
@@ -9218,15 +9770,29 @@
     }
 
     if (!stillViewing) return;
+    const errCode = String(res.data?.code || "");
+    const errText = res.data?.error || res.data?.message || "";
+    if (errCode === "review_already_running") {
+      if (reviewStatus) reviewStatus.textContent = "该任务已有只读审查正在运行，请稍候。";
+      return;
+    }
+    if (errCode === "review_no_committed_changes") {
+      if (reviewStatus) reviewStatus.textContent = "当前任务尚无已提交代码改动，待卡片完成后可审查。";
+      return;
+    }
+    if (errCode === "review_no_verified_reviewer") {
+      if (reviewStatus) reviewStatus.textContent = "当前无通过签名核验的只读评审端（需 Codex 或 Antigravity 就绪）。";
+      return;
+    }
     if (res.status === 409 || res.status === 503) {
-      if (reviewStatus) reviewStatus.textContent = "当前任务与实时快照不一致或快照未更新，未执行审查。";
+      if (reviewStatus) reviewStatus.textContent = errText || "当前任务状态暂不可执行审查。";
       return;
     }
     if (res.unavailable) {
       if (reviewStatus) reviewStatus.textContent = "审查接口暂未启用或当前为离线预览模式。";
       return;
     }
-    if (reviewStatus) reviewStatus.textContent = "审查未能完成，请稍后重试。";
+    if (reviewStatus) reviewStatus.textContent = errText || "审查未能完成，请稍后重试。";
   });
 
   const cliTrustLabels = {
@@ -9298,11 +9864,7 @@
     if (!opsStatusCard) return;
     const providerSwitchWired = card?.capabilities?.providerSwitch?.wired !== false;
     const reviewCommitteeWired = card?.capabilities?.reviewCommittee?.wired !== false;
-    if (reviewRunBtn) {
-      reviewRunBtn.disabled = !reviewCommitteeWired;
-      if (reviewCommitteeWired) reviewRunBtn.removeAttribute("title");
-      else reviewRunBtn.title = "当前版本未接入只读审查接口";
-    }
+    syncReviewRunButtonState();
     const rebindRow = opsRebindRequestBtn?.closest(".ops-admin-row");
     if (rebindRow) rebindRow.hidden = !providerSwitchWired;
     if (!card || typeof card !== "object") {
@@ -9426,12 +9988,14 @@
         ["readableDiff", "可读 Diff", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.source || "unknown"}`],
         ["approvalFocus", "High IL 审批窗聚焦", (c) => `${c.wired ? "受保护登记" : "仅手动切换"} · ${c.source || "unknown"}`],
         ["policyChange", "改档通道", (c) => c.wiredToCoordinator ? "协调器入队 · 桌面确认" : "当前未接入协调器"],
-        ["reviewCommittee", "审查引擎", (c) => `${c.readOnly ? "只读" : "未知"} · ${c.source || "unknown"}`],
+        ["reviewCommittee", "对抗评审会", (c) => {
+          const rolesTxt = Array.isArray(c.verifiedRoles) && c.verifiedRoles.length ? c.verifiedRoles.join(" / ") : "待核验";
+          return `${c.wired ? (c.ready ? `已就绪（${rolesTxt}）` : "已接线 · 待核验只读端") : "未接线"} · 只读`;
+        }],
         ["declarativeVerifyHooks", "声明式验证钩子", (c) => `${c.wiredToProduction ? "已接线（仅无头 CLI 轨道 · 原生沿用旧钩子）" : "未接入生产"} · ${c.isolatedFromCoordinator ? "与协调器隔离" : ""}`],
         ["usageTelemetry", "本地断点埋点", (c) => `${c.wired ? "已采集" : "未启用"} · ${c.storage || "local_sqlite"}`],
         ["quotaTelemetry", "配额来源", (c) => `${c.wired ? "已采集" : "未接入"} · ${c.source || "unavailable"}`],
-        ["providerSwitch", "配置切换门禁", (c) => `${c.wired ? `High IL 物理确认 · 待审 ${c.pendingCount || 0} 项` : "未接入"}`],
-        ["notifySinks", "外部通知", (c) => `${c.wiredToProduction ? "已接入" : "未接入生产"}`],
+        ["notifySinks", "桌面通知", (c) => `${c.wired ? "浏览器后台提醒已接线" : "未接入"}`],
         ["leadDiscuss", "主控方案讨论", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.localCliEnabled ? (c.pinnedCliReady ? "固定 pin 本机 CLI + 规则回退" : "待固定 pin（规则回退）") : (c.source || "rules_fallback")}`],
         ["workerSessionReuse", "Worker 会话复用", (c) => c.withinLeaseRework ? `单租约内自动返工复用（<= ${c.maxReworkTurns || 3} 轮 · >=${Math.round((c.contextResetThreshold || 0.7) * 100)}% 重置）· 跨尝试仅 a1` : "未启用"],
         ["bakeoffSynthesis", "只读比稿汇总", (c) => `${c.wired ? "已接线" : "未接线"} · ${c.localCliEnabled ? "本机主控+规则回退" : "规则汇总"}`],

@@ -33,11 +33,14 @@
 
 ## 二、阶段 A：自用极致吞吐、过程透明与质量把关（当前优先）
 
-### `v0.3.4`（下一开发版本）— 只读多端对抗评审会
+### `v0.3.4`（当前开发版本）— 只读多端对抗评审会 + 轻量桌面通知
 
 - [ ] **A3. 只读多端对抗评审会（`reviewCommittee`）**
-  - [ ] 后端打通 `server.py` 中 `capabilities.reviewCommittee.wired = True`：验收/合入前一键（或按配置自动）触发 2+ 异构端在只读视图并行对抗审查，输出结构化 P0/P1/P2 阻断项与文件行号引用。
-  - [ ] 前端工作台接入评审面板，支持查看对抗结论、一键转返工或放行合入。
+  - [ ] 后端打通 `capabilities.reviewCommittee.wired = True`：复用 `v0.3.3` 句柄绑定 Authenticode + 隔离只读临时目录与全量脱敏 diff 底座，支持 `committee`（2 端并行异构视角：`codex` 正确性/竞态 + `antigravity` 安全/回归）与 `advisor`（单端综合审查）；支持手动随时触发，并在 `turbo` 自动合入模式下对多卡（≥2 卡）或较大改动（≥150 行或 ≥3 文件）自动触发合入前门禁（发现 `blocker` 阻断自动合入并保留在待验收状态）。
+  - [ ] 持久化评审结果（绑定提交指纹防陈旧覆盖）与返工意见注入，新增 `POST /api/reviews/run` 与 `POST /api/reviews/rework` 接口。
+  - [ ] 前端工作台接通既有审查面板，展示结构化 `blocker`/`concern`/`info` 与 `file:line` 引用，支持一键「按评审意见转返工」与「人工复核放行合入」。
+- [ ] **A4. 轻量浏览器桌面通知（`notifySinks`）**
+  - [ ] 零外部依赖接入浏览器 `Notification` API：提供显式开关，仅在页面处于后台且任务完成（`accepted`/`ready_to_accept`）、评审阻断或失败时弹系统通知，点击聚焦对应任务并记录至提醒审计区。
 
 ---
 
@@ -62,7 +65,8 @@
 
 ---
 
-## 四、按需演进（阶段 A、B 之后）
+## 四、已裁剪项说明（奥卡姆剃刀）
 
-- [ ] **C1. 工作台运维能力补齐**：`providerSwitch`（在线切换单端上游 Provider）、`notifySinks`（长任务完成/阻断桌面或 Webhook 通知）。*（注：`approvalFocus` 已在 `v0.3.0+` 内联至工作台 `workbench_inline_v030`，不再单建独立审批台。）*
-- [ ] **C2. MicroVM / 强隔离执行运行时**：基于 `src/teamupd/runtime.py` 预留的 `RuntimeAdapter` / `MicroVMRuntime` 契约，按需接入 Docker `sbx` / WSL2 / 容器级强隔离运行时。
+- ~~`providerSwitch`（工作台在线切换外部 CLI 上游 Provider）~~：已从路线图移除，上游 Provider 与密钥统一由用户现有 `cc-switch` 管理，Team Up 专注多端熔断与健康路由。
+- ~~`MicroVM / 容器级强隔离运行时`~~：已从路线图移除，Team Up 锚定 Orca 同款本机 A 级定位（Git worktree + 写域门禁 + 原生 CLI 只读沙箱），避免破坏本机 CLI 登录与依赖联结。
+- ~~独立审批台（`approvalFocus`）~~：已内联至工作台 `workbench_inline_v030`，不再单建独立弹窗服务。

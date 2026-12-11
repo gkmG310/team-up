@@ -38,9 +38,12 @@ _INFRA_OR_MANUAL_REASONS = frozenset({
     "superseded_landed_3_of_4",
 })
 _META_KEYS = frozenset({
+    "blockerCount",
+    "blocksRelease",
     "branchName",
     "cardId",
     "checkCount",
+    "concernCount",
     "contextRatio",
     "controllerUsed",
     "discussionId",
@@ -63,6 +66,7 @@ _META_KEYS = frozenset({
     "reasonCode",
     "recommendedRole",
     "requestId",
+    "reviewerCount",
     "roleCount",
     "runId",
     "salvaged",
@@ -73,6 +77,7 @@ _META_KEYS = frozenset({
     "superseded",
     "taskKind",
     "toMode",
+    "triggeredBy",
     "turnCount",
     "verdict",
     "view",
